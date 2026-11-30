@@ -19,22 +19,27 @@ The mod writes unsent rows to ``spill-<id>.jsonl``, ``retry-<id>.jsonl`` and
 ``rejected-<id>.jsonl`` under ``~/.bqaa-mod/dead-letter/<project.dataset.table>/``.
 A replay that finishes a source file writes ``outcome-*`` files beside it,
 each ending with a completion record (``{"v":1,"complete":true,...,"parent":...}``)
-that names the source file it came from in ``parent``.
+that names the source file it came from in ``parent``. Rolling-upgrade recovery
+may also write ``v1skip-<id>-<parent>`` stashes beside a source file; while
+non-empty, each stash protects both its ``parent`` and its ``deliverName``
+(plus deterministic ``-r1``..``-r7`` fallback candidates), and a ``v1skip-*``
+stash is only unlinked once it is 0-byte.
 
-This helper removes a ``(outcome-*, source)`` group **only** when:
+This helper removes a ``(outcome-*, v1skip-*, source)`` group **only** when:
 
 - the source file matches ``^(spill|retry|rejected)-[A-Za-z0-9._-]+\\.jsonl$``
   and is an owned, single-link, **0-byte** regular file, and
 - **no** non-empty mod file in the directory names that source as ``parent``
-  in its completion record or in a non-empty ``stagedFor`` sending mark beside
-  a live file.
+  in its completion record, in a non-empty ``stagedFor`` sending mark beside
+  a live file, or in a non-empty ``v1skip-*`` stash's ``parent`` /
+  ``deliverName`` (including ``-r1``..``-r7`` fallback candidates).
 
-Within each group, ``outcome-*`` files are deleted first (only after
-re-verifying ``source.lstat()``) and ``<source>`` is deleted last, so an
-interrupted ``--execute`` leaves no newly orphaned ``outcome-*`` records.
-Settled orphaned ``outcome-*`` records whose source is already gone and
-whose mtime is at least 24 hours old (the mod's retention window) are also
-cleaned when the directory is healthy.
+Within each group, ``outcome-*`` and 0-byte ``v1skip-*`` files are deleted
+first (only after re-verifying ``source.lstat()``) and ``<source>`` is deleted
+last, so an interrupted ``--execute`` leaves no newly orphaned companion
+records. Settled orphaned ``outcome-*`` and 0-byte ``v1skip-*`` records whose
+source is already gone and whose mtime is at least 24 hours old (the mod's
+retention window) are also cleaned when the directory is healthy.
 
 It never deletes a non-empty source file, non-mod user files, or an
 ``outcome-*`` file whose source is non-empty, unreadable, or still within
@@ -70,6 +75,7 @@ from pathlib import Path
 DEFAULT_DIR = Path.home() / ".bqaa-mod" / "dead-letter"
 SOURCE_RE = re.compile(r"^(spill|retry|rejected)-[A-Za-z0-9._-]+\.jsonl$")
 MARKED_RE = re.compile(r"^outcome-(?:sending|done)-[0-9a-z]+-(.+)$")
+V1_SKIP_RE = re.compile(r"^v1skip-[0-9a-z]+-(.+)$")
 ORPHAN_RETENTION_SECS = 24 * 60 * 60
 _ORIG_PATH_UNLINK = Path.unlink
 _ORIG_PATH_ITERDIR = Path.iterdir
@@ -90,6 +96,15 @@ def record_of(name: str) -> str | None:
             if name.startswith(prefix):
                 candidate = name[len(prefix):]
                 break
+    if candidate is None or SOURCE_RE.match(candidate) is None:
+        return None
+    return candidate
+
+
+def v1_skip_of(name: str) -> str | None:
+    """Return the valid mod source filename for a ``v1skip-*`` stash, or None."""
+    m = V1_SKIP_RE.match(name)
+    candidate = m.group(1) if m is not None else None
     if candidate is None or SOURCE_RE.match(candidate) is None:
         return None
     return candidate
@@ -190,6 +205,87 @@ def _read_completion_parent(path: Path) -> tuple[bool, str | None]:
     """Read the completion record that ends a non-empty file."""
     ok, parent, _reason = _read_completion_parent_checked(path)
     return ok, parent
+
+
+def _read_v1_skip_refs_checked(
+    path: Path,
+    expected_st: os.stat_result | None = None,
+    dir_fd: int | None = None,
+    euid: int | None = None,
+) -> tuple[bool, list[str], str]:
+    """Read and validate a non-empty ``v1skip-*`` stash and return referenced source names."""
+    if euid is None:
+        euid = os.geteuid()
+    try:
+        with _open_nofollow_read(path, dir_fd=dir_fd) as f:
+            fileno = f.fileno() if hasattr(f, "fileno") else None
+            if fileno is not None:
+                fst = os.fstat(fileno)
+                if not stat.S_ISREG(fst.st_mode):
+                    return False, [], "not a regular file"
+                if fst.st_nlink > 1:
+                    return False, [], f"hardlinked (nlink={fst.st_nlink})"
+                if euid != 0 and fst.st_uid != euid:
+                    return False, [], f"unexpected owner uid {fst.st_uid}"
+                if expected_st is not None and (fst.st_dev, fst.st_ino) != (expected_st.st_dev, expected_st.st_ino):
+                    return False, [], "file replaced while reading"
+                if fst.st_size > MAX_MARK_BYTES:
+                    return False, [], "incomplete (file exceeds maximum readable size)"
+            raw = f.read(MAX_MARK_BYTES + 1)
+        if len(raw) > MAX_MARK_BYTES:
+            return False, [], "incomplete (file exceeds maximum readable size)"
+        if not raw:
+            return False, [], "empty while reading stash completion record"
+        text = raw.decode("utf-8")
+    except OSError as exc:
+        return False, [], f"incomplete or unreadable ({exc})"
+    except UnicodeDecodeError:
+        return False, [], "incomplete or invalid UTF-8 stash"
+    if not text.endswith("\n"):
+        return False, [], "incomplete (missing trailing newline)"
+    start = text.rfind("\n", 0, len(text) - 1) + 1
+    body = text[:start]
+    seal_line = text[start:-1]
+    if not seal_line.strip():
+        return False, [], "incomplete (missing completion record)"
+    try:
+        seal = json.loads(seal_line)
+    except json.JSONDecodeError:
+        return False, [], "incomplete (truncated or invalid trailing JSON line)"
+    if not isinstance(seal, dict) or seal.get("complete") is not True or "row" in seal:
+        return False, [], "incomplete (missing \"complete\": true completion record)"
+    seal_lines = seal.get("lines")
+    seal_fnv1a = seal.get("fnv1a")
+    if isinstance(seal_lines, bool) or not isinstance(seal_lines, int) or not isinstance(seal_fnv1a, str):
+        return False, [], "incomplete (missing valid lines/fnv1a fields)"
+    if seal_lines != body.count("\n") or seal_fnv1a != _fnv1a_utf16(body):
+        return False, [], "incomplete (failed line-count or checksum verification)"
+    first_nl = body.find("\n")
+    if first_nl <= 0:
+        return False, [], "incomplete (missing stash header)"
+    try:
+        header = json.loads(body[:first_nl])
+    except json.JSONDecodeError:
+        return False, [], "incomplete (invalid stash header JSON)"
+    if not isinstance(header, dict) or header.get("v1SkippedStash") is not True:
+        return False, [], "incomplete (invalid v1skip stash header)"
+    deliver_raw = header.get("deliverName")
+    if not isinstance(deliver_raw, str) or not deliver_raw:
+        return False, [], "incomplete (missing deliverName in stash header)"
+    deliver_base = deliver_raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    if SOURCE_RE.match(deliver_base) is None:
+        return False, [], "incomplete (invalid deliverName in stash header)"
+    refs = [deliver_base]
+    if deliver_base.endswith(".jsonl"):
+        stem = deliver_base[:-6]
+        for idx in range(1, 8):
+            refs.append(f"{stem}-r{idx}.jsonl")
+    parent_raw = header.get("parent")
+    if isinstance(parent_raw, str) and parent_raw:
+        parent_base = parent_raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        if SOURCE_RE.match(parent_base) is not None and parent_base not in refs:
+            refs.append(parent_base)
+    return True, refs, ""
 
 
 def _read_mark_staged_for_checked(
@@ -407,16 +503,32 @@ def _scan_single_dir(
             except OSError as exc:
                 return [], [], [f"cannot stat {rel}: {exc}; skipping {_rel_label(directory, base)}"]
             is_mod_source = _is_source(name)
-            of = None if is_mod_source else record_of(name)
+            skip_of = None if is_mod_source else v1_skip_of(name)
+            of = None if (is_mod_source or skip_of is not None) else record_of(name)
             if stat.S_ISLNK(st.st_mode):
-                if is_mod_source or of is not None:
+                if is_mod_source or of is not None or skip_of is not None:
                     return [], [], [f"refusing symlinked dead-letter file {rel}; skipping {_rel_label(directory, base)}"]
                 continue
             if stat.S_ISDIR(st.st_mode):
                 continue
             if not stat.S_ISREG(st.st_mode):
-                if is_mod_source or of is not None:
+                if is_mod_source or of is not None or skip_of is not None:
                     return [], [], [f"refusing non-regular dead-letter file {rel}; skipping {_rel_label(directory, base)}"]
+                continue
+            if skip_of is not None:
+                if st.st_nlink > 1:
+                    return [], [], [f"refusing hardlinked stash file {rel} (nlink={st.st_nlink}); skipping {_rel_label(directory, base)}"]
+                if euid != 0 and st.st_uid != euid:
+                    return [], [], [f"refusing stash file {rel} owned by uid {st.st_uid}; skipping {_rel_label(directory, base)}"]
+                if st.st_size > 0:
+                    ok, stash_refs, reason = _read_v1_skip_refs_checked(entry, expected_st=st, dir_fd=dfd, euid=euid)
+                    if not ok:
+                        return [], [], [f"{rel}: {reason}; skipping {_rel_label(directory, base)}"]
+                    non_empty_parents.add(skip_of)
+                    for ref_name in stash_refs:
+                        non_empty_parents.add(ref_name)
+                else:
+                    outcomes_by_source.setdefault(skip_of, []).append((entry, st.st_mtime))
                 continue
             if is_mod_source:
                 if st.st_nlink > 1:
@@ -798,7 +910,7 @@ def main(argv: list[str] | None = None) -> int:
                     outcome_failed = True
                     print(f"  ERROR: {rel_outcome}: {exc}", file=sys.stderr)
                     continue
-                if not _is_safe_regular_target(ost, euid, require_empty=False):
+                if not _is_safe_regular_target(ost, euid, require_empty=v1_skip_of(outcome.name) is not None):
                     error_count += 1
                     outcome_failed = True
                     print(f"  ERROR: {rel_outcome}: not a safe regular file", file=sys.stderr)
@@ -846,7 +958,7 @@ def main(argv: list[str] | None = None) -> int:
                 error_count += 1
                 print(f"  ERROR: {rel_orphan}: {fd_err}", file=sys.stderr)
                 continue
-            src_name = record_of(orphan.name)
+            src_name = record_of(orphan.name) or v1_skip_of(orphan.name)
             if src_name is not None:
                 try:
                     os.lstat(src_name, dir_fd=part_dfd)
@@ -863,7 +975,7 @@ def main(argv: list[str] | None = None) -> int:
                 error_count += 1
                 print(f"  ERROR: {rel_orphan}: {exc}", file=sys.stderr)
                 continue
-            if not _is_safe_regular_target(ost, euid, require_empty=False):
+            if not _is_safe_regular_target(ost, euid, require_empty=v1_skip_of(orphan.name) is not None):
                 error_count += 1
                 print(f"  ERROR: {rel_orphan}: not a safe regular file", file=sys.stderr)
                 continue

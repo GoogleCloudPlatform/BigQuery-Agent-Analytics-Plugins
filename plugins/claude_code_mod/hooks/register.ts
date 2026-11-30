@@ -45,7 +45,7 @@ import { redactDiagnostic } from './lib/sanitize.ts'
 import { type DeadLetterSummary, formatBackfillReport, formatStatus } from './lib/status.ts'
 import { type StepCtx, type StepResult, type ToolCtx, type ToolOutcome, Tracer, errorText } from './lib/tracer.ts'
 import { CardRecords, WELCOME_KEY, type Welcome, cardKey, closedKey, destinationKey, greetedBy, greetedKey, greetedVersions, landedToast, openWelcome, reopenWelcome, welcomeCard, welcomeNotice } from './lib/welcome.ts'
-import { COMMAND_LINE_CHARS, type Io, Writer, buildCleanupCommand, buildPrereqsCommand, buildSetupCommand, recordOf } from './lib/writer.ts'
+import { COMMAND_LINE_CHARS, type Io, Writer, buildCleanupCommand, buildPrereqsCommand, buildSetupCommand, recordOf, v1SkipStashOf } from './lib/writer.ts'
 
 let options: Options = {}
 let config: Config = resolveConfig({}, {})
@@ -902,7 +902,8 @@ async function deadLetterSummary($: EngineInterface, timeoutMs?: number): Promis
     for (const entry of entries) if (entry.kind === 'file' && entry.size === 0 && kindOf(entry.name) !== null) emptied.add(entry.name)
     let records = 0
     for (const entry of entries) {
-      const of = entry.kind === 'file' ? recordOf(entry.name) : null
+      if (entry.kind !== 'file') continue
+      const of = recordOf(entry.name) ?? (entry.size === 0 ? v1SkipStashOf(entry.name) : null)
       if (of !== null && emptied.has(of)) records += 1
     }
     return records

@@ -1396,6 +1396,15 @@ test('/bqaa-status counts outcome-* records as leftovers only beside an emptied 
   expect(crowded).toContain('; 3 replayed/retired file(s) ')
   expect(crowded).toContain(' (4 leftover(s)) ')
   expect(crowded).not.toContain('cleanup (run while no session is running')
+  // A 0-byte v1skip-* stash beside an emptied parent counts as a retired leftover,
+  // while a non-empty v1skip-* stash or one beside a live/gone parent does not.
+  world.files.set(`${PARTITION_DIR}/v1skip-deadbeef-spill-20261013T200102003Z-done-1.jsonl`, '')
+  world.files.set(`${PARTITION_DIR}/v1skip-cafebabe-spill-20261013T200102003Z-done-1.jsonl`, '{"v1SkippedStash":true}\n')
+  world.files.set(`${PARTITION_DIR}/v1skip-11111111-spill-20261013T200102003Z-sending-1.jsonl`, '')
+  world.files.set(`${PARTITION_DIR}/v1skip-22222222-spill-20261013T200102003Z-gone-1.jsonl`, '')
+  const withV1Skip = await statusText($)
+  expect(withV1Skip).toContain('; 4 replayed/retired file(s) ')
+  expect(withV1Skip).toContain(': 1 empty file(s); 3 replay record(s), kept on purpose')
 })
 
 test('/bqaa-status passes custom deadLetterDir with shell quoting in the cleanup command', { options: { ...OPTIONS, deadLetterDir: "/tmp/custom dir/it's-bqaa" } }, async ($, on) => {
