@@ -268,6 +268,8 @@ type V1SkippedStash = {
   v1Files?: string[]
   v1WrittenParts?: V1WrittenPartRef[]
   stagedAt?: number
+  promotedName?: string
+  promotedAt?: number
 }
 
 type V1SkippedRunIndex = {
@@ -347,6 +349,10 @@ type Rewrite = Outcome &
     // `stagedGuardState` never drops a surviving sibling replacement relying on
     // those skipped rows.
     skippedRowKeys?: string[]
+    // Row identities actually landed by `backfillFile` when a child also had
+    // skipped rows and mixed non-'L' fates, so multi-part backup rescue skips
+    // rows the child already delivered even when line counts differ per part.
+    landedRowKeys?: string[]
     // Map from non-`'L'` parent row identity to the exact generated leftover
     // basename(s) (`r.files \ r.adopted`) carrying that row. Used during child
     // reconciliation to stamp `needsLeftovers: false` or narrow `leftoverParts`.
@@ -386,6 +392,7 @@ type Journal = Outcome & {
   attempts?: string[]
   accountedKeys?: string[]
   skippedRowKeys?: string[]
+  landedRowKeys?: string[]
   emitRetiredAccountedKeys?: boolean
   supersedesV1?: SupersededV1
   uncertain?: boolean[]
@@ -786,6 +793,18 @@ const parseV1SkipStash = (raw: unknown): V1SkippedStash | 'torn' | undefined => 
     : undefined
   const v1WrittenParts = normalizeV1WrittenParts(header.v1WrittenParts)
   const stagedAt = typeof header.stagedAt === 'number' && Number.isFinite(header.stagedAt) ? header.stagedAt : undefined
+  let promotedName: string | undefined
+  if ('promotedName' in header && header.promotedName !== undefined) {
+    if (typeof header.promotedName !== 'string' || header.promotedName === '') return 'torn'
+    const normalizedPromoted = baseOf(header.promotedName)
+    if (kindOf(normalizedPromoted) !== header.partKind || normalizedPromoted === parent) return 'torn'
+    promotedName = normalizedPromoted
+  }
+  let promotedAt: number | undefined
+  if ('promotedAt' in header && header.promotedAt !== undefined) {
+    if (typeof header.promotedAt !== 'number' || !Number.isFinite(header.promotedAt)) return 'torn'
+    promotedAt = header.promotedAt
+  }
   return {
     parent,
     parentSize: header.parentSize,
@@ -799,7 +818,31 @@ const parseV1SkipStash = (raw: unknown): V1SkippedStash | 'torn' | undefined => 
     ...(v1Files !== undefined && v1Files.length > 0 ? { v1Files } : {}),
     ...(v1WrittenParts.length > 0 ? { v1WrittenParts } : {}),
     ...(stagedAt !== undefined ? { stagedAt } : {}),
+    ...(promotedName !== undefined ? { promotedName } : {}),
+    ...(promotedAt !== undefined ? { promotedAt } : {}),
   }
+}
+
+const formatV1SkipStash = (stash: V1SkippedStash): string => {
+  const cut = stash.partText.lastIndexOf('\n', stash.partText.length - 2)
+  const partBody = cut >= 0 ? stash.partText.slice(0, cut + 1) : stash.partText
+  const header = {
+    v1SkippedStash: true,
+    parent: stash.parent,
+    parentSize: stash.parentSize,
+    parentFnv1a: stash.parentFnv1a,
+    partKind: stash.partKind,
+    deliverName: stash.deliverName,
+    partSize: stash.partSize,
+    partFnv1a: stash.partFnv1a,
+    ...(stash.v1Fates !== undefined ? { v1Fates: stash.v1Fates } : {}),
+    ...(stash.v1Files !== undefined && stash.v1Files.length > 0 ? { v1Files: stash.v1Files } : {}),
+    ...(stash.v1WrittenParts !== undefined && stash.v1WrittenParts.length > 0 ? { v1WrittenParts: stash.v1WrittenParts } : {}),
+    ...(stash.stagedAt !== undefined ? { stagedAt: stash.stagedAt } : {}),
+    ...(stash.promotedName !== undefined ? { promotedName: stash.promotedName } : {}),
+    ...(stash.promotedAt !== undefined ? { promotedAt: stash.promotedAt } : {}),
+  }
+  return sealFile(`${JSON.stringify(header)}\n${partBody}`)
 }
 
 // The source file of a record file's name, if it is one. /bqaa-status
@@ -1456,6 +1499,65 @@ const buildLeftoverPartsByRowKey = (
     }
   }
   return byRowKey
+}
+
+// Reconstructs `{ rowKeys, unreadableLines }` per synthesized replacement part
+// keyed by `${size}\0${fnv1a}` (for both parent-linked and standalone seals)
+// so older v2 checkpoints whose `deliverableRefs` lack `rowKeys` can still
+// identify which rows a delivered sibling already covered.
+const reconstructSiblingPartMeta = (
+  parsedSources: readonly ParsedFile[],
+  origName: string,
+  parentName: string,
+  parentAccountedKeys: ReadonlySet<string>,
+): Map<string, { rowKeys: string[]; unreadableLines: string[] }> => {
+  const out = new Map<string, { rowKeys: string[]; unreadableLines: string[] }>()
+  if (parsedSources.length === 0) return out
+  const childKind = kindOf(origName) ?? 'retry'
+  const byKind = new Map<DeadLetterKind, { text: string; key: string | null; unreadable?: string }[]>()
+  let globalIdx = 0
+  for (const parsed of parsedSources) {
+    if (!parsed.complete) return out
+    for (const line of parsed.lines) {
+      const idx = globalIdx
+      globalIdx += 1
+      const identity = childRowIdentity(line)
+      if (identity !== null && parentAccountedKeys.has(identity)) continue
+      const keyedLine = ensureRowEventId(line, origName, idx)
+      const targetKind: DeadLetterKind = isDeadLetterKind(line.kind) ? line.kind : childKind
+      const formatted = lineText({ ...keyedLine, kind: targetKind })
+      const rowKey = childRowIdentity(keyedLine)
+      const bucket = byKind.get(targetKind)
+      if (bucket) bucket.push({ text: formatted, key: rowKey })
+      else byKind.set(targetKind, [{ text: formatted, key: rowKey }])
+    }
+    for (const rawBad of parsed.unreadable) {
+      const bucket = byKind.get(childKind)
+      if (bucket) bucket.push({ text: rawBad, key: null, unreadable: rawBad })
+      else byKind.set(childKind, [{ text: rawBad, key: null, unreadable: rawBad }])
+    }
+  }
+  for (const items of byKind.values()) {
+    const bodies = packBodies(items.map(it => it.text))
+    let offset = 0
+    for (const body of bodies) {
+      const count = body.split('\n').length - 1
+      const rowKeys: string[] = []
+      const unreadableLines: string[] = []
+      for (let j = 0; j < count; j += 1) {
+        const it = items[offset + j]
+        if (it?.key !== null && it?.key !== undefined) rowKeys.push(it.key)
+        if (it?.unreadable !== undefined) unreadableLines.push(it.unreadable)
+      }
+      offset += count
+      const meta = { rowKeys: [...new Set(rowKeys)], unreadableLines }
+      const withParent = sealFile(body, parentName)
+      out.set(`${utf8Length(withParent)}\0${fnv1a(withParent)}`, meta)
+      const standalone = sealFile(body)
+      out.set(`${utf8Length(standalone)}\0${fnv1a(standalone)}`, meta)
+    }
+  }
+  return out
 }
 
 export class Writer {
@@ -3302,7 +3404,8 @@ export class Writer {
     const besides = new Map<string, { record: boolean; done: string[]; zeroDone: boolean }>()
     const companions = new Map<string, { name: string; kind: string; size: number; mtimeMs?: number }[]>()
     const v1SkippedStashesByParent = new Map<string, { name: string; size: number }[]>()
-    const legacyGMarks: { markName: string; ofName: string }[] = []
+    const indexedV1StashSig = new Map<string, string>()
+    const legacyGMarks: { markName: string; ofName: string; size: number; mtimeMs?: number }[] = []
     const listedPaths = new Set<string>()
     const listedEmpty = new Set<string>()
     const listed = new Map<string, number>()
@@ -3319,6 +3422,7 @@ export class Writer {
         this.cleanedRetiredV2.delete(`replayed:v2:${dest}/${x.name}`)
         const skipOf = v1SkipStashOf(x.name)
         if (skipOf !== null) {
+          indexedV1StashSig.set(x.name, `${x.size}\0${x.mtimeMs ?? ''}`)
           const list = v1SkippedStashesByParent.get(skipOf)
           if (list) list.push({ name: x.name, size: x.size })
           else v1SkippedStashesByParent.set(skipOf, [{ name: x.name, size: x.size }])
@@ -3346,7 +3450,7 @@ export class Writer {
       if (x.name.startsWith('outcome-done-')) {
         beside.done.push(x.name)
         const by = doneMarkerOf(x.name, of)
-        if (by !== null && by.endsWith('g')) legacyGMarks.push({ markName: x.name, ofName: of })
+        if (by !== null && by.endsWith('g')) legacyGMarks.push({ markName: x.name, ofName: of, size: x.size, mtimeMs: x.mtimeMs })
       } else {
         beside.record = true
       }
@@ -3473,6 +3577,7 @@ export class Writer {
     const deferredForReplaces = new Set<string>()
     const deferredForV1Child = new Set<string>()
     const heldParents = new Set<string>()
+    const reconstructedSiblingMetaCache = new Map<string, Map<string, { rowKeys: string[]; unreadableLines: string[] }>>()
     const isSourceLive = (n: string): boolean => (listed.get(n) ?? 0) > 0 && !emptiedInRun.has(n)
     const stagedGuardState = async (
       parentName: string,
@@ -3846,14 +3951,160 @@ export class Writer {
         const inspectSiblingReplacements = async (
           r: Partial<Journal>,
           origName: string,
-        ): Promise<{ deliveredKeys: Set<string>; liveKeys: Set<string>; hasLiveSibling: boolean; hasLiveHoldSibling: boolean }> => {
+        ): Promise<{
+          deliveredKeys: Set<string>
+          liveKeys: Set<string>
+          inferredParentKeys: Set<string>
+          hasLiveSibling: boolean
+          hasLiveHoldSibling: boolean
+        }> => {
           const deliveredKeys = new Set<string>()
           const liveKeys = new Set<string>()
+          const inferredParentKeys = new Set<string>()
           let hasLiveSibling = false
           let hasLiveHoldSibling = false
           const siblingRefs = normalizeStagedRefs(r.deliverableRefs).filter(
             d => d.replaces === origName && d.name !== origName && d.size > 0 && d.fnv1a !== '',
           )
+          const collectInferredParentKeys = async (): Promise<Set<string>> => {
+            if (inferredParentKeys.size > 0) return inferredParentKeys
+            if (Array.isArray(r.accountedKeys)) {
+              for (const k of r.accountedKeys) if (typeof k === 'string' && k !== '') inferredParentKeys.add(k)
+            }
+            if (inferredParentKeys.size === 0) {
+              for (const siblingRec of [...latestV2, ...allRetired]) {
+                if (!matchesParentSize(siblingRec) || !coversAllAttempts(siblingRec, guardAttempts)) continue
+                if (Array.isArray(siblingRec.accountedKeys)) {
+                  for (const k of siblingRec.accountedKeys) if (typeof k === 'string' && k !== '') inferredParentKeys.add(k)
+                }
+              }
+            }
+            if (inferredParentKeys.size === 0) {
+              const pLiveSizeNow = liveNow.get(parentName) ?? 0
+              if (
+                pLiveSizeNow > 0 &&
+                pLiveSizeNow <= HOST_FILE_BYTES &&
+                (r.size === undefined || pLiveSizeNow === r.size)
+              ) {
+                try {
+                  const pRawNow = await this.io.readFile(joinPath(dir, parentName))
+                  if (
+                    pRawNow !== '' &&
+                    utf8Length(pRawNow) === pLiveSizeNow &&
+                    (typeof r.sourceFnv1a !== 'string' || r.sourceFnv1a === '' || fnv1a(pRawNow) === r.sourceFnv1a)
+                  ) {
+                    const pParsedNow = parseFile(pRawNow)
+                    if (pParsedNow.complete) {
+                      pParsedNow.lines.forEach((line, idx) => inferredParentKeys.add(parentRowIdentity(line, parentName, idx)))
+                    }
+                  }
+                } catch {
+                  // Best-effort live parent read for older v2 checkpoints lacking accountedKeys.
+                }
+              }
+            }
+            if (inferredParentKeys.size === 0 && Array.isArray(r.files) && r.files.length > 0) {
+              const adoptedSet = new Set(
+                Array.isArray(r.adopted) ? r.adopted.filter((x): x is string => typeof x === 'string' && x !== '').map(baseOf) : [],
+              )
+              const reconciledSet = new Set(normalizeReconciled(r.reconciled).map(rec => rec.name))
+              for (const f of r.files) {
+                if (typeof f !== 'string' || f === '') continue
+                const fBase = baseOf(f)
+                if (fBase === origName || adoptedSet.has(fBase) || reconciledSet.has(fBase)) continue
+                const fSize = liveNow.get(fBase) ?? 0
+                if (fSize <= 0 || fSize > HOST_FILE_BYTES) continue
+                try {
+                  const fRaw = await this.io.readFile(joinPath(dir, fBase))
+                  if (fRaw === '' || utf8Length(fRaw) !== fSize) continue
+                  const fParsed = parseFile(fRaw)
+                  if (!fParsed.complete) continue
+                  for (const line of fParsed.lines) {
+                    const id = childRowIdentity(line)
+                    if (id !== null) inferredParentKeys.add(id)
+                  }
+                } catch {
+                  // Best-effort live parent leftover read for older v2 checkpoints.
+                }
+              }
+            }
+            return inferredParentKeys
+          }
+          const cacheKey = `${parentName}\0${origName}\0${r.seq ?? ''}`
+          let reconstructedMeta: Map<string, { rowKeys: string[]; unreadableLines: string[] }> | null =
+            reconstructedSiblingMetaCache.get(cacheKey) ?? null
+          const getReconstructedMeta = async (): Promise<Map<string, { rowKeys: string[]; unreadableLines: string[] }>> => {
+            const parentAccounted = await collectInferredParentKeys()
+            if (reconstructedMeta !== null) return reconstructedMeta
+            const parsedSources: ParsedFile[] = []
+            try {
+              const origLiveSize = liveNow.get(origName) ?? 0
+              if (origLiveSize > 0 && origLiveSize <= HOST_FILE_BYTES) {
+                const origRef =
+                  normalizeReconciled(r.reconciled).find(rec => rec.name === origName) ??
+                  normalizeReconciled(r.pendingReconcile, true).find(rec => rec.name === origName)
+                const oRaw = await this.io.readFile(joinPath(dir, origName))
+                if (
+                  oRaw !== '' &&
+                  utf8Length(oRaw) === origLiveSize &&
+                  (origRef === undefined ||
+                    origRef.size <= 0 ||
+                    (origLiveSize === origRef.size && (origRef.fnv1a === '' || fnv1a(oRaw) === origRef.fnv1a)))
+                ) {
+                  const oParsed = parseFile(oRaw)
+                  if (oParsed.complete) parsedSources.push(oParsed)
+                }
+              }
+            } catch {
+              // Best-effort reconstruction from live original child.
+            }
+            if (parsedSources.length === 0) {
+              const rBackups = normalizeBackups(r.backupFiles).filter(
+                b => b.replaces === origName && b.size > 0 && b.fnv1a !== '' && b.size <= HOST_FILE_BYTES,
+              )
+              if (rBackups.length > 0) {
+                const bkParsedParts: ParsedFile[] = []
+                let allOk = true
+                for (const b of rBackups) {
+                  try {
+                    const bRaw = await this.io.readFile(joinPath(dir, b.name))
+                    if (bRaw === '' || utf8Length(bRaw) !== b.size || fnv1a(bRaw) !== b.fnv1a) {
+                      allOk = false
+                      break
+                    }
+                    const bParsed = parseFile(bRaw)
+                    if (!bParsed.complete) {
+                      allOk = false
+                      break
+                    }
+                    bkParsedParts.push(bParsed)
+                  } catch {
+                    allOk = false
+                    break
+                  }
+                }
+                if (allOk && bkParsedParts.length > 0) parsedSources.push(...bkParsedParts)
+              }
+            }
+            if (parsedSources.length === 0 && backup !== undefined && replaces === origName) {
+              try {
+                const tRaw = await this.io.readFile(targetPath)
+                if (
+                  tRaw !== '' &&
+                  utf8Length(tRaw) <= HOST_FILE_BYTES &&
+                  (backup.fnv1a === undefined || backup.fnv1a === '' || fnv1a(tRaw) === backup.fnv1a)
+                ) {
+                  const tParsed = parseFile(tRaw)
+                  if (tParsed.complete) parsedSources.push(tParsed)
+                }
+              } catch {
+                // Best-effort reconstruction from target backup.
+              }
+            }
+            reconstructedMeta = reconstructSiblingPartMeta(parsedSources, origName, parentName, parentAccounted)
+            if (reconstructedMeta.size > 0) reconstructedSiblingMetaCache.set(cacheKey, reconstructedMeta)
+            return reconstructedMeta
+          }
           for (const sRef of siblingRefs) {
             const sLiveSize = liveNow.get(sRef.name) ?? 0
             let covered = false
@@ -3864,16 +4115,21 @@ export class Writer {
                 if (sRaw !== '' && utf8Length(sRaw) === sRef.size && fnv1a(sRaw) === sRef.fnv1a) {
                   covered = true
                   hasLiveSibling = true
-                  if (kindOf(sRef.name) !== 'rejected' || kinds.includes('rejected')) hasLiveHoldSibling = true
+                  const sParsed = parseFile(sRaw)
+                  const sParent = sParsed.parent === null ? null : baseOf(sParsed.parent)
+                  const protectedByParentRetired = sameSizeParentRetired.some(
+                    ret => Array.isArray(ret.files) && ret.files.some(f => typeof f === 'string' && baseOf(f) === sRef.name),
+                  )
+                  const vulnerableToLegacyDrop = !protectedByParentRetired && (!sParsed.complete || sParent === parentName)
+                  if (kindOf(sRef.name) !== 'rejected' || kinds.includes('rejected') || vulnerableToLegacyDrop) {
+                    hasLiveHoldSibling = true
+                  }
                   if (sRef.rowKeys !== undefined && sRef.rowKeys.length > 0) {
                     for (const k of sRef.rowKeys) liveKeys.add(k)
-                  } else {
-                    const sParsed = parseFile(sRaw)
-                    if (sParsed.complete) {
-                      for (const line of sParsed.lines) {
-                        const id = childRowIdentity(line)
-                        if (id !== null) liveKeys.add(id)
-                      }
+                  } else if (sParsed.complete) {
+                    for (const line of sParsed.lines) {
+                      const id = childRowIdentity(line)
+                      if (id !== null) liveKeys.add(id)
                     }
                   }
                 } else {
@@ -3883,7 +4139,7 @@ export class Writer {
                 // Best-effort live sibling inspection; leave rows unskipped on read error.
               }
             }
-            if (!covered && sRef.rowKeys !== undefined && sRef.rowKeys.length > 0) {
+            if (!covered) {
               try {
                 if (readObservedChange) {
                   entryCompanions = groupCompanions(await this.io.listDir(dir))
@@ -3899,7 +4155,14 @@ export class Writer {
                     true,
                   )
                   if (sMatches.some(rec => normalizeSkippedRowKeys(rec.skippedRowKeys).length === 0)) {
-                    for (const k of sRef.rowKeys) deliveredKeys.add(k)
+                    if (sRef.rowKeys !== undefined && sRef.rowKeys.length > 0) {
+                      for (const k of sRef.rowKeys) deliveredKeys.add(k)
+                    } else {
+                      const meta = (await getReconstructedMeta()).get(`${sRef.size}\0${sRef.fnv1a}`)
+                      if (meta !== undefined) {
+                        for (const k of meta.rowKeys) deliveredKeys.add(k)
+                      }
+                    }
                   }
                 }
               } catch {
@@ -3907,7 +4170,10 @@ export class Writer {
               }
             }
           }
-          return { deliveredKeys, liveKeys, hasLiveSibling, hasLiveHoldSibling }
+          if (siblingRefs.length > 0 && (!Array.isArray(r.accountedKeys) || r.accountedKeys.length === 0)) {
+            await collectInferredParentKeys()
+          }
+          return { deliveredKeys, liveKeys, inferredParentKeys, hasLiveSibling, hasLiveHoldSibling }
         }
         const collectSiblingReplacementKeys = async (
           r: Partial<Journal>,
@@ -3985,6 +4251,7 @@ export class Writer {
                 const deliveredKeys = new Set<string>()
                 const liveKeys = new Set<string>()
                 let hasLiveSibling = false
+                let hasLiveHoldSibling = false
                 for (const r of latestV2) {
                   if (!matchesParentSize(r) || !coversAllAttempts(r, guardAttempts)) continue
                   if (writtenOf(r).every(Boolean) && Array.isArray(r.accountedKeys)) {
@@ -3994,6 +4261,7 @@ export class Writer {
                   for (const k of sib.deliveredKeys) deliveredKeys.add(k)
                   for (const k of sib.liveKeys) liveKeys.add(k)
                   if (sib.hasLiveSibling) hasLiveSibling = true
+                  if (sib.hasLiveHoldSibling) hasLiveHoldSibling = true
                 }
                 for (const r of allRetired) {
                   if (!matchesParentSize(r) || !coversAllAttempts(r, guardAttempts)) continue
@@ -4004,14 +4272,24 @@ export class Writer {
                   for (const k of sib.deliveredKeys) deliveredKeys.add(k)
                   for (const k of sib.liveKeys) liveKeys.add(k)
                   if (sib.hasLiveSibling) hasLiveSibling = true
+                  if (sib.hasLiveHoldSibling) hasLiveHoldSibling = true
                 }
                 childFullyCovered = matchingChildMarks.some(rec =>
                   normalizeSkippedRowKeys(rec.skippedRowKeys).every(k => deliveredKeys.has(k)),
                 )
-                if (!childFullyCovered && hasLiveSibling) {
-                  childPendingOnLiveSibling = matchingChildMarks.some(rec =>
+                if (!childFullyCovered) {
+                  const allSkippedCovered = matchingChildMarks.some(rec =>
                     normalizeSkippedRowKeys(rec.skippedRowKeys).every(k => deliveredKeys.has(k) || liveKeys.has(k)),
                   )
+                  if (allSkippedCovered && hasLiveHoldSibling) {
+                    childPendingOnLiveSibling = true
+                  } else if (allSkippedCovered && hasLiveSibling) {
+                    // Only parked non-replayable (`rejected-*`) sibling(s) remain live
+                    // outside this pass's `kinds`: release the backup cleanly on `auto`
+                    // instead of stranding it across later auto passes or resending
+                    // non-skipped rows `replaces` already wrote to its own leftovers.
+                    childFullyCovered = true
+                  }
                 }
               }
               if (childFullyCovered) {
@@ -4028,39 +4306,67 @@ export class Writer {
             // skipped rows instead of resending already-delivered rows.
             const childLandedKeys = new Set<string>()
             if (matchingChildMarks.length > 0) {
-              try {
-                const bkRaw = await this.io.readFile(targetPath)
-                const bkMatches = bkRaw !== '' && (backup.fnv1a === undefined || backup.fnv1a === '' || fnv1a(bkRaw) === backup.fnv1a)
-                if (bkMatches) {
-                  const bkParsed = parseFile(bkRaw)
-                  if (bkParsed.complete) {
-                    for (const rec of matchingChildMarks) {
-                      if (typeof rec.fates !== 'string' || rec.fates.length === 0) continue
-                      const allLanded = !/[^L]/.test(rec.fates)
-                      const sameLineCount = bkParsed.lines.length === rec.fates.length
-                      if (!allLanded && !sameLineCount) continue
-                      const skippedSet = new Set(normalizeSkippedRowKeys(rec.skippedRowKeys))
-                      bkParsed.lines.forEach((line, i) => {
-                        const rowId = childRowIdentity(line)
-                        const id = rowId ?? (sameLineCount ? parentRowIdentity(line, replaces, i) : null)
-                        if (id !== null && !skippedSet.has(id) && (allLanded || rec.fates![i] === 'L')) {
-                          childLandedKeys.add(id)
-                          if (rowId === null && sameLineCount) {
-                            childLandedKeys.add(parentRowIdentity(line, targetName, i))
+              const marksNeedingBackupScan: Partial<Journal>[] = []
+              for (const rec of matchingChildMarks) {
+                const explicitLanded = normalizeSkippedRowKeys(rec.landedRowKeys)
+                if (explicitLanded.length > 0) {
+                  for (const k of explicitLanded) childLandedKeys.add(k)
+                } else {
+                  marksNeedingBackupScan.push(rec)
+                }
+              }
+              if (marksNeedingBackupScan.length > 0) {
+                const parseTrailingIndex = (s: string, prefix: string): number | undefined => {
+                  if (!s.startsWith(prefix)) return undefined
+                  const tail = s.slice(prefix.length)
+                  if (!/^\d+$/.test(tail)) return undefined
+                  const n = Number(tail)
+                  return Number.isSafeInteger(n) ? n : undefined
+                }
+                try {
+                  const bkRaw = await this.io.readFile(targetPath)
+                  const bkMatches = bkRaw !== '' && (backup.fnv1a === undefined || backup.fnv1a === '' || fnv1a(bkRaw) === backup.fnv1a)
+                  if (bkMatches) {
+                    const bkParsed = parseFile(bkRaw)
+                    if (bkParsed.complete) {
+                      for (const rec of marksNeedingBackupScan) {
+                        if (typeof rec.fates !== 'string' || rec.fates.length === 0) continue
+                        const allLanded = !/[^L]/.test(rec.fates)
+                        const sameLineCount = bkParsed.lines.length === rec.fates.length
+                        const skippedSet = new Set(normalizeSkippedRowKeys(rec.skippedRowKeys))
+                        bkParsed.lines.forEach((line, i) => {
+                          const rowId = childRowIdentity(line)
+                          const origIdx = sameLineCount
+                            ? i
+                            : (typeof line.key === 'string' ? parseTrailingIndex(line.key, `${replaces}#`) : undefined) ??
+                              (typeof line.row.event_id === 'string'
+                                ? parseTrailingIndex(line.row.event_id, `${FALLBACK_EVENT_ID_PREFIX}${replaces}#`)
+                                : undefined)
+                          const id = rowId ?? (origIdx !== undefined ? parentRowIdentity(line, replaces, origIdx) : null)
+                          const landedByFate =
+                            allLanded || (origIdx !== undefined && origIdx >= 0 && origIdx < rec.fates!.length && rec.fates![origIdx] === 'L')
+                          if (id !== null && !skippedSet.has(id) && landedByFate) {
+                            childLandedKeys.add(id)
+                            if (rowId === null && sameLineCount) {
+                              childLandedKeys.add(parentRowIdentity(line, targetName, i))
+                            }
                           }
-                        }
-                      })
+                        })
+                      }
                     }
                   }
+                } catch {
+                  // Best-effort read of backup to avoid resending rows already landed by `replaces`.
                 }
-              } catch {
-                // Best-effort read of backup to avoid resending rows already landed by `replaces`.
               }
             }
             const finishBackupGo = async (r: Partial<Journal>, base: ReadonlySet<string>): Promise<{ action: 'hold' } | { action: 'go'; accountedKeys?: ReadonlySet<string> }> => {
               const sib = await inspectSiblingReplacements(r, replaces)
               if (sib.hasLiveHoldSibling) return { action: 'hold' }
               const merged = new Set<string>(base)
+              if (merged.size === 0 && writtenOf(r).every(Boolean)) {
+                for (const k of sib.inferredParentKeys) merged.add(k)
+              }
               for (const k of sib.deliveredKeys) merged.add(k)
               for (const k of sib.liveKeys) merged.add(k)
               for (const k of childLandedKeys) merged.add(k)
@@ -4274,15 +4580,26 @@ export class Writer {
         // retired mark. For attempt-bound `childGuard` marks, require the retired
         // record to cover all standing guard attempts so a stale 0.1.3 retirement
         // cannot bypass an interrupted forced replay on `auto`.
-        if (
-          allRetired.some(
-            r =>
-              matchesParentSize(r) &&
-              (!isChildGuard || coversAllAttempts(r, guardAttempts)) &&
-              Array.isArray(r.files) &&
-              r.files.some(f => typeof f === 'string' && baseOf(f) === targetName),
-          )
-        ) {
+        const matchedRetiredForTarget = allRetired.filter(
+          r =>
+            matchesParentSize(r) &&
+            (!isChildGuard || coversAllAttempts(r, guardAttempts)) &&
+            Array.isArray(r.files) &&
+            r.files.some(f => typeof f === 'string' && baseOf(f) === targetName),
+        )
+        if (matchedRetiredForTarget.length > 0) {
+          if (isChildGuard) {
+            let merged = new Set<string>()
+            for (const r of matchedRetiredForTarget) {
+              if (Array.isArray(r.accountedKeys)) {
+                for (const k of r.accountedKeys) if (typeof k === 'string' && k !== '') merged.add(k)
+              }
+              if (Array.isArray(r.deliverableRefs) && r.deliverableRefs.length > 0) {
+                merged = await collectSiblingReplacementKeys(r, merged, targetName)
+              }
+            }
+            if (merged.size > 0) return { action: 'go', accountedKeys: merged }
+          }
           return { action: 'go' }
         }
         const stagedRecord = latestV2.find(r => matchesParentSize(r) && normalizeStaged(r.stagedFiles).includes(targetName))
@@ -4443,9 +4760,11 @@ export class Writer {
       }
     }
     const me = this.sessionId() ?? 'unknown'
-    // Per-run O(1)/O(N) index of skipped-row stashes (`v1skip-*`) and legacy
-    // `g`-marked `v1SkippedBackup` guards so N digest-less resumes never scan
-    // the directory or re-read N unrelated guards per checkpoint (O(N^2)).
+    // Per-run O(N) guard-read index of skipped-row stashes (`v1skip-*`) and
+    // legacy `g`-marked `v1SkippedBackup` guards: negative lookups revalidate
+    // via a directory listing under the held parent lease while skipping file
+    // reads for unchanged already-indexed guards so N digest-less resumes stay
+    // O(N) in file reads rather than O(N^2).
     const parsedV1StashCache = new Map<string, V1SkippedStash | 'torn' | null>()
     const registerV1SkippedStash = (parentName: string, stashName: string, stashSize: number, parsed?: V1SkippedStash): void => {
       const list = v1SkippedStashesByParent.get(parentName)
@@ -4465,6 +4784,7 @@ export class Writer {
         else v1SkippedStashesByParent.delete(parentName)
       }
       parsedV1StashCache.set(stashName, null)
+      indexedV1StashSig.delete(stashName)
     }
     const readV1SkipStashCached = async (stashName: string, expectedParent?: string): Promise<V1SkippedStash | 'torn' | null> => {
       const cached = parsedV1StashCache.get(stashName)
@@ -4497,71 +4817,96 @@ export class Writer {
     let legacyV1SkippedLoaded = false
     let legacyV1SkippedTorn = false
     const legacyV1SkippedByParent = new Map<string, { size: number; fnv1a: string }[]>()
+    const indexedLegacyGMarkSig = new Map<string, string>()
+    const indexLegacyGMark = async (
+      markName: string,
+      ofName: string,
+      markSize: number,
+      markMtime: number | undefined,
+      liveSize: number,
+    ): Promise<void> => {
+      if (liveSize <= 0) return
+      const sig = `${markSize}\0${markMtime ?? ''}\0${liveSize}`
+      if (indexedLegacyGMarkSig.get(markName) === sig) return
+      try {
+        const rawMark = await this.io.readFile(joinPath(dir, markName))
+        if (!markStands(rawMark, liveSize)) {
+          indexedLegacyGMarkSig.set(markName, sig)
+          return
+        }
+        const parsedMark = journalOf(rawMark) as
+          | {
+              backup?: unknown
+              v1SkippedBackup?: unknown
+              stagedFor?: unknown
+              stagedForSize?: unknown
+              backupForSize?: unknown
+              backupForFnv1a?: unknown
+            }
+          | 'torn'
+          | undefined
+        if (parsedMark === 'torn') {
+          legacyV1SkippedTorn = true
+          return
+        }
+        indexedLegacyGMarkSig.set(markName, sig)
+        if (
+          parsedMark !== undefined &&
+          parsedMark.backup === true &&
+          parsedMark.v1SkippedBackup === true &&
+          typeof parsedMark.stagedFor === 'string' &&
+          parsedMark.stagedFor !== '' &&
+          typeof parsedMark.stagedForSize === 'number' &&
+          parsedMark.backupForSize === parsedMark.stagedForSize &&
+          typeof parsedMark.backupForFnv1a === 'string' &&
+          parsedMark.backupForFnv1a !== ''
+        ) {
+          const pName = baseOf(parsedMark.stagedFor)
+          const list = legacyV1SkippedByParent.get(pName)
+          const entry = { size: parsedMark.stagedForSize, fnv1a: parsedMark.backupForFnv1a }
+          if (list) {
+            if (!list.some(e => e.size === entry.size && e.fnv1a === entry.fnv1a)) list.push(entry)
+          } else {
+            legacyV1SkippedByParent.set(pName, [entry])
+          }
+        }
+      } catch (err) {
+        if (isNotFoundError(err)) {
+          indexedLegacyGMarkSig.delete(markName)
+          return
+        }
+        legacyV1SkippedTorn = true
+      }
+    }
     const ensureLegacyV1SkippedIndex = async (): Promise<void> => {
       if (legacyV1SkippedLoaded) return
       legacyV1SkippedLoaded = true
-      for (const { markName, ofName } of legacyGMarks) {
-        const liveSize = listed.get(ofName) ?? 0
-        if (liveSize <= 0) continue
-        try {
-          const rawMark = await this.io.readFile(joinPath(dir, markName))
-          if (!markStands(rawMark, liveSize)) continue
-          const parsedMark = journalOf(rawMark) as
-            | {
-                backup?: unknown
-                v1SkippedBackup?: unknown
-                stagedFor?: unknown
-                stagedForSize?: unknown
-                backupForSize?: unknown
-                backupForFnv1a?: unknown
-              }
-            | 'torn'
-            | undefined
-          if (parsedMark === 'torn') {
-            legacyV1SkippedTorn = true
-            return
-          }
-          if (
-            parsedMark !== undefined &&
-            parsedMark.backup === true &&
-            parsedMark.v1SkippedBackup === true &&
-            typeof parsedMark.stagedFor === 'string' &&
-            parsedMark.stagedFor !== '' &&
-            typeof parsedMark.stagedForSize === 'number' &&
-            parsedMark.backupForSize === parsedMark.stagedForSize &&
-            typeof parsedMark.backupForFnv1a === 'string' &&
-            parsedMark.backupForFnv1a !== ''
-          ) {
-            const pName = baseOf(parsedMark.stagedFor)
-            const list = legacyV1SkippedByParent.get(pName)
-            const entry = { size: parsedMark.stagedForSize, fnv1a: parsedMark.backupForFnv1a }
-            if (list) list.push(entry)
-            else legacyV1SkippedByParent.set(pName, [entry])
-          }
-        } catch (err) {
-          if (!isNotFoundError(err)) {
-            legacyV1SkippedTorn = true
-            return
-          }
-        }
+      for (const { markName, ofName, size, mtimeMs } of legacyGMarks) {
+        await indexLegacyGMark(markName, ofName, size, mtimeMs, listed.get(ofName) ?? 0)
+        if (legacyV1SkippedTorn) return
       }
     }
     const v1SkippedRunIndex: V1SkippedRunIndex = {
       getStashesForParent: async (parentName: string, parentSize: number, parentDigest: string) => {
         if (parentSize <= 0) return { hasBackup: false, v1WrittenParts: [] }
         let hasBackup = false
+        let hasV1SkipMatch = false
         let v1Fates: string | undefined
         let v1Files: string[] | undefined
         const writtenByIdx = new Map<number, V1WrittenPartRef>()
+        const recordMatchedStash = (stash: V1SkippedStash): void => {
+          hasBackup = true
+          hasV1SkipMatch = true
+          if (v1Fates === undefined && stash.v1Fates !== undefined) v1Fates = stash.v1Fates
+          if (v1Files === undefined && stash.v1Files !== undefined) v1Files = stash.v1Files
+          for (const wp of stash.v1WrittenParts ?? []) writtenByIdx.set(wp.index, wp)
+        }
         for (const entry of v1SkippedStashesByParent.get(parentName) ?? []) {
           const stash = await readV1SkipStashCached(entry.name, parentName)
           if (stash === 'torn') return { hasBackup: true, v1WrittenParts: [] }
           if (stash === null) continue
           if (stash.parent === parentName && stash.parentSize === parentSize && stash.parentFnv1a === parentDigest) {
-            hasBackup = true
-            if (v1Fates === undefined && stash.v1Fates !== undefined) v1Fates = stash.v1Fates
-            if (v1Files === undefined && stash.v1Files !== undefined) v1Files = stash.v1Files
-            for (const wp of stash.v1WrittenParts ?? []) writtenByIdx.set(wp.index, wp)
+            recordMatchedStash(stash)
           }
         }
         if (!hasBackup && legacyGMarks.length > 0) {
@@ -4570,6 +4915,63 @@ export class Writer {
           const legacyMatches = legacyV1SkippedByParent.get(parentName) ?? []
           if (legacyMatches.some(m => m.size === parentSize && m.fnv1a === parentDigest)) {
             hasBackup = true
+          }
+        }
+        // Revalidate negative lookups (and legacy-only matches, which may have
+        // been migrated into a `v1skip-*` stash carrying `v1WrittenParts` since
+        // our initial listing) under the held parent lease. Unchanged
+        // already-indexed guards require zero extra file reads, preserving O(N)
+        // guard read scaling.
+        if (!hasV1SkipMatch) {
+          try {
+            const liveEntries = await this.io.listDir(dir)
+            const liveSizesNow = new Map<string, number>()
+            const liveParentStashes: { name: string; size: number; mtimeMs?: number }[] = []
+            const liveGMarks: { markName: string; ofName: string; size: number; mtimeMs?: number }[] = []
+            for (const entry of liveEntries) {
+              if (entry.kind !== undefined && entry.kind !== 'file') continue
+              if (entry.size <= 0) continue
+              if (v1SkipStashOf(entry.name) === parentName) {
+                liveParentStashes.push({ name: entry.name, size: entry.size, mtimeMs: entry.mtimeMs })
+              } else if (!hasBackup && kindOf(entry.name) !== null) {
+                liveSizesNow.set(entry.name, entry.size)
+              } else if (!hasBackup) {
+                const of = recordOf(entry.name)
+                const by = of !== null ? doneMarkerOf(entry.name, of) : null
+                if (of !== null && by !== null && by.endsWith('g')) {
+                  liveGMarks.push({ markName: entry.name, ofName: of, size: entry.size, mtimeMs: entry.mtimeMs })
+                }
+              }
+            }
+            for (const entry of liveParentStashes) {
+              const sig = `${entry.size}\0${entry.mtimeMs ?? ''}`
+              const alreadyIndexed =
+                indexedV1StashSig.get(entry.name) === sig &&
+                parsedV1StashCache.has(entry.name) &&
+                parsedV1StashCache.get(entry.name) !== null
+              if (alreadyIndexed) continue
+              indexedV1StashSig.set(entry.name, sig)
+              registerV1SkippedStash(parentName, entry.name, entry.size)
+              const stash = await readV1SkipStashCached(entry.name, parentName)
+              if (stash === 'torn') return { hasBackup: true, v1WrittenParts: [] }
+              if (stash !== null && stash.parent === parentName && stash.parentSize === parentSize && stash.parentFnv1a === parentDigest) {
+                recordMatchedStash(stash)
+              }
+            }
+            if (!hasBackup) {
+              for (const gm of liveGMarks) {
+                const liveSize = liveSizesNow.get(gm.ofName) ?? 0
+                if (liveSize <= 0 || gm.ofName === parentName) continue
+                await indexLegacyGMark(gm.markName, gm.ofName, gm.size, gm.mtimeMs, liveSize)
+                if (legacyV1SkippedTorn) return { hasBackup: true, v1WrittenParts: [] }
+              }
+              const legacyMatches = legacyV1SkippedByParent.get(parentName) ?? []
+              if (legacyMatches.some(m => m.size === parentSize && m.fnv1a === parentDigest)) {
+                hasBackup = true
+              }
+            }
+          } catch {
+            return { hasBackup: true, v1WrittenParts: [] }
           }
         }
         return {
@@ -4611,7 +5013,16 @@ export class Writer {
           v1SkippedStashesByParent.delete(pName)
           continue
         }
-        for (const stashEntry of [...stashList]) {
+        const orderedStashes = [...stashList]
+        if (orderedStashes.length > 1) {
+          const stampedRank = new Map<string, number>()
+          for (const entry of orderedStashes) {
+            const parsed = await readV1SkipStashCached(entry.name, pName)
+            stampedRank.set(entry.name, parsed !== null && parsed !== 'torn' && parsed.promotedName !== undefined ? 1 : 0)
+          }
+          orderedStashes.sort((a, b) => (stampedRank.get(a.name) ?? 0) - (stampedRank.get(b.name) ?? 0))
+        }
+        for (const stashEntry of orderedStashes) {
           const stashPath = joinPath(dir, stashEntry.name)
           const removeFromMap = (): void => {
             evictV1SkippedStash(pName, stashEntry.name)
@@ -4731,64 +5142,247 @@ export class Writer {
               continue
             }
             // Parent was emptied or replaced without certifying `parentFnv1a`:
-            // promote the stashed rows idempotently into `deliverName` (or a
-            // deterministic fallback suffix on basename collision, outside
-            // `0.1.3`'s reach until now) and truncate the stash.
-            const candidates = v1SkipDeliverCandidates(freshStash.deliverName)
+            // 1. If this unstamped stash was superseded by a newer immutable
+            //    stamped sibling stash (`promotedName !== undefined`), drop
+            //    this older copy without touching the stamped sibling.
+            // 2. If a matching legacy `g`-marked `v1SkippedBackup` spill is
+            //    still live or already delivered (e.g. crash between staging a
+            //    migrated stash and retiring the legacy spill), deduplicate
+            //    against it instead of creating a second delivery.
+            // 3. Otherwise promote idempotently via a NEW immutable stamped
+            //    stash (never rewriting the sole data-bearing stash in place)
+            //    so a colliding digest-less 0.1.3 mark never discards a
+            //    never-published stash while a post-promotion 0.1.3 mark is
+            //    still honored on crash recovery.
+            let supersededByStampedSibling = false
+            let stampedSiblingLeased = false
+            let unstampedSiblingLive = false
             let alreadyLive = false
             let alreadyDelivered = false
-            let promotedName = freshStash.deliverName
+            let promotedName = freshStash.promotedName ?? freshStash.deliverName
             let firstReusableName: string | undefined
             let candidateTorn = false
-            for (const candName of candidates) {
-              const candPath = joinPath(dir, candName)
-              const candLiveSize = freshEntries.find(e => (e.kind === undefined || e.kind === 'file') && e.name === candName)?.size ?? 0
-              let candReusable = candLiveSize === 0
-              let candReadChanged = false
-              if (candLiveSize > 0 && candLiveSize === freshStash.partSize) {
-                const dRaw = await this.io.readFile(candPath)
-                if (dRaw !== '' && utf8Length(dRaw) === freshStash.partSize && fnv1a(dRaw) === freshStash.partFnv1a) {
-                  alreadyLive = true
-                  promotedName = candName
+            const freshLiveSizes = new Map<string, number>()
+            for (const e of freshEntries) {
+              if ((e.kind === undefined || e.kind === 'file') && e.size > 0 && kindOf(e.name) !== null) {
+                freshLiveSizes.set(e.name, e.size)
+              }
+            }
+            for (const e of freshEntries) {
+              if (e.kind !== undefined && e.kind !== 'file') continue
+              if (e.size <= 0 || e.name === stashEntry.name) continue
+              if (v1SkipStashOf(e.name) === pName) {
+                try {
+                  const sibRaw = await this.io.readFile(joinPath(dir, e.name))
+                  const sibParsed = parseV1SkipStash(sibRaw)
+                  if (freshStash.promotedName === undefined) {
+                    if (sibParsed === 'torn') {
+                      // A peer may currently be writing a stamped copy non-atomically
+                      // under its own lease: defer rather than racing to stage a second copy.
+                      const sibLease = (await this.io.storeGet(`lease:${dest}/${e.name}`)) as
+                        | { by?: string; holder?: string; until?: number }
+                        | undefined
+                      const sibForeignLeased = Boolean(
+                        sibLease &&
+                          typeof sibLease.until === 'number' &&
+                          sibLease.until > this.io.now() &&
+                          (sibLease.by !== me || (typeof sibLease.holder === 'string' && sibLease.holder !== '' && sibLease.holder !== this.mark)),
+                      )
+                      if (sibForeignLeased) {
+                        stampedSiblingLeased = true
+                        break
+                      }
+                    } else if (
+                      sibParsed !== undefined &&
+                      sibParsed.parent === pName &&
+                      sibParsed.parentSize === freshStash.parentSize &&
+                      sibParsed.parentFnv1a === freshStash.parentFnv1a &&
+                      sibParsed.partSize === freshStash.partSize &&
+                      sibParsed.partFnv1a === freshStash.partFnv1a &&
+                      sibParsed.promotedName !== undefined
+                    ) {
+                      const sibLease = (await this.io.storeGet(`lease:${dest}/${e.name}`)) as
+                        | { by?: string; holder?: string; until?: number }
+                        | undefined
+                      const sibForeignLeased = Boolean(
+                        sibLease &&
+                          typeof sibLease.until === 'number' &&
+                          sibLease.until > this.io.now() &&
+                          (sibLease.by !== me || (typeof sibLease.holder === 'string' && sibLease.holder !== '' && sibLease.holder !== this.mark)),
+                      )
+                      if (sibForeignLeased) {
+                        stampedSiblingLeased = true
+                      } else {
+                        supersededByStampedSibling = true
+                      }
+                      break
+                    }
+                  } else if (
+                    sibParsed !== undefined &&
+                    sibParsed !== 'torn' &&
+                    sibParsed.parent === pName &&
+                    sibParsed.parentSize === freshStash.parentSize &&
+                    sibParsed.parentFnv1a === freshStash.parentFnv1a &&
+                    sibParsed.partSize === freshStash.partSize &&
+                    sibParsed.partFnv1a === freshStash.partFnv1a &&
+                    sibParsed.promotedName === undefined
+                  ) {
+                    // Defer stamped promotion while a matching unstamped predecessor
+                    // still lives so the predecessor settles via supersededByStampedSibling
+                    // before this stamped copy promotes and truncates itself.
+                    unstampedSiblingLive = true
+                    break
+                  }
+                } catch {
+                  // Fail closed: if a sibling stash or its lease could not be read,
+                  // defer this stash rather than dropping it or double-promoting.
+                  if (freshStash.promotedName === undefined) stampedSiblingLeased = true
+                  else unstampedSiblingLive = true
                   break
                 }
-                candReusable = false
-                candReadChanged = true
+                continue
               }
-              if (candReadChanged) {
-                freshEntries = await this.io.listDir(dir)
-                freshCompanions = groupCompanions(freshEntries)
-              }
-              const dSource = { ...sourceFor(dir, candName, freshStash.partSize, c), live: false }
-              const dDone = await this.doneMarksAll(dSource, freshCompanions.get(candName) ?? [])
-              if (dDone.torn) {
-                candidateTorn = true
-                break
-              }
-              const dNonSentinels = dDone.records.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0)
-              if (Writer.matchesDoneMarks(dNonSentinels, freshStash.partFnv1a)) {
-                alreadyDelivered = true
-                promotedName = candName
-                break
-              }
-              if (dNonSentinels.length > 0) {
-                candReusable = false
-              } else if (candReusable && firstReusableName === undefined) {
-                const rawV1 = await this.io.storeGet(dSource.recordKey)
-                const rawV2 = await this.io.storeGet(dSource.v2RecordKey)
-                if ((rawV1 !== undefined && rawV1 !== null) || !isClearedSlot(rawV2)) {
-                  candReusable = false
-                } else {
-                  for (const rf of [...dSource.recordFiles, ...dSource.v2RecordFiles]) {
-                    if (this.io.exists !== undefined && !(await this.io.exists(rf))) continue
-                    const rfText = await this.io.readFile(rf).catch(err => (isNotFoundError(err) ? '' : 'ERR'))
-                    if (rfText !== '') {
-                      candReusable = false
+              const of = recordOf(e.name)
+              const by = of !== null ? doneMarkerOf(e.name, of) : null
+              if (of === null || by === null || !by.endsWith('g') || of === pName) continue
+              const ofLiveSize = freshLiveSizes.get(of) ?? 0
+              if (ofLiveSize > 0 && ofLiveSize !== freshStash.partSize) continue
+              try {
+                const rawLegMark = await this.io.readFile(joinPath(dir, e.name))
+                if (rawLegMark === '') continue
+                const parsedLegMark = journalOf(rawLegMark) as
+                  | {
+                      backup?: unknown
+                      v1SkippedBackup?: unknown
+                      stagedFor?: unknown
+                      stagedForSize?: unknown
+                      backupForSize?: unknown
+                      backupForFnv1a?: unknown
+                      backupFnv1a?: unknown
+                    }
+                  | 'torn'
+                  | undefined
+                if (parsedLegMark === 'torn' || parsedLegMark === undefined) continue
+                if (
+                  parsedLegMark.backup === true &&
+                  parsedLegMark.v1SkippedBackup === true &&
+                  typeof parsedLegMark.stagedFor === 'string' &&
+                  baseOf(parsedLegMark.stagedFor) === pName &&
+                  parsedLegMark.stagedForSize === freshStash.parentSize &&
+                  parsedLegMark.backupForSize === freshStash.parentSize &&
+                  parsedLegMark.backupForFnv1a === freshStash.parentFnv1a &&
+                  parsedLegMark.backupFnv1a === freshStash.partFnv1a
+                ) {
+                  if (ofLiveSize === freshStash.partSize && markStands(rawLegMark, ofLiveSize)) {
+                    const legRaw = await this.io.readFile(joinPath(dir, of))
+                    if (legRaw !== '' && utf8Length(legRaw) === freshStash.partSize && fnv1a(legRaw) === freshStash.partFnv1a) {
+                      alreadyLive = true
+                      promotedName = of
+                      break
+                    }
+                  } else if (ofLiveSize === 0) {
+                    const legDone = await this.doneMarksAll(
+                      { ...sourceFor(dir, of, freshStash.partSize, c), live: false },
+                      freshCompanions.get(of) ?? [],
+                    )
+                    if (legDone.torn) {
+                      candidateTorn = true
+                      break
+                    }
+                    const legNonSentinels = legDone.records.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0)
+                    if (Writer.matchesDoneMarks(legNonSentinels, freshStash.partFnv1a)) {
+                      alreadyDelivered = true
+                      promotedName = of
                       break
                     }
                   }
                 }
-                if (candReusable) firstReusableName = candName
+              } catch {
+                // Ignore unrelated or transiently unreadable g-marks during deduplication.
+              }
+            }
+            if (stampedSiblingLeased || unstampedSiblingLive) {
+              noteSkippedStash(stashEntry.name, freshStash.partKind !== 'rejected')
+              continue
+            }
+            if (supersededByStampedSibling) {
+              if (!(await confirmOwnStashLease())) {
+                noteSkippedStash(stashEntry.name, freshStash.partKind !== 'rejected')
+                continue
+              }
+              await this.io.writeFile(stashPath, '')
+              removeFromMap()
+              continue
+            }
+            if (candidateTorn) {
+              noteSkippedStash(stashEntry.name, freshStash.partKind !== 'rejected')
+              continue
+            }
+            const baseCandidates = v1SkipDeliverCandidates(freshStash.deliverName)
+            const candidates =
+              freshStash.promotedName !== undefined && !baseCandidates.includes(freshStash.promotedName)
+                ? [freshStash.promotedName, ...baseCandidates]
+                : baseCandidates
+            if (!alreadyLive && !alreadyDelivered) {
+              for (const candName of candidates) {
+                const candPath = joinPath(dir, candName)
+                const candLiveSize = freshEntries.find(e => (e.kind === undefined || e.kind === 'file') && e.name === candName)?.size ?? 0
+                let candReusable = candLiveSize === 0
+                let candReadChanged = false
+                if (candLiveSize > 0 && candLiveSize === freshStash.partSize) {
+                  const dRaw = await this.io.readFile(candPath)
+                  if (dRaw !== '' && utf8Length(dRaw) === freshStash.partSize && fnv1a(dRaw) === freshStash.partFnv1a) {
+                    alreadyLive = true
+                    promotedName = candName
+                    break
+                  }
+                  candReusable = false
+                  candReadChanged = true
+                }
+                if (candReadChanged) {
+                  freshEntries = await this.io.listDir(dir)
+                  freshCompanions = groupCompanions(freshEntries)
+                }
+                const dSource = { ...sourceFor(dir, candName, freshStash.partSize, c), live: false }
+                const dDone = await this.doneMarksAll(dSource, freshCompanions.get(candName) ?? [])
+                if (dDone.torn) {
+                  candidateTorn = true
+                  break
+                }
+                const dNonSentinels = dDone.records.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0)
+                const strictDelivered = Writer.matchingDoneMarks(dNonSentinels, freshStash.partFnv1a, true).length > 0
+                const digestlessDeliveredAfterPromotion =
+                  !strictDelivered &&
+                  freshStash.promotedName === candName &&
+                  dNonSentinels.some(
+                    rec =>
+                      (typeof rec.sourceFnv1a !== 'string' || rec.sourceFnv1a === '') &&
+                      (freshStash.promotedAt === undefined || typeof rec.retiredAt !== 'number' || rec.retiredAt >= freshStash.promotedAt),
+                  )
+                if (strictDelivered || digestlessDeliveredAfterPromotion) {
+                  alreadyDelivered = true
+                  promotedName = candName
+                  break
+                }
+                if (dNonSentinels.length > 0) {
+                  candReusable = false
+                } else if (candReusable && firstReusableName === undefined) {
+                  const rawV1 = await this.io.storeGet(dSource.recordKey)
+                  const rawV2 = await this.io.storeGet(dSource.v2RecordKey)
+                  if ((rawV1 !== undefined && rawV1 !== null) || !isClearedSlot(rawV2)) {
+                    candReusable = false
+                  } else {
+                    for (const rf of [...dSource.recordFiles, ...dSource.v2RecordFiles]) {
+                      if (this.io.exists !== undefined && !(await this.io.exists(rf))) continue
+                      const rfText = await this.io.readFile(rf).catch(err => (isNotFoundError(err) ? '' : 'ERR'))
+                      if (rfText !== '') {
+                        candReusable = false
+                        break
+                      }
+                    }
+                  }
+                  if (candReusable) firstReusableName = candName
+                }
               }
             }
             if (candidateTorn) {
@@ -4800,12 +5394,140 @@ export class Writer {
               continue
             }
             if (!alreadyLive && !alreadyDelivered) {
-              promotedName = firstReusableName ?? fileName(freshStash.partKind, this.io.now(), this.sessionId(), ++this.seq, this.mark)
+              const freshEntryNames = new Set(freshEntries.map(e => e.name))
+              if (firstReusableName !== undefined) {
+                promotedName = firstReusableName
+              } else {
+                promotedName = fileName(freshStash.partKind, this.io.now(), this.sessionId(), ++this.seq, this.mark)
+                while (freshEntryNames.has(promotedName) || freshCompanions.has(promotedName)) {
+                  promotedName = fileName(freshStash.partKind, this.io.now(), this.sessionId(), ++this.seq, this.mark)
+                }
+              }
               const targetPath = joinPath(dir, promotedName)
-              await this.io.writeFile(targetPath, freshStash.partText)
+              if (freshStash.promotedName !== promotedName) {
+                // Write a NEW immutable stash file stamped with `promotedName`
+                // and `promotedAt`, verify it on disk, retire the old unstamped
+                // stash FIRST, then publish `targetPath` and retire the new
+                // stash — never rewriting the sole data-bearing file in place.
+                let newStashId = `${this.mark}${++this.seq}`
+                let newStashName = `v1skip-${newStashId}-${pName}`
+                while (freshEntryNames.has(newStashName) || newStashName === stashEntry.name) {
+                  newStashId = `${this.mark}${++this.seq}`
+                  newStashName = `v1skip-${newStashId}-${pName}`
+                }
+                const newStashPath = v1SkipStashFile(dir, newStashId, pName)
+                const newStashLeaseKey = `lease:${dest}/${newStashName}`
+                let acquiredNewStashLease = false
+                const confirmOwnNewLease = async (): Promise<boolean> => {
+                  try {
+                    const cur = (await this.io.storeGet(newStashLeaseKey)) as { by?: string; holder?: string; until?: number } | undefined
+                    return Boolean(
+                      cur &&
+                        cur.by === me &&
+                        cur.holder === this.mark &&
+                        typeof cur.until === 'number' &&
+                        cur.until > this.io.now(),
+                    )
+                  } catch {
+                    return false
+                  }
+                }
+                const matchesStampedCopy = (parsed: V1SkippedStash | 'torn' | undefined): boolean =>
+                  parsed !== undefined &&
+                  parsed !== 'torn' &&
+                  parsed.parent === pName &&
+                  parsed.parentSize === freshStash.parentSize &&
+                  parsed.parentFnv1a === freshStash.parentFnv1a &&
+                  parsed.partSize === freshStash.partSize &&
+                  parsed.partFnv1a === freshStash.partFnv1a &&
+                  parsed.promotedName === promotedName
+                try {
+                  await this.io.storeSet(newStashLeaseKey, { by: me, holder: this.mark, until: this.io.now() + LEASE_MS })
+                  acquiredNewStashLease = true
+                  if (!(await confirmOwnStashLease())) {
+                    noteSkippedStash(stashEntry.name, freshStash.partKind !== 'rejected')
+                    continue
+                  }
+                  const stampedStash: V1SkippedStash = {
+                    ...freshStash,
+                    promotedName,
+                    promotedAt: this.io.now(),
+                  }
+                  const stampedText = formatV1SkipStash(stampedStash)
+                  try {
+                    await this.io.writeFile(newStashPath, stampedText)
+                  } catch (stampWriteErr) {
+                    try {
+                      if (
+                        (await confirmOwnNewLease()) &&
+                        (this.io.exists === undefined || (await this.io.exists(newStashPath)))
+                      ) {
+                        // Only clean up an incomplete/torn copy; never truncate a
+                        // valid stamped copy that another session could rely on.
+                        const maybeRaw = await this.io.readFile(newStashPath)
+                        if (maybeRaw !== '' && !matchesStampedCopy(parseV1SkipStash(maybeRaw)) && (await confirmOwnNewLease())) {
+                          await this.io.writeFile(newStashPath, '')
+                        }
+                      }
+                    } catch {
+                      // Best-effort cleanup of incomplete stamped copy; old stash stays untouched.
+                    }
+                    throw stampWriteErr
+                  }
+                  const readBackRaw = await this.io.readFile(newStashPath)
+                  const readBack = parseV1SkipStash(readBackRaw)
+                  if (!matchesStampedCopy(readBack)) {
+                    try {
+                      if (await confirmOwnNewLease()) {
+                        await this.io.writeFile(newStashPath, '')
+                      }
+                    } catch {
+                      // Best-effort cleanup of corrupt stamped copy; old stash stays untouched.
+                    }
+                    throw new Error(`failed to verify stamped stash ${newStashName}`)
+                  }
+                  // `newStashPath` is now a verified, durable, immutable stamped copy.
+                  // If either lease expired while staging, NEVER truncate `newStashPath`
+                  // (another session may already have retired `stashPath` via
+                  // `supersededByStampedSibling` or taken over `newStashPath`): leave
+                  // it intact so the next pass reconciles cleanly with zero loss.
+                  const ownOldLease = await confirmOwnStashLease()
+                  const ownNewLease = ownOldLease ? await confirmOwnNewLease() : false
+                  if (!ownOldLease || !ownNewLease) {
+                    noteSkippedStash(stashEntry.name, freshStash.partKind !== 'rejected')
+                    continue
+                  }
+                  await this.io.writeFile(stashPath, '')
+                  removeFromMap()
+                  registerV1SkippedStash(pName, newStashName, utf8Length(stampedText), stampedStash)
+                  if (!(await confirmOwnNewLease())) {
+                    noteSkippedStash(newStashName, freshStash.partKind !== 'rejected')
+                    continue
+                  }
+                  await this.io.writeFile(targetPath, freshStash.partText)
+                  if (await confirmOwnNewLease()) {
+                    await this.io.writeFile(newStashPath, '')
+                    evictV1SkippedStash(pName, newStashName)
+                  }
+                } finally {
+                  if (acquiredNewStashLease) {
+                    try {
+                      const curNew = (await this.io.storeGet(newStashLeaseKey)) as { by?: string; holder?: string } | undefined
+                      if (curNew?.by === me && curNew?.holder === this.mark) await this.io.storeDelete(newStashLeaseKey)
+                    } catch {
+                      // Best-effort release of stamped stash lease.
+                    }
+                  }
+                }
+              } else {
+                await this.io.writeFile(targetPath, freshStash.partText)
+                await this.io.writeFile(stashPath, '')
+                removeFromMap()
+              }
+            } else {
+              await this.io.writeFile(stashPath, '')
+              removeFromMap()
             }
-            await this.io.writeFile(stashPath, '')
-            removeFromMap()
             if (!alreadyDelivered) {
               const targetPath = joinPath(dir, promotedName)
               listed.set(promotedName, freshStash.partSize)
@@ -4953,6 +5675,7 @@ export class Writer {
         let guardSkipIndices: ReadonlySet<number> | undefined
         let guardSkipFnv1a: string | undefined
         let guardAccountedKeys: ReadonlySet<string> | undefined
+        let forceV2ForChildGuard = false
         if (found !== undefined && 'pending' in found) {
           // A replay sent rows of it, or was about to, and recorded no
           // outcome: its writer may yet (still at it, or unable to write its
@@ -5089,16 +5812,24 @@ export class Writer {
               continue
             }
             if (guard.action === 'go') {
-              if (found.childGuard === true) guardApprovedParent = found.stagedFor
-              else if (found.backup === true && found.replaces !== undefined) guardApprovedParent = found.replaces
+              if (found.childGuard === true) {
+                guardApprovedParent = found.stagedFor
+                forceV2ForChildGuard = true
+              } else if (found.backup === true && found.replaces !== undefined) {
+                guardApprovedParent = found.replaces
+              }
               if (guard.skipIndices !== undefined && guard.skipIndices.length > 0 && guard.skipFnv1a !== undefined && guard.skipFnv1a !== '') {
                 guardSkipIndices = new Set(guard.skipIndices)
                 guardSkipFnv1a = guard.skipFnv1a
               }
               if (guard.accountedKeys !== undefined && guard.accountedKeys.size > 0) guardAccountedKeys = guard.accountedKeys
             } else if (forceCanBreakWait) {
-              if (found.childGuard === true) guardApprovedParent = found.stagedFor
-              else if (found.backup === true && found.replaces !== undefined) guardApprovedParent = found.replaces
+              if (found.childGuard === true) {
+                guardApprovedParent = found.stagedFor
+                forceV2ForChildGuard = true
+              } else if (found.backup === true && found.replaces !== undefined) {
+                guardApprovedParent = found.replaces
+              }
             }
             if (stagedGuardClearable) {
               allowStagedFor = found.stagedFor
@@ -5341,7 +6072,19 @@ export class Writer {
                     parsed,
                     kindOf(name) ?? 'retry',
                     effUnwrittenV1,
+                    c,
                     registerV1SkippedStash,
+                    legacyName => {
+                      const legacyPath = joinPath(dir, legacyName)
+                      emptiedInRun.add(legacyName)
+                      listed.set(legacyName, 0)
+                      there.delete(legacyPath)
+                      pendingLiveFiles.delete(legacyName)
+                      parentIndex.delete(legacyName)
+                      this.deleteHeldPath(legacyPath)
+                      this.currentScanHeld.delete(legacyPath)
+                    },
+                    evictV1SkippedStash,
                   )
                   if (stageErr !== null) {
                     keepParentLease = true
@@ -5498,7 +6241,7 @@ export class Writer {
                 allowStagedFor,
                 guardSkipIndices,
                 liveDigest,
-                forceV2ForProtectedV1,
+                forceV2ForProtectedV1 || forceV2ForChildGuard,
                 evictV1SkippedStash,
               )
               if (fileResult === 'skipped') {
@@ -5760,6 +6503,7 @@ export class Writer {
                     }
                     liveParents.add(parsedStash.parent)
                     for (const cand of v1SkipDeliverCandidates(parsedStash.deliverName)) liveParents.add(cand)
+                    if (parsedStash.promotedName !== undefined) liveParents.add(parsedStash.promotedName)
                   }
                 } catch {
                   liveParentsIncomplete = true
@@ -5939,7 +6683,11 @@ export class Writer {
                 if (rawStash !== '') {
                   const parsedStash = parseV1SkipStash(rawStash)
                   if (parsedStash === 'torn' || parsedStash === undefined) return false
-                  if (parsedStash.parent === parentName || v1SkipDeliverCandidates(parsedStash.deliverName).includes(parentName)) {
+                  if (
+                    parsedStash.parent === parentName ||
+                    parsedStash.promotedName === parentName ||
+                    v1SkipDeliverCandidates(parsedStash.deliverName).includes(parentName)
+                  ) {
                     return false
                   }
                 }
@@ -7606,6 +8354,10 @@ export class Writer {
     if (foundSkippedRowKeys.length > 0) {
       rewrite.skippedRowKeys = normalizeSkippedRowKeys([...(rewrite.skippedRowKeys ?? []), ...foundSkippedRowKeys])
     }
+    const foundLandedRowKeys = normalizeSkippedRowKeys(found.journal.landedRowKeys)
+    if (foundLandedRowKeys.length > 0) {
+      rewrite.landedRowKeys = normalizeSkippedRowKeys([...(rewrite.landedRowKeys ?? []), ...foundLandedRowKeys])
+    }
     if (found.journal.emitRetiredAccountedKeys === true) rewrite.emitRetiredAccountedKeys = true
     const foundDeliverables = normalizeStagedRefs(found.journal.deliverableRefs)
     if (foundDeliverables.length > 0 || rewrite.deliverableRefs !== undefined) {
@@ -7829,6 +8581,7 @@ export class Writer {
     }
     const stampedIds: boolean | undefined = journal.stampedIds === true ? true : journal.stampedIds === false ? false : undefined
     const skippedRowKeys = normalizeSkippedRowKeys(journal.skippedRowKeys)
+    const landedRowKeys = normalizeSkippedRowKeys(journal.landedRowKeys)
     const useV2 =
       found.v2 === true ||
       (Array.isArray(journal.uncertainLines) && journal.uncertainLines.length > 0) ||
@@ -7838,6 +8591,7 @@ export class Writer {
       (stagedFiles !== undefined && stagedFiles.length > 0) ||
       (backupFiles !== undefined && backupFiles.length > 0) ||
       skippedRowKeys.length > 0 ||
+      landedRowKeys.length > 0 ||
       supersedesV1 !== undefined
     const rewrite: Rewrite = {
       ...outcome,
@@ -7858,6 +8612,7 @@ export class Writer {
       ...(supersedesV1 ? { supersedesV1 } : {}),
       ...(savedAccountedKeys ? { accountedRowKeys: savedAccountedKeys } : {}),
       ...(skippedRowKeys.length > 0 ? { skippedRowKeys } : {}),
+      ...(landedRowKeys.length > 0 ? { landedRowKeys } : {}),
       ...(journal.emitRetiredAccountedKeys === true || (savedAccountedKeys && !pendingReconcile && !(reconciledFiles && reconciledFiles.length > 0))
         ? { emitRetiredAccountedKeys: true }
         : {}),
@@ -8160,6 +8915,7 @@ export class Writer {
             sameStaged(foundDeliverables, rewrite.useV2 ? (rewrite.deliverableRefs ?? []) : []) &&
             sameBackups(foundBackups, rewrite.backupFiles ?? []) &&
             sameStringList(normalizeSkippedRowKeys(found.journal.skippedRowKeys), rewrite.skippedRowKeys) &&
+            sameStringList(normalizeSkippedRowKeys(found.journal.landedRowKeys), rewrite.landedRowKeys) &&
             coversAllAttempts(found.journal, rewrite.guardAttempts))
       }
     } else if ((await this.io.readFile(path)) === '') {
@@ -8680,7 +9436,8 @@ export class Writer {
       getStagedRefs().length > 0 ||
       getBackupRefs().length > 0 ||
       (rewrite.guardAttempts?.length ?? 0) > 0 ||
-      (rewrite.skippedRowKeys?.length ?? 0) > 0
+      (rewrite.skippedRowKeys?.length ?? 0) > 0 ||
+      (rewrite.landedRowKeys?.length ?? 0) > 0
     ) {
       rewrite.useV2 = true
     }
@@ -8708,6 +9465,7 @@ export class Writer {
       sameStaged(normalizeStagedRefs(journal.deliverableRefs), rewrite.useV2 ? (rewrite.deliverableRefs ?? []) : []) &&
       sameBackups(normalizeBackups(journal.backupFiles), getBackupRefs()) &&
       sameStringList(normalizeSkippedRowKeys(journal.skippedRowKeys), rewrite.skippedRowKeys) &&
+      sameStringList(normalizeSkippedRowKeys(journal.landedRowKeys), rewrite.landedRowKeys) &&
       coversAllAttempts(journal, rewrite.guardAttempts) &&
       seqOf(journal) <= rewrite.seq
     const isOwnedOrTracked = (name: string): boolean => {
@@ -8931,6 +9689,7 @@ export class Writer {
         ...(rewrite.guardAttempts && rewrite.guardAttempts.length > 0 ? { attempts: rewrite.guardAttempts } : {}),
         ...(needsAccountedKeys ? { accountedKeys: [...rewrite.accountedRowKeys!] } : {}),
         ...(rewrite.skippedRowKeys !== undefined && rewrite.skippedRowKeys.length > 0 ? { skippedRowKeys: rewrite.skippedRowKeys } : {}),
+        ...(rewrite.landedRowKeys !== undefined && rewrite.landedRowKeys.length > 0 ? { landedRowKeys: rewrite.landedRowKeys } : {}),
         ...(rewrite.emitRetiredAccountedKeys === true ? { emitRetiredAccountedKeys: true } : {}),
         ...(rewrite.supersedesV1 !== undefined ? { supersedesV1: rewrite.supersedesV1 } : {}),
         ...(rewrite.stampedIds !== undefined ? { stampedIds: rewrite.stampedIds } : {}),
@@ -9208,8 +9967,9 @@ export class Writer {
           const enrichedLiveSibs: StagedFile[] = []
           const coveredUnreadable: string[] = []
           for (const sRef of liveSibs) {
-            if (sRef.rowKeys !== undefined && sRef.rowKeys.length > 0 && sRef.unreadableLines === undefined) {
+            if (sRef.rowKeys !== undefined && sRef.rowKeys.length > 0 && sRef.unreadableLines !== undefined) {
               for (const k of sRef.rowKeys) coveredKeys.add(k)
+              for (const u of sRef.unreadableLines) coveredUnreadable.push(u)
               enrichedLiveSibs.push(sRef)
               continue
             }
@@ -9233,22 +9993,121 @@ export class Writer {
                 }
               }
               for (const u of sParsed.unreadable) coveredUnreadable.push(u)
-              enrichedLiveSibs.push(
-                extractedKeys.length > 0 && (sRef.rowKeys === undefined || sRef.rowKeys.length === 0)
-                  ? { ...sRef, rowKeys: [...new Set(extractedKeys)] }
-                  : sRef,
-              )
+              const nextRowKeys =
+                sRef.rowKeys !== undefined && sRef.rowKeys.length > 0
+                  ? sRef.rowKeys
+                  : extractedKeys.length > 0
+                    ? [...new Set(extractedKeys)]
+                    : undefined
+              const nextUnreadable =
+                sRef.unreadableLines !== undefined && sRef.unreadableLines.length > 0
+                  ? sRef.unreadableLines
+                  : sParsed.unreadable.length > 0
+                    ? [...sParsed.unreadable]
+                    : undefined
+              const enrichedRef: StagedFile =
+                nextRowKeys !== sRef.rowKeys || nextUnreadable !== sRef.unreadableLines
+                  ? {
+                      ...sRef,
+                      ...(nextRowKeys !== undefined ? { rowKeys: nextRowKeys } : {}),
+                      ...(nextUnreadable !== undefined ? { unreadableLines: nextUnreadable } : {}),
+                    }
+                  : sRef
+              if (enrichedRef !== sRef) {
+                upsertDeliverableRef(enrichedRef)
+                recorded = false
+              }
+              enrichedLiveSibs.push(enrichedRef)
             } catch {
               rewrite.waits = true
               return false
             }
           }
+          const delivMissingMeta = delivSibs.some(
+            sRef => sRef.rowKeys === undefined || sRef.rowKeys.length === 0 || sRef.unreadableLines === undefined,
+          )
+          let reconstructedDelivMeta: Map<string, { rowKeys: string[]; unreadableLines: string[] }> | undefined
+          if (delivMissingMeta) {
+            await ensureAccountedRowKeysFromParent()
+            const parsedSources: ParsedFile[] = []
+            const origRef = origChildRefByName.get(origName)
+            const origLiveSize = listedBeforeRecord.get(origName) ?? 0
+            if (
+              origRef !== undefined &&
+              origRef.size > 0 &&
+              origLiveSize === origRef.size &&
+              origLiveSize <= HOST_FILE_BYTES
+            ) {
+              try {
+                const origRaw = await this.io.readFile(joinPath(rewrite.dir, origName))
+                if (origRaw !== '' && utf8Length(origRaw) === origRef.size && (origRef.fnv1a === '' || fnv1a(origRaw) === origRef.fnv1a)) {
+                  const origParsed = parseFile(origRaw)
+                  if (origParsed.complete) parsedSources.push(origParsed)
+                }
+              } catch {
+                // Best-effort reconstruction from live original child.
+              }
+            }
+            if (parsedSources.length === 0) {
+              const matchingBks = (rewrite.backupFiles ?? []).filter(
+                b => b.replaces === origName && b.size > 0 && b.fnv1a !== '' && b.size <= HOST_FILE_BYTES,
+              )
+              if (matchingBks.length > 0) {
+                const bkParts: ParsedFile[] = []
+                let allOk = true
+                for (const b of matchingBks) {
+                  try {
+                    const bRaw = await this.io.readFile(joinPath(rewrite.dir, b.name))
+                    if (bRaw === '' || utf8Length(bRaw) !== b.size || fnv1a(bRaw) !== b.fnv1a) {
+                      allOk = false
+                      break
+                    }
+                    const bParsed = parseFile(bRaw)
+                    if (!bParsed.complete) {
+                      allOk = false
+                      break
+                    }
+                    bkParts.push(bParsed)
+                  } catch {
+                    allOk = false
+                    break
+                  }
+                }
+                if (allOk && bkParts.length > 0) parsedSources.push(...bkParts)
+              }
+            }
+            if (parsedSources.length > 0) {
+              reconstructedDelivMeta = reconstructSiblingPartMeta(
+                parsedSources,
+                origName,
+                rewrite.name,
+                rewrite.accountedRowKeys ?? new Set<string>(),
+              )
+            }
+          }
           for (const sRef of delivSibs) {
-            for (const k of sRef.rowKeys ?? []) {
+            const hasSavedKeys = sRef.rowKeys !== undefined && sRef.rowKeys.length > 0
+            const hasSavedUnreadable = sRef.unreadableLines !== undefined
+            const meta =
+              !hasSavedKeys || !hasSavedUnreadable ? reconstructedDelivMeta?.get(`${sRef.size}\0${sRef.fnv1a}`) : undefined
+            const rowKeys = hasSavedKeys ? sRef.rowKeys! : (meta?.rowKeys ?? [])
+            const unreadableLines = hasSavedUnreadable ? sRef.unreadableLines! : (meta?.unreadableLines ?? [])
+            for (const k of rowKeys) {
               coveredKeys.add(k)
               deliveredKeys.add(k)
             }
-            for (const u of sRef.unreadableLines ?? []) coveredUnreadable.push(u)
+            for (const u of unreadableLines) coveredUnreadable.push(u)
+            if (
+              meta !== undefined &&
+              ((!hasSavedKeys && meta.rowKeys.length > 0) || (!hasSavedUnreadable && meta.unreadableLines.length > 0))
+            ) {
+              upsertDeliverableRef({
+                ...sRef,
+                ...(rowKeys.length > 0 ? { rowKeys } : {}),
+                ...(unreadableLines.length > 0 ? { unreadableLines } : {}),
+              })
+              recorded = false
+            }
           }
           if (coveredKeys.size > 0) siblingCoveredKeysByOrig.set(origName, coveredKeys)
           if (deliveredKeys.size > 0) deliveredSiblingKeysByOrig.set(origName, deliveredKeys)
@@ -10007,7 +10866,49 @@ export class Writer {
                   .filter(n => !stagedSet.has(n) && !reconciledSet.has(n) && !ownPendingSet.has(n) && !ownReconciledSet.has(n)),
               )
               await clearTempMarks(safeToRelease)
-              if (!v1ShadowNeeded()) await clearChildGuardMarks(safeToRelease)
+              if (!v1ShadowNeeded() && rewrite.childGuardMarks !== undefined && rewrite.childGuardMarks.size > 0) {
+                const keepBackupGuards = new Set<string>()
+                for (const b of getBackupRefs()) {
+                  if (b.replaces !== '') keepBackupGuards.add(baseOf(b.replaces))
+                  if (b.replacesOrig !== undefined && b.replacesOrig !== '') keepBackupGuards.add(baseOf(b.replacesOrig))
+                }
+                try {
+                  const entriesNow = await this.io.listDir(rewrite.dir)
+                  const companionsNow = groupCompanions(entriesNow)
+                  const liveSizesNow = new Map<string, number>()
+                  const gMarkedNow = new Set<string>()
+                  for (const entry of entriesNow) {
+                    if (entry.kind !== undefined && entry.kind !== 'file') continue
+                    if (entry.size <= 0) continue
+                    if (kindOf(entry.name) !== null) {
+                      liveSizesNow.set(entry.name, entry.size)
+                    } else {
+                      const of = recordOf(entry.name)
+                      const by = of !== null ? doneMarkerOf(entry.name, of) : null
+                      if (of !== null && by !== null && by.endsWith('g')) gMarkedNow.add(of)
+                    }
+                  }
+                  for (const liveName of gMarkedNow) {
+                    const liveSize = liveSizesNow.get(liveName) ?? 0
+                    if (liveSize <= 0 || liveName === rewrite.name || liveSize > HOST_FILE_BYTES) continue
+                    const m = await this.marksDetailed(sourceFor(rewrite.dir, liveName, liveSize, c), companionsNow.get(liveName) ?? [])
+                    if (
+                      m.backup === true &&
+                      m.v1SkippedBackup !== true &&
+                      m.stagedFor === rewrite.name &&
+                      m.stagedForSize === rewrite.size &&
+                      m.replaces !== undefined &&
+                      m.replaces !== ''
+                    ) {
+                      keepBackupGuards.add(baseOf(m.replaces))
+                    }
+                  }
+                } catch {
+                  // Fail closed: keep all child guards if live backups cannot be inspected.
+                  for (const guardedPath of rewrite.childGuardMarks.keys()) keepBackupGuards.add(baseOf(guardedPath))
+                }
+                await clearChildGuardMarks(safeToRelease, keepBackupGuards)
+              }
             }
             this.deleteHeldPath(path)
             this.currentScanHeld.delete(path)
@@ -10575,8 +11476,20 @@ export class Writer {
       }
     }
     const done = finished || wroteDone
-    const cleanupBackups = async (dropAll: boolean): Promise<Set<string>> => {
+    const cleanupBackups = async (
+      dropAll: boolean,
+    ): Promise<{ remainingBackups: Set<string>; remainingBackupTargets: Set<string> }> => {
       const remainingBackups = new Set<string>()
+      const remainingBackupTargets = new Set<string>()
+      const recordRemainingBackup = (backupName: string, replaces?: string, replacesOrig?: string): void => {
+        remainingBackups.add(backupName)
+        if (replaces !== undefined && replaces !== '') remainingBackupTargets.add(baseOf(replaces))
+        if (replacesOrig !== undefined && replacesOrig !== '') remainingBackupTargets.add(baseOf(replacesOrig))
+      }
+      const keepAllChildGuards = (): void => {
+        if (rewrite.childGuardMarks === undefined) return
+        for (const guardedPath of rewrite.childGuardMarks.keys()) remainingBackupTargets.add(baseOf(guardedPath))
+      }
       const allLeftoversWritten = rewrite.files.every(f => f.text === null)
       const reconciledMatchesBackup = (replacesName: string, replacesSize?: number, replacesFnv1a?: string): boolean =>
         getReconciledRefs().some(
@@ -10772,18 +11685,24 @@ export class Writer {
           eligible = true
         }
         if (!eligible) {
-          remainingBackups.add(b.name)
+          recordRemainingBackup(b.name, b.replaces, b.replacesOrig)
           continue
         }
         const res = await safeTruncateStaged({ name: b.name, size: b.size, fnv1a: b.fnv1a }, 'g')
-        if (res === 'retry') remainingBackups.add(b.name)
+        if (res === 'retry') recordRemainingBackup(b.name, b.replaces, b.replacesOrig)
       }
       // On full v2/forced retirement, also best-effort empty any live
       // standalone backup files left behind by prior crashed attempts for this
       // exact parent/size (inspecting only `g`-suffixed guard marks, verifying
       // the replaced child is accounted for, and never modifying another
       // writer's mark file) so `0.1.3 force` cannot later resend superseded backups.
-      if (dropAll && (rewrite.useV2 || rewrite.force || getBackupRefs().length > 0)) {
+      // When `!dropAll` (e.g. `finished === true && wroteDone === false`) and
+      // `childGuardMarks` remain, still inspect live prior-attempt `gMarked`
+      // backups read-only so `clearChildGuardMarks` never unguards a child whose
+      // prior-attempt backup is still live.
+      const scanPriorBackupsForCleanup = dropAll && (rewrite.useV2 || rewrite.force || getBackupRefs().length > 0)
+      const scanPriorBackupsReadOnly = !scanPriorBackupsForCleanup && (rewrite.childGuardMarks?.size ?? 0) > 0
+      if (scanPriorBackupsForCleanup || scanPriorBackupsReadOnly) {
         const ownBackupNames = new Set(getBackupNames())
         try {
           const entries = (await getEntriesSnapshot()) ?? (await this.io.listDir(rewrite.dir))
@@ -10794,33 +11713,35 @@ export class Writer {
           const companionsMap = indexed.companions
           const liveFiles = indexed.liveFiles
           const gMarked = indexed.gMarked
-          for (const entry of entries) {
-            if (dropAll && rewrite.sourceFnv1a !== undefined && entry.size > 0 && v1SkipStashOf(entry.name) === rewrite.name) {
-              try {
-                const sLease = (await this.io.storeGet(`lease:${dest}/${entry.name}`)) as { by?: string; holder?: string; until?: number } | undefined
-                if (
-                  sLease &&
-                  typeof sLease.until === 'number' &&
-                  sLease.until > this.io.now() &&
-                  (sLease.by !== me || typeof sLease.holder !== 'string' || sLease.holder === '' || sLease.holder !== this.mark)
-                ) {
-                  continue
+          if (scanPriorBackupsForCleanup) {
+            for (const entry of entries) {
+              if (dropAll && rewrite.sourceFnv1a !== undefined && entry.size > 0 && v1SkipStashOf(entry.name) === rewrite.name) {
+                try {
+                  const sLease = (await this.io.storeGet(`lease:${dest}/${entry.name}`)) as { by?: string; holder?: string; until?: number } | undefined
+                  if (
+                    sLease &&
+                    typeof sLease.until === 'number' &&
+                    sLease.until > this.io.now() &&
+                    (sLease.by !== me || typeof sLease.holder !== 'string' || sLease.holder === '' || sLease.holder !== this.mark)
+                  ) {
+                    continue
+                  }
+                  const sPath = joinPath(rewrite.dir, entry.name)
+                  const rawStash = await this.io.readFile(sPath)
+                  const parsedStash = parseV1SkipStash(rawStash)
+                  if (
+                    parsedStash !== undefined &&
+                    parsedStash !== 'torn' &&
+                    parsedStash.parent === rewrite.name &&
+                    parsedStash.parentSize === rewrite.size &&
+                    parsedStash.parentFnv1a === rewrite.sourceFnv1a
+                  ) {
+                    await this.io.writeFile(sPath, '')
+                    onV1StashEmptied?.(rewrite.name, entry.name)
+                  }
+                } catch {
+                  // Best-effort cleanup of superseded v1skip stash.
                 }
-                const sPath = joinPath(rewrite.dir, entry.name)
-                const rawStash = await this.io.readFile(sPath)
-                const parsedStash = parseV1SkipStash(rawStash)
-                if (
-                  parsedStash !== undefined &&
-                  parsedStash !== 'torn' &&
-                  parsedStash.parent === rewrite.name &&
-                  parsedStash.parentSize === rewrite.size &&
-                  parsedStash.parentFnv1a === rewrite.sourceFnv1a
-                ) {
-                  await this.io.writeFile(sPath, '')
-                  onV1StashEmptied?.(rewrite.name, entry.name)
-                }
-              } catch {
-                // Best-effort cleanup of superseded v1skip stash.
               }
             }
           }
@@ -10829,7 +11750,16 @@ export class Writer {
             if (liveSize <= 0 || liveName === rewrite.name || ownBackupNames.has(liveName) || liveSize > HOST_FILE_BYTES) continue
             try {
               const m = await this.marksDetailed(sourceFor(rewrite.dir, liveName, liveSize, c), companionsMap.get(liveName) ?? [])
-              if (
+              const isPriorChildBackup =
+                m.backup === true &&
+                m.v1SkippedBackup !== true &&
+                m.stagedFor === rewrite.name &&
+                m.stagedForSize === rewrite.size
+              if (!scanPriorBackupsForCleanup) {
+                if (isPriorChildBackup) recordRemainingBackup(liveName, m.replaces)
+                continue
+              }
+              const eligiblePrior =
                 m.backup === true &&
                 m.stagedFor === rewrite.name &&
                 m.stagedForSize === rewrite.size &&
@@ -10842,7 +11772,7 @@ export class Writer {
                     rewrite.sourceFnv1a === m.backupForFnv1a &&
                     rewrite.size === m.backupForSize
                   : await isBackupReplacesAccounted(m.replaces, m.backupForSize, m.backupForFnv1a, entries, companionsMap, liveFiles))
-              ) {
+              if (eligiblePrior) {
                 const livePath = joinPath(rewrite.dir, liveName)
                 const lease = (await this.io.storeGet(`lease:${dest}/${liveName}`)) as { by?: string; holder?: string; until?: number } | undefined
                 if (
@@ -10851,6 +11781,7 @@ export class Writer {
                   lease.until > this.io.now() &&
                   (lease.by !== me || typeof lease.holder !== 'string' || lease.holder === '' || lease.holder !== this.mark)
                 ) {
+                  if (isPriorChildBackup) recordRemainingBackup(liveName, m.replaces)
                   continue
                 }
                 const cur = await this.io.readFile(livePath)
@@ -10869,18 +11800,24 @@ export class Writer {
                     } catch {
                       // Best-effort retired marker for emptied prior-attempt backup.
                     }
+                  } else if (isPriorChildBackup) {
+                    recordRemainingBackup(liveName, m.replaces)
                   }
                 }
+              } else if (isPriorChildBackup) {
+                recordRemainingBackup(liveName, m.replaces)
               }
             } catch {
-              // Best-effort cleanup of prior-attempt backup.
+              // Fail closed: keep child guards if a prior-attempt backup could not be inspected or emptied.
+              keepAllChildGuards()
             }
           }
         } catch {
-          // Best-effort scan.
+          // Fail closed: keep child guards if directory listing failed during backup cleanup.
+          keepAllChildGuards()
         }
       }
-      return remainingBackups
+      return { remainingBackups, remainingBackupTargets }
     }
     const cleanupReconciledAndStaged = async (
       releaseRepopulatedChildGuards: boolean,
@@ -11026,8 +11963,13 @@ export class Writer {
       if (rewrite.useV2) await this.unmark(rewrite)
       if (!clearedOppositeSlot) clearedOppositeSlot = await clearOppositeSlot()
       const { remainingStaged, unemptiedReconciled, keepReconciledGuards } = await cleanupReconciledAndStaged(wroteDone)
-      const remainingBackups = await cleanupBackups(wroteDone)
-      const keepChildGuards = new Set([...remainingStaged, ...unemptiedReconciled, ...keepReconciledGuards])
+      const { remainingBackups, remainingBackupTargets } = await cleanupBackups(wroteDone)
+      const keepChildGuards = new Set([
+        ...remainingStaged,
+        ...unemptiedReconciled,
+        ...keepReconciledGuards,
+        ...remainingBackupTargets,
+      ])
       if (wroteDone) {
         const promotedNames = new Set(getRewriteNames().filter(n => !remainingStaged.has(n)))
         await clearTempMarks(promotedNames)
@@ -11270,6 +12212,7 @@ export class Writer {
       ...(rewrite.guardAttempts && rewrite.guardAttempts.length > 0 ? { attempts: rewrite.guardAttempts } : {}),
       ...(retiredAccountedKeys.length > 0 ? { accountedKeys: retiredAccountedKeys } : {}),
       ...(rewrite.skippedRowKeys !== undefined && rewrite.skippedRowKeys.length > 0 ? { skippedRowKeys: rewrite.skippedRowKeys } : {}),
+      ...(rewrite.landedRowKeys !== undefined && rewrite.landedRowKeys.length > 0 ? { landedRowKeys: rewrite.landedRowKeys } : {}),
       ...(extraRetiredDeliverableRefs !== undefined && extraRetiredDeliverableRefs.length > 0
         ? { deliverableRefs: [...extraRetiredDeliverableRefs] }
         : {}),
@@ -11858,11 +12801,14 @@ export class Writer {
     parsed: ParsedFile,
     fileKind: DeadLetterKind,
     effUnwrittenV1: Partial<Journal>,
+    c: Config,
     onStaged?: (parent: string, stashName: string, stashSize: number, parsedStash: V1SkippedStash) => void,
+    onLegacyRetired?: (legacyName: string) => void,
+    onStagedRollback?: (parent: string, stashName: string) => void,
   ): Promise<string | null> {
     const parts = v1SkippedBackupParts(parsed, fileKind, effUnwrittenV1, parentName)
     if (parts.length === 0) return null
-    const stagedHere: string[] = []
+    const stagedHere: { name: string; path: string }[] = []
     try {
       const v1Fates = typeof effUnwrittenV1.fates === 'string' && effUnwrittenV1.fates !== '' ? effUnwrittenV1.fates : undefined
       const v1Files = Array.isArray(effUnwrittenV1.files)
@@ -11888,49 +12834,130 @@ export class Writer {
         v1WrittenParts.push({ index: idx, name: childName, size: childSize, fnv1a: fnv1a(rawChild) })
       }
       const entries = await this.io.listDir(dir)
+      const entryNames = new Set(entries.map(e => e.name))
+      const liveSizes = new Map<string, number>()
+      const gMarkFiles: { markName: string; ofName: string }[] = []
       const existingByKey = new Set<string>()
       for (const entry of entries) {
         if (entry.kind !== undefined && entry.kind !== 'file') continue
-        if (entry.size <= 0 || v1SkipStashOf(entry.name) !== parentName) continue
-        const rawStash = await this.io.readFile(joinPath(dir, entry.name))
-        const parsedStash = parseV1SkipStash(rawStash)
-        if (parsedStash === undefined || parsedStash === 'torn') continue
-        if (
-          parsedStash.parent === parentName &&
-          parsedStash.parentSize === parentSize &&
-          parsedStash.parentFnv1a === parentDigest
-        ) {
-          existingByKey.add(`${parsedStash.partSize}\0${parsedStash.partFnv1a}`)
-          onStaged?.(parentName, entry.name, entry.size, parsedStash)
+        if (entry.size <= 0) continue
+        if (v1SkipStashOf(entry.name) === parentName) {
+          const rawStash = await this.io.readFile(joinPath(dir, entry.name))
+          const parsedStash = parseV1SkipStash(rawStash)
+          if (parsedStash === undefined || parsedStash === 'torn') continue
+          if (
+            parsedStash.parent === parentName &&
+            parsedStash.parentSize === parentSize &&
+            parsedStash.parentFnv1a === parentDigest
+          ) {
+            existingByKey.add(`${parsedStash.partSize}\0${parsedStash.partFnv1a}`)
+            onStaged?.(parentName, entry.name, entry.size, parsedStash)
+          }
+          continue
+        }
+        if (kindOf(entry.name) !== null) {
+          liveSizes.set(entry.name, entry.size)
+          continue
+        }
+        const of = recordOf(entry.name)
+        const by = of !== null ? doneMarkerOf(entry.name, of) : null
+        if (of !== null && by !== null && by.endsWith('g')) {
+          gMarkFiles.push({ markName: entry.name, ofName: of })
         }
       }
-      for (const part of parts) {
-        const key = `${part.size}\0${part.fnv1a}`
-        if (existingByKey.has(key)) continue
-        const deliverName = fileName(part.kind, this.io.now(), this.sessionId(), ++this.seq, this.mark)
-        const stashId = `${this.mark}${++this.seq}`
-        const stashName = `v1skip-${stashId}-${parentName}`
+      const partSizes = new Set(parts.map(p => p.size))
+      const partKeys = new Set(parts.map(p => `${p.size}\0${p.fnv1a}`))
+      const legacyByKey = new Map<string, { name: string; size: number; fnv1a: string }[]>()
+      for (const { markName, ofName } of gMarkFiles) {
+        const liveSize = liveSizes.get(ofName) ?? 0
+        // A legacy v1SkippedBackup spill for one of `parts` is byte-identical
+        // to that part. Ignore unrelated g-marks (including torn/unreadable
+        // marks on unrelated files) so an unrelated cut-off mark never aborts
+        // staging or raises `report.error`.
+        if (liveSize <= 0 || ofName === parentName || !partSizes.has(liveSize)) continue
+        let rawMark = ''
+        let markUnreadable = false
+        try {
+          rawMark = await this.io.readFile(joinPath(dir, markName))
+        } catch (err) {
+          if (isNotFoundError(err)) continue
+          markUnreadable = true
+        }
+        if (!markUnreadable && !markStands(rawMark, liveSize)) continue
+        const parsedMark = markUnreadable
+          ? 'torn'
+          : (journalOf(rawMark) as
+              | {
+                  backup?: unknown
+                  v1SkippedBackup?: unknown
+                  stagedFor?: unknown
+                  stagedForSize?: unknown
+                  backupForSize?: unknown
+                  backupForFnv1a?: unknown
+                  backupFnv1a?: unknown
+                }
+              | 'torn'
+              | undefined)
+        if (parsedMark === 'torn') {
+          // Torn or unreadable g-mark: leave untouched and continue so an
+          // unrelated or damaged mark never aborts staging or raises report.error.
+          continue
+        }
+        if (
+          parsedMark !== undefined &&
+          parsedMark.backup === true &&
+          parsedMark.v1SkippedBackup === true &&
+          typeof parsedMark.stagedFor === 'string' &&
+          baseOf(parsedMark.stagedFor) === parentName &&
+          parsedMark.stagedForSize === parentSize &&
+          parsedMark.backupForSize === parentSize &&
+          parsedMark.backupForFnv1a === parentDigest &&
+          typeof parsedMark.backupFnv1a === 'string' &&
+          parsedMark.backupFnv1a !== ''
+        ) {
+          const legKey = `${liveSize}\0${parsedMark.backupFnv1a}`
+          if (!partKeys.has(legKey)) continue
+          const list = legacyByKey.get(legKey)
+          if (list) {
+            if (!list.some(item => item.name === ofName)) list.push({ name: ofName, size: liveSize, fnv1a: parsedMark.backupFnv1a })
+          } else {
+            legacyByKey.set(legKey, [{ name: ofName, size: liveSize, fnv1a: parsedMark.backupFnv1a }])
+          }
+        }
+      }
+      const dest = destinationDir(tableRef(c))
+      const me = this.sessionId() ?? 'unknown'
+      const isForeignLease = (lease: { by?: string; holder?: string; until?: number } | undefined): boolean =>
+        Boolean(
+          lease &&
+            typeof lease.until === 'number' &&
+            lease.until > this.io.now() &&
+            (lease.by !== me || typeof lease.holder !== 'string' || lease.holder === '' || lease.holder !== this.mark),
+        )
+      const isOwnLease = (lease: { by?: string; holder?: string; until?: number } | undefined): boolean =>
+        Boolean(
+          lease &&
+            typeof lease.until === 'number' &&
+            lease.until > this.io.now() &&
+            lease.by === me &&
+            lease.holder === this.mark,
+        )
+      const buildStashArtifact = (part: (typeof parts)[number]): { stashName: string; stashPath: string; stashText: string; parsedStash: V1SkippedStash } => {
+        let deliverName = fileName(part.kind, this.io.now(), this.sessionId(), ++this.seq, this.mark)
+        while (entryNames.has(deliverName)) {
+          deliverName = fileName(part.kind, this.io.now(), this.sessionId(), ++this.seq, this.mark)
+        }
+        entryNames.add(deliverName)
+        let stashId = `${this.mark}${++this.seq}`
+        let stashName = `v1skip-${stashId}-${parentName}`
+        while (entryNames.has(stashName)) {
+          stashId = `${this.mark}${++this.seq}`
+          stashName = `v1skip-${stashId}-${parentName}`
+        }
+        entryNames.add(stashName)
         const stashPath = v1SkipStashFile(dir, stashId, parentName)
         const stagedAt = this.io.now()
-        const header = {
-          v1SkippedStash: true,
-          parent: parentName,
-          parentSize,
-          parentFnv1a: parentDigest,
-          partKind: part.kind,
-          deliverName,
-          partSize: part.size,
-          partFnv1a: part.fnv1a,
-          ...(v1Fates !== undefined ? { v1Fates } : {}),
-          ...(v1Files.length > 0 ? { v1Files } : {}),
-          ...(v1WrittenParts.length > 0 ? { v1WrittenParts } : {}),
-          stagedAt,
-        }
-        const stashText = sealFile(`${JSON.stringify(header)}\n${part.body}`)
-        stagedHere.push(stashPath)
-        await this.io.writeFile(stashPath, stashText)
-        existingByKey.add(key)
-        onStaged?.(parentName, stashName, utf8Length(stashText), {
+        const parsedStash: V1SkippedStash = {
           parent: parentName,
           parentSize,
           parentFnv1a: parentDigest,
@@ -11943,17 +12970,252 @@ export class Writer {
           ...(v1Files.length > 0 ? { v1Files } : {}),
           ...(v1WrittenParts.length > 0 ? { v1WrittenParts } : {}),
           stagedAt,
-        })
+        }
+        return { stashName, stashPath, stashText: formatV1SkipStash(parsedStash), parsedStash }
+      }
+      for (const part of parts) {
+        const key = `${part.size}\0${part.fnv1a}`
+        const alreadyHasStash = existingByKey.has(key)
+        const matchingLegacy = legacyByKey.get(key) ?? []
+        if (alreadyHasStash && matchingLegacy.length === 0) continue
+        if (matchingLegacy.length > 0) {
+          const acquiredLegacyLeases: string[] = []
+          try {
+            let hasForeignLeasedLegacy = false
+            const leasedLegacy: { name: string; size: number; fnv1a: string }[] = []
+            for (const leg of matchingLegacy) {
+              const legLeaseKey = `lease:${dest}/${leg.name}`
+              const curLease = (await this.io.storeGet(legLeaseKey)) as { by?: string; holder?: string; until?: number } | undefined
+              if (isForeignLease(curLease)) {
+                hasForeignLeasedLegacy = true
+                continue
+              }
+              await this.io.storeSet(legLeaseKey, { by: me, holder: this.mark, until: this.io.now() + LEASE_MS })
+              acquiredLegacyLeases.push(leg.name)
+              leasedLegacy.push(leg)
+            }
+            if (hasForeignLeasedLegacy && !alreadyHasStash) {
+              // Another session currently holds a live legacy backup guarding
+              // this exact part: avoid staging a duplicate v1skip-* copy.
+              continue
+            }
+            const intactLegacy: { name: string; size: number; fnv1a: string }[] = []
+            const absentLegacy: { name: string; size: number; fnv1a: string }[] = []
+            for (const leg of leasedLegacy) {
+              const legPath = joinPath(dir, leg.name)
+              try {
+                const rawLeg = await this.io.readFile(legPath)
+                if (rawLeg === '') {
+                  absentLegacy.push(leg)
+                } else if (utf8Length(rawLeg) === part.size && fnv1a(rawLeg) === part.fnv1a) {
+                  intactLegacy.push(leg)
+                }
+              } catch (err) {
+                if (isNotFoundError(err)) absentLegacy.push(leg)
+                else throw err
+              }
+            }
+            if (intactLegacy.length > 0) {
+              const replacement = alreadyHasStash ? undefined : buildStashArtifact(part)
+              if (replacement !== undefined) {
+                try {
+                  await this.io.writeFile(replacement.stashPath, replacement.stashText)
+                } catch (writeErr) {
+                  try {
+                    if (this.io.exists === undefined || (await this.io.exists(replacement.stashPath))) {
+                      const maybeRaw = await this.io.readFile(replacement.stashPath)
+                      if (maybeRaw !== '') {
+                        const maybeParsed = parseV1SkipStash(maybeRaw)
+                        const isValidCopy =
+                          maybeParsed !== undefined &&
+                          maybeParsed !== 'torn' &&
+                          maybeParsed.parent === parentName &&
+                          maybeParsed.parentSize === parentSize &&
+                          maybeParsed.parentFnv1a === parentDigest &&
+                          maybeParsed.partSize === part.size &&
+                          maybeParsed.partFnv1a === part.fnv1a
+                        if (!isValidCopy) {
+                          await this.io.writeFile(replacement.stashPath, '')
+                        } else {
+                          existingByKey.add(key)
+                          onStaged?.(parentName, replacement.stashName, utf8Length(maybeRaw), maybeParsed)
+                        }
+                      }
+                    }
+                  } catch {
+                    // Best-effort cleanup of half-written replacement stash while parent and legacy spill stay intact.
+                  }
+                  throw writeErr
+                }
+              }
+              let retiredAnyLegacy = false
+              let anyLegacySwapped = false
+              const vanishedDuringRetire: { name: string; size: number; fnv1a: string }[] = []
+              try {
+                for (const leg of intactLegacy) {
+                  const legLeaseKey = `lease:${dest}/${leg.name}`
+                  const confirmLease = (await this.io.storeGet(legLeaseKey)) as { by?: string; holder?: string; until?: number } | undefined
+                  if (!isOwnLease(confirmLease)) {
+                    throw new Error(`lost lease on legacy skipped-row backup ${leg.name}`)
+                  }
+                  const legPath = joinPath(dir, leg.name)
+                  let curLeg = ''
+                  try {
+                    curLeg = await this.io.readFile(legPath)
+                  } catch (err) {
+                    if (isNotFoundError(err)) {
+                      vanishedDuringRetire.push(leg)
+                      continue
+                    }
+                    throw err
+                  }
+                  if (curLeg === '') {
+                    vanishedDuringRetire.push(leg)
+                    continue
+                  }
+                  if (utf8Length(curLeg) !== part.size || fnv1a(curLeg) !== part.fnv1a) {
+                    anyLegacySwapped = true
+                    continue
+                  }
+                  if (!isOwnLease(confirmLease)) {
+                    throw new Error(`lost lease on legacy skipped-row backup ${leg.name}`)
+                  }
+                  await this.io.writeFile(legPath, '')
+                  retiredAnyLegacy = true
+                  this.retiredEmpty.add(legPath)
+                  onLegacyRetired?.(leg.name)
+                  try {
+                    await this.io.writeFile(
+                      doneFileOf(dir, leg.name, `${this.mark}g`),
+                      journalText({
+                        fates: '',
+                        reasons: [],
+                        refusals: [],
+                        size: 0,
+                        waits: false,
+                        seq: 1,
+                        files: [],
+                        written: [],
+                        retired: true,
+                        retiredAt: this.io.now(),
+                      }),
+                    )
+                  } catch {
+                    // Best-effort retired marker beside migrated legacy spill.
+                  }
+                }
+              } catch (retireErr) {
+                if (replacement !== undefined) {
+                  let allStillIntact = !retiredAnyLegacy && !anyLegacySwapped && vanishedDuringRetire.length === 0
+                  if (allStillIntact) {
+                    for (const leg of intactLegacy) {
+                      try {
+                        const postLeg = await this.io.readFile(joinPath(dir, leg.name))
+                        if (postLeg === '' || utf8Length(postLeg) !== part.size || fnv1a(postLeg) !== part.fnv1a) {
+                          allStillIntact = false
+                          break
+                        }
+                      } catch {
+                        allStillIntact = false
+                        break
+                      }
+                    }
+                  }
+                  if (allStillIntact) {
+                    try {
+                      await this.io.writeFile(replacement.stashPath, '')
+                    } catch {
+                      // Best-effort rollback of newly staged stash while legacy copy remains intact.
+                    }
+                  } else {
+                    existingByKey.add(key)
+                    onStaged?.(parentName, replacement.stashName, utf8Length(replacement.stashText), replacement.parsedStash)
+                  }
+                }
+                throw retireErr
+              }
+              if (replacement !== undefined) {
+                let deliveredByVanishedLegacy = false
+                if (vanishedDuringRetire.length > 0) {
+                  try {
+                    const postEntries = await this.io.listDir(dir)
+                    const postCompanions = groupCompanions(postEntries)
+                    for (const leg of vanishedDuringRetire) {
+                      const legDone = await this.doneMarksAll(
+                        { ...sourceFor(dir, leg.name, part.size, c), live: false },
+                        postCompanions.get(leg.name) ?? [],
+                      )
+                      if (legDone.torn) continue
+                      const nonSentinels = legDone.records.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0)
+                      if (Writer.matchesDoneMarks(nonSentinels, part.fnv1a)) {
+                        deliveredByVanishedLegacy = true
+                        break
+                      }
+                    }
+                  } catch {
+                    // Keep replacement stash on inspection failure to guarantee zero loss.
+                  }
+                }
+                if (deliveredByVanishedLegacy) {
+                  try {
+                    await this.io.writeFile(replacement.stashPath, '')
+                  } catch {
+                    // Best-effort rollback after confirming concurrent legacy delivery.
+                  }
+                } else {
+                  existingByKey.add(key)
+                  onStaged?.(parentName, replacement.stashName, utf8Length(replacement.stashText), replacement.parsedStash)
+                }
+              }
+              continue
+            }
+            if (alreadyHasStash) continue
+            if (absentLegacy.length > 0) {
+              const freshEntries = await this.io.listDir(dir)
+              const freshCompanions = groupCompanions(freshEntries)
+              let alreadyDeliveredByLegacy = false
+              for (const leg of absentLegacy) {
+                const legDone = await this.doneMarksAll(
+                  { ...sourceFor(dir, leg.name, part.size, c), live: false },
+                  freshCompanions.get(leg.name) ?? [],
+                )
+                if (legDone.torn) throw new Error(`torn done mark on legacy skipped-row backup ${leg.name}`)
+                const nonSentinels = legDone.records.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0)
+                if (Writer.matchesDoneMarks(nonSentinels, part.fnv1a)) {
+                  alreadyDeliveredByLegacy = true
+                  break
+                }
+              }
+              if (alreadyDeliveredByLegacy) continue
+            }
+          } finally {
+            for (const legName of acquiredLegacyLeases) {
+              const legLeaseKey = `lease:${dest}/${legName}`
+              try {
+                const cur = (await this.io.storeGet(legLeaseKey)) as { by?: string; holder?: string } | undefined
+                if (cur?.by === me && cur?.holder === this.mark) await this.io.storeDelete(legLeaseKey)
+              } catch {
+                // Best-effort release of temporary legacy migration lease.
+              }
+            }
+          }
+        }
+        const artifact = buildStashArtifact(part)
+        stagedHere.push({ name: artifact.stashName, path: artifact.stashPath })
+        await this.io.writeFile(artifact.stashPath, artifact.stashText)
+        existingByKey.add(key)
+        onStaged?.(parentName, artifact.stashName, utf8Length(artifact.stashText), artifact.parsedStash)
       }
       return null
     } catch (err) {
-      for (const stashPath of stagedHere) {
+      for (const stash of stagedHere) {
         try {
-          const exists = this.io.exists === undefined ? true : await this.io.exists(stashPath)
-          if (exists) await this.io.writeFile(stashPath, '')
+          const exists = this.io.exists === undefined ? true : await this.io.exists(stash.path)
+          if (exists) await this.io.writeFile(stash.path, '')
         } catch {
           // Best-effort cleanup of partially staged v1-skipped stash.
         }
+        onStagedRollback?.(parentName, stash.name)
       }
       return errorText(err)
     }
@@ -12764,8 +14026,11 @@ export class Writer {
                 }
               }
               // Final pre-truncate fence directly adjacent to `writeFile(bPath, '')`:
-              // verify exact size + FNV-1a fingerprint, then confirm our own
-              // unexpired holder-pinned lease with zero intervening awaits.
+              // verify exact size + FNV-1a fingerprint, confirm our own unexpired
+              // holder-pinned lease, then re-verify exact bytes + synchronous lease
+              // expiry with zero intervening awaits before truncating `bPath` so
+              // neither a lease move nor a same-size swap during `storeGet` can
+              // truncate a newer generation.
               const resFinal = await readIfPresent(bPath)
               if (!resFinal.present || resFinal.text === '' || utf8Length(resFinal.text) !== ref.size || fnv1a(resFinal.text) !== ref.fnv1a) {
                 await markAlreadyAbsentOrSwapped(entry, bPath, ref, resFinal, isPreExisting)
@@ -12777,6 +14042,20 @@ export class Writer {
                   leasedChild = ref.name
                   throw new Error(`another session's lease holds superseded backup ${ref.name}`)
                 }
+                mutatedChild = ref.name
+                throw new Error(`lost backup lease for superseded backup ${ref.name}`)
+              }
+              const resPostLease = await readIfPresent(bPath)
+              if (
+                !resPostLease.present ||
+                resPostLease.text === '' ||
+                utf8Length(resPostLease.text) !== ref.size ||
+                fnv1a(resPostLease.text) !== ref.fnv1a
+              ) {
+                await markAlreadyAbsentOrSwapped(entry, bPath, ref, resPostLease, isPreExisting)
+                continue
+              }
+              if (!isOwnHeldBackupLease(bLeaseConfirm)) {
                 mutatedChild = ref.name
                 throw new Error(`lost backup lease for superseded backup ${ref.name}`)
               }
@@ -12912,10 +14191,12 @@ export class Writer {
     let kept = 0
     let skippedByParent = false
     const skippedRowKeys: string[] = []
+    const skippedIndices = new Set<number>()
     lines.forEach((line, i) => {
       if (parentSkipIndices?.has(i)) {
         fates.push('L')
         skippedByParent = true
+        skippedIndices.add(i)
         skippedRowKeys.push(childRowIdentity(line) ?? parentRowIdentity(line, name, i))
         return
       }
@@ -12925,6 +14206,7 @@ export class Writer {
         if ((identity !== null && parentAccountedKeys.has(identity)) || parentAccountedKeys.has(selfIdentity)) {
           fates.push('L')
           skippedByParent = true
+          skippedIndices.add(i)
           skippedRowKeys.push(identity !== null && parentAccountedKeys.has(identity) ? identity : selfIdentity)
           return
         }
@@ -13255,7 +14537,21 @@ export class Writer {
     // recorded its outcome meanwhile, or finished it: writeOut finds out
     // before it records this one.
     const normalizedSkippedRowKeys = normalizeSkippedRowKeys(skippedRowKeys)
-    const useV2 = uncertainLines.length > 0 || (stampedIds && layoutsDiffer) || forceV2 || normalizedSkippedRowKeys.length > 0
+    const landedRowKeysRaw: string[] = []
+    if (normalizedSkippedRowKeys.length > 0 && /[^L]/.test(outcome.fates)) {
+      lines.forEach((line, i) => {
+        if (fates[i] === 'L' && !skippedIndices.has(i)) {
+          landedRowKeysRaw.push(childRowIdentity(line) ?? parentRowIdentity(line, name, i))
+        }
+      })
+    }
+    const normalizedLandedRowKeys = normalizeSkippedRowKeys(landedRowKeysRaw)
+    const useV2 =
+      uncertainLines.length > 0 ||
+      (stampedIds && layoutsDiffer) ||
+      forceV2 ||
+      normalizedSkippedRowKeys.length > 0 ||
+      normalizedLandedRowKeys.length > 0
     const accountedRowKeys =
       trigger === 'force'
         ? new Set([
@@ -13282,6 +14578,7 @@ export class Writer {
       ...(trigger === 'force' ? { force: true } : {}),
       ...(accountedRowKeys !== undefined ? { accountedRowKeys } : {}),
       ...(normalizedSkippedRowKeys.length > 0 ? { skippedRowKeys: normalizedSkippedRowKeys } : {}),
+      ...(normalizedLandedRowKeys.length > 0 ? { landedRowKeys: normalizedLandedRowKeys } : {}),
       ...(leftoverPartsByRowKey !== undefined ? { leftoverPartsByRowKey } : {}),
       ...(supersededUnaccounted !== undefined ? { supersededUnaccounted } : {}),
       ...(prePlacedChildGuards !== undefined && prePlacedChildGuards.size > 0 ? { childGuardMarks: prePlacedChildGuards } : {}),
