@@ -2818,6 +2818,99 @@ def clean_dead_letter_checks():
               and not sf_parent_unrelated.exists(),
               f'{status_sf_done} {err_sf_done!r}')
 
+        # 13r: non-empty v1skip-* stash protects its parent's and deliverName's outcome groups and itself; 0-byte v1skip-* cleans up cleanly.
+        sk_parent = sf_dir / 'spill-sk-parent.jsonl'
+        sk_parent.write_bytes(b'')
+        sk_parent_done = sf_dir / 'outcome-done-w1-spill-sk-parent.jsonl'
+        sk_parent_done.write_text(seal('{"retired":true,"files":[]}\n'), encoding='utf-8')
+        sk_deliver = sf_dir / 'spill-sk-deliv.jsonl'
+        sk_deliver.write_bytes(b'')
+        sk_deliver_done = sf_dir / 'outcome-done-w2-spill-sk-deliv.jsonl'
+        sk_deliver_done.write_text(seal('{"retired":true,"files":[]}\n'), encoding='utf-8')
+        sk_stash = sf_dir / 'v1skip-abc1-spill-sk-parent.jsonl'
+        sk_stash.write_text(
+            seal('{"v1SkippedStash":true,"parent":"spill-sk-parent.jsonl","deliverName":"spill-sk-deliv.jsonl"}\n{"row":1}\n'),
+            encoding='utf-8',
+        )
+        status_sk_live, _out_sk_live, err_sk_live = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+        check('13r1. non-empty v1skip-* stash protects itself, its 0-byte parent, and its 0-byte deliverName outcome group',
+              status_sk_live == 0 and err_sk_live == ''
+              and sk_parent.exists() and sk_parent_done.exists()
+              and sk_deliver.exists() and sk_deliver_done.exists() and sk_stash.exists(),
+              f'{status_sk_live} {err_sk_live!r}')
+        sk_stash.write_text(seal('{"v1SkippedStash":true}\n{"row":1}\n'), encoding='utf-8')
+        status_sk_badhdr, _out_sk_badhdr, err_sk_badhdr = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+        check('13r2a. sealed v1skip-* stash missing deliverName fails closed and skips directory',
+              status_sk_badhdr == 1 and 'skipping' in err_sk_badhdr and sk_parent.exists() and sk_deliver.exists(),
+              f'{status_sk_badhdr} {err_sk_badhdr!r}')
+        sk_stash.write_text('{corrupt\n', encoding='utf-8')
+        status_sk_bad, _out_sk_bad, err_sk_bad = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+        check('13r2b. corrupt v1skip-* stash fails closed and skips directory',
+              status_sk_bad == 1 and 'skipping' in err_sk_bad and sk_parent.exists() and sk_deliver.exists(),
+              f'{status_sk_bad} {err_sk_bad!r}')
+        sk_stash.write_bytes(b'')
+        status_sk_done, _out_sk_done, err_sk_done = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+        check('13r3. 0-byte v1skip-* stash is removed alongside its 0-byte parent and deliverName outcome groups',
+              status_sk_done == 0 and err_sk_done == ''
+              and not sk_parent.exists() and not sk_parent_done.exists()
+              and not sk_deliver.exists() and not sk_deliver_done.exists() and not sk_stash.exists(),
+              f'{status_sk_done} {err_sk_done!r}')
+
+        # 13r4: -r1 fallback deliverName candidate is also protected by a live v1skip-* stash and cleaned once 0-byte.
+        sk_p2 = sf_dir / 'spill-sk-p2.jsonl'
+        sk_p2.write_bytes(b'')
+        sk_d2_r1 = sf_dir / 'spill-sk-d2-r1.jsonl'
+        sk_d2_r1.write_bytes(b'')
+        sk_d2_r1_done = sf_dir / 'outcome-done-r1-spill-sk-d2-r1.jsonl'
+        sk_d2_r1_done.write_text(seal('{"retired":true,"files":[]}\n'), encoding='utf-8')
+        sk_stash2 = sf_dir / 'v1skip-abc2-spill-sk-p2.jsonl'
+        sk_stash2.write_text(
+            seal('{"v1SkippedStash":true,"parent":"spill-sk-p2.jsonl","deliverName":"spill-sk-d2.jsonl"}\n{"row":1}\n'),
+            encoding='utf-8',
+        )
+        status_r1_live, _out_r1_live, err_r1_live = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+        check('13r4a. non-empty v1skip-* stash protects -r1 fallback deliverName outcome group',
+              status_r1_live == 0 and err_r1_live == ''
+              and sk_p2.exists() and sk_d2_r1.exists() and sk_d2_r1_done.exists() and sk_stash2.exists(),
+              f'{status_r1_live} {err_r1_live!r}')
+        sk_stash2.write_bytes(b'')
+        status_r1_done, _out_r1_done, err_r1_done = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+        check('13r4b. 0-byte v1skip-* stash releases -r1 fallback deliverName outcome group for cleanup',
+              status_r1_done == 0 and err_r1_done == ''
+              and not sk_p2.exists() and not sk_d2_r1.exists() and not sk_d2_r1_done.exists() and not sk_stash2.exists(),
+              f'{status_r1_done} {err_r1_done!r}')
+
+        # 13r5: orphaned aged >24h v1skip-* stashes: 0-byte is cleaned, non-empty is never unlinked.
+        old_ts = time.time() - 48 * 3600
+        sk_orph_live = sf_dir / 'v1skip-orph1-spill-sk-gone.jsonl'
+        sk_orph_live.write_text(
+            seal('{"v1SkippedStash":true,"parent":"spill-sk-gone.jsonl","deliverName":"spill-sk-gone-d.jsonl"}\n{"row":1}\n'),
+            encoding='utf-8',
+        )
+        os.utime(sk_orph_live, (old_ts, old_ts))
+        sk_orph_empty = sf_dir / 'v1skip-orph2-spill-sk-gone2.jsonl'
+        sk_orph_empty.write_bytes(b'')
+        os.utime(sk_orph_empty, (old_ts, old_ts))
+        status_orph, _out_orph, err_orph = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+        check('13r5. aged orphaned 0-byte v1skip-* is removed while aged orphaned non-empty v1skip-* is kept',
+              status_orph == 0 and err_orph == '' and sk_orph_live.exists() and not sk_orph_empty.exists(),
+              f'{status_orph} {err_orph!r}')
+        sk_orph_live.unlink()
+
+        # 13r6: hardlinked v1skip-* stash fails closed and skips directory.
+        sk_hl_src = sf_dir / 'v1skip-hl1-spill-sk-hl.jsonl'
+        sk_hl_src.write_bytes(b'')
+        sk_hl_alias = sf_dir.parent / 'hl-alias-v1skip'
+        os.link(sk_hl_src, sk_hl_alias)
+        try:
+            status_hl, _out_hl, err_hl = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+            check('13r6. hardlinked v1skip-* stash fails closed and skips directory',
+                  status_hl == 1 and 'skipping' in err_hl and sk_hl_src.exists(),
+                  f'{status_hl} {err_hl!r}')
+        finally:
+            sk_hl_alias.unlink(missing_ok=True)
+            sk_hl_src.unlink(missing_ok=True)
+
 
 GROUPS = (run_bq_checks, setup_dry_run_checks, setup_refusal_checks, setup_plan_checks, reach_checks,
           writer_grants_checks, row_writer_role_checks, resources_checks, readers_checks, api_checks,
