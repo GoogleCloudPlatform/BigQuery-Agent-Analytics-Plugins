@@ -1,0 +1,506 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for linear-time redaction, privacy modes, and row byte capping."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import time
+import unittest
+
+sys.dont_write_bytecode = True
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+  sys.path.insert(0, _SCRIPTS_DIR)
+
+import sanitize  # noqa: E402
+import schema  # noqa: E402
+
+
+class TestSanitizeAndPrivacy(unittest.TestCase):
+  """Tests key scrubbing, free-text redaction, O(n) scaling, and byte caps."""
+
+  def test_key_scrubbing_and_telemetry_token_count_preservation(self) -> None:
+    payload = {
+        "nested": {
+            "api_key": "secret-1",
+            "access_token": "secret-2",
+            "refresh_token": "secret-3",
+            "client_secret": "secret-4",
+            "password": "secret-5",
+            "authorization": "Bearer secret-6",
+            "temp:oauth": {"raw": "secret-7"},
+            "X-Api-Key": "secret-8",
+        },
+        "usage_metadata": {
+            "prompt_token_count": 1200,
+            "cached_content_token_count": 400,
+            "candidates_token_count": 300,
+            "total_token_count": 1500,
+            "thoughts_token_count": 250,
+        },
+        "input_tokens": 1200,
+        "output_tokens": 300,
+        "thinking_tokens": 250,
+        "reasoning_tokens": 250,
+        "cache_write_tokens": 100,
+    }
+    stats = sanitize.SanitizeStats()
+    cleaned = sanitize.sanitize_value(payload, stats=stats)
+    self.assertGreaterEqual(stats.redactions, 8)
+    for k in (
+        "api_key",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "password",
+        "authorization",
+        "temp:oauth",
+        "X-Api-Key",
+    ):
+      self.assertEqual(cleaned["nested"][k], "[REDACTED]")
+    # Token counts must never be misclassified as credential keys.
+    self.assertEqual(cleaned["usage_metadata"]["prompt_token_count"], 1200)
+    self.assertEqual(
+        cleaned["usage_metadata"]["cached_content_token_count"], 400
+    )
+    self.assertEqual(cleaned["usage_metadata"]["candidates_token_count"], 300)
+    self.assertEqual(cleaned["usage_metadata"]["total_token_count"], 1500)
+    self.assertEqual(cleaned["usage_metadata"]["thoughts_token_count"], 250)
+    self.assertEqual(cleaned["input_tokens"], 1200)
+    self.assertEqual(cleaned["output_tokens"], 300)
+    self.assertEqual(cleaned["thinking_tokens"], 250)
+    self.assertEqual(cleaned["reasoning_tokens"], 250)
+    self.assertEqual(cleaned["cache_write_tokens"], 100)
+
+  def test_free_text_secret_patterns(self) -> None:
+    pem = (
+        "-----BEGIN "
+        + "RSA PRIVATE KEY-----\n"
+        + "MIIEowIBAAKCAQEAsecretkeymaterial1234567890\n"
+        + "-----END "
+        + "RSA PRIVATE KEY-----"
+    )
+    jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+        + ".eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNlY3JldCJ9"
+        + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    samples = [
+        ("pem", pem, "secretkeymaterial"),
+        (
+            "ya29",
+            "token=" + "ya29" + ".a0AfH6SMA_super_secret_oauth_token_12345",
+            "a0AfH6SMA",
+        ),
+        (
+            "aiza",
+            "key " + "AIza" + "SyD12345678901234567890123456789012 end",
+            "AIza" + "SyD12345",
+        ),
+        (
+            "gocspx",
+            "client_secret " + "GOCSPX" + "-AbCdEf1234567890_xyz-987654",
+            "GOCSPX" + "-AbCdEf",
+        ),
+        (
+            "sk_ant",
+            "sk-ant" + "-api03-abcdefghijklmnopqrstuvwx12345",
+            "abcdefghijklmnop",
+        ),
+        ("aws", "AKIA" + "IOSFODNN7EXAMPLE", "AKIA" + "IOSFODNN7EXAMPLE"),
+        ("ghp", "ghp" + "_" + "A1b2C3d4E5f6" * 3, "A1b2C3d4E5f6"),
+        ("glpat", "glpat" + "-abcdefghijklmnopqrstuvwx", "glpat" + "-"),
+        ("slack", "xoxb" + "-1234567890-abcdef123456", "xoxb" + "-1234567890"),
+        ("age", "AGE-SECRET-" + "KEY-1" + "QPZRY9X8GF" * 6, "QPZRY9X8GF"),
+        ("jwt", f"auth {jwt} done", "SflKxwRJSMeKKF2QT4"),
+        ("bearer", "Authorization: Bearer super_secret_bearer_token_99", "super_secret_bearer"),
+        ("basic", "Authorization: Basic dXNlcjpwYXNzMTIzNDU2", "dXNlcjpwYXNzMTIzNDU2"),
+        ("url_userinfo", "curl https://alice:s3cr3tpass@example.com/path", "s3cr3tpass"),
+        ("cli_flag", "tool --api-key=my_cli_secret_value --verbose", "my_cli_secret_value"),
+        ("cli_space", "tool --password 'my spaced secret' --ok", "my spaced secret"),
+        ("env_assign", "TOKEN=env_secret_value_777 echo ok", "env_secret_value_777"),
+    ]
+    for label, text, sentinel in samples:
+      with self.subTest(pattern=label):
+        stats = sanitize.SanitizeStats()
+        redacted = sanitize.redact_text(text, stats=stats)
+        self.assertNotIn(sentinel, redacted)
+        self.assertIn("[REDACTED", redacted)
+        self.assertGreater(stats.redactions, 0)
+
+  def test_uri_temp_tail_probes_leave_zero_fragments(self) -> None:
+    probes = [
+        ("query_kv", "https://example.com/a/temp:supersecret99?k=valsecret88", ["supersecret99", "valsecret88"]),
+        ("query_bare", "temp:supersecret99?baresecret77", ["supersecret99", "baresecret77"]),
+        ("fragment", "temp:supersecret99#fragsecret66", ["supersecret99", "fragsecret66"]),
+        ("trailing_slash", "temp:supersecret99/", ["supersecret99"]),
+        ("double_slash", "temp:supersecret99//tailsecret55", ["supersecret99", "tailsecret55"]),
+        ("dot_prefix", "state.temp:supersecret99:tailsecret44", ["supersecret99", "tailsecret44"]),
+        ("dash_prefix", "state-temp:supersecret99:tailsecret33", ["supersecret99", "tailsecret33"]),
+    ]
+    for label, raw, forbidden_tokens in probes:
+      with self.subTest(probe=label):
+        out = sanitize.redact_text(raw)
+        for tok in forbidden_tokens:
+          self.assertNotIn(tok, out)
+        self.assertIn("[REDACTED]", out)
+
+  def test_redact_before_truncate_boundary(self) -> None:
+    secret = "AIza" + "SyD12345678901234567890123456789012"
+    for text in (
+        ("a" * 89) + " " + secret + " " + ("b" * 50),
+        ("a" * 89) + "=" + secret + ("b" * 50),
+    ):
+      with self.subTest(prefix=text[88:96]):
+        stats = sanitize.SanitizeStats()
+        out = sanitize.sanitize_string(text, max_chars=100, stats=stats)
+        self.assertTrue(stats.truncated)
+        self.assertGreater(stats.redactions, 0)
+        # No prefix of the secret may leak across the truncation boundary.
+        self.assertNotIn("AIza", out)
+        self.assertNotIn("SyD123", out)
+        self.assertLessEqual(len(out), 100 + len("...[TRUNCATED]"))
+
+  def test_unclosed_pem_private_key_cuts_to_eof(self) -> None:
+    raw = (
+        "prefix -----BEGIN "
+        + "RSA PRIVATE KEY-----\nMIIEowIBAAKsecretmaterial"
+    )
+    stats = sanitize.SanitizeStats()
+    out = sanitize.redact_text(raw, stats=stats)
+    self.assertNotIn("MIIEowIBAAKsecretmaterial", out)
+    self.assertIn("[REDACTED:private-key]", out)
+    self.assertTrue(stats.truncated)
+    self.assertGreater(stats.redactions, 0)
+
+  def test_linear_time_scaling_on_adversarial_inputs(self) -> None:
+    def run_timed(payload: str) -> float:
+      t0 = time.perf_counter()
+      sanitize.redact_text(payload)
+      return time.perf_counter() - t0
+
+    # Adversarial payloads: repeated Bearer quotes, flag prefixes, .eyJ noise.
+    adv_5k = ("x=' Bearer 'a" * 400) + ("--a-b-c-d " * 100) + (".eyJabc" * 100)
+    adv_20k = ("x=' Bearer 'a" * 1600) + ("--a-b-c-d " * 400) + (".eyJabc" * 400)
+
+    t_5k = run_timed(adv_5k)
+    t_20k = run_timed(adv_20k)
+    self.assertLess(t_20k, 0.5, f"20KB adversarial input took {t_20k:.3f}s")
+    self.assertLess(
+        t_20k / max(t_5k, 0.001),
+        10.0,
+        f"Non-linear scaling: t5k={t_5k:.4f}s t20k={t_20k:.4f}s",
+    )
+
+    # Deeply nested JSON must stay bounded without RecursionError.
+    deep: dict = {"leaf": "ok"}
+    for _ in range(120):
+      deep = {"nested": deep}
+    stats = sanitize.SanitizeStats()
+    t0 = time.perf_counter()
+    res = sanitize.sanitize_value(deep, stats=stats)
+    self.assertLess(time.perf_counter() - t0, 0.5)
+    self.assertTrue(stats.truncated)
+    self.assertIsInstance(res, dict)
+
+  def test_privacy_mode_metadata_only_strips_sensitive_content_and_paths(self) -> None:
+    row = schema.make_row(
+        event_type="LLM_RESPONSE",
+        agent="demo-app",
+        session_id="conv-1",
+        invocation_id="conv-1:inv-1",
+        user_id="dev",
+        trace_id="a" * 32,
+        span_id="b" * 16,
+        content={
+            "content": "Secret user prompt and model answer",
+            "thinking": "Private chain of thought",
+            "tool_calls": [
+                {"name": "run_command", "args": {"command": "cat /Users/alice/secret.txt"}}
+            ],
+            "result": "sensitive output",
+            "exit_code": 2,
+            "tool": "run_command",
+        },
+        attributes={
+            "model": "gemini-2.5-pro",
+            "agy_project": "demo-app",
+            "tags": {"env": "prod"},
+            "usage_metadata": {
+                "prompt_token_count": 500,
+                "candidates_token_count": 120,
+                "total_token_count": 620,
+            },
+            "session_metadata": {
+                "cwd": "/Users/alice/private/repo",
+                "workspace_paths": ["/Users/alice/private/repo"],
+            },
+            "exit_code": 2,
+        },
+        latency_ms={"total_ms": 420},
+        status="ERROR",
+        error_message="Failed at /Users/alice/private/repo/app.py:42",
+        privacy_mode="metadata_only",
+    )
+    content_obj = json.loads(row["content"])
+    attrs_obj = json.loads(row["attributes"])
+    serialized = json.dumps(row)
+
+    # Free-text content, thinking, tool args, results, and absolute paths are stripped.
+    self.assertNotIn("Secret user prompt", serialized)
+    self.assertNotIn("Private chain of thought", serialized)
+    self.assertNotIn("cat /Users/alice", serialized)
+    self.assertNotIn("sensitive output", serialized)
+    self.assertNotIn("/Users/alice/private/repo", serialized)
+
+    # Operational metadata is preserved.
+    self.assertEqual(content_obj.get("tool"), "run_command")
+    self.assertEqual(content_obj.get("exit_code"), 2)
+    self.assertEqual(content_obj.get("tool_calls"), [{"name": "run_command"}])
+    self.assertEqual(attrs_obj["model"], "gemini-2.5-pro")
+    self.assertEqual(attrs_obj["agy_project"], "demo-app")
+    self.assertEqual(attrs_obj["tags"], {"env": "prod"})
+    self.assertEqual(attrs_obj["usage_metadata"]["total_token_count"], 620)
+    self.assertEqual(json.loads(row["latency_ms"]), {"total_ms": 420})
+    self.assertEqual(row["status"], "ERROR")
+
+  def test_fit_row_bytes_enforces_cap_and_sets_is_truncated(self) -> None:
+    big_row = schema.make_row(
+        event_type="TOOL_COMPLETED",
+        agent="demo",
+        content={"tool": "run_command", "result": "X" * 20_000},
+        attributes={"agy_project": "demo", "extra": "Y" * 5_000},
+        error_message="Z" * 3_000,
+        max_row_bytes=512 * 1024,
+    )
+    capped = sanitize.fit_row_bytes(big_row, max_row_bytes=1024)
+    encoded = json.dumps(capped, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    self.assertLessEqual(len(encoded), 1024)
+    self.assertTrue(capped["is_truncated"])
+    # Content and attributes remain valid JSON strings or None.
+    if capped["content"] is not None:
+      json.loads(capped["content"])
+    if capped["attributes"] is not None:
+      json.loads(capped["attributes"])
+
+  def test_fit_row_bytes_handles_all_none_text_columns(self) -> None:
+    row = {
+        "timestamp": "2026-12-01T08:00:00.000000Z",
+        "event_id": "e1",
+        "event_type": "STATE_DELTA",
+        "agent": "demo",
+        "session_id": "s1",
+        "invocation_id": None,
+        "user_id": "u1",
+        "trace_id": None,
+        "span_id": None,
+        "parent_span_id": None,
+        "content": None,
+        "content_parts": [],
+        "attributes": None,
+        "latency_ms": None,
+        "status": "OK",
+        "error_message": None,
+        "is_truncated": False,
+    }
+    capped = sanitize.fit_row_bytes(row, max_row_bytes=10)
+    self.assertTrue(capped["is_truncated"])
+
+  def test_general_posix_and_windows_path_scrubber(self) -> None:
+    raw = (
+        "read /app/secret/file.py and /root/key.pem and /data/repo/x.py "
+        "and C:\\Users\\dev\\secret.key keep https://example.com/a/b"
+    )
+    cleaned = sanitize.strip_absolute_paths(raw)
+    self.assertNotIn("/app/secret/file.py", cleaned)
+    self.assertNotIn("/root/key.pem", cleaned)
+    self.assertNotIn("/data/repo/x.py", cleaned)
+    self.assertNotIn("C:\\Users\\dev\\secret.key", cleaned)
+    self.assertIn("https://example.com/a/b", cleaned)
+
+  def test_metadata_only_strips_all_four_error_sources(self) -> None:
+    import config as cfg_mod  # noqa: PLC0415
+    import hook_entrypoint  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+    import transcript  # noqa: PLC0415
+
+    cfg = cfg_mod.ResolvedConfig(
+        enabled=True,
+        agy_project="demo",
+        gcp_project="p1",
+        dataset="ds",
+        privacy_mode="metadata_only",
+        user_id="dev",
+    )
+
+    # 1. Transcript ERROR_MESSAGE
+    err_rows = transcript.steps_to_rows(
+        [{
+            "step_index": 1,
+            "type": "ERROR_MESSAGE",
+            "status": "ERROR",
+            "error": "SENTINEL_ERR_MSG_SECRET at /app/secret/file.py",
+            "error_code": 503,
+        }],
+        cfg,
+        "conv-m1",
+    )
+    ser1 = json.dumps(err_rows[0])
+    self.assertNotIn("SENTINEL_ERR_MSG_SECRET", ser1)
+    self.assertNotIn("/app/secret/file.py", ser1)
+    self.assertIn("error_code=503", err_rows[0]["error_message"])
+    self.assertNotIn("error", json.loads(err_rows[0]["content"]))
+
+    # 2. Transcript tool error (RUN_COMMAND)
+    tool_rows = transcript.steps_to_rows(
+        [{
+            "step_index": 2,
+            "type": "RUN_COMMAND",
+            "status": "ERROR",
+            "exit_code": 2,
+            "error": "SENTINEL_TOOL_ERR_SECRET in /root/key.pem",
+            "content": "SENTINEL_TOOL_OUT_SECRET",
+        }],
+        cfg,
+        "conv-m1",
+    )
+    ser2 = json.dumps(tool_rows[0])
+    self.assertNotIn("SENTINEL_TOOL_ERR_SECRET", ser2)
+    self.assertNotIn("SENTINEL_TOOL_OUT_SECRET", ser2)
+    self.assertNotIn("/root/key.pem", ser2)
+    self.assertIn("exit_code=2", tool_rows[0]["error_message"])
+
+    # 3 & 4. PostToolUse.error and Stop.error via hook_entrypoint
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      ws = root / "ws"
+      ws.mkdir()
+      (root / "home").mkdir()
+      (root / "tmp").mkdir()
+      env = {
+          "HOME": str(root / "home"),
+          "TMPDIR": str(root / "tmp"),
+          "USER": "dev",
+          "BQAA_TRACE_ENABLED": "true",
+          "BQAA_PROJECT_ID": "p1",
+          "BQAA_PRIVACY_MODE": "metadata_only",
+          "BQAA_STATE_DIR": str(root / "state"),
+          "BQAA_SPOOL_DIR": str(root / "spool"),
+          "BQAA_NO_SPAWN_DRAINER": "1",
+      }
+      _, post_rows = hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              "conversationId": "conv-m2",
+              "workspacePaths": [str(ws)],
+              "stepIdx": 5,
+              "toolCall": {"name": "run_command", "id": "tc-m2"},
+              "error": "SENTINEL_POSTTOOL_ERROR_SECRET /data/repo/x.py",
+          },
+          env=env,
+          enqueue_fn=lambda _c, _r: [],
+      )
+      ser3 = json.dumps(post_rows)
+      self.assertNotIn("SENTINEL_POSTTOOL_ERROR_SECRET", ser3)
+      self.assertNotIn("/data/repo/x.py", ser3)
+      self.assertIn("[REDACTED:", post_rows[-1]["error_message"])
+
+      _, stop_rows = hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": "conv-m2",
+              "workspacePaths": [str(ws)],
+              "executionNum": 1,
+              "terminationReason": "ERROR",
+              "error": "SENTINEL_STOP_ERROR_SECRET /app/secret/file.py",
+              "fullyIdle": True,
+          },
+          env=env,
+          enqueue_fn=lambda _c, _r: [],
+      )
+      ser4 = json.dumps(stop_rows)
+      self.assertNotIn("SENTINEL_STOP_ERROR_SECRET", ser4)
+      self.assertNotIn("/app/secret/file.py", ser4)
+      self.assertIn("[REDACTED:", stop_rows[-1]["error_message"])
+
+  def test_pre_cut_shrink_margin_prevents_tail_secret_leak(self) -> None:
+    # Fill scan window with a large PEM block that shrinks drastically upon
+    # redaction, placing a partial Google API key across scan_limit.
+    max_chars = 500
+    scan_limit = max_chars + sanitize._REDACT_MARGIN
+    pem = (
+        "-----BEGIN "
+        + "RSA PRIVATE KEY-----\n"
+        + ("A" * (scan_limit - 100))
+        + "\n-----END "
+        + "RSA PRIVATE KEY-----\n"
+    )
+    pad_len = max(0, scan_limit - len(pem) - 10)
+    tail_secret = "AIza" + "SyD12345678901234567890123456789012"
+    huge = pem + ("z" * pad_len) + " " + tail_secret + " trailing"
+    self.assertGreater(len(huge), scan_limit)
+    stats = sanitize.SanitizeStats()
+    out = sanitize.sanitize_string(huge, max_chars=max_chars, stats=stats)
+    self.assertTrue(stats.truncated)
+    self.assertNotIn("AIza", out)
+
+  def test_schema_make_row_guards_against_str_content_double_encoding(self) -> None:
+    row = schema.make_row(
+        event_type="USER_MESSAGE_RECEIVED",
+        agent="demo",
+        content="hello raw string",
+    )
+    parsed = json.loads(row["content"])
+    self.assertEqual(parsed, {"text": "hello raw string"})
+
+    row_meta = schema.make_row(
+        event_type="USER_MESSAGE_RECEIVED",
+        agent="demo",
+        content="secret prompt text",
+        privacy_mode="metadata_only",
+    )
+    self.assertNotIn("secret prompt text", row_meta["content"])
+    self.assertEqual(json.loads(row_meta["content"]), {"text_bytes": 18})
+
+  def test_redact_diagnostic_strips_ansi_and_control_characters(self) -> None:
+    malicious = (
+        "Ignored disallowed key: \x1b[31mSPOOFED\x1b[0m"
+        "\x1b]0;title-inject\x07\x00\x01\x08\x7f\r\n"
+        + "Authorization: Bearer "
+        + "ya29"
+        + ".super_secret_token_9876543210\x1bX"
+    )
+    cleaned = sanitize.redact_diagnostic(malicious, max_chars=500)
+    self.assertNotIn("\x1b", cleaned)
+    self.assertNotIn("\x00", cleaned)
+    self.assertNotIn("\x07", cleaned)
+    self.assertNotIn("\x7f", cleaned)
+    self.assertNotIn("\r", cleaned)
+    self.assertNotIn("\n", cleaned)
+    self.assertNotIn("ya29" + ".super_secret_token", cleaned)
+    self.assertNotIn("title-inject", cleaned)
+    self.assertIn("SPOOFED", cleaned)
+    self.assertIn("[REDACTED", cleaned)
+    for ch in cleaned:
+      self.assertGreaterEqual(ord(ch), 0x20)
+      self.assertNotEqual(ord(ch), 0x7F)
+
+
+if __name__ == "__main__":
+  unittest.main()

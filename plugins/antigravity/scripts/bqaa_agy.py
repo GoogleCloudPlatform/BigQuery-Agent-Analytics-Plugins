@@ -1,0 +1,1430 @@
+#!/usr/bin/env python3
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Zero-dependency operator CLI for the Antigravity BigQuery Agent Analytics plugin."""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import dataclasses
+import hashlib
+import importlib
+import inspect
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import stat
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_PLUGIN_ROOT = _SCRIPTS_DIR.parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+
+def _import_sibling(module_name: str) -> Any | None:
+    pkg = __package__
+    if pkg:
+        try:
+            return importlib.import_module(f"{pkg}.{module_name}")
+        except ImportError:
+            pass
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:
+        return None
+
+
+_bq_rest = _import_sibling("bigquery_rest")
+_spool = _import_sibling("spool")
+_drainer = _import_sibling("drainer")
+
+_KEBAB_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_WORKSPACE_LOCAL_CANDIDATES = (
+    Path(".agents") / "bqaa.json",
+    Path("_agents") / "bqaa.json",
+    Path(".bqaa.json"),
+)
+_WORKSPACE_ALLOWED_KEYS = frozenset({
+    "enabled",
+    "agy_project",
+    "gcp_project",
+    "dataset",
+    "table",
+    "location",
+    "privacy_mode",
+    "tags",
+    "auto_create_table",
+    "dry_run",
+})
+_KNOWN_MANIFEST_KEYS = frozenset({
+    "name",
+    "displayName",
+    "version",
+    "description",
+    "author",
+    "homepage",
+    "repository",
+    "license",
+    "keywords",
+    "category",
+    "logo",
+    "suggestedPrompts",
+    "hooks",
+    "skills",
+    "rules",
+    "agents",
+    "workflows",
+    "mcpServers",
+    "commands",
+})
+
+
+def _sanitize_project_name(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", (name or "").strip()).strip("-")
+    return cleaned or "antigravity"
+
+
+def _normalize_workspace(workspace: str | None) -> Path:
+    raw = workspace or os.getcwd()
+    return Path(os.path.abspath(os.path.expanduser(raw)))
+
+
+def _global_config_path(explicit: str | None = None, env: Mapping[str, str] | None = None) -> Path:
+    active_env = env if env is not None else os.environ
+    if explicit:
+        return Path(explicit).expanduser()
+    env_path = active_env.get("BQAA_CONFIG_PATH", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    home = active_env.get("HOME") or str(Path.home())
+    return Path(home) / ".gemini" / "config" / "bqaa.json"
+
+
+def _load_global_config(config_path: Path) -> dict[str, Any]:
+    config_mod = _import_sibling("config")
+    if config_mod is not None and callable(getattr(config_mod, "load_global_config", None)):
+        try:
+            sig = inspect.signature(config_mod.load_global_config)
+            if len(sig.parameters) == 0:
+                data = config_mod.load_global_config()
+            else:
+                data = config_mod.load_global_config(str(config_path))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    if not config_path.is_file():
+        return {"version": 1, "defaults": {}, "projects": {}}
+    try:
+        parsed = json.loads(config_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            parsed.setdefault("version", 1)
+            parsed.setdefault("defaults", {})
+            parsed.setdefault("projects", {})
+            return parsed
+    except (OSError, ValueError):
+        pass
+    return {"version": 1, "defaults": {}, "projects": {}}
+
+
+def _write_json_atomic(path: Path, data: Mapping[str, Any], *, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    payload = (json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode(
+        "utf-8"
+    )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, mode)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _save_global_config(config_path: Path, data: dict[str, Any]) -> None:
+    config_mod = _import_sibling("config")
+    if config_mod is not None and callable(getattr(config_mod, "save_global_config", None)):
+        try:
+            sig = inspect.signature(config_mod.save_global_config)
+            params = list(sig.parameters.values())
+            if len(params) >= 2:
+                # Support both (data, path) and (path, data) conventions cleanly.
+                first_name = params[0].name.lower()
+                if "path" in first_name or "file" in first_name:
+                    config_mod.save_global_config(str(config_path), data)
+                else:
+                    config_mod.save_global_config(data, str(config_path))
+                return
+        except Exception:
+            pass
+    _write_json_atomic(config_path, data, mode=0o600)
+
+
+@dataclasses.dataclass
+class _FallbackResolvedConfig:
+    enabled: bool = False
+    dry_run: bool = False
+    agy_project: str = "antigravity"
+    gcp_project: str = ""
+    dataset: str = "agent_analytics"
+    table: str = "agent_events"
+    location: str = "US"
+    privacy_mode: str = "full"
+    tags: dict[str, str] = dataclasses.field(default_factory=dict)
+    auto_create_table: bool = True
+    user_id: str = ""
+    record_hostname: bool = False
+    access_token_command: list[str] = dataclasses.field(default_factory=list)
+    spool_dir: str = ""
+    state_dir: str = ""
+    batch_size: int = 200
+    max_batch_bytes: int = 3 * 1024 * 1024
+    max_row_bytes: int = 512 * 1024
+    max_retry_age_s: int = 86400
+    http_timeout_s: float = 15.0
+    source_chain: list[str] = dataclasses.field(default_factory=list)
+    allow_workspace_destination_override: bool = False
+    warnings: list[str] = dataclasses.field(default_factory=list)
+
+
+def _truthy(val: str | None) -> bool | None:
+    if val is None:
+        return None
+    low = val.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def _resolve_config(
+    workspace: Path,
+    *,
+    config_path: Path,
+    env: Mapping[str, str] | None = None,
+) -> Any:
+    active_env = env if env is not None else os.environ
+    config_mod = _import_sibling("config")
+    if config_mod is not None and callable(getattr(config_mod, "resolve_config", None)):
+        return config_mod.resolve_config(
+            workspace_paths=[str(workspace)],
+            cwd=str(workspace),
+            env=active_env,
+            config_path=str(config_path),
+        )
+
+    # Fallback resolver implementing spec precedence when config.py is absent.
+    tmp = active_env.get("TMPDIR") or "/tmp"
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    base_dir = Path(active_env.get("PLUGIN_DATA") or (Path(tmp) / f"bqaa-antigravity-{uid}"))
+    cfg = _FallbackResolvedConfig(
+        agy_project=_sanitize_project_name(workspace.name),
+        spool_dir=active_env.get("BQAA_SPOOL_DIR") or str(base_dir / "spool"),
+        state_dir=str(base_dir / "state"),
+        user_id=active_env.get("BQAA_USER_ID") or active_env.get("USER") or "",
+    )
+    global_data = _load_global_config(config_path)
+    defaults = global_data.get("defaults") if isinstance(global_data.get("defaults"), dict) else {}
+    projects = global_data.get("projects") if isinstance(global_data.get("projects"), dict) else {}
+    allow_ws_dest = bool(global_data.get("allow_workspace_destination_override", False))
+    cfg.allow_workspace_destination_override = allow_ws_dest
+
+    def _apply_layer(layer: Mapping[str, Any], label: str, *, workspace_local: bool = False) -> None:
+        applied = False
+        for key, val in layer.items():
+            if workspace_local:
+                if key not in _WORKSPACE_ALLOWED_KEYS:
+                    cfg.warnings.append(f"Ignored forbidden workspace-local key: {key}")
+                    continue
+                if not allow_ws_dest and key in ("gcp_project", "dataset", "table", "location"):
+                    cfg.warnings.append(
+                        f"Ignored workspace-local destination key {key!r} "
+                        "(allow_workspace_destination_override is false)"
+                    )
+                    continue
+                if key == "enabled":
+                    if val is False:
+                        cfg.enabled = False
+                        applied = True
+                    elif val is True and not cfg.enabled:
+                        cfg.warnings.append(
+                            "Ignored workspace-local enabled=true (workspace-local is opt-out only)"
+                        )
+                    continue
+                if key == "privacy_mode":
+                    if val == "metadata_only":
+                        cfg.privacy_mode = "metadata_only"
+                        applied = True
+                    elif val == "full" and cfg.privacy_mode == "metadata_only":
+                        cfg.warnings.append(
+                            "Ignored workspace-local privacy_mode='full' (tighten-only)"
+                        )
+                    continue
+                if key == "dry_run":
+                    if val is True:
+                        cfg.dry_run = True
+                        applied = True
+                    elif val is False and cfg.dry_run:
+                        cfg.warnings.append(
+                            "Ignored workspace-local dry_run=false (tighten-only)"
+                        )
+                    continue
+            if key == "tags" and isinstance(val, dict):
+                cfg.tags.update({str(k): str(v) for k, v in val.items()})
+                applied = True
+            elif hasattr(cfg, key):
+                setattr(cfg, key, val)
+                applied = True
+        if applied:
+            cfg.source_chain.append(label)
+
+    if defaults:
+        _apply_layer(defaults, f"global:defaults:{config_path}")
+
+    # Environment variables
+    env_layer: dict[str, Any] = {}
+    for env_key, attr in (
+        ("BQAA_PROJECT_ID", "gcp_project"),
+        ("GCP_PROJECT_ID", "gcp_project"),
+        ("GOOGLE_CLOUD_PROJECT", "gcp_project"),
+        ("BQAA_DATASET", "dataset"),
+        ("BQ_DATASET", "dataset"),
+        ("BQAA_TABLE", "table"),
+        ("BQ_TABLE", "table"),
+        ("BQAA_AGY_PROJECT", "agy_project"),
+        ("BQAA_PRIVACY_MODE", "privacy_mode"),
+        ("BQAA_USER_ID", "user_id"),
+        ("BQAA_SPOOL_DIR", "spool_dir"),
+    ):
+        val = active_env.get(env_key, "").strip()
+        if val and attr not in env_layer:
+            env_layer[attr] = val
+    for env_key, attr in (
+        ("BQAA_DRY_RUN", "dry_run"),
+        ("BQAA_AUTO_CREATE_TABLE", "auto_create_table"),
+    ):
+        flag = _truthy(active_env.get(env_key))
+        if flag is not None:
+            env_layer[attr] = flag
+    cmd_env = active_env.get("BQAA_ACCESS_TOKEN_COMMAND", "").strip()
+    if cmd_env:
+        env_layer["access_token_command"] = shlex.split(cmd_env)
+    if env_layer:
+        _apply_layer(env_layer, "env")
+
+    # Longest matching global project prefix
+    best_prefix = ""
+    best_rule: Mapping[str, Any] | None = None
+    ws_str = str(workspace)
+    for raw_prefix, rule in projects.items():
+        if not isinstance(rule, dict):
+            continue
+        norm_prefix = os.path.abspath(os.path.expanduser(str(raw_prefix)))
+        try:
+            common = os.path.commonpath([ws_str, norm_prefix])
+        except ValueError:
+            continue
+        if common == norm_prefix and len(norm_prefix) > len(best_prefix):
+            best_prefix = norm_prefix
+            best_rule = rule
+    if best_rule is not None:
+        _apply_layer(best_rule, f"global:project:{best_prefix}")
+
+    # Workspace-local config
+    for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
+        cand = workspace / rel_cand
+        if cand.is_file() and not cand.is_symlink():
+            try:
+                parsed = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    _apply_layer(parsed, f"workspace:{cand}", workspace_local=True)
+            except (OSError, ValueError):
+                pass
+            break
+
+    # Trace enable / emergency kill switch
+    trace_env = _truthy(active_env.get("BQAA_TRACE_ENABLED"))
+    if trace_env is False:
+        cfg.enabled = False
+        cfg.source_chain.append("env:kill_switch")
+    elif trace_env is True and cfg.gcp_project and cfg.dataset:
+        cfg.enabled = True
+        cfg.source_chain.append("env:BQAA_TRACE_ENABLED")
+
+    return cfg
+
+
+def _parse_tags(tag_args: Sequence[str] | None) -> dict[str, str]:
+    tags: dict[str, str] = {}
+    for raw in tag_args or ():
+        if "=" not in raw:
+            raise ValueError(f"Tag must be KEY=VALUE, got {raw!r}")
+        k, v = raw.split("=", 1)
+        k = k.strip()
+        if not k:
+            raise ValueError(f"Empty tag key in {raw!r}")
+        tags[k] = v.strip()
+    return tags
+
+
+def _emit(payload: Any, *, as_json: bool, text_lines: Sequence[str] | None = None) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+    else:
+        for line in text_lines or ():
+            print(line)
+
+
+def _cmd_enable(args: argparse.Namespace) -> int:
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+    tags = _parse_tags(args.tag)
+
+    updates: dict[str, Any] = {"enabled": True}
+    if args.gcp_project:
+        updates["gcp_project"] = args.gcp_project
+    if args.dataset:
+        updates["dataset"] = args.dataset
+    if args.table:
+        updates["table"] = args.table
+    if args.location:
+        updates["location"] = args.location
+    if args.agy_project:
+        updates["agy_project"] = args.agy_project
+    if args.privacy_mode:
+        updates["privacy_mode"] = args.privacy_mode
+    if args.no_auto_create_table:
+        updates["auto_create_table"] = False
+    if args.dry_run:
+        updates["dry_run"] = True
+
+    notices: list[str] = []
+
+    if args.local:
+        target = workspace / ".agents" / "bqaa.json"
+        existing: dict[str, Any] = {}
+        if target.is_file():
+            try:
+                loaded = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except (OSError, ValueError):
+                pass
+        # Workspace-local configs are opt-out only for `enabled` and tighten-only
+        # for `privacy_mode` / `dry_run`. Clear any prior local opt-out without
+        # writing enabled=true (which untrusted-workspace checks ignore).
+        if existing.get("enabled") is False:
+            existing.pop("enabled", None)
+        local_updates = {
+            k: v
+            for k, v in updates.items()
+            if k in _WORKSPACE_ALLOWED_KEYS and k != "enabled"
+        }
+        existing.update(local_updates)
+        existing.setdefault("agy_project", _sanitize_project_name(workspace.name))
+        if tags:
+            merged_tags = dict(existing.get("tags") or {}) if isinstance(existing.get("tags"), dict) else {}
+            merged_tags.update(tags)
+            existing["tags"] = merged_tags
+        _write_json_atomic(target, existing, mode=0o644)
+        scope = "local"
+        written_path = str(target)
+        entry = existing
+        if any((args.gcp_project, args.dataset, args.table, args.location)):
+            notices.append(
+                "Workspace-local destination overrides (gcp_project/dataset/table/location) "
+                "require \"allow_workspace_destination_override\": true in "
+                "~/.gemini/config/bqaa.json. For per-project routing, prefer: "
+                f"bqaa_agy.py enable --workspace {workspace} --gcp-project ... --dataset ..."
+            )
+    else:
+        data = _load_global_config(cfg_path)
+        if args.is_global:
+            section = data.setdefault("defaults", {})
+            if not isinstance(section, dict):
+                section = {}
+                data["defaults"] = section
+            section.update(updates)
+            if tags:
+                merged_tags = dict(section.get("tags") or {}) if isinstance(section.get("tags"), dict) else {}
+                merged_tags.update(tags)
+                section["tags"] = merged_tags
+            scope = "global"
+            entry = section
+        else:
+            projects = data.setdefault("projects", {})
+            if not isinstance(projects, dict):
+                projects = {}
+                data["projects"] = projects
+            key = str(workspace)
+            section = projects.get(key)
+            if not isinstance(section, dict):
+                section = {}
+            section.update(updates)
+            section.setdefault("agy_project", _sanitize_project_name(workspace.name))
+            if tags:
+                merged_tags = dict(section.get("tags") or {}) if isinstance(section.get("tags"), dict) else {}
+                merged_tags.update(tags)
+                section["tags"] = merged_tags
+            projects[key] = section
+            scope = "project"
+            entry = section
+        _save_global_config(cfg_path, data)
+        written_path = str(cfg_path)
+
+    resolved = _resolve_config(workspace, config_path=cfg_path)
+    if args.local and not bool(getattr(resolved, "enabled", False)):
+        notices.append(
+            "Workspace-local config cannot enable tracing on its own; enable this "
+            f"workspace in global config with: bqaa_agy.py enable --workspace {workspace}"
+        )
+    out = {
+        "action": "enable",
+        "scope": scope,
+        "config_file": written_path,
+        "workspace": str(workspace),
+        "entry": entry,
+        "notices": notices,
+        "effective": {
+            "enabled": bool(getattr(resolved, "enabled", False)),
+            "dry_run": bool(getattr(resolved, "dry_run", False)),
+            "agy_project": getattr(resolved, "agy_project", ""),
+            "gcp_project": getattr(resolved, "gcp_project", ""),
+            "dataset": getattr(resolved, "dataset", ""),
+            "table": getattr(resolved, "table", ""),
+            "privacy_mode": getattr(resolved, "privacy_mode", "full"),
+        },
+    }
+    text_lines = [
+        f"Enabled BigQuery Agent Analytics ({scope}) in {written_path}",
+        f"  agy_project : {out['effective']['agy_project']}",
+        f"  destination : {out['effective']['gcp_project']}.{out['effective']['dataset']}.{out['effective']['table']}",
+        f"  privacy_mode: {out['effective']['privacy_mode']}",
+    ]
+    for notice in notices:
+        text_lines.append(f"  note        : {notice}")
+    _emit(
+        out,
+        as_json=bool(args.json),
+        text_lines=text_lines,
+    )
+    return 0
+
+
+def _cmd_disable(args: argparse.Namespace) -> int:
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+
+    if args.local:
+        target = workspace / ".agents" / "bqaa.json"
+        for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
+            cand = workspace / rel_cand
+            if cand.is_file():
+                target = cand
+                break
+        existing: dict[str, Any] = {}
+        if target.is_file():
+            try:
+                loaded = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except (OSError, ValueError):
+                pass
+        existing["enabled"] = False
+        _write_json_atomic(target, existing, mode=0o644)
+        scope = "local"
+        written_path = str(target)
+    else:
+        data = _load_global_config(cfg_path)
+        if args.is_global:
+            defaults = data.setdefault("defaults", {})
+            if not isinstance(defaults, dict):
+                defaults = {}
+                data["defaults"] = defaults
+            defaults["enabled"] = False
+            scope = "global"
+        else:
+            projects = data.setdefault("projects", {})
+            if not isinstance(projects, dict):
+                projects = {}
+                data["projects"] = projects
+            key = str(workspace)
+            section = projects.get(key)
+            if not isinstance(section, dict):
+                section = {}
+            section["enabled"] = False
+            projects[key] = section
+            scope = "project"
+        _save_global_config(cfg_path, data)
+        written_path = str(cfg_path)
+
+    out = {
+        "action": "disable",
+        "scope": scope,
+        "config_file": written_path,
+        "workspace": str(workspace),
+        "enabled": False,
+    }
+    _emit(
+        out,
+        as_json=bool(args.json),
+        text_lines=[f"Disabled BigQuery Agent Analytics ({scope}) in {written_path}"],
+    )
+    return 0
+
+
+def _cmd_projects(args: argparse.Namespace) -> int:
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+    data = _load_global_config(cfg_path)
+    defaults = data.get("defaults") if isinstance(data.get("defaults"), dict) else {}
+    projects_map = data.get("projects") if isinstance(data.get("projects"), dict) else {}
+
+    rows: list[dict[str, Any]] = []
+    for path_key in sorted(projects_map.keys()):
+        rule = projects_map[path_key]
+        if not isinstance(rule, dict):
+            continue
+        resolved = _resolve_config(Path(path_key), config_path=cfg_path)
+        rows.append({
+            "workspace": path_key,
+            "enabled": bool(getattr(resolved, "enabled", False)),
+            "agy_project": getattr(resolved, "agy_project", ""),
+            "gcp_project": getattr(resolved, "gcp_project", ""),
+            "dataset": getattr(resolved, "dataset", ""),
+            "table": getattr(resolved, "table", ""),
+            "privacy_mode": getattr(resolved, "privacy_mode", "full"),
+            "tags": dict(getattr(resolved, "tags", {}) or {}),
+        })
+
+    local_cfg_path = None
+    for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
+        cand = workspace / rel_cand
+        if cand.is_file():
+            local_cfg_path = str(cand)
+            break
+
+    payload = {
+        "config_path": str(cfg_path),
+        "defaults": defaults,
+        "projects": rows,
+        "active_workspace": str(workspace),
+        "active_workspace_local_config": local_cfg_path,
+    }
+    lines = [f"Global config: {cfg_path}"]
+    if not rows:
+        lines.append("  (no per-workspace project rules configured)")
+    for r in rows:
+        state_lbl = "enabled" if r["enabled"] else "disabled"
+        lines.append(
+            f"  [{state_lbl}] {r['agy_project']} ({r['workspace']}) -> "
+            f"{r['gcp_project']}.{r['dataset']}.{r['table']} ({r['privacy_mode']})"
+        )
+    if local_cfg_path:
+        lines.append(f"Active workspace local config: {local_cfg_path}")
+    _emit(payload, as_json=bool(args.json), text_lines=lines)
+    return 0
+
+
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def _sanitize_terminal_text(text: str) -> str:
+    """Strip ANSI escape sequences and ASCII/C1 control characters."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    cleaned = _CONTROL_CHARS_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split())
+
+
+def _redacted_command(cmd: Any) -> list[str]:
+    if not isinstance(cmd, (list, tuple)):
+        return []
+    return [
+        _sanitize_terminal_text(_bq_rest.redact_diagnostic(str(part), max_chars=256))
+        for part in cmd
+        if str(part)
+    ]
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+    cfg = _resolve_config(workspace, config_path=cfg_path)
+    stats = _spool.spool_stats(cfg)
+    warnings = [
+        _sanitize_terminal_text(_bq_rest.redact_diagnostic(str(w), max_chars=500))
+        for w in (getattr(cfg, "warnings", []) or [])
+    ]
+    token_cmd = _redacted_command(getattr(cfg, "access_token_command", []))
+
+    payload = {
+        "workspace": str(workspace),
+        "config_path": str(cfg_path),
+        "enabled": bool(getattr(cfg, "enabled", False)),
+        "dry_run": bool(getattr(cfg, "dry_run", False)),
+        "agy_project": getattr(cfg, "agy_project", ""),
+        "gcp_project": getattr(cfg, "gcp_project", ""),
+        "dataset": getattr(cfg, "dataset", ""),
+        "table": getattr(cfg, "table", ""),
+        "location": getattr(cfg, "location", "US"),
+        "privacy_mode": getattr(cfg, "privacy_mode", "full"),
+        "auto_create_table": bool(getattr(cfg, "auto_create_table", True)),
+        "tags": dict(getattr(cfg, "tags", {}) or {}),
+        "access_token_command": token_cmd,
+        "warnings": warnings,
+        "source_chain": list(getattr(cfg, "source_chain", []) or []),
+        "spool": stats,
+    }
+    lines = [
+        f"Status for workspace: {workspace}",
+        f"  enabled       : {payload['enabled']} (dry_run={payload['dry_run']})",
+        f"  agy_project   : {payload['agy_project']}",
+        f"  destination   : {payload['gcp_project']}.{payload['dataset']}.{payload['table']} ({payload['location']})",
+        f"  privacy_mode  : {payload['privacy_mode']}",
+        f"  spool pending : {stats['pending_files']} file(s), {stats['pending_rows']} row(s), {stats['pending_bytes']} bytes",
+        f"  dead-letter   : {stats['dead_letter_files']} file(s), {stats['dead_letter_rows']} row(s)",
+    ]
+    for w in warnings:
+        lines.append(f"  warning       : {_sanitize_terminal_text(w)}")
+    last = stats.get("last_drain_status")
+    if isinstance(last, dict):
+        lines.append(
+            f"  last drain    : outcome={last.get('outcome')} sent={last.get('rows_sent')} "
+            f"dead={last.get('rows_dead_lettered')}"
+        )
+        if last.get("last_error"):
+            lines.append(
+                f"  last error    : {_sanitize_terminal_text(str(last['last_error']))}"
+            )
+    _emit(payload, as_json=bool(args.json), text_lines=lines)
+    return 0
+
+
+def _check_plugin_manifest(plugin_root: Path) -> tuple[bool, str]:
+    manifest_path = plugin_root / "plugin.json"
+    if not manifest_path.is_file():
+        return False, f"missing {manifest_path}"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, f"invalid plugin.json: {exc}"
+    if not isinstance(data, dict):
+        return False, "plugin.json must be a JSON object"
+    name = data.get("name")
+    if not isinstance(name, str) or not _KEBAB_NAME_RE.match(name):
+        return False, f"invalid kebab-case plugin name: {name!r}"
+    version = data.get("version")
+    if not isinstance(version, str) or not version.strip():
+        return False, "plugin.json is missing version"
+    unknown = sorted(set(data.keys()) - _KNOWN_MANIFEST_KEYS)
+    if unknown:
+        return False, f"plugin.json contains unknown keys: {', '.join(unknown)}"
+    return True, f"{name} v{version}"
+
+
+def _check_hooks_json(plugin_root: Path) -> tuple[bool, str]:
+    nested_hooks = plugin_root / "hooks" / "hooks.json"
+    if nested_hooks.exists():
+        return False, "unexpected hooks/hooks.json; hooks.json must live at plugin root"
+    hooks_path = plugin_root / "hooks.json"
+    if not hooks_path.is_file():
+        return False, f"missing {hooks_path}"
+    try:
+        raw_text = hooks_path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except (OSError, ValueError) as exc:
+        return False, f"invalid hooks.json: {exc}"
+    if "$PLUGIN_ROOT" in raw_text or "${PLUGIN_ROOT}" in raw_text:
+        return False, "hooks.json must use relative ./scripts/ paths, not $PLUGIN_ROOT"
+    if not isinstance(data, dict) or not data:
+        return False, "hooks.json must be a non-empty JSON object"
+
+    # Support both {"bigquery-agent-analytics": {Event: [...]}} and flat {Event: [...]}.
+    events_found: set[str] = set()
+    script_refs: list[str] = []
+
+    def _scan_event_map(emap: Mapping[str, Any]) -> None:
+        for event_name, entries in emap.items():
+            if not isinstance(entries, list):
+                continue
+            events_found.add(event_name)
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                hooks_list = item.get("hooks") if isinstance(item.get("hooks"), list) else [item]
+                for hook in hooks_list:
+                    if not isinstance(hook, dict):
+                        continue
+                    cmd = hook.get("command")
+                    if isinstance(cmd, str):
+                        for tok in shlex.split(cmd):
+                            if tok.startswith("./scripts/") or tok.startswith("scripts/"):
+                                script_refs.append(tok)
+
+    for top_key, top_val in data.items():
+        if isinstance(top_val, dict):
+            _scan_event_map(top_val)
+        elif isinstance(top_val, list):
+            _scan_event_map({top_key: top_val})
+
+    for required in ("PreToolUse", "PostToolUse"):
+        if required not in events_found:
+            return False, f"hooks.json is missing required lifecycle hook {required}"
+
+    for ref in script_refs:
+        target = (plugin_root / ref).resolve()
+        if not target.is_file():
+            return False, f"hooks.json references missing script {ref}"
+
+    return True, f"{len(events_found)} hook events validated"
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+    plugin_root = Path(args.plugin_root).expanduser().resolve() if args.plugin_root else _PLUGIN_ROOT
+
+    checks: list[dict[str, Any]] = []
+
+    def _record(name: str, ok: bool, detail: str, *, advisory: bool = False) -> None:
+        checks.append({
+            "name": name,
+            "ok": ok,
+            "advisory": advisory,
+            "detail": detail,
+        })
+
+    _record(
+        "python_version",
+        sys.version_info >= (3, 9),
+        f"Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+    )
+
+    m_ok, m_detail = _check_plugin_manifest(plugin_root)
+    _record("plugin_manifest", m_ok, m_detail)
+
+    h_ok, h_detail = _check_hooks_json(plugin_root)
+    _record("hooks_config", h_ok, h_detail)
+
+    cfg = _resolve_config(workspace, config_path=cfg_path)
+    cfg_enabled = bool(getattr(cfg, "enabled", False))
+    gcp_project = str(getattr(cfg, "gcp_project", "") or "")
+    dataset = str(getattr(cfg, "dataset", "") or "")
+    table = str(getattr(cfg, "table", "agent_events") or "agent_events")
+    if cfg_enabled and (not gcp_project or not dataset):
+        _record(
+            "config_resolution",
+            False,
+            "logging is enabled but gcp_project or dataset is empty",
+        )
+    else:
+        _record(
+            "config_resolution",
+            True,
+            f"enabled={cfg_enabled}, agy_project={getattr(cfg, 'agy_project', '')}, "
+            f"dest={gcp_project or '<unset>'}.{dataset or '<unset>'}.{table}",
+        )
+
+    spool_root = _spool._spool_root(cfg)
+    sp_root_ok, sp_root_msg = _spool.check_dir_security(spool_root)
+    dest_dir = _spool.destination_dir(cfg)
+    sp_dest_ok, sp_dest_msg = _spool.check_dir_security(dest_dir)
+    if not sp_root_ok:
+        _record("spool_permissions", False, f"{spool_root}: {sp_root_msg}")
+    elif not sp_dest_ok:
+        _record("spool_permissions", False, f"{dest_dir}: {sp_dest_msg}")
+    else:
+        _record("spool_permissions", True, f"{dest_dir}: {sp_dest_msg}")
+
+    state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
+    if state_dir_raw:
+        st_ok, st_msg = _spool.check_dir_security(Path(state_dir_raw).expanduser())
+        _record("state_permissions", st_ok, f"{state_dir_raw}: {st_msg}")
+
+    if args.live:
+        if not gcp_project or not dataset:
+            _record(
+                "live_bigquery",
+                False,
+                "cannot run --live check without gcp_project and dataset configured",
+            )
+        else:
+            client = _bq_rest.BigQueryRestClient.from_config(cfg)
+            res = client.check_access(gcp_project, dataset, table)
+            auto_create = bool(getattr(cfg, "auto_create_table", True))
+            live_ok = (
+                bool(res.get("token_ok"))
+                and bool(res.get("dataset_exists"))
+                and (bool(res.get("table_exists")) or auto_create)
+                and not res.get("error")
+            )
+            detail = (
+                f"token_ok={res['token_ok']} dataset_exists={res['dataset_exists']} "
+                f"table_exists={res['table_exists']}"
+            )
+            if res.get("error"):
+                detail = f"{detail} error={res['error']}"
+            _record("live_bigquery", live_ok, detail)
+    else:
+        has_token_env = bool(os.environ.get("BQAA_ACCESS_TOKEN", "").strip())
+        has_cmd = bool(getattr(cfg, "access_token_command", None))
+        has_adc = _bq_rest._find_adc_path(os.environ) is not None
+        has_gcloud = shutil.which("gcloud") is not None
+        cred_ok = has_token_env or has_cmd or has_adc or has_gcloud
+        _record(
+            "credentials_detected",
+            cred_ok,
+            f"env_token={has_token_env} cmd={has_cmd} adc={has_adc} gcloud={has_gcloud}",
+            advisory=not cfg_enabled,
+        )
+
+    overall_ok = all(c["ok"] or c["advisory"] for c in checks)
+    payload = {"ok": overall_ok, "plugin_root": str(plugin_root), "checks": checks}
+    lines = [f"Doctor summary: {'PASS' if overall_ok else 'FAIL'}"]
+    for c in checks:
+        marker = "PASS" if c["ok"] else ("WARN" if c["advisory"] else "FAIL")
+        lines.append(f"  [{marker}] {c['name']}: {c['detail']}")
+    _emit(payload, as_json=bool(args.json), text_lines=lines)
+    return 0 if overall_ok else 1
+
+
+def _cmd_flush(args: argparse.Namespace) -> int:
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+    cfg = _resolve_config(workspace, config_path=cfg_path)
+
+    if bool(getattr(cfg, "dry_run", False)):
+        stats = _spool.spool_stats(cfg)
+        payload = {
+            "action": "flush",
+            "dry_run": True,
+            "message": "dry_run is enabled; skipped network drain",
+            "spool": stats,
+        }
+        _emit(
+            payload,
+            as_json=bool(args.json),
+            text_lines=[
+                f"dry_run is enabled; {stats['pending_rows']} row(s) remain in {stats['dest_dir']}"
+            ],
+        )
+        return 0
+
+    targets: list[Path] = []
+    if args.all:
+        root = _spool._spool_root(cfg)
+        if root.is_dir():
+            for entry in sorted(root.iterdir()):
+                if entry.is_dir() and not entry.is_symlink() and entry.name.startswith("dest-"):
+                    targets.append(entry)
+    else:
+        targets.append(_spool.destination_dir(cfg))
+
+    results: list[dict[str, Any]] = []
+    for dest in targets:
+        res = _drainer.drain_destination(
+            dest,
+            cfg,
+            once=True,
+            ignore_backoff=True,
+            deadline_s=float(args.timeout),
+        )
+        results.append(res)
+
+    total_sent = sum(r["rows_sent"] for r in results)
+    total_dead = sum(r["rows_dead_lettered"] for r in results)
+    total_retried = sum(r["files_retried"] for r in results)
+    total_remaining = sum(r["pending_remaining"] for r in results)
+    ok = total_dead == 0 and total_retried == 0 and total_remaining == 0
+
+    payload = {
+        "action": "flush",
+        "ok": ok,
+        "rows_sent": total_sent,
+        "rows_dead_lettered": total_dead,
+        "files_retried": total_retried,
+        "pending_remaining": total_remaining,
+        "destinations": results,
+    }
+    _emit(
+        payload,
+        as_json=bool(args.json),
+        text_lines=[
+            f"Flush complete: sent={total_sent} dead_lettered={total_dead} "
+            f"retried_files={total_retried} pending_remaining={total_remaining}"
+        ],
+    )
+    return 0 if ok else 1
+
+
+def _cmd_backfill(args: argparse.Namespace) -> int:
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+    cfg = _resolve_config(workspace, config_path=cfg_path)
+    dest = _spool.destination_dir(cfg)
+    replayed = _spool.replay_dead_letters(dest)
+
+    drain_res: dict[str, Any] | None = None
+    if not args.no_flush and not bool(getattr(cfg, "dry_run", False)) and replayed["replayed_files"] > 0:
+        drain_res = _drainer.drain_destination(
+            dest,
+            cfg,
+            once=True,
+            ignore_backoff=True,
+            deadline_s=float(args.timeout),
+        )
+
+    ok = True
+    if drain_res is not None:
+        ok = (
+            drain_res["rows_dead_lettered"] == 0
+            and drain_res["files_retried"] == 0
+            and drain_res["pending_remaining"] == 0
+        )
+
+    payload = {
+        "action": "backfill",
+        "ok": ok,
+        "dest_dir": str(dest),
+        "replayed": replayed,
+        "drain": drain_res,
+    }
+    lines = [
+        f"Replayed {replayed['replayed_files']} dead-letter file(s) "
+        f"({replayed['replayed_rows']} row(s)) in {dest}"
+    ]
+    if drain_res is not None:
+        lines.append(
+            f"Drain result: outcome={drain_res['outcome']} sent={drain_res['rows_sent']} "
+            f"dead_lettered={drain_res['rows_dead_lettered']} pending={drain_res['pending_remaining']}"
+        )
+    _emit(payload, as_json=bool(args.json), text_lines=lines)
+    return 0 if ok else 1
+
+
+def _discover_transcript_files(target: Path) -> list[Path]:
+    if target.is_symlink():
+        raise ValueError(f"Refusing symlink transcript path: {target}")
+    if target.is_file():
+        return [target]
+    if not target.is_dir():
+        raise FileNotFoundError(f"Transcript path does not exist: {target}")
+
+    found: list[Path] = []
+    for root, dirs, files in os.walk(target, followlinks=False):
+        dirs[:] = [d for d in sorted(dirs) if not (Path(root) / d).is_symlink()]
+        for fname in sorted(files):
+            if fname in ("transcript_full.jsonl", "transcript.jsonl"):
+                cand = Path(root) / fname
+                if not cand.is_symlink():
+                    found.append(cand)
+    # Prefer transcript_full.jsonl when both exist in the same folder.
+    by_parent: dict[Path, list[Path]] = {}
+    for p in found:
+        by_parent.setdefault(p.parent, []).append(p)
+    selected: list[Path] = []
+    for parent in sorted(by_parent.keys()):
+        group = by_parent[parent]
+        full = [p for p in group if p.name == "transcript_full.jsonl"]
+        selected.append(full[0] if full else group[0])
+    return selected
+
+
+def _infer_conversation_id(transcript_path: Path, explicit: str | None) -> str:
+    if explicit:
+        return explicit.strip()
+    parts = transcript_path.resolve().parts
+    # Typical layout: .../<conversation_id>/.system_generated/logs/transcript_full.jsonl
+    for idx, part in enumerate(parts):
+        if part == ".system_generated" and idx >= 1:
+            return parts[idx - 1]
+    parent_name = transcript_path.parent.name
+    if parent_name and parent_name not in ("logs", ".", "/"):
+        return parent_name
+    return hashlib.sha256(str(transcript_path.resolve()).encode("utf-8")).hexdigest()[:16]
+
+
+def _read_all_transcript_steps(transcript_mod: Any, path: Path) -> list[dict[str, Any]]:
+    if transcript_mod is not None and callable(
+        getattr(transcript_mod, "iter_transcript_steps", None)
+    ):
+        fn = transcript_mod.iter_transcript_steps
+        accepts_prev_inode = "prev_inode" in inspect.signature(fn).parameters
+        all_steps: list[dict[str, Any]] = []
+        offset = 0
+        prev_inode: int | None = None
+        while True:
+            kwargs: dict[str, Any] = {"offset": offset, "max_bytes": 1024 * 1024}
+            if accepts_prev_inode and prev_inode is not None:
+                kwargs["prev_inode"] = prev_inode
+            steps, new_offset, inode = fn(path, **kwargs)
+            all_steps.extend(steps)
+            if new_offset <= offset:
+                break
+            offset = new_offset
+            prev_inode = inode
+        return all_steps
+
+    # Fallback regular-file JSONL reader when transcript.py is unavailable.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    steps_out: list[dict[str, Any]] = []
+    for idx, line in enumerate(raw.splitlines()):
+        text = line.decode("utf-8", errors="replace").strip()
+        if not text:
+            continue
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                obj.setdefault("step_index", idx)
+                steps_out.append(obj)
+        except ValueError:
+            continue
+    return steps_out
+
+
+def _steps_to_rows(
+    transcript_mod: Any,
+    steps: list[dict[str, Any]],
+    cfg: Any,
+    conversation_id: str,
+) -> list[dict[str, Any]]:
+    if transcript_mod is not None and callable(getattr(transcript_mod, "steps_to_rows", None)):
+        fn = transcript_mod.steps_to_rows
+        sig = inspect.signature(fn)
+        kwargs: dict[str, Any] = {}
+        if "writer_mode" in sig.parameters:
+            kwargs["writer_mode"] = "import"
+        elif "mode" in sig.parameters:
+            kwargs["mode"] = "import"
+        return list(fn(steps, cfg, conversation_id, **kwargs))
+
+    # Minimal deterministic fallback when transcript.py is not yet present.
+    rows: list[dict[str, Any]] = []
+    agy_project = str(getattr(cfg, "agy_project", "antigravity") or "antigravity")
+    user_id = str(getattr(cfg, "user_id", "") or "") or None
+    for fallback_idx, step in enumerate(steps):
+        step_idx = step.get("step_index", fallback_idx)
+        step_type = str(step.get("type") or step.get("step_type") or "STEP")
+        event_type = {
+            "USER_INPUT": "USER_MESSAGE_RECEIVED",
+            "PLANNER_RESPONSE": "LLM_RESPONSE",
+            "RUN_COMMAND": "TOOL_COMPLETED",
+            "ERROR_MESSAGE": "LLM_ERROR",
+        }.get(step_type, "STATE_DELTA")
+        event_id = hashlib.sha256(
+            f"agy:{conversation_id}:{event_type}:{step_idx}:".encode("utf-8")
+        ).hexdigest()[:32]
+        ts = str(step.get("timestamp") or "1970-01-01T00:00:00.000000Z")
+        status = "ERROR" if str(step.get("status") or "").upper() == "ERROR" else "OK"
+        rows.append({
+            "timestamp": ts,
+            "event_id": event_id,
+            "event_type": event_type,
+            "agent": agy_project,
+            "session_id": conversation_id,
+            "invocation_id": None,
+            "user_id": user_id,
+            "trace_id": None,
+            "span_id": None,
+            "parent_span_id": None,
+            "content": json.dumps({"step_index": step_idx, "type": step_type}),
+            "content_parts": [],
+            "attributes": json.dumps({
+                "agy_project": agy_project,
+                "privacy_mode": getattr(cfg, "privacy_mode", "full"),
+                "tags": dict(getattr(cfg, "tags", {}) or {}),
+                "writer": {
+                    "plugin": "bigquery-agent-analytics-antigravity",
+                    "version": "0.1.0",
+                    "mode": "import",
+                },
+            }),
+            "latency_ms": None,
+            "status": status,
+            "error_message": None,
+            "is_truncated": False,
+        })
+    return rows
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+    cfg = _resolve_config(workspace, config_path=cfg_path)
+    target = Path(args.path).expanduser()
+    files = _discover_transcript_files(target)
+    transcript_mod = _import_sibling("transcript")
+
+    all_rows: list[dict[str, Any]] = []
+    file_summaries: list[dict[str, Any]] = []
+
+    for fpath in files:
+        conv_id = _infer_conversation_id(
+            fpath, args.conversation_id if len(files) == 1 else None
+        )
+        steps = _read_all_transcript_steps(transcript_mod, fpath)
+        rows = _steps_to_rows(transcript_mod, steps, cfg, conv_id)
+        all_rows.extend(rows)
+        file_summaries.append({
+            "path": str(fpath),
+            "conversation_id": conv_id,
+            "steps": len(steps),
+            "rows": len(rows),
+        })
+
+    enqueued_files: list[str] = []
+    drain_res: dict[str, Any] | None = None
+    dry_run = bool(args.dry_run)
+
+    if not dry_run and all_rows:
+        written = _spool.enqueue_rows(cfg, all_rows)
+        enqueued_files = [str(p) for p in written]
+        if args.flush and not bool(getattr(cfg, "dry_run", False)):
+            dest = _spool.destination_dir(cfg)
+            drain_res = _drainer.drain_destination(
+                dest,
+                cfg,
+                once=True,
+                ignore_backoff=True,
+                deadline_s=float(args.timeout),
+            )
+
+    event_ids = [r.get("event_id") for r in all_rows if isinstance(r.get("event_id"), str)]
+    ok = True
+    if drain_res is not None:
+        ok = (
+            drain_res["rows_dead_lettered"] == 0
+            and drain_res["files_retried"] == 0
+            and drain_res["pending_remaining"] == 0
+        )
+
+    payload = {
+        "action": "import",
+        "ok": ok,
+        "dry_run": dry_run,
+        "files_scanned": len(files),
+        "rows_built": len(all_rows),
+        "rows_enqueued": 0 if dry_run else len(all_rows),
+        "enqueued_files": enqueued_files,
+        "event_ids": event_ids,
+        "files": file_summaries,
+        "drain": drain_res,
+    }
+    lines = [
+        f"Import ({'dry-run' if dry_run else 'enqueued'}): "
+        f"{len(files)} file(s), {len(all_rows)} row(s)"
+    ]
+    if drain_res is not None:
+        lines.append(
+            f"Flush result: outcome={drain_res['outcome']} sent={drain_res['rows_sent']} "
+            f"dead_lettered={drain_res['rows_dead_lettered']}"
+        )
+    _emit(payload, as_json=bool(args.json), text_lines=lines)
+    return 0 if ok else 1
+
+
+def _cmd_drain(args: argparse.Namespace) -> int:
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+    cfg = _resolve_config(workspace, config_path=cfg_path)
+    dest = Path(args.dest_dir).expanduser() if args.dest_dir else _spool.destination_dir(cfg)
+    res = _drainer.drain_destination(
+        dest,
+        cfg,
+        once=bool(args.once),
+        ignore_backoff=bool(args.ignore_backoff),
+        deadline_s=float(args.timeout),
+        idle_exit_s=float(args.idle_exit),
+    )
+    _emit(
+        res,
+        as_json=bool(args.json),
+        text_lines=[
+            f"Drain finished: outcome={res['outcome']} sent={res['rows_sent']} "
+            f"dead_lettered={res['rows_dead_lettered']} pending={res['pending_remaining']}"
+        ],
+    )
+    return 0
+
+
+def _add_shared_flags(parser: argparse.ArgumentParser, *, is_subparser: bool) -> None:
+    if is_subparser:
+        parser.add_argument(
+            "--json",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Emit machine-readable JSON output.",
+        )
+        parser.add_argument(
+            "--config",
+            default=argparse.SUPPRESS,
+            help="Path to global bqaa.json config file.",
+        )
+        parser.add_argument(
+            "--workspace",
+            default=argparse.SUPPRESS,
+            help="Workspace root directory (defaults to current directory).",
+        )
+    else:
+        parser.add_argument(
+            "--json",
+            action="store_true",
+            default=False,
+            help="Emit machine-readable JSON output.",
+        )
+        parser.add_argument(
+            "--config",
+            default=None,
+            help="Path to global bqaa.json config file.",
+        )
+        parser.add_argument(
+            "--workspace",
+            default=None,
+            help="Workspace root directory (defaults to current directory).",
+        )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="bqaa_agy.py",
+        description="Manage BigQuery Agent Analytics for Antigravity workspaces.",
+    )
+    _add_shared_flags(parser, is_subparser=False)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_enable = subparsers.add_parser("enable", help="Enable analytics for a workspace or globally.")
+    _add_shared_flags(p_enable, is_subparser=True)
+    p_enable.add_argument("--gcp-project", "--project", dest="gcp_project", default=None)
+    p_enable.add_argument("--dataset", default=None)
+    p_enable.add_argument("--table", default=None)
+    p_enable.add_argument("--location", default=None)
+    p_enable.add_argument("--agy-project", default=None)
+    p_enable.add_argument("--privacy-mode", choices=("full", "metadata_only"), default=None)
+    p_enable.add_argument("--tag", action="append", default=[], help="KEY=VALUE metadata tag.")
+    p_enable.add_argument("--no-auto-create-table", action="store_true", default=False)
+    p_enable.add_argument("--dry-run", action="store_true", default=False)
+    scope_en = p_enable.add_mutually_exclusive_group()
+    scope_en.add_argument("--global", dest="is_global", action="store_true", default=False)
+    scope_en.add_argument("--local", action="store_true", default=False)
+    p_enable.set_defaults(func=_cmd_enable)
+
+    p_disable = subparsers.add_parser("disable", help="Disable analytics for a workspace or globally.")
+    _add_shared_flags(p_disable, is_subparser=True)
+    scope_dis = p_disable.add_mutually_exclusive_group()
+    scope_dis.add_argument("--global", dest="is_global", action="store_true", default=False)
+    scope_dis.add_argument("--local", action="store_true", default=False)
+    p_disable.set_defaults(func=_cmd_disable)
+
+    p_projects = subparsers.add_parser("projects", help="List configured Antigravity project routing rules.")
+    _add_shared_flags(p_projects, is_subparser=True)
+    p_projects.set_defaults(func=_cmd_projects)
+
+    p_status = subparsers.add_parser("status", help="Show resolved config and spool/drainer status.")
+    _add_shared_flags(p_status, is_subparser=True)
+    p_status.set_defaults(func=_cmd_status)
+
+    p_doctor = subparsers.add_parser("doctor", help="Validate plugin manifest, hooks, permissions, and BigQuery access.")
+    _add_shared_flags(p_doctor, is_subparser=True)
+    p_doctor.add_argument("--live", action="store_true", default=False, help="Verify live token and BigQuery dataset/table access.")
+    p_doctor.add_argument("--plugin-root", default=None, help="Override plugin root directory for validation.")
+    p_doctor.set_defaults(func=_cmd_doctor)
+
+    p_flush = subparsers.add_parser("flush", help="Synchronously drain pending spooled rows to BigQuery.")
+    _add_shared_flags(p_flush, is_subparser=True)
+    p_flush.add_argument("--timeout", type=float, default=30.0)
+    p_flush.add_argument("--all", action="store_true", default=False, help="Flush all destination spools.")
+    p_flush.set_defaults(func=_cmd_flush)
+
+    p_backfill = subparsers.add_parser("backfill", help="Replay quarantined dead-letter envelopes back to BigQuery.")
+    _add_shared_flags(p_backfill, is_subparser=True)
+    p_backfill.add_argument("--no-flush", action="store_true", default=False, help="Re-enqueue dead-letter files without draining immediately.")
+    p_backfill.add_argument("--timeout", type=float, default=30.0)
+    p_backfill.set_defaults(func=_cmd_backfill)
+
+    p_import = subparsers.add_parser("import", help="Import historical transcript_full.jsonl files or brain directories.")
+    _add_shared_flags(p_import, is_subparser=True)
+    p_import.add_argument("path", help="Path to a transcript_full.jsonl file or directory containing transcripts.")
+    p_import.add_argument("--conversation-id", default=None, help="Override conversation_id when importing a single file.")
+    p_import.add_argument("--dry-run", action="store_true", default=False, help="Parse and redact rows without writing to spool or BigQuery.")
+    p_import.add_argument("--flush", action="store_true", default=False, help="Immediately flush imported rows to BigQuery.")
+    p_import.add_argument("--timeout", type=float, default=30.0)
+    p_import.set_defaults(func=_cmd_import)
+
+    p_drain = subparsers.add_parser("drain", help="Run the drainer directly in the foreground.")
+    _add_shared_flags(p_drain, is_subparser=True)
+    p_drain.add_argument("--dest-dir", default=None)
+    p_drain.add_argument("--once", action="store_true", default=False)
+    p_drain.add_argument("--ignore-backoff", action="store_true", default=False)
+    p_drain.add_argument("--timeout", type=float, default=60.0)
+    p_drain.add_argument("--idle-exit", type=float, default=5.0)
+    p_drain.set_defaults(func=_cmd_drain)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        return int(args.func(args))
+    except (ValueError, FileNotFoundError, OSError) as exc:
+        if bool(getattr(args, "json", False)):
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

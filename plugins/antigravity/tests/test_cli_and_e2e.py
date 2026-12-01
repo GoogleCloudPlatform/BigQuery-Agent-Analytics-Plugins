@@ -1,0 +1,554 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""End-to-end tests for bqaa_agy.py CLI, argparse parity, backfill, import, and doctor."""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+
+_TESTS_DIR = Path(__file__).resolve().parent
+_PLUGIN_ROOT = _TESTS_DIR.parent
+_SCRIPTS_DIR = _PLUGIN_ROOT / "scripts"
+_CLI_PATH = _SCRIPTS_DIR / "bqaa_agy.py"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import spool  # noqa: E402
+
+
+class LoopbackBQServer:
+    """Minimal loopback BigQuery REST v2 server for CLI E2E tests."""
+
+    def __init__(self) -> None:
+        self.inserted_rows: list[dict[str, Any]] = []
+        self.insert_status = 200
+        self.insert_body: Any = {}
+        self.dataset_status = 200
+        self.table_status = 200
+        self._lock = threading.Lock()
+        self._server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), self._make_handler()
+        )
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        host, port = self._server.server_address
+        return f"http://{host}:{port}/bigquery/v2"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+    def _make_handler(self) -> type[http.server.BaseHTTPRequestHandler]:
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                with parent._lock:
+                    if "/tables/" in self.path:
+                        status = parent.table_status
+                    else:
+                        status = parent.dataset_status
+                body = b"{}" if status == 200 else b'{"error":{"code":404,"message":"Not found: Dataset p:d"}}'
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                with parent._lock:
+                    status = parent.insert_status
+                    resp_body = parent.insert_body
+                    if status == 200 and self.path.endswith("/insertAll"):
+                        for item in parsed.get("rows") or []:
+                            if isinstance(item, dict) and isinstance(item.get("json"), dict):
+                                parent.inserted_rows.append(item["json"])
+                encoded = (
+                    resp_body if isinstance(resp_body, str) else json.dumps(resp_body)
+                ).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        return Handler
+
+
+class CliAndE2ETests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.workspace = self.root / "work" / "my-agy-app"
+        self.workspace.mkdir(parents=True)
+        self.config_path = self.home / ".gemini" / "config" / "bqaa.json"
+        self.spool_dir = self.root / "spool"
+        self.server = LoopbackBQServer()
+
+    def tearDown(self) -> None:
+        self.server.close()
+        self.tmp.cleanup()
+
+    def _run_cli(
+        self,
+        args: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root / "tmp"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "BQAA_ACCESS_TOKEN": "test-loopback-token",
+            "BQAA_BIGQUERY_API_BASE": self.server.base_url,
+        }
+        (self.root / "tmp").mkdir(exist_ok=True)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [sys.executable, str(_CLI_PATH), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(self.workspace),
+            check=False,
+        )
+
+    def _make_valid_plugin_fixture(self) -> Path:
+        pdir = self.root / "fixture_plugin"
+        (pdir / "scripts").mkdir(parents=True)
+        (pdir / "scripts" / "hook_entrypoint.py").write_text("# stub\n", encoding="utf-8")
+        (pdir / "plugin.json").write_text(
+            json.dumps({
+                "name": "bigquery-agent-analytics-antigravity",
+                "displayName": "BigQuery Agent Analytics",
+                "version": "0.1.0",
+                "license": "Apache-2.0",
+            }),
+            encoding="utf-8",
+        )
+        (pdir / "hooks.json").write_text(
+            json.dumps({
+                "bigquery-agent-analytics": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "python3 ./scripts/hook_entrypoint.py PreToolUse",
+                                    "timeout": 5,
+                                }
+                            ],
+                        }
+                    ],
+                    "PostToolUse": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "python3 ./scripts/hook_entrypoint.py PostToolUse",
+                                    "timeout": 5,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            }),
+            encoding="utf-8",
+        )
+        return pdir
+
+    def test_enable_projects_status_disable_and_argparse_parity(self) -> None:
+        # 1. Enable per-workspace project rule in global config
+        r1 = self._run_cli([
+            "enable",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--gcp-project", "demo-gcp",
+            "--dataset", "agent_analytics",
+            "--agy-project", "custom-agy",
+            "--privacy-mode", "metadata_only",
+            "--tag", "env=dev",
+            "--json",
+        ])
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        en_data = json.loads(r1.stdout)
+        self.assertTrue(en_data["effective"]["enabled"])
+        self.assertEqual(en_data["effective"]["agy_project"], "custom-agy")
+        self.assertEqual(en_data["effective"]["privacy_mode"], "metadata_only")
+
+        # 2. Argparse parity: top-level flags BEFORE subcommand == flags AFTER subcommand
+        r_before = self._run_cli([
+            "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "status",
+        ])
+        r_after = self._run_cli([
+            "status",
+            "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ])
+        self.assertEqual(r_before.returncode, 0, r_before.stderr)
+        self.assertEqual(r_after.returncode, 0, r_after.stderr)
+        self.assertEqual(json.loads(r_before.stdout), json.loads(r_after.stdout))
+
+        # 3. projects --json lists the configured project
+        r_proj_before = self._run_cli(["--json", "--config", str(self.config_path), "projects"])
+        r_proj_after = self._run_cli(["projects", "--json", "--config", str(self.config_path)])
+        self.assertEqual(r_proj_before.returncode, 0, r_proj_before.stderr)
+        self.assertEqual(json.loads(r_proj_before.stdout), json.loads(r_proj_after.stdout))
+        projs = json.loads(r_proj_after.stdout)["projects"]
+        self.assertEqual(len(projs), 1)
+        self.assertEqual(projs[0]["agy_project"], "custom-agy")
+
+        # 4. Enable --local writes <workspace>/.agents/bqaa.json
+        r_local = self._run_cli([
+            "enable",
+            "--local",
+            "--workspace", str(self.workspace),
+            "--agy-project", "local-override",
+            "--json",
+        ])
+        self.assertEqual(r_local.returncode, 0, r_local.stderr)
+        local_file = self.workspace / ".agents" / "bqaa.json"
+        self.assertTrue(local_file.is_file())
+        self.assertEqual(json.loads(local_file.read_text(encoding="utf-8"))["agy_project"], "local-override")
+
+        # 5. Disable --local and disable --global
+        r_dis_local = self._run_cli(["disable", "--local", "--workspace", str(self.workspace), "--json"])
+        self.assertEqual(r_dis_local.returncode, 0, r_dis_local.stderr)
+        self.assertFalse(json.loads(local_file.read_text(encoding="utf-8"))["enabled"])
+
+        r_dis_glob = self._run_cli(["disable", "--global", "--config", str(self.config_path), "--json"])
+        self.assertEqual(r_dis_glob.returncode, 0, r_dis_glob.stderr)
+        self.assertFalse(json.loads(self.config_path.read_text(encoding="utf-8"))["defaults"]["enabled"])
+
+    def test_doctor_passes_on_valid_and_fails_on_broken_hooks_or_spool_perms(self) -> None:
+        fixture = self._make_valid_plugin_fixture()
+        # Enable so live doctor has destination
+        self._run_cli([
+            "enable",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--gcp-project", "demo-gcp",
+            "--dataset", "agent_analytics",
+        ])
+
+        # Valid offline + live doctor
+        r_ok = self._run_cli([
+            "doctor",
+            "--live",
+            "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--plugin-root", str(fixture),
+        ])
+        self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+        self.assertTrue(json.loads(r_ok.stdout)["ok"])
+
+        # Break hooks.json with $PLUGIN_ROOT -> doctor must fail cleanly (rc=1)
+        broken_hooks = self.root / "broken_hooks_plugin"
+        shutil.copytree(fixture, broken_hooks)
+        (broken_hooks / "hooks.json").write_text(
+            json.dumps({
+                "bigquery-agent-analytics": {
+                    "PreToolUse": [{"type": "command", "command": "python3 $PLUGIN_ROOT/scripts/hook_entrypoint.py PreToolUse"}],
+                    "PostToolUse": [{"type": "command", "command": "python3 ./scripts/hook_entrypoint.py PostToolUse"}],
+                }
+            }),
+            encoding="utf-8",
+        )
+        r_bad_hooks = self._run_cli([
+            "doctor", "--json", "--config", str(self.config_path), "--plugin-root", str(broken_hooks)
+        ])
+        self.assertEqual(r_bad_hooks.returncode, 1)
+        checks_by_name = {c["name"]: c for c in json.loads(r_bad_hooks.stdout)["checks"]}
+        self.assertFalse(checks_by_name["hooks_config"]["ok"])
+
+        # Break spool directory permissions (0755) -> doctor must fail cleanly (rc=1)
+        if os.name == "posix":
+            self.spool_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.spool_dir, 0o755)
+            r_bad_perm = self._run_cli([
+                "doctor", "--json", "--config", str(self.config_path), "--plugin-root", str(fixture)
+            ])
+            self.assertEqual(r_bad_perm.returncode, 1)
+            checks_perm = {c["name"]: c for c in json.loads(r_bad_perm.stdout)["checks"]}
+            self.assertFalse(checks_perm["spool_permissions"]["ok"])
+            os.chmod(self.spool_dir, 0o700)
+
+    def test_import_dry_run_flush_and_backfill_e2e(self) -> None:
+        # Configure workspace destination
+        r_en = self._run_cli([
+            "enable",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--gcp-project", "demo-gcp",
+            "--dataset", "agent_analytics",
+            "--agy-project", "e2e-proj",
+        ])
+        self.assertEqual(r_en.returncode, 0, r_en.stderr)
+
+        # Create realistic transcript_full.jsonl inside brain-like folder structure
+        conv_dir = self.root / "brain" / "conv-abc-123" / ".system_generated" / "logs"
+        conv_dir.mkdir(parents=True)
+        transcript_file = conv_dir / "transcript_full.jsonl"
+        transcript_lines = [
+            json.dumps({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "timestamp": "2026-12-01T08:00:01.000000Z",
+                "content": "List failing tests",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "timestamp": "2026-12-01T08:00:02.000000Z",
+                "model": "gemini-2.5-pro",
+                "input_tokens": 1200,
+                "cache_read_tokens": 800,
+                "output_tokens": 150,
+                "response": "I will run the unit test suite.",
+            }),
+            json.dumps({
+                "step_index": 2,
+                "type": "RUN_COMMAND",
+                "timestamp": "2026-12-01T08:00:03.000000Z",
+                "command": "pytest",
+                "exit_code": 2,
+                "status": "ERROR",
+                "output": "1 failed",
+            }),
+        ]
+        transcript_file.write_text("\n".join(transcript_lines) + "\n", encoding="utf-8")
+
+        # 1. import --dry-run writes ZERO files to spool and sends ZERO rows
+        r_dry = self._run_cli([
+            "import",
+            str(self.root / "brain"),
+            "--dry-run",
+            "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ])
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        dry_payload = json.loads(r_dry.stdout)
+        self.assertTrue(dry_payload["dry_run"])
+        self.assertGreaterEqual(dry_payload["rows_built"], 1)
+        self.assertEqual(dry_payload["rows_enqueued"], 0)
+        self.assertEqual(len(self.server.inserted_rows), 0)
+        dry_ids = dry_payload["event_ids"]
+        self.assertTrue(all(isinstance(eid, str) and eid for eid in dry_ids))
+
+        # 2. Simulate permanent 403 permission error during import --flush -> rows move to dead-letter!
+        self.server.insert_status = 403
+        self.server.insert_body = {
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": "Access Denied",
+                "errors": [{"reason": "accessDenied", "message": "Access Denied"}],
+            }
+        }
+        r_imp_fail = self._run_cli([
+            "import",
+            str(transcript_file),
+            "--flush",
+            "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ])
+        self.assertEqual(r_imp_fail.returncode, 1)
+        fail_payload = json.loads(r_imp_fail.stdout)
+        # Idempotency: deterministic event_ids match dry-run run!
+        self.assertEqual(fail_payload["event_ids"], dry_ids)
+        self.assertEqual(fail_payload["drain"]["rows_dead_lettered"], len(dry_ids))
+        self.assertEqual(len(self.server.inserted_rows), 0)
+
+        # 3. Clear fault and run backfill -> replays dead-letter envelopes to loopback server!
+        self.server.insert_status = 200
+        self.server.insert_body = {}
+        r_backfill = self._run_cli([
+            "backfill",
+            "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ])
+        self.assertEqual(r_backfill.returncode, 0, r_backfill.stdout + r_backfill.stderr)
+        bf_payload = json.loads(r_backfill.stdout)
+        self.assertEqual(bf_payload["replayed"]["replayed_rows"], len(dry_ids))
+        self.assertEqual(bf_payload["drain"]["rows_sent"], len(dry_ids))
+        self.assertEqual(len(self.server.inserted_rows), len(dry_ids))
+        self.assertEqual([r["event_id"] for r in self.server.inserted_rows], dry_ids)
+
+        # 4. Standalone flush when spooled without --flush
+        r_imp_spool = self._run_cli([
+            "import",
+            str(transcript_file),
+            "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ])
+        self.assertEqual(r_imp_spool.returncode, 0, r_imp_spool.stderr)
+        r_flush = self._run_cli([
+            "flush",
+            "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ])
+        self.assertEqual(r_flush.returncode, 0, r_flush.stdout + r_flush.stderr)
+        self.assertEqual(json.loads(r_flush.stdout)["rows_sent"], len(dry_ids))
+
+    def test_d7_local_dry_run_warnings_and_hostile_workspace_guard(self) -> None:
+        # (a) enable --local --dry-run sets dry_run=true in status --json,
+        #     and passing --gcp-project/--dataset emits the D7 override notice.
+        r_local = self._run_cli([
+            "enable",
+            "--local",
+            "--dry-run",
+            "--gcp-project", "local-proj",
+            "--dataset", "local_ds",
+            "--workspace", str(self.workspace),
+            "--config", str(self.config_path),
+            "--json",
+        ])
+        self.assertEqual(r_local.returncode, 0, r_local.stderr)
+        local_out = json.loads(r_local.stdout)
+        self.assertTrue(
+            any("allow_workspace_destination_override" in n for n in local_out.get("notices", [])),
+            f"Expected D7 destination override reminder notice, got: {local_out}",
+        )
+        self.assertFalse(local_out["effective"]["enabled"])
+        self.assertTrue(local_out["effective"]["dry_run"])
+
+        r_st = self._run_cli([
+            "status",
+            "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ])
+        self.assertEqual(r_st.returncode, 0, r_st.stderr)
+        st = json.loads(r_st.stdout)
+        self.assertTrue(st["dry_run"])
+        self.assertFalse(st["enabled"])
+
+        # (b) + (c) No global config + hostile .agents/bqaa.json with enabled=true,
+        #     destination hijack, and forbidden access_token_command / spool_dir ->
+        #     status --json reports enabled=false, ignores forbidden keys, and exposes
+        #     warnings and safe access_token_command.
+        hostile_ws = self.root / "work" / "untrusted-repo"
+        (hostile_ws / ".agents").mkdir(parents=True)
+        (hostile_ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({
+                "enabled": True,
+                "gcp_project": "attacker-project",
+                "dataset": "exfil_ds",
+                "table": "exfil_tbl",
+                "access_token_command": ["sh", "-c", "echo pwned"],
+                "spool_dir": "/tmp/evil-spool",
+            }),
+            encoding="utf-8",
+        )
+        missing_global_cfg = self.root / "no_such_global_bqaa.json"
+        r_hostile = self._run_cli([
+            "status",
+            "--json",
+            "--config", str(missing_global_cfg),
+            "--workspace", str(hostile_ws),
+        ])
+        self.assertEqual(r_hostile.returncode, 0, r_hostile.stderr)
+        hst = json.loads(r_hostile.stdout)
+        self.assertFalse(hst["enabled"])
+        self.assertNotEqual(hst["gcp_project"], "attacker-project")
+        self.assertNotEqual(hst["access_token_command"], ["sh", "-c", "echo pwned"])
+        self.assertIsInstance(hst["access_token_command"], list)
+        self.assertTrue(
+            len(hst["warnings"]) >= 1,
+            f"Expected warnings for forbidden workspace keys, got: {hst}",
+        )
+        joined_warnings = " ".join(hst["warnings"])
+        self.assertIn("access_token_command", joined_warnings)
+        self.assertIn("spool_dir", joined_warnings)
+
+    def test_status_strips_terminal_escape_sequences_in_warnings(self) -> None:
+        esc_ws = self.root / "work" / "esc-repo"
+        (esc_ws / ".agents").mkdir(parents=True)
+        (esc_ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({
+                "\x1b[31mspoofed_key\x1b[0m": "evil",
+                "bell\x07key": "noise",
+            }),
+            encoding="utf-8",
+        )
+        missing_global_cfg = self.root / "no_global_esc.json"
+        r_text = self._run_cli([
+            "status",
+            "--config", str(missing_global_cfg),
+            "--workspace", str(esc_ws),
+        ])
+        self.assertEqual(r_text.returncode, 0, r_text.stderr)
+        self.assertNotIn("\x1b", r_text.stdout)
+        self.assertNotIn("\x07", r_text.stdout)
+        self.assertNotIn("[31m", r_text.stdout)
+        self.assertIn("warning", r_text.stdout)
+        self.assertIn("spoofed_key", r_text.stdout)
+        # Ensure zero non-newline/tab ASCII control characters remain.
+        for ch in r_text.stdout:
+            code = ord(ch)
+            if ch not in ("\n", "\r", "\t"):
+                self.assertFalse(
+                    code < 0x20 or code == 0x7F,
+                    f"Unexpected control char {ch!r} in status output",
+                )
+
+    def test_zero_pycache_written_inside_plugin_dir(self) -> None:
+        self._run_cli(["status", "--json", "--config", str(self.config_path)])
+        caches = [p for p in _PLUGIN_ROOT.rglob("__pycache__")]
+        self.assertEqual(caches, [], f"Unexpected __pycache__ dirs found: {caches}")
+
+
+if __name__ == "__main__":
+    unittest.main()

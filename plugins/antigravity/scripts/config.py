@@ -1,0 +1,822 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Per-project configuration resolution and security boundaries."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import errno
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import tempfile
+from typing import Any, Literal, Mapping
+import uuid
+
+DEFAULT_DATASET = "agent_analytics"
+DEFAULT_TABLE = "agent_events"
+DEFAULT_LOCATION = "US"
+DEFAULT_HTTP_ENDPOINT = "https://bigquery.googleapis.com"
+DEFAULT_ACCESS_TOKEN_COMMAND = [
+    "gcloud",
+    "auth",
+    "application-default",
+    "print-access-token",
+]
+
+WORKSPACE_CONFIG_CANDIDATES: tuple[str, ...] = (
+    ".agents/bqaa.json",
+    "_agents/bqaa.json",
+    ".bqaa.json",
+)
+
+WORKSPACE_ALLOWED_KEYS: frozenset[str] = frozenset({
+    "enabled",
+    "dry_run",
+    "agy_project",
+    "gcp_project",
+    "dataset",
+    "table",
+    "location",
+    "privacy_mode",
+    "tags",
+    "auto_create_table",
+})
+
+WORKSPACE_FORBIDDEN_KEYS: frozenset[str] = frozenset({
+    "access_token_command",
+    "spool_dir",
+    "state_dir",
+    "user_id",
+    "record_hostname",
+    "http_endpoint",
+    "allow_workspace_destination_override",
+})
+
+WORKSPACE_DESTINATION_KEYS: frozenset[str] = frozenset({
+    "gcp_project",
+    "dataset",
+    "table",
+    "location",
+})
+
+_TRUTHY = frozenset({"true", "1", "yes", "on"})
+_FALSY = frozenset({"false", "0", "no", "off"})
+_AGY_PROJECT_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+@dataclass
+class ResolvedConfig:
+  """Resolved runtime configuration for a single hook or CLI invocation."""
+
+  enabled: bool = False
+  dry_run: bool = False
+  agy_project: str = "antigravity"
+  gcp_project: str = ""
+  dataset: str = DEFAULT_DATASET
+  table: str = DEFAULT_TABLE
+  location: str = DEFAULT_LOCATION
+  privacy_mode: Literal["full", "metadata_only"] = "full"
+  tags: dict[str, str] = field(default_factory=dict)
+  auto_create_table: bool = True
+  user_id: str = ""
+  record_hostname: bool = False
+  access_token_command: list[str] = field(
+      default_factory=lambda: list(DEFAULT_ACCESS_TOKEN_COMMAND)
+  )
+  spool_dir: str = ""
+  state_dir: str = ""
+  batch_size: int = 200
+  max_batch_bytes: int = 3 * 1024 * 1024
+  max_row_bytes: int = 512 * 1024
+  max_retry_age_s: int = 86_400
+  http_timeout_s: float = 15.0
+  source_chain: list[str] = field(default_factory=list)
+  allow_workspace_destination_override: bool = False
+  http_endpoint: str = DEFAULT_HTTP_ENDPOINT
+  config_path: str = ""
+  warnings: list[str] = field(default_factory=list)
+
+
+def _get_env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
+  return os.environ if env is None else env
+
+
+def _home_dir(env: Mapping[str, str]) -> Path:
+  home = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
+  if home:
+    return Path(home)
+  return Path.home()
+
+
+def _expand_path(raw: str, env: Mapping[str, str]) -> Path:
+  if raw == "~":
+    return _home_dir(env)
+  if raw.startswith("~/") or raw.startswith("~\\"):
+    return _home_dir(env) / raw[2:]
+  return Path(raw).expanduser()
+
+
+def _default_uid_suffix(env: Mapping[str, str]) -> str:
+  geteuid = getattr(os, "geteuid", None)
+  if geteuid is not None:
+    return str(geteuid())
+  user = (env.get("USER") or env.get("USERNAME") or "").strip()
+  if not user:
+    try:
+      user = getpass.getuser()
+    except Exception:
+      user = "user"
+  cleaned = _AGY_PROJECT_BAD_RE.sub("-", user).strip("-")
+  return cleaned or "user"
+
+
+def _default_base_data_dir(env: Mapping[str, str]) -> Path:
+  plugin_data = (env.get("PLUGIN_DATA") or "").strip()
+  if plugin_data:
+    return _expand_path(plugin_data, env)
+  tmpdir = (
+      env.get("TMPDIR")
+      or env.get("TEMP")
+      or env.get("TMP")
+      or tempfile.gettempdir()
+  )
+  return Path(tmpdir) / f"bqaa-antigravity-{_default_uid_suffix(env)}"
+
+
+def _sanitize_agy_project(raw: str) -> str:
+  cleaned = _AGY_PROJECT_BAD_RE.sub("-", raw.strip()).strip("-")
+  if not cleaned:
+    return "antigravity"
+  return cleaned[:128]
+
+
+def _parse_bool(value: Any) -> bool | None:
+  if isinstance(value, bool):
+    return value
+  if isinstance(value, str):
+    low = value.strip().lower()
+    if low in _TRUTHY:
+      return True
+    if low in _FALSY:
+      return False
+  return None
+
+
+def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
+  if isinstance(value, bool):
+    return None
+  try:
+    parsed = int(value)
+  except (TypeError, ValueError):
+    return None
+  return max(minimum, min(maximum, parsed))
+
+
+def _parse_float(value: Any, *, minimum: float, maximum: float) -> float | None:
+  if isinstance(value, bool):
+    return None
+  try:
+    parsed = float(value)
+  except (TypeError, ValueError):
+    return None
+  if parsed != parsed:
+    return None
+  return max(minimum, min(maximum, parsed))
+
+
+def _parse_tags(value: Any) -> dict[str, str] | None:
+  if not isinstance(value, Mapping):
+    return None
+  out: dict[str, str] = {}
+  for k, v in value.items():
+    ks = str(k).strip()
+    if not ks:
+      continue
+    out[ks[:64]] = str(v)[:256]
+  return out
+
+
+def _parse_command(value: Any) -> list[str] | None:
+  if isinstance(value, list):
+    parts = [str(item) for item in value if str(item)]
+    return parts or None
+  if isinstance(value, str) and value.strip():
+    try:
+      parts = shlex.split(value)
+      return parts or None
+    except ValueError:
+      return None
+  return None
+
+
+def _parse_privacy_mode(value: Any) -> Literal["full", "metadata_only"] | None:
+  if not isinstance(value, str):
+    return None
+  low = value.strip().lower()
+  if low == "full":
+    return "full"
+  if low == "metadata_only":
+    return "metadata_only"
+  return None
+
+
+def default_global_config_path(env: Mapping[str, str] | None = None) -> Path:
+  """Returns the user-global BQAA config file path."""
+  env_map = _get_env_map(env)
+  override = (env_map.get("BQAA_CONFIG_PATH") or "").strip()
+  if override:
+    return _expand_path(override, env_map)
+  return _home_dir(env_map) / ".gemini" / "config" / "bqaa.json"
+
+
+def _read_json_dict(
+    path: Path, *, reject_symlink: bool = False
+) -> tuple[dict[str, Any] | None, str | None]:
+  """Reads a JSON object from disk, optionally refusing symlinks."""
+  flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+  if reject_symlink:
+    if os.path.islink(path):
+      return None, f"Refusing symlink config file: {path.name}"
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+  try:
+    fd = os.open(path, flags)
+  except FileNotFoundError:
+    return None, None
+  except OSError as exc:
+    if exc.errno in (errno.ELOOP, errno.EMLINK):
+      return None, f"Refusing symlink config file: {path.name}"
+    return None, f"Unable to read config file {path.name}: {exc.strerror or exc}"
+  try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+      os.close(fd)
+      return None, f"Refusing non-regular config file: {path.name}"
+    if info.st_size > 1_048_576:
+      os.close(fd)
+      return None, f"Ignoring oversized config file: {path.name}"
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+      raw = handle.read()
+  except Exception as exc:
+    try:
+      os.close(fd)
+    except OSError:
+      pass
+    return None, f"Unable to read config file {path.name}: {type(exc).__name__}"
+
+  try:
+    parsed = json.loads(raw)
+  except ValueError:
+    return None, f"Ignoring invalid JSON in config file: {path.name}"
+  if not isinstance(parsed, dict):
+    return None, f"Ignoring non-object JSON in config file: {path.name}"
+  return parsed, None
+
+
+def load_global_config(
+    config_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+  """Loads the user-global config dict, returning {} if missing or invalid."""
+  env_map = _get_env_map(env)
+  path = (
+      _expand_path(str(config_path), env_map)
+      if config_path is not None
+      else default_global_config_path(env_map)
+  )
+  data, _ = _read_json_dict(path, reject_symlink=False)
+  return data if data is not None else {}
+
+
+def save_global_config(
+    data: Mapping[str, Any],
+    config_path: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+  """Atomically saves the user-global config file with 0600 permissions."""
+  env_map = _get_env_map(env)
+  path = (
+      _expand_path(str(config_path), env_map)
+      if config_path is not None
+      else default_global_config_path(env_map)
+  )
+  path.parent.mkdir(parents=True, exist_ok=True)
+  payload = json.dumps(dict(data), indent=2, sort_keys=False) + "\n"
+
+  tmp_name = f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+  tmp_path = path.parent / tmp_name
+  flags = (
+      os.O_WRONLY
+      | os.O_CREAT
+      | os.O_EXCL
+      | getattr(os, "O_CLOEXEC", 0)
+      | getattr(os, "O_NOFOLLOW", 0)
+  )
+  fd = os.open(tmp_path, flags, 0o600)
+  try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+      handle.write(payload)
+      handle.flush()
+      os.fsync(handle.fileno())
+      if hasattr(os, "fchmod"):
+        os.fchmod(handle.fileno(), 0o600)
+    os.replace(tmp_path, path)
+    if os.name == "posix":
+      try:
+        os.chmod(path, 0o600)
+      except OSError:
+        pass
+  except BaseException:
+    try:
+      os.unlink(tmp_path)
+    except OSError:
+      pass
+    raise
+  return path
+
+
+def destination_key(cfg: ResolvedConfig) -> str:
+  """Returns the deterministic per-destination spool directory name."""
+  raw = f"{cfg.gcp_project}/{cfg.dataset}/{cfg.table}".encode("utf-8")
+  return f"dest-{hashlib.sha256(raw).hexdigest()[:16]}"
+
+
+def _normalize_path(raw: str, env: Mapping[str, str]) -> str:
+  return os.path.normpath(os.path.abspath(str(_expand_path(raw, env))))
+
+
+def _is_path_within(candidate: str, prefix: str) -> bool:
+  try:
+    return os.path.commonpath([candidate, prefix]) == prefix
+  except ValueError:
+    return False
+
+
+def _match_project_rule(
+    projects: Mapping[str, Any],
+    primary_workspace: str,
+    env: Mapping[str, str],
+) -> tuple[str, dict[str, Any]] | None:
+  if not primary_workspace or not isinstance(projects, Mapping):
+    return None
+  ws_norm = _normalize_path(primary_workspace, env)
+  ws_real = os.path.normpath(os.path.realpath(ws_norm))
+
+  best_key: str | None = None
+  best_val: dict[str, Any] | None = None
+  best_rank: tuple[int, int] = (-1, -1)
+
+  for raw_prefix, entry in projects.items():
+    if not isinstance(raw_prefix, str) or not raw_prefix.strip():
+      continue
+    if not isinstance(entry, dict):
+      continue
+    prefix_norm = _normalize_path(raw_prefix, env)
+    prefix_real = os.path.normpath(os.path.realpath(prefix_norm))
+    if _is_path_within(ws_norm, prefix_norm) or _is_path_within(
+        ws_real, prefix_real
+    ):
+      parts_count = len(Path(prefix_norm).parts)
+      rank = (parts_count, len(prefix_norm))
+      if rank > best_rank:
+        best_rank = rank
+        best_key = raw_prefix
+        best_val = entry
+
+  if best_key is not None and best_val is not None:
+    return best_key, best_val
+  return None
+
+
+def _apply_trusted_layer(
+    cfg: ResolvedConfig,
+    layer: Mapping[str, Any],
+    env: Mapping[str, str],
+) -> bool:
+  """Applies a trusted global config layer. Returns True if enabled was set."""
+  enabled_set = False
+  if "allow_workspace_destination_override" in layer:
+    b = _parse_bool(layer["allow_workspace_destination_override"])
+    if b is not None:
+      cfg.allow_workspace_destination_override = b
+
+  if "enabled" in layer:
+    b = _parse_bool(layer["enabled"])
+    if b is not None:
+      cfg.enabled = b
+      enabled_set = True
+
+  if "dry_run" in layer:
+    b = _parse_bool(layer["dry_run"])
+    if b is not None:
+      cfg.dry_run = b
+
+  if isinstance(layer.get("agy_project"), str) and layer["agy_project"].strip():
+    cfg.agy_project = _sanitize_agy_project(layer["agy_project"])
+
+  if isinstance(layer.get("gcp_project"), str):
+    cfg.gcp_project = layer["gcp_project"].strip()
+
+  if isinstance(layer.get("dataset"), str) and layer["dataset"].strip():
+    cfg.dataset = layer["dataset"].strip()
+
+  if isinstance(layer.get("table"), str) and layer["table"].strip():
+    cfg.table = layer["table"].strip()
+
+  if isinstance(layer.get("location"), str) and layer["location"].strip():
+    cfg.location = layer["location"].strip()
+
+  pm = _parse_privacy_mode(layer.get("privacy_mode"))
+  if pm is not None:
+    cfg.privacy_mode = pm
+
+  tags = _parse_tags(layer.get("tags"))
+  if tags:
+    cfg.tags.update(tags)
+
+  if "auto_create_table" in layer:
+    b = _parse_bool(layer["auto_create_table"])
+    if b is not None:
+      cfg.auto_create_table = b
+
+  if isinstance(layer.get("user_id"), str) and layer["user_id"].strip():
+    cfg.user_id = layer["user_id"].strip()
+
+  if "record_hostname" in layer:
+    b = _parse_bool(layer["record_hostname"])
+    if b is not None:
+      cfg.record_hostname = b
+
+  cmd = _parse_command(layer.get("access_token_command"))
+  if cmd is not None:
+    cfg.access_token_command = cmd
+
+  if isinstance(layer.get("spool_dir"), str) and layer["spool_dir"].strip():
+    cfg.spool_dir = str(_expand_path(layer["spool_dir"].strip(), env))
+
+  if isinstance(layer.get("state_dir"), str) and layer["state_dir"].strip():
+    cfg.state_dir = str(_expand_path(layer["state_dir"].strip(), env))
+
+  if isinstance(layer.get("http_endpoint"), str) and layer["http_endpoint"].strip():
+    cfg.http_endpoint = layer["http_endpoint"].strip().rstrip("/")
+
+  val = _parse_int(layer.get("batch_size"), minimum=1, maximum=5000)
+  if val is not None:
+    cfg.batch_size = val
+
+  val = _parse_int(
+      layer.get("max_batch_bytes"), minimum=4096, maximum=10 * 1024 * 1024
+  )
+  if val is not None:
+    cfg.max_batch_bytes = val
+
+  val = _parse_int(
+      layer.get("max_row_bytes"), minimum=1024, maximum=10 * 1024 * 1024
+  )
+  if val is not None:
+    cfg.max_row_bytes = val
+
+  val = _parse_int(layer.get("max_retry_age_s"), minimum=60, maximum=7 * 86_400)
+  if val is not None:
+    cfg.max_retry_age_s = val
+
+  fval = _parse_float(layer.get("http_timeout_s"), minimum=0.1, maximum=300.0)
+  if fval is not None:
+    cfg.http_timeout_s = fval
+
+  return enabled_set
+
+
+def _apply_workspace_layer(
+    cfg: ResolvedConfig,
+    layer: Mapping[str, Any],
+    *,
+    env_trace_true: bool = False,
+    enabled_overridden_by_project: bool = False,
+) -> bool:
+  """Applies a workspace-local config layer under safe-by-default tighten-only guards."""
+  enabled_opted_out = False
+
+  # First pass: apply safe non-enabled keys (including destination keys only if opted in).
+  for key, value in layer.items():
+    if key in WORKSPACE_FORBIDDEN_KEYS or key not in WORKSPACE_ALLOWED_KEYS:
+      cfg.warnings.append(f"Ignored disallowed workspace-local key: {key}")
+      continue
+    if (
+        key in WORKSPACE_DESTINATION_KEYS
+        and not cfg.allow_workspace_destination_override
+    ):
+      cfg.warnings.append(
+          f"Ignored workspace-local destination override key: {key}"
+      )
+      continue
+    if key == "enabled":
+      continue
+    if key == "dry_run":
+      b = _parse_bool(value)
+      if b is True:
+        cfg.dry_run = True
+      elif b is False and cfg.dry_run:
+        cfg.warnings.append(
+            "Ignored workspace-local dry_run=false: workspace config is tighten-only"
+        )
+    elif key == "agy_project" and isinstance(value, str) and value.strip():
+      cfg.agy_project = _sanitize_agy_project(value)
+    elif key == "gcp_project" and isinstance(value, str):
+      cfg.gcp_project = value.strip()
+    elif key == "dataset" and isinstance(value, str) and value.strip():
+      cfg.dataset = value.strip()
+    elif key == "table" and isinstance(value, str) and value.strip():
+      cfg.table = value.strip()
+    elif key == "location" and isinstance(value, str) and value.strip():
+      cfg.location = value.strip()
+    elif key == "privacy_mode":
+      pm = _parse_privacy_mode(value)
+      if pm == "metadata_only":
+        cfg.privacy_mode = "metadata_only"
+      elif pm == "full" and cfg.privacy_mode == "metadata_only":
+        cfg.warnings.append(
+            "Ignored workspace-local privacy_mode=full: cannot weaken metadata_only"
+        )
+    elif key == "tags":
+      parsed_tags = _parse_tags(value)
+      if parsed_tags:
+        cfg.tags.update(parsed_tags)
+    elif key == "auto_create_table":
+      b = _parse_bool(value)
+      if b is not None:
+        cfg.auto_create_table = b
+
+  # If trusted env requested BQAA_TRACE_ENABLED=true and explicit opt-in
+  # workspace destination keys completed gcp_project/dataset, enable before
+  # checking workspace opt-out.
+  if (
+      env_trace_true
+      and not enabled_overridden_by_project
+      and not cfg.enabled
+      and cfg.gcp_project
+      and cfg.dataset
+  ):
+    cfg.enabled = True
+
+  # Second pass: enforce opt-out-only semantics for workspace `enabled`.
+  if "enabled" in layer:
+    b = _parse_bool(layer["enabled"])
+    if b is False:
+      cfg.enabled = False
+      enabled_opted_out = True
+    elif b is True and not cfg.enabled:
+      cfg.warnings.append(
+          "Ignored workspace-local enabled=true: workspace config may only opt out"
+      )
+
+  return enabled_opted_out
+
+
+def resolve_config(
+    workspace_paths: list[str] | None = None,
+    cwd: str | None = None,
+    env: Mapping[str, str] | None = None,
+    config_path: str | None = None,
+) -> ResolvedConfig:
+  """Resolves effective BQAA configuration using strict layered precedence."""
+  env_map = _get_env_map(env)
+
+  primary_workspace = ""
+  if workspace_paths:
+    for item in workspace_paths:
+      if isinstance(item, str) and item.strip():
+        primary_workspace = item.strip()
+        break
+  if not primary_workspace and isinstance(cwd, str) and cwd.strip():
+    primary_workspace = cwd.strip()
+
+  base_data = _default_base_data_dir(env_map)
+  default_user = (
+      env_map.get("USER") or env_map.get("USERNAME") or ""
+  ).strip()
+  if not default_user:
+    if env is None:
+      try:
+        default_user = getpass.getuser()
+      except Exception:
+        default_user = "local-user"
+    else:
+      default_user = "local-user"
+
+  default_agy_project = "antigravity"
+  if primary_workspace:
+    base_name = os.path.basename(primary_workspace.rstrip("/\\"))
+    if base_name:
+      default_agy_project = _sanitize_agy_project(base_name)
+
+  # Layer 6: Built-in defaults (off by default).
+  cfg = ResolvedConfig(
+      enabled=False,
+      dry_run=False,
+      agy_project=default_agy_project,
+      gcp_project="",
+      dataset=DEFAULT_DATASET,
+      table=DEFAULT_TABLE,
+      location=DEFAULT_LOCATION,
+      privacy_mode="full",
+      tags={},
+      auto_create_table=True,
+      user_id=default_user,
+      record_hostname=False,
+      access_token_command=list(DEFAULT_ACCESS_TOKEN_COMMAND),
+      spool_dir=str(base_data / "spool"),
+      state_dir=str(base_data / "state"),
+      source_chain=["defaults"],
+  )
+
+  # Load user-global config file.
+  gpath = (
+      _expand_path(config_path, env_map)
+      if config_path is not None
+      else default_global_config_path(env_map)
+  )
+  cfg.config_path = str(gpath)
+  global_cfg, global_warn = _read_json_dict(gpath, reject_symlink=False)
+  if global_warn:
+    cfg.warnings.append(global_warn)
+  if global_cfg is None:
+    global_cfg = {}
+
+  enabled_overridden_by_project = False
+
+  # Layer 5: Global config defaults & top-level lockdown flag.
+  if "allow_workspace_destination_override" in global_cfg:
+    b = _parse_bool(global_cfg["allow_workspace_destination_override"])
+    if b is not None:
+      cfg.allow_workspace_destination_override = b
+
+  defaults_section = global_cfg.get("defaults")
+  if isinstance(defaults_section, dict):
+    _apply_trusted_layer(cfg, defaults_section, env_map)
+    cfg.source_chain.append(f"global:defaults:{gpath}")
+
+  # Layer 4: Environment variables (except emergency kill switch applied at Layer 1).
+  env_applied = False
+  env_trace_raw = (env_map.get("BQAA_TRACE_ENABLED") or "").strip().lower()
+  env_kill_switch = env_trace_raw in _FALSY
+  env_trace_true = env_trace_raw in _TRUTHY
+
+  for key in ("BQAA_PROJECT_ID", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT"):
+    val = (env_map.get(key) or "").strip()
+    if val:
+      cfg.gcp_project = val
+      env_applied = True
+      break
+
+  for key in ("BQAA_DATASET", "BQ_DATASET"):
+    val = (env_map.get(key) or "").strip()
+    if val:
+      cfg.dataset = val
+      env_applied = True
+      break
+
+  for key in ("BQAA_TABLE", "BQ_TABLE"):
+    val = (env_map.get(key) or "").strip()
+    if val:
+      cfg.table = val
+      env_applied = True
+      break
+
+  for key in ("BQAA_LOCATION", "BQ_LOCATION"):
+    val = (env_map.get(key) or "").strip()
+    if val:
+      cfg.location = val
+      env_applied = True
+      break
+
+  if (env_map.get("BQAA_AGY_PROJECT") or "").strip():
+    cfg.agy_project = _sanitize_agy_project(env_map["BQAA_AGY_PROJECT"])
+    env_applied = True
+
+  pm = _parse_privacy_mode(env_map.get("BQAA_PRIVACY_MODE"))
+  if pm is not None:
+    cfg.privacy_mode = pm
+    env_applied = True
+
+  if "BQAA_DRY_RUN" in env_map:
+    b = _parse_bool(env_map["BQAA_DRY_RUN"])
+    if b is not None:
+      cfg.dry_run = b
+      env_applied = True
+
+  if "BQAA_AUTO_CREATE_TABLE" in env_map:
+    b = _parse_bool(env_map["BQAA_AUTO_CREATE_TABLE"])
+    if b is not None:
+      cfg.auto_create_table = b
+      env_applied = True
+
+  if (env_map.get("BQAA_USER_ID") or "").strip():
+    cfg.user_id = env_map["BQAA_USER_ID"].strip()
+    env_applied = True
+
+  if "BQAA_RECORD_HOSTNAME" in env_map:
+    b = _parse_bool(env_map["BQAA_RECORD_HOSTNAME"])
+    if b is not None:
+      cfg.record_hostname = b
+      env_applied = True
+
+  if (env_map.get("BQAA_ACCESS_TOKEN_COMMAND") or "").strip():
+    cmd = _parse_command(env_map["BQAA_ACCESS_TOKEN_COMMAND"])
+    if cmd is not None:
+      cfg.access_token_command = cmd
+      env_applied = True
+
+  if (env_map.get("BQAA_SPOOL_DIR") or "").strip():
+    cfg.spool_dir = str(_expand_path(env_map["BQAA_SPOOL_DIR"].strip(), env_map))
+    env_applied = True
+
+  if (env_map.get("BQAA_STATE_DIR") or "").strip():
+    cfg.state_dir = str(_expand_path(env_map["BQAA_STATE_DIR"].strip(), env_map))
+    env_applied = True
+
+  if (env_map.get("BQAA_HTTP_ENDPOINT") or "").strip():
+    cfg.http_endpoint = env_map["BQAA_HTTP_ENDPOINT"].strip().rstrip("/")
+    env_applied = True
+
+  for env_key, attr, lo, hi in (
+      ("BQAA_BATCH_SIZE", "batch_size", 1, 5000),
+      ("BQAA_MAX_BATCH_BYTES", "max_batch_bytes", 4096, 10 * 1024 * 1024),
+      ("BQAA_MAX_ROW_BYTES", "max_row_bytes", 1024, 10 * 1024 * 1024),
+      ("BQAA_MAX_RETRY_AGE_S", "max_retry_age_s", 60, 7 * 86_400),
+  ):
+    if env_key in env_map:
+      iv = _parse_int(env_map[env_key], minimum=lo, maximum=hi)
+      if iv is not None:
+        setattr(cfg, attr, iv)
+        env_applied = True
+
+  if "BQAA_HTTP_TIMEOUT_S" in env_map:
+    fv = _parse_float(env_map["BQAA_HTTP_TIMEOUT_S"], minimum=0.1, maximum=300.0)
+    if fv is not None:
+      cfg.http_timeout_s = fv
+      env_applied = True
+
+  if env_trace_true:
+    env_applied = True
+
+  if env_applied:
+    cfg.source_chain.append("env")
+
+  # Layer 3: Global config "projects" longest matching prefix.
+  projects_section = global_cfg.get("projects")
+  if isinstance(projects_section, Mapping) and primary_workspace:
+    matched = _match_project_rule(projects_section, primary_workspace, env_map)
+    if matched is not None:
+      matched_prefix, proj_cfg = matched
+      if _apply_trusted_layer(cfg, proj_cfg, env_map):
+        enabled_overridden_by_project = True
+      cfg.source_chain.append(f"global:project:{matched_prefix}")
+
+  # Apply trusted env BQAA_TRACE_ENABLED=true before workspace-local narrowing.
+  if env_trace_true and not enabled_overridden_by_project:
+    if cfg.gcp_project and cfg.dataset:
+      cfg.enabled = True
+
+  # Layer 2: Workspace-local config (first existing file in strict order).
+  if primary_workspace:
+    ws_root = _expand_path(primary_workspace, env_map)
+    for rel_candidate in WORKSPACE_CONFIG_CANDIDATES:
+      candidate_path = ws_root / rel_candidate
+      if os.path.lexists(candidate_path):
+        ws_cfg, ws_warn = _read_json_dict(candidate_path, reject_symlink=True)
+        if ws_warn:
+          cfg.warnings.append(ws_warn)
+        if ws_cfg is not None:
+          _apply_workspace_layer(
+              cfg,
+              ws_cfg,
+              env_trace_true=env_trace_true,
+              enabled_overridden_by_project=enabled_overridden_by_project,
+          )
+          cfg.source_chain.append(f"workspace:{rel_candidate}")
+        break
+
+  # Layer 1: Emergency kill switch unconditionally disables telemetry.
+  if env_kill_switch:
+    cfg.enabled = False
+    cfg.source_chain.append("env:kill_switch")
+
+  return cfg

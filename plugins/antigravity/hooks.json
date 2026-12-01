@@ -1,0 +1,56 @@
+{
+  "bigquery-agent-analytics": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_entrypoint.py SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_entrypoint.py PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_entrypoint.py PostInvocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_entrypoint.py Stop",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hook_entrypoint.py PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hook_entrypoint.py PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

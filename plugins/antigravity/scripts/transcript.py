@@ -1,0 +1,549 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Safe incremental transcript_full.jsonl reader and step-to-row normalizer."""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import stat
+from typing import Any, Mapping
+
+_pkg = __package__ or ""
+schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
+
+_MAX_SINGLE_LINE_BYTES = 4 * 1024 * 1024
+_EXPLICIT_TOOL_DENIAL_PHRASES = (
+    "rejected by hook",
+    "blocked by hook",
+    "denied by hook",
+    "tool execution denied",
+    "tool call denied",
+    "tool denied",
+    "tool blocked",
+    "command denied",
+    "command blocked",
+)
+
+
+def iter_transcript_steps(
+    path: Path | str,
+    offset: int = 0,
+    max_bytes: int = 262_144,
+    *,
+    prev_inode: int | None = None,
+) -> tuple[list[dict[str, Any]], int, int]:
+  """Tails complete JSONL lines from a regular non-symlink transcript file.
+
+  Args:
+    path: Path to transcript_full.jsonl (or transcript.jsonl).
+    offset: Byte offset to resume reading from.
+    max_bytes: Maximum bytes to read in one call (<= 0 reads to EOF).
+    prev_inode: Optional prior inode to detect file replacement/rotation.
+
+  Returns:
+    Tuple of (parsed_steps, new_offset, file_inode).
+  """
+  tpath = Path(path)
+  if os.path.islink(tpath):
+    raise PermissionError(f"Refusing symlink transcript file: {tpath}")
+
+  flags = (
+      os.O_RDONLY
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+      | getattr(os, "O_NONBLOCK", 0)
+  )
+  try:
+    fd = os.open(tpath, flags)
+  except OSError as exc:
+    if exc.errno in (errno.ELOOP, errno.EMLINK):
+      raise PermissionError(f"Refusing symlink transcript file: {tpath}") from exc
+    raise
+
+  skipped_oversized_offset: int | None = None
+  try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+      raise PermissionError(f"Refusing non-regular transcript file: {tpath}")
+    inode = int(info.st_ino)
+    file_size = int(info.st_size)
+
+    eff_offset = offset
+    if prev_inode is not None and prev_inode > 0 and inode != prev_inode:
+      eff_offset = 0
+    if eff_offset < 0 or eff_offset > file_size:
+      eff_offset = 0
+    if eff_offset == file_size:
+      return [], eff_offset, inode
+
+    os.lseek(fd, eff_offset, os.SEEK_SET)
+    if max_bytes <= 0:
+      chunks: list[bytes] = []
+      while True:
+        chunk = os.read(fd, 65_536)
+        if not chunk:
+          break
+        chunks.append(chunk)
+      raw = b"".join(chunks)
+    else:
+      raw = os.read(fd, max_bytes)
+      # If a single line exceeds max_bytes and more data exists in the file,
+      # read forward up to _MAX_SINGLE_LINE_BYTES. If the line still has no
+      # newline beyond that cap, stream-skip past its terminating newline so
+      # the cursor never stalls on an oversized line.
+      if raw and b"\n" not in raw and (eff_offset + len(raw)) < file_size:
+        chunks = [raw]
+        total = len(raw)
+        cap = max(max_bytes, _MAX_SINGLE_LINE_BYTES)
+        found_nl = False
+        while total < cap:
+          more = os.read(fd, min(65_536, cap - total))
+          if not more:
+            break
+          chunks.append(more)
+          total += len(more)
+          if b"\n" in more:
+            found_nl = True
+            break
+        if found_nl:
+          raw = b"".join(chunks)
+        elif (eff_offset + total) < file_size:
+          scan_pos = eff_offset + total
+          while True:
+            skip_chunk = os.read(fd, 65_536)
+            if not skip_chunk:
+              break
+            nl_idx = skip_chunk.find(b"\n")
+            if nl_idx != -1:
+              skipped_oversized_offset = scan_pos + nl_idx + 1
+              break
+            scan_pos += len(skip_chunk)
+          raw = b""
+        else:
+          raw = b"".join(chunks)
+  finally:
+    os.close(fd)
+
+  if skipped_oversized_offset is not None:
+    return [], skipped_oversized_offset, inode
+
+  if not raw:
+    return [], eff_offset, inode
+
+  last_nl = raw.rfind(b"\n")
+  if last_nl == -1:
+    # Trailing partial line without newline: defer until writer completes line.
+    return [], eff_offset, inode
+
+  complete = raw[: last_nl + 1]
+  new_offset = eff_offset + last_nl + 1
+
+  steps: list[dict[str, Any]] = []
+  for raw_line in complete.splitlines():
+    stripped = raw_line.strip()
+    if not stripped:
+      continue
+    try:
+      obj = json.loads(stripped.decode("utf-8", errors="replace"))
+    except ValueError:
+      continue
+    if isinstance(obj, dict):
+      steps.append(obj)
+  return steps, new_offset, inode
+
+
+def user_input_hash(text: str) -> str:
+  """Returns a stable short hash for deduplicating user input messages."""
+  return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:24]
+
+
+def _step_key(step: Mapping[str, Any]) -> int | str:
+  step_idx = step.get("step_index")
+  if isinstance(step_idx, int) and not isinstance(step_idx, bool):
+    return step_idx
+  canonical = json.dumps(step, sort_keys=True, separators=(",", ":"))
+  return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _extract_correlation_attrs(
+    hook_context: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+  if not isinstance(hook_context, Mapping):
+    return {}
+  out: dict[str, Any] = {}
+  for src_key, dst_key in (
+      ("agentName", "agent_name"),
+      ("parentConversationId", "parent_conversation_id"),
+      ("rootConversationId", "root_conversation_id"),
+      ("executionId", "execution_id"),
+  ):
+    val = hook_context.get(src_key)
+    if val is not None and val != "":
+      out[dst_key] = val
+  return out
+
+
+def _is_denied_tool_error(step: Mapping[str, Any]) -> bool:
+  """Identifies tool-denial errors without misclassifying API permission errors."""
+  if step.get("tool_calls"):
+    return True
+  combined = f"{step.get('error', '')} {step.get('content', '')}".lower()
+  if any(phrase in combined for phrase in _EXPLICIT_TOOL_DENIAL_PHRASES):
+    return True
+  has_tool_subject = any(
+      marker in combined for marker in ("tool ", "tool_", "command ", "hook ")
+  )
+  has_denial_verb = any(
+      verb in combined for verb in ("denied", "blocked", "rejected")
+  )
+  return has_tool_subject and has_denial_verb
+
+
+def step_is_tool_step(step: Mapping[str, Any]) -> bool:
+  """Returns True when a transcript step represents a tool execution."""
+  stype = str(step.get("type") or "").upper()
+  return bool(stype) and stype not in (
+      "USER_INPUT",
+      "PLANNER_RESPONSE",
+      "ERROR_MESSAGE",
+      "SYSTEM_MESSAGE",
+      "CHECKPOINT",
+      "EPHEMERAL_MESSAGE",
+  )
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+  if value is None or isinstance(value, bool):
+    return default
+  return int(value)
+
+
+def steps_to_rows(
+    steps: list[dict[str, Any]],
+    cfg: Any,
+    conversation_id: str,
+    *,
+    invocation_id: str | None = None,
+    trace_id: str | None = None,
+    parent_span_id: str | None = None,
+    emitted_steps: set[int] | None = None,
+    emitted_user_input_hashes: set[str] | None = None,
+    pending_user_input_hashes: list[str] | None = None,
+    turn_emitted_user_hashes: set[str] | None = None,
+    transcript_emitted_user_hashes: list[str] | None = None,
+    hook_context: Mapping[str, Any] | None = None,
+    writer_mode: str = "hook+transcript",
+) -> list[dict[str, Any]]:
+  """Converts parsed transcript steps into normalized 17-column BQAA rows."""
+  rows: list[dict[str, Any]] = []
+  extra_1p = _extract_correlation_attrs(hook_context)
+  fallback_model = (
+      str(hook_context.get("modelName") or "")
+      if isinstance(hook_context, Mapping)
+      else ""
+  )
+
+  # Offline import derives stable per-turn trace/invocation IDs when none supplied.
+  turn_num = 0
+  cur_trace_id = trace_id
+  cur_inv_id = invocation_id
+  cur_parent_span = parent_span_id
+
+  def _ensure_turn_ids(bump: bool = False) -> tuple[str, str, str | None]:
+    nonlocal turn_num, cur_trace_id, cur_inv_id, cur_parent_span
+    if trace_id is not None and invocation_id is not None:
+      return trace_id, invocation_id, parent_span_id
+    if bump or cur_trace_id is None or cur_inv_id is None:
+      turn_num += 1
+      cur_trace_id = schema_mod.deterministic_span(
+          f"agy:trace:{conversation_id}:{turn_num}", chars=32
+      )
+      cur_inv_id = f"{conversation_id}:inv-{turn_num}"
+      cur_parent_span = schema_mod.deterministic_span(
+          f"agy:invspan:{conversation_id}:{turn_num}", chars=16
+      )
+    return cur_trace_id, cur_inv_id, cur_parent_span
+
+  def _convert_step(step: Mapping[str, Any]) -> dict[str, Any] | None:
+    step_idx = step.get("step_index")
+    has_int_idx = isinstance(step_idx, int) and not isinstance(step_idx, bool)
+    if has_int_idx and emitted_steps is not None and step_idx in emitted_steps:
+      return None
+
+    stype = str(step.get("type") or "").upper()
+    sstatus = str(step.get("status") or "").upper()
+    created_at = step.get("created_at")
+    skey = _step_key(step)
+    span_id = schema_mod.deterministic_span(
+        f"agy:{conversation_id}:step:{skey}", chars=16
+    )
+
+    if stype == "USER_INPUT":
+      t_id, inv_id, p_span = _ensure_turn_ids(bump=True)
+      text = str(step.get("content") or "")
+      uhash = user_input_hash(text) if text else ""
+      if uhash and pending_user_input_hashes is not None:
+        if uhash in pending_user_input_hashes:
+          pending_user_input_hashes.remove(uhash)
+          if has_int_idx and emitted_steps is not None:
+            emitted_steps.add(step_idx)
+          return None
+      elif (
+          uhash
+          and emitted_user_input_hashes is not None
+          and uhash in emitted_user_input_hashes
+      ):
+        if has_int_idx and emitted_steps is not None:
+          emitted_steps.add(step_idx)
+        return None
+      if uhash and turn_emitted_user_hashes is not None:
+        turn_emitted_user_hashes.add(uhash)
+      if uhash and transcript_emitted_user_hashes is not None:
+        transcript_emitted_user_hashes.append(uhash)
+      if uhash and emitted_user_input_hashes is not None:
+        emitted_user_input_hashes.add(uhash)
+      attrs: dict[str, Any] = {
+          "step_type": stype,
+          "source": step.get("source") or "USER_EXPLICIT",
+          **extra_1p,
+      }
+      if has_int_idx:
+        attrs["step_index"] = step_idx
+      if step.get("media"):
+        attrs["media"] = step["media"]
+      row = schema_mod.make_row(
+          event_type="USER_MESSAGE_RECEIVED",
+          session_id=conversation_id,
+          invocation_id=inv_id,
+          trace_id=t_id,
+          span_id=span_id,
+          parent_span_id=p_span,
+          content={"text_summary": text},
+          attributes=attrs,
+          status="OK",
+          event_id=schema_mod.deterministic_event_id(
+              conversation_id, "USER_MESSAGE_RECEIVED", skey, "user"
+          ),
+          timestamp=created_at,
+          writer_mode=writer_mode,
+          cfg=cfg,
+      )
+      if has_int_idx and emitted_steps is not None:
+        emitted_steps.add(step_idx)
+      return row
+
+    if stype == "PLANNER_RESPONSE":
+      t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
+      err_str = str(step.get("error") or "")
+      is_err = sstatus in ("ERROR", "INVALID") or bool(err_str)
+      event_type = "LLM_ERROR" if is_err else "LLM_RESPONSE"
+
+      in_tok = step.get("input_tokens")
+      cache_tok = step.get("cache_read_tokens")
+      out_tok = step.get("output_tokens")
+      usage_metadata: dict[str, int] = {}
+      if any(v is not None for v in (in_tok, cache_tok, out_tok)):
+        in_i = _safe_int(in_tok, 0)
+        cache_i = _safe_int(cache_tok, 0)
+        out_i = _safe_int(out_tok, 0)
+        usage_metadata = {
+            "prompt_token_count": in_i,
+            "cached_content_token_count": cache_i,
+            "candidates_token_count": out_i,
+            "total_token_count": in_i + out_i,
+        }
+
+      raw_content = str(step.get("content") or "")
+      raw_thinking = str(step.get("thinking") or "")
+      content_obj: dict[str, Any] = {
+          "content": raw_content,
+          "content_bytes": len(raw_content.encode("utf-8", errors="replace")),
+      }
+      if raw_thinking:
+        content_obj["thinking"] = raw_thinking
+        content_obj["thinking_bytes"] = len(
+            raw_thinking.encode("utf-8", errors="replace")
+        )
+      if step.get("tool_calls"):
+        content_obj["tool_calls"] = step["tool_calls"]
+      if step.get("truncated_fields"):
+        content_obj["truncated_fields"] = step["truncated_fields"]
+
+      attrs = {
+          "step_type": stype,
+          "source": step.get("source") or "MODEL",
+          **extra_1p,
+      }
+      if has_int_idx:
+        attrs["step_index"] = step_idx
+      model_name = str(step.get("model") or fallback_model or "")
+      if model_name:
+        attrs["model"] = model_name
+      if usage_metadata:
+        attrs["usage_metadata"] = usage_metadata
+      if step.get("truncated_fields"):
+        attrs["truncated_fields"] = step["truncated_fields"]
+      if step.get("error_code"):
+        attrs["error_code"] = step["error_code"]
+      if step.get("media"):
+        attrs["media"] = step["media"]
+
+      row = schema_mod.make_row(
+          event_type=event_type,
+          session_id=conversation_id,
+          invocation_id=inv_id,
+          trace_id=t_id,
+          span_id=span_id,
+          parent_span_id=p_span,
+          content=content_obj,
+          attributes=attrs,
+          status="ERROR" if is_err else "OK",
+          error_message=err_str or None,
+          event_id=schema_mod.deterministic_event_id(
+              conversation_id, event_type, skey, "planner"
+          ),
+          timestamp=created_at,
+          writer_mode=writer_mode,
+          is_truncated=bool(step.get("truncated_fields")),
+          cfg=cfg,
+      )
+      if has_int_idx and emitted_steps is not None:
+        emitted_steps.add(step_idx)
+      return row
+
+    if stype == "ERROR_MESSAGE":
+      t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
+      denied = _is_denied_tool_error(step)
+      event_type = "TOOL_COMPLETED" if denied else "LLM_ERROR"
+      err_str = str(step.get("error") or step.get("content") or "Unknown error")
+      attrs = {
+          "step_type": stype,
+          "source": step.get("source") or "SYSTEM",
+          **extra_1p,
+      }
+      if has_int_idx:
+        attrs["step_index"] = step_idx
+      if denied:
+        attrs["denied"] = True
+      if step.get("error_code"):
+        attrs["error_code"] = step["error_code"]
+
+      content_obj = {"error": err_str}
+      if denied and step.get("tool_calls"):
+        content_obj["tool_calls"] = step["tool_calls"]
+
+      row = schema_mod.make_row(
+          event_type=event_type,
+          session_id=conversation_id,
+          invocation_id=inv_id,
+          trace_id=t_id,
+          span_id=span_id,
+          parent_span_id=p_span,
+          content=content_obj,
+          attributes=attrs,
+          status="ERROR",
+          error_message=err_str,
+          event_id=schema_mod.deterministic_event_id(
+              conversation_id, event_type, skey, "error"
+          ),
+          timestamp=created_at,
+          writer_mode=writer_mode,
+          cfg=cfg,
+      )
+      if has_int_idx and emitted_steps is not None:
+        emitted_steps.add(step_idx)
+      return row
+
+    if step_is_tool_step(step):
+      t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
+      tool_name = stype.lower()
+      tool_calls = step.get("tool_calls")
+      if isinstance(tool_calls, list) and tool_calls and isinstance(tool_calls[0], Mapping):
+        tool_name = str(tool_calls[0].get("name") or tool_name)
+      exit_code = step.get("exit_code")
+      err_str = str(step.get("error") or "")
+      is_err = (
+          sstatus in ("ERROR", "INVALID")
+          or bool(err_str)
+          or (exit_code is not None and exit_code != 0)
+      )
+      if not err_str and exit_code is not None and exit_code != 0:
+        err_str = f"Command exited with code {exit_code}"
+      raw_result = str(step.get("content") or "")
+      content_obj = {
+          "tool": tool_name,
+          "result": raw_result,
+          "result_bytes": len(raw_result.encode("utf-8", errors="replace")),
+      }
+      if exit_code is not None:
+        content_obj["exit_code"] = exit_code
+
+      attrs = {
+          "tool_name": tool_name,
+          "step_type": stype,
+          "source": step.get("source") or "MODEL",
+          **extra_1p,
+      }
+      if has_int_idx:
+        attrs["step_index"] = step_idx
+      if exit_code is not None:
+        attrs["exit_code"] = exit_code
+      if step.get("error_code"):
+        attrs["error_code"] = step["error_code"]
+      if step.get("truncated_fields"):
+        attrs["truncated_fields"] = step["truncated_fields"]
+
+      row = schema_mod.make_row(
+          event_type="TOOL_COMPLETED",
+          session_id=conversation_id,
+          invocation_id=inv_id,
+          trace_id=t_id,
+          span_id=span_id,
+          parent_span_id=p_span,
+          content=content_obj,
+          attributes=attrs,
+          status="ERROR" if is_err else "OK",
+          error_message=err_str or None,
+          event_id=schema_mod.deterministic_event_id(
+              conversation_id, "TOOL_COMPLETED", skey, "tool"
+          ),
+          timestamp=created_at,
+          writer_mode=writer_mode,
+          is_truncated=bool(step.get("truncated_fields")),
+          cfg=cfg,
+      )
+      if has_int_idx and emitted_steps is not None:
+        emitted_steps.add(step_idx)
+      return row
+
+    return None
+
+  for step in steps:
+    if not isinstance(step, Mapping):
+      continue
+    try:
+      row = _convert_step(step)
+      if row is not None:
+        rows.append(row)
+    except Exception:
+      # Never let one malformed step poison-pill subsequent steps or cursor.
+      continue
+
+  return rows
