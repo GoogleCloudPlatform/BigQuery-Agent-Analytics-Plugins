@@ -1,0 +1,907 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit and loopback HTTP tests for bigquery_rest.py, spool.py, drainer.py, and SQL."""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import dataclasses
+import http.server
+import json
+import os
+import re
+import shlex
+import socket
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+_TESTS_DIR = Path(__file__).resolve().parent
+_PLUGIN_ROOT = _TESTS_DIR.parent
+_SCRIPTS_DIR = _PLUGIN_ROOT / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import bigquery_rest  # noqa: E402
+import drainer  # noqa: E402
+import spool  # noqa: E402
+
+EXPECTED_17_COLUMNS = [
+    "timestamp",
+    "event_id",
+    "event_type",
+    "agent",
+    "session_id",
+    "invocation_id",
+    "user_id",
+    "trace_id",
+    "span_id",
+    "parent_span_id",
+    "content",
+    "content_parts",
+    "attributes",
+    "latency_ms",
+    "status",
+    "error_message",
+    "is_truncated",
+]
+
+
+@dataclasses.dataclass
+class FakeConfig:
+    enabled: bool = True
+    dry_run: bool = False
+    agy_project: str = "demo-proj"
+    gcp_project: str = "test-gcp-proj"
+    dataset: str = "agent_analytics"
+    table: str = "agent_events"
+    location: str = "US"
+    privacy_mode: str = "full"
+    tags: dict[str, str] = dataclasses.field(default_factory=dict)
+    auto_create_table: bool = True
+    user_id: str = "dev"
+    record_hostname: bool = False
+    access_token_command: list[str] = dataclasses.field(default_factory=list)
+    spool_dir: str = ""
+    state_dir: str = ""
+    batch_size: int = 200
+    max_batch_bytes: int = 3 * 1024 * 1024
+    max_row_bytes: int = 512 * 1024
+    max_retry_age_s: int = 86400
+    http_timeout_s: float = 5.0
+    source_chain: list[str] = dataclasses.field(default_factory=list)
+    http_endpoint: str = ""
+    config_path: str = ""
+
+
+def make_sample_row(event_id: str = "evt-0001", event_type: str = "LLM_RESPONSE") -> dict[str, Any]:
+    return {
+        "timestamp": "2026-12-01T08:00:00.000000Z",
+        "event_id": event_id,
+        "event_type": event_type,
+        "agent": "demo-proj",
+        "session_id": "conv-123",
+        "invocation_id": "inv-1",
+        "user_id": "dev",
+        "trace_id": "a" * 32,
+        "span_id": "b" * 16,
+        "parent_span_id": "c" * 16,
+        "content": json.dumps({"text": "hello"}),
+        "content_parts": [],
+        "attributes": json.dumps({
+            "agy_project": "demo-proj",
+            "writer": {
+                "plugin": "bigquery-agent-analytics-antigravity",
+                "version": "0.1.0",
+                "mode": "hook+transcript",
+            },
+        }),
+        "latency_ms": json.dumps({"total_ms": 42}),
+        "status": "OK",
+        "error_message": None,
+        "is_truncated": False,
+    }
+
+
+class MockBigQueryServer:
+    """Thread-safe local loopback BigQuery REST v2 server."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        self._insert_responses: list[tuple[int, str]] = []
+        self._create_responses: list[tuple[int, str]] = []
+        self._server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", 0), self._make_handler()
+        )
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def base_url(self) -> str:
+        host, port = self._server.server_address
+        return f"http://{host}:{port}/bigquery/v2"
+
+    def queue_insert(self, status: int, body: Any) -> None:
+        text = body if isinstance(body, str) else json.dumps(body)
+        with self._lock:
+            self._insert_responses.append((status, text))
+
+    def queue_create(self, status: int, body: Any) -> None:
+        text = body if isinstance(body, str) else json.dumps(body)
+        with self._lock:
+            self._create_responses.append((status, text))
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+    def _make_handler(self) -> type[http.server.BaseHTTPRequestHandler]:
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                parsed = None
+                try:
+                    parsed = json.loads(raw.decode("utf-8")) if raw else None
+                except ValueError:
+                    parsed = None
+                with parent._lock:
+                    parent.requests.append({
+                        "method": "POST",
+                        "path": self.path,
+                        "auth": self.headers.get("Authorization"),
+                        "body": parsed,
+                        "raw": raw.decode("utf-8", errors="replace"),
+                    })
+                    if self.path.endswith("/insertAll"):
+                        status, text = (
+                            parent._insert_responses.pop(0)
+                            if parent._insert_responses
+                            else (200, "{}")
+                        )
+                    elif self.path.endswith("/tables"):
+                        status, text = (
+                            parent._create_responses.pop(0)
+                            if parent._create_responses
+                            else (200, "{}")
+                        )
+                    else:
+                        status, text = (404, '{"error":{"message":"unknown endpoint"}}')
+                encoded = text.encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                try:
+                    self.wfile.write(encoded)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        return Handler
+
+
+class BigQueryRestAndDrainerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.spool_root = Path(self.tmp.name) / "spool"
+        self.server = MockBigQueryServer()
+        self.tokens = ["tok-initial", "tok-refreshed", "tok-third"]
+        self.token_calls = 0
+
+        def _fetch() -> str:
+            idx = min(self.token_calls, len(self.tokens) - 1)
+            self.token_calls += 1
+            return self.tokens[idx]
+
+        self.provider = bigquery_rest.TokenProvider(token_fetcher=_fetch)
+        self.client = bigquery_rest.BigQueryRestClient(
+            token_provider=self.provider,
+            api_base=self.server.base_url,
+            http_timeout_s=5.0,
+        )
+        self.cfg = FakeConfig(
+            spool_dir=str(self.spool_root),
+            http_endpoint=self.server.base_url,
+        )
+
+    def tearDown(self) -> None:
+        self.server.close()
+        self.tmp.cleanup()
+
+    def test_insert_all_happy_path_payload_and_headers(self) -> None:
+        self.server.queue_insert(200, {})
+        row = make_sample_row("evt-happy-1")
+        outcome = self.client.insert_rows("test-gcp-proj", "agent_analytics", "agent_events", [row])
+        self.assertEqual(outcome.kind, "ok")
+        self.assertEqual(len(self.server.requests), 1)
+        req = self.server.requests[0]
+        self.assertEqual(req["auth"], "Bearer tok-initial")
+        self.assertTrue(req["path"].endswith("/projects/test-gcp-proj/datasets/agent_analytics/tables/agent_events/insertAll"))
+        body = req["body"]
+        self.assertTrue(body["skipInvalidRows"])
+        self.assertTrue(body["ignoreUnknownValues"])
+        self.assertEqual(body["rows"][0]["insertId"], "evt-happy-1")
+        self.assertEqual(list(body["rows"][0]["json"].keys()), EXPECTED_17_COLUMNS)
+
+    def test_404_table_missing_auto_creates_17_col_table_and_retries(self) -> None:
+        self.server.queue_insert(
+            404,
+            {"error": {"code": 404, "message": "Not found: Table test-gcp-proj:agent_analytics.agent_events"}},
+        )
+        self.server.queue_create(200, {"id": "created"})
+        self.server.queue_insert(200, {})
+
+        outcome = self.client.insert_rows(
+            "test-gcp-proj",
+            "agent_analytics",
+            "agent_events",
+            [make_sample_row("evt-404")],
+            auto_create_table=True,
+        )
+        self.assertEqual(outcome.kind, "ok")
+        self.assertEqual(len(self.server.requests), 3)
+        create_req = self.server.requests[1]
+        self.assertTrue(create_req["path"].endswith("/projects/test-gcp-proj/datasets/agent_analytics/tables"))
+        create_body = create_req["body"]
+        fields = [f["name"] for f in create_body["schema"]["fields"]]
+        self.assertEqual(fields, EXPECTED_17_COLUMNS)
+        self.assertEqual(create_body["timePartitioning"], {"type": "DAY", "field": "timestamp"})
+        self.assertEqual(create_body["clustering"], {"fields": ["event_type", "agent", "user_id"]})
+
+    def test_404_table_create_409_already_exists_is_idempotent(self) -> None:
+        self.server.queue_insert(
+            404,
+            {"error": {"code": 404, "message": "Not found: Table test-gcp-proj:agent_analytics.agent_events"}},
+        )
+        self.server.queue_create(409, {"error": {"code": 409, "message": "Already Exists: Table"}})
+        self.server.queue_insert(200, {})
+
+        outcome = self.client.insert_rows(
+            "test-gcp-proj",
+            "agent_analytics",
+            "agent_events",
+            [make_sample_row("evt-409")],
+        )
+        self.assertEqual(outcome.kind, "ok")
+        self.assertEqual(len(self.server.requests), 3)
+
+    def test_404_dataset_missing_quarantines_without_create_table(self) -> None:
+        self.server.queue_insert(
+            404,
+            {"error": {"code": 404, "message": "Not found: Dataset test-gcp-proj:agent_analytics"}},
+        )
+        spool.enqueue_rows(self.cfg, [make_sample_row("evt-ds404")])
+        dest = spool.destination_dir(self.cfg)
+        res = drainer.drain_destination(dest, self.cfg, once=True, client=self.client)
+        self.assertEqual(res["outcome"], "rejected")
+        self.assertEqual(res["rows_dead_lettered"], 1)
+        self.assertEqual(res["pending_remaining"], 0)
+        # Must NOT have attempted tables.insert!
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertEqual(len(spool.list_dead_letter_files(dest)), 1)
+
+    def test_403_classification_matrix(self) -> None:
+        # 1) 403 rateLimitExceeded -> retry (stays in spool, NOT dead-lettered)
+        self.server.queue_insert(
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "message": "Exceeded rate limits: too many api requests",
+                    "errors": [{"reason": "rateLimitExceeded", "message": "rate limit"}],
+                }
+            },
+        )
+        spool.enqueue_rows(self.cfg, [make_sample_row("evt-403-rl")])
+        dest = spool.destination_dir(self.cfg)
+        res = drainer.drain_destination(dest, self.cfg, once=True, client=self.client)
+        self.assertEqual(res["outcome"], "retry")
+        self.assertEqual(res["rows_dead_lettered"], 0)
+        self.assertEqual(res["pending_remaining"], 1)
+        self.assertEqual(len(spool.list_dead_letter_files(dest)), 0)
+
+        # 2) 403 quotaExceeded on SECOND entry in errors[] -> retry!
+        resp_second_quota = bigquery_rest.HttpResponse(
+            status=403,
+            text=json.dumps({
+                "error": {
+                    "code": 403,
+                    "status": "PERMISSION_DENIED",
+                    "message": "Request denied",
+                    "errors": [
+                        {"reason": "forbidden", "message": "denied"},
+                        {"reason": "quotaExceeded", "message": "Quota exceeded for streaming"},
+                    ],
+                }
+            }),
+        )
+        outcome_second = bigquery_rest.classify_insert_response(resp_second_quota, row_count=1)
+        self.assertEqual(outcome_second.kind, "retry")
+
+        # 3) 403 rate-limit marker in message without structured errors[] -> retry!
+        resp_msg_quota = bigquery_rest.HttpResponse(
+            status=403,
+            text=json.dumps({"error": {"code": 403, "message": "Streaming quota exceeded for project"}}),
+        )
+        self.assertEqual(
+            bigquery_rest.classify_insert_response(resp_msg_quota, row_count=1).kind,
+            "retry",
+        )
+
+        # 4) 403 accessDenied / PERMISSION_DENIED -> rejected + permission=True -> dead-letter!
+        fake_oauth_token = "ya29" + ".secret_token_value_123456"
+        self.server.queue_insert(
+            403,
+            {
+                "error": {
+                    "code": 403,
+                    "status": "PERMISSION_DENIED",
+                    "message": (
+                        "Access Denied: Table test-gcp-proj:agent_analytics.agent_events "
+                        f"(Bearer {fake_oauth_token})"
+                    ),
+                    "errors": [{"reason": "accessDenied", "message": "Access Denied"}],
+                }
+            },
+        )
+        res_perm = drainer.drain_destination(
+            dest, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(res_perm["outcome"], "rejected")
+        self.assertEqual(res_perm["rows_dead_lettered"], 1)
+        self.assertEqual(res_perm["pending_remaining"], 0)
+        dl_files = spool.list_dead_letter_files(dest)
+        self.assertEqual(len(dl_files), 1)
+        dl_env = spool.read_envelope(dl_files[0])
+        self.assertNotIn(fake_oauth_token, dl_env["reason"])
+        self.assertIn("[REDACTED", dl_env["reason"])
+
+    def test_401_refreshes_once_and_does_not_loop_infinitely(self) -> None:
+        # First 401 refreshes token and succeeds on retry.
+        self.server.queue_insert(401, {"error": {"code": 401, "message": "Invalid Credentials"}})
+        self.server.queue_insert(200, {})
+        outcome = self.client.insert_rows(
+            "test-gcp-proj", "agent_analytics", "agent_events", [make_sample_row("evt-401-ok")]
+        )
+        self.assertEqual(outcome.kind, "ok")
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual(self.server.requests[0]["auth"], "Bearer tok-initial")
+        self.assertEqual(self.server.requests[1]["auth"], "Bearer tok-refreshed")
+
+        # Two consecutive 401s stop after 1 refresh and classify as retry (no infinite loop).
+        self.server.queue_insert(401, {"error": {"code": 401, "message": "Invalid Credentials"}})
+        self.server.queue_insert(401, {"error": {"code": 401, "message": "Still Invalid"}})
+        outcome2 = self.client.insert_rows(
+            "test-gcp-proj", "agent_analytics", "agent_events", [make_sample_row("evt-401-fail")]
+        )
+        self.assertEqual(outcome2.kind, "retry")
+        self.assertEqual(outcome2.status_code, 401)
+        self.assertEqual(len(self.server.requests), 4)
+
+    def test_2xx_malformed_html_error_or_bad_index_classified_as_retry(self) -> None:
+        bad_bodies = [
+            "<html><body>Captive Portal Login</body></html>",
+            "not json at all",
+            "[]",
+            json.dumps({"error": {"code": 500, "message": "wrapped error"}}),
+            json.dumps({"insertErrors": "not-a-list"}),
+            json.dumps({"insertErrors": [{"index": 5, "errors": [{"reason": "invalid"}]}]}),
+            json.dumps({"insertErrors": [{"index": -1, "errors": [{"reason": "invalid"}]}]}),
+            json.dumps({"insertErrors": [{"index": True, "errors": [{"reason": "invalid"}]}]}),
+        ]
+        for body in bad_bodies:
+            with self.subTest(body=body[:40]):
+                outcome = bigquery_rest.classify_insert_response(
+                    bigquery_rest.HttpResponse(status=200, text=body), row_count=2
+                )
+                self.assertEqual(outcome.kind, "retry")
+
+    def test_200_partial_insert_errors_splits_accepted_retry_and_dead_letter(self) -> None:
+        rows = [
+            make_sample_row("evt-ok"),
+            make_sample_row("evt-retry"),
+            make_sample_row("evt-bad"),
+        ]
+        self.server.queue_insert(
+            200,
+            {
+                "kind": "bigquery#tableDataInsertAllResponse",
+                "insertErrors": [
+                    {"index": 1, "errors": [{"reason": "backendError", "message": "transient"}]},
+                    {"index": 2, "errors": [{"reason": "invalid", "message": "bad schema value"}]},
+                ],
+            },
+        )
+        spool.enqueue_rows(self.cfg, rows)
+        dest = spool.destination_dir(self.cfg)
+        res = drainer.drain_destination(dest, self.cfg, once=True, client=self.client)
+        self.assertEqual(res["outcome"], "partial")
+        self.assertEqual(res["rows_sent"], 1)
+        self.assertEqual(res["rows_dead_lettered"], 1)
+        self.assertEqual(res["pending_remaining"], 1)
+
+        pending_files = spool.list_pending_files(dest)
+        self.assertEqual(len(pending_files), 1)
+        pending_env = spool.read_envelope(pending_files[0])
+        self.assertEqual([r["event_id"] for r in pending_env["rows"]], ["evt-retry"])
+        self.assertEqual(pending_env["attempts"], 1)
+
+        dl_files = spool.list_dead_letter_files(dest)
+        self.assertEqual(len(dl_files), 1)
+        dl_env = spool.read_envelope(dl_files[0])
+        self.assertEqual([r["event_id"] for r in dl_env["rows"]], ["evt-bad"])
+
+    def test_slow_drip_header_and_body_enforces_total_wall_clock_deadline(self) -> None:
+        # Drip 1 byte every 0.15s in status line + headers + body (would take > 6s
+        # if per-recv timeout were reset on each byte). Must abort well under 1.2s
+        # with timeout_s=0.5!
+        def _run_drip_server(payload: bytes) -> tuple[socket.socket, int, threading.Thread]:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            port = srv.getsockname()[1]
+
+            def _serve() -> None:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.settimeout(2.0)
+                    try:
+                        conn.recv(4096)
+                    except OSError:
+                        pass
+                    for byte in payload:
+                        try:
+                            conn.sendall(bytes([byte]))
+                        except OSError:
+                            break
+                        time.sleep(0.15)
+
+            t = threading.Thread(target=_serve, daemon=True)
+            t.start()
+            return srv, port, t
+
+        # Phase A: slow-drip status line & headers
+        header_drip = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        srv1, port1, t1 = _run_drip_server(header_drip)
+        try:
+            start = time.monotonic()
+            with self.assertRaises(bigquery_rest.DeadlineExceededError):
+                bigquery_rest.http_request(
+                    "POST",
+                    f"http://127.0.0.1:{port1}/insertAll",
+                    body=b"{}",
+                    timeout_s=0.5,
+                )
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 1.2, f"Header drip took {elapsed:.2f}s (deadline 0.5s)")
+        finally:
+            srv1.close()
+            t1.join(timeout=2.0)
+
+        # Phase B: instant headers, slow-drip chunked body
+        srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv2.bind(("127.0.0.1", 0))
+        srv2.listen(4)
+        port2 = srv2.getsockname()[1]
+
+        def _serve_body_drip() -> None:
+            try:
+                conn, _ = srv2.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2.0)
+                try:
+                    conn.recv(4096)
+                except OSError:
+                    pass
+                try:
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        b"Transfer-Encoding: chunked\r\n\r\n"
+                    )
+                    for ch in b'{"status":"' + b"x" * 30 + b'"}':
+                        conn.sendall(f"1\r\n".encode("ascii") + bytes([ch]) + b"\r\n")
+                        time.sleep(0.15)
+                    conn.sendall(b"0\r\n\r\n")
+                except OSError:
+                    pass
+
+        t2 = threading.Thread(target=_serve_body_drip, daemon=True)
+        t2.start()
+        try:
+            start = time.monotonic()
+            with self.assertRaises(bigquery_rest.DeadlineExceededError):
+                bigquery_rest.http_request(
+                    "POST",
+                    f"http://127.0.0.1:{port2}/insertAll",
+                    body=b"{}",
+                    timeout_s=0.5,
+                )
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 1.2, f"Body drip took {elapsed:.2f}s (deadline 0.5s)")
+        finally:
+            srv2.close()
+            t2.join(timeout=2.0)
+
+    def test_per_op_timeout_before_overall_deadline_is_transient_not_deadline(self) -> None:
+        # Server accepts connection and stalls silently for 1.5s.
+        # per_op_timeout_s=0.15 < timeout_s=2.0 -> TransientTimeoutError, NOT DeadlineExceededError!
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(2)
+        port = srv.getsockname()[1]
+        stop_ev = threading.Event()
+
+        def _stall() -> None:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                stop_ev.wait(timeout=2.0)
+
+        t = threading.Thread(target=_stall, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(bigquery_rest.TransientTimeoutError):
+                bigquery_rest.http_request(
+                    "GET",
+                    f"http://127.0.0.1:{port}/stall",
+                    timeout_s=2.0,
+                    per_op_timeout_s=0.15,
+                )
+        finally:
+            stop_ev.set()
+            srv.close()
+            t.join(timeout=2.0)
+
+    def test_404_after_table_create_classified_as_retry_for_metadata_lag(self) -> None:
+        # Table missing -> tables.insert succeeds (200 or 409) -> immediate retry
+        # insertAll STILL returns 404 due to streaming metadata propagation lag ->
+        # must stay in spool as retryable (NOT dead-lettered!), then succeed on next drain.
+        for create_status, create_body in (
+            (200, {"id": "created"}),
+            (409, {"error": {"code": 409, "message": "Already Exists: Table"}}),
+        ):
+            with self.subTest(create_status=create_status):
+                self.server.requests.clear()
+                self.server.queue_insert(
+                    404,
+                    {"error": {"code": 404, "message": "Not found: Table test-gcp-proj:agent_analytics.agent_events"}},
+                )
+                self.server.queue_create(create_status, create_body)
+                self.server.queue_insert(
+                    404,
+                    {"error": {"code": 404, "message": "Not found: Table test-gcp-proj:agent_analytics.agent_events"}},
+                )
+                spool.enqueue_rows(self.cfg, [make_sample_row(f"evt-lag-{create_status}")])
+                dest = spool.destination_dir(self.cfg)
+                res1 = drainer.drain_destination(dest, self.cfg, once=True, client=self.client)
+                self.assertEqual(res1["outcome"], "retry")
+                self.assertEqual(res1["rows_dead_lettered"], 0)
+                self.assertEqual(res1["pending_remaining"], 1)
+                self.assertEqual(len(spool.list_dead_letter_files(dest)), 0)
+
+                # Once streaming metadata propagates, subsequent drain succeeds.
+                self.server.queue_insert(200, {})
+                res2 = drainer.drain_destination(
+                    dest, self.cfg, once=True, ignore_backoff=True, client=self.client
+                )
+                self.assertEqual(res2["outcome"], "ok")
+                self.assertEqual(res2["rows_sent"], 1)
+                self.assertEqual(res2["pending_remaining"], 0)
+
+    def test_ssl_watchdog_attribute_error_race_returns_retryable_deadline(self) -> None:
+        # Simulate an SSLSocket/HTTPResponse teardown race where the watchdog fires
+        # and read() raises AttributeError instead of OSError/TimeoutError.
+        def _racing_getresponse(conn_self: Any) -> Any:
+            conn_self.abort_for_deadline()
+            raise AttributeError("'NoneType' object has no attribute 'read'")
+
+        with mock.patch.object(
+            bigquery_rest._DeadlineHTTPConnection,
+            "getresponse",
+            _racing_getresponse,
+        ):
+            with self.assertRaises(bigquery_rest.DeadlineExceededError):
+                bigquery_rest.http_request(
+                    "POST",
+                    f"{self.server.base_url}/projects/p/datasets/d/tables/t/insertAll",
+                    body=b"{}",
+                    timeout_s=2.0,
+                )
+            outcome = self.client.insert_rows(
+                "test-gcp-proj",
+                "agent_analytics",
+                "agent_events",
+                [make_sample_row("evt-ssl-race")],
+            )
+            self.assertEqual(outcome.kind, "retry")
+            self.assertIn("deadline", outcome.message.lower())
+
+    def test_ensure_drainer_propagates_config_path_and_access_token_command(self) -> None:
+        custom_cfg_path = Path(self.tmp.name) / "custom_bqaa.json"
+        custom_cfg_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                    "http_timeout_s": 25.0,
+                    "batch_size": 150,
+                    "max_retry_age_s": 7200,
+                },
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        token_cmd = [sys.executable, "-c", "print('tok-from-workspace-cmd')"]
+        cfg_custom = FakeConfig(
+            spool_dir=str(self.spool_root),
+            http_endpoint=self.server.base_url,
+            config_path=str(custom_cfg_path),
+            access_token_command=token_cmd,
+            http_timeout_s=7.5,
+            batch_size=42,
+            max_batch_bytes=123456,
+            max_retry_age_s=3600,
+        )
+
+        # 1. Verify ensure_drainer passes --config, tuning flags, BQAA_ACCESS_TOKEN_COMMAND,
+        #    and BQAA_HTTP_ENDPOINT to subprocess.Popen.
+        captured: dict[str, Any] = {}
+
+        def _fake_popen(cmd: list[str], **kwargs: Any) -> mock.MagicMock:
+            captured["cmd"] = list(cmd)
+            captured["env"] = dict(kwargs.get("env") or {})
+            return mock.MagicMock()
+
+        with mock.patch.object(drainer.subprocess, "Popen", side_effect=_fake_popen):
+            started = drainer.ensure_drainer(cfg_custom)
+        self.assertTrue(started)
+        cmd = captured["cmd"]
+        self.assertIn("--config", cmd)
+        self.assertEqual(cmd[cmd.index("--config") + 1], str(custom_cfg_path))
+        self.assertEqual(cmd[cmd.index("--http-timeout") + 1], "7.5")
+        self.assertEqual(cmd[cmd.index("--batch-size") + 1], "42")
+        self.assertEqual(cmd[cmd.index("--max-retry-age") + 1], "3600")
+        self.assertEqual(cmd[cmd.index("--max-batch-bytes") + 1], "123456")
+        self.assertEqual(captured["env"]["BQAA_ACCESS_TOKEN_COMMAND"], shlex.join(token_cmd))
+        self.assertEqual(captured["env"]["BQAA_HTTP_ENDPOINT"], self.server.base_url)
+
+        # 2. Verify _load_drainer_config applies CLI overrides EVEN when sibling config.py loads!
+        with mock.patch.dict(
+            os.environ,
+            {
+                "BQAA_ACCESS_TOKEN_COMMAND": shlex.join(token_cmd),
+                "BQAA_HTTP_ENDPOINT": self.server.base_url,
+            },
+            clear=False,
+        ):
+            loaded = drainer._load_drainer_config(
+                config_path=str(custom_cfg_path),
+                http_timeout=7.5,
+                max_retry_age=3600,
+                batch_size=42,
+                max_batch_bytes=123456,
+            )
+        self.assertEqual(loaded.http_timeout_s, 7.5)
+        self.assertEqual(loaded.max_retry_age_s, 3600)
+        self.assertEqual(loaded.batch_size, 42)
+        self.assertEqual(loaded.max_batch_bytes, 123456)
+        self.assertEqual(loaded.access_token_command, token_cmd)
+
+        # 3. End-to-end detached spawn drains spooled row with custom access_token_command!
+        self.server.requests.clear()
+        self.server.queue_insert(200, {})
+        spool.enqueue_rows(cfg_custom, [make_sample_row("evt-detached-cmd")])
+        dest = spool.destination_dir(cfg_custom)
+        env_no_static_tok = dict(os.environ)
+        env_no_static_tok.pop("BQAA_ACCESS_TOKEN", None)
+        with mock.patch.dict(os.environ, env_no_static_tok, clear=True):
+            # Run drainer.py with the exact forwarded cmd & env from ensure_drainer (+ --once)
+            proc_env = dict(captured["env"])
+            proc_env.pop("BQAA_ACCESS_TOKEN", None)
+            proc = subprocess.run(
+                [*captured["cmd"], "--once", "--idle-exit", "0.1"],
+                env=proc_env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(spool.list_pending_files(dest)), 0)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertEqual(self.server.requests[0]["auth"], "Bearer tok-from-workspace-cmd")
+
+
+class SpoolSecurityAndLockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.spool_root = Path(self.tmp.name) / "spool"
+        self.cfg = FakeConfig(spool_dir=str(self.spool_root))
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_0700_permissions_and_symlink_rejection(self) -> None:
+        written = spool.enqueue_rows(self.cfg, [make_sample_row("evt-sec-1")])
+        self.assertEqual(len(written), 1)
+        dest = spool.destination_dir(self.cfg)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.lstat(dest).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(written[0]).st_mode), 0o600)
+
+        # Symlink spool root must be rejected!
+        real_target = Path(self.tmp.name) / "real_target"
+        real_target.mkdir()
+        sym_spool = Path(self.tmp.name) / "sym_spool"
+        os.symlink(real_target, sym_spool)
+        bad_cfg = FakeConfig(spool_dir=str(sym_spool))
+        with self.assertRaises(spool.SpoolSecurityError):
+            spool.enqueue_rows(bad_cfg, [make_sample_row("evt-sym")])
+
+        # Symlink envelope file must be rejected on read!
+        sym_file = dest / "evil.json"
+        os.symlink(written[0], sym_file)
+        with self.assertRaises(spool.SpoolSecurityError):
+            spool.read_envelope(sym_file)
+
+    def test_dry_run_isolates_spool_and_never_spawns_drainer(self) -> None:
+        dry_cfg = FakeConfig(spool_dir=str(self.spool_root), dry_run=True)
+        written = spool.enqueue_rows(dry_cfg, [make_sample_row("evt-dry-1")])
+        self.assertEqual(len(written), 1)
+        self.assertIn("/dry-run/", written[0].as_posix())
+        env = spool.read_envelope(written[0])
+        self.assertTrue(env.get("dry_run"))
+        self.assertFalse(drainer.ensure_drainer(dry_cfg))
+
+    def test_concurrent_atomic_enqueue_and_single_instance_flock(self) -> None:
+        errors: list[Exception] = []
+
+        def _worker(idx: int) -> None:
+            try:
+                spool.enqueue_rows(self.cfg, [make_sample_row(f"evt-conc-{idx}")])
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        self.assertEqual(errors, [])
+
+        dest = spool.destination_dir(self.cfg)
+        pending = spool.list_pending_files(dest)
+        self.assertEqual(len(pending), 10)
+
+        # Hold exclusive lock and prove a second acquire returns False immediately.
+        with drainer.acquire_dest_lock(dest, wait_s=0.0) as first_ok:
+            self.assertTrue(first_ok)
+            with drainer.acquire_dest_lock(dest, wait_s=0.0) as second_ok:
+                self.assertFalse(second_ok)
+            self.assertFalse(drainer.ensure_drainer(self.cfg))
+
+
+class SqlArtifactsTests(unittest.TestCase):
+    def test_ddl_has_exact_17_columns_partition_and_cluster(self) -> None:
+        ddl = (_PLUGIN_ROOT / "sql" / "agent_events_ddl.sql").read_text(encoding="utf-8")
+        self.assertIn("Licensed under the Apache License, Version 2.0", "\n".join(ddl.splitlines()[:25]))
+        for col in EXPECTED_17_COLUMNS:
+            self.assertRegex(ddl, rf"(?m)^\s+{re.escape(col)}\s+")
+        self.assertIn("PARTITION BY DATE(timestamp)", ddl)
+        self.assertIn("CLUSTER BY event_type, agent, user_id;", ddl)
+        self.assertIn("ADD COLUMN IF NOT EXISTS event_id STRING;", ddl)
+
+    def test_sample_queries_cte_names_do_not_shadow_columns(self) -> None:
+        sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(encoding="utf-8")
+        self.assertIn("Licensed under the Apache License, Version 2.0", "\n".join(sql.splitlines()[:25]))
+        self.assertIn("bigquery-agent-analytics-antigravity", sql)
+        cte_names = re.findall(r"(?i)(?:\bWITH|,)\s+([A-Za-z_][A-Za-z0-9_]*)\s+AS\s*\(", sql)
+        self.assertGreaterEqual(len(cte_names), 5)
+        reserved_cols = {c.lower() for c in EXPECTED_17_COLUMNS} | {
+            "agy_project",
+            "model",
+            "tool_name",
+            "turns",
+            "events",
+            "responses",
+            "tools",
+        }
+        for name in cte_names:
+            self.assertTrue(
+                name.lower().endswith("_cte"),
+                f"CTE name {name!r} should end with '_cte' to avoid column shadowing",
+            )
+            self.assertNotIn(
+                name.lower(),
+                reserved_cols,
+                f"CTE name {name!r} shadows a column or common alias",
+            )
+
+    def test_sample_queries_collapse_provisional_transcript_pending_tool_rows(self) -> None:
+        sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(encoding="utf-8")
+        # Split into individual SQL statements (ignoring comment-only trailers).
+        statements = [
+            stmt.strip()
+            for stmt in sql.split(";")
+            if any(
+                line.strip() and not line.strip().startswith("--")
+                for line in stmt.splitlines()
+            )
+        ]
+        self.assertEqual(len(statements), 7)
+
+        tool_touching_checked = 0
+        for idx, stmt in enumerate(statements, 1):
+            # Every query deduplicates by event_id first.
+            self.assertIn("PARTITION BY event_id", stmt, f"Query {idx} missing event_id dedup")
+            # Queries restricted strictly to LLM_RESPONSE do not touch TOOL_COMPLETED.
+            if "WHERE event_type = 'LLM_RESPONSE'" in stmt:
+                continue
+            tool_touching_checked += 1
+            self.assertIn(
+                "JSON_VALUE(attributes, '$.step_index')",
+                stmt,
+                f"Query {idx} missing step_index collapse for TOOL_COMPLETED",
+            )
+            self.assertIn(
+                "JSON_VALUE(attributes, '$.transcript_pending') = 'true'",
+                stmt,
+                f"Query {idx} missing transcript_pending preference rule",
+            )
+            self.assertRegex(
+                stmt,
+                r"PARTITION BY\s+session_id,\s*event_type,\s*JSON_VALUE\(attributes,\s*'\$\.step_index'\)",
+                f"Query {idx} missing canonical (session_id, event_type, step_index) partition",
+            )
+            self.assertRegex(
+                stmt,
+                r"CASE\s+WHEN\s+JSON_VALUE\(attributes,\s*'\$\.transcript_pending'\)\s*=\s*'true'\s+THEN\s+1\s+ELSE\s+0\s+END\s+ASC",
+                f"Query {idx} must prefer authoritative row (0) over transcript_pending (1)",
+            )
+        # Queries 1, 4, 5, 6, 7 all touch TOOL_COMPLETED rows.
+        self.assertEqual(tool_touching_checked, 5)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,1340 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for plugin manifest, 6 native hooks, PreToolUse fail-open, and transcript tailing."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+sys.dont_write_bytecode = True
+
+_PLUGIN_DIR = Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = _PLUGIN_DIR / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+  sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import config  # noqa: E402
+import hook_entrypoint  # noqa: E402
+import schema  # noqa: E402
+import transcript  # noqa: E402
+
+
+class TestManifestAndHooksStructure(unittest.TestCase):
+  """Validates native plugin.json, root hooks.json, logo, and setup skill."""
+
+  def test_plugin_manifest_structure(self) -> None:
+    manifest_path = _PLUGIN_DIR / "plugin.json"
+    self.assertTrue(manifest_path.is_file())
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    self.assertEqual(manifest["name"], "bigquery-agent-analytics-antigravity")
+    self.assertRegex(manifest["name"], r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+    self.assertEqual(manifest["version"], "0.1.0")
+    self.assertEqual(manifest["license"], "Apache-2.0")
+    self.assertTrue(isinstance(manifest.get("category"), str) and manifest["category"].strip())
+    self.assertEqual(manifest["logo"], "assets/logo.svg")
+    self.assertTrue((_PLUGIN_DIR / manifest["logo"]).is_file())
+
+    known_keys = {
+        "$schema",
+        "name",
+        "displayName",
+        "display_name",
+        "version",
+        "description",
+        "logo",
+        "disabled",
+        "suggestedPrompts",
+        "suggested_prompts",
+        "skills",
+        "author",
+        "homepage",
+        "repository",
+        "license",
+        "keywords",
+        "category",
+        "extensions",
+        "source",
+        "sourcePath",
+        "source_path",
+        "bundle",
+    }
+    unknown = set(manifest.keys()) - known_keys
+    self.assertEqual(unknown, set(), f"Unknown manifest keys: {unknown}")
+
+  def test_root_hooks_json_structure_and_no_plugin_root_var(self) -> None:
+    hooks_path = _PLUGIN_DIR / "hooks.json"
+    self.assertTrue(hooks_path.is_file())
+    # Native plugins read hooks.json ONLY at plugin root.
+    self.assertFalse((_PLUGIN_DIR / "hooks" / "hooks.json").exists())
+
+    hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
+    self.assertNotIn("hooks", hooks)
+    self.assertIn("bigquery-agent-analytics", hooks)
+    spec = hooks["bigquery-agent-analytics"]
+
+    expected_events = {
+        "SessionStart",
+        "PreInvocation",
+        "PostInvocation",
+        "Stop",
+        "PreToolUse",
+        "PostToolUse",
+    }
+    self.assertTrue(expected_events.issubset(set(spec.keys())))
+
+    all_commands: list[str] = []
+    for ev in ("SessionStart", "PreInvocation", "PostInvocation", "Stop"):
+      handlers = spec[ev]
+      self.assertTrue(isinstance(handlers, list) and len(handlers) == 1)
+      all_commands.append(handlers[0]["command"])
+
+    for ev in ("PreToolUse", "PostToolUse"):
+      groups = spec[ev]
+      self.assertTrue(isinstance(groups, list) and len(groups) == 1)
+      self.assertEqual(groups[0]["matcher"], "*")
+      self.assertTrue(len(groups[0]["hooks"]) == 1)
+      all_commands.append(groups[0]["hooks"][0]["command"])
+
+    for cmd in all_commands:
+      self.assertNotIn("PLUGIN_ROOT", cmd)
+      self.assertNotIn("CLAUDE_PLUGIN_ROOT", cmd)
+      # Must invoke a relative script that exists inside the plugin.
+      m = re.match(r"^python3\s+(\./scripts/hook_entrypoint\.py)\s+(\w+)$", cmd)
+      self.assertIsNotNone(m, f"Unexpected hook command: {cmd!r}")
+      script_rel = m.group(1)
+      self.assertTrue((_PLUGIN_DIR / script_rel).is_file())
+
+  def test_setup_skill_frontmatter(self) -> None:
+    skill_path = _PLUGIN_DIR / "skills" / "bqaa-setup" / "SKILL.md"
+    self.assertTrue(skill_path.is_file())
+    text = skill_path.read_text(encoding="utf-8")
+    self.assertTrue(text.startswith("---\n"))
+    self.assertIn("name: bqaa-setup", text[:500])
+    self.assertIn("description:", text[:500])
+
+
+class TestHookSubprocessFailOpen(unittest.TestCase):
+  """Verifies PreToolUse fail-open contract and non-blocking execution via subprocess."""
+
+  def setUp(self) -> None:
+    self._tmp = tempfile.TemporaryDirectory()
+    self.root = Path(self._tmp.name)
+    self.home = self.root / "home"
+    self.home.mkdir(parents=True)
+    self.ws = self.root / "workspace"
+    self.ws.mkdir(parents=True)
+    self.spool = self.root / "spool"
+    self.state = self.root / "state"
+    self.base_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(self.home),
+        "TMPDIR": str(self.root / "tmp"),
+        "USER": "tester",
+        "BQAA_NO_SPAWN_DRAINER": "1",
+        "BQAA_SPOOL_DIR": str(self.spool),
+        "BQAA_STATE_DIR": str(self.state),
+    }
+    (self.root / "tmp").mkdir(parents=True)
+
+  def tearDown(self) -> None:
+    # Ensure read-only dirs are made writable before cleanup.
+    for p in self.root.rglob("*"):
+      try:
+        if p.is_dir():
+          p.chmod(0o700)
+      except OSError:
+        pass
+    self._tmp.cleanup()
+
+  def _run_hook(
+      self, event_name: str, stdin_text: str, env_overrides: dict[str, str] | None = None
+  ) -> subprocess.CompletedProcess[str]:
+    env = dict(self.base_env)
+    if env_overrides:
+      env.update(env_overrides)
+    return subprocess.run(
+        [sys.executable, "./scripts/hook_entrypoint.py", event_name],
+        cwd=str(_PLUGIN_DIR),
+        input=stdin_text,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=5,
+        check=False,
+    )
+
+  def test_pre_tool_use_fail_open_matrix(self) -> None:
+    valid_payload = json.dumps({
+        "conversationId": "conv-failopen",
+        "workspacePaths": [str(self.ws)],
+        "cwd": str(self.ws),
+        "hookEventName": "PreToolUse",
+        "toolCall": {"name": "run_command", "args": {"command": "ls"}, "id": "tc-1"},
+        "stepIdx": 2,
+    })
+
+    # (a) Normal enabled
+    res_a = self._run_hook(
+        "PreToolUse",
+        valid_payload,
+        {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "demo-p", "BQAA_DATASET": "ds"},
+    )
+    self.assertEqual(res_a.returncode, 0)
+    self.assertEqual(json.loads(res_a.stdout), {"decision": "allow"})
+
+    # (b) Disabled / off-by-default
+    res_b = self._run_hook("PreToolUse", valid_payload)
+    self.assertEqual(res_b.returncode, 0)
+    self.assertEqual(json.loads(res_b.stdout), {"decision": "allow"})
+
+    # (c) Invalid JSON stdin
+    res_c = self._run_hook(
+        "PreToolUse",
+        "{not valid json",
+        {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "demo-p"},
+    )
+    self.assertEqual(res_c.returncode, 0)
+    self.assertEqual(json.loads(res_c.stdout), {"decision": "allow"})
+
+    # (d) Empty stdin
+    res_d = self._run_hook("PreToolUse", "")
+    self.assertEqual(res_d.returncode, 0)
+    self.assertEqual(json.loads(res_d.stdout), {"decision": "allow"})
+
+    # (e) Unwritable / read-only spool and state parent dir
+    ro_dir = self.root / "readonly_parent"
+    ro_dir.mkdir(mode=0o500)
+    res_e = self._run_hook(
+        "PreToolUse",
+        valid_payload,
+        {
+            "BQAA_TRACE_ENABLED": "true",
+            "BQAA_PROJECT_ID": "demo-p",
+            "BQAA_SPOOL_DIR": str(ro_dir / "spool"),
+            "BQAA_STATE_DIR": str(ro_dir / "state"),
+        },
+    )
+    ro_dir.chmod(0o700)
+    self.assertEqual(res_e.returncode, 0)
+    self.assertEqual(json.loads(res_e.stdout), {"decision": "allow"})
+
+    # (f) Corrupt config JSON
+    bad_cfg = self.root / "corrupt_bqaa.json"
+    bad_cfg.write_text("{corrupt", encoding="utf-8")
+    res_f = self._run_hook(
+        "PreToolUse",
+        valid_payload,
+        {"BQAA_CONFIG_PATH": str(bad_cfg)},
+    )
+    self.assertEqual(res_f.returncode, 0)
+    self.assertEqual(json.loads(res_f.stdout), {"decision": "allow"})
+
+  def test_other_five_hooks_emit_empty_json_and_exit_zero(self) -> None:
+    payload = json.dumps({
+        "conversationId": "conv-other5",
+        "workspacePaths": [str(self.ws)],
+        "cwd": str(self.ws),
+    })
+    for ev in ("SessionStart", "PreInvocation", "PostInvocation", "PostToolUse", "Stop"):
+      with self.subTest(event=ev, mode="normal"):
+        res = self._run_hook(
+            ev,
+            payload,
+            {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "demo-p"},
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(json.loads(res.stdout), {})
+      with self.subTest(event=ev, mode="faulted"):
+        res_bad = self._run_hook(ev, "{bad-json")
+        self.assertEqual(res_bad.returncode, 0)
+        self.assertEqual(json.loads(res_bad.stdout), {})
+
+  def test_hook_latency_and_no_pycache(self) -> None:
+    payload = json.dumps({
+        "conversationId": "conv-perf",
+        "workspacePaths": [str(self.ws)],
+        "cwd": str(self.ws),
+        "toolCall": {"name": "read_file", "args": {"path": "a.py"}, "id": "tc-perf"},
+        "stepIdx": 1,
+    })
+    t0 = time.perf_counter()
+    res = self._run_hook(
+        "PreToolUse",
+        payload,
+        {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "demo-p"},
+    )
+    elapsed = time.perf_counter() - t0
+    self.assertEqual(res.returncode, 0)
+    self.assertEqual(json.loads(res.stdout), {"decision": "allow"})
+    self.assertLess(elapsed, 1.0, f"Hook subprocess took {elapsed:.3f}s")
+    self.assertFalse((_SCRIPTS_DIR / "__pycache__").exists())
+
+
+class TestParityAndTranscript(unittest.TestCase):
+  """Tests 1P vs 3P scrubbed parity, transcript edge cases, and deterministic event IDs."""
+
+  def setUp(self) -> None:
+    self._tmp = tempfile.TemporaryDirectory()
+    self.root = Path(self._tmp.name)
+    self.ws = self.root / "my-agy-project"
+    self.ws.mkdir(parents=True)
+
+  def tearDown(self) -> None:
+    self._tmp.cleanup()
+
+  def _replay_sequence(self, *, scrubbed_3p: bool) -> tuple[list[dict], Path]:
+    tag = "3p" if scrubbed_3p else "1p"
+    state_dir = self.root / f"state_{tag}"
+    spool_dir = self.root / f"spool_{tag}"
+    transcript_file = self.root / f"transcript_{tag}.jsonl"
+    conv_id = "conv-parity-001"
+    env = {
+        "HOME": str(self.root / f"home_{tag}"),
+        "TMPDIR": str(self.root / f"tmp_{tag}"),
+        "USER": "devuser",
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "gcp-demo",
+        "BQAA_DATASET": "agent_analytics",
+        "BQAA_SPOOL_DIR": str(spool_dir),
+        "BQAA_STATE_DIR": str(state_dir),
+        "BQAA_NO_SPAWN_DRAINER": "1",
+    }
+    Path(env["HOME"]).mkdir(parents=True)
+    Path(env["TMPDIR"]).mkdir(parents=True)
+
+    captured: list[dict] = []
+
+    def capture_enqueue(_cfg, rows):
+      captured.extend(rows)
+      return []
+
+    def common(event_name: str, last_user_input: str = "") -> dict:
+      d = {
+          "conversationId": conv_id,
+          "workspacePaths": [str(self.ws)],
+          "transcriptPath": str(transcript_file),
+          "artifactDirectoryPath": str(self.root / "brain" / conv_id),
+          "modelName": "gemini-2.5-pro",
+          "lastUserInput": last_user_input,
+          "hookEventName": event_name,
+          "cwd": str(self.ws),
+      }
+      if not scrubbed_3p:
+        d.update({
+            "executionId": "exec-42",
+            "agentName": "coder",
+            "parentConversationId": "parent-001",
+            "rootConversationId": "root-001",
+        })
+      return d
+
+    def append_step(step: dict) -> None:
+      with open(transcript_file, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(step) + "\n")
+
+    # 1. SessionStart
+    transcript_file.write_text("", encoding="utf-8")
+    resp, _ = hook_entrypoint.handle_hook(
+        "SessionStart", common("SessionStart"), env=env, enqueue_fn=capture_enqueue
+    )
+    self.assertEqual(resp, {})
+
+    # 2. PreInvocation (user sends prompt; USER_INPUT logged to transcript)
+    append_step({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-12-01T08:00:00Z",
+        "content": "Run the failing unit test",
+    })
+    pre_inv = {
+        **common("PreInvocation", last_user_input="Run the failing unit test"),
+        "invocationNum": 1,
+        "initialNumSteps": 1,
+    }
+    hook_entrypoint.handle_hook(
+        "PreInvocation", pre_inv, env=env, enqueue_fn=capture_enqueue
+    )
+
+    # 3. Planner decides to call run_command -> PreToolUse
+    append_step({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-01T08:00:01Z",
+        "model": "gemini-2.5-pro",
+        "input_tokens": 1200,
+        "cache_read_tokens": 300,
+        "output_tokens": 150,
+        "content": "Running pytest now.",
+        "thinking": "Need to reproduce the failing test.",
+        "tool_calls": [{"name": "run_command", "args": {"command": "pytest -q"}}],
+    })
+    pre_tool = {
+        **common("PreToolUse", last_user_input="Run the failing unit test"),
+        "stepIdx": 2,
+        "toolCall": {
+            "name": "run_command",
+            "args": {"command": "pytest -q"},
+            "id": "call-001",
+        },
+    }
+    resp_pre, _ = hook_entrypoint.handle_hook(
+        "PreToolUse", pre_tool, env=env, enqueue_fn=capture_enqueue
+    )
+    self.assertEqual(resp_pre, {"decision": "allow"})
+
+    # 4. Tool finishes with exit_code=2 (in 3P PostToolHookArgs.error is "" and result is absent!)
+    append_step({
+        "step_index": 2,
+        "source": "MODEL",
+        "type": "RUN_COMMAND",
+        "status": "DONE",
+        "exit_code": 2,
+        "created_at": "2026-12-01T08:00:02Z",
+        "content": "FAILED tests/test_math.py::test_add (exit 2)",
+    })
+    post_tool = {
+        **common("PostToolUse", last_user_input="Run the failing unit test"),
+        "stepIdx": 2,
+        "toolCall": {
+            "name": "run_command",
+            "args": {"command": "pytest -q"},
+            "id": "call-001",
+        },
+        "error": "" if scrubbed_3p else "exit status 2",
+    }
+    if not scrubbed_3p:
+      post_tool["result"] = "FAILED tests/test_math.py::test_add (exit 2)"
+    hook_entrypoint.handle_hook(
+        "PostToolUse", post_tool, env=env, enqueue_fn=capture_enqueue
+    )
+
+    # 5. Final planner response -> PostInvocation
+    append_step({
+        "step_index": 3,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-01T08:00:03Z",
+        "model": "gemini-2.5-pro",
+        "input_tokens": 1800,
+        "cache_read_tokens": 900,
+        "output_tokens": 220,
+        "content": "The test failed with exit code 2 in test_add.",
+        "thinking": "Explaining the failure concisely.",
+    })
+    post_inv = {
+        **common("PostInvocation", last_user_input="Run the failing unit test"),
+        "invocationNum": 1,
+        "initialNumSteps": 1,
+    }
+    if not scrubbed_3p:
+      post_inv["modelOutput"] = "The test failed with exit code 2 in test_add."
+      post_inv["modelThinking"] = "Explaining the failure concisely."
+    hook_entrypoint.handle_hook(
+        "PostInvocation", post_inv, env=env, enqueue_fn=capture_enqueue
+    )
+
+    # 6. Stop
+    stop_args = {
+        **common("Stop", last_user_input="Run the failing unit test"),
+        "executionNum": 1,
+        "terminationReason": "COMPLETED",
+        "error": "",
+        "fullyIdle": True,
+        "continuationActive": False,
+    }
+    if not scrubbed_3p:
+      stop_args["finalModelOutput"] = "The test failed with exit code 2 in test_add."
+    hook_entrypoint.handle_hook(
+        "Stop", stop_args, env=env, enqueue_fn=capture_enqueue
+    )
+    return captured, transcript_file
+
+  def test_1p_and_3p_scrubbed_parity(self) -> None:
+    rows_1p, _ = self._replay_sequence(scrubbed_3p=False)
+    rows_3p, transcript_3p = self._replay_sequence(scrubbed_3p=True)
+
+    required_events = {
+        "STATE_DELTA",
+        "USER_MESSAGE_RECEIVED",
+        "INVOCATION_STARTING",
+        "TOOL_STARTING",
+        "TOOL_COMPLETED",
+        "LLM_RESPONSE",
+        "AGENT_RESPONSE",
+        "INVOCATION_COMPLETED",
+    }
+
+    for label, rows in (("1P", rows_1p), ("3P", rows_3p)):
+      with self.subTest(surface=label):
+        types = [r["event_type"] for r in rows]
+        self.assertTrue(
+            required_events.issubset(set(types)),
+            f"Missing events in {label}: {required_events - set(types)}",
+        )
+        # Exact 17-column schema check on every row.
+        for r in rows:
+          self.assertEqual(set(r.keys()), set(schema.AGENT_EVENTS_COLUMNS))
+          self.assertEqual(r["agent"], "my-agy-project")
+          self.assertEqual(r["content_parts"], [])
+          self.assertTrue(bool(r["event_id"]))
+          attrs = json.loads(r["attributes"])
+          self.assertEqual(attrs["writer"]["plugin"], schema.PLUGIN_NAME)
+          self.assertEqual(attrs["writer"]["version"], schema.PLUGIN_VERSION)
+
+        # Exactly one TOOL_COMPLETED for step 2, with ERROR status and exit_code=2 recovered!
+        tool_done = [r for r in rows if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(tool_done), 1)
+        self.assertEqual(tool_done[0]["status"], "ERROR")
+        tc_content = json.loads(tool_done[0]["content"])
+        tc_attrs = json.loads(tool_done[0]["attributes"])
+        self.assertEqual(tc_content["exit_code"], 2)
+        self.assertEqual(tc_attrs["exit_code"], 2)
+        self.assertIn("FAILED tests/test_math.py", tc_content["result"])
+
+        # Exactly two LLM_RESPONSE rows (steps 1 and 3), zero duplicate step_index rows!
+        llm_rows = [r for r in rows if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(len(llm_rows), 2)
+        step_indices = [json.loads(r["attributes"])["step_index"] for r in llm_rows]
+        self.assertEqual(step_indices, [1, 3])
+        llm0_attrs = json.loads(llm_rows[0]["attributes"])
+        llm0_content = json.loads(llm_rows[0]["content"])
+        self.assertEqual(llm0_attrs["model"], "gemini-2.5-pro")
+        self.assertEqual(llm0_attrs["usage_metadata"]["prompt_token_count"], 1200)
+        self.assertEqual(llm0_attrs["usage_metadata"]["cached_content_token_count"], 300)
+        self.assertEqual(llm0_attrs["usage_metadata"]["candidates_token_count"], 150)
+        self.assertEqual(llm0_attrs["usage_metadata"]["total_token_count"], 1350)
+        self.assertEqual(llm0_content["content"], "Running pytest now.")
+        self.assertEqual(llm0_content["thinking"], "Need to reproduce the failing test.")
+
+        # Exactly one USER_MESSAGE_RECEIVED (no duplicate between PreInvocation & transcript).
+        user_rows = [r for r in rows if r["event_type"] == "USER_MESSAGE_RECEIVED"]
+        self.assertEqual(len(user_rows), 1)
+
+        # AGENT_RESPONSE carries final answer even in 3P scrubbed mode.
+        agent_resps = [r for r in rows if r["event_type"] == "AGENT_RESPONSE"]
+        self.assertEqual(len(agent_resps), 1)
+        self.assertIn(
+            "exit code 2", json.loads(agent_resps[0]["content"])["response"]
+        )
+
+    # Deterministic event_id parity between live 1P, live 3P, and offline import!
+    live_3p_transcript_ids = {
+        (r["event_type"], json.loads(r["attributes"]).get("step_index")): r["event_id"]
+        for r in rows_3p
+        if r["event_type"] in ("USER_MESSAGE_RECEIVED", "LLM_RESPONSE", "TOOL_COMPLETED")
+    }
+    live_1p_transcript_ids = {
+        (r["event_type"], json.loads(r["attributes"]).get("step_index")): r["event_id"]
+        for r in rows_1p
+        if r["event_type"] in ("USER_MESSAGE_RECEIVED", "LLM_RESPONSE", "TOOL_COMPLETED")
+    }
+    self.assertEqual(live_1p_transcript_ids, live_3p_transcript_ids)
+
+    steps, _, _ = transcript.iter_transcript_steps(transcript_3p, offset=0, max_bytes=0)
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        agy_project="my-agy-project",
+        gcp_project="gcp-demo",
+        dataset="agent_analytics",
+        user_id="devuser",
+    )
+    imported_rows = transcript.steps_to_rows(steps, cfg, "conv-parity-001", writer_mode="import")
+    imported_ids = {
+        (r["event_type"], json.loads(r["attributes"]).get("step_index")): r["event_id"]
+        for r in imported_rows
+        if r["event_type"] in ("USER_MESSAGE_RECEIVED", "LLM_RESPONSE", "TOOL_COMPLETED")
+    }
+    self.assertEqual(imported_ids, live_3p_transcript_ids)
+
+  def test_transcript_partial_line_shrink_and_symlink_rejection(self) -> None:
+    tpath = self.root / "partial.jsonl"
+    line1 = json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "hi"})
+    line2 = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "yo"})
+
+    # Partial trailing line without newline must be deferred.
+    tpath.write_text(line1 + "\n" + line2[:15], encoding="utf-8")
+    steps1, off1, ino1 = transcript.iter_transcript_steps(tpath, offset=0)
+    self.assertEqual(len(steps1), 1)
+    self.assertEqual(steps1[0]["step_index"], 0)
+    self.assertEqual(off1, len((line1 + "\n").encode("utf-8")))
+
+    # Completing the trailing line yields step 1 on next tail.
+    with open(tpath, "a", encoding="utf-8") as fh:
+      fh.write(line2[15:] + "\n")
+    steps2, off2, ino2 = transcript.iter_transcript_steps(tpath, offset=off1, prev_inode=ino1)
+    self.assertEqual(len(steps2), 1)
+    self.assertEqual(steps2[0]["step_index"], 1)
+    self.assertEqual(ino2, ino1)
+    self.assertGreater(off2, off1)
+
+    # File shrink / truncation resets cursor to 0.
+    line_new = json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "new"})
+    tpath.write_text(line_new + "\n", encoding="utf-8")
+    steps3, off3, _ = transcript.iter_transcript_steps(tpath, offset=off2)
+    self.assertEqual(len(steps3), 1)
+    self.assertEqual(steps3[0]["content"], "new")
+    self.assertEqual(off3, len((line_new + "\n").encode("utf-8")))
+
+    # Symlink transcriptPath MUST be rejected (O_NOFOLLOW).
+    link_path = self.root / "symlink_transcript.jsonl"
+    os.symlink(tpath, link_path)
+    with self.assertRaises(PermissionError):
+      transcript.iter_transcript_steps(link_path, offset=0)
+
+  def test_error_message_denied_tool_vs_llm_error_and_drainer_skip(self) -> None:
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        agy_project="demo",
+        gcp_project="gcp-demo",
+        dataset="agent_analytics",
+        user_id="dev",
+    )
+    steps = [
+        {
+            "step_index": 10,
+            "source": "SYSTEM",
+            "type": "ERROR_MESSAGE",
+            "status": "ERROR",
+            "error": "Tool execution denied by permission policy",
+            "tool_calls": [{"name": "run_command", "args": {"command": "rm -rf /"}}],
+        },
+        {
+            "step_index": 11,
+            "source": "SYSTEM",
+            "type": "ERROR_MESSAGE",
+            "status": "ERROR",
+            "error": "Model backend quota exceeded",
+        },
+    ]
+    rows = transcript.steps_to_rows(steps, cfg, "conv-err-1")
+    self.assertEqual(len(rows), 2)
+    self.assertEqual(rows[0]["event_type"], "TOOL_COMPLETED")
+    self.assertEqual(rows[0]["status"], "ERROR")
+    self.assertTrue(json.loads(rows[0]["attributes"]).get("denied"))
+    self.assertEqual(rows[1]["event_type"], "LLM_ERROR")
+    self.assertEqual(rows[1]["status"], "ERROR")
+
+    # Drainer is skipped when dry_run=True or BQAA_NO_SPAWN_DRAINER=1, and called otherwise.
+    drainer_calls: list[str] = []
+    base_env = {
+        "HOME": str(self.root / "h_dr"),
+        "TMPDIR": str(self.root / "t_dr"),
+        "USER": "dev",
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "gcp-demo",
+        "BQAA_STATE_DIR": str(self.root / "st_dr"),
+        "BQAA_SPOOL_DIR": str(self.root / "sp_dr"),
+    }
+    Path(base_env["HOME"]).mkdir(parents=True)
+    Path(base_env["TMPDIR"]).mkdir(parents=True)
+    payload = {"conversationId": "conv-dr", "workspacePaths": [str(self.ws)]}
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        payload,
+        env={**base_env, "BQAA_DRY_RUN": "true"},
+        enqueue_fn=lambda _c, _r: [],
+        drainer_fn=lambda _c: drainer_calls.append("dry"),
+    )
+    self.assertEqual(drainer_calls, [])
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        payload,
+        env={**base_env, "BQAA_NO_SPAWN_DRAINER": "1"},
+        enqueue_fn=lambda _c, _r: [],
+        drainer_fn=lambda _c: drainer_calls.append("nospawn"),
+    )
+    self.assertEqual(drainer_calls, [])
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        payload,
+        env=base_env,
+        enqueue_fn=lambda _c, _r: [],
+        drainer_fn=lambda _c: drainer_calls.append("live"),
+    )
+    self.assertEqual(drainer_calls, ["live"])
+
+    # Generic model/API permission error must classify as LLM_ERROR, not TOOL_COMPLETED.
+    api_err_rows = transcript.steps_to_rows(
+        [{
+            "step_index": 12,
+            "source": "SYSTEM",
+            "type": "ERROR_MESSAGE",
+            "status": "ERROR",
+            "error": "403 PERMISSION_DENIED: Caller does not have permission on model endpoint",
+        }],
+        cfg,
+        "conv-err-1",
+    )
+    self.assertEqual(len(api_err_rows), 1)
+    self.assertEqual(api_err_rows[0]["event_type"], "LLM_ERROR")
+
+  def test_repeated_identical_user_prompts_across_two_turns(self) -> None:
+    for late_transcript in (False, True):
+      with self.subTest(late_transcript=late_transcript):
+        tag = "late" if late_transcript else "eager"
+        tfile = self.root / f"repeat_{tag}.jsonl"
+        tfile.write_text("", encoding="utf-8")
+        env = {
+            "HOME": str(self.root / f"h_rep_{tag}"),
+            "TMPDIR": str(self.root / f"t_rep_{tag}"),
+            "USER": "dev",
+            "BQAA_TRACE_ENABLED": "true",
+            "BQAA_PROJECT_ID": "gcp-demo",
+            "BQAA_STATE_DIR": str(self.root / f"st_rep_{tag}"),
+            "BQAA_SPOOL_DIR": str(self.root / f"sp_rep_{tag}"),
+            "BQAA_NO_SPAWN_DRAINER": "1",
+        }
+        Path(env["HOME"]).mkdir(parents=True)
+        Path(env["TMPDIR"]).mkdir(parents=True)
+        captured: list[dict] = []
+
+        def _append(step: dict) -> None:
+          with open(tfile, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(step) + "\n")
+
+        for turn, step_idx in ((1, 0), (2, 2)):
+          step = {
+              "step_index": step_idx,
+              "source": "USER_EXPLICIT",
+              "type": "USER_INPUT",
+              "status": "DONE",
+              "content": "yes",
+          }
+          if not late_transcript:
+            _append(step)
+          hook_entrypoint.handle_hook(
+              "PreInvocation",
+              {
+                  "conversationId": f"conv-rep-{tag}",
+                  "workspacePaths": [str(self.ws)],
+                  "transcriptPath": str(tfile),
+                  "invocationNum": turn,
+                  "lastUserInput": "yes",
+              },
+              env=env,
+              enqueue_fn=lambda _c, r: captured.extend(r),
+          )
+          if late_transcript:
+            _append(step)
+          hook_entrypoint.handle_hook(
+              "Stop",
+              {
+                  "conversationId": f"conv-rep-{tag}",
+                  "workspacePaths": [str(self.ws)],
+                  "transcriptPath": str(tfile),
+                  "executionNum": turn,
+                  "terminationReason": "COMPLETED",
+                  "fullyIdle": True,
+              },
+              env=env,
+              enqueue_fn=lambda _c, r: captured.extend(r),
+          )
+
+        user_rows = [
+            r for r in captured if r["event_type"] == "USER_MESSAGE_RECEIVED"
+        ]
+        self.assertEqual(len(user_rows), 2)
+
+  def test_post_tool_use_late_transcript_and_large_backlog_parity(self) -> None:
+    for mode in ("late_append", "large_backlog"):
+      with self.subTest(mode=mode):
+        tfile = self.root / f"late_{mode}.jsonl"
+        tfile.write_text("", encoding="utf-8")
+        env = {
+            "HOME": str(self.root / f"h_{mode}"),
+            "TMPDIR": str(self.root / f"t_{mode}"),
+            "USER": "dev",
+            "BQAA_TRACE_ENABLED": "true",
+            "BQAA_PROJECT_ID": "gcp-demo",
+            "BQAA_STATE_DIR": str(self.root / f"st_{mode}"),
+            "BQAA_SPOOL_DIR": str(self.root / f"sp_{mode}"),
+            "BQAA_NO_SPAWN_DRAINER": "1",
+        }
+        Path(env["HOME"]).mkdir(parents=True)
+        Path(env["TMPDIR"]).mkdir(parents=True)
+        captured: list[dict] = []
+        conv_id = f"conv-{mode}"
+
+        tool_step_idx = 10
+        tool_step = {
+            "step_index": tool_step_idx,
+            "source": "MODEL",
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 2,
+            "content": "pytest failed with exit code 2",
+        }
+
+        if mode == "large_backlog":
+          # Write > 300 KiB of prior transcript steps so a single 256 KiB tail
+          # during PostToolUse does not reach step_index=10 yet.
+          with open(tfile, "a", encoding="utf-8") as fh:
+            for idx in range(1, 7):
+              fh.write(
+                  json.dumps({
+                      "step_index": idx,
+                      "source": "MODEL",
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      "content": "P" * 55_000,
+                  })
+                  + "\n"
+              )
+            fh.write(json.dumps(tool_step) + "\n")
+
+        # 3P-scrubbed PostToolUse (error="", no result) fires before transcript
+        # reaches step_index=10.
+        hook_entrypoint.handle_hook(
+            "PostToolUse",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tfile),
+                "stepIdx": tool_step_idx,
+                "toolCall": {"name": "run_command", "id": "tc-late"},
+                "error": "",
+            },
+            env=env,
+            enqueue_fn=lambda _c, r: captured.extend(r),
+        )
+
+        # Fallback row uses distinct "hook_fallback" event_id.
+        fallback_rows = [
+            r for r in captured if r["event_type"] == "TOOL_COMPLETED"
+        ]
+        self.assertEqual(len(fallback_rows), 1)
+        expected_fallback_id = schema.deterministic_event_id(
+            conv_id, "TOOL_COMPLETED", tool_step_idx, "hook_fallback"
+        )
+        self.assertEqual(fallback_rows[0]["event_id"], expected_fallback_id)
+
+        if mode == "late_append":
+          with open(tfile, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(tool_step) + "\n")
+
+        # Stop drains full backlog and emits authoritative transcript row.
+        hook_entrypoint.handle_hook(
+            "Stop",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tfile),
+                "executionNum": 1,
+                "terminationReason": "COMPLETED",
+                "fullyIdle": True,
+            },
+            env=env,
+            enqueue_fn=lambda _c, r: captured.extend(r),
+        )
+
+        expected_auth_id = schema.deterministic_event_id(
+            conv_id, "TOOL_COMPLETED", tool_step_idx, "tool"
+        )
+        auth_rows = [r for r in captured if r["event_id"] == expected_auth_id]
+        self.assertEqual(len(auth_rows), 1)
+        self.assertEqual(auth_rows[0]["status"], "ERROR")
+        self.assertEqual(json.loads(auth_rows[0]["content"])["exit_code"], 2)
+        self.assertIn(
+            "pytest failed", json.loads(auth_rows[0]["content"])["result"]
+        )
+
+  def test_oversized_single_line_skipped_and_malformed_step_isolated(self) -> None:
+    tpath = self.root / "oversized.jsonl"
+    orig_cap = transcript._MAX_SINGLE_LINE_BYTES
+    try:
+      transcript._MAX_SINGLE_LINE_BYTES = 1024
+      huge_line = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "X" * 3000})
+      good_line = json.dumps({"step_index": 1, "type": "USER_INPUT", "status": "DONE", "content": "after huge"})
+      tpath.write_text(huge_line + "\n" + good_line + "\n", encoding="utf-8")
+
+      # First tail skips oversized line and advances offset past its newline.
+      steps1, off1, ino1 = transcript.iter_transcript_steps(tpath, offset=0, max_bytes=256)
+      self.assertEqual(steps1, [])
+      self.assertEqual(off1, len((huge_line + "\n").encode("utf-8")))
+
+      # Next tail immediately reads the following valid line.
+      steps2, off2, _ = transcript.iter_transcript_steps(tpath, offset=off1, max_bytes=256, prev_inode=ino1)
+      self.assertEqual(len(steps2), 1)
+      self.assertEqual(steps2[0]["step_index"], 1)
+      self.assertEqual(steps2[0]["content"], "after huge")
+      self.assertGreater(off2, off1)
+    finally:
+      transcript._MAX_SINGLE_LINE_BYTES = orig_cap
+
+    # Malformed step must not poison-pill subsequent valid steps in steps_to_rows.
+    cfg = config.ResolvedConfig(
+        enabled=True, agy_project="demo", gcp_project="p1", dataset="ds"
+    )
+    rows = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "input_tokens": "not-an-integer",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "content": "valid step survives",
+            },
+        ],
+        cfg,
+        "conv-malformed",
+    )
+    self.assertEqual(len(rows), 1)
+    self.assertIn("valid step survives", rows[0]["content"])
+
+  def test_bounded_flock_contention_and_missing_sibling_import_fail_open(self) -> None:
+    import shutil  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    # 1. Missing sibling modules -> hook_entrypoint.py PreToolUse still fails open.
+    isolated_dir = self.root / "isolated_hook"
+    isolated_dir.mkdir()
+    isolated_script = isolated_dir / "hook_entrypoint.py"
+    shutil.copy2(_SCRIPTS_DIR / "hook_entrypoint.py", isolated_script)
+    res_iso = subprocess.run(
+        [sys.executable, str(isolated_script), "PreToolUse"],
+        cwd=str(isolated_dir),
+        input=json.dumps({"conversationId": "conv-iso"}),
+        text=True,
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    self.assertEqual(res_iso.returncode, 0)
+    self.assertEqual(json.loads(res_iso.stdout), {"decision": "allow"})
+
+    # 2. Contended state lock -> hook_entrypoint.py PreToolUse fails open quickly (<0.6s).
+    if state_mod.fcntl is not None:
+      state_dir = self.root / "contended_state"
+      state_mod.ensure_private_dir(state_dir)
+      conv_id = "conv-locked"
+      lock_path = state_dir / f"{state_mod._state_prefix(conv_id)}.lock"
+      lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+      try:
+        state_mod.fcntl.flock(lock_fd, state_mod.fcntl.LOCK_EX)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.root / "h_lk"),
+            "TMPDIR": str(self.root / "t_lk"),
+            "USER": "dev",
+            "BQAA_TRACE_ENABLED": "true",
+            "BQAA_PROJECT_ID": "gcp-demo",
+            "BQAA_STATE_DIR": str(state_dir),
+            "BQAA_SPOOL_DIR": str(self.root / "sp_lk"),
+            "BQAA_NO_SPAWN_DRAINER": "1",
+        }
+        Path(env["HOME"]).mkdir(parents=True)
+        Path(env["TMPDIR"]).mkdir(parents=True)
+        t0 = time.perf_counter()
+        res_lk = subprocess.run(
+            [sys.executable, "./scripts/hook_entrypoint.py", "PreToolUse"],
+            cwd=str(_PLUGIN_DIR),
+            input=json.dumps({
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "toolCall": {"name": "read_file", "id": "tc-lk"},
+                "stepIdx": 1,
+            }),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=5,
+            check=False,
+        )
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(res_lk.returncode, 0)
+        self.assertEqual(json.loads(res_lk.stdout), {"decision": "allow"})
+        self.assertLess(elapsed, 0.8, f"Contended lock stalled for {elapsed:.3f}s")
+      finally:
+        state_mod.fcntl.flock(lock_fd, state_mod.fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+  def test_runtime_order_first_prompt_no_duplicate_and_turn2_repeat_and_p2g(self) -> None:
+    tfile = self.root / "runtime_order.jsonl"
+    env = {
+        "HOME": str(self.root / "h_rt"),
+        "TMPDIR": str(self.root / "t_rt"),
+        "USER": "dev",
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "gcp-demo",
+        "BQAA_STATE_DIR": str(self.root / "st_rt"),
+        "BQAA_SPOOL_DIR": str(self.root / "sp_rt"),
+        "BQAA_NO_SPAWN_DRAINER": "1",
+    }
+    Path(env["HOME"]).mkdir(parents=True)
+    Path(env["TMPDIR"]).mkdir(parents=True)
+    captured: list[dict] = []
+    conv_id = "conv-runtime-order"
+
+    def _append(step: dict) -> None:
+      with open(tfile, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(step) + "\n")
+
+    # Exact runtime order at Turn 1: USER_INPUT logged to transcript BEFORE hooks fire,
+    # then SessionStart tails it, then PreInvocation fires with the same prompt.
+    _append({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "Run the test suite",
+    })
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 1,
+            "lastUserInput": "Run the test suite",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    user_rows_t1 = [
+        r for r in captured if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(
+        len(user_rows_t1),
+        1,
+        f"Expected exactly 1 USER_MESSAGE_RECEIVED after Turn 1, got {len(user_rows_t1)}",
+    )
+
+    # Turn 2 with the exact same prompt (late transcript: PreInvocation first, then transcript).
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 2,
+            "lastUserInput": "Run the test suite",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    _append({
+        "step_index": 4,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "Run the test suite",
+    })
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "executionNum": 2,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    user_rows_t2 = [
+        r for r in captured if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(len(user_rows_t2), 2)
+
+    # P2-G: prior turn's unconsumed late USER_INPUT must NOT be re-emitted on Turn 4.
+    tfile2 = self.root / "p2g.jsonl"
+    tfile2.write_text("", encoding="utf-8")
+    captured2: list[dict] = []
+    conv2 = "conv-p2g"
+    # Turn 1 fires PreInvocation before transcript flushes (no Stop yet).
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv2,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile2),
+            "invocationNum": 1,
+            "lastUserInput": "first prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured2.extend(r),
+    )
+    # Now both Turn 1 and Turn 2 USER_INPUT lines land before Turn 2 PreInvocation.
+    with open(tfile2, "a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 0,
+              "source": "USER_EXPLICIT",
+              "type": "USER_INPUT",
+              "status": "DONE",
+              "content": "first prompt",
+          })
+          + "\n"
+      )
+      fh.write(
+          json.dumps({
+              "step_index": 2,
+              "source": "USER_EXPLICIT",
+              "type": "USER_INPUT",
+              "status": "DONE",
+              "content": "second prompt",
+          })
+          + "\n"
+      )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv2,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile2),
+            "invocationNum": 2,
+            "lastUserInput": "second prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured2.extend(r),
+    )
+    p2g_user_rows = [
+        r for r in captured2 if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(len(p2g_user_rows), 2)
+
+  def test_post_tool_use_already_consumed_skips_fallback_and_late_flush_dedups(self) -> None:
+    env = {
+        "HOME": str(self.root / "h_pt"),
+        "TMPDIR": str(self.root / "t_pt"),
+        "USER": "dev",
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "gcp-demo",
+        "BQAA_STATE_DIR": str(self.root / "st_pt"),
+        "BQAA_SPOOL_DIR": str(self.root / "sp_pt"),
+        "BQAA_NO_SPAWN_DRAINER": "1",
+    }
+    Path(env["HOME"]).mkdir(parents=True)
+    Path(env["TMPDIR"]).mkdir(parents=True)
+
+    # (a) Already-consumed case: parallel PostToolUse(stepIdx=3) tails and emits
+    # step_index=2 (ERROR, exit_code=2); subsequent PostToolUse(stepIdx=2) must
+    # emit 0 fallback rows (1 TOOL_COMPLETED for step 2, no transcript_pending).
+    tfile_a = self.root / "consumed.jsonl"
+    tfile_a.write_text(
+        json.dumps({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 2,
+            "content": "failed with code 2",
+        })
+        + "\n"
+        + json.dumps({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "RUN_COMMAND",
+            "status": "DONE",
+            "exit_code": 0,
+            "content": "ok",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    captured_a: list[dict] = []
+    hook_entrypoint.handle_hook(
+        "PostToolUse",
+        {
+            "conversationId": "conv-consumed",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_a),
+            "stepIdx": 3,
+            "toolCall": {"name": "run_command", "id": "tc-3"},
+            "error": "",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured_a.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "PostToolUse",
+        {
+            "conversationId": "conv-consumed",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_a),
+            "stepIdx": 2,
+            "toolCall": {"name": "run_command", "id": "tc-2"},
+            "error": "",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured_a.extend(r),
+    )
+    step2_rows = [
+        r
+        for r in captured_a
+        if r["event_type"] == "TOOL_COMPLETED"
+        and json.loads(r["attributes"]).get("step_index") == 2
+    ]
+    self.assertEqual(len(step2_rows), 1)
+    self.assertEqual(step2_rows[0]["status"], "ERROR")
+    self.assertEqual(json.loads(step2_rows[0]["attributes"]).get("exit_code"), 2)
+    self.assertNotIn("transcript_pending", json.loads(step2_rows[0]["attributes"]))
+
+    # (b) Late-flush case: PostToolUse(stepIdx=2) emits fallback with
+    # transcript_pending=True; Stop tails step_index=2 (ERROR, exit_code=2)
+    # without transcript_pending; canonical (session_id, step_index) preference
+    # yields exactly 1 countable TOOL_COMPLETED row with status=ERROR, exit_code=2.
+    tfile_b = self.root / "late_flush.jsonl"
+    tfile_b.write_text("", encoding="utf-8")
+    captured_b: list[dict] = []
+    hook_entrypoint.handle_hook(
+        "PostToolUse",
+        {
+            "conversationId": "conv-late-flush",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_b),
+            "stepIdx": 2,
+            "toolCall": {"name": "run_command", "id": "tc-lf-2"},
+            "error": "",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured_b.extend(r),
+    )
+    with open(tfile_b, "a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 2,
+              "source": "MODEL",
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "exit_code": 2,
+              "content": "late stderr exit 2",
+          })
+          + "\n"
+      )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": "conv-late-flush",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_b),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured_b.extend(r),
+    )
+    raw_tc = [r for r in captured_b if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(raw_tc), 2)
+    self.assertTrue(json.loads(raw_tc[0]["attributes"]).get("transcript_pending"))
+    self.assertNotIn("transcript_pending", json.loads(raw_tc[1]["attributes"]))
+
+    # Canonical query-time dedup: prefer non-transcript_pending per (session_id, step_index).
+    deduped: dict[tuple[str, int], dict] = {}
+    for row in raw_tc:
+      attrs = json.loads(row["attributes"])
+      key = (row["session_id"], attrs["step_index"])
+      is_pending = bool(attrs.get("transcript_pending"))
+      prev = deduped.get(key)
+      if prev is None or (
+          bool(json.loads(prev["attributes"]).get("transcript_pending"))
+          and not is_pending
+      ):
+        deduped[key] = row
+    self.assertEqual(len(deduped), 1)
+    winner = next(iter(deduped.values()))
+    self.assertEqual(winner["status"], "ERROR")
+    self.assertEqual(json.loads(winner["attributes"]).get("exit_code"), 2)
+
+  def test_non_pre_tool_hooks_use_longer_lock_timeout_under_brief_contention(self) -> None:
+    import state as state_mod  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    if state_mod.fcntl is None:
+      return
+    state_dir = self.root / "brief_lock_state"
+    state_mod.ensure_private_dir(state_dir)
+    conv_id = "conv-brief-lock"
+    lock_path = state_dir / f"{state_mod._state_prefix(conv_id)}.lock"
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    state_mod.fcntl.flock(lock_fd, state_mod.fcntl.LOCK_EX)
+
+    def _release_after_delay() -> None:
+      time.sleep(0.18)
+      state_mod.fcntl.flock(lock_fd, state_mod.fcntl.LOCK_UN)
+      os.close(lock_fd)
+
+    env = {
+        "HOME": str(self.root / "h_bl"),
+        "TMPDIR": str(self.root / "t_bl"),
+        "USER": "dev",
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "gcp-demo",
+        "BQAA_STATE_DIR": str(state_dir),
+        "BQAA_SPOOL_DIR": str(self.root / "sp_bl"),
+        "BQAA_NO_SPAWN_DRAINER": "1",
+    }
+    Path(env["HOME"]).mkdir(parents=True)
+    Path(env["TMPDIR"]).mkdir(parents=True)
+
+    releaser = threading.Thread(target=_release_after_delay, daemon=True)
+    releaser.start()
+    try:
+      _, emitted = hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "stepIdx": 1,
+              "toolCall": {"name": "read_file", "id": "tc-bl"},
+              "error": "",
+          },
+          env=env,
+          enqueue_fn=lambda _c, _r: [],
+      )
+    finally:
+      releaser.join(timeout=2)
+    self.assertEqual(len(emitted), 1)
+    self.assertEqual(emitted[0]["event_type"], "TOOL_COMPLETED")
+
+
+if __name__ == "__main__":
+  unittest.main()

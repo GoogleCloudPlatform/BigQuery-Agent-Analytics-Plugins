@@ -1,0 +1,840 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Linear-time secret redaction, privacy-mode filtering, and row byte capping."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import re
+from typing import Any, Mapping
+
+REDACTED = "[REDACTED]"
+
+# Known telemetry/token-count keys that must never be treated as credentials.
+SAFE_TELEMETRY_KEYS: frozenset[str] = frozenset({
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "thinking_tokens",
+    "thoughts_token_count",
+    "reasoning_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "max_tokens",
+    "prompt_token_count",
+    "candidates_token_count",
+    "cached_content_token_count",
+    "total_token_count",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "usage_metadata",
+    "authorizer",
+    "token_count",
+    "tokens",
+})
+
+_SENSITIVE_WORDS: frozenset[str] = frozenset({
+    "apikey",
+    "secret",
+    "secrets",
+    "password",
+    "passwords",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "token",
+    "tokens",
+    "authorization",
+    "cookie",
+    "cookies",
+    "credential",
+    "credentials",
+    "auth",
+    "bearer",
+    "jwt",
+})
+
+_SENSITIVE_ENDINGS: tuple[str, ...] = (
+    "apikey",
+    "api_key",
+    "access_key",
+    "accesskey",
+    "private_key",
+    "privatekey",
+    "secret_key",
+    "secretkey",
+    "signing_key",
+    "signingkey",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "credential",
+    "credentials",
+    "authorization",
+    "cookie",
+    "token",
+)
+
+_SENSITIVE_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "private_key",
+    "privatekey",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "credential",
+)
+
+_CAMEL_1_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_2_RE = re.compile(r"([A-Z])([A-Z][a-z])")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+# Private key block scanners (linear cursor advancement).
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_PGP_BEGIN = "-----BEGIN PGP PRIVATE KEY BLOCK-----"
+_PGP_END = "-----END PGP PRIVATE KEY BLOCK-----"
+_PUTTY_HDR_RE = re.compile(r"PuTTY-User-Key-File-[23]:[ \t]*[^\r\n]*")
+_PUTTY_NEXT_HDR_RE = re.compile(r"\r?\nPuTTY-User-Key-File-\d+:")
+_PUTTY_PRIV_LINES_RE = re.compile(r"\r?\nPrivate-Lines:[ \t]*(\d+)[ \t]*(?:\r?\n|$)")
+_PUTTY_MAC_RE = re.compile(r"^Private-(?:MAC|Hash):[ \t]*[^\r\n]*")
+_PUTTY_TRUNC_SUBHDR_RE = re.compile(r"^\r?\n(?:Encryption|Comment|Public-Lines):")
+
+# Single-pass O(n) token patterns (disjoint character classes, bounded).
+_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58,}\b", re.IGNORECASE),
+        "[REDACTED:private-key]",
+    ),
+    (
+        re.compile(r"\bsk-ant-[A-Za-z0-9_-]{16,}"),
+        "[REDACTED:api-key]",
+    ),
+    (
+        re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+        "[REDACTED:aws-access-key-id]",
+    ),
+    (
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}"),
+        "[REDACTED:google-api-key]",
+    ),
+    (
+        re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{20,}"),
+        "[REDACTED:google-client-secret]",
+    ),
+    (
+        re.compile(r"\bya29\.[0-9A-Za-z._-]{20,}"),
+        "[REDACTED:google-oauth-token]",
+    ),
+    (
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})"),
+        "[REDACTED:github-token]",
+    ),
+    (
+        re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"),
+        "[REDACTED:gitlab-token]",
+    ),
+    (
+        re.compile(r"\bnpm_[A-Za-z0-9]{36,}"),
+        "[REDACTED:npm-token]",
+    ),
+    (
+        re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),
+        "[REDACTED:slack-token]",
+    ),
+    (
+        re.compile(r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}"),
+        "[REDACTED:stripe-key]",
+    ),
+)
+
+# Generic sk-... API keys validated in callback to avoid false positives on prose.
+_SK_GENERIC_RE = re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}")
+
+# Bearer / Basic auth headers (zero backreferences -> strictly O(n)).
+_BEARER_BASIC_RE = re.compile(
+    r"(?i)\b(Bearer|Basic)([ \t]+)"
+    r"(?:\"[A-Za-z0-9._~+/=-]{6,}\"|'[A-Za-z0-9._~+/=-]{6,}'|[A-Za-z0-9._~+/=-]{6,})"
+)
+
+# URL userinfo credentials: scheme://user:pass@host.
+_URL_USERINFO_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9+.-]{0,15}://)([^\s/@\"'<>]{1,128}):([^\s/@\"'<>]{1,256})@"
+)
+
+# URI & text temp: tails (covers ?<v>, #<v>, ?k=<v>, trailing /, //, .temp:, -temp:).
+_TEMP_TAIL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])temp:(?!\[REDACTED\])[^\s\"'<>)}\],;]+"
+)
+
+# CLI credential flags: --flag=val or --flag val (checked via is_sensitive_key).
+_CLI_FLAG_RE = re.compile(
+    r"(--[A-Za-z0-9][A-Za-z0-9_-]{1,63})(=|[ \t]+)"
+    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"'`;|&<>()]+)"
+)
+
+# Sensitive HTTP headers: Header: value.
+_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"(Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|X-Goog-Api-Key|Cookie|Set-Cookie)"
+    r"([ \t]*:[ \t]*)"
+    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\r\n\"'`;}\]]+)"
+)
+
+# KEY=VALUE assignments (checked via is_sensitive_key in callback).
+_ENV_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])([A-Za-z_][A-Za-z0-9_.-]{1,63})([ \t]*=[ \t]*)"
+    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"'`,;)}\]]+)"
+)
+
+# General POSIX (2+ path segments) and Windows absolute path scrubber.
+_ABS_PATH_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_.:/-])/(?:[A-Za-z0-9._~+-]+/)+[A-Za-z0-9._~+-]*|"
+    r"\b[A-Za-z]:\\[^\s\"'`,;:)}\]]+)"
+)
+
+# Terminal ANSI CSI/OSC/Fe escape sequences and non-printable control chars.
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])"
+)
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+_METADATA_ONLY_DROP_KEYS: frozenset[str] = frozenset({
+    "prompt",
+    "text",
+    "text_summary",
+    "content",
+    "response",
+    "thinking",
+    "model_output",
+    "model_thinking",
+    "final_model_output",
+    "args",
+    "result",
+    "stdout",
+    "stderr",
+    "output",
+    "command",
+    "media",
+    "cwd",
+    "workspace_paths",
+    "transcript_path",
+    "artifact_directory_path",
+    "file_path",
+    "path",
+    "old_string",
+    "new_string",
+    "error",
+    "message",
+    "reason",
+    "denied_reason",
+})
+
+_REDACT_MARGIN = 65_536
+_PRE_CUT_TAIL_GUARD = 1024
+_TRUNC_SUFFIX = "...[TRUNCATED]"
+_B64URL_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+)
+_WORD_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+)
+
+
+@dataclass
+class SanitizeStats:
+  """Tracks redaction and truncation statistics across a row."""
+
+  redactions: int = 0
+  truncated: bool = False
+  dropped_chars: int = 0
+
+
+def _name_parts(name: str) -> list[str]:
+  s = _CAMEL_1_RE.sub(r"\1 \2", name)
+  s = _CAMEL_2_RE.sub(r"\1 \2", s).lower()
+  return [p for p in _NON_ALNUM_RE.split(s) if p]
+
+
+def is_sensitive_key(name: str) -> bool:
+  """Returns True if a dict/env/flag key name indicates credential material."""
+  low = name.strip().lower()
+  if not low:
+    return False
+  if low.startswith("temp:"):
+    return True
+  parts = _name_parts(name)
+  if not parts:
+    return False
+  norm = "_".join(parts)
+  if norm in SAFE_TELEMETRY_KEYS:
+    return False
+  if norm in _SENSITIVE_WORDS:
+    return True
+  for ending in _SENSITIVE_ENDINGS:
+    if norm.endswith(ending):
+      return True
+  for sub in _SENSITIVE_SUBSTRINGS:
+    if sub in norm:
+      return True
+  for part in parts:
+    bare = part.rstrip("0123456789")
+    if bare in _SENSITIVE_WORDS:
+      return True
+    if bare.endswith("s") and bare[:-1] in _SENSITIVE_WORDS:
+      return True
+  return False
+
+
+def _redact_private_keys(text: str, stats: SanitizeStats) -> str:
+  current = text
+  if "-----BEGIN " in current:
+    # PEM PRIVATE KEY blocks (closed or unclosed).
+    parts: list[str] = []
+    copied = 0
+    pos = 0
+    while True:
+      m = _PEM_BEGIN_RE.search(current, pos)
+      if m is None:
+        break
+      parts.append(current[copied : m.start()])
+      parts.append("[REDACTED:private-key]")
+      stats.redactions += 1
+      end_m = _PEM_END_RE.search(current, m.end())
+      if end_m is not None:
+        copied = end_m.end()
+        pos = copied
+      else:
+        stats.truncated = True
+        stats.dropped_chars += len(current) - m.end()
+        copied = len(current)
+        break
+    if copied > 0:
+      parts.append(current[copied:])
+      current = "".join(parts)
+
+    # PGP PRIVATE KEY BLOCK (closed or unclosed).
+    if _PGP_BEGIN in current:
+      parts = []
+      copied = 0
+      pos = 0
+      while True:
+        idx = current.find(_PGP_BEGIN, pos)
+        if idx == -1:
+          break
+        parts.append(current[copied:idx])
+        parts.append("[REDACTED:private-key]")
+        stats.redactions += 1
+        after_hdr = idx + len(_PGP_BEGIN)
+        end_idx = current.find(_PGP_END, after_hdr)
+        if end_idx != -1:
+          copied = end_idx + len(_PGP_END)
+          pos = copied
+        else:
+          stats.truncated = True
+          stats.dropped_chars += len(current) - after_hdr
+          copied = len(current)
+          break
+      if copied > 0:
+        parts.append(current[copied:])
+        current = "".join(parts)
+
+  if "PuTTY-User-Key-File-" in current:
+    parts = []
+    copied = 0
+    pos = 0
+    while True:
+      hm = _PUTTY_HDR_RE.search(current, pos)
+      if hm is None:
+        break
+      if hm.start() < copied:
+        pos = copied
+        continue
+      hdr_end = hm.end()
+      window = current[hdr_end : hdr_end + 8256]
+      next_hdr = _PUTTY_NEXT_HDR_RE.search(window)
+      if next_hdr is not None:
+        window = window[: next_hdr.start() + 1]
+      pm = _PUTTY_PRIV_LINES_RE.search(window)
+      if pm is not None and pm.start() <= 8192:
+        line_count = int(pm.group(1))
+        if line_count <= 0:
+          pos = hdr_end
+          continue
+        cursor = hdr_end + pm.end()
+        remaining = line_count
+        while remaining > 0 and cursor < len(current):
+          nl = current.find("\n", cursor)
+          if nl == -1:
+            cursor = len(current)
+            remaining -= 1
+            break
+          cursor = nl + 1
+          remaining -= 1
+        if remaining > 0:
+          parts.append(current[copied : hm.start()])
+          parts.append("[REDACTED:private-key]")
+          stats.redactions += 1
+          stats.truncated = True
+          stats.dropped_chars += len(current) - hdr_end
+          copied = len(current)
+          break
+        mac_m = _PUTTY_MAC_RE.match(current[cursor : cursor + 256])
+        if mac_m is not None:
+          cursor += mac_m.end()
+        parts.append(current[copied : hm.start()])
+        parts.append("[REDACTED:private-key]")
+        stats.redactions += 1
+        copied = cursor
+        pos = cursor
+      elif _PUTTY_TRUNC_SUBHDR_RE.match(current[hdr_end : hdr_end + 256]):
+        parts.append(current[copied : hm.start()])
+        parts.append("[REDACTED:private-key]")
+        stats.redactions += 1
+        stats.truncated = True
+        stats.dropped_chars += len(current) - hdr_end
+        copied = len(current)
+        break
+      else:
+        pos = hdr_end
+    if copied > 0:
+      parts.append(current[copied:])
+      current = "".join(parts)
+
+  return current
+
+
+def _redact_jwts_linear(text: str, stats: SanitizeStats) -> str:
+  """O(n) JWT scanner anchored on '.eyJ' with a monotonic backward floor."""
+  pos = text.find(".eyJ")
+  if pos == -1:
+    return text
+  parts: list[str] = []
+  copied = 0
+  floor = 0
+  n = len(text)
+  while pos != -1:
+    p_end = pos + 4
+    while p_end < n and text[p_end] in _B64URL_CHARS:
+      p_end += 1
+    if p_end - (pos + 1) < 11 or p_end >= n or text[p_end] != ".":
+      floor = max(floor, p_end)
+      pos = text.find(".eyJ", max(pos + 4, floor))
+      continue
+    sig_end = p_end + 1
+    while sig_end < n and text[sig_end] in _B64URL_CHARS:
+      sig_end += 1
+    if sig_end - (p_end + 1) < 8:
+      floor = max(floor, p_end + 1)
+      pos = text.find(".eyJ", floor)
+      continue
+    run_start = pos
+    while run_start > floor and text[run_start - 1] in _B64URL_CHARS:
+      run_start -= 1
+    hdr_start = -1
+    max_start = pos - 11
+    for k in range(run_start, max_start + 1):
+      if text[k : k + 3] == "eyJ" and (k == 0 or text[k - 1] not in _WORD_CHARS):
+        hdr_start = k
+        break
+    if hdr_start == -1:
+      floor = max(floor, pos + 1)
+      pos = text.find(".eyJ", p_end)
+      continue
+    parts.append(text[copied:hdr_start])
+    parts.append("[REDACTED:jwt]")
+    stats.redactions += 1
+    copied = sig_end
+    floor = sig_end
+    pos = text.find(".eyJ", floor)
+  if copied == 0:
+    return text
+  parts.append(text[copied:])
+  return "".join(parts)
+
+
+def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
+  """Single-pass linear-time redaction of known credentials in free text."""
+  if not text:
+    return text
+  st = stats if stats is not None else SanitizeStats()
+
+  current = _redact_private_keys(text, st)
+
+  for pattern, replacement in _TOKEN_PATTERNS:
+    current, count = pattern.subn(replacement, current)
+    st.redactions += count
+
+  def _replace_sk(match: re.Match[str]) -> str:
+    tok = match.group(0)
+    if any(ch.isdigit() for ch in tok):
+      st.redactions += 1
+      return "[REDACTED:api-key]"
+    return tok
+
+  current = _SK_GENERIC_RE.sub(_replace_sk, current)
+  current = _redact_jwts_linear(current, st)
+
+  def _replace_bearer(match: re.Match[str]) -> str:
+    st.redactions += 1
+    return f"{match.group(1)}{match.group(2)}{REDACTED}"
+
+  current = _BEARER_BASIC_RE.sub(_replace_bearer, current)
+
+  def _replace_userinfo(match: re.Match[str]) -> str:
+    st.redactions += 1
+    return f"{match.group(1)}{REDACTED}@"
+
+  current = _URL_USERINFO_RE.sub(_replace_userinfo, current)
+
+  current, temp_count = _TEMP_TAIL_RE.subn(REDACTED, current)
+  st.redactions += temp_count
+
+  def _replace_cli_flag(match: re.Match[str]) -> str:
+    flag_token = match.group(1)
+    sep = match.group(2)
+    full = match.group(0)
+    val = full[len(flag_token) + len(sep) :]
+    flag_name = flag_token[2:]
+    if not is_sensitive_key(flag_name):
+      return full
+    if val.startswith(REDACTED) or val in ('""', "''"):
+      return full
+    if sep != "=" and val.startswith("--"):
+      return full
+    st.redactions += 1
+    return f"{flag_token}{sep}{REDACTED}"
+
+  current = _CLI_FLAG_RE.sub(_replace_cli_flag, current)
+
+  def _replace_header(match: re.Match[str]) -> str:
+    hdr, sep = match.group(1), match.group(2)
+    full = match.group(0)
+    val = full[len(hdr) + len(sep) :].strip()
+    if REDACTED in val or "[REDACTED:" in val:
+      return full
+    st.redactions += 1
+    return f"{hdr}{sep}{REDACTED}"
+
+  current = _HEADER_RE.sub(_replace_header, current)
+
+  def _replace_env_assign(match: re.Match[str]) -> str:
+    key, sep = match.group(1), match.group(2)
+    full = match.group(0)
+    val = full[len(key) + len(sep) :]
+    if not is_sensitive_key(key):
+      return full
+    if val in ('""', "''") or val.startswith("[REDACTED"):
+      return full
+    st.redactions += 1
+    return f"{key}{sep}{REDACTED}"
+
+  current = _ENV_ASSIGN_RE.sub(_replace_env_assign, current)
+  return current
+
+
+def sanitize_string(
+    text: str,
+    max_chars: int = 32_768,
+    stats: SanitizeStats | None = None,
+) -> str:
+  """Redacts credentials BEFORE truncating so secrets straddling caps never leak."""
+  st = stats if stats is not None else SanitizeStats()
+  if not text:
+    return text
+  scan_limit = max_chars + _REDACT_MARGIN if max_chars > 0 else len(text)
+  pre_cut = False
+  window = text
+  if max_chars > 0 and len(text) > scan_limit:
+    window = text[:scan_limit]
+    pre_cut = True
+  redacted = redact_text(window, st)
+  if max_chars > 0 and (len(redacted) > max_chars or pre_cut):
+    if pre_cut:
+      # Drop a safety tail margin so a secret straddling scan_limit never leaks
+      # even when earlier redactions shrink redacted below max_chars.
+      safe_end = max(0, len(redacted) - _PRE_CUT_TAIL_GUARD)
+      cut = min(safe_end, max_chars)
+    else:
+      cut = min(len(redacted), max_chars)
+    # Avoid cutting inside a [REDACTED...] marker.
+    open_bracket = redacted.rfind("[REDACTED", 0, cut)
+    if open_bracket != -1:
+      close_bracket = redacted.find("]", open_bracket)
+      if close_bracket == -1 or close_bracket >= cut:
+        cut = open_bracket
+    st.truncated = True
+    st.dropped_chars += max(0, len(text) - cut)
+    return redacted[:cut] + _TRUNC_SUFFIX
+  return redacted
+
+
+def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
+  """Redacts secrets and strips ANSI/control characters for diagnostic output."""
+  if not text:
+    return ""
+  raw = str(text)
+  scan_limit = max_chars + _REDACT_MARGIN if max_chars > 0 else len(raw)
+  pre_cut = False
+  window = raw
+  if max_chars > 0 and len(raw) > scan_limit:
+    window = raw[:scan_limit]
+    pre_cut = True
+  cleaned = redact_text(window)
+  cleaned = _ANSI_ESCAPE_RE.sub("", cleaned)
+  cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+  cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
+  cleaned = " ".join(cleaned.split())
+  if max_chars > 0 and (len(cleaned) > max_chars or pre_cut):
+    if pre_cut:
+      safe_end = max(0, len(cleaned) - _PRE_CUT_TAIL_GUARD)
+      cut = min(safe_end, max(0, max_chars - 3))
+    else:
+      cut = max(0, max_chars - 3)
+    open_bracket = cleaned.rfind("[REDACTED", 0, cut)
+    if open_bracket != -1:
+      close_bracket = cleaned.find("]", open_bracket)
+      if close_bracket == -1 or close_bracket >= cut:
+        cut = open_bracket
+    return cleaned[:cut] + "..."
+  return cleaned
+
+
+def sanitize_value(
+    value: Any,
+    *,
+    max_chars: int = 32_768,
+    max_depth: int = 16,
+    max_keys: int = 256,
+    max_items: int = 256,
+    stats: SanitizeStats | None = None,
+    _depth: int = 0,
+) -> Any:
+  """Recursively scrubs sensitive keys, redacts free text, and enforces bounds."""
+  st = stats if stats is not None else SanitizeStats()
+  if value is None or isinstance(value, (bool, int, float)):
+    return value
+  if isinstance(value, str):
+    return sanitize_string(value, max_chars=max_chars, stats=st)
+  if _depth >= max_depth:
+    st.truncated = True
+    return _TRUNC_SUFFIX
+  if isinstance(value, Mapping):
+    out: dict[str, Any] = {}
+    for idx, (k, v) in enumerate(value.items()):
+      if idx >= max_keys:
+        st.truncated = True
+        break
+      ks = str(k)
+      if is_sensitive_key(ks):
+        out[ks] = REDACTED
+        st.redactions += 1
+        continue
+      out[ks] = sanitize_value(
+          v,
+          max_chars=max_chars,
+          max_depth=max_depth,
+          max_keys=max_keys,
+          max_items=max_items,
+          stats=st,
+          _depth=_depth + 1,
+      )
+    return out
+  if isinstance(value, (list, tuple, set)):
+    out_list: list[Any] = []
+    for idx, item in enumerate(value):
+      if idx >= max_items:
+        st.truncated = True
+        break
+      out_list.append(
+          sanitize_value(
+              item,
+              max_chars=max_chars,
+              max_depth=max_depth,
+              max_keys=max_keys,
+              max_items=max_items,
+              stats=st,
+              _depth=_depth + 1,
+          )
+      )
+    return out_list
+  return sanitize_string(str(value), max_chars=max_chars, stats=st)
+
+
+def strip_absolute_paths(text: str) -> str:
+  """Replaces absolute filesystem paths with [PATH] for metadata_only mode."""
+  if not text:
+    return text
+  return _ABS_PATH_RE.sub("[PATH]", text)
+
+
+def _filter_metadata_only_obj(value: Any, _depth: int = 0) -> Any:
+  if _depth > 12 or value is None or isinstance(value, (bool, int, float)):
+    return value
+  if isinstance(value, str):
+    return strip_absolute_paths(value)
+  if isinstance(value, list):
+    return [_filter_metadata_only_obj(item, _depth + 1) for item in value]
+  if isinstance(value, Mapping):
+    out: dict[str, Any] = {}
+    for k, v in value.items():
+      ks = str(k)
+      kl = ks.lower()
+      if kl == "tool_calls" and isinstance(v, list):
+        out[ks] = [
+            {"name": str(tc.get("name", ""))}
+            for tc in v
+            if isinstance(tc, Mapping) and tc.get("name")
+        ]
+        continue
+      if kl in _METADATA_ONLY_DROP_KEYS:
+        if isinstance(v, str) and v:
+          byte_key = f"{kl}_bytes"
+          if byte_key not in out and byte_key not in value:
+            out[byte_key] = len(v.encode("utf-8", errors="replace"))
+        elif isinstance(v, (dict, list)) and v:
+          byte_key = f"{kl}_bytes"
+          if byte_key not in out and byte_key not in value:
+            out[byte_key] = len(
+                json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            )
+        continue
+      out[ks] = _filter_metadata_only_obj(v, _depth + 1)
+    return out
+  return value
+
+
+def _extract_diag_int(
+    attrs: Mapping[str, Any], content: Any, key: str
+) -> int | None:
+  for source in (attrs, content):
+    if isinstance(source, Mapping):
+      val = source.get(key)
+      if isinstance(val, int) and not isinstance(val, bool):
+        return val
+  return None
+
+
+def apply_privacy_mode(
+    content: Any,
+    attributes: Mapping[str, Any] | None,
+    error_message: str | None,
+    privacy_mode: str,
+) -> tuple[Any, dict[str, Any], str | None]:
+  """Filters content, attributes, and error_message for metadata_only mode."""
+  attrs_copy = dict(attributes) if isinstance(attributes, Mapping) else {}
+  if privacy_mode != "metadata_only":
+    return content, attrs_copy, error_message
+  filtered_content = (
+      _filter_metadata_only_obj(content) if content is not None else None
+  )
+  filtered_attrs = _filter_metadata_only_obj(attrs_copy)
+  if not isinstance(filtered_attrs, dict):
+    filtered_attrs = {}
+  filtered_err: str | None = None
+  if error_message:
+    raw_bytes = len(str(error_message).encode("utf-8", errors="replace"))
+    codes: list[str] = []
+    err_code = _extract_diag_int(attrs_copy, content, "error_code")
+    exit_code = _extract_diag_int(attrs_copy, content, "exit_code")
+    if err_code is not None and err_code != 0:
+      codes.append(f"error_code={err_code}")
+    if exit_code is not None and exit_code != 0:
+      codes.append(f"exit_code={exit_code}")
+    if codes:
+      filtered_err = f"{' '.join(codes)} [REDACTED: {raw_bytes} bytes]"
+    else:
+      filtered_err = f"[REDACTED: {raw_bytes} bytes]"
+  return filtered_content, filtered_attrs, filtered_err
+
+
+def _shrink_json_column(text: str | None, keep: int) -> str | None:
+  if not isinstance(text, str) or len(text) <= keep:
+    return text
+  return json.dumps(
+      {
+          "truncated": True,
+          "original_chars": len(text),
+          "preview": text[:keep],
+      },
+      ensure_ascii=False,
+      separators=(",", ":"),
+  )
+
+
+def fit_row_bytes(row: dict[str, Any], max_row_bytes: int) -> dict[str, Any]:
+  """Guarantees UTF-8 JSON row size <= max_row_bytes and sets is_truncated."""
+  if max_row_bytes <= 0:
+    return dict(row)
+
+  def _encoded_len(obj: Mapping[str, Any]) -> int:
+    return len(
+        json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+
+  if _encoded_len(row) <= max_row_bytes:
+    return dict(row)
+
+  keep = max(
+      (
+          len(row.get(col) or "")
+          for col in ("content", "attributes", "error_message")
+          if isinstance(row.get(col), str)
+      ),
+      default=0,
+  )
+  fitted = dict(row)
+  for _ in range(40):
+    if keep <= 0:
+      break
+    keep //= 2
+    candidate = dict(row)
+    candidate["content"] = _shrink_json_column(candidate.get("content"), keep)
+    candidate["attributes"] = _shrink_json_column(
+        candidate.get("attributes"), keep
+    )
+    err = candidate.get("error_message")
+    if isinstance(err, str) and len(err) > keep:
+      candidate["error_message"] = err[:keep]
+    candidate["is_truncated"] = True
+    if _encoded_len(candidate) <= max_row_bytes:
+      return candidate
+    fitted = candidate
+
+  # Final fallback if max_row_bytes is very small.
+  fitted = dict(row)
+  fitted["content"] = None
+  fitted["error_message"] = None
+  fitted["is_truncated"] = True
+  if _encoded_len(fitted) <= max_row_bytes:
+    return fitted
+  fitted["attributes"] = "{}"
+  if _encoded_len(fitted) <= max_row_bytes:
+    return fitted
+  fitted["attributes"] = None
+  return fitted

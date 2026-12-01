@@ -1,0 +1,353 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Locked owner-only per-conversation state store and bounded error logger."""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import stat
+import time
+from typing import Any, Iterator
+import uuid
+
+try:
+  import fcntl
+except ImportError:
+  fcntl = None  # Windows fallback
+
+_pkg = __package__ or ""
+sanitize_mod = importlib.import_module(f"{_pkg}.sanitize" if _pkg else "sanitize")
+schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
+
+_MAX_EMITTED_STEPS = 4096
+_MAX_USER_INPUT_HASHES = 32
+_MAX_OPEN_TOOL_SPANS = 256
+PRE_TOOL_LOCK_TIMEOUT_S = 0.1
+DEFAULT_LOCK_TIMEOUT_S = 0.5
+
+
+def _euid() -> int | None:
+  geteuid = getattr(os, "geteuid", None)
+  return geteuid() if geteuid is not None else None
+
+
+def _check_private_dir_stat(info: os.stat_result, path: Path) -> None:
+  if not stat.S_ISDIR(info.st_mode):
+    raise PermissionError(f"Refusing state dir {path}: not a directory")
+  euid = _euid()
+  if euid is None:
+    return
+  if info.st_uid != euid:
+    raise PermissionError(
+        f"Refusing state dir {path}: owned by uid {info.st_uid}, not {euid}"
+    )
+  if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+    raise PermissionError(
+        f"Refusing state dir {path}: writable by group or others"
+    )
+
+
+def ensure_private_dir(path: str | os.PathLike[str]) -> Path:
+  """Creates or validates an owner-only (0o700) non-symlink directory."""
+  directory = Path(path).expanduser()
+  missing: list[Path] = []
+  cur = directory
+  while not os.path.lexists(cur):
+    missing.append(cur)
+    if cur.parent == cur:
+      break
+    cur = cur.parent
+  for comp in reversed(missing):
+    try:
+      os.mkdir(comp, 0o700)
+    except FileExistsError:
+      pass
+
+  if os.path.islink(directory):
+    raise PermissionError(f"Refusing state dir {directory}: it is a symlink")
+  flags = (
+      os.O_RDONLY
+      | getattr(os, "O_DIRECTORY", 0)
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+  )
+  if hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"):
+    try:
+      fd = os.open(directory, flags)
+    except OSError as exc:
+      if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+        raise PermissionError(
+            f"Refusing state dir {directory}: symlink or non-directory"
+        ) from exc
+      raise
+    try:
+      _check_private_dir_stat(os.fstat(fd), directory)
+    finally:
+      os.close(fd)
+  else:
+    _check_private_dir_stat(os.lstat(directory), directory)
+  return directory
+
+
+def _state_prefix(conversation_id: str) -> str:
+  digest = hashlib.sha256(conversation_id.encode("utf-8")).hexdigest()[:24]
+  return f"conv-{digest}"
+
+
+def _default_state(conversation_id: str) -> dict[str, Any]:
+  return {
+      "version": 1,
+      "conversation_id": conversation_id,
+      "updated_at": time.time(),
+      "session_started": False,
+      "invocation_num": 0,
+      "invocation_id": "",
+      "trace_id": "",
+      "invocation_span_id": "",
+      "invocation_start_ms": 0,
+      "last_assistant_text": "",
+      "last_assistant_text_bytes": 0,
+      "last_model": "",
+      "open_tool_spans": {},
+      "transcript_offset": 0,
+      "transcript_inode": 0,
+      "transcript_path": "",
+      "emitted_steps": [],
+      "pending_hook_user_hashes": [],
+      "transcript_emitted_user_hashes": [],
+  }
+
+
+def _read_state_file(path: Path, conversation_id: str) -> dict[str, Any]:
+  flags = (
+      os.O_RDONLY
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+      | getattr(os, "O_NONBLOCK", 0)
+  )
+  if os.path.islink(path):
+    raise PermissionError(f"Refusing symlink state file: {path}")
+  try:
+    fd = os.open(path, flags)
+  except FileNotFoundError:
+    return _default_state(conversation_id)
+  except OSError as exc:
+    if exc.errno in (errno.ELOOP, errno.EMLINK):
+      raise PermissionError(f"Refusing symlink state file: {path}") from exc
+    return _default_state(conversation_id)
+  try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+      os.close(fd)
+      raise PermissionError(f"Refusing non-regular state file: {path}")
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+      parsed = json.loads(handle.read())
+  except PermissionError:
+    raise
+  except Exception:
+    return _default_state(conversation_id)
+  if not isinstance(parsed, dict):
+    return _default_state(conversation_id)
+  merged = _default_state(conversation_id)
+  merged.update(parsed)
+  if not isinstance(merged.get("open_tool_spans"), dict):
+    merged["open_tool_spans"] = {}
+  if not isinstance(merged.get("emitted_steps"), list):
+    merged["emitted_steps"] = []
+  if not isinstance(merged.get("pending_hook_user_hashes"), list):
+    merged["pending_hook_user_hashes"] = []
+  if not isinstance(merged.get("transcript_emitted_user_hashes"), list):
+    merged["transcript_emitted_user_hashes"] = []
+  return merged
+
+
+def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
+  # Enforce bounded growth before persisting.
+  emitted = state.get("emitted_steps")
+  if isinstance(emitted, list) and len(emitted) > _MAX_EMITTED_STEPS:
+    state["emitted_steps"] = emitted[-_MAX_EMITTED_STEPS:]
+
+  u_hashes = state.get("pending_hook_user_hashes")
+  if isinstance(u_hashes, list) and len(u_hashes) > _MAX_USER_INPUT_HASHES:
+    state["pending_hook_user_hashes"] = u_hashes[-_MAX_USER_INPUT_HASHES:]
+
+  t_hashes = state.get("transcript_emitted_user_hashes")
+  if isinstance(t_hashes, list) and len(t_hashes) > _MAX_USER_INPUT_HASHES:
+    state["transcript_emitted_user_hashes"] = t_hashes[-_MAX_USER_INPUT_HASHES:]
+
+  spans = state.get("open_tool_spans")
+  if isinstance(spans, dict) and len(spans) > _MAX_OPEN_TOOL_SPANS:
+    keys = list(spans.keys())[-_MAX_OPEN_TOOL_SPANS:]
+    state["open_tool_spans"] = {k: spans[k] for k in keys}
+
+  state["updated_at"] = time.time()
+  payload = json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+  tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+  flags = (
+      os.O_WRONLY
+      | os.O_CREAT
+      | os.O_EXCL
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+  )
+  fd = os.open(tmp_path, flags, 0o600)
+  try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+      handle.write(payload)
+      handle.flush()
+      if hasattr(os, "fchmod"):
+        os.fchmod(handle.fileno(), 0o600)
+    os.replace(tmp_path, path)
+  except BaseException:
+    try:
+      os.unlink(tmp_path)
+    except OSError:
+      pass
+    raise
+
+
+def _acquire_flock_bounded(lock_fd: int, timeout_s: float = 0.1) -> bool:
+  """Tries non-blocking exclusive flock with a bounded retry loop."""
+  if fcntl is None:
+    return True
+  deadline = time.monotonic() + max(0.0, timeout_s)
+  while True:
+    try:
+      fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      return True
+    except BlockingIOError:
+      if time.monotonic() >= deadline:
+        return False
+      time.sleep(0.005)
+
+
+@contextlib.contextmanager
+def locked_conversation_state(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+) -> Iterator[dict[str, Any]]:
+  """Acquires a bounded per-conversation lock, loads state, and saves on exit."""
+  directory = ensure_private_dir(state_dir)
+  prefix = _state_prefix(conversation_id or "default")
+  lock_path = directory / f"{prefix}.lock"
+  state_path = directory / f"{prefix}.json"
+
+  lock_flags = (
+      os.O_RDWR
+      | os.O_CREAT
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+  )
+  lock_fd = os.open(lock_path, lock_flags, 0o600)
+  acquired = False
+  try:
+    if not _acquire_flock_bounded(lock_fd, timeout_s=lock_timeout_s):
+      raise TimeoutError(
+          f"Timed out acquiring conversation state lock after {lock_timeout_s:.3f}s"
+      )
+    acquired = True
+    state = _read_state_file(state_path, conversation_id)
+    yield state
+    _write_state_atomic(state_path, state)
+  finally:
+    if acquired and fcntl is not None:
+      try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+      except OSError:
+        pass
+    try:
+      os.close(lock_fd)
+    except OSError:
+      pass
+
+
+def append_error_log(
+    state_dir: str | os.PathLike[str],
+    message: str,
+    *,
+    max_bytes: int = 262_144,
+) -> None:
+  """Appends a single redacted diagnostic line to <state_dir>/errors.log."""
+  try:
+    directory = ensure_private_dir(state_dir)
+    log_path = directory / "errors.log"
+    if os.path.islink(log_path):
+      return
+    try:
+      st = os.lstat(log_path)
+      if stat.S_ISREG(st.st_mode) and st.st_size >= max_bytes:
+        backup = directory / "errors.log.1"
+        if not os.path.islink(backup):
+          os.replace(log_path, backup)
+    except FileNotFoundError:
+      pass
+
+    clean_msg = sanitize_mod.redact_diagnostic(str(message), max_chars=2048)
+    line = f"[{schema_mod.iso_timestamp()}] {clean_msg}\n"
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(log_path, flags, 0o600)
+    try:
+      if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)
+      with os.fdopen(fd, "a", encoding="utf-8") as handle:
+        handle.write(line)
+    except BaseException:
+      try:
+        os.close(fd)
+      except OSError:
+        pass
+  except BaseException:
+    pass
+
+
+def cleanup_stale_states(
+    state_dir: str | os.PathLike[str], ttl_s: int = 7 * 86_400
+) -> int:
+  """Removes stale conversation state/lock files older than ttl_s."""
+  removed = 0
+  try:
+    directory = ensure_private_dir(state_dir)
+    cutoff = time.time() - ttl_s
+    for entry in os.listdir(directory):
+      if not entry.startswith("conv-") or not (
+          entry.endswith(".json") or entry.endswith(".lock")
+      ):
+        continue
+      full = directory / entry
+      try:
+        st = os.lstat(full)
+        if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+          os.unlink(full)
+          removed += 1
+      except OSError:
+        continue
+  except OSError:
+    pass
+  return removed

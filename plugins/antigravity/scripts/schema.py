@@ -1,0 +1,354 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""BigQuery Agent Analytics agent_events v2 row builder and REST TableSchema.
+
+BigQuery REST `tabledata.insertAll` expects `JSON`-typed columns (`content`,
+`attributes`, `latency_ms`) to be serialized as JSON-encoded text strings in
+each row's `json` payload. `make_row` enforces this wire convention and wraps
+raw non-empty `str` values passed to `content` in `{"text": ...}` so they are
+never double-encoded as bare JSON strings.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import importlib
+import json
+import math
+from typing import Any, Mapping
+import uuid
+
+_pkg = __package__ or ""
+config_mod = importlib.import_module(f"{_pkg}.config" if _pkg else "config")
+sanitize_mod = importlib.import_module(f"{_pkg}.sanitize" if _pkg else "sanitize")
+
+PLUGIN_NAME = "bigquery-agent-analytics-antigravity"
+PLUGIN_VERSION = "0.1.0"
+
+AGENT_EVENTS_COLUMNS: tuple[str, ...] = (
+    "timestamp",
+    "event_id",
+    "event_type",
+    "agent",
+    "session_id",
+    "invocation_id",
+    "user_id",
+    "trace_id",
+    "span_id",
+    "parent_span_id",
+    "content",
+    "content_parts",
+    "attributes",
+    "latency_ms",
+    "status",
+    "error_message",
+    "is_truncated",
+)
+
+AGENT_EVENTS_TABLE_SCHEMA: dict[str, Any] = {
+    "fields": [
+        {
+            "name": "timestamp",
+            "type": "TIMESTAMP",
+            "mode": "REQUIRED",
+            "description": "The UTC time at which the event was logged.",
+        },
+        {
+            "name": "event_id",
+            "type": "STRING",
+            "description": "Unique ID assigned before enqueue; also the insertAll insertId.",
+        },
+        {
+            "name": "event_type",
+            "type": "STRING",
+            "description": "The type of event (e.g. 'LLM_RESPONSE', 'TOOL_COMPLETED').",
+        },
+        {
+            "name": "agent",
+            "type": "STRING",
+            "description": "The agent or project identifier associated with the event.",
+        },
+        {
+            "name": "session_id",
+            "type": "STRING",
+            "description": "The coding-agent conversation or session id.",
+        },
+        {
+            "name": "invocation_id",
+            "type": "STRING",
+            "description": "The turn (invocation) id within the session.",
+        },
+        {
+            "name": "user_id",
+            "type": "STRING",
+            "description": "The user associated with the session.",
+        },
+        {
+            "name": "trace_id",
+            "type": "STRING",
+            "description": "32-char hex trace id, one per turn.",
+        },
+        {
+            "name": "span_id",
+            "type": "STRING",
+            "description": "16-char hex span id for this operation.",
+        },
+        {
+            "name": "parent_span_id",
+            "type": "STRING",
+            "description": "16-char hex span id of the immediate caller.",
+        },
+        {
+            "name": "content",
+            "type": "JSON",
+            "description": "The event-specific payload.",
+        },
+        {
+            "name": "content_parts",
+            "type": "RECORD",
+            "mode": "REPEATED",
+            "description": "Detailed content parts for multi-modal data.",
+            "fields": [
+                {"name": "mime_type", "type": "STRING"},
+                {"name": "uri", "type": "STRING"},
+                {
+                    "name": "object_ref",
+                    "type": "RECORD",
+                    "fields": [
+                        {"name": "uri", "type": "STRING"},
+                        {"name": "version", "type": "STRING"},
+                        {"name": "authorizer", "type": "STRING"},
+                        {"name": "details", "type": "JSON"},
+                    ],
+                },
+                {"name": "text", "type": "STRING"},
+                {"name": "part_index", "type": "INTEGER"},
+                {"name": "part_attributes", "type": "STRING"},
+                {"name": "storage_mode", "type": "STRING"},
+            ],
+        },
+        {
+            "name": "attributes",
+            "type": "JSON",
+            "description": "Metadata: model, token usage, writer, project tags, session metadata.",
+        },
+        {
+            "name": "latency_ms",
+            "type": "JSON",
+            "description": "Latency measurements (total_ms, time_to_first_token_ms).",
+        },
+        {
+            "name": "status",
+            "type": "STRING",
+            "description": "'OK' or 'ERROR'.",
+        },
+        {
+            "name": "error_message",
+            "type": "STRING",
+            "description": "Sanitized error or termination diagnostic.",
+        },
+        {
+            "name": "is_truncated",
+            "type": "BOOLEAN",
+            "description": "True when content or metadata was truncated.",
+        },
+    ]
+}
+
+_ERROR_MESSAGE_MAX_CHARS = 4096
+
+
+def iso_timestamp(value: datetime | str | None = None) -> str:
+  """Formats a UTC RFC3339 timestamp with microsecond precision and Z suffix."""
+  if isinstance(value, str) and value.strip():
+    raw = value.strip()
+    try:
+      normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+      dt = datetime.fromisoformat(normalized)
+      if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+      else:
+        dt = dt.astimezone(timezone.utc)
+      return dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    except ValueError:
+      pass
+  dt = value if isinstance(value, datetime) else datetime.now(timezone.utc)
+  if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=timezone.utc)
+  else:
+    dt = dt.astimezone(timezone.utc)
+  return dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def deterministic_event_id(
+    conversation_id: str,
+    event_type: str,
+    step_index: int | str,
+    subkey: str = "",
+) -> str:
+  """Returns a 32-char deterministic event_id shared by live hooks and import."""
+  seed = f"agy:{conversation_id}:{event_type}:{step_index}:{subkey}"
+  return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
+
+
+def deterministic_span(seed: str, chars: int = 16) -> str:
+  """Returns a deterministic hex span/trace id from a seed string."""
+  if not seed:
+    return uuid.uuid4().hex[:chars]
+  return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:chars]
+
+
+def _serialize_json_col(value: Any) -> str | None:
+  if value is None:
+    return None
+  return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def make_row(
+    *,
+    event_type: str,
+    agent: str | None = None,
+    session_id: str | None = None,
+    invocation_id: str | None = None,
+    user_id: str | None = None,
+    trace_id: str | None = None,
+    span_id: str | None = None,
+    parent_span_id: str | None = None,
+    content: Any = None,
+    attributes: Mapping[str, Any] | None = None,
+    latency_ms: Mapping[str, int | float] | None = None,
+    status: str = "OK",
+    error_message: str | None = None,
+    event_id: str | None = None,
+    timestamp: datetime | str | None = None,
+    privacy_mode: str | None = None,
+    writer_mode: str = "hook+transcript",
+    max_field_chars: int = 32_768,
+    max_row_bytes: int | None = None,
+    is_truncated: bool = False,
+    cfg: Any = None,
+) -> dict[str, Any]:
+  """Builds a redacted, byte-capped 17-column agent_events v2 row dict.
+
+  `content`, `attributes`, and `latency_ms` are serialized as JSON strings per
+  the BigQuery REST `tabledata.insertAll` JSON column wire format.
+  """
+  # Guard against accidental double-encoding when callers pass a raw string.
+  if isinstance(content, str):
+    content = {"text": content} if content else None
+  eff_agent = agent or (cfg.agy_project if cfg is not None else "antigravity")
+  eff_user = (
+      user_id
+      if user_id is not None
+      else (cfg.user_id if cfg is not None else None)
+  )
+  eff_privacy = privacy_mode or (cfg.privacy_mode if cfg is not None else "full")
+  eff_max_row_bytes = (
+      max_row_bytes
+      if max_row_bytes is not None
+      else (cfg.max_row_bytes if cfg is not None else 512 * 1024)
+  )
+
+  attrs_in: dict[str, Any] = (
+      dict(attributes) if isinstance(attributes, Mapping) else {}
+  )
+  if cfg is not None:
+    attrs_in.setdefault("agy_project", cfg.agy_project)
+    if cfg.tags and "tags" not in attrs_in:
+      attrs_in["tags"] = dict(cfg.tags)
+  attrs_in.setdefault("privacy_mode", eff_privacy)
+  writer_meta = attrs_in.get("writer")
+  if not isinstance(writer_meta, dict):
+    attrs_in["writer"] = {
+        "plugin": PLUGIN_NAME,
+        "version": PLUGIN_VERSION,
+        "mode": writer_mode,
+    }
+  else:
+    writer_copy = dict(writer_meta)
+    writer_copy.setdefault("plugin", PLUGIN_NAME)
+    writer_copy.setdefault("version", PLUGIN_VERSION)
+    writer_copy.setdefault("mode", writer_mode)
+    attrs_in["writer"] = writer_copy
+
+  filtered_content, filtered_attrs, filtered_err = (
+      sanitize_mod.apply_privacy_mode(
+          content, attrs_in, error_message, eff_privacy
+      )
+  )
+
+  stats = sanitize_mod.SanitizeStats()
+  clean_content = (
+      None
+      if filtered_content is None
+      else sanitize_mod.sanitize_value(
+          filtered_content, max_chars=max_field_chars, stats=stats
+      )
+  )
+  clean_attrs = sanitize_mod.sanitize_value(
+      filtered_attrs, max_chars=max_field_chars, stats=stats
+  )
+  if not isinstance(clean_attrs, dict):
+    clean_attrs = {}
+
+  clean_err: str | None = None
+  if filtered_err:
+    clean_err = sanitize_mod.sanitize_string(
+        str(filtered_err), max_chars=_ERROR_MESSAGE_MAX_CHARS, stats=stats
+    )
+
+  if stats.redactions > 0:
+    clean_attrs["redaction"] = {
+        "values": stats.redactions,
+        "dropped_chars": stats.dropped_chars,
+    }
+
+  clean_latency_str: str | None = None
+  if isinstance(latency_ms, Mapping):
+    clean_lat: dict[str, int] = {}
+    for k, v in latency_ms.items():
+      if (
+          isinstance(v, (int, float))
+          and not isinstance(v, bool)
+          and math.isfinite(v)
+      ):
+        clean_lat[str(k)] = max(0, int(round(v)))
+    if clean_lat:
+      clean_latency_str = _serialize_json_col(clean_lat)
+
+  norm_status = "ERROR" if str(status).upper() == "ERROR" else "OK"
+  final_event_id = (event_id or "").strip() or uuid.uuid4().hex
+
+  row: dict[str, Any] = {
+      "timestamp": iso_timestamp(timestamp),
+      "event_id": final_event_id,
+      "event_type": str(event_type),
+      "agent": str(eff_agent),
+      "session_id": session_id,
+      "invocation_id": invocation_id,
+      "user_id": eff_user,
+      "trace_id": trace_id,
+      "span_id": span_id,
+      "parent_span_id": parent_span_id,
+      "content": _serialize_json_col(clean_content),
+      "content_parts": [],
+      "attributes": _serialize_json_col(clean_attrs),
+      "latency_ms": clean_latency_str,
+      "status": norm_status,
+      "error_message": clean_err,
+      "is_truncated": bool(is_truncated or stats.truncated),
+  }
+  return sanitize_mod.fit_row_bytes(row, eff_max_row_bytes)

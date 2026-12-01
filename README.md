@@ -4,13 +4,14 @@
 [![Repo CI](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/actions/workflows/repo-ci.yml/badge.svg)](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/actions/workflows/repo-ci.yml)
 [![Mod CI](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/actions/workflows/mod-ci.yml/badge.svg)](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/actions/workflows/mod-ci.yml)
 [![Tracing CI](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/actions/workflows/tracing-ci.yml/badge.svg)](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/actions/workflows/tracing-ci.yml)
+[![Antigravity CI](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/actions/workflows/antigravity-ci.yml/badge.svg)](https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/actions/workflows/antigravity-ci.yml)
 
-Claude Code plugins that stream coding-agent sessions to BigQuery in the
+Plugins for Claude Code and Antigravity that stream coding-agent sessions to BigQuery in the
 [BigQuery Agent Analytics](https://adk.dev/integrations/bigquery-agent-analytics/)
 `agent_events` schema, so you can analyze coding-agent activity alongside your
 ADK agents.
 
-This repository is the plugin marketplace (`bqaa-tracing`) for those plugins:
+This repository hosts the Claude Code plugin marketplace (`bqaa-tracing`) for the Claude Code plugins, alongside the standalone Antigravity plugin:
 their sources, their tests, and the built copies the marketplace serves.
 
 ## Plugins
@@ -19,6 +20,7 @@ their sources, their tests, and the built copies the marketplace serves.
 | --- | --- | --- |
 | `bigquery-agent-analytics-mod` | Early access. An in-process [mod](https://code.claude.com/docs/en/plugins/mods/overview), written in TypeScript, for Claude Code CLI v2.1.296 or newer. It records sessions, turns, model requests and tool calls inside the CLI and writes them to BigQuery from the background, so no hook waits on BigQuery. | [`plugins/claude_code_mod`](plugins/claude_code_mod/): [README](plugins/claude_code_mod/README.md), [Quickstart](plugins/claude_code_mod/QUICKSTART.md) |
 | `bigquery-agent-analytics-tracing` | Claude Code hook traces. Hook scripts (bash) call a vendored copy of the SDK's Python tracing package, which spools each event and writes it to BigQuery. | [`plugins/claude_code`](plugins/claude_code/): [README](plugins/claude_code/README.md) |
+| `bigquery-agent-analytics-antigravity` | Antigravity plugin (IDE, CLI, and Hub). Zero-dependency Python 3.9+ native hooks paired with incremental `transcript_full.jsonl` tailing, per-project routing, linear-time secret redaction, and a `0700` spool + detached BigQuery REST drainer. | [`plugins/antigravity`](plugins/antigravity/): [README](plugins/antigravity/README.md), [Testing](plugins/antigravity/TESTING.md) |
 
 Run one tracer per table. The two plugins write the same events, so with both
 on, every event is written twice.
@@ -57,6 +59,27 @@ Notes:
 - Organization-wide deployment of the mod is covered in
   [`docs/managed-settings.md`](plugins/claude_code_mod/docs/managed-settings.md).
 
+### Antigravity plugin
+
+`bigquery-agent-analytics-antigravity` is installed via `agy plugin install` from
+a local checkout (not through the Claude Code `bqaa-tracing` marketplace):
+
+```bash
+agy plugin validate ./plugins/antigravity --strict --json
+agy plugin install ./plugins/antigravity
+agy plugin enable bigquery-agent-analytics-antigravity
+python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
+  --workspace . --gcp-project my-gcp-project --dataset agent_analytics
+```
+
+It stays off by default until enabled in global configuration
+(`~/.gemini/config/bqaa.json` via `bqaa_agy.py enable`) or via
+`BQAA_TRACE_ENABLED=true`. Workspace-local `.agents/bqaa.json` (`--local`) is
+tighten-only (`agy_project`, `tags`, `privacy_mode: "metadata_only"`,
+`dry_run: true`, or `enabled: false` opt-out) and cannot enable tracing by
+itself. See [`plugins/antigravity/README.md`](plugins/antigravity/README.md) for
+per-project routing, privacy modes, and IAM setup.
+
 ### Switching Google Cloud projects
 
 - **`bigquery-agent-analytics-mod`**: Passing `--config project=...` (or setting
@@ -80,15 +103,16 @@ Notes:
 ## Repository layout
 
 ```text
-.claude-plugin/marketplace.json  the bqaa-tracing catalog
+.claude-plugin/marketplace.json  the bqaa-tracing catalog (Claude Code plugins)
+plugins/antigravity/             Antigravity plugin source, tests, SQL, CLI and docs
 plugins/claude_code_mod/         mod source, tests, SQL, scripts and docs
 plugins/claude_code/             tracing plugin source: manifest, hooks, command, docs
 plugins/claude_code_dist/        built copies the catalog serves
   bigquery-agent-analytics-mod/       built from plugins/claude_code_mod
   bigquery-agent-analytics-tracing/   built from the SDK repository, per release
 scripts/                         checks that span the whole repository
-.github/                         workflows (Repo CI, Mod CI, Tracing CI, the mod release),
-                                 issue and pull request templates
+.github/                         workflows (Repo CI, Mod CI, Tracing CI, Antigravity CI,
+                                 the mod release), issue and pull request templates
 ```
 
 [`plugins/claude_code_dist/README.md`](plugins/claude_code_dist/README.md)
@@ -150,6 +174,17 @@ tests run on Python 3.10 through 3.15 in
 ```bash
 python3 plugins/claude_code/tests/tracing_plugin.test.py
 ```
+
+The Antigravity plugin's offline unit, redaction, scrubbed-hook parity,
+loopback BigQuery, and CLI tests run on Python 3.9, 3.11, 3.13, and 3.15 in
+[Antigravity CI](.github/workflows/antigravity-ci.yml):
+
+```bash
+python3 -B -m unittest discover -s plugins/antigravity/tests -p 'test_*.py' -v
+```
+
+See [`plugins/antigravity/TESTING.md`](plugins/antigravity/TESTING.md) for the
+full Antigravity offline and live BigQuery verification guide.
 
 The served copy in `plugins/claude_code_dist/bigquery-agent-analytics-mod` is
 updated by [`plugins/claude_code_mod/sync_dist.sh`](plugins/claude_code_mod/sync_dist.sh)

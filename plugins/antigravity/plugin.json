@@ -1,0 +1,27 @@
+{
+  "name": "bigquery-agent-analytics-antigravity",
+  "displayName": "BigQuery Agent Analytics",
+  "version": "0.1.0",
+  "description": "Streams normalized, redacted coding-agent telemetry into BigQuery Agent Analytics (agent_events v2) with per-project routing and non-blocking background delivery.",
+  "logo": "assets/logo.svg",
+  "category": "monitoring",
+  "license": "Apache-2.0",
+  "author": {
+    "name": "Google LLC",
+    "url": "https://github.com/GoogleCloudPlatform"
+  },
+  "homepage": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins/tree/main/plugins/antigravity",
+  "repository": "https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins",
+  "keywords": [
+    "bigquery",
+    "agent-analytics",
+    "observability",
+    "telemetry",
+    "monitoring",
+    "data"
+  ],
+  "suggestedPrompts": [
+    "Check my BigQuery Agent Analytics plugin status and active project routing",
+    "Help me enable BigQuery Agent Analytics tracing for this workspace"
+  ]
+}
