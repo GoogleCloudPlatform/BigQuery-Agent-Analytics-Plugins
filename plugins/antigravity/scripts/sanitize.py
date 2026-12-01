@@ -37,11 +37,13 @@ SAFE_TELEMETRY_KEYS: frozenset[str] = frozenset({
     "total_tokens",
     "max_tokens",
     "prompt_token_count",
+    "uncached_input_token_count",
     "candidates_token_count",
     "cached_content_token_count",
     "total_token_count",
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
+    "cache_creation_input_token_count",
     "usage_metadata",
     "authorizer",
     "token_count",
@@ -484,7 +486,10 @@ def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
     return text
   st = stats if stats is not None else SanitizeStats()
 
-  current = _redact_private_keys(text, st)
+  # Replace ANSI escape sequences with spaces first so color codes adjacent to
+  # secrets cannot break word boundaries (\b).
+  current = _ANSI_ESCAPE_RE.sub(" ", text) if "\x1b" in text else text
+  current = _redact_private_keys(current, st)
 
   for pattern, replacement in _TOKEN_PATTERNS:
     current, count = pattern.subn(replacement, current)
@@ -595,7 +600,7 @@ def sanitize_string(
 
 
 def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
-  """Redacts secrets and strips ANSI/control characters for diagnostic output."""
+  """Strips ANSI/control chars first, then redacts secrets for diagnostics."""
   if not text:
     return ""
   raw = str(text)
@@ -605,10 +610,13 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
   if max_chars > 0 and len(raw) > scan_limit:
     window = raw[:scan_limit]
     pre_cut = True
-  cleaned = redact_text(window)
-  cleaned = _ANSI_ESCAPE_RE.sub("", cleaned)
+  # Strip ANSI escape sequences and control characters BEFORE running secret
+  # redaction so NUL/control-split tokens cannot reassemble after redaction.
+  cleaned = _ANSI_ESCAPE_RE.sub(" ", window) if "\x1b" in window else window
   cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
   cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
+  cleaned = " ".join(cleaned.split())
+  cleaned = redact_text(cleaned)
   cleaned = " ".join(cleaned.split())
   if max_chars > 0 and (len(cleaned) > max_chars or pre_cut):
     if pre_cut:
