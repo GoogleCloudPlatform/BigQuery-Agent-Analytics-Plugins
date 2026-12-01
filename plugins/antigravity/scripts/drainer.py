@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Detached single-instance background spool drainer for BigQuery REST v2."""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import contextlib
+import importlib
+import json
+import os
+import random
+import shlex
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+
+def _import_sibling(module_name: str) -> Any | None:
+    pkg = __package__
+    if pkg:
+        try:
+            return importlib.import_module(f"{pkg}.{module_name}")
+        except ImportError:
+            pass
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:
+        return None
+
+
+_bq_rest = _import_sibling("bigquery_rest")
+_spool = _import_sibling("spool")
+
+DEFAULT_MAX_RETRY_AGE_S = 24 * 60 * 60
+DEFAULT_IDLE_EXIT_S = 5.0
+MAX_BACKOFF_S = 300.0
+
+
+def compute_backoff_s(attempts: int) -> float:
+    """Compute jittered exponential backoff in seconds (capped at 300 s)."""
+    exp = min(max(0, attempts - 1), 9)
+    base = min(MAX_BACKOFF_S, 1.0 * (2**exp))
+    return random.uniform(0.5 * base, base)
+
+
+def _open_lock_fd(dest_dir: Path) -> int:
+    _spool.ensure_secure_dir(dest_dir, root_boundary=dest_dir)
+    lpath = _spool.lock_file(dest_dir)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(str(lpath), flags, 0o600)
+
+
+@contextlib.contextmanager
+def acquire_dest_lock(dest_dir: Path, *, wait_s: float = 0.0) -> Iterator[bool]:
+    """Acquire an exclusive lock on ``dest_dir/.drainer.lock``."""
+    fd = _open_lock_fd(dest_dir)
+    locked = False
+    try:
+        if fcntl is None:
+            locked = True
+            yield True
+            return
+        deadline = time.monotonic() + max(0.0, float(wait_s))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.05)
+        yield True
+    finally:
+        if locked and fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def is_drainer_locked(dest_dir: Path) -> bool:
+    """Return True if another drainer process currently holds ``.drainer.lock``."""
+    if fcntl is None or not dest_dir.is_dir():
+        return False
+    try:
+        with acquire_dest_lock(dest_dir, wait_s=0.0) as acquired:
+            return not acquired
+    except OSError:
+        return False
+
+
+def ensure_drainer(cfg: Any) -> bool:
+    """Spawn a detached single-instance drainer for ``cfg`` if not already running.
+
+    Returns False when ``cfg.dry_run`` is True, logging is disabled, or a
+    drainer is already holding ``.drainer.lock``.
+    """
+    if bool(getattr(cfg, "dry_run", False)):
+        return False
+    if not bool(getattr(cfg, "enabled", True)):
+        return False
+    if not (getattr(cfg, "gcp_project", "") and getattr(cfg, "dataset", "")):
+        return False
+
+    dest_dir = _spool.destination_dir(cfg)
+    _spool.ensure_secure_dir(dest_dir, root_boundary=_spool._spool_root(cfg))
+
+    with acquire_dest_lock(dest_dir, wait_s=0.0) as acquired:
+        if not acquired:
+            return False
+
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--dest-dir",
+        str(dest_dir),
+        "--http-timeout",
+        str(float(getattr(cfg, "http_timeout_s", 15.0) or 15.0)),
+        "--max-retry-age",
+        str(int(getattr(cfg, "max_retry_age_s", DEFAULT_MAX_RETRY_AGE_S) or DEFAULT_MAX_RETRY_AGE_S)),
+        "--batch-size",
+        str(int(getattr(cfg, "batch_size", _spool.DEFAULT_BATCH_SIZE) or _spool.DEFAULT_BATCH_SIZE)),
+        "--max-batch-bytes",
+        str(
+            int(
+                getattr(cfg, "max_batch_bytes", _spool.DEFAULT_MAX_BATCH_BYTES)
+                or _spool.DEFAULT_MAX_BATCH_BYTES
+            )
+        ),
+    ]
+    cfg_path = str(getattr(cfg, "config_path", "") or "").strip()
+    if cfg_path:
+        cmd.extend(["--config", cfg_path])
+
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    token_cmd = getattr(cfg, "access_token_command", None)
+    if isinstance(token_cmd, (list, tuple)):
+        cleaned_cmd = [str(part) for part in token_cmd if str(part)]
+        if cleaned_cmd:
+            env["BQAA_ACCESS_TOKEN_COMMAND"] = shlex.join(cleaned_cmd)
+    cfg_ep = getattr(cfg, "http_endpoint", None)
+    if isinstance(cfg_ep, str) and cfg_ep.strip():
+        cleaned_ep = cfg_ep.strip()
+        if cleaned_ep.rstrip("/") not in (
+            "https://bigquery.googleapis.com",
+            "https://bigquery.googleapis.com/bigquery/v2",
+        ):
+            env["BQAA_HTTP_ENDPOINT"] = cleaned_ep
+            env["BQAA_BIGQUERY_API_BASE"] = cleaned_ep
+        else:
+            env.setdefault("BQAA_HTTP_ENDPOINT", cleaned_ep)
+
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+        env=env,
+    )
+    return True
+
+
+def _extract_destination(
+    envelope: dict[str, Any], cfg: Any
+) -> tuple[str, str, str, bool]:
+    dest_meta = envelope.get("destination")
+    if not isinstance(dest_meta, dict):
+        dest_meta = {}
+    project = str(dest_meta.get("project") or getattr(cfg, "gcp_project", "") or "").strip()
+    dataset = str(dest_meta.get("dataset") or getattr(cfg, "dataset", "") or "").strip()
+    table = str(dest_meta.get("table") or getattr(cfg, "table", "agent_events") or "agent_events").strip()
+    if "auto_create_table" in dest_meta:
+        auto_create = bool(dest_meta["auto_create_table"])
+    else:
+        auto_create = bool(getattr(cfg, "auto_create_table", True))
+    return project, dataset, table, auto_create
+
+
+def _process_envelope_file(
+    env_path: Path,
+    dest_dir: Path,
+    cfg: Any,
+    client: Any,
+    *,
+    now: float,
+    ignore_backoff: bool,
+    max_retry_age_s: int,
+    batch_size: int,
+    max_batch_bytes: int,
+    stats: dict[str, Any],
+) -> float | None:
+    """Process one spool envelope file.
+
+    Returns ``None`` if processed/removed, or a future ``next_attempt_at``
+    epoch timestamp if the file remains deferred for retry.
+    """
+    try:
+        envelope = _spool.read_envelope(env_path)
+    except Exception as exc:
+        _spool.quarantine_corrupt_file(dest_dir, env_path, str(exc))
+        stats["files_dead_lettered"] += 1
+        stats["last_error"] = _bq_rest.redact_diagnostic(f"corrupt_envelope: {exc}", 1000)
+        return None
+
+    next_attempt_at = float(envelope.get("next_attempt_at") or 0.0)
+    if not ignore_backoff and next_attempt_at > now:
+        return next_attempt_at
+
+    rows = envelope.get("rows")
+    if not isinstance(rows, list) or not rows:
+        try:
+            env_path.unlink()
+        except OSError:
+            pass
+        stats["files_drained"] += 1
+        return None
+
+    enqueued_at = float(envelope.get("enqueued_at") or now)
+    attempts = int(envelope.get("attempts") or 0)
+    if attempts > 0 and max_retry_age_s > 0 and (now - enqueued_at) > max_retry_age_s:
+        _spool.quarantine_rows(
+            dest_dir,
+            envelope,
+            rows,
+            f"max_retry_age_exceeded ({int(now - enqueued_at)}s > {max_retry_age_s}s)",
+        )
+        try:
+            env_path.unlink()
+        except OSError:
+            pass
+        stats["rows_dead_lettered"] += len(rows)
+        stats["files_dead_lettered"] += 1
+        stats["last_error"] = "max_retry_age_exceeded"
+        return None
+
+    project, dataset, table, auto_create = _extract_destination(envelope, cfg)
+    if not project or not dataset or not table:
+        _spool.quarantine_rows(
+            dest_dir,
+            envelope,
+            rows,
+            "missing_destination (project, dataset, or table is empty)",
+        )
+        try:
+            env_path.unlink()
+        except OSError:
+            pass
+        stats["rows_dead_lettered"] += len(rows)
+        stats["files_dead_lettered"] += 1
+        stats["last_error"] = "missing_destination"
+        return None
+
+    sub_batches = _spool.split_rows_into_batches(
+        rows, batch_size=batch_size, max_batch_bytes=max_batch_bytes
+    )
+    remaining_for_retry: list[dict[str, Any]] = []
+    batch_error: str | None = None
+
+    for batch_idx, sub_rows in enumerate(sub_batches):
+        outcome = client.insert_rows(
+            project,
+            dataset,
+            table,
+            sub_rows,
+            auto_create_table=auto_create,
+        )
+
+        if outcome.kind == "ok":
+            stats["rows_sent"] += len(sub_rows)
+            continue
+
+        if outcome.kind == "partial":
+            rejected_list: list[dict[str, Any]] = []
+            rejected_errs: dict[int, str] = {}
+            for idx, row in enumerate(sub_rows):
+                if idx in outcome.rejected_rows:
+                    rejected_errs[len(rejected_list)] = outcome.rejected_rows[idx]
+                    rejected_list.append(row)
+                elif idx in outcome.retry_rows:
+                    remaining_for_retry.append(row)
+                else:
+                    stats["rows_sent"] += 1
+            if rejected_list:
+                _spool.quarantine_rows(
+                    dest_dir,
+                    envelope,
+                    rejected_list,
+                    "partial_insert_errors",
+                    row_errors=rejected_errs,
+                )
+                stats["rows_dead_lettered"] += len(rejected_list)
+                stats["files_dead_lettered"] += 1
+                batch_error = next(iter(rejected_errs.values()), "partial_insert_errors")
+            if outcome.retry_rows:
+                batch_error = batch_error or "partial_retryable_insert_errors"
+            continue
+
+        if outcome.kind == "rejected":
+            _spool.quarantine_rows(
+                dest_dir,
+                envelope,
+                sub_rows,
+                outcome.message or "rejected",
+            )
+            stats["rows_dead_lettered"] += len(sub_rows)
+            stats["files_dead_lettered"] += 1
+            batch_error = outcome.message or "rejected"
+            continue
+
+        # Retryable failure (network, timeout, 408, 429, 5xx, 403 rateLimit,
+        # 2xx malformed/HTML, or second 401): keep this sub-batch and any
+        # subsequent sub-batches in spool for backoff retry.
+        remaining_for_retry.extend(sub_rows)
+        for later_batch in sub_batches[batch_idx + 1 :]:
+            remaining_for_retry.extend(later_batch)
+        batch_error = outcome.message or "retryable_error"
+        break
+
+    if batch_error:
+        stats["last_error"] = _bq_rest.redact_diagnostic(batch_error, 1000)
+
+    if remaining_for_retry:
+        new_attempts = attempts + 1
+        retry_at = time.time() + compute_backoff_s(new_attempts)
+        updated = dict(envelope)
+        updated["attempts"] = new_attempts
+        updated["next_attempt_at"] = retry_at
+        updated["last_error"] = _bq_rest.redact_diagnostic(batch_error or "retry", 1000)
+        updated["rows"] = remaining_for_retry
+        _spool.write_envelope_atomic(dest_dir, updated, filename=env_path.name)
+        stats["files_retried"] += 1
+        return retry_at
+
+    try:
+        env_path.unlink()
+    except OSError:
+        pass
+    stats["files_drained"] += 1
+    return None
+
+
+def drain_destination(
+    dest_dir: Path,
+    cfg: Any = None,
+    *,
+    once: bool = False,
+    deadline_s: float = 30.0,
+    ignore_backoff: bool = False,
+    idle_exit_s: float = DEFAULT_IDLE_EXIT_S,
+    client: Any | None = None,
+    api_base: str | None = None,
+) -> dict[str, Any]:
+    """Drain spooled envelopes for one destination directory.
+
+    Used both by the detached background worker (``once=False``) and by
+    ``bqaa_agy.py flush`` / ``backfill`` (``once=True``).
+    """
+    dest_dir = Path(dest_dir)
+    if not dest_dir.exists():
+        return {
+            "outcome": "idle",
+            "dest_dir": str(dest_dir),
+            "rows_sent": 0,
+            "rows_dead_lettered": 0,
+            "files_drained": 0,
+            "files_retried": 0,
+            "files_dead_lettered": 0,
+            "pending_remaining": 0,
+            "last_error": None,
+        }
+
+    _spool.ensure_secure_dir(dest_dir, root_boundary=dest_dir)
+    overall_deadline = time.monotonic() + max(0.1, float(deadline_s))
+    lock_wait = min(2.0, max(0.0, float(deadline_s))) if once else 0.0
+
+    stats: dict[str, Any] = {
+        "outcome": "idle",
+        "dest_dir": str(dest_dir),
+        "rows_sent": 0,
+        "rows_dead_lettered": 0,
+        "files_drained": 0,
+        "files_retried": 0,
+        "files_dead_lettered": 0,
+        "pending_remaining": 0,
+        "last_error": None,
+    }
+
+    with acquire_dest_lock(dest_dir, wait_s=lock_wait) as acquired:
+        if not acquired:
+            stats["outcome"] = "locked"
+            stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
+            return stats
+
+        active_client = client or _bq_rest.BigQueryRestClient.from_config(
+            cfg, api_base=api_base
+        )
+        max_retry_age_s = int(
+            getattr(cfg, "max_retry_age_s", DEFAULT_MAX_RETRY_AGE_S)
+            or DEFAULT_MAX_RETRY_AGE_S
+        )
+        batch_size = int(
+            getattr(cfg, "batch_size", _spool.DEFAULT_BATCH_SIZE)
+            or _spool.DEFAULT_BATCH_SIZE
+        )
+        max_batch_bytes = int(
+            getattr(cfg, "max_batch_bytes", _spool.DEFAULT_MAX_BATCH_BYTES)
+            or _spool.DEFAULT_MAX_BATCH_BYTES
+        )
+
+        idle_since: float | None = None
+
+        while True:
+            now_mono = time.monotonic()
+            if now_mono >= overall_deadline:
+                break
+
+            pending = _spool.list_pending_files(dest_dir)
+            if not pending:
+                if once:
+                    break
+                if idle_since is None:
+                    idle_since = now_mono
+                if (now_mono - idle_since) >= max(0.0, float(idle_exit_s)):
+                    break
+                time.sleep(min(0.25, max(0.01, overall_deadline - time.monotonic())))
+                continue
+
+            idle_since = None
+            earliest_next: float | None = None
+            did_work = False
+            now_wall = time.time()
+
+            for env_path in pending:
+                if time.monotonic() >= overall_deadline:
+                    break
+                deferred_until = _process_envelope_file(
+                    env_path,
+                    dest_dir,
+                    cfg,
+                    active_client,
+                    now=now_wall,
+                    ignore_backoff=ignore_backoff,
+                    max_retry_age_s=max_retry_age_s,
+                    batch_size=batch_size,
+                    max_batch_bytes=max_batch_bytes,
+                    stats=stats,
+                )
+                if deferred_until is None:
+                    did_work = True
+                else:
+                    if earliest_next is None or deferred_until < earliest_next:
+                        earliest_next = deferred_until
+
+            if once:
+                break
+
+            if not did_work:
+                remaining_budget = overall_deadline - time.monotonic()
+                if remaining_budget <= 0:
+                    break
+                wait_for = 1.0
+                if earliest_next is not None:
+                    wait_for = max(0.05, earliest_next - time.time())
+                time.sleep(min(wait_for, remaining_budget, 2.0))
+
+        stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
+        if stats["files_retried"] > 0 and stats["rows_sent"] == 0 and stats["rows_dead_lettered"] == 0:
+            stats["outcome"] = "retry"
+        elif stats["rows_dead_lettered"] > 0 and stats["rows_sent"] == 0 and stats["files_retried"] == 0:
+            stats["outcome"] = "rejected"
+        elif stats["files_retried"] > 0 or stats["rows_dead_lettered"] > 0:
+            stats["outcome"] = "partial"
+        elif stats["rows_sent"] > 0 or stats["files_drained"] > 0:
+            stats["outcome"] = "ok"
+        else:
+            stats["outcome"] = "idle"
+
+        status_record = {
+            "last_run_at": time.time(),
+            "outcome": stats["outcome"],
+            "rows_sent": stats["rows_sent"],
+            "rows_dead_lettered": stats["rows_dead_lettered"],
+            "files_drained": stats["files_drained"],
+            "files_retried": stats["files_retried"],
+            "pending_remaining": stats["pending_remaining"],
+            "last_error": stats["last_error"],
+        }
+        try:
+            _spool.write_drain_status(dest_dir, status_record)
+        except OSError:
+            pass
+
+    return stats
+
+
+def _load_drainer_config(
+    *,
+    config_path: str | None,
+    http_timeout: float | None,
+    max_retry_age: int | None,
+    batch_size: int | None,
+    max_batch_bytes: int | None,
+) -> Any:
+    cfg: Any = None
+    config_mod = _import_sibling("config")
+    if config_mod is not None and callable(getattr(config_mod, "resolve_config", None)):
+        try:
+            cfg = config_mod.resolve_config(config_path=config_path)
+        except Exception:
+            cfg = None
+
+    if cfg is None:
+        class _FallbackConfig:
+            pass
+
+        cfg = _FallbackConfig()
+        cfg.http_timeout_s = 15.0
+        cfg.max_retry_age_s = DEFAULT_MAX_RETRY_AGE_S
+        cfg.batch_size = _spool.DEFAULT_BATCH_SIZE
+        cfg.max_batch_bytes = _spool.DEFAULT_MAX_BATCH_BYTES
+        cfg.access_token_command = []
+        cfg.http_endpoint = ""
+        cfg.auto_create_table = True
+        if config_path:
+            try:
+                raw = json.loads(Path(config_path).expanduser().read_text(encoding="utf-8"))
+                defaults = raw.get("defaults") if isinstance(raw, dict) else None
+                if isinstance(defaults, dict):
+                    if isinstance(defaults.get("access_token_command"), list):
+                        cfg.access_token_command = [
+                            str(p) for p in defaults["access_token_command"] if str(p)
+                        ]
+                    if isinstance(defaults.get("http_endpoint"), str):
+                        cfg.http_endpoint = defaults["http_endpoint"].strip()
+                    if isinstance(defaults.get("http_timeout_s"), (int, float)):
+                        cfg.http_timeout_s = float(defaults["http_timeout_s"])
+                    if isinstance(defaults.get("max_retry_age_s"), int):
+                        cfg.max_retry_age_s = int(defaults["max_retry_age_s"])
+                    if isinstance(defaults.get("batch_size"), int):
+                        cfg.batch_size = int(defaults["batch_size"])
+                    if isinstance(defaults.get("max_batch_bytes"), int):
+                        cfg.max_batch_bytes = int(defaults["max_batch_bytes"])
+            except (OSError, ValueError):
+                pass
+        cmd_env = os.environ.get("BQAA_ACCESS_TOKEN_COMMAND", "").strip()
+        if cmd_env:
+            cfg.access_token_command = shlex.split(cmd_env)
+        ep_env = (
+            os.environ.get("BQAA_HTTP_ENDPOINT", "").strip()
+            or os.environ.get("BQAA_BIGQUERY_API_BASE", "").strip()
+        )
+        if ep_env:
+            cfg.http_endpoint = ep_env
+
+    # CLI flags explicitly forwarded by ensure_drainer or operators always
+    # override resolved defaults.
+    if config_path:
+        cfg.config_path = config_path
+    if http_timeout is not None:
+        cfg.http_timeout_s = float(http_timeout)
+    if max_retry_age is not None:
+        cfg.max_retry_age_s = int(max_retry_age)
+    if batch_size is not None:
+        cfg.batch_size = int(batch_size)
+    if max_batch_bytes is not None:
+        cfg.max_batch_bytes = int(max_batch_bytes)
+    return cfg
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Detached BigQuery Agent Analytics spool drainer."
+    )
+    parser.add_argument("--dest-dir", required=True, help="Destination spool directory")
+    parser.add_argument("--config", default=None, help="Optional global bqaa.json path")
+    parser.add_argument("--once", action="store_true", help="Run a single drain pass and exit")
+    parser.add_argument("--ignore-backoff", action="store_true", help="Ignore retry backoff timers")
+    parser.add_argument("--deadline", type=float, default=600.0, help="Overall drainer wall-clock limit (s)")
+    parser.add_argument("--idle-exit", type=float, default=DEFAULT_IDLE_EXIT_S, help="Idle exit timeout (s)")
+    parser.add_argument("--http-timeout", type=float, default=None, help="Per-request HTTP deadline (s)")
+    parser.add_argument("--max-retry-age", type=int, default=None, help="Max envelope age before dead-letter (s)")
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--max-batch-bytes", type=int, default=None)
+    args = parser.parse_args(argv)
+
+    cfg = _load_drainer_config(
+        config_path=args.config,
+        http_timeout=args.http_timeout,
+        max_retry_age=args.max_retry_age,
+        batch_size=args.batch_size,
+        max_batch_bytes=args.max_batch_bytes,
+    )
+    drain_destination(
+        Path(args.dest_dir),
+        cfg,
+        once=args.once,
+        deadline_s=args.deadline,
+        ignore_backoff=args.ignore_backoff,
+        idle_exit_s=args.idle_exit,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,502 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Owner-only (0700) atomic spool and dead-letter storage manager."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import secrets
+import stat
+import time
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+
+def _import_sibling(module_name: str) -> Any | None:
+    pkg = __package__
+    if pkg:
+        try:
+            return importlib.import_module(f"{pkg}.{module_name}")
+        except ImportError:
+            pass
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:
+        return None
+
+
+_bq_rest = _import_sibling("bigquery_rest")
+
+SPOOL_VERSION = 1
+DEFAULT_BATCH_SIZE = 200
+DEFAULT_MAX_BATCH_BYTES = 3 * 1024 * 1024
+DEAD_LETTER_DIRNAME = "dead-letter"
+DRY_RUN_DIRNAME = "dry-run"
+STATUS_FILENAME = ".drain_status.json"
+LOCK_FILENAME = ".drainer.lock"
+
+
+class SpoolSecurityError(OSError):
+    """Raised when a spool path is a symlink, wrong type, or owned by another user."""
+
+
+def _redact(text: str, max_chars: int = 1000) -> str:
+    if _bq_rest is not None and callable(getattr(_bq_rest, "redact_diagnostic", None)):
+        return str(_bq_rest.redact_diagnostic(text, max_chars=max_chars))
+    cleaned = " ".join(str(text).split())
+    if max_chars > 0 and len(cleaned) > max_chars:
+        return cleaned[: max(0, max_chars - 3)] + "..."
+    return cleaned
+
+
+def _destination_key(cfg: Any) -> str:
+    config_mod = _import_sibling("config")
+    if config_mod is not None and callable(getattr(config_mod, "destination_key", None)):
+        return str(config_mod.destination_key(cfg))
+    gcp_project = str(getattr(cfg, "gcp_project", "") or "")
+    dataset = str(getattr(cfg, "dataset", "") or "")
+    table = str(getattr(cfg, "table", "") or "")
+    digest = hashlib.sha256(
+        f"{gcp_project}/{dataset}/{table}".encode("utf-8")
+    ).hexdigest()[:16]
+    return f"dest-{digest}"
+
+
+def _spool_root(cfg: Any) -> Path:
+    raw = str(getattr(cfg, "spool_dir", "") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    tmp = os.environ.get("TMPDIR") or "/tmp"
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return Path(tmp) / f"bqaa-antigravity-{uid}" / "spool"
+
+
+def destination_dir(cfg: Any) -> Path:
+    """Return the destination spool directory (isolated under dry-run/ when dry_run=True)."""
+    root = _spool_root(cfg)
+    key = _destination_key(cfg)
+    if bool(getattr(cfg, "dry_run", False)):
+        return root / DRY_RUN_DIRNAME / key
+    return root / key
+
+
+def dead_letter_dir(dest_dir: Path) -> Path:
+    return dest_dir / DEAD_LETTER_DIRNAME
+
+
+def status_file(dest_dir: Path) -> Path:
+    return dest_dir / STATUS_FILENAME
+
+
+def lock_file(dest_dir: Path) -> Path:
+    return dest_dir / LOCK_FILENAME
+
+
+def _validate_dir_no_symlink(path: Path) -> None:
+    """Verify ``path`` is a real directory owned by the current user, not a symlink."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise SpoolSecurityError(f"Refusing symlink directory: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise SpoolSecurityError(f"Expected directory at {path}")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise SpoolSecurityError(
+            f"Directory {path} is owned by uid {st.st_uid}, expected {os.getuid()}"
+        )
+
+
+def ensure_secure_dir(path: Path, *, root_boundary: Path | None = None) -> Path:
+    """Create ``path`` with mode 0700 while rejecting symlinks at target and created segments."""
+    boundary = root_boundary if root_boundary is not None else path.parent
+    parts_to_check: list[Path] = []
+    cur = path
+    while True:
+        parts_to_check.append(cur)
+        if cur == boundary or cur.parent == cur:
+            break
+        cur = cur.parent
+    parts_to_check.reverse()
+
+    first = parts_to_check[0]
+    if first.parent != first and not first.parent.exists():
+        first.parent.mkdir(parents=True, exist_ok=True)
+
+    for seg in parts_to_check:
+        if not os.path.lexists(seg):
+            try:
+                os.mkdir(seg, 0o700)
+            except FileExistsError:
+                pass
+        _validate_dir_no_symlink(seg)
+        if os.name == "posix":
+            mode = stat.S_IMODE(os.lstat(seg).st_mode)
+            if mode & 0o077:
+                os.chmod(seg, 0o700)
+    return path
+
+
+def check_dir_security(path: Path) -> tuple[bool, str]:
+    """Non-mutating security audit of a spool/state directory (used by doctor)."""
+    if not os.path.lexists(path):
+        return True, "not yet created"
+    try:
+        _validate_dir_no_symlink(path)
+    except SpoolSecurityError as exc:
+        return False, str(exc)
+    if os.name == "posix":
+        mode = stat.S_IMODE(os.lstat(path).st_mode)
+        if mode & 0o077:
+            return False, f"mode {oct(mode)} is too permissive (expected 0o700)"
+    return True, "ok (0700)"
+
+
+def _open_regular_nofollow_read(path: Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise SpoolSecurityError(f"Cannot safely open {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SpoolSecurityError(f"Refusing non-regular file: {path}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise SpoolSecurityError(f"File {path} owned by another uid")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _write_bytes_atomic(target_dir: Path, filename: str, data: bytes) -> Path:
+    ensure_secure_dir(target_dir, root_boundary=target_dir)
+    final_path = target_dir / filename
+    tmp_name = f".{filename}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    tmp_path = target_dir / tmp_name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp_path), str(final_path))
+        return final_path
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(str(tmp_path))
+        except OSError:
+            pass
+        raise
+
+
+def _new_envelope_filename(prefix: str = "") -> str:
+    return f"{prefix}{time.time_ns():020d}-{os.getpid()}-{secrets.token_hex(4)}.json"
+
+
+def _row_json_bytes(row: Mapping[str, Any]) -> int:
+    return len(json.dumps(row, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 80
+
+
+def split_rows_into_batches(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    max_batch_bytes: int = DEFAULT_MAX_BATCH_BYTES,
+) -> list[list[dict[str, Any]]]:
+    """Partition rows into chunks respecting both count and UTF-8 byte limits."""
+    max_rows = max(1, int(batch_size))
+    max_bytes = max(1024, int(max_batch_bytes))
+    batches: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_bytes = 256
+
+    for row in rows:
+        row_dict = dict(row)
+        rb = _row_json_bytes(row_dict)
+        if cur and (len(cur) >= max_rows or cur_bytes + rb > max_bytes):
+            batches.append(cur)
+            cur = []
+            cur_bytes = 256
+        cur.append(row_dict)
+        cur_bytes += rb
+
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def write_envelope_atomic(
+    target_dir: Path,
+    envelope: Mapping[str, Any],
+    *,
+    filename: str | None = None,
+) -> Path:
+    """Serialize ``envelope`` to JSON and write atomically with mode 0600."""
+    fname = filename or _new_envelope_filename()
+    payload = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return _write_bytes_atomic(target_dir, fname, payload)
+
+
+def enqueue_rows(cfg: Any, rows: Sequence[Mapping[str, Any]]) -> list[Path]:
+    """Write redacted rows into owner-only 0700 spool envelopes.
+
+    When ``cfg.dry_run`` is True, envelopes are written under
+    ``<spool_root>/dry-run/<dest_key>/`` so callers can inspect the exact
+    17-column rows offline without triggering any network drain.
+    """
+    if not rows:
+        return []
+    root = _spool_root(cfg)
+    dest = destination_dir(cfg)
+    ensure_secure_dir(dest, root_boundary=root)
+
+    batch_size = int(getattr(cfg, "batch_size", DEFAULT_BATCH_SIZE) or DEFAULT_BATCH_SIZE)
+    max_batch_bytes = int(
+        getattr(cfg, "max_batch_bytes", DEFAULT_MAX_BATCH_BYTES) or DEFAULT_MAX_BATCH_BYTES
+    )
+    batches = split_rows_into_batches(
+        rows, batch_size=batch_size, max_batch_bytes=max_batch_bytes
+    )
+
+    destination_meta = {
+        "project": str(getattr(cfg, "gcp_project", "") or ""),
+        "dataset": str(getattr(cfg, "dataset", "") or ""),
+        "table": str(getattr(cfg, "table", "") or ""),
+        "location": str(getattr(cfg, "location", "US") or "US"),
+        "auto_create_table": bool(getattr(cfg, "auto_create_table", True)),
+    }
+    dry_run = bool(getattr(cfg, "dry_run", False))
+    written: list[Path] = []
+    now = time.time()
+    for batch in batches:
+        envelope: dict[str, Any] = {
+            "version": SPOOL_VERSION,
+            "destination": destination_meta,
+            "enqueued_at": now,
+            "attempts": 0,
+            "next_attempt_at": 0.0,
+            "rows": batch,
+        }
+        if dry_run:
+            envelope["dry_run"] = True
+        written.append(write_envelope_atomic(dest, envelope))
+    return written
+
+
+def list_pending_files(dest_dir: Path) -> list[Path]:
+    """Return sorted pending envelope JSON files directly inside ``dest_dir``."""
+    if not dest_dir.is_dir():
+        return []
+    files: list[Path] = []
+    for entry in dest_dir.iterdir():
+        name = entry.name
+        if name.startswith(".") or not name.endswith(".json"):
+            continue
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        files.append(entry)
+    return sorted(files, key=lambda p: p.name)
+
+
+def list_dead_letter_files(dest_dir: Path) -> list[Path]:
+    """Return sorted dead-letter JSON files inside ``dest_dir/dead-letter``."""
+    dl_dir = dead_letter_dir(dest_dir)
+    if not dl_dir.is_dir():
+        return []
+    files: list[Path] = []
+    for entry in dl_dir.iterdir():
+        name = entry.name
+        if name.startswith(".") or not name.endswith(".json"):
+            continue
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        files.append(entry)
+    return sorted(files, key=lambda p: p.name)
+
+
+def read_envelope(path: Path) -> dict[str, Any]:
+    """Safely read and parse a spool or dead-letter envelope JSON file."""
+    raw = _open_regular_nofollow_read(path)
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Envelope {path.name} is not a JSON object")
+    return parsed
+
+
+def quarantine_rows(
+    dest_dir: Path,
+    envelope: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    reason: str,
+    *,
+    row_errors: Mapping[int, str] | None = None,
+) -> Path:
+    """Write permanently rejected rows into ``dest_dir/dead-letter/`` with redacted diagnostics."""
+    dl_dir = dead_letter_dir(dest_dir)
+    ensure_secure_dir(dl_dir, root_boundary=dest_dir)
+    redacted_reason = _redact(reason, max_chars=1000) or "rejected"
+    redacted_row_errors = (
+        {str(k): _redact(v, max_chars=1000) for k, v in row_errors.items()}
+        if row_errors
+        else {}
+    )
+    dl_envelope: dict[str, Any] = {
+        "version": SPOOL_VERSION,
+        "destination": dict(envelope.get("destination") or {}),
+        "enqueued_at": float(envelope.get("enqueued_at") or time.time()),
+        "quarantined_at": time.time(),
+        "attempts": int(envelope.get("attempts") or 0),
+        "reason": redacted_reason,
+        "row_errors": redacted_row_errors,
+        "rows": [dict(r) for r in rows],
+    }
+    return write_envelope_atomic(dl_dir, dl_envelope, filename=_new_envelope_filename("dl-"))
+
+
+def quarantine_corrupt_file(dest_dir: Path, corrupt_path: Path, error: str) -> Path | None:
+    """Move a corrupt spool file into dead-letter storage so it cannot block later batches."""
+    dl_dir = dead_letter_dir(dest_dir)
+    ensure_secure_dir(dl_dir, root_boundary=dest_dir)
+    preview = ""
+    try:
+        raw = _open_regular_nofollow_read(corrupt_path)
+        preview = _redact(raw[:2048].decode("utf-8", errors="replace"), max_chars=500)
+    except Exception:
+        preview = ""
+    dl_envelope = {
+        "version": SPOOL_VERSION,
+        "destination": {},
+        "quarantined_at": time.time(),
+        "reason": _redact(f"corrupt_envelope: {error}", 1000),
+        "original_file": corrupt_path.name,
+        "preview": preview,
+        "rows": [],
+    }
+    written = write_envelope_atomic(
+        dl_dir, dl_envelope, filename=_new_envelope_filename("corrupt-")
+    )
+    try:
+        corrupt_path.unlink()
+    except OSError:
+        pass
+    return written
+
+
+def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
+    """Move replayable dead-letter envelopes back into pending spool for retry."""
+    ensure_secure_dir(dest_dir, root_boundary=dest_dir)
+    replayed_files = 0
+    replayed_rows = 0
+    skipped_files = 0
+    for dl_path in list_dead_letter_files(dest_dir):
+        try:
+            env = read_envelope(dl_path)
+        except Exception:
+            skipped_files += 1
+            continue
+        rows = env.get("rows")
+        if not isinstance(rows, list) or not rows:
+            skipped_files += 1
+            continue
+        new_env: dict[str, Any] = {
+            "version": SPOOL_VERSION,
+            "destination": dict(env.get("destination") or {}),
+            "enqueued_at": time.time(),
+            "attempts": 0,
+            "next_attempt_at": 0.0,
+            "replayed_from": dl_path.name,
+            "rows": rows,
+        }
+        write_envelope_atomic(dest_dir, new_env)
+        try:
+            dl_path.unlink()
+        except OSError:
+            pass
+        replayed_files += 1
+        replayed_rows += len(rows)
+    return {
+        "replayed_files": replayed_files,
+        "replayed_rows": replayed_rows,
+        "skipped_files": skipped_files,
+    }
+
+
+def write_drain_status(dest_dir: Path, status: Mapping[str, Any]) -> None:
+    """Atomically persist the latest drainer status summary (never contains tokens)."""
+    sanitized = dict(status)
+    if sanitized.get("last_error"):
+        sanitized["last_error"] = _redact(str(sanitized["last_error"]), max_chars=1000)
+    data = json.dumps(sanitized, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    _write_bytes_atomic(dest_dir, STATUS_FILENAME, data)
+
+
+def read_drain_status(dest_dir: Path) -> dict[str, Any] | None:
+    path = status_file(dest_dir)
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        raw = _open_regular_nofollow_read(path)
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _count_files_rows_bytes(files: Sequence[Path]) -> tuple[int, int, int]:
+    total_rows = 0
+    total_bytes = 0
+    for p in files:
+        try:
+            total_bytes += p.stat().st_size
+            env = read_envelope(p)
+            rows = env.get("rows")
+            if isinstance(rows, list):
+                total_rows += len(rows)
+        except Exception:
+            pass
+    return len(files), total_rows, total_bytes
+
+
+def spool_stats(cfg: Any) -> dict[str, Any]:
+    """Return spool backlog, dead-letter totals, and last drain status for ``cfg``."""
+    dest = destination_dir(cfg)
+    pending = list_pending_files(dest)
+    dead = list_dead_letter_files(dest)
+    p_files, p_rows, p_bytes = _count_files_rows_bytes(pending)
+    d_files, d_rows, d_bytes = _count_files_rows_bytes(dead)
+    return {
+        "dest_dir": str(dest),
+        "dest_key": _destination_key(cfg),
+        "dry_run": bool(getattr(cfg, "dry_run", False)),
+        "pending_files": p_files,
+        "pending_rows": p_rows,
+        "pending_bytes": p_bytes,
+        "dead_letter_files": d_files,
+        "dead_letter_rows": d_rows,
+        "dead_letter_bytes": d_bytes,
+        "last_drain_status": read_drain_status(dest),
+    }

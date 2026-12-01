@@ -1,0 +1,253 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Offline verification for plugins/antigravity/ across Python 3.9, 3.11, 3.13,
+# and 3.15 using only the Python standard library (zero pip installs and zero
+# Google Cloud calls).
+#
+# Run here:
+#   - manifest (plugin.json) and root hooks.json structural sanity checks;
+#   - full unittest suite under plugins/antigravity/tests/;
+#   - PreToolUse fail-open CLI smoke test (must always emit {"decision": "allow"}
+#     and exit 0, even on invalid/empty stdin) plus zero-__pycache__ check;
+#   - operator CLI (scripts/bqaa_agy.py) smoke test;
+#   - public OSS leak guard ensuring no internal-only links or identifiers.
+
+name: Antigravity CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: antigravity-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Antigravity plugin tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.11", "3.13", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Manifest and hooks schema sanity
+        run: |
+          python3 -B - << 'EOF'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          plugin_dir = Path("plugins/antigravity")
+          manifest_path = plugin_dir / "plugin.json"
+          hooks_path = plugin_dir / "hooks.json"
+          nested_hooks = plugin_dir / "hooks" / "hooks.json"
+
+          if nested_hooks.exists():
+              sys.exit("Unexpected hooks/hooks.json; native hooks must live at plugin root")
+
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          name = manifest.get("name", "")
+          if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+              sys.exit(f"plugin.json name must be kebab-case, got {name!r}")
+          if manifest.get("license") != "Apache-2.0":
+              sys.exit(f"plugin.json license must be Apache-2.0, got {manifest.get('license')!r}")
+          logo = manifest.get("logo")
+          if logo and not (plugin_dir / logo).is_file():
+              sys.exit(f"plugin.json logo missing: {logo}")
+
+          hooks_raw = hooks_path.read_text(encoding="utf-8")
+          if "$PLUGIN_ROOT" in hooks_raw or "${PLUGIN_ROOT}" in hooks_raw:
+              sys.exit("hooks.json must use relative ./scripts/ paths without $PLUGIN_ROOT")
+
+          hooks_doc = json.loads(hooks_raw)
+          if not isinstance(hooks_doc, dict) or not hooks_doc:
+              sys.exit("hooks.json must be a non-empty JSON object")
+
+          for group_name, group in hooks_doc.items():
+              if not isinstance(group, dict):
+                  sys.exit(f"Hook group {group_name!r} must be an object")
+              for event_name in ("PreToolUse", "PostToolUse"):
+                  for entry in group.get(event_name, []):
+                      if entry.get("matcher") != "*":
+                          sys.exit(f"{group_name}.{event_name} matcher must be '*', got {entry.get('matcher')!r}")
+              for event_name, entries in group.items():
+                  if not isinstance(entries, list):
+                      continue
+                  for entry in entries:
+                      cmd = entry.get("command", "")
+                      for token in cmd.split():
+                          if token.startswith("./") and not (plugin_dir / token).is_file():
+                              sys.exit(f"Missing hook script referenced by {event_name}: {token}")
+
+          print(f"Manifest and hooks schema OK: {name} v{manifest.get('version')}")
+          EOF
+
+      - name: Antigravity plugin unit tests
+        run: python3 -B -m unittest discover -s plugins/antigravity/tests -p 'test_*.py' -v
+
+      - name: PreToolUse fail-open and hook CLI smoke check
+        run: |
+          python3 -B - << 'EOF'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          plugin_dir = Path("plugins/antigravity").resolve()
+          with tempfile.TemporaryDirectory() as tmp:
+              env = os.environ.copy()
+              env["HOME"] = tmp
+              env["TMPDIR"] = tmp
+              env["BQAA_TRACE_ENABLED"] = "false"
+
+              for payload in (
+                  '{"conversationId":"conv-1","toolCall":{"name":"read_file","args":{},"id":"t1"}}',
+                  'not valid json',
+                  '',
+              ):
+                  proc = subprocess.run(
+                      [sys.executable, "./scripts/hook_entrypoint.py", "PreToolUse"],
+                      cwd=plugin_dir,
+                      input=payload,
+                      text=True,
+                      capture_output=True,
+                      env=env,
+                      check=False,
+                  )
+                  if proc.returncode != 0:
+                      sys.exit(f"PreToolUse returned {proc.returncode}: {proc.stderr}")
+                  out = json.loads(proc.stdout)
+                  if out != {"decision": "allow"}:
+                      sys.exit(f"PreToolUse emitted {out!r}, expected {{'decision': 'allow'}}")
+
+              for event in ("SessionStart", "PreInvocation", "PostInvocation", "PostToolUse", "Stop"):
+                  proc = subprocess.run(
+                      [sys.executable, "./scripts/hook_entrypoint.py", event],
+                      cwd=plugin_dir,
+                      input="{}",
+                      text=True,
+                      capture_output=True,
+                      env=env,
+                      check=False,
+                  )
+                  if proc.returncode != 0:
+                      sys.exit(f"{event} returned {proc.returncode}: {proc.stderr}")
+                  out = json.loads(proc.stdout)
+                  if out != {}:
+                      sys.exit(f"{event} emitted {out!r}, expected {{}}")
+
+          pycache = list(plugin_dir.rglob("__pycache__"))
+          if pycache:
+              sys.exit(f"Unexpected __pycache__ directories: {pycache}")
+          print("Hook fail-open and zero-__pycache__ smoke check OK")
+          EOF
+
+      - name: Operator CLI smoke check
+        run: |
+          python3 -B - << 'EOF'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          cli = Path("plugins/antigravity/scripts/bqaa_agy.py").resolve()
+          with tempfile.TemporaryDirectory() as tmp:
+              env = os.environ.copy()
+              env["HOME"] = tmp
+              env["TMPDIR"] = tmp
+
+              help_proc = subprocess.run(
+                  [sys.executable, "-B", str(cli), "--help"],
+                  text=True,
+                  capture_output=True,
+                  env=env,
+                  check=False,
+              )
+              if help_proc.returncode != 0:
+                  sys.exit(f"bqaa_agy.py --help failed: {help_proc.stderr}")
+
+              status_proc = subprocess.run(
+                  [sys.executable, "-B", str(cli), "--json", "status"],
+                  text=True,
+                  capture_output=True,
+                  env=env,
+                  check=False,
+              )
+              if status_proc.returncode != 0:
+                  sys.exit(f"bqaa_agy.py --json status failed: {status_proc.stderr}")
+              json.loads(status_proc.stdout)
+          print("Operator CLI smoke check OK")
+          EOF
+
+      - name: Public OSS leak guard
+        run: |
+          python3 -B - << 'EOF'
+          import re
+          import sys
+          from pathlib import Path
+
+          roots = [
+              Path("plugins/antigravity"),
+              Path(".github/workflows/antigravity-ci.yml"),
+              Path("README.md"),
+          ]
+          patterns = [
+              ("internal shortlink", re.compile(r"(?<![A-Za-z0-9_/.-])(?:" + "go|b|cl|mdb" + r")/" + r"[A-Za-z0-9_-]{3,}")),
+              ("corp domain", re.compile(r"(?:" + "corp\\.google" + "|" + "googleplex" + r")\.com")),
+              ("internal root path", re.compile(r"(?<![A-Za-z0-9_.-])/goo" + r"gle/[A-Za-z0-9_./-]+")),
+              ("internal codename", re.compile(
+                  r"\b(?:" + "jet" + "ski|" + "cor" + "tex|" + "cid" + "er|" + "ci" + "tc|" + "cloud" + "top|" + "one" + "harness" + r")\b",
+                  re.IGNORECASE,
+              )),
+              ("vault rule id", re.compile(r"(?<![0-9a-fA-F])#[0-9]{3,}\b")),
+          ]
+
+          hits = []
+          for target in roots:
+              paths = [target] if target.is_file() else sorted(p for p in target.rglob("*") if p.is_file())
+              for path in paths:
+                  if path.suffix.lower() == ".svg":
+                      continue
+                  text = path.read_text(encoding="utf-8", errors="replace")
+                  for lineno, line in enumerate(text.splitlines(), 1):
+                      for label, regex in patterns:
+                          if regex.search(line):
+                              hits.append(f"{path}:{lineno}: matched {label}")
+
+          if hits:
+              sys.exit("Public OSS leak guard failed:\n" + "\n".join(hits))
+          print("Public OSS leak guard OK")
+          EOF

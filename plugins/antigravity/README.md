@@ -1,0 +1,361 @@
+# BigQuery Agent Analytics — Antigravity Plugin
+
+`bigquery-agent-analytics-antigravity` is a zero-dependency (Python 3.9+ standard
+library only) native plugin for Antigravity (IDE, CLI, and Hub) that streams
+coding-agent sessions—prompts, model responses, reasoning traces, token usage,
+tool calls, exit codes, and latency—to the 17-column
+[BigQuery Agent Analytics](https://adk.dev/integrations/bigquery-agent-analytics/)
+`agent_events` v2 schema.
+
+Because it writes the same `agent_events` v2 table structure as
+[`plugins/claude_code_mod`](../claude_code_mod/), you can query Antigravity,
+Claude Code, and ADK agent telemetry side by side, slice metrics by
+Antigravity workspace project (`agy_project`), and deduplicate reliably on
+`event_id`.
+
+## Architecture
+
+```text
+Antigravity Runtime (IDE / CLI / Hub)
+  |-- 6 native command hooks (cwd = plugin root, stdin JSON, <150ms budget)
+  |     SessionStart | PreInvocation | PreToolUse | PostToolUse | PostInvocation | Stop
+  |     (PreToolUse always prints {"decision": "allow"}; others print {})
+  v
+scripts/hook_entrypoint.py
+  |-- 1. Resolve per-project config (workspace-local > global projects > env > defaults)
+  |-- 2. Update locked per-conversation cursor & span state
+  |-- 3. Tail new lines from transcript_full.jsonl (recovers tokens, outputs, exit_code)
+  |-- 4. Scrub keys & redact free-text secrets in O(n) linear time
+  |-- 5. Build 17-column agent_events v2 rows with deterministic event_id
+  |-- 6. Write atomic 0700 spool envelope & kick detached background drainer
+  v
+scripts/drainer.py (single-instance per destination via flock)
+  |-- BigQuery REST v2 tabledata.insertAll (+ 404 tables.insert auto-create)
+  |-- Retryable errors (408/429/5xx/403 rateLimitExceeded) -> jittered backoff
+  |-- Permanent errors (400/403 accessDenied/404 missing dataset) -> dead-letter/
+  v
+BigQuery <gcp_project>.<dataset>.<table|agent_events>
+```
+
+### Hybrid Hook + Transcript Design
+
+- **Fail-open hooks**: Hooks never import third-party packages, never spawn
+  `gcloud`, and never perform network I/O. `PreToolUse` is wrapped in a
+  top-level `try/except/finally` guard that always prints
+  `{"decision": "allow"}` and exits `0`, even on malformed input or disk errors,
+  so your coding session is never blocked.
+- **Full parity via `transcript_full.jsonl`**: Hook payloads alone can omit
+  large model outputs, thinking blocks, tool results, or non-zero command exit
+  codes. Tailing `transcript_full.jsonl` from a saved byte offset recovers
+  `PLANNER_RESPONSE` usage metadata (`input_tokens`, `cache_read_tokens`,
+  `output_tokens`), `model`, `content`, `thinking`, `tool_calls`, and
+  `RUN_COMMAND` `exit_code`.
+- **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
+  events compute deterministic `event_id` values used as BigQuery `insertId`.
+  BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication
+  within a short window; for strict analytics accuracy, deduplicate at query
+  time with `QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1`
+  (or `COUNT(DISTINCT event_id)`), and avoid running offline `import` on
+  conversations already captured live.
+
+## Prerequisites
+
+1. **Python 3.9 or newer** (`python3 --version`). No `pip install` or virtual
+   environment is required.
+2. **A Google Cloud project with the BigQuery API enabled** and an existing
+   target dataset (default name: `agent_analytics`).
+3. **Google Cloud credentials**:
+   - Local development: run `gcloud auth application-default login` (ADC), or
+   - Service-account impersonation / custom token command: configure
+     `access_token_command` (no shell) or `BQAA_ACCESS_TOKEN`.
+
+### Least-Privilege BigQuery IAM
+
+Grant the identity used by the drainer only the permissions required to write
+events:
+
+| Permission / Role | Scope | Why |
+| --- | --- | --- |
+| `bigquery.tables.updateData`, `bigquery.tables.get` | Target dataset or `agent_events` table | Stream rows via `tabledata.insertAll` |
+| `bigquery.tables.create` | Target dataset | Required only if `auto_create_table` is `true` (default) |
+
+If your administrator pre-creates `agent_events` using
+[`sql/agent_events_ddl.sql`](sql/agent_events_ddl.sql) and sets
+`"auto_create_table": false`, writers need only `bigquery.tables.updateData` and
+`bigquery.tables.get` (never `bigquery.tables.getData` if writers should not
+read team prompts).
+
+## Installation
+
+> Note: This plugin is for Antigravity and is **not** part of the Claude Code
+> `.claude-plugin/marketplace.json` catalog.
+
+### Option 1: Install from a local checkout via `agy` CLI
+
+```bash
+git clone https://github.com/GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins.git
+cd BigQuery-Agent-Analytics-Plugins
+
+# Validate manifest and root hooks.json
+agy plugin validate ./plugins/antigravity --strict --json
+
+# Install and enable the plugin
+agy plugin install ./plugins/antigravity
+agy plugin enable bigquery-agent-analytics-antigravity
+```
+
+### Option 2: Copy or symlink into `~/.gemini/config/plugins/`
+
+```bash
+mkdir -p ~/.gemini/config/plugins
+ln -s "$(pwd)/plugins/antigravity" \
+  ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity
+```
+
+Then enable `bigquery-agent-analytics-antigravity` with `agy plugin enable
+bigquery-agent-analytics-antigravity`.
+
+> **Off by default**: Freshly installed, the plugin performs zero BigQuery
+> writes until you enable tracing in configuration or with
+> [`scripts/bqaa_agy.py`](scripts/bqaa_agy.py).
+
+## Per-Project Configuration & Routing
+
+Each Antigravity workspace can route to its own `agy_project` label, BigQuery
+destination, privacy mode, and tags. Config resolution follows strict
+precedence (highest priority first):
+
+1. **Emergency kill switch**: `BQAA_TRACE_ENABLED` set to `false`, `0`, `no`, or
+   `off` disables all logging immediately.
+2. **Workspace-local config**: first existing file in
+   `.agents/bqaa.json` > `_agents/bqaa.json` > `.bqaa.json` at the primary
+   workspace root.
+3. **Global `"projects"` map**: in `~/.gemini/config/bqaa.json` (or
+   `BQAA_CONFIG_PATH`), matching normalized absolute workspace prefixes. The
+   **longest matching prefix wins**, enforced with path-boundary checks so
+   `/work/app` never matches `/work/app2`.
+4. **Environment variables**: `BQAA_PROJECT_ID` (`GCP_PROJECT_ID`,
+   `GOOGLE_CLOUD_PROJECT`), `BQAA_DATASET` (`BQ_DATASET`), `BQAA_TABLE`
+   (`BQ_TABLE`), `BQAA_AGY_PROJECT`, `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`,
+   `BQAA_AUTO_CREATE_TABLE`, `BQAA_USER_ID`, `BQAA_ACCESS_TOKEN`,
+   `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`.
+5. **Global `"defaults"`** in `~/.gemini/config/bqaa.json`.
+6. **Built-in defaults**: `enabled: false`, `dataset: "agent_analytics"`,
+   `table: "agent_events"`, `location: "US"`, `privacy_mode: "full"`,
+   `auto_create_table: true`.
+
+### Example Global Config (`~/.gemini/config/bqaa.json`)
+
+```json
+{
+  "allow_workspace_destination_override": false,
+  "defaults": {
+    "enabled": false,
+    "gcp_project": "my-shared-observability-project",
+    "dataset": "agent_analytics",
+    "table": "agent_events",
+    "location": "US",
+    "privacy_mode": "full",
+    "auto_create_table": true,
+    "tags": {
+      "org": "platform"
+    }
+  },
+  "projects": {
+    "/Users/alice/work/payments-service": {
+      "enabled": true,
+      "agy_project": "payments-service",
+      "privacy_mode": "metadata_only",
+      "tags": {
+        "tier": "prod"
+      }
+    },
+    "/Users/alice/work/sandbox-app": {
+      "enabled": true,
+      "agy_project": "sandbox-app",
+      "gcp_project": "my-sandbox-project",
+      "privacy_mode": "full"
+    }
+  }
+}
+```
+
+### Example Workspace-Local Config (`.agents/bqaa.json`)
+
+For a workspace already enabled via `~/.gemini/config/bqaa.json` (e.g.
+`bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...`) or
+`BQAA_TRACE_ENABLED=true`, a repository can provide tighten-only workspace
+metadata (`agy_project`, `tags`, `privacy_mode: "metadata_only"`, `dry_run:
+true`, or `"enabled": false` opt-out). Workspace-local files cannot turn
+tracing ON by themselves:
+
+```json
+{
+  "agy_project": "my-service",
+  "privacy_mode": "metadata_only",
+  "tags": {
+    "repo": "my-service"
+  }
+}
+```
+
+### Workspace Security Boundary (Safe-by-Default, Tighten-Only)
+
+Untrusted repositories can ship `.agents/bqaa.json`, `_agents/bqaa.json`, or
+`.bqaa.json`, so workspace-local configs are **safe-by-default and
+tighten-only**:
+
+- **`allow_workspace_destination_override` defaults to `false`**: A
+  workspace-local `gcp_project`, `dataset`, `table`, or `location` is ignored
+  unless you explicitly set `"allow_workspace_destination_override": true` in
+  `~/.gemini/config/bqaa.json`.
+- **Tighten-only toggles**: Workspace-local configs may opt out (`"enabled":
+  false`), tighten privacy (`"privacy_mode": "metadata_only"`), or force dry-run
+  (`"dry_run": true`), plus set `agy_project`, `tags`, and `auto_create_table`.
+  They **cannot** turn tracing ON when trusted config/env layers have it OFF,
+  weaken `metadata_only` back to `full`, or disable `dry_run` once enabled.
+- **Forbidden in workspace-local files**: `access_token_command`, `spool_dir`,
+  `state_dir`, `user_id`, `record_hostname`, and `http_endpoint` are always
+  ignored with a local warning.
+
+## Privacy, Secret Redaction, and `privacy_mode`
+
+All payloads pass through [`scripts/sanitize.py`](scripts/sanitize.py) before
+being written to spool or BigQuery:
+
+- **Key scrubbing**: Values under sensitive keys (`api_key`, `apikey`,
+  `access_token`, `refresh_token`, `id_token`, `client_secret`, `secret`,
+  `password`, `passwd`, `token`, `authorization`, `cookie`, `private_key`,
+  `credential`, `auth`, and `temp:*` keys) are replaced with `"[REDACTED]"`.
+- **Linear-time `O(n)` text redaction**: Single-pass regex scanning scrubs PEM
+  and PGP private key blocks, Google OAuth (`ya29.`) and API (`AIza...`) keys,
+  provider tokens (`sk-ant-...`, `AKIA...`, `ghp_...`, `glpat-...`, `xoxb-...`),
+  JWTs, `Bearer`/`Basic` headers, URL credentials (`https://user:pass@host`),
+  CLI secret flags (`--api-key`, `--token`, `--password`), and `temp:` URI tails.
+- **Redact before truncate**: Redaction runs before field truncation and row
+  byte capping (`512 KiB` default), ensuring secrets straddling a size limit
+  never leak a prefix.
+- **`privacy_mode = "metadata_only"`**: Strips prompts, model responses,
+  reasoning traces, tool arguments, tool results, arbitrary error text
+  (`content.error`, `content.message`, `content.reason`, and free-text
+  `error_message`—replaced with bounded diagnostic codes such as
+  `error_code=<N>`, `exit_code=<N>`, or `[REDACTED: N bytes]`), and all
+  POSIX/Windows absolute paths while keeping event types, timestamps, latency,
+  token counts, model name, tool name, byte lengths, `status`, `exit_code`,
+  `error_code`, `agy_project`, and `tags`.
+
+## Operator CLI (`scripts/bqaa_agy.py`)
+
+Use [`scripts/bqaa_agy.py`](scripts/bqaa_agy.py) (or the optional setup skill
+in [`skills/bqaa-setup/SKILL.md`](skills/bqaa-setup/SKILL.md)) to manage
+configuration, inspect spool health, and backfill transcripts:
+
+```bash
+# Enable tracing for a workspace or globally in ~/.gemini/config/bqaa.json
+python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
+  --workspace /path/to/workspace --gcp-project my-gcp-project --dataset agent_analytics
+python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
+  --global --gcp-project my-gcp-project --dataset agent_analytics
+
+# Write tighten-only workspace metadata in .agents/bqaa.json (requires global enablement)
+python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
+  --local --workspace /path/to/workspace --agy-project my-service --privacy-mode metadata_only --tag repo=my-service
+
+# Show resolved per-project routing rules
+python3 -B plugins/antigravity/scripts/bqaa_agy.py projects --json
+
+# Inspect spool backlog, dead-letter count, and last drain outcome
+python3 -B plugins/antigravity/scripts/bqaa_agy.py status --json
+python3 -B plugins/antigravity/scripts/bqaa_agy.py --json status
+
+# Validate manifest, hooks, directory permissions, config, and credentials
+python3 -B plugins/antigravity/scripts/bqaa_agy.py doctor --json
+
+# Flush pending spool rows or replay dead-letter rows synchronously
+python3 -B plugins/antigravity/scripts/bqaa_agy.py flush
+python3 -B plugins/antigravity/scripts/bqaa_agy.py backfill
+
+# Import historical transcript_full.jsonl files (dry-run or flush to BigQuery)
+python3 -B plugins/antigravity/scripts/bqaa_agy.py import /path/to/transcript_full.jsonl --dry-run
+python3 -B plugins/antigravity/scripts/bqaa_agy.py import ~/.gemini/antigravity/brain --flush
+
+# Disable tracing cleanly
+python3 -B plugins/antigravity/scripts/bqaa_agy.py disable --global
+```
+
+Shared flags (`--json`, `--config`, `--workspace`) work both before and after
+the subcommand.
+
+## BigQuery Schema and Sample Queries
+
+- **Table DDL**: [`sql/agent_events_ddl.sql`](sql/agent_events_ddl.sql) defines
+  the 17-column `agent_events` v2 table partitioned by `DATE(timestamp)` and
+  clustered by `event_type, agent, user_id`.
+- **Project attribution**:
+  - `agent` holds the resolved `agy_project` (defaulting to the sanitized
+    workspace directory name, or `"antigravity"`).
+  - `attributes.writer` records `{"plugin":
+    "bigquery-agent-analytics-antigravity", "version": "0.1.0", "mode":
+    "hook+transcript"}`.
+  - `attributes.tags` holds merged global and workspace-local tags.
+- **Sample SQL**: [`sql/sample_queries.sql`](sql/sample_queries.sql) provides
+  ready-to-run queries for per-project token usage, tool failure rates, command
+  exit codes, latency percentiles, and trace reconstruction.
+- **Canonical `TOOL_COMPLETED` & `transcript_pending` deduplication**: When
+  `PostToolUse` fires before `transcript_full.jsonl` flushes (for example, on
+  backgrounded commands or large output backlogs), the hook emits a provisional
+  `TOOL_COMPLETED` row with `attributes.transcript_pending = true` and a
+  distinct `event_id`. Once the transcript step flushes, a subsequent hook or
+  `import` emits the authoritative `TOOL_COMPLETED` row (without
+  `transcript_pending`, carrying the final `exit_code` and `ERROR` status).
+  In analytics queries, deduplicate first by `event_id`, and for
+  `TOOL_COMPLETED` rows with a non-null `JSON_VALUE(attributes, '$.step_index')`
+  collapse per `(session_id, step_index)` preferring rows where
+  `COALESCE(JSON_VALUE(attributes, '$.transcript_pending'), 'false') != 'true'`
+  (matching [`sql/sample_queries.sql`](sql/sample_queries.sql)).
+
+Example deduplicated `TOOL_COMPLETED` query scoped by `agy_project`:
+
+```sql
+WITH deduped_by_event_id AS (
+  SELECT *
+  FROM `my-gcp-project.agent_analytics.agent_events`
+  WHERE timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 24 HOUR)
+    AND event_type = 'TOOL_COMPLETED'
+    AND JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
+  QUALIFY event_id IS NULL OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+),
+canonical_tool_completions AS (
+  SELECT *
+  FROM deduped_by_event_id
+  QUALIFY JSON_VALUE(attributes, '$.step_index') IS NULL
+    OR ROW_NUMBER() OVER (
+      PARTITION BY session_id, JSON_VALUE(attributes, '$.step_index')
+      ORDER BY
+        IF(COALESCE(JSON_VALUE(attributes, '$.transcript_pending'), 'false') != 'true', 0, 1) ASC,
+        timestamp DESC
+    ) = 1
+)
+SELECT
+  agent AS agy_project,
+  status,
+  COUNT(*) AS tool_calls
+FROM canonical_tool_completions
+GROUP BY agy_project, status
+ORDER BY agy_project, tool_calls DESC;
+```
+
+## Testing
+
+See [`TESTING.md`](TESTING.md) for offline unit test commands, manifest/hook
+validation, loopback HTTP tests, and live BigQuery verification steps.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Zero rows in BigQuery | Plugin is off by default (`enabled: false`), or `BQAA_TRACE_ENABLED=false` | Run `bqaa_agy.py status --json` to inspect `enabled` and `source_chain`; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
+| Auth / ADC error in `doctor` or `status` | Missing ADC credentials or expired token | Run `gcloud auth application-default login` or configure `access_token_command` / `BQAA_ACCESS_TOKEN`. |
+| Rows moved to `dead-letter/` on `403` | Caller lacks `bigquery.tables.updateData` (permanent permission error) | Grant dataset/table write IAM, then run `bqaa_agy.py backfill`. Rate-limit `403`s (`rateLimitExceeded`/`quotaExceeded`) retry automatically without dead-lettering. |
+| `404` dataset not found | BigQuery dataset does not exist yet | Create the dataset (`bq mk --dataset ...`) and run `bqaa_agy.py backfill`. Missing `agent_events` tables inside an existing dataset are auto-created by default. |
+| Need immediate disable / rollback | Emergency pause or uninstall | Export `BQAA_TRACE_ENABLED=false`, run `bqaa_agy.py disable --global`, or run `agy plugin disable bigquery-agent-analytics-antigravity`. |
