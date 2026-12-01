@@ -35,6 +35,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 import config  # noqa: E402
 import hook_entrypoint  # noqa: E402
+import sanitize  # noqa: E402
 import schema  # noqa: E402
 import transcript  # noqa: E402
 
@@ -525,10 +526,11 @@ class TestParityAndTranscript(unittest.TestCase):
         llm0_attrs = json.loads(llm_rows[0]["attributes"])
         llm0_content = json.loads(llm_rows[0]["content"])
         self.assertEqual(llm0_attrs["model"], "gemini-2.5-pro")
-        self.assertEqual(llm0_attrs["usage_metadata"]["prompt_token_count"], 1200)
+        self.assertEqual(llm0_attrs["usage_metadata"]["prompt_token_count"], 1500)
+        self.assertEqual(llm0_attrs["usage_metadata"]["uncached_input_token_count"], 1200)
         self.assertEqual(llm0_attrs["usage_metadata"]["cached_content_token_count"], 300)
         self.assertEqual(llm0_attrs["usage_metadata"]["candidates_token_count"], 150)
-        self.assertEqual(llm0_attrs["usage_metadata"]["total_token_count"], 1350)
+        self.assertEqual(llm0_attrs["usage_metadata"]["total_token_count"], 1650)
         self.assertEqual(llm0_content["content"], "Running pytest now.")
         self.assertEqual(llm0_content["thinking"], "Need to reproduce the failing test.")
 
@@ -1334,6 +1336,757 @@ class TestParityAndTranscript(unittest.TestCase):
       releaser.join(timeout=2)
     self.assertEqual(len(emitted), 1)
     self.assertEqual(emitted[0]["event_type"], "TOOL_COMPLETED")
+
+  def test_live_e2e_xml_unwrap_multistep_turn_generic_tools_and_token_math(self) -> None:
+    tfile = self.root / "live_e2e.jsonl"
+    env = {
+        "HOME": str(self.root / "h_e2e"),
+        "TMPDIR": str(self.root / "t_e2e"),
+        "USER": "dev",
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "gcp-demo",
+        "BQAA_STATE_DIR": str(self.root / "st_e2e"),
+        "BQAA_SPOOL_DIR": str(self.root / "sp_e2e"),
+        "BQAA_NO_SPAWN_DRAINER": "1",
+    }
+    Path(env["HOME"]).mkdir(parents=True)
+    Path(env["TMPDIR"]).mkdir(parents=True)
+    captured: list[dict] = []
+    conv_id = "conv-live-e2e"
+    prompt_plain = "Read sample.txt and run the check command."
+    prompt_wrapped = (
+        f"<USER_REQUEST>\n{prompt_plain}\n</USER_REQUEST>\n"
+        "<ADDITIONAL_METADATA>\n"
+        "The current local time is: 2026-12-01T18:40:00Z\n"
+        "</ADDITIONAL_METADATA>"
+    )
+
+    def _append(step: dict) -> None:
+      with open(tfile, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(step) + "\n")
+
+    # 1. Step 0 (XML-wrapped USER_INPUT) logged synchronously before SessionStart.
+    _append({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-12-01T18:40:00Z",
+        "content": prompt_wrapped,
+    })
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+
+    # 2. First PreInvocation (model call 0 -> invocationNum=0, initialNumSteps=1, plain lastUserInput).
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "lastUserInput": prompt_plain,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+
+    # 3. Planner step 1 with real disjoint uncached + cached token counts and 2 tool calls.
+    _append({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-01T18:40:01Z",
+        "model": "gemini-2.5-pro",
+        "input_tokens": 2503,
+        "cache_read_tokens": 8832,
+        "output_tokens": 344,
+        "content": "Calling read_file and run_command.",
+        "tool_calls": [
+            {"name": "read_file", "args": {"Path": "sample.txt"}},
+            {"name": "run_command", "args": {"CommandLine": "check.sh"}},
+        ],
+    })
+
+    # 4. Tool 1 (step 2, type=GENERIC): PreToolUse -> transcript written -> PostToolUse.
+    hook_entrypoint.handle_hook(
+        "PreToolUse",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "stepIdx": 2,
+            "toolCall": {"name": "read_file", "id": "call-read-2", "args": {"Path": "sample.txt"}},
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    _append({
+        "step_index": 2,
+        "source": "MODEL",
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": "2026-12-01T18:40:02Z",
+        "content": "hello from sample.txt",
+    })
+    hook_entrypoint.handle_hook(
+        "PostToolUse",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "stepIdx": 2,
+            "toolCall": {"name": "read_file", "id": "call-read-2"},
+            "error": "",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+
+    # 5. Tool 2 (step 3, type=GENERIC, late-flushed after PostToolUse):
+    # PreToolUse -> PostToolUse (before transcript flush) -> PostInvocation #0
+    # (must NOT emit duplicate token-less LLM_RESPONSE because step 1 was already tailed!).
+    hook_entrypoint.handle_hook(
+        "PreToolUse",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "stepIdx": 3,
+            "toolCall": {"name": "run_command", "id": "call-cmd-3", "args": {"CommandLine": "check.sh"}},
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "PostToolUse",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "stepIdx": 3,
+            "toolCall": {"name": "run_command", "id": "call-cmd-3"},
+            "error": "",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "modelOutput": "Calling read_file and run_command.",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+
+    # 6. Step 3 flushes to transcript as GENERIC with "Command exited with code 2."
+    # Then same-turn continuation PreInvocation model call #1 (invocationNum=1, initialNumSteps=4).
+    _append({
+        "step_index": 3,
+        "source": "MODEL",
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": "2026-12-01T18:40:03Z",
+        "content": "FAIL: check.sh\nCommand exited with code 2.\n",
+    })
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 1,
+            "initialNumSteps": 4,
+            "lastUserInput": prompt_plain,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+
+    # 7. Intermediate planner response (step 4) -> PostInvocation #1 -> model call #2 (invocationNum=2).
+    _append({
+        "step_index": 4,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-01T18:40:04Z",
+        "model": "gemini-2.5-pro",
+        "input_tokens": 2503,
+        "cache_read_tokens": 8832,
+        "output_tokens": 344,
+        "content": "Analyzing check.sh failure before final summary.",
+    })
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 1,
+            "initialNumSteps": 4,
+            "modelOutput": "Analyzing check.sh failure before final summary.",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 2,
+            "initialNumSteps": 5,
+            "lastUserInput": prompt_plain,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+
+    # 8. Final planner response (step 5) -> PostInvocation #2 -> Stop.
+    _append({
+        "step_index": 5,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-01T18:40:05Z",
+        "model": "gemini-2.5-pro",
+        "input_tokens": 2503,
+        "cache_read_tokens": 8832,
+        "output_tokens": 344,
+        "content": "sample.txt read; check.sh exited with code 2.",
+    })
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 2,
+            "initialNumSteps": 5,
+            "modelOutput": "sample.txt read; check.sh exited with code 2.",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+
+    # Assertions for Turn 1 (3 model calls: invocationNum 0, 1, 2):
+    user_rows = [r for r in captured if r["event_type"] == "USER_MESSAGE_RECEIVED"]
+    self.assertEqual(len(user_rows), 1)
+    self.assertEqual(json.loads(user_rows[0]["content"])["text_summary"], prompt_plain)
+    self.assertNotIn("<USER_REQUEST>", user_rows[0]["content"])
+    self.assertNotIn("<ADDITIONAL_METADATA>", user_rows[0]["content"])
+
+    inv_starts = [r for r in captured if r["event_type"] == "INVOCATION_STARTING"]
+    inv_ends = [r for r in captured if r["event_type"] == "INVOCATION_COMPLETED"]
+    self.assertEqual(len(inv_starts), 1)
+    self.assertEqual(len(inv_ends), 1)
+    self.assertEqual(inv_starts[0]["invocation_id"], f"{conv_id}:inv-1")
+
+    # Unified trace_id across EVERY turn row (including SessionStart's USER_MESSAGE_RECEIVED).
+    turn_rows = [r for r in captured if r["event_type"] != "STATE_DELTA"]
+    trace_ids = {r["trace_id"] for r in turn_rows}
+    self.assertEqual(len(trace_ids), 1)
+    turn1_trace_id = next(iter(trace_ids))
+    self.assertEqual({r["invocation_id"] for r in turn_rows}, {f"{conv_id}:inv-1"})
+
+    # Exactly 3 LLM_RESPONSE rows (zero duplicate token-less hook fallbacks) with corrected math.
+    llm_rows = [r for r in captured if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_rows), 3)
+    for row in llm_rows:
+      um = json.loads(row["attributes"])["usage_metadata"]
+      self.assertEqual(um["prompt_token_count"], 11335)
+      self.assertEqual(um["uncached_input_token_count"], 2503)
+      self.assertEqual(um["cached_content_token_count"], 8832)
+      self.assertEqual(um["candidates_token_count"], 344)
+      self.assertEqual(um["total_token_count"], 11679)
+
+    # Authoritative TOOL_COMPLETED rows (excluding transcript_pending fallback).
+    auth_tools = [
+        r
+        for r in captured
+        if r["event_type"] == "TOOL_COMPLETED"
+        and not json.loads(r["attributes"]).get("transcript_pending")
+    ]
+    self.assertEqual(len(auth_tools), 2)
+    by_step = {json.loads(r["attributes"])["step_index"]: r for r in auth_tools}
+
+    # Step 2: read_file OK with real latency_ms.
+    r_read = by_step[2]
+    self.assertEqual(json.loads(r_read["attributes"])["tool_name"], "read_file")
+    self.assertEqual(r_read["status"], "OK")
+    self.assertIsNotNone(r_read["latency_ms"])
+    self.assertGreaterEqual(json.loads(r_read["latency_ms"])["total_ms"], 0)
+
+    # Step 3: run_command ERROR, exit_code=2, real latency_ms and matching span_id!
+    r_cmd = by_step[3]
+    self.assertEqual(json.loads(r_cmd["attributes"])["tool_name"], "run_command")
+    self.assertEqual(r_cmd["status"], "ERROR")
+    self.assertEqual(json.loads(r_cmd["attributes"])["exit_code"], 2)
+    self.assertIsNotNone(r_cmd["latency_ms"])
+    self.assertGreaterEqual(json.loads(r_cmd["latency_ms"])["total_ms"], 0)
+    cmd_starts = [
+        r
+        for r in captured
+        if r["event_type"] == "TOOL_STARTING"
+        and json.loads(r["attributes"]).get("step_index") == 3
+    ]
+    self.assertEqual(len(cmd_starts), 1)
+    self.assertEqual(r_cmd["span_id"], cmd_starts[0]["span_id"])
+
+    # Offline import parity: resolves GENERIC tool names via FIFO PLANNER_RESPONSE.tool_calls.
+    raw_steps, _, _ = transcript.iter_transcript_steps(tfile, offset=0, max_bytes=0)
+    cfg = config.ResolvedConfig(
+        enabled=True, agy_project="demo", gcp_project="gcp-demo", dataset="ds"
+    )
+    imported = transcript.steps_to_rows(raw_steps, cfg, conv_id, writer_mode="import")
+    imp_tools = {
+        json.loads(r["attributes"])["step_index"]: r
+        for r in imported
+        if r["event_type"] == "TOOL_COMPLETED"
+    }
+    self.assertEqual(json.loads(imp_tools[2]["attributes"])["tool_name"], "read_file")
+    self.assertEqual(json.loads(imp_tools[3]["attributes"])["tool_name"], "run_command")
+    self.assertEqual(imp_tools[3]["status"], "ERROR")
+    self.assertEqual(json.loads(imp_tools[3]["attributes"])["exit_code"], 2)
+
+    # Turn 2 after Stop: Turn 2 USER_INPUT already in transcript BEFORE SessionStart,
+    # followed by PreInvocation invocationNum=0 and invocationNum=1.
+    turn2_captured: list[dict] = []
+    _append({
+        "step_index": 6,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-12-01T18:41:00Z",
+        "content": prompt_wrapped,
+    })
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: turn2_captured.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 0,
+            "initialNumSteps": 7,
+            "lastUserInput": prompt_plain,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: turn2_captured.extend(r),
+    )
+    _append({
+        "step_index": 7,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-01T18:41:01Z",
+        "model": "gemini-2.5-pro",
+        "input_tokens": 1000,
+        "output_tokens": 50,
+        "content": "Turn 2 step 1.",
+    })
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 0,
+            "initialNumSteps": 7,
+            "modelOutput": "Turn 2 step 1.",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: turn2_captured.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 1,
+            "initialNumSteps": 8,
+            "lastUserInput": prompt_plain,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: turn2_captured.extend(r),
+    )
+    _append({
+        "step_index": 8,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-01T18:41:02Z",
+        "model": "gemini-2.5-pro",
+        "input_tokens": 1100,
+        "output_tokens": 60,
+        "content": "Turn 2 final.",
+    })
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 1,
+            "initialNumSteps": 8,
+            "modelOutput": "Turn 2 final.",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: turn2_captured.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "executionNum": 2,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: turn2_captured.extend(r),
+    )
+
+    t2_users = [r for r in turn2_captured if r["event_type"] == "USER_MESSAGE_RECEIVED"]
+    t2_starts = [r for r in turn2_captured if r["event_type"] == "INVOCATION_STARTING"]
+    t2_ends = [r for r in turn2_captured if r["event_type"] == "INVOCATION_COMPLETED"]
+    self.assertEqual(len(t2_users), 1)
+    self.assertEqual(len(t2_starts), 1)
+    self.assertEqual(len(t2_ends), 1)
+    t2_non_state = [r for r in turn2_captured if r["event_type"] != "STATE_DELTA"]
+    t2_trace_ids = {r["trace_id"] for r in t2_non_state}
+    self.assertEqual(len(t2_trace_ids), 1)
+    turn2_trace_id = next(iter(t2_trace_ids))
+    self.assertNotEqual(turn2_trace_id, turn1_trace_id)
+    self.assertEqual(t2_users[0]["trace_id"], turn2_trace_id)
+    self.assertEqual(t2_users[0]["invocation_id"], f"{conv_id}:inv-2")
+    self.assertEqual(t2_starts[0]["trace_id"], turn2_trace_id)
+    self.assertEqual(t2_starts[0]["invocation_id"], f"{conv_id}:inv-2")
+    self.assertEqual({r["invocation_id"] for r in t2_non_state}, {f"{conv_id}:inv-2"})
+
+  def test_extract_tool_exit_code_command_only_and_header_anchored(self) -> None:
+    cfg = config.ResolvedConfig(
+        enabled=True, agy_project="demo", gcp_project="gcp-demo", dataset="ds"
+    )
+    # 1. read_file / view_file containing "Command exited with code 2." stays OK, exit_code=None.
+    for tool_name in ("read_file", "view_file"):
+      with self.subTest(tool=tool_name):
+        rows = transcript.steps_to_rows(
+            [
+                {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "reading",
+                    "tool_calls": [{"name": tool_name, "args": {"Path": "log.txt"}}],
+                },
+                {
+                    "step_index": 1,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "Command exited with code 2.\n",
+                },
+            ],
+            cfg,
+            f"conv-ro-{tool_name}",
+        )
+        tc = [r for r in rows if r["event_type"] == "TOOL_COMPLETED"]
+        self.assertEqual(len(tc), 1)
+        self.assertEqual(tc[0]["status"], "OK")
+        self.assertNotIn("exit_code", json.loads(tc[0]["content"]))
+        self.assertNotIn("exit_code", json.loads(tc[0]["attributes"]))
+
+    # Also verify PostToolUse hook path ignores file content for view_file.
+    tfile = self.root / "view_exit.jsonl"
+    tfile.write_text(
+        json.dumps({
+            "step_index": 1,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Command exited with code 2.\n",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    env = {
+        "HOME": str(self.root / "h_vf"),
+        "TMPDIR": str(self.root / "t_vf"),
+        "USER": "dev",
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "gcp-demo",
+        "BQAA_STATE_DIR": str(self.root / "st_vf"),
+        "BQAA_SPOOL_DIR": str(self.root / "sp_vf"),
+        "BQAA_NO_SPAWN_DRAINER": "1",
+    }
+    Path(env["HOME"]).mkdir(parents=True)
+    Path(env["TMPDIR"]).mkdir(parents=True)
+    _, vf_rows = hook_entrypoint.handle_hook(
+        "PostToolUse",
+        {
+            "conversationId": "conv-vf-hook",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "stepIdx": 1,
+            "toolCall": {"name": "view_file", "id": "tc-vf"},
+            "error": "",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: [],
+    )
+    self.assertEqual(len(vf_rows), 1)
+    self.assertEqual(vf_rows[0]["status"], "OK")
+    self.assertNotIn("exit_code", json.loads(vf_rows[0]["attributes"]))
+
+    # 2. run_command exiting 0 whose stdout contains "Command exited with code 2." stays OK, exit_code=0.
+    ok_rows = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "running",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "cat out"}}],
+            },
+            {
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Command exited with code 0.\n\nCommand output:\nCommand exited with code 2.",
+            },
+        ],
+        cfg,
+        "conv-cmd-0",
+    )
+    ok_tc = [r for r in ok_rows if r["event_type"] == "TOOL_COMPLETED"][0]
+    self.assertEqual(ok_tc["status"], "OK")
+    self.assertEqual(json.loads(ok_tc["content"])["exit_code"], 0)
+    self.assertEqual(json.loads(ok_tc["attributes"])["exit_code"], 0)
+
+    # 3. run_command with Created At / Completed At headers and exit code 2 becomes ERROR, exit_code=2.
+    err_rows = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "running",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "false"}}],
+            },
+            {
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": (
+                    "Created At: 2026-12-01T18:00:00Z\n"
+                    "Completed At: 2026-12-01T18:00:01Z\n"
+                    "Command exited with code 2.\n\n"
+                    "No output from the command."
+                ),
+            },
+        ],
+        cfg,
+        "conv-cmd-2",
+    )
+    err_tc = [r for r in err_rows if r["event_type"] == "TOOL_COMPLETED"][0]
+    self.assertEqual(err_tc["status"], "ERROR")
+    self.assertEqual(json.loads(err_tc["content"])["exit_code"], 2)
+    self.assertEqual(json.loads(err_tc["attributes"])["exit_code"], 2)
+
+  def test_extract_user_request_text_literal_close_tag_and_linear_time(self) -> None:
+    inner = "Explain why </USER_REQUEST> inside a prompt should not truncate."
+    wrapped = (
+        f"<USER_REQUEST>\n{inner}\n</USER_REQUEST>\n"
+        "<ADDITIONAL_METADATA>\n"
+        "The current local time is: 2026-12-01T19:00:00Z\n"
+        "</ADDITIONAL_METADATA>"
+    )
+    self.assertEqual(transcript.extract_user_request_text(wrapped), inner)
+
+    # Hook + transcript dedup still emits exactly 1 USER_MESSAGE_RECEIVED.
+    tfile = self.root / "literal_tag.jsonl"
+    tfile.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": wrapped,
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    env = {
+        "HOME": str(self.root / "h_lit"),
+        "TMPDIR": str(self.root / "t_lit"),
+        "USER": "dev",
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "gcp-demo",
+        "BQAA_STATE_DIR": str(self.root / "st_lit"),
+        "BQAA_SPOOL_DIR": str(self.root / "sp_lit"),
+        "BQAA_NO_SPAWN_DRAINER": "1",
+    }
+    Path(env["HOME"]).mkdir(parents=True)
+    Path(env["TMPDIR"]).mkdir(parents=True)
+    captured: list[dict] = []
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": "conv-lit",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": "conv-lit",
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 0,
+            "lastUserInput": inner,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    urows = [r for r in captured if r["event_type"] == "USER_MESSAGE_RECEIVED"]
+    self.assertEqual(len(urows), 1)
+    self.assertEqual(json.loads(urows[0]["content"])["text_summary"], inner)
+
+    # 40 KB unclosed <USER_REQUEST> must complete in < 50 ms (linear O(n), no regex backtracking).
+    unclosed = "<USER_REQUEST>\n" + ("A" * 40_960)
+    t0 = time.perf_counter()
+    res = transcript.extract_user_request_text(unclosed)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    self.assertEqual(res, unclosed)
+    self.assertLess(elapsed_ms, 50.0, f"extract_user_request_text took {elapsed_ms:.2f}ms")
+
+  def test_cancelled_planner_tool_calls_do_not_shift_subsequent_generic_tools(self) -> None:
+    cfg = config.ResolvedConfig(
+        enabled=True, agy_project="demo", gcp_project="gcp-demo", dataset="ds"
+    )
+    steps = [
+        {
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Cancelled tool attempt.",
+            "tool_calls": [
+                {"name": "edit_file", "args": {"Path": "a.py"}},
+                {"name": "run_command", "args": {"CommandLine": "rm -rf /tmp/x"}},
+            ],
+        },
+        # Neither tool executed (cancelled); next PLANNER_RESPONSE calls read_file.
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Reading b.py instead.",
+            "tool_calls": [
+                {"name": "read_file", "args": {"Path": "b.py"}},
+            ],
+        },
+        {
+            "step_index": 2,
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": "Command exited with code 2.\n",
+        },
+    ]
+    rows = transcript.steps_to_rows(steps, cfg, "conv-cancel-queue")
+    tc = [r for r in rows if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tc), 1)
+    self.assertEqual(json.loads(tc[0]["attributes"])["tool_name"], "read_file")
+    self.assertEqual(tc[0]["status"], "OK")
+
+    # USER_INPUT also clears stale queue across turns.
+    queue = ["stale_tool"]
+    transcript.steps_to_rows(
+        [
+            {"step_index": 3, "type": "USER_INPUT", "status": "DONE", "content": "next"},
+        ],
+        cfg,
+        "conv-cancel-queue",
+        pending_planner_tool_names=queue,
+    )
+    self.assertEqual(queue, [])
+
+  def test_cache_write_tokens_recorded_and_preserved_by_sanitizer(self) -> None:
+    cfg = config.ResolvedConfig(
+        enabled=True, agy_project="demo", gcp_project="gcp-demo", dataset="ds"
+    )
+    rows = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "claude-sonnet-4-5",
+                "input_tokens": 100,
+                "cache_read_tokens": 200,
+                "cache_write_tokens": 500,
+                "output_tokens": 50,
+                "content": "hello",
+            }
+        ],
+        cfg,
+        "conv-cache-write",
+    )
+    self.assertEqual(len(rows), 1)
+    attrs = json.loads(rows[0]["attributes"])
+    um = attrs["usage_metadata"]
+    self.assertEqual(um["prompt_token_count"], 300)
+    self.assertEqual(um["uncached_input_token_count"], 100)
+    self.assertEqual(um["cached_content_token_count"], 200)
+    self.assertEqual(um["cache_creation_input_token_count"], 500)
+    self.assertEqual(um["candidates_token_count"], 50)
+    self.assertEqual(um["total_token_count"], 850)
+
+    # Verify sanitize.sanitize_value preserves cache_creation_input_token_count without redaction.
+    sanitized = sanitize.sanitize_value({"usage_metadata": um})
+    self.assertEqual(sanitized["usage_metadata"]["cache_creation_input_token_count"], 500)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 from typing import Any, Mapping
 
@@ -29,6 +30,15 @@ _pkg = __package__ or ""
 schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
 
 _MAX_SINGLE_LINE_BYTES = 4 * 1024 * 1024
+_CMD_EXIT_LINE_RE = re.compile(r"^Command exited with code (\d+)\.\s*$")
+_CMD_TIMESTAMP_HDR_RE = re.compile(r"^(?:Created|Completed)\s+At:\s+")
+_COMMAND_TOOL_NAMES = frozenset({
+    "run_command",
+    "bash",
+    "shell",
+    "execute_command",
+    "command_status",
+})
 _EXPLICIT_TOOL_DENIAL_PHRASES = (
     "rejected by hook",
     "blocked by hook",
@@ -169,9 +179,61 @@ def iter_transcript_steps(
   return steps, new_offset, inode
 
 
+def extract_user_request_text(raw: str) -> str:
+  """Unwraps <USER_REQUEST>...</USER_REQUEST> and strips metadata wrappers."""
+  if not raw:
+    return ""
+  s = raw.strip()
+  if s.endswith("</ADDITIONAL_METADATA>"):
+    meta_idx = s.rfind("<ADDITIONAL_METADATA>")
+    if meta_idx >= 0:
+      s = s[:meta_idx].rstrip()
+  if s.startswith("<USER_REQUEST>"):
+    close_idx = s.rfind("</USER_REQUEST>")
+    if close_idx >= len("<USER_REQUEST>"):
+      s = s[len("<USER_REQUEST>") : close_idx].strip()
+  return s
+
+
+def extract_tool_exit_code(
+    step: Mapping[str, Any], *, tool_name: str = ""
+) -> int | None:
+  """Extracts exit_code from explicit step field or command tool header."""
+  raw_code = step.get("exit_code")
+  if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+    return raw_code
+  stype = str(step.get("type") or "").strip().upper()
+  tname = tool_name.strip().lower()
+  if stype != "RUN_COMMAND" and tname not in _COMMAND_TOOL_NAMES:
+    return None
+  content = step.get("content")
+  if not isinstance(content, str) or not content:
+    return None
+  lines = content.splitlines()
+  idx = 0
+  while idx < len(lines):
+    stripped = lines[idx].strip()
+    if not stripped or _CMD_TIMESTAMP_HDR_RE.match(stripped):
+      idx += 1
+      continue
+    break
+  non_empty = [ln.strip() for ln in lines[idx:] if ln.strip()]
+  if not non_empty:
+    return None
+  m_first = _CMD_EXIT_LINE_RE.match(non_empty[0])
+  if m_first is not None:
+    return int(m_first.group(1))
+  if "Command output:" not in content:
+    m_last = _CMD_EXIT_LINE_RE.match(non_empty[-1])
+    if m_last is not None:
+      return int(m_last.group(1))
+  return None
+
+
 def user_input_hash(text: str) -> str:
   """Returns a stable short hash for deduplicating user input messages."""
-  return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:24]
+  normalized = extract_user_request_text(text)
+  return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
 
 
 def _step_key(step: Mapping[str, Any]) -> int | str:
@@ -244,10 +306,13 @@ def steps_to_rows(
     trace_id: str | None = None,
     parent_span_id: str | None = None,
     emitted_steps: set[int] | None = None,
+    emitted_planner_steps: set[int] | None = None,
     emitted_user_input_hashes: set[str] | None = None,
     pending_user_input_hashes: list[str] | None = None,
     turn_emitted_user_hashes: set[str] | None = None,
     transcript_emitted_user_hashes: list[str] | None = None,
+    step_tool_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    pending_planner_tool_names: list[str] | None = None,
     hook_context: Mapping[str, Any] | None = None,
     writer_mode: str = "hook+transcript",
 ) -> list[dict[str, Any]]:
@@ -258,6 +323,11 @@ def steps_to_rows(
       str(hook_context.get("modelName") or "")
       if isinstance(hook_context, Mapping)
       else ""
+  )
+  planner_tool_queue: list[str] = (
+      pending_planner_tool_names
+      if pending_planner_tool_names is not None
+      else []
   )
 
   # Offline import derives stable per-turn trace/invocation IDs when none supplied.
@@ -296,8 +366,9 @@ def steps_to_rows(
     )
 
     if stype == "USER_INPUT":
+      planner_tool_queue.clear()
       t_id, inv_id, p_span = _ensure_turn_ids(bump=True)
-      text = str(step.get("content") or "")
+      text = extract_user_request_text(str(step.get("content") or ""))
       uhash = user_input_hash(text) if text else ""
       if uhash and pending_user_input_hashes is not None:
         if uhash in pending_user_input_hashes:
@@ -357,18 +428,33 @@ def steps_to_rows(
 
       in_tok = step.get("input_tokens")
       cache_tok = step.get("cache_read_tokens")
+      cache_write_tok = step.get("cache_write_tokens")
       out_tok = step.get("output_tokens")
       usage_metadata: dict[str, int] = {}
-      if any(v is not None for v in (in_tok, cache_tok, out_tok)):
+      if any(
+          v is not None for v in (in_tok, cache_tok, cache_write_tok, out_tok)
+      ):
         in_i = _safe_int(in_tok, 0)
         cache_i = _safe_int(cache_tok, 0)
         out_i = _safe_int(out_tok, 0)
+        has_cache_write = (
+            isinstance(cache_write_tok, int)
+            and not isinstance(cache_write_tok, bool)
+            and cache_write_tok >= 0
+        )
+        cache_write_i = cache_write_tok if has_cache_write else 0
+        # In Antigravity transcripts, input_tokens is uncached input and
+        # cache_read_tokens is disjoint cached input.
+        prompt_i = in_i + cache_i
         usage_metadata = {
-            "prompt_token_count": in_i,
+            "prompt_token_count": prompt_i,
+            "uncached_input_token_count": in_i,
             "cached_content_token_count": cache_i,
             "candidates_token_count": out_i,
-            "total_token_count": in_i + out_i,
+            "total_token_count": prompt_i + cache_write_i + out_i,
         }
+        if has_cache_write:
+          usage_metadata["cache_creation_input_token_count"] = cache_write_i
 
       raw_content = str(step.get("content") or "")
       raw_thinking = str(step.get("thinking") or "")
@@ -381,8 +467,14 @@ def steps_to_rows(
         content_obj["thinking_bytes"] = len(
             raw_thinking.encode("utf-8", errors="replace")
         )
-      if step.get("tool_calls"):
-        content_obj["tool_calls"] = step["tool_calls"]
+      planner_tcalls = step.get("tool_calls")
+      if planner_tcalls:
+        content_obj["tool_calls"] = planner_tcalls
+        if isinstance(planner_tcalls, list):
+          planner_tool_queue.clear()
+          for tc in planner_tcalls:
+            if isinstance(tc, Mapping) and tc.get("name"):
+              planner_tool_queue.append(str(tc["name"]))
       if step.get("truncated_fields"):
         content_obj["truncated_fields"] = step["truncated_fields"]
 
@@ -426,6 +518,8 @@ def steps_to_rows(
       )
       if has_int_idx and emitted_steps is not None:
         emitted_steps.add(step_idx)
+      if has_int_idx and emitted_planner_steps is not None:
+        emitted_planner_steps.add(step_idx)
       return row
 
     if stype == "ERROR_MESSAGE":
@@ -473,11 +567,39 @@ def steps_to_rows(
 
     if step_is_tool_step(step):
       t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
+      meta_raw = (
+          step_tool_meta.get(str(step_idx))
+          if has_int_idx and isinstance(step_tool_meta, Mapping)
+          else None
+      )
+      meta = meta_raw if isinstance(meta_raw, Mapping) else None
+
       tool_name = stype.lower()
       tool_calls = step.get("tool_calls")
-      if isinstance(tool_calls, list) and tool_calls and isinstance(tool_calls[0], Mapping):
-        tool_name = str(tool_calls[0].get("name") or tool_name)
-      exit_code = step.get("exit_code")
+      explicit_name = ""
+      if (
+          isinstance(tool_calls, list)
+          and tool_calls
+          and isinstance(tool_calls[0], Mapping)
+      ):
+        explicit_name = str(tool_calls[0].get("name") or "")
+
+      if explicit_name:
+        tool_name = explicit_name
+        if planner_tool_queue and planner_tool_queue[0] == explicit_name:
+          planner_tool_queue.pop(0)
+      elif stype == "GENERIC":
+        if meta and meta.get("tool_name"):
+          tool_name = str(meta["tool_name"])
+          if planner_tool_queue and planner_tool_queue[0] == tool_name:
+            planner_tool_queue.pop(0)
+        elif planner_tool_queue:
+          tool_name = planner_tool_queue.pop(0)
+      else:
+        if planner_tool_queue and planner_tool_queue[0] == tool_name:
+          planner_tool_queue.pop(0)
+
+      exit_code = extract_tool_exit_code(step, tool_name=tool_name)
       err_str = str(step.get("error") or "")
       is_err = (
           sstatus in ("ERROR", "INVALID")
@@ -487,11 +609,28 @@ def steps_to_rows(
       if not err_str and exit_code is not None and exit_code != 0:
         err_str = f"Command exited with code {exit_code}"
       raw_result = str(step.get("content") or "")
+      row_span_id = span_id
+      row_latency_ms: dict[str, int] | None = None
+      row_tool_call_id = ""
+      if meta:
+        if meta.get("span_id"):
+          row_span_id = str(meta["span_id"])
+        if isinstance(meta.get("latency_ms"), Mapping):
+          row_latency_ms = {
+              str(k): int(v)
+              for k, v in meta["latency_ms"].items()
+              if isinstance(v, int) and not isinstance(v, bool)
+          } or None
+        if meta.get("tool_call_id"):
+          row_tool_call_id = str(meta["tool_call_id"])
+
       content_obj = {
           "tool": tool_name,
           "result": raw_result,
           "result_bytes": len(raw_result.encode("utf-8", errors="replace")),
       }
+      if row_tool_call_id:
+        content_obj["tool_call_id"] = row_tool_call_id
       if exit_code is not None:
         content_obj["exit_code"] = exit_code
 
@@ -501,6 +640,8 @@ def steps_to_rows(
           "source": step.get("source") or "MODEL",
           **extra_1p,
       }
+      if row_tool_call_id:
+        attrs["tool_call_id"] = row_tool_call_id
       if has_int_idx:
         attrs["step_index"] = step_idx
       if exit_code is not None:
@@ -515,10 +656,11 @@ def steps_to_rows(
           session_id=conversation_id,
           invocation_id=inv_id,
           trace_id=t_id,
-          span_id=span_id,
+          span_id=row_span_id,
           parent_span_id=p_span,
           content=content_obj,
           attributes=attrs,
+          latency_ms=row_latency_ms,
           status="ERROR" if is_err else "OK",
           error_message=err_str or None,
           event_id=schema_mod.deterministic_event_id(
