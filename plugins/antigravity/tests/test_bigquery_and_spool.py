@@ -753,6 +753,40 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(self.server.requests[0]["auth"], "Bearer tok-from-workspace-cmd")
 
 
+class RedactDiagnosticTests(unittest.TestCase):
+    def test_redact_diagnostic_runs_sanitize_and_fallback_patterns(self) -> None:
+        raw_oauth = "ya29" + ".secret_token_987654321"
+        nul_split_oauth = "ya29" + "\x00.nul_split_secret_987654"
+        password_val = "supersecretvalue"
+        token_val = "abcd1234567890"
+
+        payload = (
+            f"\x1b[31merr:\x1b[0m {raw_oauth} "
+            f"split={nul_split_oauth} "
+            f"password: {password_val} "
+            f"token: {token_val}"
+        )
+        redacted = bigquery_rest.redact_diagnostic(payload, max_chars=500)
+
+        self.assertNotIn("secret_token_987654321", redacted)
+        self.assertNotIn("nul_split_secret_987654", redacted)
+        self.assertNotIn(password_val, redacted)
+        self.assertNotIn(token_val, redacted)
+        self.assertNotIn("\x1b", redacted)
+        self.assertNotIn("\x00", redacted)
+        self.assertIn("[REDACTED", redacted)
+        self.assertIn("password=[REDACTED]", redacted)
+        self.assertIn("token=[REDACTED]", redacted)
+
+        # Also verify truncation applies after redaction and enforces max_chars.
+        long_payload = ("ok " * 30) + f"password: {password_val} token: {token_val} " + ("tail " * 20)
+        truncated = bigquery_rest.redact_diagnostic(long_payload, max_chars=120)
+        self.assertLessEqual(len(truncated), 120)
+        self.assertTrue(truncated.endswith("..."))
+        self.assertNotIn(password_val, truncated)
+        self.assertNotIn(token_val, truncated)
+
+
 class SpoolSecurityAndLockTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

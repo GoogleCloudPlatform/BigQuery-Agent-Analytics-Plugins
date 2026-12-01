@@ -231,18 +231,28 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
     cleaned = str(text)
     sanitize_mod = _import_sibling("sanitize")
     if sanitize_mod is not None:
-        redact_fn = getattr(sanitize_mod, "redact_text", None) or getattr(
-            sanitize_mod, "redact_diagnostic", None
-        )
-        if callable(redact_fn):
+        diag_fn = getattr(sanitize_mod, "redact_diagnostic", None)
+        used_diag = False
+        if callable(diag_fn):
             try:
-                res = redact_fn(cleaned)
-                if isinstance(res, tuple):
-                    cleaned = str(res[0])
-                elif isinstance(res, str):
+                diag_limit = max(max_chars * 2, 4096) if max_chars > 0 else 0
+                res = diag_fn(cleaned, max_chars=diag_limit)
+                if isinstance(res, str):
                     cleaned = res
+                    used_diag = True
             except Exception:
                 pass
+        if not used_diag:
+            text_fn = getattr(sanitize_mod, "redact_text", None)
+            if callable(text_fn):
+                try:
+                    res = text_fn(cleaned)
+                    if isinstance(res, tuple):
+                        cleaned = str(res[0])
+                    elif isinstance(res, str):
+                        cleaned = res
+                except Exception:
+                    pass
     for idx, pat in enumerate(_DIAG_SECRET_PATTERNS):
         if idx == 0:
             cleaned = pat.sub(r"\1 [REDACTED]", cleaned)
@@ -254,7 +264,13 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
             cleaned = pat.sub("[REDACTED]", cleaned)
     cleaned = " ".join(cleaned.split())
     if max_chars > 0 and len(cleaned) > max_chars:
-        return cleaned[: max(0, max_chars - 3)] + "..."
+        cut = max(0, max_chars - 3)
+        open_bracket = cleaned.rfind("[REDACTED", 0, cut)
+        if open_bracket != -1:
+            close_bracket = cleaned.find("]", open_bracket)
+            if close_bracket == -1 or close_bracket >= cut:
+                cut = open_bracket
+        return cleaned[:cut] + "..."
     return cleaned
 
 
