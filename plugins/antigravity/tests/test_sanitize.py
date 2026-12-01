@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shlex
 import sys
 import time
 import unittest
@@ -207,6 +208,29 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         10.0,
         f"Non-linear scaling: t5k={t_5k:.4f}s t20k={t_20k:.4f}s",
     )
+
+    # Sensitive-header values run to the end of the line (or to the closing
+    # quote of an enclosing string), so header-heavy inputs must stay linear.
+    header_payloads = {
+        "quoted_cookie_headers": lambda n: '"Cookie: a=1; b=2" ' * n,
+        "one_long_cookie_list": lambda n: "Cookie: " + "a=1;" * (n * 4),
+        "escaped_quotes": lambda n: '"Authorization: ' + '\\"x' * (n * 2) + '"',
+        "names_without_colon": lambda n: "Cookie " * (n * 2),
+        "set_cookie_attrs": lambda n: "Set-Cookie: a=1" + "; Path=/" * (n * 2),
+        "header_per_line": lambda n: "Cookie: a=1\n" * n,
+        "header_per_cr_only_line": lambda n: "Cookie: a=1\r" * n,
+        "escaped_newlines": lambda n: "\\r\\nCookie: a=1; b=2" * n,
+    }
+    for label, build in header_payloads.items():
+      with self.subTest(header_payload=label):
+        t_small = run_timed(build(2_000))
+        t_large = run_timed(build(8_000))
+        self.assertLess(t_large, 0.5, f"{label}: large input took {t_large:.3f}s")
+        self.assertLess(
+            t_large / max(t_small, 0.001),
+            10.0,
+            f"{label}: non-linear scaling small={t_small:.4f}s large={t_large:.4f}s",
+        )
 
     # Deeply nested JSON must stay bounded without RecursionError.
     deep: dict = {"leaf": "ok"}
@@ -500,6 +524,202 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     for ch in cleaned:
       self.assertGreaterEqual(ord(ch), 0x20)
       self.assertNotEqual(ord(ch), 0x7F)
+
+  def test_cookie_header_redacts_every_pair_value(self) -> None:
+    sess = "FAKE_SESS_" + "999999"
+    sid = "FAKE_SID_" + "888888"
+    probes = [
+        (
+            "multi_pair",
+            f"Cookie: theme=dark; JSESSIONID={sess}; __Host-sid={sid}",
+            ["theme=dark", sess, sid],
+            ["Cookie: theme=[REDACTED]; JSESSIONID=[REDACTED]; __Host-sid=[REDACTED]"],
+        ),
+        (
+            "quoted_pair_value",
+            f'Cookie: prefs="FAKE PREF 1"; JSESSIONID={sess}',
+            ["FAKE PREF 1", sess],
+            ["prefs=[REDACTED]; JSESSIONID=[REDACTED]"],
+        ),
+        (
+            "nameless_and_comma_separated",
+            f"Cookie: {sid}; a=1, JSESSIONID={sess}",
+            [sid, sess],
+            ["Cookie: [REDACTED]; a=[REDACTED]"],
+        ),
+        (
+            "curl_double_quoted",
+            f'curl -H "Cookie: theme=dark; JSESSIONID={sess}" https://example.com/a',
+            ["theme=dark", sess],
+            ['JSESSIONID=[REDACTED]" https://example.com/a'],
+        ),
+        (
+            "curl_single_quoted",
+            f"curl -H 'cookie: a=1; __Host-sid={sid}' -v",
+            [sid],
+            ["cookie: a=[REDACTED]; __Host-sid=[REDACTED]' -v"],
+        ),
+        (
+            "shell_quoted_apostrophe",
+            "curl -H " + shlex.quote(f"Cookie: pref=FAKE'PREF; JSESSIONID={sess}") + " -v",
+            ["PREF", sess],
+            ["Cookie: pref=[REDACTED]; JSESSIONID=[REDACTED]' -v"],
+        ),
+        (
+            "shell_quoted_backslash_apostrophe",
+            "curl -H " + shlex.quote(f"Cookie: a=x\\'PREF; JSESSIONID={sess}") + " -v",
+            ["PREF", sess],
+            ["JSESSIONID=[REDACTED]' -v"],
+        ),
+        (
+            "json_string_value",
+            json.dumps({
+                "request_headers": f"Cookie: a=1; JSESSIONID={sess}",
+                "status": 200,
+            }),
+            [sess],
+            ['JSESSIONID=[REDACTED]", "status": 200}'],
+        ),
+        (
+            "json_escaped_quotes",
+            json.dumps({"h": f'Cookie: a="x"; JSESSIONID={sess}', "n": 1}),
+            [sess],
+            ['JSESSIONID=[REDACTED]", "n": 1}'],
+        ),
+        (
+            "crlf_terminated",
+            f"Cookie: a=1;JSESSIONID={sess}\r\nHost: example.com",
+            [sess],
+            ["a=[REDACTED];JSESSIONID=[REDACTED]\r\nHost: example.com"],
+        ),
+        (
+            "escaped_crlf_dump",
+            f"b'GET / HTTP/1.1\\r\\nCookie: a=1; JSESSIONID={sess}\\r\\nHost: x'",
+            [sess],
+            ["JSESSIONID=[REDACTED]\\r\\nHost: x'"],
+        ),
+    ]
+    for label, raw, forbidden, expected in probes:
+      with self.subTest(probe=label):
+        stats = sanitize.SanitizeStats()
+        out = sanitize.redact_text(raw, stats=stats)
+        for value in forbidden:
+          self.assertNotIn(value, out)
+        for fragment in expected:
+          self.assertIn(fragment, out)
+        self.assertGreater(stats.redactions, 0)
+        # Redaction is idempotent and does not count already-redacted values.
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_set_cookie_redacts_values_and_keeps_attributes_readable(self) -> None:
+    sid = "FAKE_SID_" + "777777"
+    other = "FAKE_B_" + "666666"
+    probes = [
+        (
+            "folded_second_cookie",
+            f"Set-Cookie: a={sid}; Path=/, b={other}; Path=/; HttpOnly",
+            [sid, other],
+            ["Set-Cookie: a=[REDACTED]; Path=[REDACTED]; Path=/; HttpOnly"],
+        ),
+        (
+            "unknown_attribute_value",
+            f"Set-Cookie: a=1; Path=/; session_hint={other}; Secure",
+            ["a=1", other],
+            ["Set-Cookie: a=[REDACTED]; Path=/; session_hint=[REDACTED]; Secure"],
+        ),
+        (
+            "standard_attributes",
+            (
+                f"Set-Cookie: SID={sid}; Path=/; Domain=example.com; "
+                "Expires=Wed, 21 Oct 2026 07:28:00 GMT; Max-Age=3600; Secure; "
+                "HttpOnly; SameSite=Lax; Partitioned"
+            ),
+            [sid],
+            [
+                "Set-Cookie: SID=[REDACTED]; Path=/; Domain=example.com; "
+                "Expires=Wed, 21 Oct 2026 07:28:00 GMT; Max-Age=3600; Secure; "
+                "HttpOnly; SameSite=Lax; Partitioned"
+            ],
+        ),
+    ]
+    for label, raw, forbidden, expected in probes:
+      with self.subTest(probe=label):
+        out = sanitize.redact_text(raw)
+        for value in forbidden:
+          self.assertNotIn(value, out)
+        for fragment in expected:
+          self.assertIn(fragment, out)
+
+  def test_authorization_header_redacts_value_after_inner_redaction(self) -> None:
+    signature = "fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024"
+    digest_response = "6629fae49393a05397450978507c4ef1"
+    oauth_sig = "FAKE_OAUTH_" + "SIG_5550001"
+    probes = [
+        (
+            "aws_sigv4",
+            "Authorization: AWS4-HMAC-SHA256 Credential=" + "AKIA"
+            + "IOSFODNN7EXAMPLE/20261201/us-east-1/s3/aws4_request, "
+            f"SignedHeaders=host, Signature={signature}",
+            [signature, "IOSFODNN7EXAMPLE", "SignedHeaders"],
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "digest_quoted_params",
+            'Authorization: Digest username="alice", realm="api", '
+            f'nonce="dcd98b7102dd2f0e", uri="/x", response="{digest_response}"',
+            [digest_response, "alice"],
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "oauth1_quoted_params",
+            'Proxy-Authorization: OAuth oauth_consumer_key="ck", '
+            f'oauth_signature="{oauth_sig}"',
+            [oauth_sig],
+            "Proxy-Authorization: [REDACTED]",
+        ),
+        (
+            "escaped_quotes_in_shell_arg",
+            'curl -H "Authorization: Digest username=\\"alice\\", '
+            f'response=\\"{digest_response}\\"" https://example.com',
+            [digest_response],
+            'curl -H "Authorization: [REDACTED]" https://example.com',
+        ),
+        (
+            "bearer_keeps_scheme",
+            "Authorization: Bearer super_secret_bearer_token_99",
+            ["super_secret_bearer_token_99"],
+            "Authorization: Bearer [REDACTED]",
+        ),
+        (
+            "basic_keeps_scheme",
+            "Proxy-Authorization: Basic dXNlcjpwYXNzMTIzNDU2",
+            ["dXNlcjpwYXNzMTIzNDU2"],
+            "Proxy-Authorization: Basic [REDACTED]",
+        ),
+        (
+            "whole_value_typed_marker",
+            "X-Goog-Api-Key: " + "AIza" + "SyD12345678901234567890123456789012",
+            ["SyD12345"],
+            "X-Goog-Api-Key: [REDACTED:google-api-key]",
+        ),
+    ]
+    for label, raw, forbidden, expected in probes:
+      with self.subTest(probe=label):
+        out = sanitize.redact_text(raw)
+        for value in forbidden:
+          self.assertNotIn(value, out)
+        self.assertEqual(out, expected)
+
+  def test_cookie_redaction_survives_field_truncation(self) -> None:
+    sess = "FAKE_SESS_" + "424242"
+    text = ("a" * 80) + f" Cookie: theme=dark; JSESSIONID={sess}; x=1" + ("b" * 50)
+    stats = sanitize.SanitizeStats()
+    out = sanitize.sanitize_string(text, max_chars=130, stats=stats)
+    self.assertTrue(stats.truncated)
+    self.assertNotIn("FAKE_SESS", out)
+    self.assertIn("JSESSIONID=[REDACTED]", out)
 
 
 if __name__ == "__main__":

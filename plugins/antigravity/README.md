@@ -232,6 +232,13 @@ being written to spool or BigQuery:
   provider tokens (`sk-ant-...`, `AKIA...`, `ghp_...`, `glpat-...`, `xoxb-...`),
   JWTs, `Bearer`/`Basic` headers, URL credentials (`https://user:pass@host`),
   CLI secret flags (`--api-key`, `--token`, `--password`), and `temp:` URI tails.
+- **Sensitive HTTP headers**: `Authorization`, `Proxy-Authorization`,
+  `X-Api-Key`, `X-Auth-Token`, and `X-Goog-Api-Key` values are redacted up to
+  the end of the line (or the closing quote of an enclosing string), so
+  multi-part values such as Digest, OAuth 1.0, or AWS SigV4 parameters never
+  leak. Every `Cookie` / `Set-Cookie` pair value is redacted; cookie names and
+  ordinary `Set-Cookie` attributes (`Path`, `Domain`, `Expires`, `Max-Age`,
+  `SameSite`, `Secure`, `HttpOnly`) stay readable.
 - **Redact before truncate**: Redaction runs before field truncation and row
   byte capping (`512 KiB` default), ensuring secrets straddling a size limit
   never leak a prefix.

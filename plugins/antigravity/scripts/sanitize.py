@@ -198,13 +198,42 @@ _CLI_FLAG_RE = re.compile(
     r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"'`;|&<>()]+)"
 )
 
-# Sensitive HTTP headers: Header: value.
-_HEADER_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])"
-    r"(Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|X-Goog-Api-Key|Cookie|Set-Cookie)"
+# Sensitive HTTP header names ("Header: value"). Values can legitimately hold
+# ';', ',', quotes, and brackets (cookie lists, Digest/OAuth/SigV4 parameters),
+# so _redact_sensitive_headers scans each value to the end of its line rather
+# than stopping at the first such character. A header may also follow a
+# literal "\r" / "\n" escape, as in escaped request dumps.
+_SENSITIVE_HEADER_RE = re.compile(
+    r"(?i)(?:(?<![A-Za-z0-9_-])|(?<=\\[rn]))"
+    r"(Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|X-Goog-Api-Key"
+    r"|Set-Cookie|Cookie)"
     r"([ \t]*:[ \t]*)"
-    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\r\n\"'`;}\]]+)"
 )
+
+# A value that is already nothing but a redaction marker, optionally behind its
+# Bearer/Basic scheme. Only such values are left as they are.
+_REDACTED_VALUE_RE = re.compile(
+    r"(?i)(?:(?:Bearer|Basic)[ \t]+)?\[REDACTED(?::[^\]\r\n]{0,64})?\]"
+)
+_LINE_BREAK_RE = re.compile(r"[\r\n]")
+
+# Set-Cookie attributes stay readable only when they are known attributes with
+# ordinary values; any other segment after the first pair counts as a value.
+_SET_COOKIE_FLAG_ATTRS: frozenset[str] = frozenset(
+    {"secure", "httponly", "partitioned"}
+)
+_SET_COOKIE_ATTR_SHAPES: dict[str, re.Pattern[str]] = {
+    "path": re.compile(r"/[^\s;,\"'\\]{0,1024}"),
+    "domain": re.compile(r"\.?[A-Za-z0-9.-]{1,253}"),
+    "expires": re.compile(
+        r"[A-Za-z]{3,9},? ?[0-9]{1,2}[ -][A-Za-z]{3}[ -][0-9]{2,4} "
+        r"[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?: ?[A-Za-z]{2,5})?"
+    ),
+    "max-age": re.compile(r"-?[0-9]{1,12}"),
+    "samesite": re.compile(r"[A-Za-z]{1,16}"),
+    "priority": re.compile(r"[A-Za-z]{1,16}"),
+    "version": re.compile(r"[0-9]{1,4}"),
+}
 
 # KEY=VALUE assignments (checked via is_sensitive_key in callback).
 _ENV_ASSIGN_RE = re.compile(
@@ -478,6 +507,146 @@ def _redact_jwts_linear(text: str, stats: SanitizeStats) -> str:
   return "".join(parts)
 
 
+def _line_stop(text: str, pos: int) -> int:
+  """Returns the index of the first CR or LF at or after pos, else len(text)."""
+  m = _LINE_BREAK_RE.search(text, pos)
+  return len(text) if m is None else m.start()
+
+
+def _header_value_stop(text: str, start: int, stop: int, closer: str) -> int:
+  """Returns the exclusive end of a header value starting at `start`.
+
+  The value runs to `stop` (the end of its line), to an escaped line break (a
+  literal backslash-r or backslash-n), or, when the header sits inside a
+  quoted string, to that string's closing quote. Backslash escapes such as
+  \\" are skipped, and so are the shell idioms that put an apostrophe inside
+  a single-quoted string ('"'"' and '\\''). Each search resumes past the
+  previous hit, so the scan is linear in the value length.
+  """
+  pos = start
+  quote_at = -1
+  while pos < stop:
+    if closer and quote_at < pos:
+      quote_at = text.find(closer, pos, stop)
+      if quote_at == -1:
+        closer = ""
+    slash_at = text.find("\\", pos, quote_at if closer else stop)
+    if slash_at == -1:
+      if not closer:
+        return stop
+      skip = _shell_apostrophe_len(text, quote_at, stop) if closer == "'" else 0
+      if not skip:
+        return quote_at
+      pos = quote_at + skip
+      continue
+    if text.startswith(("\\r", "\\n"), slash_at, stop):
+      return slash_at
+    # Inside single quotes a shell backslash is literal, so an apostrophe
+    # idiom may follow it directly; otherwise treat it as an escape, which
+    # keeps the value going rather than ending it early.
+    skip = _shell_apostrophe_len(text, slash_at + 1, stop) if closer == "'" else 0
+    pos = slash_at + 1 + skip if skip else slash_at + 2
+  return stop
+
+
+def _shell_apostrophe_len(text: str, at: int, stop: int) -> int:
+  """Length of a shell apostrophe idiom ('"'"' or '\\'') at `at`, else 0."""
+  if text.startswith("'\"'\"'", at, stop):
+    return 5
+  if text.startswith("'\\''", at, stop):
+    return 4
+  return 0
+
+
+def _redact_cookie_list(value: str, set_cookie: bool, stats: SanitizeStats) -> str:
+  """Redacts every cookie value in a Cookie / Set-Cookie header value.
+
+  Cookie names stay readable. In Set-Cookie, segments after the first pair
+  stay readable only when they are known attributes with ordinary values
+  (Path=/, Secure, ...); anything else is treated as a value and redacted.
+  """
+  out: list[str] = []
+  for idx, segment in enumerate(value.split(";")):
+    body = segment.lstrip(" \t")
+    lead = segment[: len(segment) - len(body)]
+    body = body.rstrip(" \t")
+    if not body or _REDACTED_VALUE_RE.fullmatch(body):
+      out.append(segment)
+      continue
+    name, eq, val = body.partition("=")
+    is_attribute = set_cookie and idx > 0
+    if not eq:
+      if is_attribute and name.lower() in _SET_COOKIE_FLAG_ATTRS:
+        out.append(segment)
+        continue
+      out.append(lead + REDACTED)
+      stats.redactions += 1
+      continue
+    val = val.strip(" \t")
+    if not val or _REDACTED_VALUE_RE.fullmatch(val):
+      out.append(segment)
+      continue
+    if is_attribute:
+      shape = _SET_COOKIE_ATTR_SHAPES.get(name.strip(" \t").lower())
+      if shape is not None and shape.fullmatch(val):
+        out.append(segment)
+        continue
+    out.append(f"{lead}{name}={REDACTED}")
+    stats.redactions += 1
+  return ";".join(out)
+
+
+def _redact_sensitive_headers(text: str, stats: SanitizeStats) -> str:
+  """Redacts sensitive HTTP header values with a monotonic O(n) cursor.
+
+  Cookie and Set-Cookie values are redacted pair by pair. Any other sensitive
+  header value is replaced as a whole unless it already is nothing but a
+  redaction marker (optionally behind Bearer/Basic), so a partial redaction
+  from an earlier pass (an AWS key id inside a SigV4 header, say) never
+  shields the rest of the value.
+  """
+  parts: list[str] = []
+  copied = 0
+  pos = 0
+  line_stop = -1
+  while True:
+    m = _SENSITIVE_HEADER_RE.search(text, pos)
+    if m is None:
+      break
+    start = m.end()
+    if start > line_stop:
+      line_stop = _line_stop(text, start)
+    opener = text[m.start() - 1] if m.start() > 0 else ""
+    closer = opener if opener and opener in "\"'`" else ""
+    end = _header_value_stop(text, start, line_stop, closer)
+    pos = end
+    core_end = start + len(text[start:end].rstrip(" \t"))
+    if core_end - start >= 2 and text[start] in "\"'" and (
+        text[core_end - 1] == text[start]
+    ):
+      start += 1
+      core_end -= 1
+    value = text[start:core_end]
+    header = m.group(1).lower()
+    if header in ("cookie", "set-cookie"):
+      new_value = _redact_cookie_list(value, header == "set-cookie", stats)
+    elif value.strip(" \t") and not _REDACTED_VALUE_RE.fullmatch(
+        value.strip(" \t")
+    ):
+      new_value = REDACTED
+      stats.redactions += 1
+    else:
+      continue
+    if new_value != value:
+      parts.append(text[copied:start])
+      parts.append(new_value)
+      copied = core_end
+  if not parts:
+    return text
+  parts.append(text[copied:])
+  return "".join(parts)
+
+
 def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
   """Single-pass linear-time redaction of known credentials in free text."""
   if not text:
@@ -531,17 +700,7 @@ def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
     return f"{flag_token}{sep}{REDACTED}"
 
   current = _CLI_FLAG_RE.sub(_replace_cli_flag, current)
-
-  def _replace_header(match: re.Match[str]) -> str:
-    hdr, sep = match.group(1), match.group(2)
-    full = match.group(0)
-    val = full[len(hdr) + len(sep) :].strip()
-    if REDACTED in val or "[REDACTED:" in val:
-      return full
-    st.redactions += 1
-    return f"{hdr}{sep}{REDACTED}"
-
-  current = _HEADER_RE.sub(_replace_header, current)
+  current = _redact_sensitive_headers(current, st)
 
   def _replace_env_assign(match: re.Match[str]) -> str:
     key, sep = match.group(1), match.group(2)
