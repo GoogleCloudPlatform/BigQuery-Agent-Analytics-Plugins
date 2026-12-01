@@ -50,6 +50,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         },
         "usage_metadata": {
             "prompt_token_count": 1200,
+            "uncached_input_token_count": 800,
             "cached_content_token_count": 400,
             "candidates_token_count": 300,
             "total_token_count": 1500,
@@ -77,6 +78,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       self.assertEqual(cleaned["nested"][k], "[REDACTED]")
     # Token counts must never be misclassified as credential keys.
     self.assertEqual(cleaned["usage_metadata"]["prompt_token_count"], 1200)
+    self.assertEqual(
+        cleaned["usage_metadata"]["uncached_input_token_count"], 800
+    )
     self.assertEqual(
         cleaned["usage_metadata"]["cached_content_token_count"], 400
     )
@@ -720,6 +724,27 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertTrue(stats.truncated)
     self.assertNotIn("FAKE_SESS", out)
     self.assertIn("JSESSIONID=[REDACTED]", out)
+
+  def test_ansi_prefixed_tokens_and_nul_split_tokens_redacted(self) -> None:
+    # ANSI color codes immediately before tokens must not break \b boundaries.
+    oauth_tok = "ya29" + ".a0AfH6SMA_ansi_secret_12345"
+    gh_tok = "ghp" + "_" + "A1b2C3d4E5f6" * 3
+    red_oauth = sanitize.redact_text(f"\x1b[32m{oauth_tok}\x1b[0m")
+    self.assertNotIn("a0AfH6SMA", red_oauth)
+    self.assertIn("[REDACTED:google-oauth-token]", red_oauth)
+
+    red_gh = sanitize.redact_text(f"\x1b[33m{gh_tok}\x1b[0m")
+    self.assertNotIn("A1b2C3d4E5f6", red_gh)
+    self.assertIn("[REDACTED:github-token]", red_gh)
+
+    # NUL-split tokens in redact_diagnostic must strip controls FIRST and then
+    # redact so the secret cannot reassemble after redaction.
+    nul_split = "err: " + "ya29" + "\x00" + ".nul_split_secret_1234567890"
+    diag = sanitize.redact_diagnostic(nul_split, max_chars=500)
+    self.assertNotIn("\x00", diag)
+    self.assertNotIn("nul_split_secret", diag)
+    self.assertNotIn("ya29" + ".", diag)
+    self.assertIn("[REDACTED:google-oauth-token]", diag)
 
 
 if __name__ == "__main__":

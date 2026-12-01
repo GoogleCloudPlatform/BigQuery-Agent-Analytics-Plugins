@@ -40,6 +40,9 @@ schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
 _MAX_EMITTED_STEPS = 4096
 _MAX_USER_INPUT_HASHES = 32
 _MAX_OPEN_TOOL_SPANS = 256
+_MAX_PLANNER_STEPS = 64
+_MAX_STEP_TOOL_META = 64
+_MAX_PLANNER_TOOL_NAMES = 64
 PRE_TOOL_LOCK_TIMEOUT_S = 0.1
 DEFAULT_LOCK_TIMEOUT_S = 0.5
 # Version 2: last_assistant_text holds only redacted, capped text (or nothing
@@ -126,15 +129,22 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "trace_id": "",
       "invocation_span_id": "",
       "invocation_start_ms": 0,
+      "turn_active": False,
+      "turn_preseeded": False,
+      "turn_user_hash": "",
+      "pre_inv_step_baseline": 0,
       "last_assistant_text": "",
       "last_assistant_text_bytes": 0,
       "last_assistant_text_truncated": False,
       "last_model": "",
       "open_tool_spans": {},
+      "step_tool_meta": {},
+      "pending_planner_tool_names": [],
       "transcript_offset": 0,
       "transcript_inode": 0,
       "transcript_path": "",
       "emitted_steps": [],
+      "emitted_planner_steps": [],
       "pending_hook_user_hashes": [],
       "transcript_emitted_user_hashes": [],
   }
@@ -174,8 +184,14 @@ def _read_state_file(path: Path, conversation_id: str) -> dict[str, Any]:
   merged.update(parsed)
   if not isinstance(merged.get("open_tool_spans"), dict):
     merged["open_tool_spans"] = {}
+  if not isinstance(merged.get("step_tool_meta"), dict):
+    merged["step_tool_meta"] = {}
+  if not isinstance(merged.get("pending_planner_tool_names"), list):
+    merged["pending_planner_tool_names"] = []
   if not isinstance(merged.get("emitted_steps"), list):
     merged["emitted_steps"] = []
+  if not isinstance(merged.get("emitted_planner_steps"), list):
+    merged["emitted_planner_steps"] = []
   if not isinstance(merged.get("pending_hook_user_hashes"), list):
     merged["pending_hook_user_hashes"] = []
   if not isinstance(merged.get("transcript_emitted_user_hashes"), list):
@@ -240,6 +256,10 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
   if isinstance(emitted, list) and len(emitted) > _MAX_EMITTED_STEPS:
     state["emitted_steps"] = emitted[-_MAX_EMITTED_STEPS:]
 
+  p_steps = state.get("emitted_planner_steps")
+  if isinstance(p_steps, list) and len(p_steps) > _MAX_PLANNER_STEPS:
+    state["emitted_planner_steps"] = p_steps[-_MAX_PLANNER_STEPS:]
+
   u_hashes = state.get("pending_hook_user_hashes")
   if isinstance(u_hashes, list) and len(u_hashes) > _MAX_USER_INPUT_HASHES:
     state["pending_hook_user_hashes"] = u_hashes[-_MAX_USER_INPUT_HASHES:]
@@ -252,6 +272,20 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
   if isinstance(spans, dict) and len(spans) > _MAX_OPEN_TOOL_SPANS:
     keys = list(spans.keys())[-_MAX_OPEN_TOOL_SPANS:]
     state["open_tool_spans"] = {k: spans[k] for k in keys}
+
+  tool_meta = state.get("step_tool_meta")
+  if isinstance(tool_meta, dict) and len(tool_meta) > _MAX_STEP_TOOL_META:
+    keys = list(tool_meta.keys())[-_MAX_STEP_TOOL_META:]
+    state["step_tool_meta"] = {k: tool_meta[k] for k in keys}
+
+  planner_tools = state.get("pending_planner_tool_names")
+  if (
+      isinstance(planner_tools, list)
+      and len(planner_tools) > _MAX_PLANNER_TOOL_NAMES
+  ):
+    state["pending_planner_tool_names"] = planner_tools[
+        -_MAX_PLANNER_TOOL_NAMES:
+    ]
 
   state["updated_at"] = time.time()
   payload = json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n"

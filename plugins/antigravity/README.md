@@ -47,9 +47,15 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
 - **Full parity via `transcript_full.jsonl`**: Hook payloads alone can omit
   large model outputs, thinking blocks, tool results, or non-zero command exit
   codes. Tailing `transcript_full.jsonl` from a saved byte offset recovers
-  `PLANNER_RESPONSE` usage metadata (`input_tokens`, `cache_read_tokens`,
-  `output_tokens`), `model`, `content`, `thinking`, `tool_calls`, and
-  `RUN_COMMAND` `exit_code`.
+  `PLANNER_RESPONSE` usage metadata—mapping disjoint transcript counts to
+  `usage_metadata.prompt_token_count = input_tokens + cache_read_tokens`,
+  `uncached_input_token_count = input_tokens`,
+  `cached_content_token_count = cache_read_tokens`,
+  `candidates_token_count = output_tokens`, and
+  `total_token_count = input_tokens + cache_read_tokens + output_tokens`—along
+  with `model`, `content`, `thinking`, `tool_calls`, and tool/command
+  `exit_code` (including generic tool steps and `"Command exited with code <N>."`
+  diagnostics).
 - **Idempotent `event_id` (best-effort + query-time dedup)**: Transcript-derived
   events compute deterministic `event_id` values used as BigQuery `insertId`.
   BigQuery `tabledata.insertAll` performs best-effort `insertId` deduplication

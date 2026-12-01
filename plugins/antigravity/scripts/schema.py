@@ -214,20 +214,6 @@ def deterministic_span(seed: str, chars: int = 16) -> str:
   return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:chars]
 
 
-def turn_ids(conversation_id: str, turn_num: int) -> tuple[str, str, str]:
-  """Returns (trace_id, invocation_id, invocation_span_id) for one turn.
-
-  Hooks and the transcript reader both take a turn's ids from here, so every
-  row of a turn lands in one trace whichever side emits first. On turn 1,
-  SessionStart usually tails the USER_INPUT step before PreInvocation runs.
-  """
-  return (
-      deterministic_span(f"agy:trace:{conversation_id}:{turn_num}", chars=32),
-      f"{conversation_id}:inv-{turn_num}",
-      deterministic_span(f"agy:invspan:{conversation_id}:{turn_num}", chars=16),
-  )
-
-
 def _serialize_json_col(value: Any) -> str | None:
   if value is None:
     return None

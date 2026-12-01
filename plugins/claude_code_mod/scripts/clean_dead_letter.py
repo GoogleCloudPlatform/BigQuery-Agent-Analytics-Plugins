@@ -21,9 +21,9 @@ A replay that finishes a source file writes ``outcome-*`` files beside it,
 each ending with a completion record (``{"v":1,"complete":true,...,"parent":...}``)
 that names the source file it came from in ``parent``. Rolling-upgrade recovery
 may also write ``v1skip-<id>-<parent>`` stashes beside a source file; while
-non-empty, each stash protects both its ``parent`` and its ``deliverName``
-(plus deterministic ``-r1``..``-r7`` fallback candidates), and a ``v1skip-*``
-stash is only unlinked once it is 0-byte.
+non-empty, each stash protects its ``parent``, its ``deliverName`` (plus
+deterministic ``-r1``..``-r7`` fallback candidates), and any ``promotedName``,
+and a ``v1skip-*`` stash is only unlinked once it is 0-byte.
 
 This helper removes a ``(outcome-*, v1skip-*, source)`` group **only** when:
 
@@ -32,7 +32,8 @@ This helper removes a ``(outcome-*, v1skip-*, source)`` group **only** when:
 - **no** non-empty mod file in the directory names that source as ``parent``
   in its completion record, in a non-empty ``stagedFor`` sending mark beside
   a live file, or in a non-empty ``v1skip-*`` stash's ``parent`` /
-  ``deliverName`` (including ``-r1``..``-r7`` fallback candidates).
+  ``deliverName`` (including ``-r1``..``-r7`` fallback candidates) /
+  ``promotedName``.
 
 Within each group, ``outcome-*`` and 0-byte ``v1skip-*`` files are deleted
 first (only after re-verifying ``source.lstat()``) and ``<source>`` is deleted
@@ -64,6 +65,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import stat
@@ -248,9 +250,12 @@ def _read_v1_skip_refs_checked(
     seal_line = text[start:-1]
     if not seal_line.strip():
         return False, [], "incomplete (missing completion record)"
+    def _reject_nonfinite_json(_token: str) -> None:
+        raise ValueError("non-finite JSON number")
+
     try:
-        seal = json.loads(seal_line)
-    except json.JSONDecodeError:
+        seal = json.loads(seal_line, parse_constant=_reject_nonfinite_json)
+    except ValueError:
         return False, [], "incomplete (truncated or invalid trailing JSON line)"
     if not isinstance(seal, dict) or seal.get("complete") is not True or "row" in seal:
         return False, [], "incomplete (missing \"complete\": true completion record)"
@@ -263,9 +268,11 @@ def _read_v1_skip_refs_checked(
     first_nl = body.find("\n")
     if first_nl <= 0:
         return False, [], "incomplete (missing stash header)"
+    if not body[first_nl + 1:]:
+        return False, [], "incomplete (empty stash payload)"
     try:
-        header = json.loads(body[:first_nl])
-    except json.JSONDecodeError:
+        header = json.loads(body[:first_nl], parse_constant=_reject_nonfinite_json)
+    except ValueError:
         return False, [], "incomplete (invalid stash header JSON)"
     if not isinstance(header, dict) or header.get("v1SkippedStash") is not True:
         return False, [], "incomplete (invalid v1skip stash header)"
@@ -273,18 +280,51 @@ def _read_v1_skip_refs_checked(
     if not isinstance(deliver_raw, str) or not deliver_raw:
         return False, [], "incomplete (missing deliverName in stash header)"
     deliver_base = deliver_raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-    if SOURCE_RE.match(deliver_base) is None:
+    deliver_match = SOURCE_RE.fullmatch(deliver_base)
+    if deliver_match is None:
         return False, [], "incomplete (invalid deliverName in stash header)"
+    deliver_kind = deliver_match.group(1)
+    if "partKind" in header and header["partKind"] != deliver_kind:
+        return False, [], "incomplete (invalid partKind in stash header)"
     refs = [deliver_base]
     if deliver_base.endswith(".jsonl"):
         stem = deliver_base[:-6]
         for idx in range(1, 8):
             refs.append(f"{stem}-r{idx}.jsonl")
     parent_raw = header.get("parent")
-    if isinstance(parent_raw, str) and parent_raw:
-        parent_base = parent_raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-        if SOURCE_RE.match(parent_base) is not None and parent_base not in refs:
-            refs.append(parent_base)
+    if not isinstance(parent_raw, str) or not parent_raw:
+        return False, [], "incomplete (invalid parent in stash header)"
+    parent_base = parent_raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    if SOURCE_RE.fullmatch(parent_base) is None:
+        return False, [], "incomplete (invalid parent in stash header)"
+    if deliver_base == parent_base:
+        return False, [], "incomplete (invalid deliverName in stash header)"
+    if parent_base not in refs:
+        refs.append(parent_base)
+    if "promotedName" in header:
+        promoted_raw = header["promotedName"]
+        if not isinstance(promoted_raw, str) or not promoted_raw:
+            return False, [], "incomplete (invalid promotedName in stash header)"
+        promoted_base = promoted_raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        promoted_match = SOURCE_RE.fullmatch(promoted_base)
+        if (
+            promoted_match is None
+            or promoted_match.group(1) != deliver_kind
+            or promoted_base == parent_base
+        ):
+            return False, [], "incomplete (invalid promotedName in stash header)"
+        if promoted_base not in refs:
+            refs.append(promoted_base)
+    if "promotedAt" in header:
+        promoted_at = header["promotedAt"]
+        if isinstance(promoted_at, bool) or not isinstance(promoted_at, (int, float)):
+            return False, [], "incomplete (invalid promotedAt in stash header)"
+        try:
+            is_finite = math.isfinite(promoted_at)
+        except OverflowError:
+            is_finite = False
+        if not is_finite:
+            return False, [], "incomplete (invalid promotedAt in stash header)"
     return True, refs, ""
 
 
