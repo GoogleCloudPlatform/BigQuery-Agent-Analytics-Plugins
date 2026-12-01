@@ -2911,6 +2911,99 @@ def clean_dead_letter_checks():
             sk_hl_alias.unlink(missing_ok=True)
             sk_hl_src.unlink(missing_ok=True)
 
+        # 13r7: v1skip-* stash promotedName outside -r1..-r7 is protected while non-empty
+        # (including basename normalization), invalid promotedName/promotedAt fail closed,
+        # and 0-byte stash releases promotedName for cleanup.
+        sk_p7 = sf_dir / 'spill-sk-p7.jsonl'
+        sk_d7 = sf_dir / 'spill-sk-d7.jsonl'
+        sk_prom7 = sf_dir / 'spill-sk-prom7-custom.jsonl'
+        sk_prom7_done = sf_dir / 'outcome-done-a-spill-sk-prom7-custom.jsonl'
+        sk_stash7 = sf_dir / 'v1skip-p7-spill-sk-p7.jsonl'
+        sk_p7.write_bytes(b'')
+        sk_d7.write_bytes(b'')
+        sk_prom7.write_bytes(b'')
+        sk_prom7_done.write_text(
+            seal('{"size":10,"fates":"L","reasons":[],"refusals":[],"waits":false,"seq":1,"files":[],"written":[],"retired":true}\n'),
+            encoding='utf-8',
+        )
+        sk_stash7.write_text(
+            seal(
+                '{"v1SkippedStash":true,"parent":"spill-sk-p7.jsonl","deliverName":"spill-sk-d7.jsonl",'
+                '"promotedName":"sub/spill-sk-prom7-custom.jsonl","promotedAt":1700000000000}\n{"row":1}\n'
+            ),
+            encoding='utf-8',
+        )
+        status_p7_live, _out_p7_live, err_p7_live = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+        check('13r7a. non-empty v1skip-* stash protects custom promotedName outcome group with basename normalization',
+              status_p7_live == 0 and err_p7_live == ''
+              and sk_p7.exists() and sk_prom7.exists() and sk_prom7_done.exists() and sk_stash7.exists(),
+              f'{status_p7_live} {err_p7_live!r}')
+        bad_prom_cases = [
+            ('pattern', '"promotedName":"not-a-deadletter.txt"', 'invalid promotedName'),
+            ('newline', '"promotedName":"spill-sk-prom7-custom.jsonl\\n"', 'invalid promotedName'),
+            ('null', '"promotedName":null', 'invalid promotedName'),
+            ('int', '"promotedName":123', 'invalid promotedName'),
+            ('empty', '"promotedName":""', 'invalid promotedName'),
+            ('same-parent', '"promotedName":"spill-sk-p7.jsonl"', 'invalid promotedName'),
+            ('wrong-kind', '"promotedName":"retry-wrong-kind.jsonl"', 'invalid promotedName'),
+            ('bad-partKind', '"partKind":"retry"', 'invalid partKind'),
+            ('bad-promotedAt-str', '"promotedName":"spill-sk-prom7-custom.jsonl","promotedAt":"bad"', 'invalid promotedAt'),
+            ('bad-promotedAt-bool', '"promotedName":"spill-sk-prom7-custom.jsonl","promotedAt":true', 'invalid promotedAt'),
+            ('bad-promotedAt-huge400', '"promotedName":"spill-sk-prom7-custom.jsonl","promotedAt":1' + '0' * 400, 'invalid promotedAt'),
+            ('bad-promotedAt-huge5000', '"promotedName":"spill-sk-prom7-custom.jsonl","promotedAt":1' + '0' * 5000, 'invalid stash header JSON'),
+            ('bad-stagedAt-nan', '"stagedAt":NaN', 'invalid stash header JSON'),
+            ('bad-stagedAt-inf', '"stagedAt":Infinity', 'invalid stash header JSON'),
+        ]
+        bad_prom_ok = True
+        bad_prom_detail = ''
+        for label, extra_json, expected_msg in bad_prom_cases:
+            sk_stash7.write_text(
+                seal(
+                    '{"v1SkippedStash":true,"parent":"spill-sk-p7.jsonl","deliverName":"spill-sk-d7.jsonl",'
+                    + extra_json + '}\n{"row":1}\n'
+                ),
+                encoding='utf-8',
+            )
+            st_bad, _out_bad, err_bad = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+            if not (st_bad == 1 and expected_msg in err_bad and sk_prom7_done.exists()):
+                bad_prom_ok = False
+                bad_prom_detail = f'{label}: status={st_bad} err={err_bad!r}'
+                break
+        if bad_prom_ok:
+            for label, body_text, expected_msg in [
+                (
+                    'bad-parent-nl',
+                    '{"v1SkippedStash":true,"parent":"spill-sk-p7.jsonl\\n","deliverName":"spill-sk-d7.jsonl"}\n{"row":1}\n',
+                    'invalid parent',
+                ),
+                (
+                    'missing-parent',
+                    '{"v1SkippedStash":true,"deliverName":"spill-sk-d7.jsonl"}\n{"row":1}\n',
+                    'invalid parent',
+                ),
+                (
+                    'empty-payload',
+                    '{"v1SkippedStash":true,"parent":"spill-sk-p7.jsonl","deliverName":"spill-sk-d7.jsonl"}\n',
+                    'empty stash payload',
+                ),
+            ]:
+                sk_stash7.write_text(seal(body_text), encoding='utf-8')
+                st_badp, _out_badp, err_badp = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+                if not (st_badp == 1 and expected_msg in err_badp and sk_prom7_done.exists()):
+                    bad_prom_ok = False
+                    bad_prom_detail = f'{label}: status={st_badp} err={err_badp!r}'
+                    break
+        check('13r7b. invalid promotedName and promotedAt shapes in v1skip-* stash fail closed and skip directory',
+              bad_prom_ok,
+              bad_prom_detail)
+        sk_stash7.write_bytes(b'')
+        status_p7_done, _out_p7_done, err_p7_done = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+        check('13r7c. 0-byte v1skip-* stash releases custom promotedName outcome group for cleanup',
+              status_p7_done == 0 and err_p7_done == ''
+              and not sk_p7.exists() and not sk_d7.exists() and not sk_prom7.exists()
+              and not sk_prom7_done.exists() and not sk_stash7.exists(),
+              f'{status_p7_done} {err_p7_done!r}')
+
 
 GROUPS = (run_bq_checks, setup_dry_run_checks, setup_refusal_checks, setup_plan_checks, reach_checks,
           writer_grants_checks, row_writer_role_checks, resources_checks, readers_checks, api_checks,
