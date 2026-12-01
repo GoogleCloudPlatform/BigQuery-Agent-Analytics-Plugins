@@ -42,6 +42,9 @@ _MAX_USER_INPUT_HASHES = 32
 _MAX_OPEN_TOOL_SPANS = 256
 PRE_TOOL_LOCK_TIMEOUT_S = 0.1
 DEFAULT_LOCK_TIMEOUT_S = 0.5
+# Version 2: last_assistant_text holds only redacted, capped text (or nothing
+# under metadata_only). Version 1 files may hold the raw reply.
+_STATE_VERSION = 2
 
 
 def _euid() -> int | None:
@@ -114,7 +117,7 @@ def _state_prefix(conversation_id: str) -> str:
 
 def _default_state(conversation_id: str) -> dict[str, Any]:
   return {
-      "version": 1,
+      "version": _STATE_VERSION,
       "conversation_id": conversation_id,
       "updated_at": time.time(),
       "session_started": False,
@@ -125,6 +128,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "invocation_start_ms": 0,
       "last_assistant_text": "",
       "last_assistant_text_bytes": 0,
+      "last_assistant_text_truncated": False,
       "last_model": "",
       "open_tool_spans": {},
       "transcript_offset": 0,
@@ -176,7 +180,58 @@ def _read_state_file(path: Path, conversation_id: str) -> dict[str, Any]:
     merged["pending_hook_user_hashes"] = []
   if not isinstance(merged.get("transcript_emitted_user_hashes"), list):
     merged["transcript_emitted_user_hashes"] = []
+  if not isinstance(merged.get("last_assistant_text"), str):
+    merged["last_assistant_text"] = ""
+  version = parsed.get("version")
+  if (
+      not isinstance(version, int)
+      or isinstance(version, bool)
+      or version < _STATE_VERSION
+  ):
+    # Older files may hold the raw reply; keep only its redacted form.
+    legacy_text = merged["last_assistant_text"]
+    merged["last_assistant_text"] = ""
+    merged["last_assistant_text_truncated"] = False
+    if legacy_text:
+      _store_redacted_reply_text(merged, legacy_text)
+    merged["version"] = _STATE_VERSION
   return merged
+
+
+def _store_redacted_reply_text(state: dict[str, Any], text: str) -> None:
+  stats = sanitize_mod.SanitizeStats()
+  state["last_assistant_text"] = sanitize_mod.sanitize_string(
+      text, max_chars=schema_mod.MAX_FIELD_CHARS, stats=stats
+  )
+  state["last_assistant_text_truncated"] = stats.truncated
+
+
+def remember_reply_text(
+    state: dict[str, Any], text: str, privacy_mode: str | None
+) -> None:
+  """Keeps the latest reply for the Stop-time AGENT_RESPONSE fallback.
+
+  The raw byte count is always kept. Under metadata_only the text itself is
+  never kept; otherwise it gets the same redaction and per-field cap as row
+  content before it can reach the state file.
+  """
+  if not text:
+    return
+  state["last_assistant_text_bytes"] = len(text.encode("utf-8", errors="replace"))
+  if privacy_mode == "metadata_only":
+    state["last_assistant_text"] = ""
+    state["last_assistant_text_truncated"] = False
+    return
+  _store_redacted_reply_text(state, text)
+
+
+def _drop_text_for_privacy_mode(
+    state: dict[str, Any], privacy_mode: str | None
+) -> None:
+  # metadata_only keeps only the byte count of the last reply.
+  if privacy_mode == "metadata_only":
+    state["last_assistant_text"] = ""
+    state["last_assistant_text_truncated"] = False
 
 
 def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
@@ -246,6 +301,7 @@ def locked_conversation_state(
     conversation_id: str,
     *,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+    privacy_mode: str | None = None,
 ) -> Iterator[dict[str, Any]]:
   """Acquires a bounded per-conversation lock, loads state, and saves on exit."""
   directory = ensure_private_dir(state_dir)
@@ -268,7 +324,11 @@ def locked_conversation_state(
       )
     acquired = True
     state = _read_state_file(state_path, conversation_id)
+    # Applied on load and again before saving, so neither an older file nor
+    # a caller can put reply text on disk under metadata_only.
+    _drop_text_for_privacy_mode(state, privacy_mode)
     yield state
+    _drop_text_for_privacy_mode(state, privacy_mode)
     _write_state_atomic(state_path, state)
   finally:
     if acquired and fcntl is not None:

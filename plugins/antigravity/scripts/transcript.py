@@ -272,12 +272,8 @@ def steps_to_rows(
       return trace_id, invocation_id, parent_span_id
     if bump or cur_trace_id is None or cur_inv_id is None:
       turn_num += 1
-      cur_trace_id = schema_mod.deterministic_span(
-          f"agy:trace:{conversation_id}:{turn_num}", chars=32
-      )
-      cur_inv_id = f"{conversation_id}:inv-{turn_num}"
-      cur_parent_span = schema_mod.deterministic_span(
-          f"agy:invspan:{conversation_id}:{turn_num}", chars=16
+      cur_trace_id, cur_inv_id, cur_parent_span = schema_mod.turn_ids(
+          conversation_id, turn_num
       )
     return cur_trace_id, cur_inv_id, cur_parent_span
 

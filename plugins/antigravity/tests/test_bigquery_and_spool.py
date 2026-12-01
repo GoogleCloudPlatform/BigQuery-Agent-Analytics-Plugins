@@ -44,6 +44,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import bigquery_rest  # noqa: E402
+import config  # noqa: E402
 import drainer  # noqa: E402
 import spool  # noqa: E402
 
@@ -751,6 +752,94 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(len(spool.list_pending_files(dest)), 0)
         self.assertEqual(len(self.server.requests), 1)
         self.assertEqual(self.server.requests[0]["auth"], "Bearer tok-from-workspace-cmd")
+
+    def test_default_config_reaches_builtin_adc_refresh_without_gcloud(self) -> None:
+        oauth_bodies: list[str] = []
+
+        class OAuthHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                oauth_bodies.append(self.rfile.read(length).decode("utf-8"))
+                body = json.dumps({"access_token": "tok-from-adc-refresh"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        oauth = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OAuthHandler)
+        oauth_thread = threading.Thread(target=oauth.serve_forever, daemon=True)
+        oauth_thread.start()
+        try:
+            root = Path(self.tmp.name)
+            empty_bin = root / "empty_bin"
+            empty_bin.mkdir()
+            home = root / "home_adc"
+            home.mkdir()
+            adc_file = root / "adc.json"
+            adc_file.write_text(
+                json.dumps({
+                    "type": "authorized_user",
+                    "client_id": "test-client",
+                    "client_secret": "test-client-secret",
+                    "refresh_token": "test-refresh-token",
+                }),
+                encoding="utf-8",
+            )
+            # ADC file present, no gcloud on PATH, nothing configured.
+            env = {
+                "HOME": str(home),
+                "TMPDIR": str(root),
+                "PATH": str(empty_bin),
+                "GOOGLE_APPLICATION_CREDENTIALS": str(adc_file),
+            }
+            cfg = config.resolve_config(env=env)
+            client = bigquery_rest.BigQueryRestClient.from_config(cfg, env=env)
+            host, port = oauth.server_address
+            client.token_provider._oauth_token_url = f"http://{host}:{port}/token"
+            try:
+                token = client.token_provider.get_token()
+            except bigquery_rest.TokenError as exc:
+                self.fail(f"built-in credential chain was not reached: {exc}")
+            self.assertEqual(token, "tok-from-adc-refresh")
+            self.assertEqual(len(oauth_bodies), 1)
+            self.assertIn("grant_type=refresh_token", oauth_bodies[0])
+        finally:
+            oauth.shutdown()
+            oauth.server_close()
+            oauth_thread.join(timeout=2.0)
+
+    def test_ensure_drainer_exports_no_token_command_for_default_config(self) -> None:
+        root = Path(self.tmp.name)
+        cfg = config.resolve_config(
+            env={
+                "HOME": str(root / "home_default"),
+                "TMPDIR": str(root),
+                "BQAA_TRACE_ENABLED": "true",
+                "BQAA_PROJECT_ID": "test-gcp-proj",
+                "BQAA_DATASET": "agent_analytics",
+                "BQAA_SPOOL_DIR": str(self.spool_root),
+            }
+        )
+        self.assertTrue(cfg.enabled)
+        captured: dict[str, Any] = {}
+
+        def _fake_popen(cmd: list[str], **kwargs: Any) -> mock.MagicMock:
+            captured["env"] = dict(kwargs.get("env") or {})
+            return mock.MagicMock()
+
+        parent_env = {
+            k: v for k, v in os.environ.items() if k != "BQAA_ACCESS_TOKEN_COMMAND"
+        }
+        with mock.patch.dict(os.environ, parent_env, clear=True), mock.patch.object(
+            drainer.subprocess, "Popen", side_effect=_fake_popen
+        ):
+            self.assertTrue(drainer.ensure_drainer(cfg))
+        # The detached drainer resolves the same built-in chain on its own.
+        self.assertIsNone(captured["env"].get("BQAA_ACCESS_TOKEN_COMMAND"))
 
 
 class SpoolSecurityAndLockTests(unittest.TestCase):

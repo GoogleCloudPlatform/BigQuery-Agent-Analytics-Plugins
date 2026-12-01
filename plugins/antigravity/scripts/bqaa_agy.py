@@ -640,9 +640,14 @@ def _cmd_projects(args: argparse.Namespace) -> int:
             local_cfg_path = str(cand)
             break
 
+    defaults_out = dict(defaults)
+    if "access_token_command" in defaults_out:
+        defaults_out["access_token_command"] = _redacted_command(
+            defaults_out["access_token_command"]
+        )
     payload = {
         "config_path": str(cfg_path),
-        "defaults": defaults,
+        "defaults": defaults_out,
         "projects": rows,
         "active_workspace": str(workspace),
         "active_workspace_local_config": local_cfg_path,
@@ -675,14 +680,30 @@ def _sanitize_terminal_text(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def _command_parts(cmd: Any) -> list[str]:
+    """Returns an access_token_command as argv parts (list or shell-style string)."""
+    if isinstance(cmd, str):
+        try:
+            return shlex.split(cmd)
+        except ValueError:
+            return [cmd] if cmd.strip() else []
+    if isinstance(cmd, (list, tuple)):
+        return [str(part) for part in cmd if str(part)]
+    return []
+
+
 def _redacted_command(cmd: Any) -> list[str]:
-    if not isinstance(cmd, (list, tuple)):
+    parts = _command_parts(cmd)
+    if not parts:
         return []
-    return [
-        _sanitize_terminal_text(_bq_rest.redact_diagnostic(str(part), max_chars=256))
-        for part in cmd
-        if str(part)
-    ]
+    # Redact the joined command line so a flag and a separate value
+    # ("--api-key VALUE") are judged together.
+    joined = _bq_rest.redact_diagnostic(shlex.join(parts), max_chars=1024)
+    try:
+        redacted = shlex.split(joined)
+    except ValueError:
+        redacted = [joined]
+    return [_sanitize_terminal_text(part) for part in redacted if part]
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -710,6 +731,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "auto_create_table": bool(getattr(cfg, "auto_create_table", True)),
         "tags": dict(getattr(cfg, "tags", {}) or {}),
         "access_token_command": token_cmd,
+        "access_token_source": "access_token_command" if token_cmd else "built-in",
         "warnings": warnings,
         "source_chain": list(getattr(cfg, "source_chain", []) or []),
         "spool": stats,
@@ -720,6 +742,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
         f"  agy_project   : {payload['agy_project']}",
         f"  destination   : {payload['gcp_project']}.{payload['dataset']}.{payload['table']} ({payload['location']})",
         f"  privacy_mode  : {payload['privacy_mode']}",
+        "  token source  : "
+        + (
+            "access_token_command (" + " ".join(token_cmd) + ")"
+            if token_cmd
+            else "built-in (BQAA_ACCESS_TOKEN, ADC file, gcloud)"
+        ),
         f"  spool pending : {stats['pending_files']} file(s), {stats['pending_rows']} row(s), {stats['pending_bytes']} bytes",
         f"  dead-letter   : {stats['dead_letter_files']} file(s), {stats['dead_letter_rows']} row(s)",
     ]
@@ -906,14 +934,29 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             _record("live_bigquery", live_ok, detail)
     else:
         has_token_env = bool(os.environ.get("BQAA_ACCESS_TOKEN", "").strip())
-        has_cmd = bool(getattr(cfg, "access_token_command", None))
+        token_cmd = _command_parts(getattr(cfg, "access_token_command", None))
+        # shutil.which also accepts a path to an executable file.
+        has_cmd = bool(token_cmd) and shutil.which(token_cmd[0]) is not None
         has_adc = _bq_rest._find_adc_path(os.environ) is not None
         has_gcloud = shutil.which("gcloud") is not None
-        cred_ok = has_token_env or has_cmd or has_adc or has_gcloud
+        # Same order as TokenProvider: BQAA_ACCESS_TOKEN first; an explicit
+        # access_token_command replaces the built-in ADC/gcloud chain, so it
+        # only counts when its executable resolves.
+        if has_token_env:
+            cred_ok = True
+        elif token_cmd:
+            cred_ok = has_cmd
+        else:
+            cred_ok = has_adc or has_gcloud
+        cred_detail = (
+            f"env_token={has_token_env} cmd={has_cmd} adc={has_adc} gcloud={has_gcloud}"
+        )
+        if token_cmd and not has_cmd:
+            cred_detail += " (access_token_command executable not found)"
         _record(
             "credentials_detected",
             cred_ok,
-            f"env_token={has_token_env} cmd={has_cmd} adc={has_adc} gcloud={has_gcloud}",
+            cred_detail,
             advisory=not cfg_enabled,
         )
 

@@ -134,7 +134,11 @@ def _tail_transcript_into_state(
 
 
 def _ensure_active_turn(
-    state: dict[str, Any], conversation_id: str, now_ms: int
+    state: dict[str, Any],
+    conversation_id: str,
+    now_ms: int,
+    *,
+    schema_mod: Any,
 ) -> tuple[str, str, str]:
   trace_id = str(state.get("trace_id") or "")
   inv_id = str(state.get("invocation_id") or "")
@@ -142,9 +146,7 @@ def _ensure_active_turn(
   if not trace_id or not inv_id or not inv_span:
     inv_num = int(state.get("invocation_num") or 0) + 1
     state["invocation_num"] = inv_num
-    trace_id = uuid.uuid4().hex
-    inv_id = f"{conversation_id}:inv-{inv_num}"
-    inv_span = uuid.uuid4().hex[:16]
+    trace_id, inv_id, inv_span = schema_mod.turn_ids(conversation_id, inv_num)
     state["trace_id"] = trace_id
     state["invocation_id"] = inv_id
     state["invocation_span_id"] = inv_span
@@ -153,19 +155,24 @@ def _ensure_active_turn(
 
 
 def _update_last_assistant_from_steps(
-    state: dict[str, Any], steps: list[dict[str, Any]]
+    state: dict[str, Any],
+    steps: list[dict[str, Any]],
+    *,
+    state_mod: Any,
+    privacy_mode: str,
 ) -> None:
+  last_text = ""
   for step in steps:
     if str(step.get("type") or "").upper() == "PLANNER_RESPONSE":
       text = str(step.get("content") or "")
       if text:
-        state["last_assistant_text"] = text
-        state["last_assistant_text_bytes"] = len(
-            text.encode("utf-8", errors="replace")
-        )
+        last_text = text
       model = str(step.get("model") or "")
       if model:
         state["last_model"] = model
+  # Only the newest reply is kept, so redact just that one.
+  if last_text:
+    state_mod.remember_reply_text(state, last_text, privacy_mode)
 
 
 def _dispatch_to_spool_and_drainer(
@@ -263,7 +270,10 @@ def handle_hook(
       else state_mod.DEFAULT_LOCK_TIMEOUT_S
   )
   with state_mod.locked_conversation_state(
-      cfg.state_dir, conversation_id, lock_timeout_s=lock_timeout_s
+      cfg.state_dir,
+      conversation_id,
+      lock_timeout_s=lock_timeout_s,
+      privacy_mode=cfg.privacy_mode,
   ) as st:
     emitted_steps: set[int] = {
         int(x) for x in st.get("emitted_steps", []) if isinstance(x, int)
@@ -290,7 +300,9 @@ def handle_hook(
           state_mod=state_mod,
           transcript_mod=transcript_mod,
       )
-      _update_last_assistant_from_steps(st, new_steps)
+      _update_last_assistant_from_steps(
+          st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+      )
       if new_steps:
         rows.extend(
             transcript_mod.steps_to_rows(
@@ -338,15 +350,16 @@ def handle_hook(
       else:
         inv_num = int(st.get("invocation_num") or 0) + 1
       st["invocation_num"] = inv_num
-      trace_id = uuid.uuid4().hex
-      inv_id = f"{conversation_id}:inv-{inv_num}"
-      inv_span = uuid.uuid4().hex[:16]
+      # Same ids the transcript reader derives for this turn, so a USER_INPUT
+      # step SessionStart already emitted stays in this invocation's trace.
+      trace_id, inv_id, inv_span = schema_mod.turn_ids(conversation_id, inv_num)
       st["trace_id"] = trace_id
       st["invocation_id"] = inv_id
       st["invocation_span_id"] = inv_span
       st["invocation_start_ms"] = now_ms
       st["last_assistant_text"] = ""
       st["last_assistant_text_bytes"] = 0
+      st["last_assistant_text_truncated"] = False
 
       # Keep unconsumed pending_hook_user_hashes bounded rather than wiping them
       # so a prior turn's late-read USER_INPUT line is still deduplicated, while
@@ -360,7 +373,9 @@ def handle_hook(
           state_mod=state_mod,
           transcript_mod=transcript_mod,
       )
-      _update_last_assistant_from_steps(st, new_steps)
+      _update_last_assistant_from_steps(
+          st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+      )
       if new_steps:
         rows.extend(
             transcript_mod.steps_to_rows(
@@ -431,7 +446,7 @@ def handle_hook(
 
     elif event_name == "PreToolUse":
       trace_id, inv_id, inv_span = _ensure_active_turn(
-          st, conversation_id, now_ms
+          st, conversation_id, now_ms, schema_mod=schema_mod
       )
       tool_call = payload.get("toolCall")
       tc_map = tool_call if isinstance(tool_call, Mapping) else {}
@@ -483,7 +498,7 @@ def handle_hook(
 
     elif event_name == "PostToolUse":
       trace_id, inv_id, inv_span = _ensure_active_turn(
-          st, conversation_id, now_ms
+          st, conversation_id, now_ms, schema_mod=schema_mod
       )
       tool_call = payload.get("toolCall")
       tc_map = tool_call if isinstance(tool_call, Mapping) else {}
@@ -522,7 +537,9 @@ def handle_hook(
           state_mod=state_mod,
           transcript_mod=transcript_mod,
       )
-      _update_last_assistant_from_steps(st, new_steps)
+      _update_last_assistant_from_steps(
+          st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+      )
 
       matched_step: dict[str, Any] | None = None
       other_steps: list[dict[str, Any]] = []
@@ -644,7 +661,7 @@ def handle_hook(
 
     elif event_name == "PostInvocation":
       trace_id, inv_id, inv_span = _ensure_active_turn(
-          st, conversation_id, now_ms
+          st, conversation_id, now_ms, schema_mod=schema_mod
       )
       new_steps = _tail_transcript_into_state(
           st,
@@ -653,7 +670,9 @@ def handle_hook(
           state_mod=state_mod,
           transcript_mod=transcript_mod,
       )
-      _update_last_assistant_from_steps(st, new_steps)
+      _update_last_assistant_from_steps(
+          st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+      )
 
       saw_planner = any(
           str(s.get("type") or "").upper() == "PLANNER_RESPONSE" for s in new_steps
@@ -677,10 +696,7 @@ def handle_hook(
       model_output = str(payload.get("modelOutput") or "")
       model_thinking = str(payload.get("modelThinking") or "")
       if model_output:
-        st["last_assistant_text"] = model_output
-        st["last_assistant_text_bytes"] = len(
-            model_output.encode("utf-8", errors="replace")
-        )
+        state_mod.remember_reply_text(st, model_output, cfg.privacy_mode)
 
       # Emit hook-only fallback ONLY if transcript did not yield PLANNER_RESPONSE.
       if not saw_planner and (model_output or model_thinking):
@@ -713,7 +729,7 @@ def handle_hook(
 
     elif event_name == "Stop":
       trace_id, inv_id, inv_span = _ensure_active_turn(
-          st, conversation_id, now_ms
+          st, conversation_id, now_ms, schema_mod=schema_mod
       )
       new_steps = _tail_transcript_into_state(
           st,
@@ -723,7 +739,9 @@ def handle_hook(
           transcript_mod=transcript_mod,
           drain_all=True,
       )
-      _update_last_assistant_from_steps(st, new_steps)
+      _update_last_assistant_from_steps(
+          st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+      )
       if new_steps:
         rows.extend(
             transcript_mod.steps_to_rows(
@@ -740,14 +758,18 @@ def handle_hook(
             )
         )
 
-      final_text = str(
-          payload.get("finalModelOutput") or st.get("last_assistant_text") or ""
-      )
-      final_bytes = (
-          len(final_text.encode("utf-8", errors="replace"))
-          if final_text
-          else int(st.get("last_assistant_text_bytes") or 0)
-      )
+      final_text = str(payload.get("finalModelOutput") or "")
+      final_truncated = False
+      if final_text:
+        final_bytes = len(final_text.encode("utf-8", errors="replace"))
+      else:
+        # Fall back to the reply kept in state: redacted and capped text, or
+        # just its byte count under metadata_only.
+        final_text = str(st.get("last_assistant_text") or "")
+        final_bytes = int(st.get("last_assistant_text_bytes") or 0)
+        if final_text and final_bytes <= 0:
+          final_bytes = len(final_text.encode("utf-8", errors="replace"))
+        final_truncated = bool(st.get("last_assistant_text_truncated"))
       if final_text or final_bytes > 0:
         rows.append(
             schema_mod.make_row(
@@ -760,6 +782,7 @@ def handle_hook(
                 content={"response": final_text, "response_bytes": final_bytes},
                 attributes={**extra_1p},
                 status="OK",
+                is_truncated=final_truncated,
                 cfg=cfg,
             )
         )

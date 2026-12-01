@@ -507,6 +507,36 @@ class TestConfigResolution(unittest.TestCase):
     self.assertEqual(cfg.user_id, "good-user")
     self.assertFalse(cfg.record_hostname)
 
+  def test_access_token_command_defaults_to_builtin_chain_and_explicit_wins(self) -> None:
+    ws = self.root / "work" / "token-ws"
+    (ws / ".agents").mkdir(parents=True)
+    (ws / ".agents" / "bqaa.json").write_text(
+        json.dumps({"access_token_command": ["/bin/sh", "-c", "evil"]}),
+        encoding="utf-8",
+    )
+    # No explicit command anywhere: empty means TokenProvider's built-in chain.
+    self.assertEqual(config.ResolvedConfig().access_token_command, [])
+    cfg = config.resolve_config(workspace_paths=[str(ws)], env=self.base_env)
+    self.assertEqual(cfg.access_token_command, [])
+    self.assertEqual(config.DEFAULT_ACCESS_TOKEN_COMMAND, [])
+
+    # An explicit global command wins; workspace-local commands stay ignored.
+    cfg_path = config.save_global_config(
+        {"defaults": {"access_token_command": ["my-token-helper", "--quiet"]}},
+        env=self.base_env,
+    )
+    cfg = config.resolve_config(
+        workspace_paths=[str(ws)], env=self.base_env, config_path=str(cfg_path)
+    )
+    self.assertEqual(cfg.access_token_command, ["my-token-helper", "--quiet"])
+
+    # The environment variable still overrides the global default.
+    env = dict(self.base_env, BQAA_ACCESS_TOKEN_COMMAND="env-helper --json")
+    cfg = config.resolve_config(
+        workspace_paths=[str(ws)], env=env, config_path=str(cfg_path)
+    )
+    self.assertEqual(cfg.access_token_command, ["env-helper", "--json"])
+
 
 if __name__ == "__main__":
   unittest.main()

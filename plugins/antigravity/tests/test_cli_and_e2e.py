@@ -544,6 +544,125 @@ class CliAndE2ETests(unittest.TestCase):
                     f"Unexpected control char {ch!r} in status output",
                 )
 
+    def _set_global_token_command(self, cmd: list[str] | None) -> None:
+        data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        defaults = data.setdefault("defaults", {})
+        if cmd is None:
+            defaults.pop("access_token_command", None)
+        else:
+            defaults["access_token_command"] = cmd
+        self.config_path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_doctor_credentials_detected_requires_a_real_credential_source(self) -> None:
+        fixture = self._make_valid_plugin_fixture()
+        r_en = self._run_cli([
+            "enable",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--gcp-project", "demo-gcp",
+            "--dataset", "agent_analytics",
+        ])
+        self.assertEqual(r_en.returncode, 0, r_en.stderr)
+
+        def _exe(directory: Path, name: str) -> Path:
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / name
+            path.write_text("#!/bin/sh\necho tok\n", encoding="utf-8")
+            path.chmod(0o755)
+            return path
+
+        empty_bin = self.root / "empty_bin"
+        empty_bin.mkdir()
+        gcloud_bin = _exe(self.root / "gcloud_bin", "gcloud").parent
+        helper_bin = _exe(self.root / "helper_bin", "token-helper").parent
+        adc_file = self.root / "adc.json"
+        adc_file.write_text(json.dumps({"type": "authorized_user"}), encoding="utf-8")
+
+        cases = [
+            ("nothing", None, {}, False),
+            ("env_token", None, {"BQAA_ACCESS_TOKEN": "tok"}, True),
+            ("adc_file", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_file)}, True),
+            ("gcloud_on_path", None, {"PATH": str(gcloud_bin)}, True),
+            ("command_absolute_path", [sys.executable, "-c", "print(1)"], {}, True),
+            ("command_on_path", ["token-helper"], {"PATH": str(helper_bin)}, True),
+            ("command_missing", ["no-such-token-helper"], {}, False),
+            # An explicit command replaces the built-in chain, so an ADC file
+            # does not rescue a command that cannot run.
+            (
+                "command_missing_with_adc",
+                [str(self.root / "missing" / "token-helper")],
+                {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_file)},
+                False,
+            ),
+        ]
+        for label, cmd, extra, expected in cases:
+            with self.subTest(case=label):
+                self._set_global_token_command(cmd)
+                env = {"PATH": str(empty_bin), "BQAA_ACCESS_TOKEN": ""}
+                env.update(extra)
+                proc = self._run_cli(
+                    [
+                        "doctor", "--json",
+                        "--config", str(self.config_path),
+                        "--workspace", str(self.workspace),
+                        "--plugin-root", str(fixture),
+                    ],
+                    extra_env=env,
+                )
+                checks = {c["name"]: c for c in json.loads(proc.stdout)["checks"]}
+                cred = checks["credentials_detected"]
+                self.assertIs(cred["ok"], expected, cred)
+                self.assertEqual(proc.returncode, 0 if expected else 1, proc.stdout)
+                if cmd:
+                    self.assertNotIn(" ".join(cmd), proc.stdout)
+
+    def test_projects_and_status_never_print_token_command_unredacted(self) -> None:
+        secret = "FAKE_CMD_" + "SECRET_31337"
+        spaced_secret = "FAKE_CMD_" + "SPACED_42"
+        r_en = self._run_cli([
+            "enable",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--gcp-project", "demo-gcp",
+            "--dataset", "agent_analytics",
+        ])
+        self.assertEqual(r_en.returncode, 0, r_en.stderr)
+        self._set_global_token_command(
+            ["token-helper", f"--api-key={secret}", "--client-secret", spaced_secret]
+        )
+        redacted = ["token-helper", "--api-key=[REDACTED]", "--client-secret", "[REDACTED]"]
+        for args in (["projects", "--json"], ["projects"], ["status", "--json"], ["status"]):
+            with self.subTest(args=args):
+                proc = self._run_cli([
+                    *args,
+                    "--config", str(self.config_path),
+                    "--workspace", str(self.workspace),
+                ])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn(secret, proc.stdout)
+                self.assertNotIn(spaced_secret, proc.stdout)
+        projects = json.loads(self._run_cli([
+            "projects", "--json", "--config", str(self.config_path),
+        ]).stdout)
+        self.assertEqual(projects["defaults"]["access_token_command"], redacted)
+        status = json.loads(self._run_cli([
+            "status", "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ]).stdout)
+        self.assertEqual(status["access_token_command"], redacted)
+        self.assertEqual(status["access_token_source"], "access_token_command")
+
+        # Without an explicit command, status reports the built-in chain.
+        self._set_global_token_command(None)
+        default_status = json.loads(self._run_cli([
+            "status", "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ]).stdout)
+        self.assertEqual(default_status["access_token_command"], [])
+        self.assertEqual(default_status["access_token_source"], "built-in")
+
     def test_zero_pycache_written_inside_plugin_dir(self) -> None:
         self._run_cli(["status", "--json", "--config", str(self.config_path)])
         caches = [p for p in _PLUGIN_ROOT.rglob("__pycache__")]
