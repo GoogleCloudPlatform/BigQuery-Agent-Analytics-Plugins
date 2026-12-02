@@ -1,0 +1,340 @@
+# Looker Studio Dashboard Blueprint — Antigravity Agent Analytics
+
+This guide provides a turnkey, 3-page Looker Studio executive and operational
+dashboard built directly on the canonical deduplicated Antigravity BigQuery
+views in [`sql/views/`](../../sql/views/v_antigravity_events_dedup.sql) and the
+configurable pricing view in [`sql/model_pricing.sql`](../../sql/model_pricing.sql).
+
+> **Important note on cost metrics**: Every USD figure displayed by this
+> dashboard is **Estimated USD spend** or **Estimated cache savings (USD)**
+> derived from [`antigravity_model_pricing`](../../sql/model_pricing.sql).
+> Seeded rows are illustrative placeholder list rates—update them to match your
+> billing agreement before sharing cost views with finance or leadership.
+> Estimates cover uncached input, cached input, optional cache-creation/write,
+> and output (`candidates_token_count`) tokens; reasoning/thinking tokens are
+> not separately exported by the current writer.
+
+## 1. Prerequisites
+
+1. **Populated `agent_events` v2 table**: Events written by the
+   `bigquery-agent-analytics-antigravity` plugin into
+   `{PROJECT}.{DATASET}.{TABLE}` (schema in
+   [`sql/agent_events_ddl.sql`](../../sql/agent_events_ddl.sql)).
+2. **BigQuery CLI (`bq`) or BigQuery Studio** with permissions to create views
+   and tables in `{PROJECT}.{DATASET}` (`roles/bigquery.dataEditor` and
+   `roles/bigquery.jobUser`).
+3. **Looker Studio viewer access**: Dashboard builders and viewers need
+   `roles/bigquery.jobUser` on the querying project and
+   `roles/bigquery.dataViewer` on the reporting dataset (see
+   [`examples/README.md`](../../examples/README.md) for least-privilege IAM and
+   Authorized View isolation).
+
+## 2. One-Minute View Deployment
+
+Deploy the views in exact dependency order (`v_antigravity_events_dedup` first,
+daily rollup views second, and `model_pricing.sql` last because
+`v_antigravity_daily_estimated_cost` joins `v_antigravity_daily_usage_by_model`
+with `antigravity_model_pricing`). Re-running this loop is safe and
+non-destructive: `sql/model_pricing.sql` uses `CREATE TABLE IF NOT EXISTS` and
+an insert-only `MERGE`, so customized rates in `antigravity_model_pricing` are
+preserved.
+
+```bash
+export PROJECT="my-gcp-project"
+export DATASET="agent_analytics"
+export TABLE="agent_events"
+
+for sql_file in \
+  plugins/antigravity/sql/views/v_antigravity_events_dedup.sql \
+  plugins/antigravity/sql/views/v_antigravity_daily_usage_by_project.sql \
+  plugins/antigravity/sql/views/v_antigravity_daily_usage_by_model.sql \
+  plugins/antigravity/sql/views/v_antigravity_daily_usage_by_user.sql \
+  plugins/antigravity/sql/views/v_antigravity_tool_health.sql \
+  plugins/antigravity/sql/model_pricing.sql; do
+  echo "Deploying ${sql_file}..."
+  python3 -B - "${sql_file}" "${PROJECT}" "${DATASET}" "${TABLE}" <<'PY' \
+    | bq --project_id="${PROJECT}" query --use_legacy_sql=false
+import pathlib, sys
+src, project, dataset, table = sys.argv[1:5]
+sql = pathlib.Path(src).read_text(encoding="utf-8")
+sql = sql.replace("{PROJECT}", project).replace("{DATASET}", dataset).replace("{TABLE}", table)
+sys.stdout.write(sql)
+PY
+done
+```
+
+### Verify Model Pricing Coverage Before Sharing
+
+Immediately after deployment, check for any active models in your data that do
+not match a pattern in `antigravity_model_pricing` (unpriced models show `NULL`
+for `estimated_usd_spend` rather than `$0.00`):
+
+```sql
+SELECT DISTINCT
+  model,
+  matched_model_pattern,
+  has_pricing_rate
+FROM `my-gcp-project.agent_analytics.v_antigravity_daily_estimated_cost`
+WHERE event_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 28 DAY)
+ORDER BY has_pricing_rate ASC, model ASC;
+```
+
+Update `antigravity_model_pricing` with your contracted per-1M-token rates (and
+insert a new row with a newer `effective_date` whenever rates change over time)
+before opening Looker Studio.
+
+## 3. Recommended Looker Studio Data Sources
+
+Create one Looker Studio BigQuery data source per view (using the **BigQuery**
+connector -> **My Projects** -> `{PROJECT}` -> `{DATASET}`). Set the default
+**Date Range Dimension** to `event_date` on every source and add a report-level
+**Drop-down list** filter control on `agy_project` (field names align across
+all views so cross-filtering works out of the box):
+
+| Data Source View | Grain | Date Range Dimension | Recommended Filter Controls | Primary Dashboard Pages |
+| --- | --- | --- | --- | --- |
+| [`v_antigravity_daily_usage_by_project`](../../sql/views/v_antigravity_daily_usage_by_project.sql) | `(event_date, agy_project)` | `event_date` | `agy_project` | Page 1, Page 3 |
+| [`v_antigravity_daily_estimated_cost`](../../sql/model_pricing.sql) | `(event_date, agy_project, model)` | `event_date` | `agy_project`, `model` | Page 1 |
+| [`v_antigravity_daily_usage_by_model`](../../sql/views/v_antigravity_daily_usage_by_model.sql) | `(event_date, agy_project, model)` | `event_date` | `agy_project`, `model` | Page 1 (raw token drilldown) |
+| [`v_antigravity_daily_usage_by_user`](../../sql/views/v_antigravity_daily_usage_by_user.sql) | `(event_date, user_id, agy_project)` | `event_date` | `agy_project`, `user_id` | Page 1 (window unique users) |
+| [`v_antigravity_tool_health`](../../sql/views/v_antigravity_tool_health.sql) | `(event_date, agy_project, tool_name)` | `event_date` | `agy_project`, `tool_name` | Page 2 |
+| [`v_antigravity_events_dedup`](../../sql/views/v_antigravity_events_dedup.sql) | Per canonical event | `event_date` | `agy_project`, `privacy_mode`, `plugin_version` | Page 3 (privacy & trace links; raw table access) |
+
+> **Important aggregation note**: Do not `SUM(active_users)` across multiple
+> days from `v_antigravity_daily_usage_by_project`—that counts a developer active
+> on 5 days as 5 users. For a multi-day **Unique Active Users** scorecard, bind
+> `COUNT_DISTINCT(user_id)` on `v_antigravity_daily_usage_by_user`. Similarly,
+> compute multi-day rates (`Cache Hit Share`, `Tool Error Rate`, `Truncation
+> Rate`) using ratio calculated fields (`SUM(numerator) / SUM(denominator)`)
+> rather than averaging daily percentages.
+
+## 4. Three-Page Dashboard Blueprint
+
+### Page 1: Executive Adoption & Estimated Cost Overview
+
+**Controls (top bar):**
+- **Report-level Date range control**: Default `Last 28 days` (bound to `event_date`).
+- **Report-level Filter control**: `agy_project` (multi-select; filters every
+  chart and scorecard on Page 1).
+- **Model-scoped Filter control**: `model` (multi-select, grouped with the
+  model-grain scorecards and charts bound to `v_antigravity_daily_estimated_cost`
+  below so project-grain adoption scorecards stay visually separated and never
+  show mismatched totals when filtering by `model`).
+- **Header disclaimer text box**: *"USD metrics represent Estimated USD spend
+  and Estimated cache savings computed from `antigravity_model_pricing` (input,
+  cached input, cache write, and output tokens; reasoning/thinking tokens are
+  not separately exported). Verify rates against your billing agreement."*
+
+**Row 1A — Project-Grain Adoption Scorecards (2 cards; respond to Date & `agy_project` only):**
+
+| Card Title | Data Source | Metric / Calculated Field Formula | Format |
+| --- | --- | --- | --- |
+| Unique Active Developers | `v_antigravity_daily_usage_by_user` | `COUNT_DISTINCT(user_id)` | Number |
+| Completed Turns | `v_antigravity_daily_usage_by_project` | `SUM(turns)` | Compact Number |
+
+**Row 1B — Model-Grain Token, Cost & Coverage Scorecards (5 cards; respond to Date, `agy_project`, & `model`):**
+
+| Card Title | Data Source | Metric / Calculated Field Formula | Format |
+| --- | --- | --- | --- |
+| Total Tokens | `v_antigravity_daily_estimated_cost` | `SUM(total_token_count)` | Compact Number |
+| Prompt Cache Hit Share | `v_antigravity_daily_estimated_cost` | `SUM(cached_content_token_count) / SUM(prompt_token_count)` | Percent (`0.0%`) |
+| Estimated USD Spend | `v_antigravity_daily_estimated_cost` | `SUM(estimated_usd_spend)` | Currency (`$#,##0.00`) |
+| Estimated Cache Savings (USD) | `v_antigravity_daily_estimated_cost` | `SUM(estimated_cache_savings_usd)` | Currency (`$#,##0.00`) |
+| Unpriced LLM Calls | `v_antigravity_daily_estimated_cost` | `SUM(IF(has_pricing_rate, 0, llm_calls))` | Number (conditional format: `> 0` amber/red alert) |
+
+**Row 2 — Adoption & Cache Efficiency Trends (2 charts side by side):**
+
+1. **Daily Active Users & Sessions** (Time-series Combo Chart, project-grain):
+   - Data source: `v_antigravity_daily_usage_by_user` (recommended when multiple
+     projects may be selected, avoiding cross-project user double-counting) or
+     `v_antigravity_daily_usage_by_project`
+   - Dimension: `event_date`
+   - Metrics: `COUNT_DISTINCT(user_id)` (Left Axis, Line) and `SUM(sessions)`
+     (Right Axis, Bars).
+   - Sort: `event_date` Ascending.
+2. **Cache Hit Share vs. Estimated Cache Savings (USD)** (Time-series Combo Chart, model-grain):
+   - Data source: `v_antigravity_daily_estimated_cost`
+   - Dimension: `event_date`
+   - Metrics:
+     - `Cache Hit Share` = `SUM(cached_content_token_count) / SUM(prompt_token_count)` (Left Axis, Line, Percent)
+     - `Estimated Cache Savings (USD)` = `SUM(estimated_cache_savings_usd)` (Right Axis, Bars, Currency)
+   - Sort: `event_date` Ascending.
+
+**Row 3 — Per-Project & Per-Model Breakdown Table (model-grain):**
+
+- Chart type: Table with summary row and heatmap bars.
+- Data source: `v_antigravity_daily_estimated_cost`
+- Dimensions: `agy_project`, `model`
+- Metrics:
+  - `SUM(llm_calls)` (`LLM Calls`)
+  - `SUM(uncached_input_token_count)` (`Uncached Input Tokens`)
+  - `SUM(cached_content_token_count)` (`Cached Input Tokens`)
+  - `SUM(cache_creation_input_token_count)` (`Cache Write Tokens`)
+  - `SUM(candidates_token_count)` (`Output Tokens`)
+  - `Cache Hit Share` = `SUM(cached_content_token_count) / SUM(prompt_token_count)`
+  - `SUM(estimated_usd_spend)` (`Estimated USD Spend`)
+  - `SUM(estimated_cache_savings_usd)` (`Estimated Cache Savings (USD)`)
+  - `SUM(IF(has_pricing_rate, 0, llm_calls))` (`Unpriced LLM Calls`)
+- Default sort: `Estimated USD Spend` Descending, secondary `SUM(total_token_count)` Descending.
+- Conditional formatting:
+  - `Cache Hit Share >= 0.50` -> soft green background
+  - `Cache Hit Share < 0.20` -> soft amber background
+  - `Unpriced LLM Calls > 0` or `Estimated USD Spend IS NULL` -> soft amber
+    highlight alerting operators to add a rate pattern to
+    `antigravity_model_pricing`.
+
+---
+
+### Page 2: Tool Reliability, Exit Codes & Latency
+
+**Page controls:** Date range (`event_date`), `agy_project`, `tool_name`.
+
+**Row 1 — Reliability Scorecards (5 cards, source `v_antigravity_tool_health`):**
+
+| Card Title | Metric / Calculated Field Formula | Format |
+| --- | --- | --- |
+| Total Tool Calls | `SUM(calls)` | Compact Number |
+| Tool Failures | `SUM(failures)` | Number |
+| Overall Tool Error Rate | `SUM(failures) / SUM(calls)` | Percent (`0.00%`) |
+| Non-Zero Exit Codes | `SUM(nonzero_exit_codes)` | Number |
+| Peak Daily P95 Latency (ms) | `MAX(p95_latency_ms)` | Number (`#,##0 ms`) |
+
+**Row 2 — Failure Trend & Latency Distribution (2 charts side by side):**
+
+1. **Daily Tool Failure Rate & Non-Zero Exit Codes** (Time-series Combo Chart):
+   - Data source: `v_antigravity_tool_health`
+   - Dimension: `event_date`
+   - Metrics: `SUM(failures) / SUM(calls)` (Left Axis, Line, Percent) and
+     `SUM(nonzero_exit_codes)` (Right Axis, Bars, Number).
+   - Sort: `event_date` Ascending.
+2. **Tool Latency by Tool (`p50` vs. Peak Daily `p95`)** (Horizontal Bar Chart):
+   - Data source: `v_antigravity_tool_health`
+   - Dimension: `tool_name`
+   - Metrics:
+     - `Weighted Avg Latency (ms)` = `SUM(avg_latency_ms * calls) / SUM(IF(avg_latency_ms IS NOT NULL, calls, 0))`
+     - `Peak Daily P50 (ms)` = `MAX(p50_latency_ms)`
+     - `Peak Daily P95 (ms)` = `MAX(p95_latency_ms)`
+   - Sort: `Peak Daily P95 (ms)` Descending (Top 15 tools).
+   - Note: Never use `AVG(p95_latency_ms)` across days; `MAX(p95_latency_ms)`
+     surfaces worst-day tail latency cleanly. If you need exact multi-day tool
+     latency quantiles across a date range, query `v_antigravity_events_dedup`
+     directly with `WHERE event_type = 'TOOL_COMPLETED'` and
+     `APPROX_QUANTILES(total_latency_ms, 100)[SAFE_OFFSET(95)]` (note that
+     [`sql/value_queries.sql`](../../sql/value_queries.sql) Query 4 computes
+     multi-day **turn** `INVOCATION_COMPLETED` latency quantiles rather than
+     per-tool quantiles).
+
+**Row 3 — Friction Leaderboard & Project x Tool Heatmap:**
+
+1. **Non-Zero Exit-Code & Failure Leaderboard** (Table):
+   - Data source: `v_antigravity_tool_health`
+   - Dimensions: `agy_project`, `tool_name`
+   - Metrics: `SUM(calls)`, `SUM(failures)`, `SUM(failures) / SUM(calls)` (`Error Rate`),
+     `SUM(nonzero_exit_codes)`, `MAX(p95_latency_ms)` (`Peak Daily P95 ms`).
+   - Sort: `SUM(failures)` Descending, secondary `SUM(nonzero_exit_codes)` Descending.
+   - Conditional formatting:
+     - `Error Rate >= 0.10` -> soft red background
+     - `Error Rate >= 0.05` and `< 0.10` -> soft amber background
+2. **Project x Tool Failure Rate Heatmap** (Pivot Table with Heatmap):
+   - Data source: `v_antigravity_tool_health`
+   - Row dimension: `agy_project`
+   - Column dimension: `tool_name`
+   - Metric: `SUM(failures) / SUM(calls)` (`Error Rate`, Percent)
+   - Conditional formatting: Color scale from white (`0%`) to amber (`5%`) to
+     red (`>= 15%`).
+
+---
+
+### Page 3: Trace Health, Privacy & Governance
+
+> **Authorized Views & payload isolation note**: Row 2 Chart 1 and Row 3 below
+> bind `v_antigravity_events_dedup`, which exposes raw event columns
+> (`content`, `attributes`, `error_message`). If your organization isolates
+> dashboard viewers to aggregated-only Authorized Views per
+> [`examples/README.md`](../../examples/README.md) Recipe C, either omit Page 3
+> from the viewer-facing report, build Page 3 solely from
+> `v_antigravity_daily_usage_by_project` (`privacy_modes`, `truncated_rows`,
+> `error_rows`), or enforce `metadata_only` ingestion on the source table.
+
+**Page controls:** Date range (`event_date`), `agy_project`, `privacy_mode`.
+
+**Row 1 — Governance Scorecards (4 cards):**
+
+| Card Title | Data Source | Metric / Calculated Field Formula | Format |
+| --- | --- | --- | --- |
+| Canonical Events | `v_antigravity_daily_usage_by_project` | `SUM(total_events)` | Compact Number |
+| Truncated Rows | `v_antigravity_daily_usage_by_project` | `SUM(truncated_rows)` | Number |
+| Truncation Rate | `v_antigravity_daily_usage_by_project` | `SUM(truncated_rows) / SUM(total_events)` | Percent (`0.00%`) |
+| Error Rows | `v_antigravity_daily_usage_by_project` | `SUM(error_rows)` | Number |
+
+**Row 2 — Privacy Mode Split & Truncation Trend (2 charts side by side):**
+
+1. **Privacy Mode Distribution (`full` vs. `metadata_only`)** (Donut or Stacked Bar Chart):
+   - Data source: `v_antigravity_events_dedup`
+   - Dimension: `privacy_mode` (or `event_date` with breakdown dimension `privacy_mode`
+     for a 100% stacked bar chart over time)
+   - Metric: Looker Studio built-in `Record Count`
+2. **Daily Truncation Rate & Error Rows** (Time-series Combo Chart):
+   - Data source: `v_antigravity_daily_usage_by_project`
+   - Dimension: `event_date`
+   - Metrics: `SUM(truncated_rows) / SUM(total_events)` (Left Axis, Line, Percent)
+     and `SUM(error_rows)` (Right Axis, Bars, Number).
+   - Sort: `event_date` Ascending.
+
+**Row 3 — Workspace Governance Table & Trace Drill-Down:**
+
+- Chart type: Table.
+- Data source: `v_antigravity_events_dedup`
+- Dimensions: `agy_project`, `privacy_mode`, `plugin_version`
+- Metrics: `COUNT_DISTINCT(session_id)` (`Sessions`), `Record Count` (`Events`),
+  `SUM(IF(is_truncated, 1, 0))` (`Truncated Rows`),
+  `SUM(IF(status = 'ERROR', 1, 0))` (`Error Rows`).
+- Sort: `Events` Descending.
+- Conditional formatting:
+  - `privacy_mode = 'full'` -> optional blue/amber review highlight for orgs
+    migrating sensitive repos to `metadata_only`.
+  - `Truncated Rows / Events > 0.05` -> soft amber alert (review `max_row_bytes`
+    or verbose tool outputs).
+
+**Drill-down to Individual Turn Spans (BigQuery Studio):**
+
+When Page 2 or Page 3 surfaces an anomalous `agy_project` or error spike, jump
+to BigQuery Studio and run:
+1. [`sql/sample_queries.sql`](../../sql/sample_queries.sql) **Query 5** (per-turn
+   overview) filtered by `agent = '<agy_project>'` to find the failing
+   `trace_id`.
+2. [`sql/sample_queries.sql`](../../sql/sample_queries.sql) **Query 6**
+   (single-turn `@trace_id` span tree) to inspect parent/child spans, tool exit
+   codes, and sanitized `error_message` values.
+3. [`sql/value_queries.sql`](../../sql/value_queries.sql) **Query 5** to audit
+   redaction counts (`attributes.redaction.values`), truncation rates, and
+   privacy modes across all workspaces.
+
+## 5. BigQuery Partition Pruning & BI Engine Best Practices
+
+- **Table layout**: `agent_events` is partitioned by `DATE(timestamp)` and
+  clustered by `(event_type, agent, user_id)` (see
+  [`sql/agent_events_ddl.sql`](../../sql/agent_events_ddl.sql)).
+- **Always filter on `event_date`**: Bind Looker Studio's Date Range Dimension
+  to `event_date` on every data source and default the report to a bounded window
+  (e.g., 14 or 28 days).
+- **Windowed deduplication & large tables (`> 10M` rows)**: Because
+  `v_antigravity_events_dedup` deduplicates globally across `PARTITION BY event_id`
+  (preserving accuracy even when a retry crosses UTC midnight), BigQuery cannot
+  push an `event_date` predicate past that window function into raw-table
+  partition pruning. For small-to-medium teams (tens to hundreds of thousands of
+  events), querying the views directly is fast and inexpensive. For high-volume
+  organizations:
+  1. Enable a **BigQuery BI Engine** reservation on the reporting project to
+     cache hot Looker Studio queries in memory with sub-second response times.
+  2. Materialize the daily rollups (`v_antigravity_daily_usage_by_project`,
+     `v_antigravity_daily_usage_by_model`, `v_antigravity_daily_usage_by_user`,
+     `v_antigravity_tool_health`) into date-partitioned summary tables via a
+     daily scheduled query scanning a bounded lookback window (for example, the
+     last 3 UTC days merged by `event_date`), and point Looker Studio at those
+     partitioned summary tables.
+- **Keep raw payloads isolated**: Grant Looker Studio viewers access only to
+  the aggregated `v_antigravity_daily_*` and `v_antigravity_tool_health` views
+  via BigQuery Authorized Views when raw prompt/response text in `agent_events`
+  must remain restricted. See [`examples/README.md`](../../examples/README.md)
+  for IAM setup commands.

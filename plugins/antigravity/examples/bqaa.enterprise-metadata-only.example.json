@@ -1,0 +1,22 @@
+{
+  "allow_workspace_destination_override": false,
+  "defaults": {
+    "enabled": true,
+    "gcp_project": "corp-agent-observability-prod",
+    "dataset": "agent_analytics",
+    "table": "agent_events",
+    "location": "US",
+    "privacy_mode": "metadata_only",
+    "auto_create_table": false,
+    "record_hostname": false,
+    "tags": {
+      "compliance": "strict",
+      "data_class": "metadata-only"
+    }
+  },
+  "projects": {
+    "/Users/dev/work/untracked-scratch": {
+      "enabled": false
+    }
+  }
+}
