@@ -182,10 +182,14 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         r"ROW_NUMBER\(\)\s+OVER\s*\(\s*PARTITION BY event_id ORDER BY timestamp ASC\s*\)\s*=\s*1",
     )
     # Step 2: TOOL_COMPLETED step_index + transcript_pending deduplication
-    # preferring non-pending rows (0) before pending rows (1) with ASC ordering.
+    # with null-safe event_type guard and non-pending (0) before pending (1) ASC.
     self.assertIn("TOOL_COMPLETED", text)
     self.assertIn("$.step_index", text)
     self.assertIn("$.transcript_pending", text)
+    self.assertRegex(
+        code,
+        r"QUALIFY\s+event_type\s+IS\s+NULL\s+OR\s+event_type\s*!=\s*''",
+    )
     self.assertRegex(
         text,
         r"PARTITION BY session_id,\s*event_type,\s*JSON_VALUE\(attributes,\s*'\$\.step_index'\)",
@@ -207,21 +211,36 @@ class TestSqlViewsAndPricing(unittest.TestCase):
           rf"\bAS\s+{re.escape(col)}\b",
           f"Convenience column alias {col!r} missing from v_antigravity_events_dedup.sql",
       )
-    # Token fallback safety: GREATEST(0, ...) for uncached_input_token_count
-    # and cache_creation_input_token_count included in total_token_count fallback.
+    # Token fallback safety: current rows (uncached_input_token_count IS NOT NULL)
+    # keep raw_prompt_token_count and raw_uncached_input_token_count, while
+    # legacy rows omitting uncached_input_token_count treat raw_prompt_token_count
+    # as uncached-only and add cached_content_token_count into prompt & total.
     self.assertIn("$.usage_metadata.prompt_token_count", text)
     self.assertIn("$.usage_metadata.uncached_input_token_count", text)
     self.assertIn("$.usage_metadata.cached_content_token_count", text)
     self.assertIn("$.usage_metadata.cache_creation_input_token_count", text)
     self.assertIn("$.usage_metadata.candidates_token_count", text)
     self.assertIn("$.usage_metadata.total_token_count", text)
-    self.assertRegex(
+    self.assertNotIn(
+        "GREATEST(",
         code,
-        r"GREATEST\(\s*0\s*,\s*COALESCE\(raw_prompt_token_count,\s*0\)\s*-\s*COALESCE\(raw_cached_content_token_count,\s*0\)\s*\)",
+        "Legacy rows stored uncached-only in prompt_token_count; do not subtract cached from prompt",
     )
     self.assertRegex(
         code,
-        r"COALESCE\(raw_prompt_token_count,\s*0\)\s*\+\s*COALESCE\(raw_cache_creation_input_token_count,\s*0\)\s*\+\s*COALESCE\(raw_candidates_token_count,\s*0\)",
+        r"WHEN\s+raw_uncached_input_token_count\s+IS\s+NOT\s+NULL\s+THEN\s+raw_prompt_token_count\s+"
+        r"WHEN\s+raw_prompt_token_count\s+IS\s+NOT\s+NULL\s+OR\s+raw_cached_content_token_count\s+IS\s+NOT\s+NULL\s+THEN\s+"
+        r"COALESCE\(raw_prompt_token_count,\s*0\)\s*\+\s*COALESCE\(raw_cached_content_token_count,\s*0\)",
+    )
+    self.assertRegex(
+        code,
+        r"WHEN\s+raw_uncached_input_token_count\s+IS\s+NOT\s+NULL\s+THEN\s+raw_uncached_input_token_count\s+"
+        r"ELSE\s+raw_prompt_token_count\s+END\s+AS\s+uncached_input_token_count",
+    )
+    self.assertRegex(
+        code,
+        r"COALESCE\(raw_prompt_token_count,\s*0\)\s*\+\s*COALESCE\(raw_cached_content_token_count,\s*0\)\s*\+\s*"
+        r"COALESCE\(raw_cache_creation_input_token_count,\s*0\)\s*\+\s*COALESCE\(raw_candidates_token_count,\s*0\)",
     )
 
   def test_rollup_views_depend_on_dedup_view_and_define_expected_metrics(self) -> None:
@@ -365,6 +384,18 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     self.assertIn("MERGE `{PROJECT}.{DATASET}.antigravity_model_pricing`", text)
     self.assertIn("placeholder", text.lower())
     self.assertIn("billing agreement", text.lower())
+    # Version-specific Claude patterns (never broad generation-spanning prefixes).
+    for pattern in (
+        "'claude-opus-4-5%'",
+        "'claude-opus-4-1%'",
+        "'claude-opus-4-0%'",
+        "'claude-sonnet-4-5%'",
+        "'claude-sonnet-4-0%'",
+        "'claude-haiku-4-5%'",
+    ):
+      self.assertIn(pattern, text)
+    for overly_broad in ("'claude-opus-4%'", "'claude-sonnet-4%'", "'claude-haiku-4%'"):
+      self.assertNotIn(overly_broad, text)
 
     self.assertIn(
         "CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_daily_estimated_cost`",
@@ -378,8 +409,8 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         code,
         r"LOWER\([^)]*model\)\s+LIKE\s+LOWER\([^)]*model_pattern\)",
     )
-    # Effective-date boundary and full grain (event_date, agy_project, model)
-    # in QUALIFY PARTITION BY + longest-pattern deduplication.
+    # Effective-date boundary, full grain (event_date, agy_project, model),
+    # longest-pattern deduplication, and deterministic rate tie-breakers.
     self.assertRegex(
         code,
         r"pricing_row\.effective_date\s*<=\s*usage_row\.event_date",
@@ -389,6 +420,13 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         r"QUALIFY\s+ROW_NUMBER\(\)\s+OVER\s*\(\s*PARTITION BY\s+usage_row\.event_date,\s*usage_row\.agy_project,\s*usage_row\.model\b",
     )
     self.assertRegex(code, r"LENGTH\([^)]*model_pattern\)\s+DESC")
+    self.assertRegex(
+        code,
+        r"pricing_row\.uncached_input_per_1m_usd\s+ASC,\s*"
+        r"pricing_row\.output_per_1m_usd\s+ASC,\s*"
+        r"pricing_row\.cached_input_per_1m_usd\s+ASC,\s*"
+        r"pricing_row\.cache_write_per_1m_usd\s+ASC",
+    )
 
     # Mutant-killer: estimated_usd_spend must price uncached_input_token_count
     # at uncached_input_per_1m_usd (never prompt_token_count, which already
@@ -426,6 +464,11 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     for idx, stmt in enumerate(stmts, 1):
       self.assertIn("@start", stmt, f"Query {idx} missing @start parameter")
       self.assertIn("@end", stmt, f"Query {idx} missing @end parameter")
+      self.assertNotRegex(
+          stmt,
+          r"\bBETWEEN\s+(?:DATE\()?@start",
+          f"Query {idx} must use half-open [start, end) bounds, never BETWEEN",
+      )
       self.assertIn(
           "{PROJECT}.{DATASET}.v_antigravity_",
           stmt,
@@ -437,11 +480,31 @@ class TestSqlViewsAndPricing(unittest.TestCase):
           f"Query {idx} should read canonical views rather than raw {{TABLE}}",
       )
 
-    # Query 2 uses estimated cost view; Query 3 uses tool health; Query 4 computes
-    # p50/p95 with SAFE_OFFSET; Query 6 uses daily_usage_by_user.
+    # Queries 1, 4, 5 filter raw events with half-open timestamp >= @start AND < @end.
+    for idx in (1, 4, 5):
+      self.assertRegex(
+          stmts[idx - 1],
+          r"timestamp\s*>=\s*@start\s+AND\s+timestamp\s*<\s*@end",
+          f"Query {idx} must use half-open timestamp >= @start AND timestamp < @end",
+      )
+    # Queries 2, 3, 6 filter daily views with half-open event_date >= DATE(@start) AND < DATE(@end).
+    for idx in (2, 3, 6):
+      self.assertRegex(
+          stmts[idx - 1],
+          r"event_date\s*>=\s*DATE\(@start\)\s+AND\s+event_date\s*<\s*DATE\(@end\)",
+          f"Query {idx} must use half-open event_date >= DATE(@start) AND event_date < DATE(@end)",
+      )
+
+    # Query 2 uses estimated cost view and counts llm_calls + llm_errors in
+    # unpriced_llm_calls; Query 3 uses tool health; Query 4 computes p50/p95
+    # with SAFE_OFFSET; Query 6 uses daily_usage_by_user.
     self.assertIn("v_antigravity_daily_estimated_cost", stmts[1])
     self.assertIn("estimated_usd_spend", stmts[1])
     self.assertIn("estimated_cache_savings_usd", stmts[1])
+    self.assertRegex(
+        stmts[1],
+        r"SUM\(IF\(NOT\s+has_pricing_rate,\s*llm_calls\s*\+\s*llm_errors,\s*0\)\)\s+AS\s+unpriced_llm_calls",
+    )
     self.assertIn("v_antigravity_tool_health", stmts[2])
     self.assertIn("SAFE_OFFSET(50)", stmts[3])
     self.assertIn("SAFE_OFFSET(95)", stmts[3])
@@ -622,6 +685,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("Estimated USD", text)
     self.assertIn("Estimated Cache Savings", text)
     self.assertIn("Unpriced LLM Calls", text)
+    self.assertIn("SUM(IF(has_pricing_rate, 0, llm_calls + llm_errors))", text)
     self.assertIn("Record Count", text)
     self.assertNotIn("COUNT(event_id)", text)
     self.assertIn("BI Engine", text)

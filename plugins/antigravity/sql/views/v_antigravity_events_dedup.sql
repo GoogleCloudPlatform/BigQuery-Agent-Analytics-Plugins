@@ -23,6 +23,16 @@
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`.
+--
+-- Legacy token normalization:
+--   Current writer rows populate `usage_metadata.uncached_input_token_count`
+--   with uncached input and `prompt_token_count` with `uncached + cached`.
+--   Initial v0.1.0 rows omitted `uncached_input_token_count`, storing
+--   uncached-only tokens in `prompt_token_count` and `in + out` in
+--   `total_token_count`. When `uncached_input_token_count` is NULL, this view
+--   normalizes `uncached_input_token_count`, `prompt_token_count`, and
+--   `total_token_count` to the canonical contract while preserving NULLs on
+--   non-LLM rows.
 
 CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
 OPTIONS (
@@ -73,7 +83,8 @@ canonical_events_cte AS (
     error_message,
     is_truncated
   FROM event_id_deduped_cte
-  QUALIFY event_type != 'TOOL_COMPLETED'
+  QUALIFY event_type IS NULL
+    OR event_type != 'TOOL_COMPLETED'
     OR session_id IS NULL
     OR JSON_VALUE(attributes, '$.step_index') IS NULL
     OR ROW_NUMBER() OVER (
@@ -152,31 +163,37 @@ SELECT
     ) AS INT64
   ) AS exit_code,
   SAFE_CAST(JSON_VALUE(attributes, '$.step_index') AS INT64) AS step_index,
-  raw_prompt_token_count AS prompt_token_count,
+  CASE
+    WHEN raw_uncached_input_token_count IS NOT NULL THEN raw_prompt_token_count
+    WHEN raw_prompt_token_count IS NOT NULL OR raw_cached_content_token_count IS NOT NULL THEN
+      COALESCE(raw_prompt_token_count, 0) + COALESCE(raw_cached_content_token_count, 0)
+    ELSE NULL
+  END AS prompt_token_count,
   CASE
     WHEN raw_uncached_input_token_count IS NOT NULL THEN raw_uncached_input_token_count
-    WHEN raw_prompt_token_count IS NOT NULL OR raw_cached_content_token_count IS NOT NULL THEN
-      GREATEST(
-        0,
-        COALESCE(raw_prompt_token_count, 0) - COALESCE(raw_cached_content_token_count, 0)
-      )
-    ELSE NULL
+    ELSE raw_prompt_token_count
   END AS uncached_input_token_count,
   raw_cached_content_token_count AS cached_content_token_count,
   raw_cache_creation_input_token_count AS cache_creation_input_token_count,
   raw_candidates_token_count AS candidates_token_count,
-  COALESCE(
-    raw_total_token_count,
-    CASE
-      WHEN raw_prompt_token_count IS NOT NULL
-        OR raw_cache_creation_input_token_count IS NOT NULL
-        OR raw_candidates_token_count IS NOT NULL
-        THEN COALESCE(raw_prompt_token_count, 0)
+  CASE
+    WHEN raw_uncached_input_token_count IS NOT NULL THEN
+      COALESCE(
+        raw_total_token_count,
+        COALESCE(raw_prompt_token_count, 0)
           + COALESCE(raw_cache_creation_input_token_count, 0)
           + COALESCE(raw_candidates_token_count, 0)
-      ELSE NULL
-    END
-  ) AS total_token_count,
+      )
+    WHEN raw_prompt_token_count IS NOT NULL
+      OR raw_cached_content_token_count IS NOT NULL
+      OR raw_cache_creation_input_token_count IS NOT NULL
+      OR raw_candidates_token_count IS NOT NULL
+      THEN COALESCE(raw_prompt_token_count, 0)
+        + COALESCE(raw_cached_content_token_count, 0)
+        + COALESCE(raw_cache_creation_input_token_count, 0)
+        + COALESCE(raw_candidates_token_count, 0)
+    ELSE raw_total_token_count
+  END AS total_token_count,
   SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_latency_ms,
   JSON_VALUE(attributes, '$.privacy_mode') AS privacy_mode,
   JSON_VALUE(attributes, '$.writer.version') AS plugin_version

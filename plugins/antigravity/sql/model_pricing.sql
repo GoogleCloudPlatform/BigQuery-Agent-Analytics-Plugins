@@ -105,7 +105,16 @@ USING (
     'Illustrative placeholder list rate - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
-    'claude-opus-4%' AS model_pattern,
+    'claude-opus-4-5%' AS model_pattern,
+    5.00 AS uncached_input_per_1m_usd,
+    0.50 AS cached_input_per_1m_usd,
+    6.25 AS cache_write_per_1m_usd,
+    25.00 AS output_per_1m_usd,
+    DATE '2025-01-01' AS effective_date,
+    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+  UNION ALL
+  SELECT
+    'claude-opus-4-1%' AS model_pattern,
     15.00 AS uncached_input_per_1m_usd,
     1.50 AS cached_input_per_1m_usd,
     18.75 AS cache_write_per_1m_usd,
@@ -114,7 +123,16 @@ USING (
     'Illustrative placeholder list rate - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
-    'claude-sonnet-4%' AS model_pattern,
+    'claude-opus-4-0%' AS model_pattern,
+    15.00 AS uncached_input_per_1m_usd,
+    1.50 AS cached_input_per_1m_usd,
+    18.75 AS cache_write_per_1m_usd,
+    75.00 AS output_per_1m_usd,
+    DATE '2025-01-01' AS effective_date,
+    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+  UNION ALL
+  SELECT
+    'claude-sonnet-4-5%' AS model_pattern,
     3.00 AS uncached_input_per_1m_usd,
     0.30 AS cached_input_per_1m_usd,
     3.75 AS cache_write_per_1m_usd,
@@ -123,11 +141,20 @@ USING (
     'Illustrative placeholder list rate - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
-    'claude-haiku-4%' AS model_pattern,
-    0.80 AS uncached_input_per_1m_usd,
-    0.08 AS cached_input_per_1m_usd,
-    1.00 AS cache_write_per_1m_usd,
-    4.00 AS output_per_1m_usd,
+    'claude-sonnet-4-0%' AS model_pattern,
+    3.00 AS uncached_input_per_1m_usd,
+    0.30 AS cached_input_per_1m_usd,
+    3.75 AS cache_write_per_1m_usd,
+    15.00 AS output_per_1m_usd,
+    DATE '2025-01-01' AS effective_date,
+    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+  UNION ALL
+  SELECT
+    'claude-haiku-4-5%' AS model_pattern,
+    1.00 AS uncached_input_per_1m_usd,
+    0.10 AS cached_input_per_1m_usd,
+    1.25 AS cache_write_per_1m_usd,
+    5.00 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
     'Illustrative placeholder list rate - update to match your billing agreement' AS notes
   UNION ALL
@@ -214,7 +241,11 @@ WITH matched_pricing_cte AS (
       LENGTH(REPLACE(REPLACE(pricing_row.model_pattern, '%', ''), '_', '')) DESC,
       LENGTH(pricing_row.model_pattern) DESC,
       pricing_row.effective_date DESC,
-      pricing_row.model_pattern ASC
+      pricing_row.model_pattern ASC,
+      pricing_row.uncached_input_per_1m_usd ASC,
+      pricing_row.output_per_1m_usd ASC,
+      pricing_row.cached_input_per_1m_usd ASC,
+      pricing_row.cache_write_per_1m_usd ASC
   ) = 1
 )
 SELECT

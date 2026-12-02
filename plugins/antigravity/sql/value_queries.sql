@@ -18,18 +18,23 @@
 -- Prerequisites:
 --   Deploy all views in `sql/views/*.sql` and `sql/model_pricing.sql` first.
 --
--- Replace {PROJECT} and {DATASET}, and bind query parameters:
---   @start  TIMESTAMP  (e.g. TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY), DAY))
---   @end    TIMESTAMP  (e.g. TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), DAY))
+-- Replace {PROJECT} and {DATASET}, and bind half-open `[start, end)` UTC
+-- day-aligned query parameters:
+--   @start  TIMESTAMP  (inclusive; e.g. TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY), DAY))
+--   @end    TIMESTAMP  (exclusive; e.g. TIMESTAMP_TRUNC(TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 1 DAY), DAY)
+--                       to include today cleanly, or TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), DAY) for complete UTC days)
 --
 -- Performance and windowing notes:
 --   - All views built on `v_antigravity_events_dedup` apply cross-day
 --     `PARTITION BY event_id` deduplication, so BigQuery scans full table
 --     history unless daily rollups are materialized into partitioned summary
 --     tables (see `dashboards/looker_studio/README.md`).
---   - Bind UTC day-aligned `@start` and `@end` (`TIMESTAMP_TRUNC(..., DAY)`)
---     so raw-event queries (Queries 1, 4, 5) and `DATE(@start)` / `DATE(@end)`
---     daily-view queries (Queries 2, 3, 6) cover identical UTC day boundaries.
+--   - Every query uses half-open `[start, end)` bounds (`timestamp >= @start
+--     AND timestamp < @end` on raw-event queries 1, 4, 5; `event_date >=
+--     DATE(@start) AND event_date < DATE(@end)` on daily-view queries 2, 3, 6).
+--     When `@start` and `@end` are UTC day-aligned (`TIMESTAMP_TRUNC(..., DAY)`),
+--     all 6 queries cover the exact same UTC day set with zero midnight
+--     double-counting.
 --   - Query 1 buckets by `WEEK(MONDAY)`: the first and last weeks may be
 --     partial boundary weeks when `@start` or `@end` falls mid-week.
 --
@@ -50,7 +55,8 @@ WITH weekly_events_cte AS (
     cached_content_token_count,
     total_token_count
   FROM `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
-  WHERE timestamp BETWEEN @start AND @end
+  WHERE timestamp >= @start
+    AND timestamp < @end
 )
 SELECT
   week_start,
@@ -79,6 +85,7 @@ WITH estimated_cost_window_cte AS (
     agy_project,
     model,
     llm_calls,
+    llm_errors,
     prompt_token_count,
     uncached_input_token_count,
     cached_content_token_count,
@@ -90,13 +97,15 @@ WITH estimated_cost_window_cte AS (
     estimated_cache_savings_usd,
     estimated_net_cache_savings_usd
   FROM `{PROJECT}.{DATASET}.v_antigravity_daily_estimated_cost`
-  WHERE event_date BETWEEN DATE(@start) AND DATE(@end)
+  WHERE event_date >= DATE(@start)
+    AND event_date < DATE(@end)
 )
 SELECT
   agy_project,
   model,
   SUM(llm_calls) AS llm_calls,
-  SUM(IF(NOT has_pricing_rate, llm_calls, 0)) AS unpriced_llm_calls,
+  SUM(llm_errors) AS llm_errors,
+  SUM(IF(NOT has_pricing_rate, llm_calls + llm_errors, 0)) AS unpriced_llm_calls,
   SUM(prompt_token_count) AS prompt_token_count,
   SUM(uncached_input_token_count) AS uncached_input_token_count,
   SUM(cached_content_token_count) AS cached_content_token_count,
@@ -126,7 +135,8 @@ WITH tool_health_window_cte AS (
     p95_latency_ms,
     avg_latency_ms
   FROM `{PROJECT}.{DATASET}.v_antigravity_tool_health`
-  WHERE event_date BETWEEN DATE(@start) AND DATE(@end)
+  WHERE event_date >= DATE(@start)
+    AND event_date < DATE(@end)
 )
 SELECT
   agy_project,
@@ -163,7 +173,8 @@ WITH turn_summary_cte AS (
     MAX(IF(event_type = 'INVOCATION_COMPLETED', total_latency_ms, NULL)) AS turn_latency_ms,
     COUNTIF(status = 'ERROR') AS turn_error_rows
   FROM `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
-  WHERE timestamp BETWEEN @start AND @end
+  WHERE timestamp >= @start
+    AND timestamp < @end
     AND invocation_id IS NOT NULL
   GROUP BY agy_project, session_id, invocation_id
 )
@@ -198,7 +209,8 @@ WITH governance_events_cte AS (
       0
     ) AS redacted_value_count
   FROM `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
-  WHERE timestamp BETWEEN @start AND @end
+  WHERE timestamp >= @start
+    AND timestamp < @end
 )
 SELECT
   agy_project,
@@ -237,7 +249,8 @@ WITH developer_usage_window_cte AS (
     candidates_token_count,
     total_token_count
   FROM `{PROJECT}.{DATASET}.v_antigravity_daily_usage_by_user`
-  WHERE event_date BETWEEN DATE(@start) AND DATE(@end)
+  WHERE event_date >= DATE(@start)
+    AND event_date < DATE(@end)
 )
 SELECT
   user_id,

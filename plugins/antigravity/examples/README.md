@@ -171,15 +171,20 @@ without exposing raw prompt/response payloads in `agent_events`:
 
 1. Keep `agent_events` and `v_antigravity_events_dedup` in a restricted raw
    dataset (e.g., `agent_analytics_raw`).
-2. Deploy the aggregated views (`v_antigravity_daily_usage_by_project`,
-   `v_antigravity_daily_usage_by_model`, `v_antigravity_daily_usage_by_user`,
-   `v_antigravity_tool_health`, and `v_antigravity_daily_estimated_cost` from
-   [`sql/views/`](../sql/views/v_antigravity_events_dedup.sql) and
-   [`sql/model_pricing.sql`](../sql/model_pricing.sql)) into a separate
-   reporting dataset (e.g., `agent_analytics_reporting`), pointing their `FROM`
-   references at `agent_analytics_raw.v_antigravity_events_dedup` and
-   authorizing each reporting view on `agent_analytics_raw` via BigQuery
-   Authorized Views.
+2. Deploy the aggregated reporting views into a separate reporting dataset
+   (e.g., `agent_analytics_reporting`):
+   - Deploy `v_antigravity_daily_usage_by_project`,
+     `v_antigravity_daily_usage_by_model`, `v_antigravity_daily_usage_by_user`,
+     and `v_antigravity_tool_health` (from
+     [`sql/views/`](../sql/views/v_antigravity_events_dedup.sql)) in
+     `agent_analytics_reporting`, pointing their `FROM` references at
+     `agent_analytics_raw.v_antigravity_events_dedup` and authorizing those four
+     views on `agent_analytics_raw` via BigQuery Authorized Views.
+   - Deploy `antigravity_model_pricing` and `v_antigravity_daily_estimated_cost`
+     (from [`sql/model_pricing.sql`](../sql/model_pricing.sql)) inside
+     `agent_analytics_reporting`, where `v_antigravity_daily_estimated_cost`
+     reads `v_antigravity_daily_usage_by_model` and `antigravity_model_pricing`
+     within `agent_analytics_reporting`.
 3. Grant dashboard viewers:
    - `roles/bigquery.jobUser` on the querying project, and
    - `roles/bigquery.dataViewer` on `agent_analytics_reporting` only.

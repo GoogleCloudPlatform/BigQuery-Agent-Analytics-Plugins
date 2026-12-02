@@ -140,7 +140,7 @@ all views so cross-filtering works out of the box):
 | Prompt Cache Hit Share | `v_antigravity_daily_estimated_cost` | `SUM(cached_content_token_count) / SUM(prompt_token_count)` | Percent (`0.0%`) |
 | Estimated USD Spend | `v_antigravity_daily_estimated_cost` | `SUM(estimated_usd_spend)` | Currency (`$#,##0.00`) |
 | Estimated Cache Savings (USD) | `v_antigravity_daily_estimated_cost` | `SUM(estimated_cache_savings_usd)` | Currency (`$#,##0.00`) |
-| Unpriced LLM Calls | `v_antigravity_daily_estimated_cost` | `SUM(IF(has_pricing_rate, 0, llm_calls))` | Number (conditional format: `> 0` amber/red alert) |
+| Unpriced LLM Calls | `v_antigravity_daily_estimated_cost` | `SUM(IF(has_pricing_rate, 0, llm_calls + llm_errors))` | Number (conditional format: `> 0` amber/red alert) |
 
 **Row 2 — Adoption & Cache Efficiency Trends (2 charts side by side):**
 
@@ -174,7 +174,7 @@ all views so cross-filtering works out of the box):
   - `Cache Hit Share` = `SUM(cached_content_token_count) / SUM(prompt_token_count)`
   - `SUM(estimated_usd_spend)` (`Estimated USD Spend`)
   - `SUM(estimated_cache_savings_usd)` (`Estimated Cache Savings (USD)`)
-  - `SUM(IF(has_pricing_rate, 0, llm_calls))` (`Unpriced LLM Calls`)
+  - `SUM(IF(has_pricing_rate, 0, llm_calls + llm_errors))` (`Unpriced LLM Calls`)
 - Default sort: `Estimated USD Spend` Descending, secondary `SUM(total_token_count)` Descending.
 - Conditional formatting:
   - `Cache Hit Share >= 0.50` -> soft green background
