@@ -32,6 +32,10 @@ schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
 _MAX_SINGLE_LINE_BYTES = 4 * 1024 * 1024
 _CMD_EXIT_LINE_RE = re.compile(r"^Command exited with code (\d+)\.\s*$")
 _CMD_TIMESTAMP_HDR_RE = re.compile(r"^(?:Created|Completed)\s+At:\s+")
+_CMD_BODY_MARKERS = frozenset({
+    "Command output:",
+    "No output from the command.",
+})
 _COMMAND_TOOL_NAMES = frozenset({
     "run_command",
     "bash",
@@ -199,31 +203,39 @@ def extract_tool_exit_code(
     step: Mapping[str, Any], *, tool_name: str = ""
 ) -> int | None:
   """Extracts exit_code from explicit step field or command tool header."""
-  raw_code = step.get("exit_code")
-  if isinstance(raw_code, int) and not isinstance(raw_code, bool):
-    return raw_code
   stype = str(step.get("type") or "").strip().upper()
   tname = tool_name.strip().lower()
   if stype != "RUN_COMMAND" and tname not in _COMMAND_TOOL_NAMES:
     return None
+  raw_code = step.get("exit_code")
+  if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+    return raw_code
   content = step.get("content")
   if not isinstance(content, str) or not content:
     return None
   lines = content.splitlines()
   idx = 0
+  saw_timestamp_header = False
   while idx < len(lines):
     stripped = lines[idx].strip()
-    if not stripped or _CMD_TIMESTAMP_HDR_RE.match(stripped):
+    if not stripped:
+      idx += 1
+      continue
+    if _CMD_TIMESTAMP_HDR_RE.match(stripped):
+      saw_timestamp_header = True
       idx += 1
       continue
     break
   non_empty = [ln.strip() for ln in lines[idx:] if ln.strip()]
   if not non_empty:
     return None
+  has_body_marker = any(ln in _CMD_BODY_MARKERS for ln in non_empty[1:])
   m_first = _CMD_EXIT_LINE_RE.match(non_empty[0])
   if m_first is not None:
-    return int(m_first.group(1))
-  if "Command output:" not in content:
+    if saw_timestamp_header or stype == "RUN_COMMAND" or has_body_marker:
+      return int(m_first.group(1))
+    return None
+  if "Command output:" not in content and len(non_empty) > 1:
     m_last = _CMD_EXIT_LINE_RE.match(non_empty[-1])
     if m_last is not None:
       return int(m_last.group(1))
@@ -467,11 +479,11 @@ def steps_to_rows(
         content_obj["thinking_bytes"] = len(
             raw_thinking.encode("utf-8", errors="replace")
         )
+      planner_tool_queue.clear()
       planner_tcalls = step.get("tool_calls")
       if planner_tcalls:
         content_obj["tool_calls"] = planner_tcalls
         if isinstance(planner_tcalls, list):
-          planner_tool_queue.clear()
           for tc in planner_tcalls:
             if isinstance(tc, Mapping) and tc.get("name"):
               planner_tool_queue.append(str(tc["name"]))
