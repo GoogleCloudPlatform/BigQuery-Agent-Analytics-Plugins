@@ -222,6 +222,7 @@ _COOKIE_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _QUOTE_SCAN_RE = re.compile(r"[\"'`\\\r\n]")
 _CLOSER_BOUNDARY_CHARS = frozenset(" \t,}]\\)")
 _ESCAPED_HEADER_NAME_RE = re.compile(r"[A-Za-z0-9-]{1,64}:")
+_EXPIRES_DAY_RE = re.compile(r"[A-Za-z]{3,9}")
 
 # Set-Cookie attributes stay readable only when they are known attributes with
 # ordinary values; any other segment after the first pair counts as a value.
@@ -258,6 +259,11 @@ _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])"
 )
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_INLINE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_ANSI_OR_INLINE_CTRL_RE = re.compile(
+    r"(?:\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])"
+    r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f])+"
+)
 
 _METADATA_ONLY_DROP_KEYS: frozenset[str] = frozenset({
     "prompt",
@@ -650,38 +656,63 @@ def _is_closing_boundary(text: str, after: int, stop: int, closer: str) -> bool:
 def _escaped_break_stops(
     text: str, after_esc: int, stop: int, closer: str, outer_closer: str = ""
 ) -> bool:
-  """Returns True if a literal \\r or \\n at `after_esc - 2` ends a header."""
+  """Returns True if an escaped line break ending at `after_esc` ends a header.
+
+  Callers advance `after_esc` past a single ``\\r\\n``, ``\\r``, or ``\\n``
+  break before invoking this check. Leading SP/HTAB (or escaped ``\\t``) after
+  a break is treated as HTTP obs-fold continuation so folded value tails cannot
+  leak.
+  """
   if after_esc >= stop:
     return True
+  if text[after_esc] in " \t" or text.startswith("\\t", after_esc, stop):
+    return False
   if closer and text.startswith(closer, after_esc, stop):
     if not (closer == "'" and _shell_apostrophe_len(text, after_esc, stop)):
       return True
   if outer_closer and text.startswith(outer_closer, after_esc, stop):
     return True
-  if text.startswith(("\\r", "\\n"), after_esc, stop):
-    return True
   return _ESCAPED_HEADER_NAME_RE.match(text, after_esc, stop) is not None
 
 
+def _find_cached(
+    text: str, ch: str, pos: int, stop: int, cache: dict[str, int] | None
+) -> int:
+  """Monotonic per-line cached ``text.find(ch, pos, stop)`` for O(n) scans."""
+  if cache is None:
+    return text.find(ch, pos, stop)
+  cached = cache.get(ch, -2)
+  if cached == -1 or cached >= pos:
+    return cached
+  found = text.find(ch, pos, stop)
+  cache[ch] = found
+  return found
+
+
 def _header_value_stop(
-    text: str, start: int, stop: int, closer: str, outer_closer: str = ""
+    text: str,
+    start: int,
+    stop: int,
+    closer: str,
+    outer_closer: str = "",
+    char_cache: dict[str, int] | None = None,
 ) -> int:
   """Returns the exclusive end of a header value starting at `start`.
 
   The value runs to `stop` (the end of its line), to an escaped line break
-  followed by another header/escape/closer/EOL, or, when the header sits inside
+  followed by another header/closer/EOL, or, when the header sits inside
   a quoted string, to that string's closing delimiter followed by a boundary
   character. Backslash escapes such as \\" are skipped, and so are the shell
   idioms that put an apostrophe inside a single-quoted string ('"'"' and
-  '\\''). Each search resumes past the previous hit, so the scan is linear in
-  the value length.
+  '\\''). When `char_cache` is shared across header matches on the same line,
+  closer lookups are monotonic and strictly O(n) across the entire line.
   """
   if closer == '\\"':
     pos = start
-    outer_at = -1
     while pos < stop:
-      if outer_closer and outer_at < pos:
-        outer_at = text.find(outer_closer, pos, stop)
+      outer_at = -1
+      if outer_closer:
+        outer_at = _find_cached(text, outer_closer, pos, stop, char_cache)
         if outer_at == -1:
           outer_closer = ""
       slash_at = text.find("\\", pos, outer_at if outer_closer else stop)
@@ -704,18 +735,21 @@ def _header_value_stop(
         pos = slash_at + 2
         continue
       if text.startswith(("\\r", "\\n"), slash_at, stop):
-        if _escaped_break_stops(text, slash_at + 2, stop, closer, outer_closer):
+        esc_len = 4 if text.startswith("\\r\\n", slash_at, stop) else 2
+        if _escaped_break_stops(
+            text, slash_at + esc_len, stop, closer, outer_closer
+        ):
           return slash_at
-        pos = slash_at + 2
+        pos = slash_at + esc_len
         continue
       pos = slash_at + 2
     return stop
 
   pos = start
-  quote_at = -1
   while pos < stop:
-    if closer and quote_at < pos:
-      quote_at = text.find(closer, pos, stop)
+    quote_at = -1
+    if closer:
+      quote_at = _find_cached(text, closer, pos, stop, char_cache)
       if quote_at == -1:
         closer = ""
     slash_at = text.find("\\", pos, quote_at if closer else stop)
@@ -731,9 +765,10 @@ def _header_value_stop(
       pos = quote_at + 1
       continue
     if text.startswith(("\\r", "\\n"), slash_at, stop):
-      if _escaped_break_stops(text, slash_at + 2, stop, closer):
+      esc_len = 4 if text.startswith("\\r\\n", slash_at, stop) else 2
+      if _escaped_break_stops(text, slash_at + esc_len, stop, closer):
         return slash_at
-      pos = slash_at + 2
+      pos = slash_at + esc_len
       continue
     # Inside single quotes a shell backslash is literal, so an apostrophe
     # idiom may follow it directly; otherwise treat it as an escape, which
@@ -752,15 +787,67 @@ def _shell_apostrophe_len(text: str, at: int, stop: int) -> int:
   return 0
 
 
-def _redact_cookie_list(value: str, set_cookie: bool, stats: SanitizeStats) -> str:
-  """Redacts every cookie value in a Cookie / Set-Cookie header value.
+def _split_set_cookie_list(value: str) -> list[str]:
+  """Splits comma-folded Set-Cookie headers in O(n), preserving quotes & Expires dates."""
+  if "," not in value:
+    return [value]
+  parts: list[str] = []
+  n = len(value)
+  cookie_start = 0
+  seg_start = 0
+  seen_semicolon = False
+  in_dquote = False
+  i = 0
+  while i < n:
+    ch = value[i]
+    if in_dquote:
+      if ch == "\\" and i + 1 < n:
+        i += 2
+        continue
+      if ch == '"':
+        in_dquote = False
+      i += 1
+      continue
+    if ch == '"':
+      in_dquote = True
+      i += 1
+      continue
+    if ch == ";":
+      seen_semicolon = True
+      seg_start = i + 1
+      while seg_start < n and value[seg_start] in " \t":
+        seg_start += 1
+      i += 1
+      continue
+    if ch == ",":
+      # Keep the weekday comma inside an Expires= HTTP-date attribute
+      # (e.g. "Expires=Wed, 21 Oct 2026 07:28:00 GMT").
+      if seen_semicolon and (i - seg_start) <= 32:
+        attr_name, eq, attr_prefix = value[seg_start:i].partition("=")
+        if (
+            eq
+            and attr_name.strip(" \t").lower() == "expires"
+            and _EXPIRES_DAY_RE.fullmatch(attr_prefix.strip(" \t"))
+        ):
+          i += 1
+          continue
+      parts.append(value[cookie_start:i])
+      cookie_start = i + 1
+      seg_start = cookie_start
+      while seg_start < n and value[seg_start] in " \t":
+        seg_start += 1
+      seen_semicolon = False
+      i += 1
+      continue
+    i += 1
+  parts.append(value[cookie_start:])
+  return parts
 
-  Cookie names stay readable only when the left-hand side is a valid RFC 6265
-  cookie-name token and the right-hand side is non-empty and not solely '='
-  padding. In Set-Cookie, segments after the first pair stay readable only when
-  they are known attributes with ordinary values (Path=/, Secure, ...);
-  anything else is treated as a value and redacted.
-  """
+
+def _redact_single_cookie_entry(
+    value: str, set_cookie: bool, stats: SanitizeStats
+) -> str:
+  """Redacts one Cookie list or one Set-Cookie entry (semicolon-separated)."""
   out: list[str] = []
   for idx, segment in enumerate(value.split(";")):
     body = segment.lstrip(" \t")
@@ -801,6 +888,23 @@ def _redact_cookie_list(value: str, set_cookie: bool, stats: SanitizeStats) -> s
   return ";".join(out)
 
 
+def _redact_cookie_list(value: str, set_cookie: bool, stats: SanitizeStats) -> str:
+  """Redacts every cookie value in a Cookie / Set-Cookie header value.
+
+  Cookie names stay readable only when the left-hand side is a valid RFC 6265
+  cookie-name token and the right-hand side is non-empty and not solely '='
+  padding. In Set-Cookie, comma-folded cookies are split outside quotes and
+  Expires HTTP-date commas, and segments after each cookie's first pair stay
+  readable only when they are known attributes with ordinary values.
+  """
+  if set_cookie and "," in value:
+    entries = _split_set_cookie_list(value)
+    return ",".join(
+        _redact_single_cookie_entry(entry, True, stats) for entry in entries
+    )
+  return _redact_single_cookie_entry(value, set_cookie, stats)
+
+
 def _redact_sensitive_headers(text: str, stats: SanitizeStats) -> str:
   """Redacts sensitive HTTP header values with a monotonic O(n) cursor.
 
@@ -816,6 +920,7 @@ def _redact_sensitive_headers(text: str, stats: SanitizeStats) -> str:
   quote_pos = 0
   quote_stack: list[str] = []
   line_stop = -1
+  char_cache: dict[str, int] = {}
   while True:
     m = _SENSITIVE_HEADER_RE.search(text, pos)
     if m is None:
@@ -824,13 +929,16 @@ def _redact_sensitive_headers(text: str, stats: SanitizeStats) -> str:
     start = m.end()
     if start > line_stop:
       line_stop = _line_stop(text, start)
+      char_cache.clear()
     closer = quote_stack[-1] if quote_stack else ""
     outer_closer = (
         quote_stack[-2]
         if len(quote_stack) >= 2 and closer == '\\"'
         else ""
     )
-    end = _header_value_stop(text, start, line_stop, closer, outer_closer)
+    end = _header_value_stop(
+        text, start, line_stop, closer, outer_closer, char_cache
+    )
     pos = end
     quote_pos = end
     core_end = start + len(text[start:end].rstrip(" \t"))
@@ -866,16 +974,293 @@ def _redact_sensitive_headers(text: str, stats: SanitizeStats) -> str:
   return "".join(parts)
 
 
-def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
-  """Single-pass linear-time redaction of known credentials in free text."""
-  if not text:
-    return text
-  st = stats if stats is not None else SanitizeStats()
+def _build_collapsed_and_spaced(text: str) -> tuple[str, str, list[int]]:
+  """Builds collapsed (ANSI/control stripped) and spaced (replaced with ' ') views.
 
-  # Replace ANSI escape sequences with spaces first so color codes adjacent to
-  # secrets cannot break word boundaries (\b).
-  current = _ANSI_ESCAPE_RE.sub(" ", text) if "\x1b" in text else text
-  current = _redact_private_keys(current, st)
+  Returns ``(collapsed, spaced, spaced_to_collapsed)`` in a single O(n) pass,
+  where ``spaced_to_collapsed[j]`` maps offset ``j`` in ``spaced``
+  (``0 <= j <= len(spaced)``) to its exact character offset in ``collapsed``.
+  """
+  collapsed_parts: list[str] = []
+  spaced_parts: list[str] = []
+  s2c: list[int] = []
+  c_pos = 0
+  pos = 0
+  for m in _ANSI_OR_INLINE_CTRL_RE.finditer(text):
+    seg = text[pos : m.start()]
+    if seg:
+      collapsed_parts.append(seg)
+      spaced_parts.append(seg)
+      s2c.extend(range(c_pos, c_pos + len(seg)))
+      c_pos += len(seg)
+    spaced_parts.append(" ")
+    s2c.append(c_pos)
+    pos = m.end()
+  tail = text[pos:]
+  if tail:
+    collapsed_parts.append(tail)
+    spaced_parts.append(tail)
+    s2c.extend(range(c_pos, c_pos + len(tail)))
+    c_pos += len(tail)
+  s2c.append(c_pos)
+  return "".join(collapsed_parts), "".join(spaced_parts), s2c
+
+
+def _collect_private_key_spans(
+    text: str,
+) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
+  """Collects O(n) private-key redaction spans without mutating ``text``."""
+  spans: list[tuple[int, int, str, int, int]] = []
+  truncated = False
+  dropped = 0
+  if "-----BEGIN " in text:
+    pos = 0
+    while True:
+      m = _PEM_BEGIN_RE.search(text, pos)
+      if m is None:
+        break
+      end_m = _PEM_END_RE.search(text, m.end())
+      if end_m is not None:
+        spans.append((m.start(), end_m.end(), "[REDACTED:private-key]", 1, 0))
+        pos = end_m.end()
+      else:
+        spans.append((m.start(), len(text), "[REDACTED:private-key]", 1, 0))
+        truncated = True
+        dropped += len(text) - m.end()
+        break
+    if _PGP_BEGIN in text:
+      pos = 0
+      while True:
+        idx = text.find(_PGP_BEGIN, pos)
+        if idx == -1:
+          break
+        after_hdr = idx + len(_PGP_BEGIN)
+        end_idx = text.find(_PGP_END, after_hdr)
+        if end_idx != -1:
+          end_pos = end_idx + len(_PGP_END)
+          spans.append((idx, end_pos, "[REDACTED:private-key]", 1, 0))
+          pos = end_pos
+        else:
+          spans.append((idx, len(text), "[REDACTED:private-key]", 1, 0))
+          truncated = True
+          dropped += len(text) - after_hdr
+          break
+  if "PuTTY-User-Key-File-" in text:
+    pos = 0
+    while True:
+      hm = _PUTTY_HDR_RE.search(text, pos)
+      if hm is None:
+        break
+      hdr_end = hm.end()
+      window = text[hdr_end : hdr_end + 8256]
+      next_hdr = _PUTTY_NEXT_HDR_RE.search(window)
+      if next_hdr is not None:
+        window = window[: next_hdr.start() + 1]
+      pm = _PUTTY_PRIV_LINES_RE.search(window)
+      if pm is not None and pm.start() <= 8192:
+        line_count = int(pm.group(1))
+        if line_count <= 0:
+          pos = hdr_end
+          continue
+        cursor = hdr_end + pm.end()
+        remaining = line_count
+        while remaining > 0 and cursor < len(text):
+          nl = text.find("\n", cursor)
+          if nl == -1:
+            cursor = len(text)
+            remaining -= 1
+            break
+          cursor = nl + 1
+          remaining -= 1
+        if remaining > 0:
+          spans.append((hm.start(), len(text), "[REDACTED:private-key]", 1, 0))
+          truncated = True
+          dropped += len(text) - hdr_end
+          break
+        mac_m = _PUTTY_MAC_RE.match(text[cursor : cursor + 256])
+        if mac_m is not None:
+          cursor += mac_m.end()
+        spans.append((hm.start(), cursor, "[REDACTED:private-key]", 1, 0))
+        pos = cursor
+      elif _PUTTY_TRUNC_SUBHDR_RE.match(text[hdr_end : hdr_end + 256]):
+        spans.append((hm.start(), len(text), "[REDACTED:private-key]", 1, 0))
+        truncated = True
+        dropped += len(text) - hdr_end
+        break
+      else:
+        pos = hdr_end
+  return spans, truncated, dropped
+
+
+def _collect_jwt_spans(text: str) -> list[tuple[int, int, str, int, int]]:
+  """Collects O(n) JWT redaction spans anchored on '.eyJ'."""
+  pos = text.find(".eyJ")
+  if pos == -1:
+    return []
+  spans: list[tuple[int, int, str, int, int]] = []
+  floor = 0
+  n = len(text)
+  while pos != -1:
+    p_end = pos + 4
+    while p_end < n and text[p_end] in _B64URL_CHARS:
+      p_end += 1
+    if p_end - (pos + 1) < 11 or p_end >= n or text[p_end] != ".":
+      floor = max(floor, p_end)
+      pos = text.find(".eyJ", max(pos + 4, floor))
+      continue
+    sig_end = p_end + 1
+    while sig_end < n and text[sig_end] in _B64URL_CHARS:
+      sig_end += 1
+    if sig_end - (p_end + 1) < 8:
+      floor = max(floor, p_end + 1)
+      pos = text.find(".eyJ", floor)
+      continue
+    run_start = pos
+    while run_start > floor and text[run_start - 1] in _B64URL_CHARS:
+      run_start -= 1
+    hdr_start = -1
+    max_start = pos - 11
+    for k in range(run_start, max_start + 1):
+      if text[k : k + 3] == "eyJ" and (k == 0 or text[k - 1] not in _WORD_CHARS):
+        hdr_start = k
+        break
+    if hdr_start == -1:
+      floor = max(floor, pos + 1)
+      pos = text.find(".eyJ", p_end)
+      continue
+    spans.append((hdr_start, sig_end, "[REDACTED:jwt]", 1, 0))
+    floor = sig_end
+    pos = text.find(".eyJ", floor)
+  return spans
+
+
+def _collect_sensitive_header_spans(
+    text: str,
+) -> list[tuple[int, int, str, int, int]]:
+  """Collects O(n) sensitive HTTP header value spans on ``text``."""
+  spans: list[tuple[int, int, str, int, int]] = []
+  pos = 0
+  quote_pos = 0
+  quote_stack: list[str] = []
+  line_stop = -1
+  char_cache: dict[str, int] = {}
+  while True:
+    m = _SENSITIVE_HEADER_RE.search(text, pos)
+    if m is None:
+      break
+    quote_pos = _advance_quote_state(text, quote_pos, m.start(), quote_stack)
+    start = m.end()
+    if start > line_stop:
+      line_stop = _line_stop(text, start)
+      char_cache.clear()
+    closer = quote_stack[-1] if quote_stack else ""
+    outer_closer = (
+        quote_stack[-2]
+        if len(quote_stack) >= 2 and closer == '\\"'
+        else ""
+    )
+    end = _header_value_stop(
+        text, start, line_stop, closer, outer_closer, char_cache
+    )
+    pos = end
+    quote_pos = end
+    core_end = start + len(text[start:end].rstrip(" \t"))
+    same_quote_open = bool(
+        closer and start < core_end and text.startswith(closer, start, core_end)
+    )
+    if (
+        not same_quote_open
+        and core_end - start >= 2
+        and text[start] in "\"'"
+        and text[core_end - 1] == text[start]
+    ):
+      start += 1
+      core_end -= 1
+    value = text[start:core_end]
+    header = m.group(1).lower()
+    if header in ("cookie", "set-cookie") and not same_quote_open:
+      local_stats = SanitizeStats()
+      new_value = _redact_cookie_list(value, header == "set-cookie", local_stats)
+      if new_value != value:
+        spans.append((start, core_end, new_value, max(1, local_stats.redactions), 2))
+    elif value.strip(" \t") and not _REDACTED_VALUE_RE.fullmatch(
+        value.strip(" \t")
+    ):
+      # Keep "Bearer " / "Basic " scheme prefixes intact when the entire header
+      # value is a single Bearer/Basic token (already covered by _BEARER_BASIC_RE).
+      if (
+          header in ("authorization", "proxy-authorization")
+          and _BEARER_BASIC_RE.fullmatch(value.strip(" \t"))
+      ):
+        continue
+      spans.append((start, core_end, REDACTED, 1, 2))
+  return spans
+
+
+def _collect_redaction_spans(
+    text: str, *, priority_offset: int = 0
+) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
+  """Collects all O(n) redaction spans on ``text`` for dual-view merging."""
+  spans, truncated, dropped = _collect_private_key_spans(text)
+
+  for pattern, replacement in _TOKEN_PATTERNS:
+    for m in pattern.finditer(text):
+      spans.append((m.start(), m.end(), replacement, 1, 0))
+
+  for m in _SK_GENERIC_RE.finditer(text):
+    if any(ch.isdigit() for ch in m.group(0)):
+      spans.append((m.start(), m.end(), "[REDACTED:api-key]", 1, 0))
+
+  spans.extend(_collect_jwt_spans(text))
+
+  for m in _BEARER_BASIC_RE.finditer(text):
+    val_start = m.start() + len(m.group(1)) + len(m.group(2))
+    spans.append((val_start, m.end(), REDACTED, 1, 1))
+
+  for m in _URL_USERINFO_RE.finditer(text):
+    val_start = m.start() + len(m.group(1))
+    spans.append((val_start, m.end() - 1, REDACTED, 1, 1))
+
+  for m in _TEMP_TAIL_RE.finditer(text):
+    spans.append((m.start(), m.end(), REDACTED, 1, 1))
+
+  for m in _CLI_FLAG_RE.finditer(text):
+    flag_token = m.group(1)
+    sep = m.group(2)
+    full = m.group(0)
+    val = full[len(flag_token) + len(sep) :]
+    if not is_sensitive_key(flag_token[2:]):
+      continue
+    if val.startswith(REDACTED) or val in ('""', "''"):
+      continue
+    if sep != "=" and val.startswith("--"):
+      continue
+    val_start = m.start() + len(flag_token) + len(sep)
+    spans.append((val_start, m.end(), REDACTED, 1, 1))
+
+  spans.extend(_collect_sensitive_header_spans(text))
+
+  for m in _ENV_ASSIGN_RE.finditer(text):
+    key, sep = m.group(1), m.group(2)
+    full = m.group(0)
+    val = full[len(key) + len(sep) :]
+    if not is_sensitive_key(key):
+      continue
+    if val in ('""', "''") or val.startswith("[REDACTED"):
+      continue
+    val_start = m.start() + len(key) + len(sep)
+    spans.append((val_start, m.end(), REDACTED, 1, 1))
+
+  if priority_offset:
+    spans = [
+        (s, e, r, c, p + priority_offset) for s, e, r, c, p in spans
+    ]
+  return spans, truncated, dropped
+
+
+def _redact_text_core(text: str, st: SanitizeStats) -> str:
+  """Single-pass linear-time redaction on text free of ANSI/inline controls."""
+  current = _redact_private_keys(text, st)
 
   for pattern, replacement in _TOKEN_PATTERNS:
     current, count = pattern.subn(replacement, current)
@@ -939,6 +1324,66 @@ def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
   return current
 
 
+def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
+  """Single-pass linear-time redaction of known credentials in free text."""
+  if not text:
+    return text
+  st = stats if stats is not None else SanitizeStats()
+
+  # Fast path: zero overhead when no ANSI escape or inline control char exists.
+  if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
+    return _redact_text_core(text, st)
+
+  # Dual-view O(n) path: collect spans on both the collapsed view (catches
+  # mid-token ANSI/NUL splits) and the spaced view (preserves word/header
+  # boundaries when ANSI/NUL separates intact secrets from adjacent words),
+  # project spaced spans into collapsed coordinates, and merge in O(n).
+  collapsed, spaced, s2c = _build_collapsed_and_spaced(text)
+  c_spans, c_trunc, c_drop = _collect_redaction_spans(collapsed, priority_offset=0)
+  s_spans, s_trunc, s_drop = _collect_redaction_spans(spaced, priority_offset=10)
+  if c_trunc or s_trunc:
+    st.truncated = True
+    st.dropped_chars += max(c_drop, s_drop)
+
+  all_spans: list[tuple[int, int, str, int, int]] = [
+      span for span in c_spans if span[0] < span[1]
+  ]
+  for s_start, s_end, repl, red_count, prio in s_spans:
+    p_start = s2c[s_start]
+    p_end = s2c[s_end]
+    if p_start < p_end:
+      all_spans.append((p_start, p_end, repl, red_count, prio))
+
+  if not all_spans:
+    return collapsed
+
+  all_spans.sort(key=lambda sp: (sp[0], -(sp[1] - sp[0]), sp[4]))
+  merged: list[list[Any]] = []
+  for s_start, s_end, repl, red_count, _prio in all_spans:
+    if not merged:
+      merged.append([s_start, s_end, repl, red_count])
+      continue
+    prev = merged[-1]
+    if s_start >= prev[1]:
+      merged.append([s_start, s_end, repl, red_count])
+    elif s_end <= prev[1]:
+      continue
+    else:
+      prev[1] = s_end
+      prev[2] = REDACTED
+      prev[3] = max(prev[3], red_count)
+
+  out_parts: list[str] = []
+  copied = 0
+  for m_start, m_end, repl, red_count in merged:
+    out_parts.append(collapsed[copied:m_start])
+    out_parts.append(repl)
+    st.redactions += red_count
+    copied = m_end
+  out_parts.append(collapsed[copied:])
+  return "".join(out_parts)
+
+
 def sanitize_string(
     text: str,
     max_chars: int = 32_768,
@@ -986,13 +1431,13 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
   if max_chars > 0 and len(raw) > scan_limit:
     window = raw[:scan_limit]
     pre_cut = True
-  # Strip ANSI escape sequences and control characters BEFORE running secret
-  # redaction so NUL/control-split tokens cannot reassemble after redaction.
-  cleaned = _ANSI_ESCAPE_RE.sub(" ", window) if "\x1b" in window else window
-  cleaned = cleaned.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-  cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
-  cleaned = " ".join(cleaned.split())
+  # Flatten line breaks/tabs to spaces BEFORE redact_text so newline-wrapped
+  # credentials (e.g. "Bearer\n<token>", "--api-key\n<val>") are caught while
+  # keeping ANSI/inline control characters intact for redact_text's dual-view
+  # O(n) redactor, then strip any residual control characters.
+  cleaned = window.replace("\r", " ").replace("\n", " ").replace("\t", " ")
   cleaned = redact_text(cleaned)
+  cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
   cleaned = " ".join(cleaned.split())
   if max_chars > 0 and (len(cleaned) > max_chars or pre_cut):
     if pre_cut:

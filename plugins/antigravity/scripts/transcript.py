@@ -232,7 +232,12 @@ def extract_tool_exit_code(
   has_body_marker = any(ln in _CMD_BODY_MARKERS for ln in non_empty[1:])
   m_first = _CMD_EXIT_LINE_RE.match(non_empty[0])
   if m_first is not None:
-    if saw_timestamp_header or stype == "RUN_COMMAND" or has_body_marker:
+    if (
+        saw_timestamp_header
+        or stype == "RUN_COMMAND"
+        or has_body_marker
+        or len(non_empty) == 1
+    ):
       return int(m_first.group(1))
     return None
   if "Command output:" not in content and len(non_empty) > 1:
@@ -433,6 +438,7 @@ def steps_to_rows(
       return row
 
     if stype == "PLANNER_RESPONSE":
+      planner_tool_queue.clear()
       t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
       err_str = str(step.get("error") or "")
       is_err = sstatus in ("ERROR", "INVALID") or bool(err_str)
@@ -479,7 +485,6 @@ def steps_to_rows(
         content_obj["thinking_bytes"] = len(
             raw_thinking.encode("utf-8", errors="replace")
         )
-      planner_tool_queue.clear()
       planner_tcalls = step.get("tool_calls")
       if planner_tcalls:
         content_obj["tool_calls"] = planner_tcalls
