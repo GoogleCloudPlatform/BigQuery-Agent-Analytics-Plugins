@@ -1,0 +1,38 @@
+{
+  "allow_workspace_destination_override": false,
+  "defaults": {
+    "enabled": false,
+    "gcp_project": "my-observability-gcp-project",
+    "dataset": "agent_analytics",
+    "table": "agent_events",
+    "location": "US",
+    "privacy_mode": "full",
+    "auto_create_table": true,
+    "tags": {
+      "org": "engineering",
+      "env": "dev"
+    }
+  },
+  "projects": {
+    "/Users/dev/work/payments-api": {
+      "enabled": true,
+      "agy_project": "payments-api",
+      "privacy_mode": "metadata_only",
+      "tags": {
+        "team": "payments",
+        "tier": "prod"
+      }
+    },
+    "/Users/dev/work/ml-sandbox": {
+      "enabled": true,
+      "agy_project": "ml-sandbox",
+      "gcp_project": "my-sandbox-gcp-project",
+      "dataset": "agent_analytics_sandbox",
+      "privacy_mode": "full",
+      "tags": {
+        "team": "ml-platform",
+        "tier": "sandbox"
+      }
+    }
+  }
+}

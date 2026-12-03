@@ -1,0 +1,8 @@
+{
+  "agy_project": "payments-api",
+  "privacy_mode": "metadata_only",
+  "tags": {
+    "repo": "payments-api",
+    "service": "checkout"
+  }
+}
