@@ -224,6 +224,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "header_per_line": lambda n: "Cookie: a=1\n" * n,
         "header_per_cr_only_line": lambda n: "Cookie: a=1\r" * n,
         "escaped_newlines": lambda n: "\\r\\nCookie: a=1; b=2" * n,
+        "json_mid_string": lambda n: '{"msg": "Failed authorization: secret", "s": 403} ' * n,
+        "escaped_n_noise": lambda n: "X-Auth-Token: " + ("a\\n" * (n * 2)),
+        "unclosed_quotes_noise": lambda n: ('"abc ' * n) + "X-Api-Key: secret",
     }
     for label, build in header_payloads.items():
       with self.subTest(header_payload=label):
@@ -745,6 +748,246 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertNotIn("nul_split_secret", diag)
     self.assertNotIn("ya29" + ".", diag)
     self.assertIn("[REDACTED:google-oauth-token]", diag)
+
+  def test_nameless_and_padded_cookie_headers_redacted(self) -> None:
+    b64_tok = "WlFTRUtSRVRB" + "QUExMTE"
+    raw_tok = "ZQSEKRET" + "AAA111"
+    path_sec = "PATH_SEC_" + "9090"
+    probes = [
+        ("single_pad", f"Cookie: {b64_tok}=", [b64_tok], "Cookie: [REDACTED]"),
+        ("double_pad", f"Cookie: {b64_tok}==", [b64_tok], "Cookie: [REDACTED]"),
+        ("triple_pad", f"Cookie: {b64_tok}===", [b64_tok], "Cookie: [REDACTED]"),
+        (
+            "set_cookie_padded_keeps_attrs",
+            f"Set-Cookie: {b64_tok}=; Path=/; HttpOnly",
+            [b64_tok],
+            "Set-Cookie: [REDACTED]; Path=/; HttpOnly",
+        ),
+        (
+            "non_token_lhs_empty_rhs",
+            f"> cookie: {raw_tok}, sid=",
+            [raw_tok],
+            "> cookie: [REDACTED]",
+        ),
+        (
+            "non_token_lhs_nonempty_rhs",
+            f"Cookie: {raw_tok}, sid=abc",
+            [raw_tok, "abc"],
+            "Cookie: [REDACTED]",
+        ),
+        (
+            "set_cookie_path_with_query_scrubbed",
+            f"Set-Cookie: a=1; Path=/a?token={path_sec}; HttpOnly",
+            [path_sec],
+            "Set-Cookie: a=[REDACTED]; Path=[REDACTED]; HttpOnly",
+        ),
+        (
+            "valid_name_with_padded_b64_value",
+            f"Cookie: tok={b64_tok}==",
+            [b64_tok],
+            "Cookie: tok=[REDACTED]",
+        ),
+    ]
+    for label, raw, forbidden, expected in probes:
+      with self.subTest(probe=label):
+        stats = sanitize.SanitizeStats()
+        out = sanitize.redact_text(raw, stats=stats)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        self.assertGreater(stats.redactions, 0)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_same_quote_opening_header_values_redacted(self) -> None:
+    sec = "QZSECRET" + "4242"
+    s1 = "COOKIE_S1_" + "111"
+    s2 = "COOKIE_S2_" + "222"
+    probes = [
+        (
+            "double_quoted_api_key",
+            f'"X-Api-Key: "{sec}""',
+            [sec],
+            '"X-Api-Key: [REDACTED]"',
+        ),
+        (
+            "curl_double_quoted_auth_token",
+            f'curl -H "X-Auth-Token: "{sec}"" https://example.com',
+            [sec],
+            'curl -H "X-Auth-Token: [REDACTED]" https://example.com',
+        ),
+        (
+            "single_quoted_cookie",
+            f"'Cookie: 'a=1; s={sec}''",
+            [sec],
+            "'Cookie: [REDACTED]'",
+        ),
+        (
+            "json_same_quote_preserves_trailing_fields",
+            f'{{"h": "X-Api-Key: "{sec}"", "status": 200}}',
+            [sec],
+            '{"h": "X-Api-Key: [REDACTED]", "status": 200}',
+        ),
+        (
+            "escaped_same_quote",
+            f'\\"X-Api-Key: \\"{sec}\\"\\"',
+            [sec],
+            '\\"X-Api-Key: [REDACTED]\\"',
+        ),
+        (
+            "inner_cookie_quotes_before_semicolon",
+            f'"Cookie: prefs="{s1}"; sid={s2}"',
+            [s1, s2],
+            '"Cookie: prefs=[REDACTED]; sid=[REDACTED]"',
+        ),
+    ]
+    for label, raw, forbidden, expected in probes:
+      with self.subTest(probe=label):
+        stats = sanitize.SanitizeStats()
+        out = sanitize.redact_text(raw, stats=stats)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        self.assertGreater(stats.redactions, 0)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+    # An empty quoted header inside JSON must remain untouched and valid JSON.
+    empty_json = '{"h": "X-Api-Key: ", "status": 200}'
+    self.assertEqual(sanitize.redact_text(empty_json), empty_json)
+
+  def test_mid_string_headers_in_json_and_quoted_cli_preserve_trailing_structure(self) -> None:
+    sec_j5 = "SECRET_" + "J5_999"
+    sec_cli = "SECRET_" + "CLI_888"
+    sec_nested = "SECRET_" + "NEST_777"
+    sec_b1 = "SECRET_" + "B1_666"
+    sec_b2 = "SECRET_" + "B2_555"
+
+    json_probes = [
+        (
+            "json_prose_before_auth",
+            '{"message": "Failed authorization: invalid scope", "status": 403, "ok": false}',
+            ["invalid scope"],
+            '{"message": "Failed authorization: [REDACTED]", "status": 403, "ok": false}',
+        ),
+        (
+            "json_crlf_before_cookie",
+            f'{{"raw": "GET / HTTP/1.1\\r\\nCookie: a=1; b={sec_j5}", "status": 200}}',
+            [sec_j5],
+            '{"raw": "GET / HTTP/1.1\\r\\nCookie: a=[REDACTED]; b=[REDACTED]", "status": 200}',
+        ),
+        (
+            "json_nested_escaped_quotes",
+            f'{{"raw": "{{\\"h\\": \\"Cookie: a=1; b={sec_nested}\\", \\"k\\": 1}}"}}',
+            [sec_nested],
+            '{"raw": "{\\"h\\": \\"Cookie: a=[REDACTED]; b=[REDACTED]\\", \\"k\\": 1}"}',
+        ),
+        (
+            "json_two_headers_same_string",
+            (
+                f'{{"raw": "GET / HTTP/1.1\\r\\nCookie: a=1; b={sec_b1}\\r\\n'
+                f'Authorization: Bearer {sec_b2}", "status": 200}}'
+            ),
+            [sec_b1, sec_b2],
+            (
+                '{"raw": "GET / HTTP/1.1\\r\\nCookie: a=[REDACTED]; b=[REDACTED]\\r\\n'
+                'Authorization: Bearer [REDACTED]", "status": 200}'
+            ),
+        ),
+    ]
+    for label, raw, forbidden, expected in json_probes:
+      with self.subTest(probe=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        json.loads(out)  # Must remain valid JSON.
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+    other_probes = [
+        (
+            "curl_leading_space_cookie",
+            f'curl -H " Cookie: a=1; b={sec_cli}" https://example.com',
+            [sec_cli],
+            'curl -H " Cookie: a=[REDACTED]; b=[REDACTED]" https://example.com',
+        ),
+        (
+            "escaped_json_opener",
+            '{\\"message\\": \\"Failed authorization: invalid scope\\", \\"status\\": 403}',
+            ["invalid scope"],
+            '{\\"message\\": \\"Failed authorization: [REDACTED]\\", \\"status\\": 403}',
+        ),
+        (
+            "apostrophe_in_prose_not_opener",
+            f"don't leak Cookie: a=1'tail; b={sec_cli}",
+            ["tail", sec_cli],
+            "don't leak Cookie: a=[REDACTED]; b=[REDACTED]",
+        ),
+    ]
+    for label, raw, forbidden, expected in other_probes:
+      with self.subTest(probe=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_literal_escaped_newlines_inside_header_values(self) -> None:
+    tail_sec = "QZSECRET" + "4242"
+    sec_j5 = "SECRET_" + "J5_111"
+    probes = [
+        (
+            "raw_literal_lf_does_not_leak_tail",
+            f"X-Auth-Token: abc\\n{tail_sec}",
+            [tail_sec],
+            "X-Auth-Token: [REDACTED]",
+        ),
+        (
+            "raw_literal_cr_does_not_leak_tail",
+            f"X-Auth-Token: abc\\r{tail_sec}",
+            [tail_sec],
+            "X-Auth-Token: [REDACTED]",
+        ),
+        (
+            "crlf_before_next_header_stops_cleanly",
+            f"GET / HTTP/1.1\\r\\nCookie: a=1; b={sec_j5}\\r\\nHost: example.com",
+            [sec_j5],
+            "GET / HTTP/1.1\\r\\nCookie: a=[REDACTED]; b=[REDACTED]\\r\\nHost: example.com",
+        ),
+        (
+            "lf_before_next_header_stops_cleanly",
+            f"X-Auth-Token: {tail_sec}\\nHost: example.com",
+            [tail_sec],
+            "X-Auth-Token: [REDACTED]\\nHost: example.com",
+        ),
+        (
+            "lf_before_closer_stops_cleanly",
+            f'{{"h": "X-Auth-Token: {tail_sec}\\n", "ok": true}}',
+            [tail_sec],
+            '{"h": "X-Auth-Token: [REDACTED]\\n", "ok": true}',
+        ),
+        (
+            "lf_at_eol_stops_cleanly",
+            f"X-Auth-Token: {tail_sec}\\n",
+            [tail_sec],
+            "X-Auth-Token: [REDACTED]\\n",
+        ),
+    ]
+    for label, raw, forbidden, expected in probes:
+      with self.subTest(probe=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
 
 
 if __name__ == "__main__":

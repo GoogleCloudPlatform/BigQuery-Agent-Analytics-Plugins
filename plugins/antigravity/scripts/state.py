@@ -150,7 +150,9 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
   }
 
 
-def _read_state_file(path: Path, conversation_id: str) -> dict[str, Any]:
+def _read_state_file(
+    path: Path, conversation_id: str, *, privacy_mode: str | None = None
+) -> dict[str, Any]:
   flags = (
       os.O_RDONLY
       | getattr(os, "O_NOFOLLOW", 0)
@@ -199,19 +201,52 @@ def _read_state_file(path: Path, conversation_id: str) -> dict[str, Any]:
   if not isinstance(merged.get("last_assistant_text"), str):
     merged["last_assistant_text"] = ""
   version = parsed.get("version")
-  if (
+  is_legacy = (
       not isinstance(version, int)
       or isinstance(version, bool)
       or version < _STATE_VERSION
-  ):
-    # Older files may hold the raw reply; keep only its redacted form.
-    legacy_text = merged["last_assistant_text"]
-    merged["last_assistant_text"] = ""
-    merged["last_assistant_text_truncated"] = False
-    if legacy_text:
-      _store_redacted_reply_text(merged, legacy_text)
+  )
+  if is_legacy:
     merged["version"] = _STATE_VERSION
+  if privacy_mode == "metadata_only":
+    _drop_text_for_privacy_mode(merged, privacy_mode)
+  else:
+    # Re-redact idempotently on every load (bounded <= 32 KiB) so even a
+    # downgrade/upgrade cycle (v2 -> 0.1.0 -> v2) cannot leave raw secrets.
+    _re_redact_loaded_reply_text(merged, is_legacy=is_legacy)
   return merged
+
+
+def _re_redact_loaded_reply_text(state: dict[str, Any], *, is_legacy: bool) -> None:
+  text = state["last_assistant_text"]
+  if not text:
+    if is_legacy:
+      state["last_assistant_text_truncated"] = False
+    return
+  prior_truncated = (
+      False if is_legacy else bool(state.get("last_assistant_text_truncated"))
+  )
+  suffix = sanitize_mod._TRUNC_SUFFIX
+  stats = sanitize_mod.SanitizeStats()
+  if (
+      not is_legacy
+      and text.endswith(suffix)
+      and len(text) <= schema_mod.MAX_FIELD_CHARS + len(suffix)
+  ):
+    body = text[: -len(suffix)]
+    redacted = sanitize_mod.redact_text(body, stats=stats)
+    if len(redacted) > schema_mod.MAX_FIELD_CHARS:
+      state["last_assistant_text"] = sanitize_mod.sanitize_string(
+          body, max_chars=schema_mod.MAX_FIELD_CHARS, stats=stats
+      )
+    else:
+      state["last_assistant_text"] = redacted + suffix
+    state["last_assistant_text_truncated"] = True
+    return
+  state["last_assistant_text"] = sanitize_mod.sanitize_string(
+      text, max_chars=schema_mod.MAX_FIELD_CHARS, stats=stats
+  )
+  state["last_assistant_text_truncated"] = prior_truncated or stats.truncated
 
 
 def _store_redacted_reply_text(state: dict[str, Any], text: str) -> None:
@@ -357,7 +392,9 @@ def locked_conversation_state(
           f"Timed out acquiring conversation state lock after {lock_timeout_s:.3f}s"
       )
     acquired = True
-    state = _read_state_file(state_path, conversation_id)
+    state = _read_state_file(
+        state_path, conversation_id, privacy_mode=privacy_mode
+    )
     # Applied on load and again before saving, so neither an older file nor
     # a caller can put reply text on disk under metadata_only.
     _drop_text_for_privacy_mode(state, privacy_mode)

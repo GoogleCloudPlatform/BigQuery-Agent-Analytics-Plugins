@@ -2299,6 +2299,127 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertNotIn("FAKE_TEST_TOKEN", json.dumps(st3))
     self.assertIn("Legacy reply with [REDACTED", st3["last_assistant_text"])
 
+  def test_stop_fallback_preserves_is_truncated_when_stored_text_is_short(self) -> None:
+    env = self._hook_env("short_trunc_fallback")
+    tfile = self.root / "short_trunc_fallback.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-short-trunc"
+    captured: list[dict] = []
+    base = {
+        "conversationId": conv_id,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+
+    def fire(event: str, **fields: object) -> dict:
+      hook_entrypoint.handle_hook(
+          event,
+          {**base, **fields},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      return json.loads(self._state_file(env).read_text(encoding="utf-8"))
+
+    # Start a turn, then store an unclosed PEM reply so remember_reply_text
+    # marks last_assistant_text_truncated=True while keeping stored text well
+    # below schema.MAX_FIELD_CHARS (so make_row will NOT re-truncate it).
+    fire("PreInvocation", invocationNum=0, lastUserInput="show key")
+    unclosed_pem = (
+        "Short prefix -----BEGIN "
+        + "RSA PRIVATE KEY-----\nMIIEowIBAAKshorttruncsecret"
+    )
+    st1 = fire("PostInvocation", invocationNum=0, modelOutput=unclosed_pem)
+    self.assertTrue(st1["last_assistant_text_truncated"])
+    self.assertLess(len(st1["last_assistant_text"]), schema.MAX_FIELD_CHARS)
+    self.assertNotIn("shorttruncsecret", st1["last_assistant_text"])
+
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    agent_rows = [r for r in captured if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_rows), 1)
+    self.assertTrue(agent_rows[0]["is_truncated"])
+
+    # Also pin an explicit short stored text with last_assistant_text_truncated=True
+    # loaded directly from disk before Stop.
+    fire("PreInvocation", invocationNum=0, lastUserInput="second turn")
+    state_path = self._state_file(env)
+    doc = json.loads(state_path.read_text(encoding="utf-8"))
+    doc["last_assistant_text"] = "Short already-truncated summary"
+    doc["last_assistant_text_bytes"] = 50000
+    doc["last_assistant_text_truncated"] = True
+    state_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    fire("Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+    agent_rows = [r for r in captured if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_rows), 2)
+    self.assertTrue(agent_rows[1]["is_truncated"])
+    self.assertEqual(
+        json.loads(agent_rows[1]["content"])["response"],
+        "Short already-truncated summary",
+    )
+
+  def test_v2_state_re_redacts_on_every_load_after_downgrade_cycle(self) -> None:
+    import state as state_mod  # noqa: PLC0415
+
+    state_dir = self.root / "st_downgrade"
+    conv_id = "conv-downgrade-cycle"
+    fake_token = "ya29" + ".FAKE_DOWNGRADE_TOKEN_123456789012"
+
+    # Seed a v2 state file, then simulate a v2 -> 0.1.0 -> v2 downgrade where
+    # 0.1.0 preserved version=2 while writing raw unredacted text.
+    with state_mod.locked_conversation_state(
+        state_dir, conv_id, privacy_mode="full"
+    ) as st:
+      st["last_assistant_text"] = "initial"
+
+    files = sorted(state_dir.glob("conv-*.json"))
+    self.assertEqual(len(files), 1)
+    state_path = files[0]
+
+    raw_doc = json.loads(state_path.read_text(encoding="utf-8"))
+    self.assertEqual(raw_doc["version"], 2)
+    raw_doc["last_assistant_text"] = f"Downgraded raw text {fake_token}"
+    raw_doc["last_assistant_text_truncated"] = False
+    state_path.write_text(json.dumps(raw_doc), encoding="utf-8")
+
+    with state_mod.locked_conversation_state(
+        state_dir, conv_id, privacy_mode="full"
+    ) as st:
+      self.assertNotIn("FAKE_DOWNGRADE_TOKEN", st["last_assistant_text"])
+      self.assertIn("[REDACTED:google-oauth-token]", st["last_assistant_text"])
+      self.assertFalse(st["last_assistant_text_truncated"])
+
+    # Also verify oversized raw text on a v2 file is capped without double
+    # truncation across repeated reloads.
+    oversized = "Long raw " + ("z" * 40_000) + f" {fake_token}"
+    raw_doc2 = json.loads(state_path.read_text(encoding="utf-8"))
+    raw_doc2["last_assistant_text"] = oversized
+    raw_doc2["last_assistant_text_truncated"] = False
+    state_path.write_text(json.dumps(raw_doc2), encoding="utf-8")
+
+    with state_mod.locked_conversation_state(
+        state_dir, conv_id, privacy_mode="full"
+    ) as st:
+      capped_once = st["last_assistant_text"]
+      self.assertTrue(st["last_assistant_text_truncated"])
+      self.assertNotIn("FAKE_DOWNGRADE_TOKEN", capped_once)
+      self.assertLessEqual(
+          len(capped_once), schema.MAX_FIELD_CHARS + len("...[TRUNCATED]")
+      )
+
+    with state_mod.locked_conversation_state(
+        state_dir, conv_id, privacy_mode="full"
+    ) as st:
+      self.assertEqual(st["last_assistant_text"], capped_once)
+      self.assertTrue(st["last_assistant_text_truncated"])
+      self.assertNotIn("......[TRUNCATED]", st["last_assistant_text"])
+
+    # Under metadata_only, loading drops the text completely.
+    with state_mod.locked_conversation_state(
+        state_dir, conv_id, privacy_mode="metadata_only"
+    ) as st:
+      self.assertEqual(st["last_assistant_text"], "")
+      self.assertFalse(st["last_assistant_text_truncated"])
+
   def test_turn1_rows_share_one_trace_when_session_start_tails_the_prompt(self) -> None:
     env = self._hook_env("turn_ids")
     tfile = self.root / "turn_ids.jsonl"

@@ -56,6 +56,7 @@ def _import_sibling(module_name: str) -> Any | None:
 
 
 _bq_rest = _import_sibling("bigquery_rest")
+_sanitize = _import_sibling("sanitize")
 _spool = _import_sibling("spool")
 _drainer = _import_sibling("drainer")
 
@@ -692,18 +693,98 @@ def _command_parts(cmd: Any) -> list[str]:
     return []
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+_LONG_FLAG_TOKEN_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]*(?:=.*)?$")
+_SENSITIVE_SHORT_FLAGS = frozenset({"-H"})
+_SENSITIVE_EXTRA_FLAG_NAMES = frozenset({"header", "headers"})
+
+
+def _is_sensitive_arg_key(name: str) -> bool:
+    if _sanitize is not None and callable(getattr(_sanitize, "is_sensitive_key", None)):
+        if _sanitize.is_sensitive_key(name):
+            return True
+    low = name.strip().lower()
+    return low in _SENSITIVE_EXTRA_FLAG_NAMES or any(
+        tok in low
+        for tok in (
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "api_key",
+            "apikey",
+            "auth",
+            "cookie",
+            "credential",
+        )
+    )
+
+
+def _is_sensitive_cli_flag(flag: str) -> bool:
+    if flag in _SENSITIVE_SHORT_FLAGS:
+        return True
+    if flag.startswith("--") and len(flag) > 2:
+        flag_name = flag[2:]
+        return (
+            flag_name.lower() in _SENSITIVE_EXTRA_FLAG_NAMES
+            or _is_sensitive_arg_key(flag_name)
+        )
+    if flag.startswith("-") and len(flag) > 2:
+        flag_name = flag[1:]
+        return (
+            flag_name.lower() in _SENSITIVE_EXTRA_FLAG_NAMES
+            or _is_sensitive_arg_key(flag_name)
+        )
+    return False
+
+
+def _redact_diag(text: str, *, max_chars: int = 1024) -> str:
+    if _sanitize is not None and callable(getattr(_sanitize, "redact_diagnostic", None)):
+        return _sanitize.redact_diagnostic(text, max_chars=max_chars)
+    return _bq_rest.redact_diagnostic(text, max_chars=max_chars)
+
+
 def _redacted_command(cmd: Any) -> list[str]:
     parts = _command_parts(cmd)
     if not parts:
         return []
-    # Redact the joined command line so a flag and a separate value
-    # ("--api-key VALUE") are judged together.
-    joined = _bq_rest.redact_diagnostic(shlex.join(parts), max_chars=1024)
-    try:
-        redacted = shlex.split(joined)
-    except ValueError:
-        redacted = [joined]
-    return [_sanitize_terminal_text(part) for part in redacted if part]
+    out: list[str] = []
+    redact_next = False
+    for part in parts:
+        if redact_next:
+            redact_next = False
+            if not _LONG_FLAG_TOKEN_RE.match(part):
+                out.append("[REDACTED]")
+                continue
+        if part.startswith("-H") and len(part) > 2:
+            out.append("-H=[REDACTED]" if part.startswith("-H=") else "-H[REDACTED]")
+            continue
+        if part.startswith("-"):
+            flag_name, eq, val = part.partition("=")
+            clean_flag = _sanitize_terminal_text(flag_name)
+            if eq:
+                if _is_sensitive_cli_flag(clean_flag):
+                    out.append(f"{clean_flag}=[REDACTED]" if val else f"{clean_flag}=")
+                    continue
+                clean_val = _sanitize_terminal_text(_redact_diag(val, max_chars=1024))
+                out.append(f"{clean_flag}={clean_val}")
+                continue
+            clean_part = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
+            if clean_part:
+                out.append(clean_part)
+            if _is_sensitive_cli_flag(clean_flag):
+                redact_next = True
+            continue
+        if "=" in part:
+            key, _, val = part.partition("=")
+            clean_key = _sanitize_terminal_text(key)
+            if _ENV_KEY_RE.match(clean_key) and _is_sensitive_arg_key(clean_key):
+                out.append(f"{clean_key}=[REDACTED]" if val else f"{clean_key}=")
+                continue
+        cleaned = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
+        if cleaned:
+            out.append(cleaned)
+    return out
 
 
 def _cmd_status(args: argparse.Namespace) -> int:

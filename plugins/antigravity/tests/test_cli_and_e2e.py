@@ -663,6 +663,72 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(default_status["access_token_command"], [])
         self.assertEqual(default_status["access_token_source"], "built-in")
 
+    def test_redacted_command_handles_special_chars_and_long_commands(self) -> None:
+        sec_spaced = "FAKE_" + "SEC; 'quoted' tail"
+        sec_eq = "FAKE_" + "EQ; 'val' 2"
+        sec_env = "FAKE_" + "ENV; 'val' 3"
+        sec_hdr = "Bearer " + "FAKE_HDR; 'val' 4"
+        sec_after_cap = "FAKE_" + "AFTER_1024_SECRET"
+        r_en = self._run_cli([
+            "enable",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--gcp-project", "demo-gcp",
+            "--dataset", "agent_analytics",
+        ])
+        self.assertEqual(r_en.returncode, 0, r_en.stderr)
+        cmd = [
+            "token-helper",
+            "--api-key",
+            sec_spaced,
+            f"--token={sec_eq}",
+            f"API_SECRET={sec_env}",
+            "-H",
+            f"Authorization: {sec_hdr}",
+            "--note",
+            "a" * 1200,
+            "--password",
+            sec_after_cap,
+        ]
+        self._set_global_token_command(cmd)
+
+        for args in (["status", "--json"], ["projects", "--json"]):
+            with self.subTest(args=args):
+                proc = self._run_cli([
+                    *args,
+                    "--config", str(self.config_path),
+                    "--workspace", str(self.workspace),
+                ])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                for leaked in (
+                    "FAKE_SEC",
+                    "FAKE_EQ",
+                    "FAKE_ENV",
+                    "FAKE_HDR",
+                    "quoted",
+                    "AFTER_1024_SECRET",
+                ):
+                    self.assertNotIn(leaked, proc.stdout)
+                parsed = json.loads(proc.stdout)
+                red_cmd = (
+                    parsed["access_token_command"]
+                    if args[0] == "status"
+                    else parsed["defaults"]["access_token_command"]
+                )
+                self.assertEqual(len(red_cmd), len(cmd))
+                self.assertEqual(red_cmd[:7], [
+                    "token-helper",
+                    "--api-key",
+                    "[REDACTED]",
+                    "--token=[REDACTED]",
+                    "API_SECRET=[REDACTED]",
+                    "-H",
+                    "[REDACTED]",
+                ])
+                self.assertEqual(red_cmd[7], "--note")
+                self.assertLessEqual(len(red_cmd[8]), 1024)
+                self.assertEqual(red_cmd[9:], ["--password", "[REDACTED]"])
+
     def test_zero_pycache_written_inside_plugin_dir(self) -> None:
         self._run_cli(["status", "--json", "--config", str(self.config_path)])
         caches = [p for p in _PLUGIN_ROOT.rglob("__pycache__")]

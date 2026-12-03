@@ -218,6 +218,10 @@ _REDACTED_VALUE_RE = re.compile(
     r"(?i)(?:(?:Bearer|Basic)[ \t]+)?\[REDACTED(?::[^\]\r\n]{0,64})?\]"
 )
 _LINE_BREAK_RE = re.compile(r"[\r\n]")
+_COOKIE_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_QUOTE_SCAN_RE = re.compile(r"[\"'`\\\r\n]")
+_CLOSER_BOUNDARY_CHARS = frozenset(" \t,}]\\)")
+_ESCAPED_HEADER_NAME_RE = re.compile(r"[A-Za-z0-9-]{1,64}:")
 
 # Set-Cookie attributes stay readable only when they are known attributes with
 # ordinary values; any other segment after the first pair counts as a value.
@@ -225,7 +229,7 @@ _SET_COOKIE_FLAG_ATTRS: frozenset[str] = frozenset(
     {"secure", "httponly", "partitioned"}
 )
 _SET_COOKIE_ATTR_SHAPES: dict[str, re.Pattern[str]] = {
-    "path": re.compile(r"/[^\s;,\"'\\]{0,1024}"),
+    "path": re.compile(r"/[^\s;,\"'\\?#]{0,1024}"),
     "domain": re.compile(r"\.?[A-Za-z0-9.-]{1,253}"),
     "expires": re.compile(
         r"[A-Za-z]{3,9},? ?[0-9]{1,2}[ -][A-Za-z]{3}[ -][0-9]{2,4} "
@@ -515,16 +519,198 @@ def _line_stop(text: str, pos: int) -> int:
   return len(text) if m is None else m.start()
 
 
-def _header_value_stop(text: str, start: int, stop: int, closer: str) -> int:
+def _is_single_quote_opener(text: str, at: int) -> bool:
+  """Returns True when a single quote at `at` opens a quoted string."""
+  if at <= 0:
+    return True
+  prev = text[at - 1]
+  if not prev.isalnum():
+    return True
+  # Python string prefixes (b', r', u', f', rb', br', rf', fr') at word start.
+  if prev.lower() in "bruf" and (at == 1 or not text[at - 2].isalnum()):
+    return True
+  if (
+      at >= 2
+      and text[at - 2 : at].lower() in ("rb", "br", "rf", "fr")
+      and (at == 2 or not text[at - 3].isalnum())
+  ):
+    return True
+  # Short CLI flag immediately followed by a single-quoted value (e.g. -H'...').
+  if at >= 2 and text[at - 2] == "-" and (at == 2 or text[at - 3] in " \t"):
+    return True
+  return False
+
+
+def _advance_quote_state(
+    text: str, pos: int, target: int, stack: list[str]
+) -> int:
+  """Advances enclosing-quote state monotonically from `pos` to `target`."""
+  i = pos
+  while i < target:
+    m = _QUOTE_SCAN_RE.search(text, i, target)
+    if m is None:
+      return target
+    i = m.start()
+    ch = text[i]
+    if ch == "\r" or ch == "\n":
+      stack.clear()
+      i += 1
+      continue
+    top = stack[-1] if stack else ""
+    if not top:
+      if ch == "\\":
+        if i + 1 < target and text[i + 1] == '"':
+          stack.append('\\"')
+          i += 2
+        elif i + 1 < target and text[i + 1] not in "\r\n":
+          i += 2
+        else:
+          i += 1
+      elif ch == '"' or ch == "`":
+        stack.append(ch)
+        i += 1
+      else:
+        if _is_single_quote_opener(text, i):
+          stack.append("'")
+        i += 1
+    elif top == '"':
+      if ch == "\\":
+        if i + 1 < target and text[i + 1] == '"':
+          stack.append('\\"')
+          i += 2
+        elif i + 1 < target and text[i + 1] not in "\r\n":
+          i += 2
+        else:
+          i += 1
+      elif ch == '"':
+        stack.pop()
+        i += 1
+      else:
+        i += 1
+    elif top == '\\"':
+      if ch == "\\":
+        if text.startswith('\\\\\\"', i, target):
+          i += 4
+        elif text.startswith("\\\\", i, target):
+          i += 2
+        elif text.startswith('\\"', i, target):
+          stack.pop()
+          i += 2
+        elif i + 1 < target and text[i + 1] not in "\r\n":
+          i += 2
+        else:
+          i += 1
+      elif ch == '"':
+        if len(stack) >= 2 and stack[-2] == '"':
+          stack.clear()
+        i += 1
+      else:
+        i += 1
+    elif top == "'":
+      if ch == "'":
+        skip = _shell_apostrophe_len(text, i, target)
+        if skip:
+          i += skip
+        else:
+          stack.pop()
+          i += 1
+      elif ch == "\\":
+        skip = _shell_apostrophe_len(text, i + 1, target)
+        if skip:
+          i += 1 + skip
+        elif i + 1 < target and text[i + 1] not in "\r\n":
+          i += 2
+        else:
+          i += 1
+      else:
+        i += 1
+    else:
+      if ch == "\\":
+        if i + 1 < target and text[i + 1] not in "\r\n":
+          i += 2
+        else:
+          i += 1
+      elif ch == "`":
+        stack.pop()
+        i += 1
+      else:
+        i += 1
+  return i
+
+
+def _is_closing_boundary(text: str, after: int, stop: int, closer: str) -> bool:
+  """Returns True if `after` (immediately past `closer`) closes the string."""
+  if after >= stop:
+    return True
+  if closer and text.startswith(closer, after, stop):
+    return False
+  return text[after] in _CLOSER_BOUNDARY_CHARS
+
+
+def _escaped_break_stops(
+    text: str, after_esc: int, stop: int, closer: str, outer_closer: str = ""
+) -> bool:
+  """Returns True if a literal \\r or \\n at `after_esc - 2` ends a header."""
+  if after_esc >= stop:
+    return True
+  if closer and text.startswith(closer, after_esc, stop):
+    if not (closer == "'" and _shell_apostrophe_len(text, after_esc, stop)):
+      return True
+  if outer_closer and text.startswith(outer_closer, after_esc, stop):
+    return True
+  if text.startswith(("\\r", "\\n"), after_esc, stop):
+    return True
+  return _ESCAPED_HEADER_NAME_RE.match(text, after_esc, stop) is not None
+
+
+def _header_value_stop(
+    text: str, start: int, stop: int, closer: str, outer_closer: str = ""
+) -> int:
   """Returns the exclusive end of a header value starting at `start`.
 
-  The value runs to `stop` (the end of its line), to an escaped line break (a
-  literal backslash-r or backslash-n), or, when the header sits inside a
-  quoted string, to that string's closing quote. Backslash escapes such as
-  \\" are skipped, and so are the shell idioms that put an apostrophe inside
-  a single-quoted string ('"'"' and '\\''). Each search resumes past the
-  previous hit, so the scan is linear in the value length.
+  The value runs to `stop` (the end of its line), to an escaped line break
+  followed by another header/escape/closer/EOL, or, when the header sits inside
+  a quoted string, to that string's closing delimiter followed by a boundary
+  character. Backslash escapes such as \\" are skipped, and so are the shell
+  idioms that put an apostrophe inside a single-quoted string ('"'"' and
+  '\\''). Each search resumes past the previous hit, so the scan is linear in
+  the value length.
   """
+  if closer == '\\"':
+    pos = start
+    outer_at = -1
+    while pos < stop:
+      if outer_closer and outer_at < pos:
+        outer_at = text.find(outer_closer, pos, stop)
+        if outer_at == -1:
+          outer_closer = ""
+      slash_at = text.find("\\", pos, outer_at if outer_closer else stop)
+      if slash_at == -1:
+        if not outer_closer:
+          return stop
+        if _is_closing_boundary(text, outer_at + 1, stop, outer_closer):
+          return outer_at
+        pos = outer_at + 1
+        continue
+      if text.startswith('\\\\\\"', slash_at, stop):
+        pos = slash_at + 4
+        continue
+      if text.startswith("\\\\", slash_at, stop):
+        pos = slash_at + 2
+        continue
+      if text.startswith('\\"', slash_at, stop):
+        if _is_closing_boundary(text, slash_at + 2, stop, closer):
+          return slash_at
+        pos = slash_at + 2
+        continue
+      if text.startswith(("\\r", "\\n"), slash_at, stop):
+        if _escaped_break_stops(text, slash_at + 2, stop, closer, outer_closer):
+          return slash_at
+        pos = slash_at + 2
+        continue
+      pos = slash_at + 2
+    return stop
+
   pos = start
   quote_at = -1
   while pos < stop:
@@ -537,12 +723,18 @@ def _header_value_stop(text: str, start: int, stop: int, closer: str) -> int:
       if not closer:
         return stop
       skip = _shell_apostrophe_len(text, quote_at, stop) if closer == "'" else 0
-      if not skip:
+      if skip:
+        pos = quote_at + skip
+        continue
+      if _is_closing_boundary(text, quote_at + 1, stop, closer):
         return quote_at
-      pos = quote_at + skip
+      pos = quote_at + 1
       continue
     if text.startswith(("\\r", "\\n"), slash_at, stop):
-      return slash_at
+      if _escaped_break_stops(text, slash_at + 2, stop, closer):
+        return slash_at
+      pos = slash_at + 2
+      continue
     # Inside single quotes a shell backslash is literal, so an apostrophe
     # idiom may follow it directly; otherwise treat it as an escape, which
     # keeps the value going rather than ending it early.
@@ -563,9 +755,11 @@ def _shell_apostrophe_len(text: str, at: int, stop: int) -> int:
 def _redact_cookie_list(value: str, set_cookie: bool, stats: SanitizeStats) -> str:
   """Redacts every cookie value in a Cookie / Set-Cookie header value.
 
-  Cookie names stay readable. In Set-Cookie, segments after the first pair
-  stay readable only when they are known attributes with ordinary values
-  (Path=/, Secure, ...); anything else is treated as a value and redacted.
+  Cookie names stay readable only when the left-hand side is a valid RFC 6265
+  cookie-name token and the right-hand side is non-empty and not solely '='
+  padding. In Set-Cookie, segments after the first pair stay readable only when
+  they are known attributes with ordinary values (Path=/, Secure, ...);
+  anything else is treated as a value and redacted.
   """
   out: list[str] = []
   for idx, segment in enumerate(value.split(";")):
@@ -584,13 +778,22 @@ def _redact_cookie_list(value: str, set_cookie: bool, stats: SanitizeStats) -> s
       out.append(lead + REDACTED)
       stats.redactions += 1
       continue
-    val = val.strip(" \t")
-    if not val or _REDACTED_VALUE_RE.fullmatch(val):
+    name_clean = name.strip(" \t")
+    val_clean = val.strip(" \t")
+    if not name_clean or not _COOKIE_NAME_RE.fullmatch(name_clean):
+      out.append(lead + REDACTED)
+      stats.redactions += 1
+      continue
+    if not val_clean or all(ch == "=" for ch in val_clean):
+      out.append(lead + REDACTED)
+      stats.redactions += 1
+      continue
+    if _REDACTED_VALUE_RE.fullmatch(val_clean):
       out.append(segment)
       continue
     if is_attribute:
-      shape = _SET_COOKIE_ATTR_SHAPES.get(name.strip(" \t").lower())
-      if shape is not None and shape.fullmatch(val):
+      shape = _SET_COOKIE_ATTR_SHAPES.get(name_clean.lower())
+      if shape is not None and shape.fullmatch(val_clean):
         out.append(segment)
         continue
     out.append(f"{lead}{name}={REDACTED}")
@@ -610,27 +813,41 @@ def _redact_sensitive_headers(text: str, stats: SanitizeStats) -> str:
   parts: list[str] = []
   copied = 0
   pos = 0
+  quote_pos = 0
+  quote_stack: list[str] = []
   line_stop = -1
   while True:
     m = _SENSITIVE_HEADER_RE.search(text, pos)
     if m is None:
       break
+    quote_pos = _advance_quote_state(text, quote_pos, m.start(), quote_stack)
     start = m.end()
     if start > line_stop:
       line_stop = _line_stop(text, start)
-    opener = text[m.start() - 1] if m.start() > 0 else ""
-    closer = opener if opener and opener in "\"'`" else ""
-    end = _header_value_stop(text, start, line_stop, closer)
+    closer = quote_stack[-1] if quote_stack else ""
+    outer_closer = (
+        quote_stack[-2]
+        if len(quote_stack) >= 2 and closer == '\\"'
+        else ""
+    )
+    end = _header_value_stop(text, start, line_stop, closer, outer_closer)
     pos = end
+    quote_pos = end
     core_end = start + len(text[start:end].rstrip(" \t"))
-    if core_end - start >= 2 and text[start] in "\"'" and (
-        text[core_end - 1] == text[start]
+    same_quote_open = bool(
+        closer and start < core_end and text.startswith(closer, start, core_end)
+    )
+    if (
+        not same_quote_open
+        and core_end - start >= 2
+        and text[start] in "\"'"
+        and text[core_end - 1] == text[start]
     ):
       start += 1
       core_end -= 1
     value = text[start:core_end]
     header = m.group(1).lower()
-    if header in ("cookie", "set-cookie"):
+    if header in ("cookie", "set-cookie") and not same_quote_open:
       new_value = _redact_cookie_list(value, header == "set-cookie", stats)
     elif value.strip(" \t") and not _REDACTED_VALUE_RE.fullmatch(
         value.strip(" \t")
