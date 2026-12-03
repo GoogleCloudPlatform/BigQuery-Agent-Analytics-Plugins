@@ -20,6 +20,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import secrets
 import stat
 import time
@@ -77,13 +78,24 @@ def _destination_key(cfg: Any) -> str:
     return f"dest-{digest}"
 
 
+def _euid() -> int | None:
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None:
+        return int(geteuid())
+    getuid = getattr(os, "getuid", None)
+    if getuid is not None:
+        return int(getuid())
+    return None
+
+
 def _spool_root(cfg: Any) -> Path:
     raw = str(getattr(cfg, "spool_dir", "") or "").strip()
     if raw:
         return Path(raw).expanduser()
     tmp = os.environ.get("TMPDIR") or "/tmp"
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    return Path(tmp) / f"bqaa-antigravity-{uid}" / "spool"
+    uid = _euid()
+    uid_suffix = uid if uid is not None else 0
+    return Path(tmp) / f"bqaa-antigravity-{uid_suffix}" / "spool"
 
 
 def destination_dir(cfg: Any) -> Path:
@@ -107,22 +119,65 @@ def lock_file(dest_dir: Path) -> Path:
     return dest_dir / LOCK_FILENAME
 
 
-def _validate_dir_no_symlink(path: Path) -> None:
+_PLUGIN_BASE_DIR_RE = re.compile(r"^bqaa-antigravity-\d+$")
+
+
+def _find_plugin_base_dir(path: Path) -> Path | None:
+    """Return the nearest ancestor named ``bqaa-antigravity-<uid>``, if any."""
+    for candidate in (path, *path.parents):
+        if _PLUGIN_BASE_DIR_RE.fullmatch(candidate.name):
+            return candidate
+    return None
+
+
+def _validate_dir_no_symlink(path: Path) -> os.stat_result:
     """Verify ``path`` is a real directory owned by the current user, not a symlink."""
+    if os.path.islink(path):
+        raise SpoolSecurityError(f"Refusing symlink directory: {path}")
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode):
         raise SpoolSecurityError(f"Refusing symlink directory: {path}")
     if not stat.S_ISDIR(st.st_mode):
         raise SpoolSecurityError(f"Expected directory at {path}")
-    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+    euid = _euid()
+    if euid is not None and st.st_uid != euid:
         raise SpoolSecurityError(
-            f"Directory {path} is owned by uid {st.st_uid}, expected {os.getuid()}"
+            f"Directory {path} is owned by uid {st.st_uid}, expected {euid}"
         )
+    return st
+
+
+def _mkdir_parents_0700(parent: Path) -> None:
+    """Create missing ancestor directories with mode 0700 without mutating existing parents."""
+    missing: list[Path] = []
+    cur = parent
+    while not os.path.lexists(cur):
+        missing.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for comp in reversed(missing):
+        try:
+            os.mkdir(comp, 0o700)
+        except FileExistsError:
+            pass
+        _validate_dir_no_symlink(comp)
 
 
 def ensure_secure_dir(path: Path, *, root_boundary: Path | None = None) -> Path:
-    """Create ``path`` with mode 0700 while rejecting symlinks at target and created segments."""
+    """Create ``path`` with mode 0700 while rejecting symlinks and world-writable base dirs.
+
+    Legacy user-owned, non-symlink, non-world-writable directories created under
+    default umasks (such as 0755 or 0775) are self-healed to 0700 and re-verified
+    via ``lstat``.
+    """
     boundary = root_boundary if root_boundary is not None else path.parent
+    plugin_base = _find_plugin_base_dir(path)
+    if plugin_base is not None and (
+        plugin_base == boundary or plugin_base in boundary.parents
+    ):
+        boundary = plugin_base
+
     parts_to_check: list[Path] = []
     cur = path
     while True:
@@ -133,35 +188,71 @@ def ensure_secure_dir(path: Path, *, root_boundary: Path | None = None) -> Path:
     parts_to_check.reverse()
 
     first = parts_to_check[0]
-    if first.parent != first and not first.parent.exists():
-        first.parent.mkdir(parents=True, exist_ok=True)
+    if first.parent != first and not os.path.lexists(first.parent):
+        _mkdir_parents_0700(first.parent)
 
     for seg in parts_to_check:
+        if os.path.islink(seg):
+            raise SpoolSecurityError(f"Refusing symlink directory: {seg}")
         if not os.path.lexists(seg):
             try:
                 os.mkdir(seg, 0o700)
             except FileExistsError:
                 pass
-        _validate_dir_no_symlink(seg)
+        st = _validate_dir_no_symlink(seg)
         if os.name == "posix":
-            mode = stat.S_IMODE(os.lstat(seg).st_mode)
+            mode = stat.S_IMODE(st.st_mode)
+            in_plugin_base = plugin_base is not None and (
+                seg == plugin_base or plugin_base in seg.parents
+            )
+            if in_plugin_base and (mode & stat.S_IWOTH):
+                raise SpoolSecurityError(
+                    f"Plugin directory {seg} is world-writable ({oct(mode)}); refusing to use"
+                )
             if mode & 0o077:
                 os.chmod(seg, 0o700)
+                st_after = _validate_dir_no_symlink(seg)
+                mode_after = stat.S_IMODE(st_after.st_mode)
+                if mode_after & 0o077:
+                    raise SpoolSecurityError(
+                        f"Directory {seg} remained overly permissive ({oct(mode_after)}) after chmod"
+                    )
     return path
 
 
 def check_dir_security(path: Path) -> tuple[bool, str]:
     """Non-mutating security audit of a spool/state directory (used by doctor)."""
-    if not os.path.lexists(path):
+    plugin_base = _find_plugin_base_dir(path)
+    segments: list[Path] = []
+    if plugin_base is not None:
+        cur = path
+        while True:
+            segments.append(cur)
+            if cur == plugin_base or cur.parent == cur:
+                break
+            cur = cur.parent
+        segments.reverse()
+    else:
+        segments = [path]
+
+    any_exists = False
+    for seg in segments:
+        if not os.path.lexists(seg):
+            continue
+        any_exists = True
+        try:
+            st = _validate_dir_no_symlink(seg)
+        except SpoolSecurityError as exc:
+            return False, str(exc)
+        if os.name == "posix":
+            mode = stat.S_IMODE(st.st_mode)
+            if mode & 0o077:
+                return (
+                    False,
+                    f"{seg} mode {oct(mode)} is too permissive (expected 0o700)",
+                )
+    if not any_exists:
         return True, "not yet created"
-    try:
-        _validate_dir_no_symlink(path)
-    except SpoolSecurityError as exc:
-        return False, str(exc)
-    if os.name == "posix":
-        mode = stat.S_IMODE(os.lstat(path).st_mode)
-        if mode & 0o077:
-            return False, f"mode {oct(mode)} is too permissive (expected 0o700)"
     return True, "ok (0700)"
 
 
@@ -175,7 +266,8 @@ def _open_regular_nofollow_read(path: Path) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise SpoolSecurityError(f"Refusing non-regular file: {path}")
-        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        euid = _euid()
+        if euid is not None and st.st_uid != euid:
             raise SpoolSecurityError(f"File {path} owned by another uid")
         with os.fdopen(fd, "rb") as fh:
             fd = -1
