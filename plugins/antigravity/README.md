@@ -70,10 +70,22 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
    environment is required.
 2. **A Google Cloud project with the BigQuery API enabled** and an existing
    target dataset (default name: `agent_analytics`).
-3. **Google Cloud credentials**:
-   - Local development: run `gcloud auth application-default login` (ADC), or
-   - Service-account impersonation / custom token command: configure
-     `access_token_command` (no shell) or `BQAA_ACCESS_TOKEN`.
+3. **Google Cloud credentials**: `access_token_command` is empty by default,
+   and the drainer then takes the first available source:
+   1. `BQAA_ACCESS_TOKEN` (a ready-made access token);
+   2. the Application Default Credentials file (`GOOGLE_APPLICATION_CREDENTIALS`,
+      or the file written by `gcloud auth application-default login`); an
+      `authorized_user` file is refreshed in-process, so `gcloud` does not
+      need to be on `PATH`;
+   3. `gcloud auth application-default print-access-token`;
+   4. `gcloud auth print-access-token`.
+
+   For service-account impersonation or another token source, set
+   `access_token_command` (an argv list, run without a shell) in
+   `~/.gemini/config/bqaa.json` or `BQAA_ACCESS_TOKEN_COMMAND`. An explicit
+   command replaces steps 2-4; only `BQAA_ACCESS_TOKEN` still takes
+   precedence. `bqaa_agy.py doctor` reports `credentials_detected` only when
+   the source the drainer would use is actually available.
 
 ### Least-Privilege BigQuery IAM
 
@@ -148,7 +160,8 @@ precedence (highest priority first):
 5. **Global `"defaults"`** in `~/.gemini/config/bqaa.json`.
 6. **Built-in defaults**: `enabled: false`, `dataset: "agent_analytics"`,
    `table: "agent_events"`, `location: "US"`, `privacy_mode: "full"`,
-   `auto_create_table: true`.
+   `auto_create_table: true`, `access_token_command: []` (the built-in
+   credential chain above).
 
 ### Example Global Config (`~/.gemini/config/bqaa.json`)
 
@@ -238,6 +251,13 @@ being written to spool or BigQuery:
   provider tokens (`sk-ant-...`, `AKIA...`, `ghp_...`, `glpat-...`, `xoxb-...`),
   JWTs, `Bearer`/`Basic` headers, URL credentials (`https://user:pass@host`),
   CLI secret flags (`--api-key`, `--token`, `--password`), and `temp:` URI tails.
+- **Sensitive HTTP headers**: `Authorization`, `Proxy-Authorization`,
+  `X-Api-Key`, `X-Auth-Token`, and `X-Goog-Api-Key` values are redacted up to
+  the end of the line (or the closing quote of an enclosing string), so
+  multi-part values such as Digest, OAuth 1.0, or AWS SigV4 parameters never
+  leak. Every `Cookie` / `Set-Cookie` pair value is redacted; cookie names and
+  ordinary `Set-Cookie` attributes (`Path`, `Domain`, `Expires`, `Max-Age`,
+  `SameSite`, `Secure`, `HttpOnly`) stay readable.
 - **Redact before truncate**: Redaction runs before field truncation and row
   byte capping (`512 KiB` default), ensuring secrets straddling a size limit
   never leak a prefix.
@@ -249,6 +269,11 @@ being written to spool or BigQuery:
   POSIX/Windows absolute paths while keeping event types, timestamps, latency,
   token counts, model name, tool name, byte lengths, `status`, `exit_code`,
   `error_code`, `agy_project`, and `tags`.
+- **Local hook state**: the per-conversation state file under `state_dir`
+  keeps the agent's latest reply only for the `Stop`-time `AGENT_RESPONSE`
+  fallback: redacted and capped like row content, or just its byte count
+  under `metadata_only`. Prompts are kept only as short hashes for
+  deduplication.
 
 ## Operator CLI (`scripts/bqaa_agy.py`)
 
@@ -361,7 +386,7 @@ validation, loopback HTTP tests, and live BigQuery verification steps.
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | Zero rows in BigQuery | Plugin is off by default (`enabled: false`), or `BQAA_TRACE_ENABLED=false` | Run `bqaa_agy.py status --json` to inspect `enabled` and `source_chain`; enable in global config with `bqaa_agy.py enable --workspace <dir> --gcp-project ... --dataset ...` (or `BQAA_TRACE_ENABLED=true`). Workspace `.agents/bqaa.json` is tighten-only and cannot turn tracing ON alone. |
-| Auth / ADC error in `doctor` or `status` | Missing ADC credentials or expired token | Run `gcloud auth application-default login` or configure `access_token_command` / `BQAA_ACCESS_TOKEN`. |
+| `credentials_detected` fails in `doctor`, or auth errors in `status` | No usable credential source, an expired token, or an `access_token_command` whose executable cannot be found | Run `gcloud auth application-default login`, set `BQAA_ACCESS_TOKEN`, or fix `access_token_command` (an explicit command replaces the built-in chain, so remove it to fall back to ADC/`gcloud`). |
 | Rows moved to `dead-letter/` on `403` | Caller lacks `bigquery.tables.updateData` (permanent permission error) | Grant dataset/table write IAM, then run `bqaa_agy.py backfill`. Rate-limit `403`s (`rateLimitExceeded`/`quotaExceeded`) retry automatically without dead-lettering. |
 | `404` dataset not found | BigQuery dataset does not exist yet | Create the dataset (`bq mk --dataset ...`) and run `bqaa_agy.py backfill`. Missing `agent_events` tables inside an existing dataset are auto-created by default. |
 | Need immediate disable / rollback | Emergency pause or uninstall | Export `BQAA_TRACE_ENABLED=false`, run `bqaa_agy.py disable --global`, or run `agy plugin disable bigquery-agent-analytics-antigravity`. |

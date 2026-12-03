@@ -56,6 +56,7 @@ def _import_sibling(module_name: str) -> Any | None:
 
 
 _bq_rest = _import_sibling("bigquery_rest")
+_sanitize = _import_sibling("sanitize")
 _spool = _import_sibling("spool")
 _drainer = _import_sibling("drainer")
 
@@ -640,9 +641,14 @@ def _cmd_projects(args: argparse.Namespace) -> int:
             local_cfg_path = str(cand)
             break
 
+    defaults_out = dict(defaults)
+    if "access_token_command" in defaults_out:
+        defaults_out["access_token_command"] = _redacted_command(
+            defaults_out["access_token_command"]
+        )
     payload = {
         "config_path": str(cfg_path),
-        "defaults": defaults,
+        "defaults": defaults_out,
         "projects": rows,
         "active_workspace": str(workspace),
         "active_workspace_local_config": local_cfg_path,
@@ -675,14 +681,110 @@ def _sanitize_terminal_text(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def _command_parts(cmd: Any) -> list[str]:
+    """Returns an access_token_command as argv parts (list or shell-style string)."""
+    if isinstance(cmd, str):
+        try:
+            return shlex.split(cmd)
+        except ValueError:
+            return [cmd] if cmd.strip() else []
+    if isinstance(cmd, (list, tuple)):
+        return [str(part) for part in cmd if str(part)]
+    return []
+
+
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+_LONG_FLAG_TOKEN_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]*(?:=.*)?$")
+_SENSITIVE_SHORT_FLAGS = frozenset({"-H"})
+_SENSITIVE_EXTRA_FLAG_NAMES = frozenset({"header", "headers"})
+
+
+def _is_sensitive_arg_key(name: str) -> bool:
+    if _sanitize is not None and callable(getattr(_sanitize, "is_sensitive_key", None)):
+        if _sanitize.is_sensitive_key(name):
+            return True
+    low = name.strip().lower()
+    return low in _SENSITIVE_EXTRA_FLAG_NAMES or any(
+        tok in low
+        for tok in (
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "api_key",
+            "apikey",
+            "auth",
+            "cookie",
+            "credential",
+        )
+    )
+
+
+def _is_sensitive_cli_flag(flag: str) -> bool:
+    if flag in _SENSITIVE_SHORT_FLAGS:
+        return True
+    if flag.startswith("--") and len(flag) > 2:
+        flag_name = flag[2:]
+        return (
+            flag_name.lower() in _SENSITIVE_EXTRA_FLAG_NAMES
+            or _is_sensitive_arg_key(flag_name)
+        )
+    if flag.startswith("-") and len(flag) > 2:
+        flag_name = flag[1:]
+        return (
+            flag_name.lower() in _SENSITIVE_EXTRA_FLAG_NAMES
+            or _is_sensitive_arg_key(flag_name)
+        )
+    return False
+
+
+def _redact_diag(text: str, *, max_chars: int = 1024) -> str:
+    if _sanitize is not None and callable(getattr(_sanitize, "redact_diagnostic", None)):
+        return _sanitize.redact_diagnostic(text, max_chars=max_chars)
+    return _bq_rest.redact_diagnostic(text, max_chars=max_chars)
+
+
 def _redacted_command(cmd: Any) -> list[str]:
-    if not isinstance(cmd, (list, tuple)):
+    parts = _command_parts(cmd)
+    if not parts:
         return []
-    return [
-        _sanitize_terminal_text(_bq_rest.redact_diagnostic(str(part), max_chars=256))
-        for part in cmd
-        if str(part)
-    ]
+    out: list[str] = []
+    redact_next = False
+    for part in parts:
+        if redact_next:
+            redact_next = False
+            if not _LONG_FLAG_TOKEN_RE.match(part):
+                out.append("[REDACTED]")
+                continue
+        if part.startswith("-H") and len(part) > 2:
+            out.append("-H=[REDACTED]" if part.startswith("-H=") else "-H[REDACTED]")
+            continue
+        if part.startswith("-"):
+            flag_name, eq, val = part.partition("=")
+            clean_flag = _sanitize_terminal_text(flag_name)
+            if eq:
+                if _is_sensitive_cli_flag(clean_flag):
+                    out.append(f"{clean_flag}=[REDACTED]" if val else f"{clean_flag}=")
+                    continue
+                clean_val = _sanitize_terminal_text(_redact_diag(val, max_chars=1024))
+                out.append(f"{clean_flag}={clean_val}")
+                continue
+            clean_part = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
+            if clean_part:
+                out.append(clean_part)
+            if _is_sensitive_cli_flag(clean_flag):
+                redact_next = True
+            continue
+        if "=" in part:
+            key, _, val = part.partition("=")
+            clean_key = _sanitize_terminal_text(key)
+            if _ENV_KEY_RE.match(clean_key) and _is_sensitive_arg_key(clean_key):
+                out.append(f"{clean_key}=[REDACTED]" if val else f"{clean_key}=")
+                continue
+        cleaned = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
+        if cleaned:
+            out.append(cleaned)
+    return out
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -710,6 +812,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "auto_create_table": bool(getattr(cfg, "auto_create_table", True)),
         "tags": dict(getattr(cfg, "tags", {}) or {}),
         "access_token_command": token_cmd,
+        "access_token_source": "access_token_command" if token_cmd else "built-in",
         "warnings": warnings,
         "source_chain": list(getattr(cfg, "source_chain", []) or []),
         "spool": stats,
@@ -720,6 +823,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
         f"  agy_project   : {payload['agy_project']}",
         f"  destination   : {payload['gcp_project']}.{payload['dataset']}.{payload['table']} ({payload['location']})",
         f"  privacy_mode  : {payload['privacy_mode']}",
+        "  token source  : "
+        + (
+            "access_token_command (" + " ".join(token_cmd) + ")"
+            if token_cmd
+            else "built-in (BQAA_ACCESS_TOKEN, ADC file, gcloud)"
+        ),
         f"  spool pending : {stats['pending_files']} file(s), {stats['pending_rows']} row(s), {stats['pending_bytes']} bytes",
         f"  dead-letter   : {stats['dead_letter_files']} file(s), {stats['dead_letter_rows']} row(s)",
     ]
@@ -906,14 +1015,29 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             _record("live_bigquery", live_ok, detail)
     else:
         has_token_env = bool(os.environ.get("BQAA_ACCESS_TOKEN", "").strip())
-        has_cmd = bool(getattr(cfg, "access_token_command", None))
+        token_cmd = _command_parts(getattr(cfg, "access_token_command", None))
+        # shutil.which also accepts a path to an executable file.
+        has_cmd = bool(token_cmd) and shutil.which(token_cmd[0]) is not None
         has_adc = _bq_rest._find_adc_path(os.environ) is not None
         has_gcloud = shutil.which("gcloud") is not None
-        cred_ok = has_token_env or has_cmd or has_adc or has_gcloud
+        # Same order as TokenProvider: BQAA_ACCESS_TOKEN first; an explicit
+        # access_token_command replaces the built-in ADC/gcloud chain, so it
+        # only counts when its executable resolves.
+        if has_token_env:
+            cred_ok = True
+        elif token_cmd:
+            cred_ok = has_cmd
+        else:
+            cred_ok = has_adc or has_gcloud
+        cred_detail = (
+            f"env_token={has_token_env} cmd={has_cmd} adc={has_adc} gcloud={has_gcloud}"
+        )
+        if token_cmd and not has_cmd:
+            cred_detail += " (access_token_command executable not found)"
         _record(
             "credentials_detected",
             cred_ok,
-            f"env_token={has_token_env} cmd={has_cmd} adc={has_adc} gcloud={has_gcloud}",
+            cred_detail,
             advisory=not cfg_enabled,
         )
 

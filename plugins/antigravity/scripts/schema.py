@@ -168,6 +168,9 @@ AGENT_EVENTS_TABLE_SCHEMA: dict[str, Any] = {
     ]
 }
 
+# Per-field character cap for row content and attributes. Text the hooks keep
+# in local state for a later row uses the same cap.
+MAX_FIELD_CHARS = 32_768
 _ERROR_MESSAGE_MAX_CHARS = 4096
 
 
@@ -236,7 +239,7 @@ def make_row(
     timestamp: datetime | str | None = None,
     privacy_mode: str | None = None,
     writer_mode: str = "hook+transcript",
-    max_field_chars: int = 32_768,
+    max_field_chars: int = MAX_FIELD_CHARS,
     max_row_bytes: int | None = None,
     is_truncated: bool = False,
     cfg: Any = None,

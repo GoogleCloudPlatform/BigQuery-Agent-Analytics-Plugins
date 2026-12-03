@@ -38,7 +38,7 @@ Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the i
    ```bash
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py doctor --workspace "$PWD"
    ```
-   Pass `--live` to verify an Application Default Credentials token and BigQuery dataset/table reachability.
+   Offline, `credentials_detected` passes only for a credential source the drainer will actually use: `BQAA_ACCESS_TOKEN`, an explicit `access_token_command` whose executable resolves, or (with no explicit command, the default) an Application Default Credentials file or `gcloud` on `PATH`. Pass `--live` to fetch a token through that same chain and verify BigQuery dataset/table reachability.
 
 4. **Flush pending spool files or replay dead-letter files**:
    ```bash

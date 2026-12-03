@@ -2088,6 +2088,504 @@ class TestParityAndTranscript(unittest.TestCase):
     sanitized = sanitize.sanitize_value({"usage_metadata": um})
     self.assertEqual(sanitized["usage_metadata"]["cache_creation_input_token_count"], 500)
 
+  def _hook_env(self, tag: str, **extra: str) -> dict[str, str]:
+    env = {
+        "HOME": str(self.root / f"h_{tag}"),
+        "TMPDIR": str(self.root / f"t_{tag}"),
+        "USER": "dev",
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "gcp-demo",
+        "BQAA_STATE_DIR": str(self.root / f"st_{tag}"),
+        "BQAA_SPOOL_DIR": str(self.root / f"sp_{tag}"),
+        "BQAA_NO_SPAWN_DRAINER": "1",
+    }
+    env.update(extra)
+    Path(env["HOME"]).mkdir(parents=True)
+    Path(env["TMPDIR"]).mkdir(parents=True)
+    return env
+
+  def _state_file(self, env: dict[str, str]) -> Path:
+    files = sorted(Path(env["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    self.assertEqual(len(files), 1)
+    return files[0]
+
+  def test_metadata_only_state_file_never_stores_reply_text(self) -> None:
+    env = self._hook_env("meta_state", BQAA_PRIVACY_MODE="metadata_only")
+    tfile = self.root / "meta_state.jsonl"
+    fake_token = "ya29" + ".FAKE_TEST_TOKEN_987654321098765"
+    planner_text = f"PRIVATE_PLANNER_BODY {fake_token}"
+    hook_text = f"PRIVATE_HOOK_OUTPUT {fake_token}"
+    hook_bytes = len(hook_text.encode("utf-8"))
+    raw_fragments = (
+        "PRIVATE_PLANNER_BODY",
+        "PRIVATE_HOOK_OUTPUT",
+        "PRIVATE_PROMPT",
+        "PRIVATE_TOOL_ARG",
+        "PRIVATE_TOOL_RESULT",
+        "FAKE_TEST_TOKEN",
+    )
+    with open(tfile, "w", encoding="utf-8") as fh:
+      for step in (
+          {
+              "step_index": 0,
+              "source": "USER_EXPLICIT",
+              "type": "USER_INPUT",
+              "status": "DONE",
+              "content": "PRIVATE_PROMPT please fix",
+          },
+          {
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "model": "gemini-2.5-pro",
+              "content": planner_text,
+          },
+      ):
+        fh.write(json.dumps(step) + "\n")
+    captured: list[dict] = []
+    base = {
+        "conversationId": "conv-meta-state",
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+
+    def fire(event: str, **fields: object) -> str:
+      hook_entrypoint.handle_hook(
+          event,
+          {**base, **fields},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      return self._state_file(env).read_text(encoding="utf-8")
+
+    snapshots = [
+        ("PreInvocation", fire(
+            "PreInvocation", invocationNum=0, lastUserInput="PRIVATE_PROMPT please fix"
+        )),
+        ("PreToolUse", fire(
+            "PreToolUse",
+            stepIdx=2,
+            toolCall={"name": "run_command", "id": "tc-m", "args": {"cmd": "PRIVATE_TOOL_ARG"}},
+        )),
+        ("PostToolUse", fire(
+            "PostToolUse",
+            stepIdx=2,
+            toolCall={"name": "run_command", "id": "tc-m"},
+            result="PRIVATE_TOOL_RESULT",
+        )),
+        ("PostInvocation", fire("PostInvocation", invocationNum=0, modelOutput=hook_text)),
+        ("Stop", fire(
+            "Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True
+        )),
+    ]
+    for label, raw_state in snapshots:
+      with self.subTest(after=label):
+        for fragment in raw_fragments:
+          self.assertNotIn(fragment, raw_state)
+
+    state_doc = json.loads(snapshots[-1][1])
+    self.assertEqual(state_doc["last_assistant_text"], "")
+    self.assertEqual(state_doc["last_assistant_text_bytes"], hook_bytes)
+    # The Stop-time fallback degrades to the byte count only.
+    agent_rows = [r for r in captured if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_rows), 1)
+    self.assertEqual(
+        json.loads(agent_rows[0]["content"]), {"response_bytes": hook_bytes}
+    )
+
+    # A state file written before this change (raw text) is scrubbed the next
+    # time any hook rewrites it.
+    state_path = self._state_file(env)
+    legacy = json.loads(state_path.read_text(encoding="utf-8"))
+    legacy["version"] = 1
+    legacy["last_assistant_text"] = f"LEGACY_RAW_REPLY {fake_token}"
+    state_path.write_text(json.dumps(legacy), encoding="utf-8")
+    after_legacy = fire(
+        "PreToolUse", stepIdx=9, toolCall={"name": "read_file", "id": "tc-legacy"}
+    )
+    self.assertNotIn("LEGACY_RAW_REPLY", after_legacy)
+    self.assertNotIn("FAKE_TEST_TOKEN", after_legacy)
+
+  def test_full_mode_state_file_stores_only_redacted_reply_text(self) -> None:
+    env = self._hook_env("full_state")
+    tfile = self.root / "full_state.jsonl"
+    fake_token = "ya29" + ".FAKE_TEST_TOKEN_123456789012345"
+    planner_text = f"The fix is ready. Token was {fake_token}"
+    long_text = "Long answer. " + ("x" * 40_000)
+    conv_id = "conv-full-state"
+    captured: list[dict] = []
+    base = {
+        "conversationId": conv_id,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+
+    def append(step: dict) -> None:
+      with open(tfile, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(step) + "\n")
+
+    def fire(event: str, **fields: object) -> dict:
+      hook_entrypoint.handle_hook(
+          event,
+          {**base, **fields},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      return json.loads(self._state_file(env).read_text(encoding="utf-8"))
+
+    append({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "fix it",
+    })
+    append({
+        "step_index": 1,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "model": "gemini-2.5-pro",
+        "content": planner_text,
+    })
+    st1 = fire("PreInvocation", invocationNum=0, lastUserInput="fix it")
+    self.assertNotIn("FAKE_TEST_TOKEN", json.dumps(st1))
+    self.assertIn("The fix is ready.", st1["last_assistant_text"])
+    self.assertIn("[REDACTED", st1["last_assistant_text"])
+    self.assertEqual(
+        st1["last_assistant_text_bytes"], len(planner_text.encode("utf-8"))
+    )
+    # Stop without finalModelOutput falls back to the stored (redacted) text.
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    agent_rows = [r for r in captured if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_rows), 1)
+    agent_content = json.loads(agent_rows[0]["content"])
+    self.assertIn("The fix is ready.", agent_content["response"])
+    self.assertNotIn("FAKE_TEST_TOKEN", agent_content["response"])
+    self.assertEqual(
+        agent_content["response_bytes"], len(planner_text.encode("utf-8"))
+    )
+
+    # Turn 2: an oversized reply is capped like row content, and the fallback
+    # row still reports truncation and the original byte count.
+    fire("PreInvocation", invocationNum=0, lastUserInput="again")
+    append({
+        "step_index": 3,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "model": "gemini-2.5-pro",
+        "content": long_text,
+    })
+    st2 = fire("Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+    self.assertLessEqual(
+        len(st2["last_assistant_text"]),
+        schema.MAX_FIELD_CHARS + len("...[TRUNCATED]"),
+    )
+    self.assertEqual(st2["last_assistant_text_bytes"], len(long_text))
+    agent_rows = [r for r in captured if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_rows), 2)
+    self.assertTrue(agent_rows[1]["is_truncated"])
+    self.assertEqual(
+        json.loads(agent_rows[1]["content"])["response_bytes"], len(long_text)
+    )
+
+    # A state file written before this change keeps only the redacted form of
+    # its raw text once any hook rewrites it.
+    state_path = self._state_file(env)
+    legacy = json.loads(state_path.read_text(encoding="utf-8"))
+    legacy["version"] = 1
+    legacy["last_assistant_text"] = f"Legacy reply with {fake_token}"
+    state_path.write_text(json.dumps(legacy), encoding="utf-8")
+    st3 = fire("PreToolUse", stepIdx=9, toolCall={"name": "read_file", "id": "tc-l"})
+    self.assertNotIn("FAKE_TEST_TOKEN", json.dumps(st3))
+    self.assertIn("Legacy reply with [REDACTED", st3["last_assistant_text"])
+
+  def test_stop_fallback_preserves_is_truncated_when_stored_text_is_short(self) -> None:
+    env = self._hook_env("short_trunc_fallback")
+    tfile = self.root / "short_trunc_fallback.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-short-trunc"
+    captured: list[dict] = []
+    base = {
+        "conversationId": conv_id,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+
+    def fire(event: str, **fields: object) -> dict:
+      hook_entrypoint.handle_hook(
+          event,
+          {**base, **fields},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+      return json.loads(self._state_file(env).read_text(encoding="utf-8"))
+
+    # Start a turn, then store an unclosed PEM reply so remember_reply_text
+    # marks last_assistant_text_truncated=True while keeping stored text well
+    # below schema.MAX_FIELD_CHARS (so make_row will NOT re-truncate it).
+    fire("PreInvocation", invocationNum=0, lastUserInput="show key")
+    unclosed_pem = (
+        "Short prefix -----BEGIN "
+        + "RSA PRIVATE KEY-----\nMIIEowIBAAKshorttruncsecret"
+    )
+    st1 = fire("PostInvocation", invocationNum=0, modelOutput=unclosed_pem)
+    self.assertTrue(st1["last_assistant_text_truncated"])
+    self.assertLess(len(st1["last_assistant_text"]), schema.MAX_FIELD_CHARS)
+    self.assertNotIn("shorttruncsecret", st1["last_assistant_text"])
+
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    agent_rows = [r for r in captured if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_rows), 1)
+    self.assertTrue(agent_rows[0]["is_truncated"])
+
+    # Also pin an explicit short stored text with last_assistant_text_truncated=True
+    # loaded directly from disk before Stop.
+    fire("PreInvocation", invocationNum=0, lastUserInput="second turn")
+    state_path = self._state_file(env)
+    doc = json.loads(state_path.read_text(encoding="utf-8"))
+    doc["last_assistant_text"] = "Short already-truncated summary"
+    doc["last_assistant_text_bytes"] = 50000
+    doc["last_assistant_text_truncated"] = True
+    state_path.write_text(json.dumps(doc), encoding="utf-8")
+
+    fire("Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+    agent_rows = [r for r in captured if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_rows), 2)
+    self.assertTrue(agent_rows[1]["is_truncated"])
+    self.assertEqual(
+        json.loads(agent_rows[1]["content"])["response"],
+        "Short already-truncated summary",
+    )
+
+  def test_v2_state_re_redacts_on_every_load_after_downgrade_cycle(self) -> None:
+    import state as state_mod  # noqa: PLC0415
+
+    state_dir = self.root / "st_downgrade"
+    conv_id = "conv-downgrade-cycle"
+    fake_token = "ya29" + ".FAKE_DOWNGRADE_TOKEN_123456789012"
+
+    # Seed a v2 state file, then simulate a v2 -> 0.1.0 -> v2 downgrade where
+    # 0.1.0 preserved version=2 while writing raw unredacted text.
+    with state_mod.locked_conversation_state(
+        state_dir, conv_id, privacy_mode="full"
+    ) as st:
+      st["last_assistant_text"] = "initial"
+
+    files = sorted(state_dir.glob("conv-*.json"))
+    self.assertEqual(len(files), 1)
+    state_path = files[0]
+
+    raw_doc = json.loads(state_path.read_text(encoding="utf-8"))
+    self.assertEqual(raw_doc["version"], 2)
+    raw_doc["last_assistant_text"] = f"Downgraded raw text {fake_token}"
+    raw_doc["last_assistant_text_truncated"] = False
+    state_path.write_text(json.dumps(raw_doc), encoding="utf-8")
+
+    with state_mod.locked_conversation_state(
+        state_dir, conv_id, privacy_mode="full"
+    ) as st:
+      self.assertNotIn("FAKE_DOWNGRADE_TOKEN", st["last_assistant_text"])
+      self.assertIn("[REDACTED:google-oauth-token]", st["last_assistant_text"])
+      self.assertFalse(st["last_assistant_text_truncated"])
+
+    # Also verify oversized raw text on a v2 file is capped without double
+    # truncation across repeated reloads.
+    oversized = "Long raw " + ("z" * 40_000) + f" {fake_token}"
+    raw_doc2 = json.loads(state_path.read_text(encoding="utf-8"))
+    raw_doc2["last_assistant_text"] = oversized
+    raw_doc2["last_assistant_text_truncated"] = False
+    state_path.write_text(json.dumps(raw_doc2), encoding="utf-8")
+
+    with state_mod.locked_conversation_state(
+        state_dir, conv_id, privacy_mode="full"
+    ) as st:
+      capped_once = st["last_assistant_text"]
+      self.assertTrue(st["last_assistant_text_truncated"])
+      self.assertNotIn("FAKE_DOWNGRADE_TOKEN", capped_once)
+      self.assertLessEqual(
+          len(capped_once), schema.MAX_FIELD_CHARS + len("...[TRUNCATED]")
+      )
+
+    with state_mod.locked_conversation_state(
+        state_dir, conv_id, privacy_mode="full"
+    ) as st:
+      self.assertEqual(st["last_assistant_text"], capped_once)
+      self.assertTrue(st["last_assistant_text_truncated"])
+      self.assertNotIn("......[TRUNCATED]", st["last_assistant_text"])
+
+    # Under metadata_only, loading drops the text completely.
+    with state_mod.locked_conversation_state(
+        state_dir, conv_id, privacy_mode="metadata_only"
+    ) as st:
+      self.assertEqual(st["last_assistant_text"], "")
+      self.assertFalse(st["last_assistant_text_truncated"])
+
+  def test_turn1_rows_share_one_trace_when_session_start_tails_the_prompt(self) -> None:
+    env = self._hook_env("turn_ids")
+    tfile = self.root / "turn_ids.jsonl"
+    conv_id = "conv-turn-ids"
+    captured: list[dict] = []
+    base = {
+        "conversationId": conv_id,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+
+    def append(step: dict) -> None:
+      with open(tfile, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(step) + "\n")
+
+    def fire(event: str, **fields: object) -> None:
+      hook_entrypoint.handle_hook(
+          event,
+          {**base, **fields},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+
+    # Antigravity writes USER_INPUT (step 0) before SessionStart fires, then
+    # fires PreInvocation for turn 1. invocationNum counts model calls within
+    # a turn and starts at 0.
+    append({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "Fix the test",
+    })
+    fire("SessionStart")
+    fire("PreInvocation", invocationNum=0, lastUserInput="Fix the test")
+    append({
+        "step_index": 1,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "model": "gemini-2.5-pro",
+        "content": "Running it.",
+        "tool_calls": [{"name": "run_command", "args": {"command": "pytest"}}],
+    })
+    fire(
+        "PreToolUse",
+        stepIdx=2,
+        toolCall={"name": "run_command", "id": "call-1", "args": {"command": "pytest"}},
+    )
+    append({
+        "step_index": 2,
+        "type": "RUN_COMMAND",
+        "status": "DONE",
+        "exit_code": 0,
+        "content": "1 passed",
+    })
+    fire("PostToolUse", stepIdx=2, toolCall={"name": "run_command", "id": "call-1"})
+    append({
+        "step_index": 3,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "model": "gemini-2.5-pro",
+        "content": "Done.",
+    })
+    fire("PostInvocation", invocationNum=0)
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Turn 2 repeats the prompt; its USER_INPUT lands after PreInvocation.
+    fire("PreInvocation", invocationNum=0, lastUserInput="Fix the test")
+    append({
+        "step_index": 4,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "Fix the test",
+    })
+    append({
+        "step_index": 5,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "model": "gemini-2.5-pro",
+        "content": "Still passing.",
+    })
+    fire("Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+
+    expected_types = {
+        1: [
+            "USER_MESSAGE_RECEIVED",
+            "INVOCATION_STARTING",
+            "LLM_RESPONSE",
+            "TOOL_STARTING",
+            "TOOL_COMPLETED",
+            "LLM_RESPONSE",
+            "AGENT_RESPONSE",
+            "INVOCATION_COMPLETED",
+        ],
+        2: [
+            "USER_MESSAGE_RECEIVED",
+            "INVOCATION_STARTING",
+            "LLM_RESPONSE",
+            "AGENT_RESPONSE",
+            "INVOCATION_COMPLETED",
+        ],
+    }
+    turn_ids: dict[str, tuple[str, str]] = {}
+    for inv_num, types in expected_types.items():
+      inv_id = f"{conv_id}:inv-{inv_num}"
+      rows = [r for r in captured if r["invocation_id"] == inv_id]
+      start = next(r for r in rows if r["event_type"] == "INVOCATION_STARTING")
+      turn_ids[inv_id] = (start["trace_id"], start["span_id"])
+      with self.subTest(turn=inv_num):
+        self.assertEqual(sorted(r["event_type"] for r in rows), sorted(types))
+        self.assertEqual({r["trace_id"] for r in rows}, {start["trace_id"]})
+        for r in rows:
+          if r["event_type"] in ("INVOCATION_STARTING", "INVOCATION_COMPLETED"):
+            self.assertEqual(r["span_id"], start["span_id"])
+          else:
+            self.assertEqual(r["parent_span_id"], start["span_id"], r["event_type"])
+    self.assertNotEqual(
+        turn_ids[f"{conv_id}:inv-1"][0], turn_ids[f"{conv_id}:inv-2"][0]
+    )
+
+  def test_hook_that_opens_turn_before_pre_invocation_reuses_turn1_ids(self) -> None:
+    env = self._hook_env("open_turn")
+    tfile = self.root / "open_turn.jsonl"
+    conv_id = "conv-open-turn"
+    captured: list[dict] = []
+    base = {
+        "conversationId": conv_id,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+    tfile.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Fix the test",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    # PreInvocation never reaches the plugin (for example it lost the state
+    # lock), so PostToolUse and Stop open turn 1 themselves.
+    for event, fields in (
+        ("SessionStart", {}),
+        ("PostToolUse", {"stepIdx": 1, "toolCall": {"name": "read_file", "id": "c1"}}),
+        ("Stop", {"executionNum": 1, "terminationReason": "COMPLETED"}),
+    ):
+      hook_entrypoint.handle_hook(
+          event,
+          {**base, **fields},
+          env=env,
+          enqueue_fn=lambda _c, r: captured.extend(r),
+      )
+    rows = [r for r in captured if r["invocation_id"] == f"{conv_id}:inv-1"]
+    self.assertEqual(
+        sorted(r["event_type"] for r in rows),
+        ["INVOCATION_COMPLETED", "TOOL_COMPLETED", "USER_MESSAGE_RECEIVED"],
+    )
+    done = next(r for r in rows if r["event_type"] == "INVOCATION_COMPLETED")
+    self.assertEqual({r["trace_id"] for r in rows}, {done["trace_id"]})
+    for r in rows:
+      if r is not done:
+        self.assertEqual(r["parent_span_id"], done["span_id"], r["event_type"])
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -34,12 +34,12 @@ DEFAULT_DATASET = "agent_analytics"
 DEFAULT_TABLE = "agent_events"
 DEFAULT_LOCATION = "US"
 DEFAULT_HTTP_ENDPOINT = "https://bigquery.googleapis.com"
-DEFAULT_ACCESS_TOKEN_COMMAND = [
-    "gcloud",
-    "auth",
-    "application-default",
-    "print-access-token",
-]
+# Empty means "no explicit command": bigquery_rest.TokenProvider then uses its
+# built-in chain (BQAA_ACCESS_TOKEN, the ADC file refreshed in-process,
+# `gcloud auth application-default print-access-token`, then
+# `gcloud auth print-access-token`). A command set in user-global config or
+# BQAA_ACCESS_TOKEN_COMMAND replaces that chain.
+DEFAULT_ACCESS_TOKEN_COMMAND: list[str] = []
 
 WORKSPACE_CONFIG_CANDIDATES: tuple[str, ...] = (
     ".agents/bqaa.json",
