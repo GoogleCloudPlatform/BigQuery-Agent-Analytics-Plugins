@@ -18,50 +18,99 @@ configurable pricing view in [`sql/model_pricing.sql`](../../sql/model_pricing.s
 
 1. **Populated `agent_events` v2 table**: Events written by the
    `bigquery-agent-analytics-antigravity` plugin into
-   `{PROJECT}.{DATASET}.{TABLE}` (schema in
+   `{PROJECT}.{RAW_DATASET}.{TABLE}` (schema in
    [`sql/agent_events_ddl.sql`](../../sql/agent_events_ddl.sql)).
 2. **BigQuery CLI (`bq`) or BigQuery Studio** with permissions to create views
-   and tables in `{PROJECT}.{DATASET}` (`roles/bigquery.dataEditor` and
-   `roles/bigquery.jobUser`).
+   and tables in `{PROJECT}.{RAW_DATASET}` and `{PROJECT}.{DATASET}`
+   (`roles/bigquery.dataEditor` and `roles/bigquery.jobUser`).
 3. **Looker Studio viewer access**: Dashboard builders and viewers need
    `roles/bigquery.jobUser` on the querying project and
-   `roles/bigquery.dataViewer` on the reporting dataset (see
-   [`examples/README.md`](../../examples/README.md) for least-privilege IAM and
-   Authorized View isolation).
+   `roles/bigquery.dataViewer` on the reporting dataset `{DATASET}` (see §2
+   below and [`examples/README.md`](../../examples/README.md) Recipe C for
+   least-privilege IAM and Authorized View isolation).
 
 ## 2. One-Minute View Deployment
 
-Deploy the views in exact dependency order (`v_antigravity_events_dedup` first,
-daily rollup views second, and `model_pricing.sql` last because
-`v_antigravity_daily_estimated_cost` joins `v_antigravity_daily_usage_by_model`
-with `antigravity_model_pricing`). Re-running this loop is safe and
-non-destructive: `sql/model_pricing.sql` uses `CREATE TABLE IF NOT EXISTS` and
-an insert-only `MERGE`, so customized rates in `antigravity_model_pricing` are
-preserved.
+### First: Choose Your Audience & Dataset Isolation
+
+Before deploying views, decide who will view the dashboard:
+
+| Audience | Dataset Layout | What Viewers Can Read |
+| --- | --- | --- |
+| **Trusted engineering team** (allowed to inspect raw prompts, tool results, and `attributes`, or ingestion enforces `metadata_only`) | **Single dataset**: `RAW_DATASET="${DATASET}"` (e.g., both `agent_analytics`) | Dataset-wide `roles/bigquery.dataViewer` grants read access to **both** the rollup views **and** raw `agent_events` / `v_antigravity_events_dedup` (`content`, `attributes`, `error_message`). |
+| **Aggregate-only viewers** (leadership, FinOps, platform teams, or broad engineering where raw prompts must stay restricted) | **Separate reporting dataset (Recipe C)**: `RAW_DATASET="agent_analytics_raw"`, `DATASET="agent_analytics_reporting"` | Keep `agent_events` and `v_antigravity_events_dedup` in `RAW_DATASET`, deploy the 4 rollup views + pricing table/view in `DATASET`, authorize the 4 rollup views on `RAW_DATASET`, and grant viewers `roles/bigquery.dataViewer` on `DATASET` only (see [`examples/README.md`](../../examples/README.md) Recipe C). |
+
+The 4 rollup views (`v_antigravity_daily_usage_by_project`,
+`v_antigravity_daily_usage_by_model`, `v_antigravity_daily_usage_by_user`, and
+`v_antigravity_tool_health`) use a `{RAW_DATASET}` placeholder on their `FROM`
+clause so **both** single-dataset and Recipe C deployments run cleanly with
+zero manual SQL edits.
+
+### Deploy Views in Dependency Order (Fail-Fast)
+
+Deploy `v_antigravity_events_dedup` into `${RAW_DATASET}` first, the 4 rollup
+views into `${DATASET}` second, and `model_pricing.sql` into `${DATASET}` last
+(because `v_antigravity_daily_estimated_cost` joins
+`v_antigravity_daily_usage_by_model` with `antigravity_model_pricing`).
+Re-running this script is safe and non-destructive: `sql/model_pricing.sql`
+uses `CREATE TABLE IF NOT EXISTS` and an insert-only `MERGE`, so customized
+rates in `antigravity_model_pricing` are preserved.
 
 ```bash
+set -euo pipefail
+
 export PROJECT="my-gcp-project"
-export DATASET="agent_analytics"
+# Dataset holding raw `agent_events` and `v_antigravity_events_dedup`:
+export RAW_DATASET="agent_analytics"
+# Reporting dataset for aggregated views & pricing:
+#   - Single-dataset setup: keep DATASET="${RAW_DATASET}"
+#   - Aggregate-only viewers (Recipe C): set DATASET="agent_analytics_reporting"
+export DATASET="${RAW_DATASET}"
 export TABLE="agent_events"
 
+echo "Deploying plugins/antigravity/sql/views/v_antigravity_events_dedup.sql into ${RAW_DATASET}..."
+dedup_sql="$(
+  python3 -B - plugins/antigravity/sql/views/v_antigravity_events_dedup.sql \
+    "${PROJECT}" "${RAW_DATASET}" "${TABLE}" <<'PY'
+import pathlib, sys
+src, project, raw_dataset, table = sys.argv[1:5]
+sql = pathlib.Path(src).read_text(encoding="utf-8")
+sys.stdout.write(
+    sql.replace("{PROJECT}", project)
+       .replace("{DATASET}", raw_dataset)
+       .replace("{TABLE}", table)
+)
+PY
+)"
+bq --project_id="${PROJECT}" query --use_legacy_sql=false <<<"${dedup_sql}"
+
 for sql_file in \
-  plugins/antigravity/sql/views/v_antigravity_events_dedup.sql \
   plugins/antigravity/sql/views/v_antigravity_daily_usage_by_project.sql \
   plugins/antigravity/sql/views/v_antigravity_daily_usage_by_model.sql \
   plugins/antigravity/sql/views/v_antigravity_daily_usage_by_user.sql \
   plugins/antigravity/sql/views/v_antigravity_tool_health.sql \
   plugins/antigravity/sql/model_pricing.sql; do
-  echo "Deploying ${sql_file}..."
-  python3 -B - "${sql_file}" "${PROJECT}" "${DATASET}" "${TABLE}" <<'PY' \
-    | bq --project_id="${PROJECT}" query --use_legacy_sql=false
+  echo "Deploying ${sql_file} into ${DATASET} (reading dedup view from ${RAW_DATASET})..."
+  rendered_sql="$(
+    python3 -B - "${sql_file}" "${PROJECT}" "${RAW_DATASET}" "${DATASET}" <<'PY'
 import pathlib, sys
-src, project, dataset, table = sys.argv[1:5]
+src, project, raw_dataset, dataset = sys.argv[1:5]
 sql = pathlib.Path(src).read_text(encoding="utf-8")
-sql = sql.replace("{PROJECT}", project).replace("{DATASET}", dataset).replace("{TABLE}", table)
-sys.stdout.write(sql)
+sys.stdout.write(
+    sql.replace("{PROJECT}", project)
+       .replace("{RAW_DATASET}", raw_dataset)
+       .replace("{DATASET}", dataset)
+)
 PY
+  )"
+  bq --project_id="${PROJECT}" query --use_legacy_sql=false <<<"${rendered_sql}"
 done
 ```
+
+For Recipe C (`DATASET != RAW_DATASET`), authorize the 4 rollup views in
+`${DATASET}` to read `${RAW_DATASET}` via BigQuery Authorized Views before
+granting viewers `roles/bigquery.dataViewer` on `${DATASET}` (see
+[`examples/README.md`](../../examples/README.md) Recipe C).
 
 ### Verify Model Pricing Coverage Before Sharing
 
@@ -86,10 +135,17 @@ before opening Looker Studio.
 ## 3. Recommended Looker Studio Data Sources
 
 Create one Looker Studio BigQuery data source per view (using the **BigQuery**
-connector -> **My Projects** -> `{PROJECT}` -> `{DATASET}`). Set the default
-**Date Range Dimension** to `event_date` on every source and add a report-level
-**Drop-down list** filter control on `agy_project` (field names align across
-all views so cross-filtering works out of the box):
+connector -> **My Projects** -> `{PROJECT}` -> `{DATASET}`, or `{RAW_DATASET}`
+for `v_antigravity_events_dedup` when Page 3 is enabled for privileged
+viewers). Set the default **Date Range Dimension** to `event_date` on every
+source.
+
+> **Cross-source `agy_project` filter alignment (required)**: Looker Studio
+> matches cross-source filter controls by **Field ID**, not display name alone.
+> To ensure a single report-level `agy_project` drop-down control on Page 1
+> filters every chart across all bound data sources, open **Resource > Manage
+> added data sources > Edit > Field ID** on each data source and set the
+> `agy_project` field's **Field ID** to the exact same value (`agy_project`).
 
 | Data Source View | Grain | Date Range Dimension | Recommended Filter Controls | Primary Dashboard Pages |
 | --- | --- | --- | --- | --- |
@@ -100,13 +156,18 @@ all views so cross-filtering works out of the box):
 | [`v_antigravity_tool_health`](../../sql/views/v_antigravity_tool_health.sql) | `(event_date, agy_project, tool_name)` | `event_date` | `agy_project`, `tool_name` | Page 2 |
 | [`v_antigravity_events_dedup`](../../sql/views/v_antigravity_events_dedup.sql) | Per canonical event | `event_date` | `agy_project`, `privacy_mode`, `plugin_version` | Page 3 (privacy & trace links; raw table access) |
 
-> **Important aggregation note**: Do not `SUM(active_users)` across multiple
-> days from `v_antigravity_daily_usage_by_project`—that counts a developer active
-> on 5 days as 5 users. For a multi-day **Unique Active Users** scorecard, bind
-> `COUNT_DISTINCT(user_id)` on `v_antigravity_daily_usage_by_user`. Similarly,
-> compute multi-day rates (`Cache Hit Share`, `Tool Error Rate`, `Truncation
-> Rate`) using ratio calculated fields (`SUM(numerator) / SUM(denominator)`)
-> rather than averaging daily percentages.
+> **Important aggregation note**: `v_antigravity_daily_usage_by_project` does
+> not carry `user_id`, and you should not `SUM(active_users)` across multiple
+> days or multiple projects from `v_antigravity_daily_usage_by_project`—that
+> double-counts developers active on multiple days or across projects. For
+> multi-day **Unique Active Developers** and multi-project **Daily Active
+> Users**, bind `COUNT_DISTINCT(IF(user_id != '(unknown)', user_id, NULL))` on
+> `v_antigravity_daily_usage_by_user` so unattributed `(unknown)` system rows
+> never inflate developer counts. Similarly, compute multi-day rates (`Cache
+> Hit Share`, `Tool Error Rate`, `Truncation Rate`) and multi-day tool latency
+> (`IF(SUM(timed_calls) > 0, SUM(total_latency_ms) / SUM(timed_calls), NULL)`)
+> using ratio calculated fields (`SUM(numerator) / SUM(denominator)`) rather
+> than averaging daily rates or weighting by untimed calls.
 
 ## 4. Three-Page Dashboard Blueprint
 
@@ -114,8 +175,10 @@ all views so cross-filtering works out of the box):
 
 **Controls (top bar):**
 - **Report-level Date range control**: Default `Last 28 days` (bound to `event_date`).
-- **Report-level Filter control**: `agy_project` (multi-select; filters every
-  chart and scorecard on Page 1).
+- **Report-level Filter control**: `agy_project` (multi-select; align the
+  `agy_project` **Field ID** across all bound data sources via **Resource >
+  Manage added data sources > Edit > Field ID** so this single control filters
+  every chart and scorecard across Page 1).
 - **Model-scoped Filter control**: `model` (multi-select, grouped with the
   model-grain scorecards and charts bound to `v_antigravity_daily_estimated_cost`
   below so project-grain adoption scorecards stay visually separated and never
@@ -129,7 +192,7 @@ all views so cross-filtering works out of the box):
 
 | Card Title | Data Source | Metric / Calculated Field Formula | Format |
 | --- | --- | --- | --- |
-| Unique Active Developers | `v_antigravity_daily_usage_by_user` | `COUNT_DISTINCT(user_id)` | Number |
+| Unique Active Developers | `v_antigravity_daily_usage_by_user` | `COUNT_DISTINCT(IF(user_id != '(unknown)', user_id, NULL))` | Number |
 | Completed Turns | `v_antigravity_daily_usage_by_project` | `SUM(turns)` | Compact Number |
 
 **Row 1B — Model-Grain Token, Cost & Coverage Scorecards (5 cards; respond to Date, `agy_project`, & `model`):**
@@ -144,13 +207,13 @@ all views so cross-filtering works out of the box):
 
 **Row 2 — Adoption & Cache Efficiency Trends (2 charts side by side):**
 
-1. **Daily Active Users & Sessions** (Time-series Combo Chart, project-grain):
-   - Data source: `v_antigravity_daily_usage_by_user` (recommended when multiple
-     projects may be selected, avoiding cross-project user double-counting) or
-     `v_antigravity_daily_usage_by_project`
+1. **Daily Active Users & Sessions** (Time-series Combo Chart, user/project-grain):
+   - Data source: `v_antigravity_daily_usage_by_user` (do **not** bind this
+     chart to `v_antigravity_daily_usage_by_project`, which does not carry
+     `user_id` and would double-count users across projects when summed)
    - Dimension: `event_date`
-   - Metrics: `COUNT_DISTINCT(user_id)` (Left Axis, Line) and `SUM(sessions)`
-     (Right Axis, Bars).
+   - Metrics: `COUNT_DISTINCT(IF(user_id != '(unknown)', user_id, NULL))` (Left
+     Axis, Line) and `SUM(sessions)` (Right Axis, Bars).
    - Sort: `event_date` Ascending.
 2. **Cache Hit Share vs. Estimated Cache Savings (USD)** (Time-series Combo Chart, model-grain):
    - Data source: `v_antigravity_daily_estimated_cost`
@@ -211,7 +274,10 @@ all views so cross-filtering works out of the box):
    - Data source: `v_antigravity_tool_health`
    - Dimension: `tool_name`
    - Metrics:
-     - `Weighted Avg Latency (ms)` = `SUM(avg_latency_ms * calls) / SUM(IF(avg_latency_ms IS NOT NULL, calls, 0))`
+     - `Weighted Avg Latency (ms)` = `IF(SUM(timed_calls) > 0, SUM(total_latency_ms) / SUM(timed_calls), NULL)`
+       (equivalent to BigQuery `SAFE_DIVIDE(SUM(total_latency_ms), SUM(timed_calls))`,
+       ensuring untimed tool calls never skew the multi-day average and zero
+       timed calls return `NULL`)
      - `Peak Daily P50 (ms)` = `MAX(p50_latency_ms)`
      - `Peak Daily P95 (ms)` = `MAX(p95_latency_ms)`
    - Sort: `Peak Daily P95 (ms)` Descending (Top 15 tools).

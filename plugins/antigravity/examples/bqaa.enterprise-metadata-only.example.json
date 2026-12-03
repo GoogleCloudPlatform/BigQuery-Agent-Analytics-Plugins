@@ -1,8 +1,8 @@
 {
   "allow_workspace_destination_override": false,
   "defaults": {
-    "enabled": true,
-    "gcp_project": "corp-agent-observability-prod",
+    "enabled": false,
+    "gcp_project": "YOUR_OBSERVABILITY_GCP_PROJECT",
     "dataset": "agent_analytics",
     "table": "agent_events",
     "location": "US",
@@ -15,6 +15,11 @@
     }
   },
   "projects": {
+    "/Users/dev/work/prod-service": {
+      "enabled": true,
+      "agy_project": "prod-service",
+      "gcp_project": "YOUR_OBSERVABILITY_GCP_PROJECT"
+    },
     "/Users/dev/work/untracked-scratch": {
       "enabled": false
     }

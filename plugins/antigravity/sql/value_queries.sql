@@ -18,8 +18,10 @@
 -- Prerequisites:
 --   Deploy all views in `sql/views/*.sql` and `sql/model_pricing.sql` first.
 --
--- Replace {PROJECT} and {DATASET}, and bind half-open `[start, end)` UTC
--- day-aligned query parameters:
+-- Replace {PROJECT}, {RAW_DATASET} (same as {DATASET} in single-dataset
+-- setups; set to your restricted raw dataset such as `agent_analytics_raw`
+-- when using Recipe C Authorized Views), and {DATASET}, and bind half-open
+-- `[start, end)` UTC day-aligned query parameters:
 --   @start  TIMESTAMP  (inclusive; e.g. TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 28 DAY), DAY))
 --   @end    TIMESTAMP  (exclusive; e.g. TIMESTAMP_TRUNC(TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 1 DAY), DAY)
 --                       to include today cleanly, or TIMESTAMP_TRUNC(CURRENT_TIMESTAMP(), DAY) for complete UTC days)
@@ -30,13 +32,17 @@
 --     history unless daily rollups are materialized into partitioned summary
 --     tables (see `dashboards/looker_studio/README.md`).
 --   - Every query uses half-open `[start, end)` bounds (`timestamp >= @start
---     AND timestamp < @end` on raw-event queries 1, 4, 5; `event_date >=
---     DATE(@start) AND event_date < DATE(@end)` on daily-view queries 2, 3, 6).
---     When `@start` and `@end` are UTC day-aligned (`TIMESTAMP_TRUNC(..., DAY)`),
---     all 6 queries cover the exact same UTC day set with zero midnight
---     double-counting.
+--     AND timestamp < @end` on raw-event queries 1 and 5; a 1-day lookback
+--     before `@start` with completion-time filter `turn_end_timestamp >= @start
+--     AND turn_end_timestamp < @end` on query 4 so midnight-crossing turns keep
+--     their earlier steps; `event_date >= DATE(@start) AND event_date <
+--     DATE(@end)` on daily-view queries 2, 3, and 6). When `@start` and `@end`
+--     are UTC day-aligned (`TIMESTAMP_TRUNC(..., DAY)`), all 6 queries cover
+--     the exact same UTC day set with zero midnight double-counting.
 --   - Query 1 buckets by `WEEK(MONDAY)`: the first and last weeks may be
 --     partial boundary weeks when `@start` or `@end` falls mid-week.
+--   - Queries 1 and 6 exclude unattributed `(unknown)` / empty `user_id` rows
+--     from active developer counts and per-developer productivity summaries.
 --
 -- All USD figures reported by Query 2 are ESTIMATED spend and ESTIMATED
 -- prompt-cache savings derived from `antigravity_model_pricing`.
@@ -54,14 +60,20 @@ WITH weekly_events_cte AS (
     prompt_token_count,
     cached_content_token_count,
     total_token_count
-  FROM `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
+  FROM `{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`
   WHERE timestamp >= @start
     AND timestamp < @end
 )
 SELECT
   week_start,
   agy_project,
-  COUNT(DISTINCT user_id) AS active_developers,
+  COUNT(
+    DISTINCT IF(
+      user_id IS NOT NULL AND user_id != '' AND user_id != '(unknown)',
+      user_id,
+      NULL
+    )
+  ) AS active_developers,
   COUNT(DISTINCT event_date) AS active_days,
   COUNT(DISTINCT session_id) AS sessions,
   COUNTIF(event_type = 'INVOCATION_COMPLETED') AS turns,
@@ -132,8 +144,9 @@ WITH tool_health_window_cte AS (
     calls,
     failures,
     nonzero_exit_codes,
-    p95_latency_ms,
-    avg_latency_ms
+    total_latency_ms,
+    timed_calls,
+    p95_latency_ms
   FROM `{PROJECT}.{DATASET}.v_antigravity_tool_health`
   WHERE event_date >= DATE(@start)
     AND event_date < DATE(@end)
@@ -145,12 +158,10 @@ SELECT
   SUM(failures) AS failures,
   ROUND(SAFE_DIVIDE(SUM(failures) * 100.0, SUM(calls)), 2) AS fail_rate_pct,
   SUM(nonzero_exit_codes) AS nonzero_exit_codes,
-  -- Call-weighted approximation across days that recorded tool latency.
+  SUM(timed_calls) AS timed_calls,
+  -- Exact multi-day weighted average latency across timed tool calls only.
   ROUND(
-    SAFE_DIVIDE(
-      SUM(IF(avg_latency_ms IS NOT NULL, avg_latency_ms * calls, 0.0)),
-      SUM(IF(avg_latency_ms IS NOT NULL, calls, 0))
-    ),
+    SAFE_DIVIDE(SUM(total_latency_ms), SUM(timed_calls)),
     1
   ) AS weighted_avg_latency_ms,
   MAX(p95_latency_ms) AS peak_daily_p95_latency_ms
@@ -160,22 +171,26 @@ ORDER BY failures DESC, nonzero_exit_codes DESC, calls DESC;
 
 -- 4. Multi-step turn complexity and INVOCATION_COMPLETED latency percentiles
 --    (p50 / p95) by agy_project.
+--    Reads a 1-day lookback before @start before aggregating per turn and
+--    filters on `turn_end_timestamp >= @start AND turn_end_timestamp < @end`
+--    so turns starting before UTC midnight retain their earlier steps.
 WITH turn_summary_cte AS (
   SELECT
     agy_project,
     session_id,
     invocation_id,
-    LOGICAL_OR(event_type = 'INVOCATION_COMPLETED') AS has_completion,
+    MIN(IF(event_type = 'INVOCATION_COMPLETED', timestamp, NULL)) AS turn_end_timestamp,
     COUNTIF(event_type = 'LLM_RESPONSE') AS turn_llm_calls,
     COUNTIF(event_type = 'TOOL_COMPLETED') AS turn_tool_calls,
     COUNTIF(event_type = 'TOOL_COMPLETED' AND status = 'ERROR') AS turn_tool_failures,
     SUM(IF(event_type IN ('LLM_RESPONSE', 'LLM_ERROR'), COALESCE(total_token_count, 0), 0)) AS turn_tokens,
     MAX(IF(event_type = 'INVOCATION_COMPLETED', total_latency_ms, NULL)) AS turn_latency_ms,
     COUNTIF(status = 'ERROR') AS turn_error_rows
-  FROM `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
-  WHERE timestamp >= @start
+  FROM `{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`
+  WHERE timestamp >= TIMESTAMP_SUB(@start, INTERVAL 1 DAY)
     AND timestamp < @end
-    AND invocation_id IS NOT NULL
+    AND NULLIF(session_id, '') IS NOT NULL
+    AND NULLIF(invocation_id, '') IS NOT NULL
   GROUP BY agy_project, session_id, invocation_id
 )
 SELECT
@@ -191,7 +206,8 @@ SELECT
   APPROX_QUANTILES(turn_latency_ms, 100)[SAFE_OFFSET(50)] AS p50_turn_latency_ms,
   APPROX_QUANTILES(turn_latency_ms, 100)[SAFE_OFFSET(95)] AS p95_turn_latency_ms
 FROM turn_summary_cte
-WHERE has_completion
+WHERE turn_end_timestamp >= @start
+  AND turn_end_timestamp < @end
 GROUP BY agy_project
 ORDER BY completed_turns DESC;
 
@@ -208,7 +224,7 @@ WITH governance_events_cte AS (
       SAFE_CAST(JSON_VALUE(attributes, '$.redaction.values') AS INT64),
       0
     ) AS redacted_value_count
-  FROM `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
+  FROM `{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`
   WHERE timestamp >= @start
     AND timestamp < @end
 )
@@ -229,7 +245,7 @@ GROUP BY agy_project, privacy_mode, plugin_version
 ORDER BY total_events DESC, agy_project ASC;
 
 -- 6. Per-developer productivity, tool success rate, and prompt-cache
---    efficiency summary.
+--    efficiency summary (excludes unattributed '(unknown)' / empty user_id rows).
 --    Note: `daily_session_count` sums distinct sessions per UTC day from
 --    `v_antigravity_daily_usage_by_user`; a single session spanning UTC
 --    midnight counts on each day it was active.
@@ -251,6 +267,9 @@ WITH developer_usage_window_cte AS (
   FROM `{PROJECT}.{DATASET}.v_antigravity_daily_usage_by_user`
   WHERE event_date >= DATE(@start)
     AND event_date < DATE(@end)
+    AND user_id IS NOT NULL
+    AND user_id != ''
+    AND user_id != '(unknown)'
 )
 SELECT
   user_id,

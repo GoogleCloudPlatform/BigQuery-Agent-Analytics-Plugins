@@ -12,17 +12,28 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 
--- Canonical two-step deduplicated view over raw Antigravity `agent_events` v2
+-- Canonical three-step deduplicated view over raw Antigravity `agent_events` v2
 -- rows, exposing all 17 base columns plus typed convenience columns.
 --
 -- Replace {PROJECT}, {DATASET}, and {TABLE} before deploying with
--- `bq query --use_legacy_sql=false`.
+-- `bq query --use_legacy_sql=false`. In separate-reporting-dataset setups
+-- (Recipe C in `examples/README.md`), deploy this view into your raw dataset
+-- alongside `{TABLE}`.
 --
 -- Deduplication order:
---   1. Deduplicate retried or re-imported rows by `event_id` (earliest row).
+--   1. Deduplicate retried or re-imported rows by `event_id` (earliest
+--      timestamp, deterministically tie-breaking same-timestamp re-imports in
+--      favor of richer usage metadata, latency, attributes, and `event_id`).
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
---      authoritative transcript row per `(session_id, event_type, step_index)`.
+--      authoritative transcript row per `(session_id, event_type, step_index)`
+--      with deterministic usage, latency, and `event_id` tie-breakers.
+--   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` rows
+--      (`attributes.source = 'hook'`, `attributes.step_type IS NULL`, and no
+--      `usage_metadata`), suppress them whenever an authoritative transcript
+--      `LLM_RESPONSE` or `LLM_ERROR` row exists in the same
+--      `(session_id, invocation_id)`. Unsuppressed hook-only fallback rows are
+--      flagged with `is_hook_fallback = TRUE`.
 --
 -- Legacy token normalization:
 --   Current writer rows populate `usage_metadata.uncached_input_token_count`
@@ -36,7 +47,7 @@
 
 CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
 OPTIONS (
-  description = 'Canonically deduplicated Antigravity plugin events (event_id + TOOL_COMPLETED transcript_pending dedup) with all 17 base columns and typed convenience fields.'
+  description = 'Canonically deduplicated Antigravity plugin events (event_id + TOOL_COMPLETED transcript_pending + PostInvocation hook-fallback LLM_RESPONSE dedup) with all 17 base columns and typed convenience fields.'
 )
 AS
 WITH event_id_deduped_cte AS (
@@ -61,9 +72,18 @@ WITH event_id_deduped_cte AS (
   FROM `{PROJECT}.{DATASET}.{TABLE}`
   WHERE JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
   QUALIFY event_id IS NULL
-    OR ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1
+    OR ROW_NUMBER() OVER (
+         PARTITION BY event_id
+         ORDER BY
+           timestamp ASC,
+           IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC,
+           IF(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NOT NULL, 0, 1) ASC,
+           IF(latency_ms IS NOT NULL, 0, 1) ASC,
+           LENGTH(COALESCE(TO_JSON_STRING(attributes), '')) DESC,
+           event_id ASC
+       ) = 1
 ),
-canonical_events_cte AS (
+tool_deduped_cte AS (
   SELECT
     timestamp,
     event_id,
@@ -95,8 +115,56 @@ canonical_events_cte AS (
                THEN 1
              ELSE 0
            END ASC,
-           timestamp DESC
+           timestamp DESC,
+           IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC,
+           IF(latency_ms IS NOT NULL, 0, 1) ASC,
+           event_id ASC
        ) = 1
+),
+canonical_events_cte AS (
+  SELECT
+    timestamp,
+    event_id,
+    event_type,
+    agent,
+    session_id,
+    invocation_id,
+    user_id,
+    trace_id,
+    span_id,
+    parent_span_id,
+    content,
+    content_parts,
+    attributes,
+    latency_ms,
+    status,
+    error_message,
+    is_truncated
+  FROM tool_deduped_cte
+  QUALIFY NOT COALESCE(
+    event_type = 'LLM_RESPONSE'
+    AND COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
+    AND JSON_VALUE(attributes, '$.step_type') IS NULL
+    AND JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') IS NULL
+    AND JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NULL
+    AND JSON_VALUE(attributes, '$.usage_metadata.cached_content_token_count') IS NULL
+    AND JSON_VALUE(attributes, '$.usage_metadata.cache_creation_input_token_count') IS NULL
+    AND JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') IS NULL
+    AND JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NULL
+    AND NULLIF(session_id, '') IS NOT NULL
+    AND NULLIF(invocation_id, '') IS NOT NULL
+    AND COALESCE(
+      LOGICAL_OR(
+        COALESCE(event_type IN ('LLM_RESPONSE', 'LLM_ERROR'), FALSE)
+        AND (
+          COALESCE(JSON_VALUE(attributes, '$.source'), '') != 'hook'
+          OR JSON_VALUE(attributes, '$.step_type') IS NOT NULL
+        )
+      ) OVER (PARTITION BY session_id, invocation_id),
+      FALSE
+    ),
+    FALSE
+  )
 ),
 parsed_usage_cte AS (
   SELECT
@@ -196,5 +264,17 @@ SELECT
   END AS total_token_count,
   SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_latency_ms,
   JSON_VALUE(attributes, '$.privacy_mode') AS privacy_mode,
-  JSON_VALUE(attributes, '$.writer.version') AS plugin_version
+  JSON_VALUE(attributes, '$.writer.version') AS plugin_version,
+  COALESCE(
+    event_type = 'LLM_RESPONSE'
+    AND COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
+    AND JSON_VALUE(attributes, '$.step_type') IS NULL
+    AND raw_prompt_token_count IS NULL
+    AND raw_uncached_input_token_count IS NULL
+    AND raw_cached_content_token_count IS NULL
+    AND raw_cache_creation_input_token_count IS NULL
+    AND raw_candidates_token_count IS NULL
+    AND raw_total_token_count IS NULL,
+    FALSE
+  ) AS is_hook_fallback
 FROM parsed_usage_cte;

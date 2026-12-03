@@ -65,6 +65,7 @@ _EXPECTED_DEDUP_CONVENIENCE_COLUMNS: tuple[str, ...] = (
     "total_latency_ms",
     "privacy_mode",
     "plugin_version",
+    "is_hook_fallback",
 )
 
 # Token field names belonging to plugins/claude_code_mod (must never appear in
@@ -100,11 +101,115 @@ def _strip_sql_comments_and_strings(sql: str) -> str:
 
 
 def _split_sql_statements(sql: str) -> list[str]:
-  """Splits a SQL file into non-empty statements (ignoring comments)."""
+  """Splits a SQL file into non-empty statements (ignoring comments and quoted ';')."""
   stripped = _BLOCK_COMMENT_RE.sub(" ", sql)
   stripped = _LINE_COMMENT_RE.sub(" ", stripped)
-  parts = [part.strip() for part in stripped.split(";")]
-  return [part for part in parts if part]
+  parts: list[str] = []
+  buf: list[str] = []
+  quote_char: str | None = None
+  idx = 0
+  while idx < len(stripped):
+    ch = stripped[idx]
+    if quote_char is not None:
+      buf.append(ch)
+      if ch == quote_char and idx + 1 < len(stripped) and stripped[idx + 1] == quote_char:
+        buf.append(stripped[idx + 1])
+        idx += 2
+        continue
+      if ch == "\\" and idx + 1 < len(stripped):
+        buf.append(stripped[idx + 1])
+        idx += 2
+        continue
+      if ch == quote_char:
+        quote_char = None
+    else:
+      if ch in ("'", '"'):
+        quote_char = ch
+        buf.append(ch)
+      elif ch == ";":
+        stmt = "".join(buf).strip()
+        if stmt:
+          parts.append(stmt)
+        buf = []
+      else:
+        buf.append(ch)
+    idx += 1
+  tail = "".join(buf).strip()
+  if tail:
+    parts.append(tail)
+  return parts
+
+
+def _extract_cte_body(sql: str, cte_name: str) -> str:
+  """Extracts the parenthesized SQL body of a named CTE (balanced parens)."""
+  match = re.search(rf"\b{re.escape(cte_name)}\s+AS\s*\(", sql, re.IGNORECASE)
+  if match is None:
+    raise AssertionError(f"CTE {cte_name!r} not found")
+  start = match.end()
+  depth = 1
+  quote_char: str | None = None
+  idx = start
+  while idx < len(sql):
+    ch = sql[idx]
+    if quote_char is not None:
+      if ch == quote_char and idx + 1 < len(sql) and sql[idx + 1] == quote_char:
+        idx += 2
+        continue
+      if ch == "\\" and idx + 1 < len(sql):
+        idx += 2
+        continue
+      if ch == quote_char:
+        quote_char = None
+    else:
+      if ch in ("'", '"'):
+        quote_char = ch
+      elif ch == "(":
+        depth += 1
+      elif ch == ")":
+        depth -= 1
+        if depth == 0:
+          return sql[start:idx]
+    idx += 1
+  raise AssertionError(f"Unclosed CTE {cte_name!r}")
+
+
+def _extract_markdown_section(text: str, heading: str) -> str:
+  """Extracts a markdown heading section, ignoring headings inside code fences."""
+  lines = text.splitlines(keepends=True)
+  in_fence = False
+  fence_char = ""
+  found_level: int | None = None
+  collected: list[str] = []
+  for line in lines:
+    stripped = line.lstrip()
+    fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+    if fence_match:
+      ch = fence_match.group(1)[0]
+      if not in_fence:
+        in_fence = True
+        fence_char = ch
+      elif ch == fence_char:
+        in_fence = False
+        fence_char = ""
+      if found_level is not None:
+        collected.append(line)
+      continue
+    if not in_fence:
+      hdr_match = re.match(r"^(#{1,6})\s+(.*?)\s*$", line)
+      if hdr_match:
+        level = len(hdr_match.group(1))
+        title = hdr_match.group(2)
+        if found_level is None:
+          if title == heading:
+            found_level = level
+          continue
+        if level <= found_level:
+          break
+    if found_level is not None:
+      collected.append(line)
+  if found_level is None:
+    raise AssertionError(f"Markdown heading {heading!r} not found")
+  return "".join(collected)
 
 
 def _all_sql_files() -> list[Path]:
@@ -176,29 +281,81 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         "JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'",
         text,
     )
-    # Step 1: event_id deduplication.
+    # Step 1: event_id deduplication with deterministic usage + event_id tie-breaks.
+    step1_sql = _extract_cte_body(text, "event_id_deduped_cte")
     self.assertRegex(
-        code,
-        r"ROW_NUMBER\(\)\s+OVER\s*\(\s*PARTITION BY event_id ORDER BY timestamp ASC\s*\)\s*=\s*1",
+        step1_sql,
+        r"ROW_NUMBER\(\)\s+OVER\s*\(\s*PARTITION BY event_id\s+ORDER BY\s+timestamp ASC",
     )
+    self.assertIn(
+        "IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC",
+        step1_sql,
+    )
+    self.assertRegex(step1_sql, r"\bevent_id\s+ASC\b")
+
     # Step 2: TOOL_COMPLETED step_index + transcript_pending deduplication
-    # with null-safe event_type guard and non-pending (0) before pending (1) ASC.
-    self.assertIn("TOOL_COMPLETED", text)
-    self.assertIn("$.step_index", text)
-    self.assertIn("$.transcript_pending", text)
+    # inside tool_deduped_cte with null-safe event_type guard, non-pending (0)
+    # before pending (1) ASC, and deterministic usage + event_id tie-breaks.
+    step2_sql = _extract_cte_body(text, "tool_deduped_cte")
+    step2_code = _strip_sql_comments_and_strings(step2_sql)
+    self.assertIn("TOOL_COMPLETED", step2_sql)
+    self.assertIn("$.step_index", step2_sql)
+    self.assertIn("$.transcript_pending", step2_sql)
     self.assertRegex(
-        code,
-        r"QUALIFY\s+event_type\s+IS\s+NULL\s+OR\s+event_type\s*!=\s*''",
+        step2_sql,
+        r"QUALIFY\s+event_type\s+IS\s+NULL\s+OR\s+event_type\s*!=\s*'TOOL_COMPLETED'",
     )
     self.assertRegex(
-        text,
+        step2_code,
+        r"OR\s+session_id\s+IS\s+NULL\s+OR\s+JSON_VALUE\(attributes,\s*''\)\s+IS\s+NULL",
+    )
+    self.assertRegex(
+        step2_sql,
         r"PARTITION BY session_id,\s*event_type,\s*JSON_VALUE\(attributes,\s*'\$\.step_index'\)",
     )
     self.assertRegex(
-        text,
+        step2_sql,
         r"WHEN\s+COALESCE\(JSON_VALUE\(attributes,\s*'\$\.transcript_pending'\),\s*'false'\)\s*=\s*'true'\s+THEN\s+1\s+ELSE\s+0\s+END\s+ASC",
     )
-    # Exposes all 17 base columns plus 15 typed convenience columns.
+    self.assertIn(
+        "IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC",
+        step2_sql,
+    )
+    self.assertRegex(step2_sql, r"\bevent_id\s+ASC\b")
+
+    # Step 3: PostInvocation hook-only fallback LLM_RESPONSE suppression when
+    # an authoritative transcript LLM row exists in the same (session_id, invocation_id),
+    # guarding both NULL and empty-string IDs.
+    step3_sql = _extract_cte_body(text, "canonical_events_cte")
+    self.assertRegex(step3_sql, r"QUALIFY\s+NOT\s+COALESCE\(")
+    self.assertIn("COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'", step3_sql)
+    self.assertIn("JSON_VALUE(attributes, '$.step_type') IS NULL", step3_sql)
+    self.assertIn("NULLIF(session_id, '') IS NOT NULL", step3_sql)
+    self.assertIn("NULLIF(invocation_id, '') IS NOT NULL", step3_sql)
+    self.assertRegex(
+        step3_sql,
+        r"LOGICAL_OR\([\s\S]*?'LLM_RESPONSE',\s*'LLM_ERROR'[\s\S]*?\)\s+OVER\s*\(\s*PARTITION BY session_id,\s*invocation_id\s*\)",
+    )
+    # `is_hook_fallback` must verify all 6 raw usage_metadata token fields are NULL.
+    hook_fallback_match = re.search(
+        r"COALESCE\(([\s\S]*?),\s*FALSE\s*\)\s+AS\s+is_hook_fallback\b", text
+    )
+    self.assertIsNotNone(hook_fallback_match, "Missing is_hook_fallback expression")
+    hook_fallback_expr = hook_fallback_match.group(1)
+    for raw_tok in (
+        "raw_prompt_token_count",
+        "raw_uncached_input_token_count",
+        "raw_cached_content_token_count",
+        "raw_cache_creation_input_token_count",
+        "raw_candidates_token_count",
+        "raw_total_token_count",
+    ):
+      self.assertRegex(
+          hook_fallback_expr,
+          rf"\b{raw_tok}\s+IS\s+NULL\b",
+          f"is_hook_fallback must check {raw_tok} IS NULL",
+      )
+    # Exposes all 17 base columns plus 16 typed convenience columns.
     for col in schema.AGENT_EVENTS_COLUMNS:
       self.assertRegex(
           code,
@@ -311,6 +468,8 @@ class TestSqlViewsAndPricing(unittest.TestCase):
                 "failures",
                 "fail_rate_pct",
                 "nonzero_exit_codes",
+                "total_latency_ms",
+                "timed_calls",
                 "p50_latency_ms",
                 "p95_latency_ms",
                 "avg_latency_ms",
@@ -324,9 +483,9 @@ class TestSqlViewsAndPricing(unittest.TestCase):
           text,
       )
       self.assertIn(
-          "`{PROJECT}.{DATASET}.v_antigravity_events_dedup`",
+          "`{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`",
           text,
-          f"{filename} must build on v_antigravity_events_dedup",
+          f"{filename} must read v_antigravity_events_dedup via {{RAW_DATASET}}",
       )
       for col in required_cols:
         self.assertRegex(
@@ -335,17 +494,67 @@ class TestSqlViewsAndPricing(unittest.TestCase):
             f"Expected column {col!r} in {filename}",
         )
 
-    # Project, model, and user rollup views must include LLM_ERROR rows in token
-    # totals while preserving llm_calls as LLM_RESPONSE count and exposing llm_errors.
+    # Project and user rollup views must include LLM_ERROR rows in EVERY token
+    # sum and cache_hit_share while keeping llm_calls = LLM_RESPONSE count.
+    token_cols = (
+        "prompt_token_count",
+        "uncached_input_token_count",
+        "cached_content_token_count",
+        "cache_creation_input_token_count",
+        "candidates_token_count",
+        "total_token_count",
+    )
     for filename in (
         "v_antigravity_daily_usage_by_project.sql",
-        "v_antigravity_daily_usage_by_model.sql",
         "v_antigravity_daily_usage_by_user.sql",
     ):
       text = (_VIEWS_DIR / filename).read_text(encoding="utf-8")
-      self.assertIn("('LLM_RESPONSE', 'LLM_ERROR')", text, filename)
       self.assertIn("COUNTIF(event_type = 'LLM_RESPONSE') AS llm_calls", text, filename)
       self.assertIn("COUNTIF(event_type = 'LLM_ERROR') AS llm_errors", text, filename)
+      for col in token_cols:
+        self.assertRegex(
+            text,
+            rf"SUM\(IF\(event_type\s+IN\s*\('LLM_RESPONSE',\s*'LLM_ERROR'\),\s*COALESCE\({col},\s*0\),\s*0\)\)\s+AS\s+{col}",
+            f"{filename} must include LLM_ERROR tokens in {col}",
+        )
+
+    # Model rollup view filters both LLM_RESPONSE and LLM_ERROR, excludes
+    # unattributed hook-only fallbacks lacking model + usage, and excludes
+    # '(unknown)' / empty user_id from active_users.
+    by_model_text = (_VIEWS_DIR / "v_antigravity_daily_usage_by_model.sql").read_text(
+        encoding="utf-8"
+    )
+    self.assertIn("WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')", by_model_text)
+    self.assertIn("NOT (COALESCE(is_hook_fallback, FALSE) AND NULLIF(model, '') IS NULL)", by_model_text)
+    self.assertIn("COUNTIF(event_type = 'LLM_RESPONSE') AS llm_calls", by_model_text)
+    self.assertIn("COUNTIF(event_type = 'LLM_ERROR') AS llm_errors", by_model_text)
+
+    # Active users in project and model rollup views must exclude NULL, empty,
+    # and '(unknown)' user_id values (never bare COUNT(DISTINCT user_id)).
+    for filename in (
+        "v_antigravity_daily_usage_by_project.sql",
+        "v_antigravity_daily_usage_by_model.sql",
+    ):
+      text = (_VIEWS_DIR / filename).read_text(encoding="utf-8")
+      self.assertNotRegex(
+          text,
+          r"COUNT\(\s*DISTINCT\s+user_id\s*\)",
+          f"{filename} must exclude '(unknown)' / empty user_id from active_users",
+      )
+      self.assertRegex(
+          text,
+          r"COUNT\(\s*DISTINCT\s+IF\(\s*user_id\s+IS\s+NOT\s+NULL\s+AND\s+user_id\s*!=\s*''\s+AND\s+user_id\s*!=\s*'\(unknown\)',\s*user_id,\s*NULL\s*\)\s*\)\s+AS\s+active_users",
+          f"{filename} active_users must filter NULL, '', and '(unknown)'",
+      )
+
+    # Tool health view must expose SUM(latency_total_ms) and COUNT(latency_total_ms)
+    # so multi-day weighted averages exclude untimed tool calls.
+    tool_health_text = (_VIEWS_DIR / "v_antigravity_tool_health.sql").read_text(
+        encoding="utf-8"
+    )
+    self.assertIn("SUM(latency_total_ms) AS total_latency_ms", tool_health_text)
+    self.assertIn("COUNT(latency_total_ms) AS timed_calls", tool_health_text)
+    self.assertIn("ROUND(AVG(latency_total_ms), 1) AS avg_latency_ms", tool_health_text)
 
   def test_model_pricing_contract_dedup_and_estimated_labels(self) -> None:
     text = _MODEL_PRICING_SQL.read_text(encoding="utf-8")
@@ -384,6 +593,23 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     self.assertIn("MERGE `{PROJECT}.{DATASET}.antigravity_model_pricing`", text)
     self.assertIn("placeholder", text.lower())
     self.assertIn("billing agreement", text.lower())
+    # Every seeded placeholder row must carry an explicit public pricing URL
+    # and as_of retrieval date in its `notes` column.
+    merge_sql = stmts[1]
+    seeded_notes = re.findall(r"'([^']+)'\s+AS\s+notes\b", merge_sql)
+    self.assertGreaterEqual(len(seeded_notes), 12)
+    for note in seeded_notes:
+      self.assertIn("placeholder", note.lower(), f"Missing placeholder marker in note: {note!r}")
+      self.assertRegex(
+          note,
+          r"\bas_of=20\d{2}-\d{2}-\d{2}\b",
+          f"Missing as_of=YYYY-MM-DD provenance date in note: {note!r}",
+      )
+      self.assertRegex(
+          note,
+          r"https://[a-z0-9.-]+/[a-z0-9/_-]+",
+          f"Missing public pricing reference URL in note: {note!r}",
+      )
     # Version-specific Claude patterns (never broad generation-spanning prefixes).
     for pattern in (
         "'claude-opus-4-5%'",
@@ -441,6 +667,25 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         r"prompt_token_count\s*,?\s*0?\)?\s*\*\s*uncached_input_per_1m_usd",
     )
 
+    # Mutant-killer: estimated_net_cache_savings_usd must NOT clamp
+    # (cache_write_per_1m_usd - uncached_input_per_1m_usd) with GREATEST(0.0, ...)
+    # so custom cache-write discounts accurately increase net cache savings.
+    net_savings_match = re.search(
+        r"AS\s+estimated_cache_savings_usd\s*,([\s\S]*?)AS\s+estimated_net_cache_savings_usd",
+        view_sql,
+    )
+    self.assertIsNotNone(net_savings_match)
+    net_savings_expr = net_savings_match.group(1)
+    self.assertNotIn(
+        "GREATEST(",
+        net_savings_expr,
+        "estimated_net_cache_savings_usd must not clamp cache_write - uncached to 0",
+    )
+    self.assertRegex(
+        net_savings_expr,
+        r"COALESCE\(cache_creation_input_token_count,\s*0\)\s*\*\s*\(cache_write_per_1m_usd\s*-\s*uncached_input_per_1m_usd\)",
+    )
+
     # All USD output columns in the estimated cost view must be explicitly
     # prefixed `estimated_`.
     usd_aliases = [
@@ -469,10 +714,11 @@ class TestSqlViewsAndPricing(unittest.TestCase):
           r"\bBETWEEN\s+(?:DATE\()?@start",
           f"Query {idx} must use half-open [start, end) bounds, never BETWEEN",
       )
+      expected_ds = "{RAW_DATASET}" if idx in (1, 4, 5) else "{DATASET}"
       self.assertIn(
-          "{PROJECT}.{DATASET}.v_antigravity_",
+          f"{{PROJECT}}.{expected_ds}.v_antigravity_",
           stmt,
-          f"Query {idx} must query canonical Antigravity views",
+          f"Query {idx} must query canonical Antigravity views via {expected_ds}",
       )
       self.assertNotIn(
           "{TABLE}",
@@ -480,13 +726,40 @@ class TestSqlViewsAndPricing(unittest.TestCase):
           f"Query {idx} should read canonical views rather than raw {{TABLE}}",
       )
 
-    # Queries 1, 4, 5 filter raw events with half-open timestamp >= @start AND < @end.
-    for idx in (1, 4, 5):
+    # Queries 1 and 5 filter raw events with half-open timestamp >= @start AND < @end.
+    for idx in (1, 5):
       self.assertRegex(
           stmts[idx - 1],
           r"timestamp\s*>=\s*@start\s+AND\s+timestamp\s*<\s*@end",
           f"Query {idx} must use half-open timestamp >= @start AND timestamp < @end",
       )
+    # Query 1 must exclude '(unknown)' / empty user_id from active_developers.
+    self.assertNotRegex(
+        stmts[0],
+        r"COUNT\(\s*DISTINCT\s+user_id\s*\)",
+        "Query 1 must exclude '(unknown)' / empty user_id from active_developers",
+    )
+    self.assertRegex(
+        stmts[0],
+        r"COUNT\(\s*DISTINCT\s+IF\(\s*user_id\s+IS\s+NOT\s+NULL\s+AND\s+user_id\s*!=\s*''\s+AND\s+user_id\s*!=\s*'\(unknown\)',\s*user_id,\s*NULL\s*\)\s*\)\s+AS\s+active_developers",
+    )
+    # Query 4 reads a 1-day lookback before @start, guards empty session/invocation IDs,
+    # uses MIN(...) on INVOCATION_COMPLETED timestamps to avoid adjacent-window double
+    # counting, and filters turns on turn_end_timestamp >= @start AND < @end.
+    self.assertRegex(
+        stmts[3],
+        r"timestamp\s*>=\s*TIMESTAMP_SUB\(@start,\s*INTERVAL\s+1\s+DAY\)\s+AND\s+timestamp\s*<\s*@end",
+    )
+    self.assertIn("NULLIF(session_id, '') IS NOT NULL", stmts[3])
+    self.assertIn("NULLIF(invocation_id, '') IS NOT NULL", stmts[3])
+    self.assertRegex(
+        stmts[3],
+        r"MIN\(IF\(event_type\s*=\s*'INVOCATION_COMPLETED',\s*timestamp,\s*NULL\)\)\s+AS\s+turn_end_timestamp",
+    )
+    self.assertRegex(
+        stmts[3],
+        r"WHERE\s+turn_end_timestamp\s*>=\s*@start\s+AND\s+turn_end_timestamp\s*<\s*@end",
+    )
     # Queries 2, 3, 6 filter daily views with half-open event_date >= DATE(@start) AND < DATE(@end).
     for idx in (2, 3, 6):
       self.assertRegex(
@@ -496,8 +769,9 @@ class TestSqlViewsAndPricing(unittest.TestCase):
       )
 
     # Query 2 uses estimated cost view and counts llm_calls + llm_errors in
-    # unpriced_llm_calls; Query 3 uses tool health; Query 4 computes p50/p95
-    # with SAFE_OFFSET; Query 6 uses daily_usage_by_user.
+    # unpriced_llm_calls; Query 3 uses tool health weighted by timed_calls
+    # (never avg_latency_ms * calls); Query 4 computes p50/p95 with SAFE_OFFSET;
+    # Query 6 uses daily_usage_by_user and excludes '(unknown)' users.
     self.assertIn("v_antigravity_daily_estimated_cost", stmts[1])
     self.assertIn("estimated_usd_spend", stmts[1])
     self.assertIn("estimated_cache_savings_usd", stmts[1])
@@ -506,10 +780,24 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         r"SUM\(IF\(NOT\s+has_pricing_rate,\s*llm_calls\s*\+\s*llm_errors,\s*0\)\)\s+AS\s+unpriced_llm_calls",
     )
     self.assertIn("v_antigravity_tool_health", stmts[2])
+    self.assertRegex(
+        stmts[2],
+        r"SAFE_DIVIDE\(\s*SUM\(total_latency_ms\),\s*SUM\(timed_calls\)\s*\)",
+    )
+    self.assertNotIn(
+        "avg_latency_ms * calls",
+        stmts[2],
+        "Query 3 must weight tool avg latency by timed_calls, not calls",
+    )
     self.assertIn("SAFE_OFFSET(50)", stmts[3])
     self.assertIn("SAFE_OFFSET(95)", stmts[3])
     self.assertIn("privacy_mode", stmts[4])
     self.assertIn("v_antigravity_daily_usage_by_user", stmts[5])
+    self.assertRegex(
+        stmts[5],
+        r"user_id\s*!=\s*'\(unknown\)'",
+        "Query 6 must exclude unattributed '(unknown)' rows",
+    )
 
 
 class TestExamplesAndLookerStudioDocs(unittest.TestCase):
@@ -650,19 +938,125 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     data = json.loads(ent_path.read_text(encoding="utf-8"))
     self.assertFalse(data.get("allow_workspace_destination_override"))
     self.assertNotIn("access_token_command", data["defaults"])
+    # Safe off-by-default with obvious placeholder GCP project ID so copying
+    # the template verbatim never fires accidental telemetry.
+    self.assertIs(data["defaults"].get("enabled"), False)
+    self.assertEqual(
+        data["defaults"].get("gcp_project"), "YOUR_OBSERVABILITY_GCP_PROJECT"
+    )
+    self.assertEqual(config.DEFAULT_ACCESS_TOKEN_COMMAND, [])
 
-    cfg = config.resolve_config(
+    # Unmatched workspace stays disabled by default.
+    cfg_unmatched = config.resolve_config(
+        workspace_paths=["/Users/dev/work/other-repo"],
+        env=self.base_env,
+        config_path=str(ent_path),
+    )
+    self.assertEqual(cfg_unmatched.warnings, [])
+    self.assertFalse(cfg_unmatched.enabled)
+    self.assertEqual(cfg_unmatched.privacy_mode, "metadata_only")
+    self.assertFalse(cfg_unmatched.auto_create_table)
+    self.assertFalse(cfg_unmatched.record_hostname)
+    self.assertFalse(cfg_unmatched.allow_workspace_destination_override)
+    self.assertEqual(
+        cfg_unmatched.access_token_command, config.DEFAULT_ACCESS_TOKEN_COMMAND
+    )
+
+    # Explicitly opted-in enterprise project enables strict metadata_only mode.
+    cfg_opted_in = config.resolve_config(
         workspace_paths=["/Users/dev/work/prod-service"],
         env=self.base_env,
         config_path=str(ent_path),
     )
-    self.assertEqual(cfg.warnings, [])
-    self.assertTrue(cfg.enabled)
-    self.assertEqual(cfg.privacy_mode, "metadata_only")
-    self.assertFalse(cfg.auto_create_table)
-    self.assertFalse(cfg.record_hostname)
-    self.assertFalse(cfg.allow_workspace_destination_override)
-    self.assertEqual(cfg.access_token_command, config.DEFAULT_ACCESS_TOKEN_COMMAND)
+    self.assertEqual(cfg_opted_in.warnings, [])
+    self.assertTrue(cfg_opted_in.enabled)
+    self.assertEqual(cfg_opted_in.gcp_project, "YOUR_OBSERVABILITY_GCP_PROJECT")
+    self.assertEqual(cfg_opted_in.privacy_mode, "metadata_only")
+    self.assertFalse(cfg_opted_in.auto_create_table)
+    self.assertFalse(cfg_opted_in.record_hostname)
+
+    # Explicit per-workspace opt-out stays disabled.
+    cfg_opt_out = config.resolve_config(
+        workspace_paths=["/Users/dev/work/untracked-scratch"],
+        env=self.base_env,
+        config_path=str(ent_path),
+    )
+    self.assertEqual(cfg_opt_out.warnings, [])
+    self.assertFalse(cfg_opt_out.enabled)
+
+  def test_examples_readme_matches_runtime_auth_workspace_and_iam_contracts(self) -> None:
+    readme_path = _EXAMPLES_DIR / "README.md"
+    self.assertTrue(readme_path.is_file())
+    text = readme_path.read_text(encoding="utf-8")
+
+    # Auth precedence must match PR #73 empty DEFAULT_ACCESS_TOKEN_COMMAND = []
+    # and never claim gcloud is the default access_token_command.
+    self.assertEqual(config.DEFAULT_ACCESS_TOKEN_COMMAND, [])
+    auth_section = _extract_markdown_section(
+        text, "Authentication & Credential Precedence"
+    )
+    self.assertIn("BQAA_ACCESS_TOKEN", auth_section)
+    self.assertIn("defaults to `[]`", auth_section)
+    self.assertIn("ADC OAuth refresh", auth_section)
+    self.assertIn("`gcloud` fallback", auth_section)
+    self.assertNotRegex(
+        auth_section,
+        r"defaults?\s+to\s+`?\[[^\]]*gcloud",
+        "examples/README.md must not claim gcloud is the default access_token_command",
+    )
+
+    # Workspace security boundary must list all forbidden keys and truthfully
+    # describe auto_create_table as allowed (non-tighten-only) in config.py.
+    ws_section = _extract_markdown_section(
+        text, "Workspace Security Boundary (`.agents/bqaa.json`)"
+    )
+    for forbidden_key in config.WORKSPACE_FORBIDDEN_KEYS:
+      self.assertIn(
+          f"`{forbidden_key}`",
+          ws_section,
+          f"Forbidden key {forbidden_key!r} missing from examples/README.md",
+      )
+    self.assertIn("`auto_create_table`", ws_section)
+    self.assertIn("bigquery.tables.create", ws_section)
+
+    # Pin runtime parity: workspace-local auto_create_table=true overrides global false.
+    ws_dir = self.root / "ws_autocreate"
+    (ws_dir / ".agents").mkdir(parents=True)
+    (ws_dir / ".agents" / "bqaa.json").write_text(
+        json.dumps({"auto_create_table": True}), encoding="utf-8"
+    )
+    gpath = config.save_global_config(
+        {"defaults": {"enabled": True, "auto_create_table": False}},
+        env=self.base_env,
+    )
+    resolved = config.resolve_config(
+        workspace_paths=[str(ws_dir)], env=self.base_env, config_path=str(gpath)
+    )
+    self.assertTrue(resolved.auto_create_table)
+
+    # Consistent bigquery.datasets.get IAM across Recipes A, B, and D (never optional).
+    recipe_a = _extract_markdown_section(
+        text, "Recipe A: Strict Write-Only Ingestion (Pre-Created Table, Recommended for Teams)"
+    )
+    recipe_b = _extract_markdown_section(
+        text, "Recipe B: Self-Service / Developer Sandbox (Auto-Create Table Enabled)"
+    )
+    recipe_d = _extract_markdown_section(
+        text, "Recipe D: Keyless Service Account Impersonation"
+    )
+    for label, section in (("Recipe A", recipe_a), ("Recipe B", recipe_b), ("Recipe D", recipe_d)):
+      self.assertIn(
+          "bigquery.datasets.get",
+          section,
+          f"{label} must grant bigquery.datasets.get on the parent dataset",
+      )
+      self.assertNotRegex(
+          section,
+          r"bigquery\.datasets\.get[^\n]*optional",
+          f"{label} must not mark bigquery.datasets.get as optional",
+      )
+    self.assertIn("set -euo pipefail", recipe_a)
+    self.assertNotIn("| bq ", recipe_a)
 
   def test_looker_studio_blueprint_covers_all_views_pages_and_estimated_cost(self) -> None:
     self.assertTrue(_LOOKER_README.is_file())
@@ -689,6 +1083,30 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("Record Count", text)
     self.assertNotIn("COUNT(event_id)", text)
     self.assertIn("BI Engine", text)
+
+    # Audience/dataset isolation choice, fail-fast deploy loop (no pipe masking),
+    # cross-source Field ID alignment, weighted latency via timed_calls, and
+    # active-developer '(unknown)' exclusion (no bare COUNT_DISTINCT(user_id)).
+    deploy_section = _extract_markdown_section(text, "2. One-Minute View Deployment")
+    self.assertIn("RAW_DATASET", deploy_section)
+    self.assertIn("agent_analytics_raw", deploy_section)
+    self.assertIn("agent_analytics_reporting", deploy_section)
+    self.assertIn("set -euo pipefail", deploy_section)
+    self.assertIn('<<<"${rendered_sql}"', deploy_section)
+    self.assertNotIn("| bq ", deploy_section)
+
+    normalized_text = " ".join(
+        re.sub(r"^>\s*", "", text, flags=re.MULTILINE).split()
+    )
+    self.assertIn("Resource > Manage added data sources > Edit > Field ID", normalized_text)
+    self.assertIn(
+        "IF(SUM(timed_calls) > 0, SUM(total_latency_ms) / SUM(timed_calls), NULL)",
+        text,
+    )
+    self.assertNotIn("avg_latency_ms * calls", text)
+    self.assertIn("COUNT_DISTINCT(IF(user_id != '(unknown)', user_id, NULL))", text)
+    self.assertNotIn("COUNT_DISTINCT(user_id)", text)
+    self.assertIn("does not carry `user_id`", normalized_text)
 
 
 if __name__ == "__main__":

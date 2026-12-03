@@ -14,11 +14,14 @@
 
 -- Daily Antigravity LLM usage and token totals rolled up by
 -- (event_date, agy_project, model) from deduplicated LLM_RESPONSE and
--- LLM_ERROR rows (preserving usage_metadata reported on errored LLM calls).
+-- LLM_ERROR rows (preserving usage_metadata reported on errored LLM calls, and
+-- excluding unattributed hook-only fallback rows lacking both model and usage
+-- so they never surface as unpriced '(unknown)' spend).
 --
 -- Deploy `v_antigravity_events_dedup.sql` before deploying this view.
--- Replace {PROJECT} and {DATASET} before running with
--- `bq query --use_legacy_sql=false`.
+-- Replace {PROJECT}, {RAW_DATASET} (same as {DATASET} for single-dataset
+-- setups, or your raw dataset for separate Authorized Views isolation), and
+-- {DATASET} before running with `bq query --use_legacy_sql=false`.
 
 CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_daily_usage_by_model`
 OPTIONS (
@@ -39,15 +42,22 @@ WITH llm_events_cte AS (
     cache_creation_input_token_count,
     candidates_token_count,
     total_token_count
-  FROM `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
+  FROM `{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`
   WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
+    AND NOT (COALESCE(is_hook_fallback, FALSE) AND NULLIF(model, '') IS NULL)
 )
 SELECT
   event_date,
   agy_project,
   model_label AS model,
   COUNT(DISTINCT session_id) AS sessions,
-  COUNT(DISTINCT user_id) AS active_users,
+  COUNT(
+    DISTINCT IF(
+      user_id IS NOT NULL AND user_id != '' AND user_id != '(unknown)',
+      user_id,
+      NULL
+    )
+  ) AS active_users,
   COUNTIF(event_type = 'LLM_RESPONSE') AS llm_calls,
   COUNTIF(event_type = 'LLM_ERROR') AS llm_errors,
   SUM(COALESCE(prompt_token_count, 0)) AS prompt_token_count,
