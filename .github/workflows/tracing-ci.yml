@@ -40,7 +40,7 @@ concurrency:
 jobs:
   test:
     name: Tracing plugin tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false

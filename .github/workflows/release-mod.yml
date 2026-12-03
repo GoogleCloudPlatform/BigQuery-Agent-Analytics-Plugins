@@ -50,7 +50,7 @@ concurrency:
 jobs:
   verify:
     name: Verify the tag, the version and the tests
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -112,7 +112,7 @@ jobs:
 
   build:
     name: Build the archive
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     needs: verify
     permissions:
@@ -144,7 +144,7 @@ jobs:
 
   release:
     name: Draft the release
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     needs: [verify, build]
     permissions:
