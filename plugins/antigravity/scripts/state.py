@@ -426,6 +426,13 @@ def locked_conversation_state(
           f"Timed out acquiring conversation state lock after {lock_timeout_s:.3f}s"
       )
     acquired = True
+    try:
+      if os.utime in getattr(os, "supports_fd", set()):
+        os.utime(lock_fd, None)
+      else:
+        os.utime(lock_path, None)
+    except OSError:
+      pass
     state = _read_state_file(
         state_path, conversation_id, privacy_mode=privacy_mode
     )
@@ -498,7 +505,7 @@ def append_error_log(
 def cleanup_stale_states(
     state_dir: str | os.PathLike[str], ttl_s: int = 7 * 86_400
 ) -> int:
-  """Removes stale conversation state/lock files older than ttl_s."""
+  """Removes stale unlocked conversation state/lock pairs older than ttl_s."""
   removed = 0
   target = Path(state_dir).expanduser()
   if not os.path.lexists(target):
@@ -506,19 +513,104 @@ def cleanup_stale_states(
   try:
     directory = ensure_private_dir(target)
     cutoff = time.time() - ttl_s
+    groups: dict[str, dict[str, tuple[Path, os.stat_result]]] = {}
     for entry in os.listdir(directory):
-      if not entry.startswith("conv-") or not (
-          entry.endswith(".json") or entry.endswith(".lock")
-      ):
+      if not entry.startswith("conv-"):
+        continue
+      if entry.endswith(".json"):
+        prefix, kind = entry[:-5], "json"
+      elif entry.endswith(".lock"):
+        prefix, kind = entry[:-5], "lock"
+      else:
         continue
       full = directory / entry
       try:
         st = os.lstat(full)
-        if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
-          os.unlink(full)
-          removed += 1
       except OSError:
         continue
+      if not stat.S_ISREG(st.st_mode):
+        continue
+      groups.setdefault(prefix, {})[kind] = (full, st)
+
+    lock_open_flags = (
+        os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    for prefix, files in groups.items():
+      json_entry = files.get("json")
+      lock_entry = files.get("lock")
+      # Treat each conversation's .json and .lock as a pair: if either file
+      # is fresh, never unlink its sibling.
+      if json_entry is not None and json_entry[1].st_mtime >= cutoff:
+        continue
+      if lock_entry is not None and lock_entry[1].st_mtime >= cutoff:
+        continue
+
+      json_path = directory / f"{prefix}.json"
+      if lock_entry is not None and fcntl is not None:
+        lock_path, lock_st = lock_entry
+        probe_fd: int | None = None
+        locked = False
+        try:
+          probe_fd = os.open(lock_path, lock_open_flags)
+          info = os.fstat(probe_fd)
+          if not stat.S_ISREG(info.st_mode) or info.st_ino != lock_st.st_ino:
+            continue
+          try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+          except BlockingIOError:
+            continue
+          # Re-check freshness under the lock so a concurrent hook that just
+          # updated .json or refreshed .lock is never unlinked.
+          if os.fstat(probe_fd).st_mtime >= cutoff:
+            continue
+          has_json = False
+          try:
+            jst = os.lstat(json_path)
+            if not stat.S_ISREG(jst.st_mode) or jst.st_mtime >= cutoff:
+              continue
+            has_json = True
+          except FileNotFoundError:
+            has_json = False
+          if has_json:
+            try:
+              os.unlink(json_path)
+              removed += 1
+            except FileNotFoundError:
+              pass
+          try:
+            os.unlink(lock_path)
+            removed += 1
+          except FileNotFoundError:
+            pass
+        except OSError:
+          continue
+        finally:
+          if probe_fd is not None:
+            if locked:
+              try:
+                fcntl.flock(probe_fd, fcntl.LOCK_UN)
+              except OSError:
+                pass
+            try:
+              os.close(probe_fd)
+            except OSError:
+              pass
+      else:
+        for entry_pair in (json_entry, lock_entry):
+          if entry_pair is None:
+            continue
+          fpath, _ = entry_pair
+          try:
+            st = os.lstat(fpath)
+            if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+              os.unlink(fpath)
+              removed += 1
+          except OSError:
+            continue
   except OSError:
     pass
   return removed

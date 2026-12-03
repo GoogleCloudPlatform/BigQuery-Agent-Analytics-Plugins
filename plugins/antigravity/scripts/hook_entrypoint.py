@@ -428,6 +428,11 @@ def handle_hook(
           seg_span = schema_mod.deterministic_span(
               f"agy:invspan:{conversation_id}:{seg_inv_num}", chars=16
           )
+          st["trace_id"] = seg_trace
+          st["invocation_id"] = seg_inv_id
+          st["invocation_span_id"] = seg_span
+          st["turn_active"] = False
+          st["turn_preseeded"] = False
           rows.extend(
               _emit_segment(
                   seg_steps,
@@ -488,7 +493,6 @@ def handle_hook(
             )
             if (
                 idx_pos == 0
-                and first_u == 0
                 and has_existing_ids
                 and seg_u_hash
                 and seg_u_hash in pending_hook_user_hashes
@@ -550,26 +554,23 @@ def handle_hook(
               pending_hook_user_hashes,
               transcript_mod,
           ):
-            if (
-                not has_existing_ids
-                or (not st.get("turn_active") and not st.get("turn_preseeded"))
-            ):
-              pre_inv_num = int(st.get("invocation_num") or 0) + 1
-              st["invocation_num"] = pre_inv_num
-              st["trace_id"] = uuid.uuid4().hex
-              st["invocation_id"] = f"{conversation_id}:inv-{pre_inv_num}"
-              st["invocation_span_id"] = uuid.uuid4().hex[:16]
-              st["invocation_start_ms"] = now_ms
-              st["turn_preseeded"] = True
+            pre_inv_num = int(st.get("invocation_num") or 0) + 1
+            st["invocation_num"] = pre_inv_num
+            st["trace_id"] = uuid.uuid4().hex
+            st["invocation_id"] = f"{conversation_id}:inv-{pre_inv_num}"
+            st["invocation_span_id"] = uuid.uuid4().hex[:16]
+            st["invocation_start_ms"] = now_ms
+            st["turn_active"] = False
+            st["turn_preseeded"] = True
             _update_last_assistant_from_steps(
                 st, live_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
             )
             rows.extend(
                 _emit_segment(
                     live_steps,
-                    inv_id=st.get("invocation_id") or None,
-                    t_id=st.get("trace_id") or None,
-                    p_span=st.get("invocation_span_id") or None,
+                    inv_id=st["invocation_id"],
+                    t_id=st["trace_id"],
+                    p_span=st["invocation_span_id"],
                     record_transcript_hashes=True,
                 )
             )
@@ -1272,6 +1273,35 @@ def handle_hook(
   return response, rows
 
 
+def _write_stdout_fail_open(payload_str: str) -> None:
+  """Writes a JSON hook response to stdout, neutralizing EPIPE on exit."""
+  try:
+    sys.stdout.write(payload_str)
+    sys.stdout.flush()
+  except BrokenPipeError:
+    # Redirect an underlying OS stdout fd to os.devnull so CPython's
+    # Py_FinalizeEx flush succeeds silently instead of exiting 120.
+    try:
+      fd = sys.stdout.fileno()
+    except BaseException:
+      fd = None
+    if isinstance(fd, int) and fd >= 0:
+      devnull_fd: int | None = None
+      try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull_fd, fd)
+      except OSError:
+        pass
+      finally:
+        if devnull_fd is not None and devnull_fd != fd:
+          try:
+            os.close(devnull_fd)
+          except OSError:
+            pass
+  except BaseException:
+    pass
+
+
 def main(argv: list[str] | None = None) -> int:
   """Fail-open CLI entrypoint for all 6 hooks."""
   args = sys.argv if argv is None else argv
@@ -1281,11 +1311,7 @@ def main(argv: list[str] | None = None) -> int:
   parsed_ws: list[str] | None = None
   parsed_cwd: str | None = None
   if event_name == "PreToolUse":
-    try:
-      sys.stdout.write(json.dumps(response, separators=(",", ":")) + "\n")
-      sys.stdout.flush()
-    except BaseException:
-      pass
+    _write_stdout_fail_open(json.dumps(response, separators=(",", ":")) + "\n")
     emitted = True
   try:
     _configure_sys_path()
@@ -1329,11 +1355,9 @@ def main(argv: list[str] | None = None) -> int:
     response = _fail_open_response(event_name)
   finally:
     if not emitted:
-      try:
-        sys.stdout.write(json.dumps(response, separators=(",", ":")) + "\n")
-        sys.stdout.flush()
-      except BaseException:
-        pass
+      _write_stdout_fail_open(
+          json.dumps(response, separators=(",", ":")) + "\n"
+      )
   return 0
 
 

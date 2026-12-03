@@ -21,12 +21,12 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -330,12 +330,21 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
     )
     try:
       assert proc.stdout is not None and proc.stdin is not None
-      ready, _, _ = select.select([proc.stdout], [], [], 2.0)
-      self.assertTrue(
-          ready,
+      first_line_box: list[bytes] = []
+
+      def _read_first_line() -> None:
+        assert proc.stdout is not None
+        first_line_box.append(proc.stdout.readline())
+
+      reader = threading.Thread(target=_read_first_line, daemon=True)
+      reader.start()
+      reader.join(timeout=2.0)
+      self.assertFalse(
+          reader.is_alive(),
           "PreToolUse did not emit allow response before stdin was written/closed",
       )
-      first_line = proc.stdout.readline()
+      self.assertTrue(first_line_box and first_line_box[0])
+      first_line = first_line_box[0]
       self.assertEqual(
           json.loads(first_line.decode("utf-8")), {"decision": "allow"}
       )
@@ -399,6 +408,50 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
     ):
       rc_epipe = hook_entrypoint.main(["hook_entrypoint.py", "PostInvocation"])
     self.assertEqual(rc_epipe, 0)
+
+    # 4. Real closed OS pipe (EPIPE through Py_FinalizeEx) MUST exit 0 with
+    # empty stderr for PreToolUse, PostInvocation, and Stop.
+    if os.name == "posix":
+      for ev in ("PreToolUse", "PostInvocation", "Stop"):
+        with self.subTest(real_epipe_event=ev):
+          epipe_payload = json.dumps({
+              "conversationId": f"conv-epipe-{ev}",
+              "workspacePaths": [str(self.ws)],
+              "cwd": str(self.ws),
+              "toolCall": {"name": "read_file", "id": "tc-ep"},
+              "stepIdx": 1,
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+          }).encode("utf-8")
+          r_fd, w_fd = os.pipe()
+          os.close(r_fd)
+          try:
+            proc_ep = subprocess.Popen(
+                [sys.executable, "./scripts/hook_entrypoint.py", ev],
+                cwd=str(_PLUGIN_DIR),
+                stdin=subprocess.PIPE,
+                stdout=w_fd,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+          finally:
+            os.close(w_fd)
+          try:
+            _, stderr_bytes = proc_ep.communicate(input=epipe_payload, timeout=5)
+            self.assertEqual(
+                proc_ep.returncode,
+                0,
+                f"{ev} exited {proc_ep.returncode} on closed pipe; stderr={stderr_bytes!r}",
+            )
+            self.assertEqual(
+                stderr_bytes,
+                b"",
+                f"{ev} wrote stderr on closed pipe: {stderr_bytes!r}",
+            )
+          finally:
+            if proc_ep.poll() is None:
+              proc_ep.kill()
+              proc_ep.wait(timeout=2)
 
   def test_disabled_hooks_create_no_state_dir_or_errors_log(self) -> None:
     bad_cfg = self.root / "corrupt_disabled_bqaa.json"
@@ -2737,14 +2790,18 @@ class TestParityAndTranscript(unittest.TestCase):
   def test_iso_timestamp_normalizes_arbitrary_fractional_seconds_and_offsets(self) -> None:
     from datetime import datetime as real_datetime  # noqa: PLC0415
 
-    # Strict Python 3.9/3.10 fromisoformat simulator: rejects trailing Z/z and
-    # fractional lengths other than 0, 3, or 6 digits, so this test fails on
-    # Python 3.11+ as well if pre-normalization is removed.
+    # Strict Python 3.9/3.10 fromisoformat simulator: rejects trailing Z/z,
+    # compact [+-]HHMM offsets, and fractional lengths other than 0, 3, or 6
+    # digits, so this test fails on Python 3.11+ too if normalization regresses.
     class _StrictPy39Datetime(real_datetime):
       @classmethod
       def fromisoformat(cls, date_string: str) -> real_datetime:
         if date_string.endswith(("Z", "z")):
           raise ValueError(f"Invalid isoformat string (Z): {date_string!r}")
+        if re.search(r"[+-]\d{4}$", date_string):
+          raise ValueError(
+              f"Invalid isoformat string (compact tz): {date_string!r}"
+          )
         m = re.search(r"\.(\d+)", date_string)
         if m is not None and len(m.group(1)) not in (3, 6):
           raise ValueError(
@@ -2765,6 +2822,7 @@ class TestParityAndTranscript(unittest.TestCase):
         ("2026-01-01T00:00:00.123456789z", "2026-01-01T00:00:00.123456Z"),
         ("2026-01-01T00:00:00.123456789+05:30", "2025-12-31T18:30:00.123456Z"),
         ("2026-01-01T00:00:00.123456789+0530", "2025-12-31T18:30:00.123456Z"),
+        ("2026-01-01T00:00:00+0530", "2025-12-31T18:30:00.000000Z"),
         ("2026-01-01t00:00:00.5z", "2026-01-01T00:00:00.500000Z"),
         ("2026-01-01T00:00:00.7-07:00", "2026-01-01T07:00:00.700000Z"),
         ("2026-01-01T00:00:00.987654321", "2026-01-01T00:00:00.987654Z"),
@@ -2775,6 +2833,20 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertEqual(schema.iso_timestamp(raw_ts), expected)
         with mock.patch.object(schema, "datetime", _StrictPy39Datetime):
           self.assertEqual(schema.iso_timestamp(raw_ts), expected)
+
+    # Invalid malformed string (not a time+offset) and UTC-overflow boundaries
+    # MUST fall back safely to now() rather than misparsing or raising OverflowError.
+    self.assertEqual(schema._normalize_rfc3339("2026-01-01-1234"), "2026-01-01-1234")
+    for fallback_raw in (
+        "2026-01-01-1234",
+        "0001-01-01T00:00:00.123456789+0530",
+        "9999-12-31T23:00:00-05:00",
+    ):
+      with self.subTest(fallback_raw=fallback_raw):
+        out = schema.iso_timestamp(fallback_raw)
+        self.assertNotEqual(out, "2026-01-01T12:34:00.000000Z")
+        self.assertRegex(out, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
+        self.assertNotIn(out[:4], ("0001", "9999"))
 
   def test_post_invocation_fallback_llm_response_pending_and_deterministic_id(self) -> None:
     env = self._hook_env("postinv_fallback")
@@ -2838,6 +2910,44 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(len(fb_rows1), 1)
     self.assertNotEqual(fb_rows1[0]["event_id"], fb0["event_id"])
     self.assertTrue(json.loads(fb_rows1[0]["attributes"]).get("transcript_pending"))
+
+    # Late PLANNER_RESPONSE arrives before Stop: verify fallback attributes
+    # match downstream dedup expectations alongside the later transcript row.
+    with open(tfile, "a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 2,
+              "source": "MODEL",
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "model": "gemini-2.5-pro",
+              "input_tokens": 500,
+              "output_tokens": 80,
+              "content": "Second answer.",
+          })
+          + "\n"
+      )
+    stop_rows = fire(
+        "Stop",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+    )
+    auth_llms = [r for r in stop_rows if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(auth_llms), 1)
+    auth = auth_llms[0]
+    auth_attrs = json.loads(auth["attributes"])
+    fb1_attrs = json.loads(fb_rows1[0]["attributes"])
+    self.assertEqual(auth["session_id"], fb_rows1[0]["session_id"])
+    self.assertEqual(auth["invocation_id"], fb_rows1[0]["invocation_id"])
+    self.assertNotEqual(auth["event_id"], fb_rows1[0]["event_id"])
+    self.assertEqual(fb1_attrs["source"], "hook")
+    self.assertTrue(fb1_attrs["transcript_pending"])
+    self.assertNotIn("step_type", fb1_attrs)
+    self.assertNotIn("usage_metadata", fb1_attrs)
+    self.assertEqual(auth_attrs["step_type"], "PLANNER_RESPONSE")
+    self.assertIn("usage_metadata", auth_attrs)
+    self.assertNotIn("transcript_pending", auth_attrs)
 
   def test_session_start_backlog_batch_and_nonzero_first_invocation_num(self) -> None:
     env = self._hook_env("backlog_nonzero")
@@ -3176,6 +3286,187 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertFalse(stale_json.exists())
     self.assertFalse(stale_lock.exists())
     self.assertTrue(fresh_json.exists())
+
+  def test_cleanup_stale_states_protects_active_and_locked_pairs(self) -> None:
+    import state as state_mod  # noqa: PLC0415
+
+    st_dir = self.root / "st_pair_safety"
+    state_mod.ensure_private_dir(st_dir)
+    now = time.time()
+    old_mtime = now - (8 * 86_400)
+
+    # 1. Active conversation: .lock > 7d old while sibling .json is fresh ->
+    #    MUST NOT unlink either .lock or .json.
+    active_lock = st_dir / "conv-aaaa00000000000000000001.lock"
+    active_json = st_dir / "conv-aaaa00000000000000000001.json"
+    active_lock.write_text("", encoding="utf-8")
+    active_json.write_text("{}", encoding="utf-8")
+    os.utime(active_lock, (old_mtime, old_mtime))
+
+    removed_active = state_mod.cleanup_stale_states(st_dir)
+    self.assertEqual(removed_active, 0)
+    self.assertTrue(active_lock.exists(), "Active .lock must not be unlinked")
+    self.assertTrue(active_json.exists(), "Fresh .json must not be unlinked")
+
+    # 2. locked_conversation_state refreshes stale .lock mtime on acquisition.
+    conv_refresh = "conv-refresh-lock-mtime"
+    prefix = state_mod._state_prefix(conv_refresh)
+    refresh_lock = st_dir / f"{prefix}.lock"
+    refresh_lock.write_text("", encoding="utf-8")
+    os.utime(refresh_lock, (old_mtime, old_mtime))
+    with state_mod.locked_conversation_state(st_dir, conv_refresh) as st:
+      st["invocation_num"] = 1
+    self.assertGreaterEqual(os.lstat(refresh_lock).st_mtime, now - 5.0)
+
+    # 3. Expired pair (both > 7d) with an active held flock -> MUST NOT unlink
+    #    either file while the lock is held.
+    held_lock = st_dir / "conv-bbbb00000000000000000002.lock"
+    held_json = st_dir / "conv-bbbb00000000000000000002.json"
+    held_lock.write_text("", encoding="utf-8")
+    held_json.write_text("{}", encoding="utf-8")
+    os.utime(held_lock, (old_mtime, old_mtime))
+    os.utime(held_json, (old_mtime, old_mtime))
+
+    if state_mod.fcntl is not None:
+      held_fd = os.open(held_lock, os.O_RDWR)
+      try:
+        state_mod.fcntl.flock(held_fd, state_mod.fcntl.LOCK_EX)
+        removed_held = state_mod.cleanup_stale_states(st_dir)
+        self.assertEqual(removed_held, 0)
+        self.assertTrue(held_lock.exists(), "Held expired .lock must survive")
+        self.assertTrue(held_json.exists(), "Held expired .json must survive")
+      finally:
+        state_mod.fcntl.flock(held_fd, state_mod.fcntl.LOCK_UN)
+        os.close(held_fd)
+
+    # 4. Once unlocked, truly expired pair IS removed cleanly (both files).
+    removed_expired = state_mod.cleanup_stale_states(st_dir)
+    self.assertEqual(removed_expired, 2)
+    self.assertFalse(held_lock.exists())
+    self.assertFalse(held_json.exists())
+    self.assertTrue(active_lock.exists())
+    self.assertTrue(active_json.exists())
+
+  def test_session_start_backlog_repros_abc_and_prefix_late_flush(self) -> None:
+    def _make_harness(tag: str, conv_id: str):
+      env = self._hook_env(tag)
+      tfile = self.root / f"{tag}.jsonl"
+      tfile.write_text("", encoding="utf-8")
+      base = {
+          "conversationId": conv_id,
+          "workspacePaths": [str(self.ws)],
+          "transcriptPath": str(tfile),
+      }
+
+      def append(step: dict) -> None:
+        with open(tfile, "a", encoding="utf-8") as fh:
+          fh.write(json.dumps(step) + "\n")
+
+      def fire(event: str, **fields: object) -> list[dict]:
+        out: list[dict] = []
+        hook_entrypoint.handle_hook(
+            event,
+            {**base, **fields},
+            env=env,
+            enqueue_fn=lambda _c, r: out.extend(r),
+        )
+        return out
+
+      return env, append, fire
+
+    # Repro A: preseed p1 -> unhooked a1 + backlog p2/a2 + live p3 ->
+    # SessionStart -> PreInvocation(0, p3) MUST mint inv-3 (never attach p3 to inv-1).
+    _, app_a, fire_a = _make_harness("repro_a", "conv-repro-a")
+    app_a({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "p1"})
+    ss1_a = fire_a("SessionStart")
+    p1_row = next(r for r in ss1_a if r["event_type"] == "USER_MESSAGE_RECEIVED")
+    self.assertEqual(p1_row["invocation_id"], "conv-repro-a:inv-1")
+
+    app_a({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "a1"})
+    app_a({"step_index": 2, "type": "USER_INPUT", "status": "DONE", "content": "p2"})
+    app_a({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "a2"})
+    app_a({"step_index": 4, "type": "USER_INPUT", "status": "DONE", "content": "p3"})
+    ss2_a = fire_a("SessionStart")
+    by_step_a = {
+        json.loads(r["attributes"])["step_index"]: r
+        for r in ss2_a
+        if r["event_type"] != "STATE_DELTA"
+    }
+    self.assertEqual(by_step_a[1]["invocation_id"], "conv-repro-a:inv-1")
+    self.assertEqual(by_step_a[2]["invocation_id"], "conv-repro-a:inv-2")
+    self.assertEqual(by_step_a[3]["invocation_id"], "conv-repro-a:inv-2")
+    self.assertEqual(by_step_a[4]["invocation_id"], "conv-repro-a:inv-3")
+    self.assertNotEqual(by_step_a[4]["trace_id"], p1_row["trace_id"])
+
+    pre_a = fire_a("PreInvocation", invocationNum=0, lastUserInput="p3")
+    self.assertEqual([r["event_type"] for r in pre_a], ["INVOCATION_STARTING"])
+    self.assertEqual(pre_a[0]["invocation_id"], "conv-repro-a:inv-3")
+    self.assertEqual(pre_a[0]["trace_id"], by_step_a[4]["trace_id"])
+    self.assertEqual(json.loads(pre_a[0]["attributes"])["invocation_num"], 3)
+
+    # Repro B: pure backlog turn (inv-2) followed by a later SessionStart with
+    # a late trailing RUN_COMMAND MUST attach to inv-2 (NOT stale inv-1).
+    _, app_b, fire_b = _make_harness("repro_b", "conv-repro-b")
+    app_b({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "t1"})
+    fire_b("SessionStart")
+    fire_b("PreInvocation", invocationNum=0, lastUserInput="t1")
+    fire_b("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    app_b({"step_index": 1, "type": "USER_INPUT", "status": "DONE", "content": "t2"})
+    app_b({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "t2 ans"})
+    ss_b1 = fire_b("SessionStart")
+    t2_user = next(r for r in ss_b1 if r["event_type"] == "USER_MESSAGE_RECEIVED")
+    self.assertEqual(t2_user["invocation_id"], "conv-repro-b:inv-2")
+
+    app_b({"step_index": 3, "type": "RUN_COMMAND", "status": "DONE", "exit_code": 0, "content": "late tool"})
+    ss_b2 = fire_b("SessionStart")
+    late_b = next(r for r in ss_b2 if r["event_type"] == "TOOL_COMPLETED")
+    self.assertEqual(late_b["invocation_id"], "conv-repro-b:inv-2")
+    self.assertEqual(late_b["trace_id"], t2_user["trace_id"])
+
+    # Repro C: crashed Turn 1 (turn_active=True, no Stop), then SessionStart(p2)
+    # -> PreInvocation(0, p2) MUST mint inv-2 for p2 and adopt it cleanly.
+    _, app_c, fire_c = _make_harness("repro_c", "conv-repro-c")
+    app_c({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "crash-p1"})
+    fire_c("SessionStart")
+    pre_c1 = fire_c("PreInvocation", invocationNum=0, lastUserInput="crash-p1")
+    t1_trace_c = pre_c1[0]["trace_id"]
+
+    app_c({"step_index": 1, "type": "USER_INPUT", "status": "DONE", "content": "recover-p2"})
+    ss_c2 = fire_c("SessionStart")
+    p2_user_c = next(r for r in ss_c2 if r["event_type"] == "USER_MESSAGE_RECEIVED")
+    self.assertEqual(p2_user_c["invocation_id"], "conv-repro-c:inv-2")
+    self.assertNotEqual(p2_user_c["trace_id"], t1_trace_c)
+
+    pre_c2 = fire_c("PreInvocation", invocationNum=0, lastUserInput="recover-p2")
+    self.assertEqual([r["event_type"] for r in pre_c2], ["INVOCATION_STARTING"])
+    self.assertEqual(pre_c2[0]["invocation_id"], "conv-repro-c:inv-2")
+    self.assertEqual(pre_c2[0]["trace_id"], p2_user_c["trace_id"])
+    self.assertEqual(pre_c2[0]["span_id"], p2_user_c["parent_span_id"])
+
+    # Step 2 prefix + late pending_hook_user_hashes flush: a non-USER_INPUT
+    # prefix step before a late-flushed Turn 1 USER_INPUT+PLANNER_RESPONSE MUST
+    # keep Turn 1's PLANNER_RESPONSE on inv-1 while minting inv-2 for live p2.
+    _, app_d, fire_d = _make_harness("repro_d", "conv-repro-d")
+    pre_d1 = fire_d("PreInvocation", invocationNum=0, lastUserInput="late-p1")
+    t1_start_d = next(r for r in pre_d1 if r["event_type"] == "INVOCATION_STARTING")
+    fire_d("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    app_d({"step_index": 0, "type": "CHECKPOINT", "status": "DONE", "content": "meta"})
+    app_d({"step_index": 1, "type": "USER_INPUT", "status": "DONE", "content": "late-p1"})
+    app_d({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "model": "gemini-2.5-pro", "content": "late-a1"})
+    app_d({"step_index": 3, "type": "USER_INPUT", "status": "DONE", "content": "live-p2"})
+    ss_d2 = fire_d("SessionStart")
+    by_step_d = {
+        json.loads(r["attributes"])["step_index"]: r
+        for r in ss_d2
+        if r["event_type"] != "STATE_DELTA"
+    }
+    self.assertNotIn(1, by_step_d)  # deduplicated against pending_hook_user_hashes
+    self.assertEqual(by_step_d[2]["invocation_id"], "conv-repro-d:inv-1")
+    self.assertEqual(by_step_d[2]["trace_id"], t1_start_d["trace_id"])
+    self.assertEqual(by_step_d[3]["invocation_id"], "conv-repro-d:inv-2")
+    self.assertNotEqual(by_step_d[3]["trace_id"], t1_start_d["trace_id"])
 
 
 if __name__ == "__main__":

@@ -173,11 +173,18 @@ AGENT_EVENTS_TABLE_SCHEMA: dict[str, Any] = {
 # in local state for a later row uses the same cap.
 MAX_FIELD_CHARS = 32_768
 _ERROR_MESSAGE_MAX_CHARS = 4096
+_ISO_DATE_OR_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}"
+    r"(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+    r"(?:[Zz]|[+-]\d{2}:?\d{2}(?::\d{2})?)?)?$"
+)
 _RFC3339_FRAC_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})\.(\d+)"
     r"([Zz]|[+-]\d{2}:?\d{2}(?::\d{2})?)?$"
 )
-_COMPACT_TZ_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+_COMPACT_TZ_RE = re.compile(
+    r"([Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-]\d{2})(\d{2})$"
+)
 
 
 def _normalize_rfc3339(raw: str) -> str:
@@ -187,32 +194,35 @@ def _normalize_rfc3339(raw: str) -> str:
     prefix, frac, tz = match.group(1), match.group(2), match.group(3) or ""
     if tz in ("Z", "z"):
       tz = "+00:00"
-    elif tz:
-      tz = _COMPACT_TZ_RE.sub(r"\1:\2", tz)
-    return f"{prefix}.{frac[:6].ljust(6, '0')}{tz}"
-  normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
-  return _COMPACT_TZ_RE.sub(r"\1:\2", normalized)
+    raw = f"{prefix}.{frac[:6].ljust(6, '0')}{tz}"
+  elif raw.endswith(("Z", "z")):
+    raw = raw[:-1] + "+00:00"
+  return _COMPACT_TZ_RE.sub(r"\1\2:\3", raw)
 
 
 def iso_timestamp(value: datetime | str | None = None) -> str:
   """Formats a UTC RFC3339 timestamp with microsecond precision and Z suffix."""
   if isinstance(value, str) and value.strip():
     raw = value.strip()
-    try:
-      normalized = _normalize_rfc3339(raw)
-      dt = datetime.fromisoformat(normalized)
-      if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-      else:
-        dt = dt.astimezone(timezone.utc)
-      return dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
-    except ValueError:
-      pass
+    if _ISO_DATE_OR_DATETIME_RE.match(raw):
+      try:
+        normalized = _normalize_rfc3339(raw)
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+          dt = dt.replace(tzinfo=timezone.utc)
+        else:
+          dt = dt.astimezone(timezone.utc)
+        return dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
+      except (ValueError, OverflowError):
+        pass
   dt = value if isinstance(value, datetime) else datetime.now(timezone.utc)
-  if dt.tzinfo is None:
-    dt = dt.replace(tzinfo=timezone.utc)
-  else:
-    dt = dt.astimezone(timezone.utc)
+  try:
+    if dt.tzinfo is None:
+      dt = dt.replace(tzinfo=timezone.utc)
+    else:
+      dt = dt.astimezone(timezone.utc)
+  except OverflowError:
+    dt = datetime.now(timezone.utc)
   return dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 

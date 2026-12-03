@@ -660,6 +660,45 @@ class TestConfigResolution(unittest.TestCase):
     )
     self.assertTrue(cfg.auto_create_table)
 
+  def test_fifo_workspace_config_is_rejected_without_blocking(self) -> None:
+    if not hasattr(os, "mkfifo"):
+      self.skipTest("mkfifo unavailable on this platform")
+    import threading  # noqa: PLC0415
+
+    ws = self.root / "work" / "fifo-ws"
+    (ws / ".agents").mkdir(parents=True)
+    fifo_path = ws / ".agents" / "bqaa.json"
+    os.mkfifo(fifo_path)
+
+    result: dict[str, object] = {}
+
+    def _run() -> None:
+      result["cfg"] = config.resolve_config(
+          workspace_paths=[str(ws)], env=self.base_env
+      )
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout=1.5)
+    if worker.is_alive():
+      # Unblock the hung open(O_RDONLY) so the test process can exit cleanly.
+      try:
+        fd = os.open(fifo_path, os.O_WRONLY | getattr(os, "O_NONBLOCK", 0))
+        os.close(fd)
+      except OSError:
+        pass
+      worker.join(timeout=1.0)
+      self.fail("resolve_config blocked on FIFO .agents/bqaa.json")
+
+    cfg = result["cfg"]
+    self.assertIsInstance(cfg, config.ResolvedConfig)
+    assert isinstance(cfg, config.ResolvedConfig)
+    self.assertFalse(cfg.enabled)
+    self.assertTrue(
+        any("Refusing non-regular config file: bqaa.json" in w for w in cfg.warnings),
+        f"Expected non-regular refusal warning, got: {cfg.warnings}",
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -252,6 +252,7 @@ def _open_nofollow_within(
 ) -> tuple[int | None, str | None]:
   """Opens `path` read-only, refusing symlink leaf and interior directories."""
   base_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+  leaf_flags = base_flags | getattr(os, "O_NONBLOCK", 0)
   nofollow = getattr(os, "O_NOFOLLOW", 0)
   odir = getattr(os, "O_DIRECTORY", 0)
 
@@ -317,7 +318,7 @@ def _open_nofollow_within(
               f"Unable to read config file {path.name}: {exc.strerror or exc}",
           )
       try:
-        fd = os.open(path.name, base_flags | nofollow, dir_fd=dir_fd)
+        fd = os.open(path.name, leaf_flags | nofollow, dir_fd=dir_fd)
         return fd, None
       except FileNotFoundError:
         return None, None
@@ -343,7 +344,7 @@ def _open_nofollow_within(
           pass
 
   try:
-    fd = os.open(path, base_flags | nofollow)
+    fd = os.open(path, leaf_flags | nofollow)
     return fd, None
   except FileNotFoundError:
     return None, None
@@ -366,7 +367,11 @@ def _read_json_dict(
     if fd is None:
       return None, open_warn
   else:
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
       fd = os.open(path, flags)
     except FileNotFoundError:
