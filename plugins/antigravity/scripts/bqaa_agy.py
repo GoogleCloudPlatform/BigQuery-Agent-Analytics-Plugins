@@ -124,6 +124,15 @@ def _global_config_path(explicit: str | None = None, env: Mapping[str, str] | No
 
 _PLUGIN_NAME = "bigquery-agent-analytics-antigravity"
 
+# Commands that move or write spool data. When auto-discovery finds more than one
+# host plugin data directory these refuse to guess and require an explicit
+# --plugin-data / PLUGIN_DATA, so they can never drain or write the wrong queue.
+_SPOOL_MUTATING_COMMANDS = frozenset({"flush", "drain", "import", "backfill"})
+
+# Upper bound on directory entries inspected per directory when ranking
+# candidates, so a huge spool cannot make every CLI call slow.
+_MTIME_SCAN_LIMIT = 512
+
 # How the CLI resolved the host plugin data directory for this run. Hooks always
 # receive PLUGIN_DATA from the host; the operator CLI is usually run from a plain
 # shell where it is unset, so without discovery `status`/`flush` would inspect a
@@ -131,38 +140,103 @@ _PLUGIN_NAME = "bigquery-agent-analytics-antigravity"
 _PLUGIN_DATA_INFO: dict[str, Any] = {"path": None, "source": "unset", "candidates": []}
 
 
+def _expand_user_path(raw: str, env: Mapping[str, str]) -> str:
+    """Expands `~` against env HOME/USERPROFILE (same rules as config.py)."""
+    config_mod = _import_sibling("config")
+    expand = getattr(config_mod, "_expand_path", None) if config_mod else None
+    if callable(expand):
+        return str(expand(raw, env))
+    return str(Path(raw).expanduser())
+
+
+def _lstat_dir_owned(path: Path, euid: int | None) -> os.stat_result | None:
+    """Returns lstat for a real (non-symlink) directory owned by euid, else None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return None
+    if euid is not None and getattr(st, "st_uid", euid) != euid:
+        return None
+    return st
+
+
+def _candidate_activity_mtime(path: Path) -> float:
+    """Most recent activity time for a host plugin data dir (bounded, no symlinks).
+
+    Writes land in nested directories (`spool/dest-<hash>/`,
+    `spool/dry-run/dest-<hash>/`, their `dead-letter/` dirs and `state/`), which
+    do not bump the mtime of `path` or `path/spool` on POSIX, so those levels and
+    their immediate files are inspected too.
+    """
+    newest = 0.0
+
+    def _note(p: Path) -> os.stat_result | None:
+        nonlocal newest
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            return None
+        newest = max(newest, st.st_mtime)
+        return st
+
+    def _scan_files(d: Path) -> list[Path]:
+        subdirs: list[Path] = []
+        try:
+            with os.scandir(d) as it:
+                for i, entry in enumerate(it):
+                    if i >= _MTIME_SCAN_LIMIT:
+                        break
+                    st = _note(Path(entry.path))
+                    if st is not None and stat.S_ISDIR(st.st_mode):
+                        subdirs.append(Path(entry.path))
+        except OSError:
+            pass
+        return subdirs
+
+    _note(path)
+    spool_root = path / "spool"
+    if _note(spool_root) is not None:
+        dest_dirs = [d for d in _scan_files(spool_root) if d.name.startswith("dest-")]
+        dry_root = spool_root / "dry-run"
+        if _note(dry_root) is not None:
+            dest_dirs += [d for d in _scan_files(dry_root) if d.name.startswith("dest-")]
+        for dest in dest_dirs:
+            for sub in _scan_files(dest):  # pending envelopes, status file, dead-letter/
+                _scan_files(sub)
+    if _note(path / "state") is not None:
+        _scan_files(path / "state")
+    return newest
+
+
 def _discover_plugin_data_dirs(env: Mapping[str, str] | None = None) -> list[Path]:
-    """Returns existing host plugin data dirs for this plugin, newest first.
+    """Returns host plugin data dirs for this plugin, most recently active first.
 
     Hosts place per-plugin data at `~/.gemini/<app-data-dir>/plugin_data/<plugin>`.
-    Only one directory level under `~/.gemini` is scanned.
+    Only one directory level under `~/.gemini` is scanned. Every traversed
+    component must be a real directory (not a symlink) owned by the current user,
+    matching the symlink rules used for spool and state directories.
     """
     active_env = env if env is not None else os.environ
-    home = Path(active_env.get("HOME") or str(Path.home()))
+    home = Path(_expand_user_path("~", active_env))
     gemini_dir = home / ".gemini"
+    getuid = getattr(os, "geteuid", None)
+    euid = int(getuid()) if getuid is not None else None
     found: list[Path] = []
     try:
-        children = list(gemini_dir.iterdir())
+        children = sorted(gemini_dir.iterdir(), key=lambda p: p.name)
     except OSError:
         return []
     for child in children:
-        candidate = child / "plugin_data" / _PLUGIN_NAME
-        try:
-            if child.is_dir() and candidate.is_dir():
-                found.append(candidate)
-        except OSError:
-            continue
-
-    def _mtime(path: Path) -> float:
-        newest = 0.0
-        for sub in (path, path / "spool", path / "state"):
-            try:
-                newest = max(newest, sub.stat().st_mtime)
-            except OSError:
-                pass
-        return newest
-
-    found.sort(key=_mtime, reverse=True)
+        plugin_data = child / "plugin_data"
+        candidate = plugin_data / _PLUGIN_NAME
+        if all(_lstat_dir_owned(p, euid) is not None for p in (child, plugin_data, candidate)):
+            found.append(candidate)
+    # Most recent activity first; ties broken deterministically by path.
+    found.sort(key=lambda p: (-_candidate_activity_mtime(p), str(p)))
     return found
 
 
@@ -170,17 +244,25 @@ def _apply_plugin_data_dir(explicit: str | None, env: Any = None) -> dict[str, A
     """Sets PLUGIN_DATA for this process so CLI commands see the hook spool.
 
     Precedence: --plugin-data flag > existing PLUGIN_DATA env > auto-discovered
-    host directory (newest if several) > unset (temp-dir fallback in config.py).
+    host directory > unset (temp-dir fallback in config.py).
     Setting BQAA_DISABLE_PLUGIN_DATA_DISCOVERY=1 skips auto-discovery.
+
+    When several host directories are discovered, the most recently active one
+    is applied for read-only commands and `source` is "discovered_ambiguous";
+    `main()` refuses spool-mutating commands in that case.
     """
     active_env = env if env is not None else os.environ
     info: dict[str, Any] = {"path": None, "source": "unset", "candidates": []}
-    if explicit:
-        path = str(Path(explicit).expanduser())
+    if explicit is not None:
+        stripped = explicit.strip()
+        if not stripped:
+            raise ValueError("--plugin-data must not be empty")
+        path = _expand_user_path(stripped, active_env)
         active_env["PLUGIN_DATA"] = path
         info.update(path=path, source="flag")
     elif (active_env.get("PLUGIN_DATA") or "").strip():
-        info.update(path=active_env["PLUGIN_DATA"].strip(), source="env")
+        path = _expand_user_path(active_env["PLUGIN_DATA"].strip(), active_env)
+        info.update(path=path, source="env")
     elif _truthy(active_env.get("BQAA_DISABLE_PLUGIN_DATA_DISCOVERY")):
         info["source"] = "discovery_disabled"
     else:
@@ -188,10 +270,23 @@ def _apply_plugin_data_dir(explicit: str | None, env: Any = None) -> dict[str, A
         info["candidates"] = [str(c) for c in candidates]
         if candidates:
             active_env["PLUGIN_DATA"] = str(candidates[0])
-            info.update(path=str(candidates[0]), source="discovered")
+            info.update(
+                path=str(candidates[0]),
+                source="discovered" if len(candidates) == 1 else "discovered_ambiguous",
+            )
     _PLUGIN_DATA_INFO.clear()
     _PLUGIN_DATA_INFO.update(info)
     return info
+
+
+def _ambiguous_plugin_data_error(command: str, candidates: Sequence[str]) -> str:
+    listed = "\n".join(f"  - {c}" for c in candidates)
+    return (
+        f"`{command}` found {len(candidates)} host plugin data directories and will not "
+        "guess which spool to use:\n"
+        f"{listed}\n"
+        "Pass --plugin-data <dir> or set PLUGIN_DATA to choose one."
+    )
 
 
 def _load_global_config(config_path: Path) -> dict[str, Any]:
@@ -896,16 +991,20 @@ def _cmd_status(args: argparse.Namespace) -> int:
     if len(_PLUGIN_DATA_INFO.get("candidates") or []) > 1:
         payload["plugin_data"]["candidates"] = list(_PLUGIN_DATA_INFO["candidates"])
         warnings.append(
-            "Multiple host plugin data directories found; using the most recently "
-            "updated. Pass --plugin-data or set PLUGIN_DATA to choose explicitly."
+            "Multiple host plugin data directories found; showing the most recently "
+            "active one. flush/drain/import/backfill will refuse to run until you "
+            "pass --plugin-data or set PLUGIN_DATA."
         )
+    plugin_data_display = _sanitize_terminal_text(
+        str(payload["plugin_data"]["path"] or "(unset; temp-dir fallback)")
+    )
     lines = [
         f"Status for workspace: {workspace}",
         f"  enabled       : {payload['enabled']} (dry_run={payload['dry_run']})",
         f"  agy_project   : {payload['agy_project']}",
         f"  destination   : {payload['gcp_project']}.{payload['dataset']}.{payload['table']} ({payload['location']})",
         f"  privacy_mode  : {payload['privacy_mode']}",
-        f"  plugin data   : {payload['plugin_data']['path'] or '(unset; temp-dir fallback)'} [{payload['plugin_data']['source']}]",
+        f"  plugin data   : {plugin_data_display} [{payload['plugin_data']['source']}]",
         "  token source  : "
         + (
             "access_token_command (" + " ".join(token_cmd) + ")"
@@ -1486,6 +1585,23 @@ def _cmd_drain(args: argparse.Namespace) -> int:
     cfg_path = _global_config_path(args.config)
     cfg = _resolve_config(workspace, config_path=cfg_path)
     dest = Path(args.dest_dir).expanduser() if args.dest_dir else _spool.destination_dir(cfg)
+    # Same guard as `flush`: dry-run envelopes are inspection copies and must
+    # never be uploaded (or removed) by a foreground drain.
+    if bool(getattr(cfg, "dry_run", False)) or dest.parent.name == _spool.DRY_RUN_DIRNAME:
+        stats = _spool.spool_stats(cfg)
+        payload = {
+            "action": "drain",
+            "dry_run": True,
+            "dest_dir": str(dest),
+            "message": "dry_run is enabled or dest_dir is a dry-run spool; skipped network drain",
+            "spool": stats,
+        }
+        _emit(
+            payload,
+            as_json=bool(args.json),
+            text_lines=[f"dry_run: skipped drain of {_sanitize_terminal_text(str(dest))}"],
+        )
+        return 0
     res = _drainer.drain_destination(
         dest,
         cfg,
@@ -1641,8 +1757,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    had_plugin_data = "PLUGIN_DATA" in os.environ
+    saved_plugin_data = os.environ.get("PLUGIN_DATA")
     try:
-        _apply_plugin_data_dir(getattr(args, "plugin_data", None))
+        info = _apply_plugin_data_dir(getattr(args, "plugin_data", None))
+        if info["source"] == "discovered_ambiguous" and _requires_unambiguous_spool(args):
+            raise ValueError(_ambiguous_plugin_data_error(args.command, info["candidates"]))
         return int(args.func(args))
     except (ValueError, FileNotFoundError, OSError) as exc:
         if bool(getattr(args, "json", False)):
@@ -1650,6 +1770,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(f"error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        # Do not leak the resolved PLUGIN_DATA into in-process callers.
+        if had_plugin_data:
+            os.environ["PLUGIN_DATA"] = saved_plugin_data or ""
+        else:
+            os.environ.pop("PLUGIN_DATA", None)
+
+
+def _requires_unambiguous_spool(args: argparse.Namespace) -> bool:
+    command = getattr(args, "command", "")
+    if command not in _SPOOL_MUTATING_COMMANDS:
+        return False
+    # `import --dry-run` parses and redacts only; it never touches the spool.
+    if command == "import" and bool(getattr(args, "dry_run", False)):
+        return False
+    return True
 
 
 if __name__ == "__main__":
