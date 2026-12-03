@@ -22,8 +22,11 @@ their sources, their tests, and the built copies the marketplace serves.
 | `bigquery-agent-analytics-tracing` | Claude Code hook traces. Hook scripts (bash) call a vendored copy of the SDK's Python tracing package, which spools each event and writes it to BigQuery. | [`plugins/claude_code`](plugins/claude_code/): [README](plugins/claude_code/README.md) |
 | `bigquery-agent-analytics-antigravity` | Antigravity plugin (IDE, CLI, and Hub). Zero-dependency Python 3.9+ native hooks paired with incremental `transcript_full.jsonl` tailing, per-project routing, linear-time secret redaction, and a `0700` spool + detached BigQuery REST drainer. | [`plugins/antigravity`](plugins/antigravity/): [README](plugins/antigravity/README.md), [Testing](plugins/antigravity/TESTING.md) |
 
-Run one tracer per table. The two plugins write the same events, so with both
-on, every event is written twice.
+For Claude Code, run only one tracer per table: `bigquery-agent-analytics-mod`
+and `bigquery-agent-analytics-tracing` write the same Claude Code events, so
+with both on, every Claude Code event is written twice.
+`bigquery-agent-analytics-antigravity` traces Antigravity sessions separately
+and can share the same `agent_events` table alongside one Claude Code plugin.
 
 ## Install
 

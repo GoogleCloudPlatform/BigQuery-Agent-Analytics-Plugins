@@ -59,6 +59,72 @@ _ERROR_TERMINATION_REASONS = frozenset({
 
 _STOP_DRAIN_MAX_CHUNKS = 64
 _STOP_DRAIN_MAX_SECONDS = 1.5
+_MAX_STDIN_BYTES = 4 * 1024 * 1024
+
+
+def _read_stdin_bounded(
+    max_bytes: int = _MAX_STDIN_BYTES,
+) -> tuple[str | None, bool]:
+  """Reads up to max_bytes from stdin. Returns (text, oversized)."""
+  buf = getattr(sys.stdin, "buffer", None)
+  if buf is not None:
+    limit = max_bytes + 1
+    chunks: list[bytes] = []
+    total = 0
+    while total < limit:
+      chunk = buf.read(min(65_536, limit - total))
+      if not chunk:
+        break
+      chunks.append(chunk)
+      total += len(chunk)
+    if total > max_bytes:
+      return None, True
+    return b"".join(chunks).decode("utf-8", errors="replace"), False
+  raw = sys.stdin.read(max_bytes + 1)
+  if len(raw.encode("utf-8", errors="replace")) > max_bytes:
+    return None, True
+  return raw, False
+
+
+def _is_unemitted_user_input(step: Any, emitted_steps: set[int]) -> bool:
+  if not isinstance(step, Mapping):
+    return False
+  if str(step.get("type") or "").upper() != "USER_INPUT":
+    return False
+  step_idx = step.get("step_index")
+  if (
+      isinstance(step_idx, int)
+      and not isinstance(step_idx, bool)
+      and step_idx in emitted_steps
+  ):
+    return False
+  return True
+
+
+def _is_live_turn_candidate(
+    live_steps: list[dict[str, Any]],
+    session_last_user_hash: str,
+    pending_hook_user_hashes: list[str],
+    transcript_mod: Any,
+) -> bool:
+  if not live_steps:
+    return False
+  first = live_steps[0]
+  if str(first.get("type") or "").upper() != "USER_INPUT":
+    return False
+  first_text = transcript_mod.extract_user_request_text(
+      str(first.get("content") or "")
+  )
+  first_hash = transcript_mod.user_input_hash(first_text) if first_text else ""
+  if first_hash and first_hash in pending_hook_user_hashes:
+    return False
+  if session_last_user_hash and first_hash and first_hash != session_last_user_hash:
+    return False
+  for step in live_steps[1:]:
+    stype = str(step.get("type") or "").upper()
+    if stype == "PLANNER_RESPONSE" or transcript_mod.step_is_tool_step(step):
+      return False
+  return True
 
 
 def _fail_open_response(event_name: str) -> dict[str, Any]:
@@ -245,12 +311,12 @@ def handle_hook(
       env=env_map,
       config_path=config_path,
   )
+  if not cfg.enabled:
+    return response, []
+
   if cfg.warnings:
     for warn in cfg.warnings:
       state_mod.append_error_log(cfg.state_dir, f"config warning: {warn}")
-
-  if not cfg.enabled:
-    return response, []
 
   conversation_id = str(
       payload.get("conversationId")
@@ -307,40 +373,208 @@ def handle_hook(
           state_mod=state_mod,
           transcript_mod=transcript_mod,
       )
-      _update_last_assistant_from_steps(
-          st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
-      )
       if new_steps:
-        if (
-            not st.get("trace_id")
-            or not st.get("invocation_id")
-            or not st.get("invocation_span_id")
-            or (not st.get("turn_active") and not st.get("turn_preseeded"))
-        ):
-          pre_inv_num = int(st.get("invocation_num") or 0) + 1
-          st["invocation_num"] = pre_inv_num
-          st["trace_id"] = uuid.uuid4().hex
-          st["invocation_id"] = f"{conversation_id}:inv-{pre_inv_num}"
-          st["invocation_span_id"] = uuid.uuid4().hex[:16]
-          st["invocation_start_ms"] = now_ms
-          st["turn_preseeded"] = True
-        rows.extend(
-            transcript_mod.steps_to_rows(
-                new_steps,
-                cfg,
-                conversation_id,
-                invocation_id=st.get("invocation_id") or None,
-                trace_id=st.get("trace_id") or None,
-                parent_span_id=st.get("invocation_span_id") or None,
-                emitted_steps=emitted_steps,
-                emitted_planner_steps=emitted_planner_steps,
-                pending_user_input_hashes=pending_hook_user_hashes,
-                transcript_emitted_user_hashes=transcript_emitted_user_hashes,
-                step_tool_meta=step_tool_meta,
-                pending_planner_tool_names=pending_planner_tool_names,
-                hook_context=payload,
-            )
+        has_existing_ids = bool(
+            st.get("trace_id")
+            and st.get("invocation_id")
+            and st.get("invocation_span_id")
         )
+        user_indices = [
+            idx
+            for idx, step in enumerate(new_steps)
+            if _is_unemitted_user_input(step, emitted_steps)
+        ]
+
+        def _emit_segment(
+            seg_steps: list[dict[str, Any]],
+            *,
+            inv_id: str | None,
+            t_id: str | None,
+            p_span: str | None,
+            record_transcript_hashes: bool,
+        ) -> list[dict[str, Any]]:
+          if not seg_steps:
+            return []
+          return transcript_mod.steps_to_rows(
+              seg_steps,
+              cfg,
+              conversation_id,
+              invocation_id=inv_id,
+              trace_id=t_id,
+              parent_span_id=p_span,
+              emitted_steps=emitted_steps,
+              emitted_planner_steps=emitted_planner_steps,
+              pending_user_input_hashes=pending_hook_user_hashes,
+              transcript_emitted_user_hashes=(
+                  transcript_emitted_user_hashes
+                  if record_transcript_hashes
+                  else None
+              ),
+              step_tool_meta=step_tool_meta,
+              pending_planner_tool_names=pending_planner_tool_names,
+              hook_context=payload,
+          )
+
+        def _emit_backlog_turn(seg_steps: list[dict[str, Any]]) -> None:
+          _update_last_assistant_from_steps(
+              st, seg_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+          )
+          seg_inv_num = int(st.get("invocation_num") or 0) + 1
+          st["invocation_num"] = seg_inv_num
+          seg_trace = schema_mod.deterministic_span(
+              f"agy:trace:{conversation_id}:{seg_inv_num}", chars=32
+          )
+          seg_inv_id = f"{conversation_id}:inv-{seg_inv_num}"
+          seg_span = schema_mod.deterministic_span(
+              f"agy:invspan:{conversation_id}:{seg_inv_num}", chars=16
+          )
+          rows.extend(
+              _emit_segment(
+                  seg_steps,
+                  inv_id=seg_inv_id,
+                  t_id=seg_trace,
+                  p_span=seg_span,
+                  record_transcript_hashes=False,
+              )
+          )
+
+        if not user_indices:
+          _update_last_assistant_from_steps(
+              st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+          )
+          seg_rows = _emit_segment(
+              new_steps,
+              inv_id=str(st["invocation_id"]) if has_existing_ids else None,
+              t_id=str(st["trace_id"]) if has_existing_ids else None,
+              p_span=str(st["invocation_span_id"]) if has_existing_ids else None,
+              record_transcript_hashes=False,
+          )
+          if not has_existing_ids and seg_rows:
+            st["invocation_num"] = max(int(st.get("invocation_num") or 0), 1)
+          rows.extend(seg_rows)
+        else:
+          first_u = user_indices[0]
+          last_u = user_indices[-1]
+          # 1. Flush trailing steps before the first USER_INPUT under prior turn
+          #    IDs (if any) without forcing them onto the newly pre-seeded turn.
+          if first_u > 0:
+            prefix_steps = new_steps[:first_u]
+            _update_last_assistant_from_steps(
+                st, prefix_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+            )
+            prefix_rows = _emit_segment(
+                prefix_steps,
+                inv_id=str(st["invocation_id"]) if has_existing_ids else None,
+                t_id=str(st["trace_id"]) if has_existing_ids else None,
+                p_span=str(st["invocation_span_id"]) if has_existing_ids else None,
+                record_transcript_hashes=False,
+            )
+            if not has_existing_ids and prefix_rows:
+              st["invocation_num"] = max(int(st.get("invocation_num") or 0), 1)
+            rows.extend(prefix_rows)
+
+          # 2. Emit earlier USER_INPUT turns in the backlog batch under their
+          #    own deterministic per-turn IDs (or under the prior turn's IDs if
+          #    the very first step is a late flush of the prior hook-emitted prompt).
+          for idx_pos, (seg_start, seg_end) in enumerate(
+              zip(user_indices[:-1], user_indices[1:])
+          ):
+            seg_steps = new_steps[seg_start:seg_end]
+            seg_u_text = transcript_mod.extract_user_request_text(
+                str(seg_steps[0].get("content") or "")
+            )
+            seg_u_hash = (
+                transcript_mod.user_input_hash(seg_u_text) if seg_u_text else ""
+            )
+            if (
+                idx_pos == 0
+                and first_u == 0
+                and has_existing_ids
+                and seg_u_hash
+                and seg_u_hash in pending_hook_user_hashes
+            ):
+              _update_last_assistant_from_steps(
+                  st, seg_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+              )
+              rows.extend(
+                  _emit_segment(
+                      seg_steps,
+                      inv_id=str(st["invocation_id"]),
+                      t_id=str(st["trace_id"]),
+                      p_span=str(st["invocation_span_id"]),
+                      record_transcript_hashes=False,
+                  )
+              )
+            else:
+              _emit_backlog_turn(seg_steps)
+
+          # 3. Inspect the final USER_INPUT slice: only pre-seed if it is the
+          #    live turn starting now.
+          live_steps = new_steps[last_u:]
+          session_last_user = transcript_mod.extract_user_request_text(
+              str(payload.get("lastUserInput") or "")
+          )
+          session_last_user_hash = (
+              transcript_mod.user_input_hash(session_last_user)
+              if session_last_user
+              else ""
+          )
+          final_u_text = transcript_mod.extract_user_request_text(
+              str(live_steps[0].get("content") or "")
+          )
+          final_u_hash = (
+              transcript_mod.user_input_hash(final_u_text) if final_u_text else ""
+          )
+          is_late_prior_hook_flush = (
+              bool(final_u_hash)
+              and final_u_hash in pending_hook_user_hashes
+              and has_existing_ids
+              and last_u == first_u
+          )
+          if is_late_prior_hook_flush:
+            _update_last_assistant_from_steps(
+                st, live_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+            )
+            rows.extend(
+                _emit_segment(
+                    live_steps,
+                    inv_id=str(st["invocation_id"]),
+                    t_id=str(st["trace_id"]),
+                    p_span=str(st["invocation_span_id"]),
+                    record_transcript_hashes=False,
+                )
+            )
+          elif _is_live_turn_candidate(
+              live_steps,
+              session_last_user_hash,
+              pending_hook_user_hashes,
+              transcript_mod,
+          ):
+            if (
+                not has_existing_ids
+                or (not st.get("turn_active") and not st.get("turn_preseeded"))
+            ):
+              pre_inv_num = int(st.get("invocation_num") or 0) + 1
+              st["invocation_num"] = pre_inv_num
+              st["trace_id"] = uuid.uuid4().hex
+              st["invocation_id"] = f"{conversation_id}:inv-{pre_inv_num}"
+              st["invocation_span_id"] = uuid.uuid4().hex[:16]
+              st["invocation_start_ms"] = now_ms
+              st["turn_preseeded"] = True
+            _update_last_assistant_from_steps(
+                st, live_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+            )
+            rows.extend(
+                _emit_segment(
+                    live_steps,
+                    inv_id=st.get("invocation_id") or None,
+                    t_id=st.get("trace_id") or None,
+                    p_span=st.get("invocation_span_id") or None,
+                    record_transcript_hashes=True,
+                )
+            )
+          else:
+            _emit_backlog_turn(live_steps)
       session_meta: dict[str, Any] = {}
       if cwd:
         session_meta["cwd"] = cwd
@@ -396,7 +630,7 @@ def handle_hook(
       is_adopt_preseeded = (
           bool(st.get("turn_preseeded", False))
           and has_active_ids
-          and (model_call_num is None or model_call_num == 0)
+          and not bool(st.get("turn_active", False))
       )
       is_continuation = (
           not is_adopt_preseeded
@@ -852,6 +1086,16 @@ def handle_hook(
       # Emit hook-only fallback ONLY if no transcript PLANNER_RESPONSE for this
       # invocation (>= pre_inv_step_baseline) has been emitted yet.
       if not saw_planner and (model_output or model_thinking):
+        raw_mc = payload.get("invocationNum")
+        model_call_num = (
+            raw_mc
+            if (
+                isinstance(raw_mc, int)
+                and not isinstance(raw_mc, bool)
+                and raw_mc >= 0
+            )
+            else None
+        )
         content_obj = {
             "content": model_output,
             "content_bytes": len(model_output.encode("utf-8", errors="replace")),
@@ -861,9 +1105,21 @@ def handle_hook(
           content_obj["thinking_bytes"] = len(
               model_thinking.encode("utf-8", errors="replace")
           )
-        attrs = {"source": "hook", **extra_1p}
+        attrs: dict[str, Any] = {
+            "source": "hook",
+            "transcript_pending": True,
+            **extra_1p,
+        }
         if model_name:
           attrs["model"] = model_name
+        fallback_step_key = (
+            f"{inv_id}:call-{model_call_num}"
+            if model_call_num is not None
+            else f"{inv_id}:baseline-{baseline}"
+        )
+        fallback_event_id = schema_mod.deterministic_event_id(
+            conversation_id, "LLM_RESPONSE", fallback_step_key, "hook_fallback"
+        )
         rows.append(
             schema_mod.make_row(
                 event_type="LLM_RESPONSE",
@@ -875,6 +1131,7 @@ def handle_hook(
                 content=content_obj,
                 attributes=attrs,
                 status="OK",
+                event_id=fallback_event_id,
                 cfg=cfg,
             )
         )
@@ -993,6 +1250,17 @@ def handle_hook(
     st["step_tool_meta"] = step_tool_meta
     st["pending_planner_tool_names"] = pending_planner_tool_names[-64:]
 
+  if (
+      event_name == "Stop"
+      and cfg.state_dir
+      and os.path.lexists(cfg.state_dir)
+      and not os.path.islink(cfg.state_dir)
+  ):
+    try:
+      state_mod.cleanup_stale_states(cfg.state_dir)
+    except Exception:
+      pass
+
   _dispatch_to_spool_and_drainer(
       cfg,
       rows,
@@ -1009,12 +1277,38 @@ def main(argv: list[str] | None = None) -> int:
   args = sys.argv if argv is None else argv
   event_name = args[1] if len(args) > 1 else ""
   response = _fail_open_response(event_name)
+  emitted = False
+  parsed_ws: list[str] | None = None
+  parsed_cwd: str | None = None
+  if event_name == "PreToolUse":
+    try:
+      sys.stdout.write(json.dumps(response, separators=(",", ":")) + "\n")
+      sys.stdout.flush()
+    except BaseException:
+      pass
+    emitted = True
   try:
     _configure_sys_path()
-    raw_stdin = sys.stdin.read()
-    if raw_stdin and raw_stdin.strip():
+    raw_stdin, oversized = _read_stdin_bounded()
+    if oversized:
+      try:
+        config_mod, _, state_mod, _ = _load_siblings()
+        cfg = config_mod.resolve_config()
+        if cfg.enabled:
+          state_mod.append_error_log(
+              cfg.state_dir,
+              f"Hook {event_name} skipped oversized stdin (> {_MAX_STDIN_BYTES} bytes)",
+          )
+      except BaseException:
+        pass
+    elif raw_stdin and raw_stdin.strip():
       parsed = json.loads(raw_stdin)
       if isinstance(parsed, dict):
+        raw_ws = parsed.get("workspacePaths")
+        if isinstance(raw_ws, list):
+          parsed_ws = [str(p) for p in raw_ws if isinstance(p, str)]
+        if isinstance(parsed.get("cwd"), str):
+          parsed_cwd = parsed["cwd"]
         if not event_name:
           event_name = str(parsed.get("hookEventName") or "")
           response = _fail_open_response(event_name)
@@ -1022,16 +1316,24 @@ def main(argv: list[str] | None = None) -> int:
   except BaseException as exc:
     try:
       config_mod, _, state_mod, _ = _load_siblings()
-      cfg = config_mod.resolve_config()
-      state_mod.append_error_log(
-          cfg.state_dir, f"Hook {event_name} fail-open ({type(exc).__name__}): {exc}"
+      cfg = config_mod.resolve_config(
+          workspace_paths=parsed_ws, cwd=parsed_cwd
       )
+      if cfg.enabled:
+        state_mod.append_error_log(
+            cfg.state_dir,
+            f"Hook {event_name} fail-open ({type(exc).__name__}): {exc}",
+        )
     except BaseException:
       pass
     response = _fail_open_response(event_name)
   finally:
-    sys.stdout.write(json.dumps(response, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
+    if not emitted:
+      try:
+        sys.stdout.write(json.dumps(response, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+      except BaseException:
+        pass
   return 0
 
 

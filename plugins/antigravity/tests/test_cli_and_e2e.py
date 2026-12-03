@@ -340,27 +340,27 @@ class CliAndE2ETests(unittest.TestCase):
             json.dumps({
                 "step_index": 0,
                 "type": "USER_INPUT",
-                "timestamp": "2026-12-01T08:00:01.000000Z",
+                "created_at": "2026-12-01T08:00:01.000000Z",
                 "content": "List failing tests",
             }),
             json.dumps({
                 "step_index": 1,
                 "type": "PLANNER_RESPONSE",
-                "timestamp": "2026-12-01T08:00:02.000000Z",
+                "created_at": "2026-12-01T08:00:02.000000Z",
                 "model": "gemini-2.5-pro",
                 "input_tokens": 1200,
                 "cache_read_tokens": 800,
                 "output_tokens": 150,
-                "response": "I will run the unit test suite.",
+                "content": "I will run the unit test suite.",
             }),
             json.dumps({
                 "step_index": 2,
                 "type": "RUN_COMMAND",
-                "timestamp": "2026-12-01T08:00:03.000000Z",
+                "created_at": "2026-12-01T08:00:03.000000Z",
                 "command": "pytest",
                 "exit_code": 2,
                 "status": "ERROR",
-                "output": "1 failed",
+                "content": "1 failed",
             }),
         ]
         transcript_file.write_text("\n".join(transcript_lines) + "\n", encoding="utf-8")
@@ -423,6 +423,27 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(bf_payload["drain"]["rows_sent"], len(dry_ids))
         self.assertEqual(len(self.server.inserted_rows), len(dry_ids))
         self.assertEqual([r["event_id"] for r in self.server.inserted_rows], dry_ids)
+        self.assertEqual(
+            [r["timestamp"] for r in self.server.inserted_rows],
+            [
+                "2026-12-01T08:00:01.000000Z",
+                "2026-12-01T08:00:02.000000Z",
+                "2026-12-01T08:00:03.000000Z",
+            ],
+        )
+        rows_by_type = {r["event_type"]: r for r in self.server.inserted_rows}
+        self.assertEqual(
+            json.loads(rows_by_type["USER_MESSAGE_RECEIVED"]["content"])["text_summary"],
+            "List failing tests",
+        )
+        self.assertEqual(
+            json.loads(rows_by_type["LLM_RESPONSE"]["content"])["content"],
+            "I will run the unit test suite.",
+        )
+        self.assertEqual(
+            json.loads(rows_by_type["TOOL_COMPLETED"]["content"])["result"],
+            "1 failed",
+        )
 
         # 4. Standalone flush when spooled without --flush
         r_imp_spool = self._run_cli([
@@ -730,9 +751,35 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertEqual(red_cmd[9:], ["--password", "[REDACTED]"])
 
     def test_zero_pycache_written_inside_plugin_dir(self) -> None:
-        self._run_cli(["status", "--json", "--config", str(self.config_path)])
-        caches = [p for p in _PLUGIN_ROOT.rglob("__pycache__")]
-        self.assertEqual(caches, [], f"Unexpected __pycache__ dirs found: {caches}")
+        # Execute the CLI from an isolated copy of the plugin stripped of any
+        # pre-existing __pycache__ / *.pyc so a developer checkout with stale
+        # bytecode never causes false failures, and omit PYTHONDONTWRITEBYTECODE
+        # to verify the script's own sys.dont_write_bytecode = True guard.
+        isolated_plugin = self.root / "isolated_plugin_cli"
+        shutil.copytree(
+            _PLUGIN_ROOT,
+            isolated_plugin,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        isolated_cli = isolated_plugin / "scripts" / "bqaa_agy.py"
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root / "tmp"),
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+        }
+        (self.root / "tmp").mkdir(exist_ok=True)
+        proc = subprocess.run(
+            [sys.executable, str(isolated_cli), "status", "--json", "--config", str(self.config_path)],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(self.workspace),
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        caches = list(isolated_plugin.rglob("__pycache__")) + list(isolated_plugin.rglob("*.pyc"))
+        self.assertEqual(caches, [], f"Unexpected bytecode artifacts found: {caches}")
 
 
 if __name__ == "__main__":

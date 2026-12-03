@@ -28,6 +28,7 @@ import hashlib
 import importlib
 import json
 import math
+import re
 from typing import Any, Mapping
 import uuid
 
@@ -172,6 +173,25 @@ AGENT_EVENTS_TABLE_SCHEMA: dict[str, Any] = {
 # in local state for a later row uses the same cap.
 MAX_FIELD_CHARS = 32_768
 _ERROR_MESSAGE_MAX_CHARS = 4096
+_RFC3339_FRAC_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})\.(\d+)"
+    r"([Zz]|[+-]\d{2}:?\d{2}(?::\d{2})?)?$"
+)
+_COMPACT_TZ_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+
+
+def _normalize_rfc3339(raw: str) -> str:
+  """Normalizes RFC3339 fractional seconds and offsets for Python 3.9/3.10."""
+  match = _RFC3339_FRAC_RE.match(raw)
+  if match is not None:
+    prefix, frac, tz = match.group(1), match.group(2), match.group(3) or ""
+    if tz in ("Z", "z"):
+      tz = "+00:00"
+    elif tz:
+      tz = _COMPACT_TZ_RE.sub(r"\1:\2", tz)
+    return f"{prefix}.{frac[:6].ljust(6, '0')}{tz}"
+  normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+  return _COMPACT_TZ_RE.sub(r"\1:\2", normalized)
 
 
 def iso_timestamp(value: datetime | str | None = None) -> str:
@@ -179,7 +199,7 @@ def iso_timestamp(value: datetime | str | None = None) -> str:
   if isinstance(value, str) and value.strip():
     raw = value.strip()
     try:
-      normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+      normalized = _normalize_rfc3339(raw)
       dt = datetime.fromisoformat(normalized)
       if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)

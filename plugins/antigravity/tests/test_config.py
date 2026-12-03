@@ -24,6 +24,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -536,6 +537,128 @@ class TestConfigResolution(unittest.TestCase):
         workspace_paths=[str(ws)], env=env, config_path=str(cfg_path)
     )
     self.assertEqual(cfg.access_token_command, ["env-helper", "--json"])
+
+  def test_symlink_workspace_config_parent_dir_is_rejected(self) -> None:
+    if not hasattr(os, "symlink"):
+      self.skipTest("symlinks unavailable")
+    outside_dir = self.root / "outside_agents"
+    outside_dir.mkdir(parents=True)
+    (outside_dir / "bqaa.json").write_text(
+        json.dumps({"enabled": True, "agy_project": "from-symlink-dir"}),
+        encoding="utf-8",
+    )
+
+    for idx, rel_dir in enumerate((".agents", "_agents")):
+      with self.subTest(parent_dir=rel_dir):
+        ws = self.root / "work" / f"symdir-{idx}"
+        ws.mkdir(parents=True)
+        os.symlink(outside_dir, ws / rel_dir)
+        cfg = config.resolve_config(
+            workspace_paths=[str(ws)], env=self.base_env
+        )
+        self.assertFalse(cfg.enabled)
+        self.assertNotEqual(cfg.agy_project, "from-symlink-dir")
+        self.assertTrue(
+            any(
+                f"Refusing symlink config directory: {rel_dir}" in w
+                for w in cfg.warnings
+            ),
+            f"Expected symlink config directory warning in {cfg.warnings}",
+        )
+
+    # Direct _read_json_dict(..., reject_symlink=True) without workspace_root
+    # also refuses a symlink parent directory.
+    ws_direct = self.root / "work" / "symdir-direct"
+    ws_direct.mkdir(parents=True)
+    os.symlink(outside_dir, ws_direct / ".agents")
+    data, warn = config._read_json_dict(
+        ws_direct / ".agents" / "bqaa.json", reject_symlink=True
+    )
+    self.assertIsNone(data)
+    self.assertIsNotNone(warn)
+    self.assertIn("Refusing symlink config directory: .agents", warn or "")
+
+    # A symlinked workspace root itself (like macOS /var -> /private/var) with
+    # a real non-symlink .agents/bqaa.json inside MUST remain accepted.
+    real_ws = self.root / "work" / "real-ws-root"
+    (real_ws / ".agents").mkdir(parents=True)
+    (real_ws / ".agents" / "bqaa.json").write_text(
+        json.dumps({"agy_project": "through-symlink-ws-root"}),
+        encoding="utf-8",
+    )
+    link_ws = self.root / "work" / "link-ws-root"
+    os.symlink(real_ws, link_ws)
+    cfg_link_ws = config.resolve_config(
+        workspace_paths=[str(link_ws)], env=self.base_env
+    )
+    self.assertEqual(cfg_link_ws.agy_project, "through-symlink-ws-root")
+    self.assertEqual(cfg_link_ws.warnings, [])
+
+  def test_config_read_and_save_never_double_close_fd(self) -> None:
+    # Invalid UTF-8 triggers UnicodeDecodeError inside `with os.fdopen(fd)`
+    # after fdopen has taken ownership; os.close(fd) must NOT be called again.
+    bad_utf8 = self.root / "bad_utf8_bqaa.json"
+    bad_utf8.write_bytes(b"\xff\xfe\xfd")
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def _spy_close(fd: int) -> None:
+      closed_fds.append(fd)
+      real_close(fd)
+
+    with mock.patch.object(config.os, "close", side_effect=_spy_close):
+      data, warn = config._read_json_dict(bad_utf8, reject_symlink=False)
+    self.assertIsNone(data)
+    self.assertIsNotNone(warn)
+    self.assertEqual(closed_fds, [], f"Double-closed fd(s): {closed_fds}")
+
+    # Failure inside save_global_config after fdopen took ownership must NOT
+    # double-close the fd and must unlink the temporary file.
+    save_target = self.root / "save_err" / "bqaa.json"
+    closed_save_fds: list[int] = []
+
+    def _spy_close_save(fd: int) -> None:
+      closed_save_fds.append(fd)
+      real_close(fd)
+
+    with (
+        mock.patch.object(config.os, "close", side_effect=_spy_close_save),
+        mock.patch.object(
+            config.os, "fsync", side_effect=OSError("simulated fsync error")
+        ),
+    ):
+      with self.assertRaises(OSError):
+        config.save_global_config(
+            {"defaults": {"gcp_project": "p1"}},
+            config_path=save_target,
+            env=self.base_env,
+        )
+    self.assertEqual(
+        closed_save_fds, [], f"Double-closed fd(s) on save: {closed_save_fds}"
+    )
+    self.assertEqual(list(save_target.parent.glob("*.tmp")), [])
+
+  def test_workspace_auto_create_table_override_preserved(self) -> None:
+    ws = self.root / "work" / "auto-create-ws"
+    (ws / ".agents").mkdir(parents=True)
+    (ws / ".agents" / "bqaa.json").write_text(
+        json.dumps({"auto_create_table": True}),
+        encoding="utf-8",
+    )
+    cfg_path = config.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "corp-proj",
+                "auto_create_table": False,
+            }
+        },
+        env=self.base_env,
+    )
+    cfg = config.resolve_config(
+        workspace_paths=[str(ws)], env=self.base_env, config_path=str(cfg_path)
+    )
+    self.assertTrue(cfg.auto_create_table)
 
 
 if __name__ == "__main__":

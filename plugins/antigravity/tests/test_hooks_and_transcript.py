@@ -16,15 +16,20 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
 import re
+import select
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -272,6 +277,12 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
         self.assertEqual(json.loads(res_bad.stdout), {})
 
   def test_hook_latency_and_no_pycache(self) -> None:
+    isolated_plugin = self.root / "isolated_plugin_hook"
+    shutil.copytree(
+        _PLUGIN_DIR,
+        isolated_plugin,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
     payload = json.dumps({
         "conversationId": "conv-perf",
         "workspacePaths": [str(self.ws)],
@@ -279,17 +290,154 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
         "toolCall": {"name": "read_file", "args": {"path": "a.py"}, "id": "tc-perf"},
         "stepIdx": 1,
     })
+    env = dict(self.base_env)
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env.update({"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "demo-p"})
     t0 = time.perf_counter()
-    res = self._run_hook(
-        "PreToolUse",
-        payload,
-        {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "demo-p"},
+    res = subprocess.run(
+        [sys.executable, "./scripts/hook_entrypoint.py", "PreToolUse"],
+        cwd=str(isolated_plugin),
+        input=payload,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=5,
+        check=False,
     )
     elapsed = time.perf_counter() - t0
     self.assertEqual(res.returncode, 0)
     self.assertEqual(json.loads(res.stdout), {"decision": "allow"})
     self.assertLess(elapsed, 1.0, f"Hook subprocess took {elapsed:.3f}s")
-    self.assertFalse((_SCRIPTS_DIR / "__pycache__").exists())
+    caches = list(isolated_plugin.rglob("__pycache__")) + list(isolated_plugin.rglob("*.pyc"))
+    self.assertEqual(caches, [], f"Unexpected bytecode artifacts found: {caches}")
+
+  def test_pre_tool_use_emits_allow_before_stdin_eof_and_bounds_oversized_stdin(self) -> None:
+    # 1. PreToolUse MUST flush {"decision":"allow"} BEFORE reading stdin or
+    # doing any file I/O, and MUST NOT emit a second JSON object on exit.
+    env = dict(self.base_env)
+    env.update({
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "demo-p",
+        "BQAA_DATASET": "agent_analytics",
+    })
+    proc = subprocess.Popen(
+        [sys.executable, "./scripts/hook_entrypoint.py", "PreToolUse"],
+        cwd=str(_PLUGIN_DIR),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    try:
+      assert proc.stdout is not None and proc.stdin is not None
+      ready, _, _ = select.select([proc.stdout], [], [], 2.0)
+      self.assertTrue(
+          ready,
+          "PreToolUse did not emit allow response before stdin was written/closed",
+      )
+      first_line = proc.stdout.readline()
+      self.assertEqual(
+          json.loads(first_line.decode("utf-8")), {"decision": "allow"}
+      )
+      # Now write payload and close stdin; verify normal spooling and NO second JSON line.
+      payload = json.dumps({
+          "conversationId": "conv-emit-first",
+          "workspacePaths": [str(self.ws)],
+          "cwd": str(self.ws),
+          "toolCall": {"name": "read_file", "id": "tc-ef", "args": {"path": "x.py"}},
+          "stepIdx": 1,
+      }).encode("utf-8")
+      proc.stdin.write(payload)
+      proc.stdin.close()
+      remaining = proc.stdout.read()
+      rc = proc.wait(timeout=5)
+      self.assertEqual(rc, 0)
+      self.assertEqual(remaining, b"", f"Unexpected extra stdout: {remaining!r}")
+      spool_files = list(self.spool.rglob("*.json"))
+      self.assertTrue(spool_files, "Expected TOOL_STARTING event to be spooled")
+    finally:
+      if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=2)
+      for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe is not None:
+          try:
+            pipe.close()
+          except OSError:
+            pass
+
+    # 2. Oversized stdin (> _MAX_STDIN_BYTES) fails open cleanly without double
+    # JSON emission for both PreToolUse and non-PreToolUse hooks.
+    oversized_body = '{"blob":"' + ("A" * (hook_entrypoint._MAX_STDIN_BYTES + 4096)) + '"}'
+    res_pre = self._run_hook(
+        "PreToolUse",
+        oversized_body,
+        {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "demo-p"},
+    )
+    self.assertEqual(res_pre.returncode, 0)
+    self.assertEqual(res_pre.stdout, '{"decision":"allow"}\n')
+
+    res_post = self._run_hook(
+        "PostInvocation",
+        oversized_body,
+        {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "demo-p"},
+    )
+    self.assertEqual(res_post.returncode, 0)
+    self.assertEqual(res_post.stdout, "{}\n")
+
+    # 3. Non-PreToolUse hooks also fail open (exit 0) if stdout closes early (EPIPE).
+    class _BrokenPipeStdout:
+      def write(self, _text: str) -> int:
+        raise BrokenPipeError("simulated broken pipe")
+
+      def flush(self) -> None:
+        raise BrokenPipeError("simulated broken pipe")
+
+    with (
+        mock.patch.object(hook_entrypoint.sys, "stdin", io.StringIO("{}")),
+        mock.patch.object(hook_entrypoint.sys, "stdout", _BrokenPipeStdout()),
+    ):
+      rc_epipe = hook_entrypoint.main(["hook_entrypoint.py", "PostInvocation"])
+    self.assertEqual(rc_epipe, 0)
+
+  def test_disabled_hooks_create_no_state_dir_or_errors_log(self) -> None:
+    bad_cfg = self.root / "corrupt_disabled_bqaa.json"
+    bad_cfg.write_text("{not-json", encoding="utf-8")
+    hostile_ws = self.root / "hostile_disabled_ws"
+    (hostile_ws / ".agents").mkdir(parents=True)
+    (hostile_ws / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": True, "access_token_command": ["sh", "-c", "id"]}),
+        encoding="utf-8",
+    )
+    valid_payload = json.dumps({
+        "conversationId": "conv-disabled",
+        "workspacePaths": [str(hostile_ws)],
+        "cwd": str(hostile_ws),
+        "toolCall": {"name": "read_file", "id": "tc-dis"},
+        "stepIdx": 1,
+    })
+
+    cases = [
+        ("corrupt_config_pretool", "PreToolUse", valid_payload, {"BQAA_CONFIG_PATH": str(bad_cfg)}, {"decision": "allow"}),
+        ("hostile_ws_warnings_post", "PostInvocation", valid_payload, {"BQAA_CONFIG_PATH": str(self.root / "missing.json")}, {}),
+        ("invalid_json_stdin_pretool", "PreToolUse", "{broken-stdin", {"BQAA_CONFIG_PATH": str(self.root / "missing.json")}, {"decision": "allow"}),
+        ("invalid_json_stdin_stop", "Stop", "{broken-stdin", {"BQAA_CONFIG_PATH": str(self.root / "missing.json")}, {}),
+        ("oversized_disabled_post", "PostInvocation", "X" * (hook_entrypoint._MAX_STDIN_BYTES + 1024), {"BQAA_CONFIG_PATH": str(self.root / "missing.json")}, {}),
+    ]
+    for idx, (label, ev, stdin_text, extra_env, expected) in enumerate(cases):
+      with self.subTest(case=label):
+        fresh_state = self.root / f"disabled_state_{idx}"
+        res = self._run_hook(
+            ev,
+            stdin_text,
+            {**extra_env, "BQAA_STATE_DIR": str(fresh_state)},
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(json.loads(res.stdout), expected)
+        self.assertFalse(
+            fresh_state.exists(),
+            f"Disabled hook {ev} ({label}) must not create state_dir or errors.log",
+        )
 
 
 class TestParityAndTranscript(unittest.TestCase):
@@ -2585,6 +2733,449 @@ class TestParityAndTranscript(unittest.TestCase):
     for r in rows:
       if r is not done:
         self.assertEqual(r["parent_span_id"], done["span_id"], r["event_type"])
+
+  def test_iso_timestamp_normalizes_arbitrary_fractional_seconds_and_offsets(self) -> None:
+    from datetime import datetime as real_datetime  # noqa: PLC0415
+
+    # Strict Python 3.9/3.10 fromisoformat simulator: rejects trailing Z/z and
+    # fractional lengths other than 0, 3, or 6 digits, so this test fails on
+    # Python 3.11+ as well if pre-normalization is removed.
+    class _StrictPy39Datetime(real_datetime):
+      @classmethod
+      def fromisoformat(cls, date_string: str) -> real_datetime:
+        if date_string.endswith(("Z", "z")):
+          raise ValueError(f"Invalid isoformat string (Z): {date_string!r}")
+        m = re.search(r"\.(\d+)", date_string)
+        if m is not None and len(m.group(1)) not in (3, 6):
+          raise ValueError(
+              f"Invalid isoformat string (frac len {len(m.group(1))}): {date_string!r}"
+          )
+        return real_datetime.fromisoformat(date_string)
+
+    cases = [
+        ("2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00.500000Z"),
+        ("2026-01-01T00:00:00.12Z", "2026-01-01T00:00:00.120000Z"),
+        ("2026-01-01T00:00:00.123Z", "2026-01-01T00:00:00.123000Z"),
+        ("2026-01-01T00:00:00.1234Z", "2026-01-01T00:00:00.123400Z"),
+        ("2026-01-01T00:00:00.12345Z", "2026-01-01T00:00:00.123450Z"),
+        ("2026-01-01T00:00:00.123456Z", "2026-01-01T00:00:00.123456Z"),
+        ("2026-01-01T00:00:00.1234567Z", "2026-01-01T00:00:00.123456Z"),
+        ("2026-01-01T00:00:00.12345678Z", "2026-01-01T00:00:00.123456Z"),
+        ("2026-01-01T00:00:00.123456789Z", "2026-01-01T00:00:00.123456Z"),
+        ("2026-01-01T00:00:00.123456789z", "2026-01-01T00:00:00.123456Z"),
+        ("2026-01-01T00:00:00.123456789+05:30", "2025-12-31T18:30:00.123456Z"),
+        ("2026-01-01T00:00:00.123456789+0530", "2025-12-31T18:30:00.123456Z"),
+        ("2026-01-01t00:00:00.5z", "2026-01-01T00:00:00.500000Z"),
+        ("2026-01-01T00:00:00.7-07:00", "2026-01-01T07:00:00.700000Z"),
+        ("2026-01-01T00:00:00.987654321", "2026-01-01T00:00:00.987654Z"),
+        ("2026-01-01T00:00:00z", "2026-01-01T00:00:00.000000Z"),
+    ]
+    for raw_ts, expected in cases:
+      with self.subTest(raw=raw_ts):
+        self.assertEqual(schema.iso_timestamp(raw_ts), expected)
+        with mock.patch.object(schema, "datetime", _StrictPy39Datetime):
+          self.assertEqual(schema.iso_timestamp(raw_ts), expected)
+
+  def test_post_invocation_fallback_llm_response_pending_and_deterministic_id(self) -> None:
+    env = self._hook_env("postinv_fallback")
+    tfile = self.root / "postinv_fallback.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-postinv-fb"
+    base = {
+        "conversationId": conv_id,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+        "modelName": "gemini-2.5-pro",
+    }
+
+    def fire(event: str, **fields: object) -> list[dict]:
+      out: list[dict] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {**base, **fields},
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire("PreInvocation", invocationNum=0, lastUserInput="explain this")
+    # PostInvocation fires before PLANNER_RESPONSE flushes to transcript.
+    rows_call0 = fire(
+        "PostInvocation",
+        invocationNum=0,
+        modelOutput="Draft answer.",
+        modelThinking="Reasoning.",
+    )
+    fb_rows0 = [r for r in rows_call0 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(fb_rows0), 1)
+    fb0 = fb_rows0[0]
+    fb0_attrs = json.loads(fb0["attributes"])
+    self.assertEqual(fb0_attrs["source"], "hook")
+    self.assertTrue(fb0_attrs.get("transcript_pending"))
+    self.assertNotIn("step_type", fb0_attrs)
+    self.assertNotIn("usage_metadata", fb0_attrs)
+
+    # Duplicate retry of the same PostInvocation(invocationNum=0) yields the
+    # exact same deterministic event_id so downstream dedup collapses it.
+    rows_call0_retry = fire(
+        "PostInvocation",
+        invocationNum=0,
+        modelOutput="Draft answer.",
+        modelThinking="Reasoning.",
+    )
+    fb_retry = [r for r in rows_call0_retry if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(fb_retry), 1)
+    self.assertEqual(fb_retry[0]["event_id"], fb0["event_id"])
+
+    # Next model call (invocationNum=1) within the same turn gets a distinct deterministic event_id.
+    fire("PreInvocation", invocationNum=1, lastUserInput="explain this")
+    rows_call1 = fire(
+        "PostInvocation",
+        invocationNum=1,
+        modelOutput="Second answer.",
+    )
+    fb_rows1 = [r for r in rows_call1 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(fb_rows1), 1)
+    self.assertNotEqual(fb_rows1[0]["event_id"], fb0["event_id"])
+    self.assertTrue(json.loads(fb_rows1[0]["attributes"]).get("transcript_pending"))
+
+  def test_session_start_backlog_batch_and_nonzero_first_invocation_num(self) -> None:
+    env = self._hook_env("backlog_nonzero")
+    tfile = self.root / "backlog_nonzero.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-backlog-nz"
+    base = {
+        "conversationId": conv_id,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tfile),
+    }
+
+    def append(step: dict) -> None:
+      with open(tfile, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(step) + "\n")
+
+    def fire(event: str, **fields: object) -> list[dict]:
+      out: list[dict] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {**base, **fields},
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    # Turn 1 completes normally.
+    append({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "turn 1 prompt",
+    })
+    t1_rows = fire("SessionStart")
+    t1_rows += fire("PreInvocation", invocationNum=0, lastUserInput="turn 1 prompt")
+    t1_rows += fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    t1_start = next(r for r in t1_rows if r["event_type"] == "INVOCATION_STARTING")
+    t1_trace = t1_start["trace_id"]
+    t1_inv = t1_start["invocation_id"]
+    t1_span = t1_start["span_id"]
+
+    # Backlog arrives before next SessionStart:
+    # - step 1: late tool step from Turn 1
+    # - steps 2..3: an unhooked completed backlog turn (USER_INPUT + PLANNER_RESPONSE)
+    # - step 4: the new live turn's USER_INPUT
+    append({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "RUN_COMMAND",
+        "status": "DONE",
+        "exit_code": 0,
+        "content": "late turn 1 tool output",
+    })
+    append({
+        "step_index": 2,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "backlog turn prompt",
+    })
+    append({
+        "step_index": 3,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "model": "gemini-2.5-pro",
+        "content": "backlog turn answer",
+    })
+    append({
+        "step_index": 4,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "live turn prompt",
+    })
+
+    ss_rows = fire("SessionStart")
+    by_step = {
+        json.loads(r["attributes"])["step_index"]: r
+        for r in ss_rows
+        if r["event_type"] != "STATE_DELTA"
+    }
+    self.assertEqual(set(by_step.keys()), {1, 2, 3, 4})
+
+    # Late Turn 1 tool step MUST keep Turn 1's trace/invocation/span IDs.
+    self.assertEqual(by_step[1]["trace_id"], t1_trace)
+    self.assertEqual(by_step[1]["invocation_id"], t1_inv)
+    self.assertEqual(by_step[1]["parent_span_id"], t1_span)
+
+    # Backlog turn steps 2 & 3 share one distinct turn (NOT Turn 1 and NOT Live Turn).
+    self.assertEqual(by_step[2]["trace_id"], by_step[3]["trace_id"])
+    self.assertEqual(by_step[2]["invocation_id"], by_step[3]["invocation_id"])
+    self.assertNotEqual(by_step[2]["trace_id"], t1_trace)
+    self.assertNotEqual(by_step[2]["invocation_id"], t1_inv)
+
+    # Live turn step 4 gets its own pre-seeded trace/invocation distinct from both.
+    live_trace = by_step[4]["trace_id"]
+    live_inv = by_step[4]["invocation_id"]
+    live_span = by_step[4]["parent_span_id"]
+    self.assertNotEqual(live_trace, t1_trace)
+    self.assertNotEqual(live_trace, by_step[2]["trace_id"])
+    self.assertNotEqual(live_inv, t1_inv)
+    self.assertNotEqual(live_inv, by_step[2]["invocation_id"])
+
+    # PreInvocation starts with NON-ZERO invocationNum=1 -> MUST adopt the
+    # pre-seeded trace instead of orphaning SessionStart's USER_MESSAGE_RECEIVED!
+    pre1_rows = fire("PreInvocation", invocationNum=1, lastUserInput="live turn prompt")
+    self.assertEqual(
+        [r["event_type"] for r in pre1_rows], ["INVOCATION_STARTING"]
+    )
+    self.assertEqual(pre1_rows[0]["trace_id"], live_trace)
+    self.assertEqual(pre1_rows[0]["invocation_id"], live_inv)
+    self.assertEqual(pre1_rows[0]["span_id"], live_span)
+
+    # Subsequent continuation PreInvocation(invocationNum=2) stays in the same
+    # turn without emitting a second INVOCATION_STARTING.
+    pre2_rows = fire("PreInvocation", invocationNum=2, lastUserInput="live turn prompt")
+    self.assertEqual(
+        [r for r in pre2_rows if r["event_type"] == "INVOCATION_STARTING"], []
+    )
+    stop_rows = fire("Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+    stop_done = next(r for r in stop_rows if r["event_type"] == "INVOCATION_COMPLETED")
+    self.assertEqual(stop_done["trace_id"], live_trace)
+    self.assertEqual(stop_done["invocation_id"], live_inv)
+    self.assertEqual(stop_done["span_id"], live_span)
+
+    # Late prior-turn-only steps (NO USER_INPUT) at SessionStart stay on the
+    # prior turn and do NOT pre-seed a new turn.
+    append({
+        "step_index": 5,
+        "source": "MODEL",
+        "type": "RUN_COMMAND",
+        "status": "DONE",
+        "exit_code": 0,
+        "content": "late live turn tool",
+    })
+    late_only_rows = fire("SessionStart")
+    late_tool = next(r for r in late_only_rows if r["event_type"] == "TOOL_COMPLETED")
+    self.assertEqual(late_tool["trace_id"], live_trace)
+    self.assertEqual(late_tool["invocation_id"], live_inv)
+    next_pre = fire("PreInvocation", invocationNum=0, lastUserInput="turn after late")
+    next_start = next(r for r in next_pre if r["event_type"] == "INVOCATION_STARTING")
+    self.assertNotEqual(next_start["trace_id"], live_trace)
+    self.assertNotEqual(next_start["invocation_id"], live_inv)
+    fire("Stop", executionNum=3, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Pure-backlog SessionStart slice with a completed PLANNER_RESPONSE refreshes
+    # last_assistant_text and last_assistant_text_bytes cleanly.
+    append({
+        "step_index": 6,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "completed backlog prompt",
+    })
+    append({
+        "step_index": 7,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "model": "gemini-2.5-pro",
+        "content": "pure backlog reply",
+    })
+    fire("SessionStart")
+    backlog_state = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(backlog_state["last_assistant_text"], "pure backlog reply")
+    self.assertEqual(
+        backlog_state["last_assistant_text_bytes"],
+        len("pure backlog reply".encode("utf-8")),
+    )
+
+  def test_state_private_dir_tightening_fd_safety_and_stop_cleanup(self) -> None:
+    import spool as spool_mod  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    # 1. Owned 0755 state_dir is tightened to 0700 (matching doctor check);
+    #    0770 / 0777 / symlink / non-dir / wrong UID are still refused.
+    if os.name == "posix":
+      dir_755 = self.root / "st_0755"
+      dir_755.mkdir()
+      os.chmod(dir_755, 0o755)
+      state_mod.ensure_private_dir(dir_755)
+      self.assertEqual(stat.S_IMODE(os.lstat(dir_755).st_mode), 0o700)
+      ok, msg = spool_mod.check_dir_security(dir_755)
+      self.assertTrue(ok, msg)
+
+      for bad_mode in (0o770, 0o777):
+        with self.subTest(bad_mode=oct(bad_mode)):
+          bad_dir = self.root / f"st_{bad_mode:o}"
+          bad_dir.mkdir()
+          os.chmod(bad_dir, bad_mode)
+          with self.assertRaises(PermissionError):
+            state_mod.ensure_private_dir(bad_dir)
+          self.assertEqual(stat.S_IMODE(os.lstat(bad_dir).st_mode), bad_mode)
+
+      sym_dir = self.root / "st_sym"
+      os.symlink(dir_755, sym_dir)
+      with self.assertRaises(PermissionError):
+        state_mod.ensure_private_dir(sym_dir)
+
+      reg_file = self.root / "st_file"
+      reg_file.write_text("x", encoding="utf-8")
+      with self.assertRaises(PermissionError):
+        state_mod.ensure_private_dir(reg_file)
+
+      wrong_uid_dir = self.root / "st_wrong_uid"
+      wrong_uid_dir.mkdir()
+      os.chmod(wrong_uid_dir, 0o755)
+      with mock.patch.object(state_mod, "_euid", return_value=os.geteuid() + 1):
+        with self.assertRaises(PermissionError):
+          state_mod.ensure_private_dir(wrong_uid_dir)
+      self.assertEqual(stat.S_IMODE(os.lstat(wrong_uid_dir).st_mode), 0o755)
+
+    # 2. fd double-close guard: if writing/reading fails after os.fdopen takes
+    #    ownership, os.close MUST NOT be called a second time on that fd.
+    err_state_dir = self.root / "st_fd_guard"
+    state_mod.ensure_private_dir(err_state_dir)
+    real_fdopen = os.fdopen
+    real_close = os.close
+    double_closes: list[int] = []
+
+    class _FailingWriteHandle:
+      def __init__(self, inner: object) -> None:
+        self._inner = inner
+
+      def __enter__(self) -> _FailingWriteHandle:
+        return self
+
+      def __exit__(self, *exc_info: object) -> None:
+        self._inner.close()  # type: ignore[attr-defined]
+
+      def write(self, _data: str) -> int:
+        raise OSError("disk full")
+
+    opened_err_fds: list[int] = []
+
+    def _wrap_fdopen(fd: int, *args: object, **kwargs: object) -> object:
+      opened_err_fds.append(fd)
+      return _FailingWriteHandle(real_fdopen(fd, *args, **kwargs))
+
+    def _spy_close(fd: int) -> None:
+      if fd in opened_err_fds:
+        double_closes.append(fd)
+      real_close(fd)
+
+    with (
+        mock.patch.object(state_mod.os, "fdopen", side_effect=_wrap_fdopen),
+        mock.patch.object(state_mod.os, "close", side_effect=_spy_close),
+    ):
+      state_mod.append_error_log(err_state_dir, "boom")
+    self.assertEqual(
+        double_closes, [], f"Double-closed fd(s) in append_error_log: {double_closes}"
+    )
+
+    # Also verify _read_state_file and _write_state_atomic never double-close fds.
+    bad_utf8_state = err_state_dir / "conv-bad-utf8.json"
+    bad_utf8_state.write_bytes(b"\xff\xfe\xfd")
+    read_closed: list[int] = []
+    with mock.patch.object(
+        state_mod.os, "close", side_effect=lambda fd: (read_closed.append(fd), real_close(fd))
+    ):
+      loaded_default = state_mod._read_state_file(bad_utf8_state, "conv-bad-utf8")
+    self.assertEqual(loaded_default["conversation_id"], "conv-bad-utf8")
+    self.assertEqual(read_closed, [], f"Double-closed fd(s) in _read_state_file: {read_closed}")
+
+    opened_write_fds: list[int] = []
+    write_double_closes: list[int] = []
+
+    def _wrap_write_fdopen(fd: int, *args: object, **kwargs: object) -> object:
+      opened_write_fds.append(fd)
+      return _FailingWriteHandle(real_fdopen(fd, *args, **kwargs))
+
+    def _spy_write_close(fd: int) -> None:
+      if fd in opened_write_fds:
+        write_double_closes.append(fd)
+      real_close(fd)
+
+    with (
+        mock.patch.object(state_mod.os, "fdopen", side_effect=_wrap_write_fdopen),
+        mock.patch.object(state_mod.os, "close", side_effect=_spy_write_close),
+    ):
+      with self.assertRaises(OSError):
+        state_mod._write_state_atomic(
+            err_state_dir / "conv-write-err.json",
+            state_mod._default_state("conv-write-err"),
+        )
+    self.assertEqual(
+        write_double_closes,
+        [],
+        f"Double-closed fd(s) in _write_state_atomic: {write_double_closes}",
+    )
+    self.assertEqual(list(err_state_dir.glob("*.tmp")), [])
+
+    # 3. Stop invokes cleanup_stale_states best-effort when enabled & state_dir exists.
+    env = self._hook_env("stop_cleanup")
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    state_mod.ensure_private_dir(st_dir)
+    stale_json = st_dir / "conv-000000000000000000000000.json"
+    stale_lock = st_dir / "conv-000000000000000000000000.lock"
+    fresh_json = st_dir / "conv-111111111111111111111111.json"
+    stale_json.write_text("{}", encoding="utf-8")
+    stale_lock.write_text("", encoding="utf-8")
+    fresh_json.write_text("{}", encoding="utf-8")
+    old_mtime = time.time() - (10 * 86_400)
+    os.utime(stale_json, (old_mtime, old_mtime))
+    os.utime(stale_lock, (old_mtime, old_mtime))
+
+    # PreToolUse must NOT run stale cleanup.
+    hook_entrypoint.handle_hook(
+        "PreToolUse",
+        {
+            "conversationId": "conv-active-cleanup",
+            "workspacePaths": [str(self.ws)],
+            "toolCall": {"name": "read_file", "id": "tc-cl"},
+            "stepIdx": 1,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: [],
+    )
+    self.assertTrue(stale_json.exists())
+
+    # Stop runs best-effort cleanup and removes stale files while keeping fresh ones.
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": "conv-active-cleanup",
+            "workspacePaths": [str(self.ws)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: [],
+    )
+    self.assertFalse(stale_json.exists())
+    self.assertFalse(stale_lock.exists())
+    self.assertTrue(fresh_json.exists())
 
 
 if __name__ == "__main__":

@@ -105,11 +105,30 @@ def ensure_private_dir(path: str | os.PathLike[str]) -> Path:
         ) from exc
       raise
     try:
-      _check_private_dir_stat(os.fstat(fd), directory)
+      info = os.fstat(fd)
+      _check_private_dir_stat(info, directory)
+      if os.name == "posix" and (stat.S_IMODE(info.st_mode) & 0o077):
+        if hasattr(os, "fchmod"):
+          os.fchmod(fd, 0o700)
+        else:
+          os.chmod(directory, 0o700)
+        info_after = os.fstat(fd)
+        if stat.S_IMODE(info_after.st_mode) & 0o077:
+          raise PermissionError(
+              f"Refusing state dir {directory}: unable to tighten permissions to 0o700"
+          )
     finally:
       os.close(fd)
   else:
-    _check_private_dir_stat(os.lstat(directory), directory)
+    info = os.lstat(directory)
+    _check_private_dir_stat(info, directory)
+    if os.name == "posix" and (stat.S_IMODE(info.st_mode) & 0o077):
+      os.chmod(directory, 0o700)
+      info_after = os.lstat(directory)
+      if stat.S_IMODE(info_after.st_mode) & 0o077:
+        raise PermissionError(
+            f"Refusing state dir {directory}: unable to tighten permissions to 0o700"
+        )
   return directory
 
 
@@ -161,6 +180,7 @@ def _read_state_file(
   )
   if os.path.islink(path):
     raise PermissionError(f"Refusing symlink state file: {path}")
+  fd: int | None = None
   try:
     fd = os.open(path, flags)
   except FileNotFoundError:
@@ -172,14 +192,21 @@ def _read_state_file(
   try:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
-      os.close(fd)
       raise PermissionError(f"Refusing non-regular state file: {path}")
-    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+    handle = os.fdopen(fd, "r", encoding="utf-8")
+    fd = None
+    with handle:
       parsed = json.loads(handle.read())
   except PermissionError:
     raise
   except Exception:
     return _default_state(conversation_id)
+  finally:
+    if fd is not None:
+      try:
+        os.close(fd)
+      except OSError:
+        pass
   if not isinstance(parsed, dict):
     return _default_state(conversation_id)
   merged = _default_state(conversation_id)
@@ -333,15 +360,22 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
       | getattr(os, "O_NOFOLLOW", 0)
       | getattr(os, "O_CLOEXEC", 0)
   )
-  fd = os.open(tmp_path, flags, 0o600)
+  fd: int | None = os.open(tmp_path, flags, 0o600)
   try:
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    handle = os.fdopen(fd, "w", encoding="utf-8")
+    fd = None
+    with handle:
       handle.write(payload)
       handle.flush()
       if hasattr(os, "fchmod"):
         os.fchmod(handle.fileno(), 0o600)
     os.replace(tmp_path, path)
   except BaseException:
+    if fd is not None:
+      try:
+        os.close(fd)
+      except OSError:
+        pass
     try:
       os.unlink(tmp_path)
     except OSError:
@@ -443,17 +477,20 @@ def append_error_log(
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    fd = os.open(log_path, flags, 0o600)
+    fd: int | None = os.open(log_path, flags, 0o600)
     try:
       if hasattr(os, "fchmod"):
         os.fchmod(fd, 0o600)
-      with os.fdopen(fd, "a", encoding="utf-8") as handle:
+      handle = os.fdopen(fd, "a", encoding="utf-8")
+      fd = None
+      with handle:
         handle.write(line)
-    except BaseException:
-      try:
-        os.close(fd)
-      except OSError:
-        pass
+    finally:
+      if fd is not None:
+        try:
+          os.close(fd)
+        except OSError:
+          pass
   except BaseException:
     pass
 
@@ -463,8 +500,11 @@ def cleanup_stale_states(
 ) -> int:
   """Removes stale conversation state/lock files older than ttl_s."""
   removed = 0
+  target = Path(state_dir).expanduser()
+  if not os.path.lexists(target):
+    return 0
   try:
-    directory = ensure_private_dir(state_dir)
+    directory = ensure_private_dir(target)
     cutoff = time.time() - ttl_s
     for entry in os.listdir(directory):
       if not entry.startswith("conv-") or not (
