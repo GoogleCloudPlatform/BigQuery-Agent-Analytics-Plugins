@@ -23,7 +23,7 @@
 -- Deduplication order:
 --   1. Deduplicate retried or re-imported rows by `event_id` (earliest
 --      timestamp, deterministically tie-breaking same-timestamp re-imports in
---      favor of richer usage metadata, latency, attributes, and `event_id`).
+--      favor of richer usage metadata, latency, attributes, and content).
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
@@ -80,7 +80,9 @@ WITH event_id_deduped_cte AS (
            IF(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NOT NULL, 0, 1) ASC,
            IF(latency_ms IS NOT NULL, 0, 1) ASC,
            LENGTH(COALESCE(TO_JSON_STRING(attributes), '')) DESC,
-           event_id ASC
+           SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64) DESC NULLS LAST,
+           COALESCE(TO_JSON_STRING(attributes), '') DESC,
+           COALESCE(TO_JSON_STRING(content), '') DESC
        ) = 1
 ),
 tool_deduped_cte AS (

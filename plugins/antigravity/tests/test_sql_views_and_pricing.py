@@ -101,38 +101,53 @@ def _strip_sql_comments_and_strings(sql: str) -> str:
 
 
 def _split_sql_statements(sql: str) -> list[str]:
-  """Splits a SQL file into non-empty statements (ignoring comments and quoted ';')."""
-  stripped = _BLOCK_COMMENT_RE.sub(" ", sql)
-  stripped = _LINE_COMMENT_RE.sub(" ", stripped)
+  """Splits a SQL file into non-empty statements (quote-aware comment & ';' lexing)."""
   parts: list[str] = []
   buf: list[str] = []
   quote_char: str | None = None
+  n = len(sql)
   idx = 0
-  while idx < len(stripped):
-    ch = stripped[idx]
+  while idx < n:
+    ch = sql[idx]
     if quote_char is not None:
       buf.append(ch)
-      if ch == quote_char and idx + 1 < len(stripped) and stripped[idx + 1] == quote_char:
-        buf.append(stripped[idx + 1])
+      if ch == quote_char and idx + 1 < n and sql[idx + 1] == quote_char:
+        buf.append(sql[idx + 1])
         idx += 2
         continue
-      if ch == "\\" and idx + 1 < len(stripped):
-        buf.append(stripped[idx + 1])
+      if ch == "\\" and idx + 1 < n:
+        buf.append(sql[idx + 1])
         idx += 2
         continue
       if ch == quote_char:
         quote_char = None
-    else:
-      if ch in ("'", '"'):
-        quote_char = ch
-        buf.append(ch)
-      elif ch == ";":
-        stmt = "".join(buf).strip()
-        if stmt:
-          parts.append(stmt)
-        buf = []
-      else:
-        buf.append(ch)
+      idx += 1
+      continue
+
+    if ch == "-" and idx + 1 < n and sql[idx + 1] == "-":
+      idx += 2
+      while idx < n and sql[idx] != "\n":
+        idx += 1
+      buf.append(" ")
+      continue
+    if ch == "/" and idx + 1 < n and sql[idx + 1] == "*":
+      end = sql.find("*/", idx + 2)
+      idx = n if end == -1 else end + 2
+      buf.append(" ")
+      continue
+    if ch in ("'", '"'):
+      quote_char = ch
+      buf.append(ch)
+      idx += 1
+      continue
+    if ch == ";":
+      stmt = "".join(buf).strip()
+      if stmt:
+        parts.append(stmt)
+      buf = []
+      idx += 1
+      continue
+    buf.append(ch)
     idx += 1
   tail = "".join(buf).strip()
   if tail:
@@ -141,34 +156,48 @@ def _split_sql_statements(sql: str) -> list[str]:
 
 
 def _extract_cte_body(sql: str, cte_name: str) -> str:
-  """Extracts the parenthesized SQL body of a named CTE (balanced parens)."""
+  """Extracts the parenthesized SQL body of a named CTE (quote/comment-aware)."""
   match = re.search(rf"\b{re.escape(cte_name)}\s+AS\s*\(", sql, re.IGNORECASE)
   if match is None:
     raise AssertionError(f"CTE {cte_name!r} not found")
   start = match.end()
   depth = 1
   quote_char: str | None = None
+  n = len(sql)
   idx = start
-  while idx < len(sql):
+  while idx < n:
     ch = sql[idx]
     if quote_char is not None:
-      if ch == quote_char and idx + 1 < len(sql) and sql[idx + 1] == quote_char:
+      if ch == quote_char and idx + 1 < n and sql[idx + 1] == quote_char:
         idx += 2
         continue
-      if ch == "\\" and idx + 1 < len(sql):
+      if ch == "\\" and idx + 1 < n:
         idx += 2
         continue
       if ch == quote_char:
         quote_char = None
-    else:
-      if ch in ("'", '"'):
-        quote_char = ch
-      elif ch == "(":
-        depth += 1
-      elif ch == ")":
-        depth -= 1
-        if depth == 0:
-          return sql[start:idx]
+      idx += 1
+      continue
+
+    if ch == "-" and idx + 1 < n and sql[idx + 1] == "-":
+      idx += 2
+      while idx < n and sql[idx] != "\n":
+        idx += 1
+      continue
+    if ch == "/" and idx + 1 < n and sql[idx + 1] == "*":
+      end = sql.find("*/", idx + 2)
+      idx = n if end == -1 else end + 2
+      continue
+    if ch in ("'", '"'):
+      quote_char = ch
+      idx += 1
+      continue
+    if ch == "(":
+      depth += 1
+    elif ch == ")":
+      depth -= 1
+      if depth == 0:
+        return sql[start:idx]
     idx += 1
   raise AssertionError(f"Unclosed CTE {cte_name!r}")
 
@@ -281,7 +310,8 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         "JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'",
         text,
     )
-    # Step 1: event_id deduplication with deterministic usage + event_id tie-breaks.
+    # Step 1: event_id deduplication with truly deterministic content-bearing
+    # tie-breakers (never a no-op trailing `event_id ASC` inside PARTITION BY event_id).
     step1_sql = _extract_cte_body(text, "event_id_deduped_cte")
     self.assertRegex(
         step1_sql,
@@ -291,7 +321,13 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         "IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC",
         step1_sql,
     )
-    self.assertRegex(step1_sql, r"\bevent_id\s+ASC\b")
+    self.assertIn(
+        "SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64) DESC NULLS LAST",
+        step1_sql,
+    )
+    self.assertIn("COALESCE(TO_JSON_STRING(attributes), '') DESC", step1_sql)
+    self.assertIn("COALESCE(TO_JSON_STRING(content), '') DESC", step1_sql)
+    self.assertNotRegex(step1_sql, r"\bevent_id\s+ASC\b")
 
     # Step 2: TOOL_COMPLETED step_index + transcript_pending deduplication
     # inside tool_deduped_cte with null-safe event_type guard, non-pending (0)
@@ -325,11 +361,24 @@ class TestSqlViewsAndPricing(unittest.TestCase):
 
     # Step 3: PostInvocation hook-only fallback LLM_RESPONSE suppression when
     # an authoritative transcript LLM row exists in the same (session_id, invocation_id),
-    # guarding both NULL and empty-string IDs.
+    # guarding both NULL and empty-string IDs and all 6 usage_metadata fields.
     step3_sql = _extract_cte_body(text, "canonical_events_cte")
     self.assertRegex(step3_sql, r"QUALIFY\s+NOT\s+COALESCE\(")
     self.assertIn("COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'", step3_sql)
     self.assertIn("JSON_VALUE(attributes, '$.step_type') IS NULL", step3_sql)
+    for usage_field in (
+        "prompt_token_count",
+        "uncached_input_token_count",
+        "cached_content_token_count",
+        "cache_creation_input_token_count",
+        "candidates_token_count",
+        "total_token_count",
+    ):
+      self.assertIn(
+          f"JSON_VALUE(attributes, '$.usage_metadata.{usage_field}') IS NULL",
+          step3_sql,
+          f"Step 3 canonical_events_cte must guard $.usage_metadata.{usage_field} IS NULL",
+      )
     self.assertIn("NULLIF(session_id, '') IS NOT NULL", step3_sql)
     self.assertIn("NULLIF(invocation_id, '') IS NOT NULL", step3_sql)
     self.assertRegex(
@@ -517,6 +566,18 @@ class TestSqlViewsAndPricing(unittest.TestCase):
             rf"SUM\(IF\(event_type\s+IN\s*\('LLM_RESPONSE',\s*'LLM_ERROR'\),\s*COALESCE\({col},\s*0\),\s*0\)\)\s+AS\s+{col}",
             f"{filename} must include LLM_ERROR tokens in {col}",
         )
+      self.assertIn("AS cache_hit_share", text, f"Missing cache_hit_share in {filename}")
+      cache_hit_expr = text.split("AS cache_hit_share", 1)[0].rsplit("ROUND(", 1)[1]
+      self.assertRegex(
+          cache_hit_expr,
+          r"SUM\(IF\(event_type\s+IN\s*\('LLM_RESPONSE',\s*'LLM_ERROR'\),\s*COALESCE\(cached_content_token_count,\s*0\),\s*0\)\)",
+          f"{filename} cache_hit_share numerator must include LLM_ERROR",
+      )
+      self.assertRegex(
+          cache_hit_expr,
+          r"SUM\(IF\(event_type\s+IN\s*\('LLM_RESPONSE',\s*'LLM_ERROR'\),\s*COALESCE\(prompt_token_count,\s*0\),\s*0\)\)",
+          f"{filename} cache_hit_share denominator must include LLM_ERROR",
+      )
 
     # Model rollup view filters both LLM_RESPONSE and LLM_ERROR, excludes
     # unattributed hook-only fallbacks lacking model + usage, and excludes
@@ -1057,6 +1118,38 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       )
     self.assertIn("set -euo pipefail", recipe_a)
     self.assertNotIn("| bq ", recipe_a)
+    recipe_a_bash = "\n".join(re.findall(r"```bash\n([\s\S]*?)```", recipe_a))
+    self.assertRegex(
+        recipe_a_bash,
+        r"gcloud\s+iam\s+roles\s+create\s+bqaaDatasetMetadata[\s\S]*?--permissions=\"bigquery\.datasets\.get\"",
+        "Recipe A bash fence must define custom role granting bigquery.datasets.get",
+    )
+    recipe_b_bash = "\n".join(re.findall(r"```bash\n([\s\S]*?)```", recipe_b))
+    self.assertRegex(
+        recipe_b_bash,
+        r"gcloud\s+iam\s+roles\s+create\s+bqaaSandboxWriter[\s\S]*?--permissions=\"[^\"]*bigquery\.datasets\.get[^\"]*\"",
+        "Recipe B bash fence must include bigquery.datasets.get in bqaaSandboxWriter",
+    )
+
+  def test_sql_lexer_helpers_respect_quotes_and_comments(self) -> None:
+    sample = (
+        "WITH demo_cte AS (\n"
+        "  -- comment with ) and ;\n"
+        "  /* block comment ) ; */\n"
+        "  SELECT '--not-a-comment;)' AS a, \"/*not-block;)*/\" AS b\n"
+        ")\n"
+        "SELECT * FROM demo_cte;\n"
+        "SELECT 'second;stmt' AS c;\n"
+    )
+    stmts = _split_sql_statements(sample)
+    self.assertEqual(len(stmts), 2)
+    self.assertIn("'--not-a-comment;)'", stmts[0])
+    self.assertIn('"/*not-block;)*/"', stmts[0])
+    self.assertIn("'second;stmt'", stmts[1])
+    cte_body = _extract_cte_body(sample, "demo_cte")
+    self.assertIn("'--not-a-comment;)'", cte_body)
+    self.assertIn('"/*not-block;)*/"', cte_body)
+    self.assertNotIn("SELECT * FROM demo_cte", cte_body)
 
   def test_looker_studio_blueprint_covers_all_views_pages_and_estimated_cost(self) -> None:
     self.assertTrue(_LOOKER_README.is_file())
@@ -1096,9 +1189,14 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertNotIn("| bq ", deploy_section)
 
     normalized_text = " ".join(
-        re.sub(r"^>\s*", "", text, flags=re.MULTILINE).split()
+        re.sub(r"^>\s*", "", text, flags=re.MULTILINE).replace("**", "").split()
     )
-    self.assertIn("Resource > Manage added data sources > Edit > Field ID", normalized_text)
+    self.assertIn("Resource > Manage field names and IDs", normalized_text)
+    self.assertIn("Add field override", normalized_text)
+    self.assertIn("New ID", normalized_text)
+    self.assertIn("Before building charts", normalized_text)
+    self.assertNotIn("Manage added data sources > Edit > Field ID", normalized_text)
+    self.assertIn("agent_analytics_reporting", normalized_text)
     self.assertIn(
         "IF(SUM(timed_calls) > 0, SUM(total_latency_ms) / SUM(timed_calls), NULL)",
         text,

@@ -116,7 +116,8 @@ granting viewers `roles/bigquery.dataViewer` on `${DATASET}` (see
 
 Immediately after deployment, check for any active models in your data that do
 not match a pattern in `antigravity_model_pricing` (unpriced models show `NULL`
-for `estimated_usd_spend` rather than `$0.00`):
+for `estimated_usd_spend` rather than `$0.00`; use `agent_analytics_reporting`
+instead of `agent_analytics` for Recipe C):
 
 ```sql
 SELECT DISTINCT
@@ -141,11 +142,14 @@ viewers). Set the default **Date Range Dimension** to `event_date` on every
 source.
 
 > **Cross-source `agy_project` filter alignment (required)**: Looker Studio
-> matches cross-source filter controls by **Field ID**, not display name alone.
-> To ensure a single report-level `agy_project` drop-down control on Page 1
-> filters every chart across all bound data sources, open **Resource > Manage
-> added data sources > Edit > Field ID** on each data source and set the
-> `agy_project` field's **Field ID** to the exact same value (`agy_project`).
+> matches cross-source filter controls by **Field ID**, not display name alone,
+> and Field IDs for native BigQuery connector fields cannot be overridden at the
+> data-source or chart level—only at the report level. **Before building
+> charts** (overriding a Field ID already bound to charts breaks those charts
+> until the field is re-selected), open **Resource > Manage field names and
+> IDs**, click **Add field override**, select `agy_project` for each bound data
+> source, and set **New ID** to `agy_project` so one report-level `agy_project`
+> drop-down control on Page 1 filters every chart across all bound sources.
 
 | Data Source View | Grain | Date Range Dimension | Recommended Filter Controls | Primary Dashboard Pages |
 | --- | --- | --- | --- | --- |
@@ -176,9 +180,10 @@ source.
 **Controls (top bar):**
 - **Report-level Date range control**: Default `Last 28 days` (bound to `event_date`).
 - **Report-level Filter control**: `agy_project` (multi-select; align the
-  `agy_project` **Field ID** across all bound data sources via **Resource >
-  Manage added data sources > Edit > Field ID** so this single control filters
-  every chart and scorecard across Page 1).
+  `agy_project` **Field ID** across all bound data sources **before** building
+  charts via **Resource > Manage field names and IDs** -> **Add field
+  override** -> select `agy_project` -> set **New ID** to `agy_project` so this
+  single control filters every chart and scorecard across Page 1).
 - **Model-scoped Filter control**: `model` (multi-select, grouped with the
   model-grain scorecards and charts bound to `v_antigravity_daily_estimated_cost`
   below so project-grain adoption scorecards stay visually separated and never
