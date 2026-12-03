@@ -123,6 +123,10 @@ def is_drainer_locked(dest_dir: Path) -> bool:
         return False
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def ensure_drainer(cfg: Any) -> bool:
     """Spawn a detached single-instance drainer for ``cfg`` if not already running.
 
@@ -185,15 +189,25 @@ def ensure_drainer(cfg: Any) -> bool:
         else:
             env.setdefault("BQAA_HTTP_ENDPOINT", cleaned_ep)
 
-    subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        start_new_session=True,
-        env=env,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "env": env,
+    }
+    if _is_windows():
+        # Use CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW (without
+        # DETACHED_PROCESS, which causes Win32 CreateProcessW to ignore
+        # CREATE_NO_WINDOW for console grandchild processes).
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    subprocess.Popen(cmd, **popen_kwargs)
     return True
 
 
@@ -422,110 +436,133 @@ def drain_destination(
         "last_error": None,
     }
 
-    with acquire_dest_lock(dest_dir, wait_s=lock_wait) as acquired:
-        if not acquired:
-            stats["outcome"] = "locked"
-            stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
-            return stats
+    active_client: Any | None = None
+    max_retry_age_s = int(
+        getattr(cfg, "max_retry_age_s", DEFAULT_MAX_RETRY_AGE_S)
+        or DEFAULT_MAX_RETRY_AGE_S
+    )
+    batch_size = int(
+        getattr(cfg, "batch_size", _spool.DEFAULT_BATCH_SIZE)
+        or _spool.DEFAULT_BATCH_SIZE
+    )
+    max_batch_bytes = int(
+        getattr(cfg, "max_batch_bytes", _spool.DEFAULT_MAX_BATCH_BYTES)
+        or _spool.DEFAULT_MAX_BATCH_BYTES
+    )
 
-        active_client = client or _bq_rest.BigQueryRestClient.from_config(
-            cfg, api_base=api_base
-        )
-        max_retry_age_s = int(
-            getattr(cfg, "max_retry_age_s", DEFAULT_MAX_RETRY_AGE_S)
-            or DEFAULT_MAX_RETRY_AGE_S
-        )
-        batch_size = int(
-            getattr(cfg, "batch_size", _spool.DEFAULT_BATCH_SIZE)
-            or _spool.DEFAULT_BATCH_SIZE
-        )
-        max_batch_bytes = int(
-            getattr(cfg, "max_batch_bytes", _spool.DEFAULT_MAX_BATCH_BYTES)
-            or _spool.DEFAULT_MAX_BATCH_BYTES
-        )
+    pass_num = 0
+    while True:
+        exited_idle = False
+        with acquire_dest_lock(
+            dest_dir, wait_s=lock_wait if pass_num == 0 else 0.0
+        ) as acquired:
+            if not acquired:
+                if pass_num == 0:
+                    stats["outcome"] = "locked"
+                    stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
+                return stats
 
-        idle_since: float | None = None
+            if active_client is None:
+                active_client = client or _bq_rest.BigQueryRestClient.from_config(
+                    cfg, api_base=api_base
+                )
 
-        while True:
-            now_mono = time.monotonic()
-            if now_mono >= overall_deadline:
-                break
+            idle_since: float | None = None
 
-            pending = _spool.list_pending_files(dest_dir)
-            if not pending:
+            while True:
+                now_mono = time.monotonic()
+                if now_mono >= overall_deadline:
+                    break
+
+                pending = _spool.list_pending_files(dest_dir)
+                if not pending:
+                    if once:
+                        break
+                    if idle_since is None:
+                        idle_since = now_mono
+                    if (now_mono - idle_since) >= max(0.0, float(idle_exit_s)):
+                        exited_idle = True
+                        break
+                    time.sleep(min(0.25, max(0.01, overall_deadline - time.monotonic())))
+                    continue
+
+                idle_since = None
+                earliest_next: float | None = None
+                did_work = False
+                now_wall = time.time()
+
+                for env_path in pending:
+                    if time.monotonic() >= overall_deadline:
+                        break
+                    deferred_until = _process_envelope_file(
+                        env_path,
+                        dest_dir,
+                        cfg,
+                        active_client,
+                        now=now_wall,
+                        ignore_backoff=ignore_backoff,
+                        max_retry_age_s=max_retry_age_s,
+                        batch_size=batch_size,
+                        max_batch_bytes=max_batch_bytes,
+                        stats=stats,
+                    )
+                    if deferred_until is None:
+                        did_work = True
+                    else:
+                        if earliest_next is None or deferred_until < earliest_next:
+                            earliest_next = deferred_until
+
                 if once:
                     break
-                if idle_since is None:
-                    idle_since = now_mono
-                if (now_mono - idle_since) >= max(0.0, float(idle_exit_s)):
-                    break
-                time.sleep(min(0.25, max(0.01, overall_deadline - time.monotonic())))
-                continue
 
-            idle_since = None
-            earliest_next: float | None = None
-            did_work = False
-            now_wall = time.time()
+                if not did_work:
+                    remaining_budget = overall_deadline - time.monotonic()
+                    if remaining_budget <= 0:
+                        break
+                    wait_for = 1.0
+                    if earliest_next is not None:
+                        wait_for = max(0.05, earliest_next - time.time())
+                    time.sleep(min(wait_for, remaining_budget, 2.0))
 
-            for env_path in pending:
-                if time.monotonic() >= overall_deadline:
-                    break
-                deferred_until = _process_envelope_file(
-                    env_path,
-                    dest_dir,
-                    cfg,
-                    active_client,
-                    now=now_wall,
-                    ignore_backoff=ignore_backoff,
-                    max_retry_age_s=max_retry_age_s,
-                    batch_size=batch_size,
-                    max_batch_bytes=max_batch_bytes,
-                    stats=stats,
-                )
-                if deferred_until is None:
-                    did_work = True
-                else:
-                    if earliest_next is None or deferred_until < earliest_next:
-                        earliest_next = deferred_until
+            stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
+            if stats["files_retried"] > 0 and stats["rows_sent"] == 0 and stats["rows_dead_lettered"] == 0:
+                stats["outcome"] = "retry"
+            elif stats["rows_dead_lettered"] > 0 and stats["rows_sent"] == 0 and stats["files_retried"] == 0:
+                stats["outcome"] = "rejected"
+            elif stats["files_retried"] > 0 or stats["rows_dead_lettered"] > 0:
+                stats["outcome"] = "partial"
+            elif stats["rows_sent"] > 0 or stats["files_drained"] > 0:
+                stats["outcome"] = "ok"
+            else:
+                stats["outcome"] = "idle"
 
-            if once:
-                break
+            status_record = {
+                "last_run_at": time.time(),
+                "outcome": stats["outcome"],
+                "rows_sent": stats["rows_sent"],
+                "rows_dead_lettered": stats["rows_dead_lettered"],
+                "files_drained": stats["files_drained"],
+                "files_retried": stats["files_retried"],
+                "pending_remaining": stats["pending_remaining"],
+                "last_error": stats["last_error"],
+            }
+            try:
+                _spool.write_drain_status(dest_dir, status_record)
+            except OSError:
+                pass
 
-            if not did_work:
-                remaining_budget = overall_deadline - time.monotonic()
-                if remaining_budget <= 0:
-                    break
-                wait_for = 1.0
-                if earliest_next is not None:
-                    wait_for = max(0.05, earliest_next - time.time())
-                time.sleep(min(wait_for, remaining_budget, 2.0))
-
-        stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
-        if stats["files_retried"] > 0 and stats["rows_sent"] == 0 and stats["rows_dead_lettered"] == 0:
-            stats["outcome"] = "retry"
-        elif stats["rows_dead_lettered"] > 0 and stats["rows_sent"] == 0 and stats["files_retried"] == 0:
-            stats["outcome"] = "rejected"
-        elif stats["files_retried"] > 0 or stats["rows_dead_lettered"] > 0:
-            stats["outcome"] = "partial"
-        elif stats["rows_sent"] > 0 or stats["files_drained"] > 0:
-            stats["outcome"] = "ok"
-        else:
-            stats["outcome"] = "idle"
-
-        status_record = {
-            "last_run_at": time.time(),
-            "outcome": stats["outcome"],
-            "rows_sent": stats["rows_sent"],
-            "rows_dead_lettered": stats["rows_dead_lettered"],
-            "files_drained": stats["files_drained"],
-            "files_retried": stats["files_retried"],
-            "pending_remaining": stats["pending_remaining"],
-            "last_error": stats["last_error"],
-        }
-        try:
-            _spool.write_drain_status(dest_dir, status_record)
-        except OSError:
-            pass
+        # Close the idle-exit wake-up window: after releasing .drainer.lock,
+        # check once whether a producer enqueued a new envelope while we still
+        # held the lock (causing ensure_drainer to skip spawning). If so, try a
+        # non-blocking re-acquire; if another drainer already owns the lock, exit.
+        if (
+            once
+            or not exited_idle
+            or time.monotonic() >= overall_deadline
+            or not _spool.list_pending_files(dest_dir)
+        ):
+            break
+        pass_num += 1
 
     return stats
 
