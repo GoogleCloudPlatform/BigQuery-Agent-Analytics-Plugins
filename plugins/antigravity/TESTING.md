@@ -22,6 +22,7 @@ What each test module verifies:
 | [`tests/test_hooks_and_transcript.py`](tests/test_hooks_and_transcript.py) | `plugin.json` and root `hooks.json` structure, `PreToolUse` fail-open `{"decision": "allow"}` across malformed/empty/faulted runs, 6-hook lifecycle, scrubbed hook parity via `transcript_full.jsonl` (including `exit_code` recovery), symlink rejection, deterministic `event_id`, one trace per turn (including turn 1 when `SessionStart` tails the prompt), and no raw reply text in the state file (none at all under `metadata_only`). |
 | [`tests/test_bigquery_and_spool.py`](tests/test_bigquery_and_spool.py) | Loopback BigQuery REST v2 `tabledata.insertAll`, `404` table auto-create (`tables.insert` + `409` idempotency), `404` missing dataset dead-lettering, `403` `rateLimitExceeded` retry vs `accessDenied` dead-letter, `401` token refresh, the built-in credential chain (ADC refresh without `gcloud`), slow-drip HTTP wall-clock deadline enforcement, `0700` spool permissions, and `flock` single-drainer locking. |
 | [`tests/test_cli_and_e2e.py`](tests/test_cli_and_e2e.py) | `bqaa_agy.py` subcommands (`enable`, `disable`, `projects`, `status`, `doctor`, `flush`, `backfill`, `import`, `drain`), parent/subparser `--json` flag parity, `--dry-run` safety, `doctor` credential detection, redacted `access_token_command` in `projects`/`status`, and zero `__pycache__` creation. |
+| [`tests/test_plugin_data_discovery.py`](tests/test_plugin_data_discovery.py) | CLI resolves the same spool as hooks: `--plugin-data` flag > `PLUGIN_DATA` env > auto-discovered `~/.gemini/*/plugin_data/<plugin>` (newest wins, with a warning when several exist) > temp-dir fallback; `BQAA_DISABLE_PLUGIN_DATA_DISCOVERY` opt-out. |
 
 ## 2. Repository Hygiene Checks
 
@@ -125,8 +126,26 @@ verify that an edit does not accidentally rely on optional hook stdin fields:
    python3 -B plugins/antigravity/scripts/bqaa_agy.py status --json
    ```
 
+   Hooks spool rows under the host-provided `PLUGIN_DATA` directory
+   (`~/.gemini/<app-data-dir>/plugin_data/bigquery-agent-analytics-antigravity/`).
+   When `PLUGIN_DATA` is unset in your shell, the CLI auto-discovers that
+   directory; confirm `status --json` reports `plugin_data.source` as
+   `discovered` (or `env`/`flag`) and that `spool.dest_dir` lives under it. If
+   it reports `unset`, the CLI is looking at the temp-dir fallback and will
+   show an empty spool — pass `--plugin-data <dir>` or export `PLUGIN_DATA`.
+   Compare `pending_rows` before and after `flush`.
+
+   > **Note on the first drain**: With `auto_create_table` on, the very first
+   > insert into a new dataset returns `404` (table not found); the drainer
+   > creates the table and retries. That drain can be recorded as
+   > `last_drain_status.outcome = "partial"` with the 404 in `last_error`, even
+   > though every row lands. Check `rows_sent` and `rows_dead_lettered` (and
+   > `dead_letter_rows` in `status`) rather than `outcome` alone.
+
 6. **Query BigQuery** to confirm all lifecycle rows landed with expected
-   `agent` (`agy_project`), token counts, latency, and `exit_code`:
+   `agent` (`agy_project`), token counts, latency, and `exit_code`. Provisional
+   `TOOL_COMPLETED` rows (see the note below) are emitted in ordinary sessions,
+   not only edge cases, so dedupe before counting tool calls:
 
    ```bash
    bq --project_id="${BQAA_PROJECT_ID}" query --use_legacy_sql=false \
@@ -149,11 +168,24 @@ verify that an edit does not accidentally rely on optional hook stdin fields:
    Expect `USER_MESSAGE_RECEIVED`, `INVOCATION_STARTING`, `TOOL_STARTING`,
    `TOOL_COMPLETED` (including `status = "ERROR"` and `exit_code = "2"` for the
    failed shell command), `LLM_RESPONSE`, `AGENT_RESPONSE`, and
-   `INVOCATION_COMPLETED`.
+   `INVOCATION_COMPLETED`. Depending on the session you may also see
+   `STATE_DELTA` and `LLM_ERROR`.
+
+   > **Note on ordering**: Hook-emitted rows use the wall clock at hook time,
+   > while transcript-derived rows use the step's `created_at`, so events in
+   > the same second can sort out of logical order with `ORDER BY timestamp`
+   > alone (for example a `TOOL_COMPLETED` ahead of its `TOOL_STARTING`). For a
+   > logical timeline, order by `JSON_VALUE(attributes, '$.step_index')` and
+   > start/completion phase within each invocation.
+
+   > **Note on `attributes.model`**: When the host runs with automatic model
+   > selection and does not report a resolved per-call model, rows carry
+   > `model = "auto"`; per-model cost for those calls is unknown.
 
    > **Note on `attributes.transcript_pending`**: If `PostToolUse` fires before
-   > `transcript_full.jsonl` finishes flushing (such as on backgrounded commands
-   > or large output backlogs), a provisional `TOOL_COMPLETED` row is emitted
+   > `transcript_full.jsonl` finishes flushing (common in normal sessions, and
+   > especially on backgrounded commands or large output backlogs), a
+   > provisional `TOOL_COMPLETED` row is emitted
    > with `JSON_VALUE(attributes, '$.transcript_pending') = 'true'` and a
    > distinct `event_id`, followed later by the authoritative transcript
    > `TOOL_COMPLETED` row carrying `exit_code` and `ERROR` status. Always dedupe

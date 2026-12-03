@@ -122,6 +122,78 @@ def _global_config_path(explicit: str | None = None, env: Mapping[str, str] | No
     return Path(home) / ".gemini" / "config" / "bqaa.json"
 
 
+_PLUGIN_NAME = "bigquery-agent-analytics-antigravity"
+
+# How the CLI resolved the host plugin data directory for this run. Hooks always
+# receive PLUGIN_DATA from the host; the operator CLI is usually run from a plain
+# shell where it is unset, so without discovery `status`/`flush` would inspect a
+# different (temp-dir) spool than the one hooks write to.
+_PLUGIN_DATA_INFO: dict[str, Any] = {"path": None, "source": "unset", "candidates": []}
+
+
+def _discover_plugin_data_dirs(env: Mapping[str, str] | None = None) -> list[Path]:
+    """Returns existing host plugin data dirs for this plugin, newest first.
+
+    Hosts place per-plugin data at `~/.gemini/<app-data-dir>/plugin_data/<plugin>`.
+    Only one directory level under `~/.gemini` is scanned.
+    """
+    active_env = env if env is not None else os.environ
+    home = Path(active_env.get("HOME") or str(Path.home()))
+    gemini_dir = home / ".gemini"
+    found: list[Path] = []
+    try:
+        children = list(gemini_dir.iterdir())
+    except OSError:
+        return []
+    for child in children:
+        candidate = child / "plugin_data" / _PLUGIN_NAME
+        try:
+            if child.is_dir() and candidate.is_dir():
+                found.append(candidate)
+        except OSError:
+            continue
+
+    def _mtime(path: Path) -> float:
+        newest = 0.0
+        for sub in (path, path / "spool", path / "state"):
+            try:
+                newest = max(newest, sub.stat().st_mtime)
+            except OSError:
+                pass
+        return newest
+
+    found.sort(key=_mtime, reverse=True)
+    return found
+
+
+def _apply_plugin_data_dir(explicit: str | None, env: Any = None) -> dict[str, Any]:
+    """Sets PLUGIN_DATA for this process so CLI commands see the hook spool.
+
+    Precedence: --plugin-data flag > existing PLUGIN_DATA env > auto-discovered
+    host directory (newest if several) > unset (temp-dir fallback in config.py).
+    Setting BQAA_DISABLE_PLUGIN_DATA_DISCOVERY=1 skips auto-discovery.
+    """
+    active_env = env if env is not None else os.environ
+    info: dict[str, Any] = {"path": None, "source": "unset", "candidates": []}
+    if explicit:
+        path = str(Path(explicit).expanduser())
+        active_env["PLUGIN_DATA"] = path
+        info.update(path=path, source="flag")
+    elif (active_env.get("PLUGIN_DATA") or "").strip():
+        info.update(path=active_env["PLUGIN_DATA"].strip(), source="env")
+    elif _truthy(active_env.get("BQAA_DISABLE_PLUGIN_DATA_DISCOVERY")):
+        info["source"] = "discovery_disabled"
+    else:
+        candidates = _discover_plugin_data_dirs(active_env)
+        info["candidates"] = [str(c) for c in candidates]
+        if candidates:
+            active_env["PLUGIN_DATA"] = str(candidates[0])
+            info.update(path=str(candidates[0]), source="discovered")
+    _PLUGIN_DATA_INFO.clear()
+    _PLUGIN_DATA_INFO.update(info)
+    return info
+
+
 def _load_global_config(config_path: Path) -> dict[str, Any]:
     config_mod = _import_sibling("config")
     if config_mod is not None and callable(getattr(config_mod, "load_global_config", None)):
@@ -815,14 +887,25 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "access_token_source": "access_token_command" if token_cmd else "built-in",
         "warnings": warnings,
         "source_chain": list(getattr(cfg, "source_chain", []) or []),
+        "plugin_data": {
+            "path": _PLUGIN_DATA_INFO.get("path"),
+            "source": _PLUGIN_DATA_INFO.get("source", "unset"),
+        },
         "spool": stats,
     }
+    if len(_PLUGIN_DATA_INFO.get("candidates") or []) > 1:
+        payload["plugin_data"]["candidates"] = list(_PLUGIN_DATA_INFO["candidates"])
+        warnings.append(
+            "Multiple host plugin data directories found; using the most recently "
+            "updated. Pass --plugin-data or set PLUGIN_DATA to choose explicitly."
+        )
     lines = [
         f"Status for workspace: {workspace}",
         f"  enabled       : {payload['enabled']} (dry_run={payload['dry_run']})",
         f"  agy_project   : {payload['agy_project']}",
         f"  destination   : {payload['gcp_project']}.{payload['dataset']}.{payload['table']} ({payload['location']})",
         f"  privacy_mode  : {payload['privacy_mode']}",
+        f"  plugin data   : {payload['plugin_data']['path'] or '(unset; temp-dir fallback)'} [{payload['plugin_data']['source']}]",
         "  token source  : "
         + (
             "access_token_command (" + " ".join(token_cmd) + ")"
@@ -1440,6 +1523,11 @@ def _add_shared_flags(parser: argparse.ArgumentParser, *, is_subparser: bool) ->
             default=argparse.SUPPRESS,
             help="Workspace root directory (defaults to current directory).",
         )
+        parser.add_argument(
+            "--plugin-data",
+            default=argparse.SUPPRESS,
+            help=_PLUGIN_DATA_HELP,
+        )
     else:
         parser.add_argument(
             "--json",
@@ -1457,6 +1545,19 @@ def _add_shared_flags(parser: argparse.ArgumentParser, *, is_subparser: bool) ->
             default=None,
             help="Workspace root directory (defaults to current directory).",
         )
+        parser.add_argument(
+            "--plugin-data",
+            default=None,
+            help=_PLUGIN_DATA_HELP,
+        )
+
+
+_PLUGIN_DATA_HELP = (
+    "Host plugin data directory (where hooks spool rows). Defaults to "
+    "$PLUGIN_DATA, else auto-discovers ~/.gemini/*/plugin_data/"
+    + _PLUGIN_NAME
+    + "."
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1541,6 +1642,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        _apply_plugin_data_dir(getattr(args, "plugin_data", None))
         return int(args.func(args))
     except (ValueError, FileNotFoundError, OSError) as exc:
         if bool(getattr(args, "json", False)):
