@@ -85,6 +85,7 @@ function makeInteropHarness() {
   let storeSetHook: ((key: string, value: unknown) => Promise<void>) | null = null
   let storeDeleteHook: ((key: string) => Promise<void>) | null = null
   let listDirHook: ((dir: string) => Promise<void>) | null = null
+  let postListDirHook: ((dir: string) => Promise<void>) | null = null
 
   const io: Io = {
     now: () => nowMs,
@@ -124,9 +125,11 @@ function makeInteropHarness() {
     listDir: async dir => {
       if (listDirHook !== null) await listDirHook(dir)
       const pref = `${dir}/`
-      return [...files.entries()]
+      const result = [...files.entries()]
         .filter(([p]) => p.startsWith(pref) && !p.slice(pref.length).includes('/'))
         .map(([p, t]) => ({ name: p.slice(pref.length), kind: 'file', size: utf8Length(t), mtimeMs: mtimes.get(p) ?? nowMs }))
+      if (postListDirHook !== null) await postListDirHook(dir)
+      return result
     },
     storeGet: async key => {
       if (storeGetHook !== null) await storeGetHook(key)
@@ -186,6 +189,9 @@ function makeInteropHarness() {
     },
     setListDir: (fn: typeof listDirHook) => {
       listDirHook = fn
+    },
+    setPostListDir: (fn: typeof postListDirHook) => {
+      postListDirHook = fn
     },
   }
 }
@@ -7737,5 +7743,543 @@ test('interop: split backup with mixed child fates skips child-landed rows on do
     expect(h.count('C1_LANDED')).toBe(1)
     expect(h.count('C1_SKIPPED')).toBe(1)
     expect(h.files.get(`${PART_DIR}/${bk1Name}`)).toBe('')
+  }
+})
+
+test('interop: writeOut supplied-listing fallback recovers concurrent retired mark during store outage without extra normal-path listings', async () => {
+  // Arm 1: Normal path keeps exact reduced listing count (zero extra listDir calls).
+  {
+    const h = makeInteropHarness()
+    const pName = 'spill-20200101T000000001Z-outage-norm-p.jsonl'
+    const cName = 'spill-20200101T000000002Z-outage-norm-c.jsonl'
+    const pPath = `${PART_DIR}/${pName}`
+    const pText = packFiles([dlLine('spill', null, 'NORM_ROW')])[0]!
+    const pSize = utf8Length(pText)
+    h.files.set(pPath, pText)
+    h.store.set(`replayed:${TABLE}/${pName}`, {
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      size: pSize,
+      waits: true,
+      seq: 2,
+      files: [cName],
+      written: [true],
+    })
+    let listDirCalls = 0
+    h.setListDir(async dir => {
+      if (dir === PART_DIR) listDirCalls += 1
+    })
+    const r = await h.newCurrent('cur-outage-norm').backfill(['spill'], 'auto')
+    expect(r.error).toBeNull()
+    expect(h.files.get(pPath)).toBe('')
+    // 1 initial scan + 1 readLiveJournal + 1 getStashesForParent (reused by writeOut) + 1 stillOurs + 1 markDone = 5.
+    expect(listDirCalls).toBe(5)
+  }
+
+  // Arm 2: Concurrent writer publishes a matching retired mark AFTER the supplied
+  // certification listing AND journal slot read fails due to a store outage ->
+  // readJournal lists once more, discovers the matching done mark, and empties the parent cleanly.
+  {
+    const h = makeInteropHarness()
+    const pName = 'spill-20200101T000000001Z-outage-rec-p.jsonl'
+    const cName = 'spill-20200101T000000002Z-outage-rec-c.jsonl'
+    const pPath = `${PART_DIR}/${pName}`
+    const pText = packFiles([dlLine('spill', null, 'RECOVER_ROW')])[0]!
+    const pSize = utf8Length(pText)
+    h.files.set(pPath, pText)
+    h.store.set(`replayed:${TABLE}/${pName}`, {
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      size: pSize,
+      waits: true,
+      seq: 2,
+      files: [cName],
+      written: [true],
+    })
+    let readParent = false
+    let injectedMark = false
+    let outageActive = false
+    let outageHits = 0
+    let listDirCalls = 0
+    h.setRead(async p => {
+      if (p === pPath) readParent = true
+      return undefined
+    })
+    h.setListDir(async dir => {
+      if (dir === PART_DIR) listDirCalls += 1
+    })
+    h.setPostListDir(async dir => {
+      if (dir !== PART_DIR || !readParent || injectedMark) return
+      injectedMark = true
+      outageActive = true
+      h.files.set(
+        `${PART_DIR}/outcome-done-peer1-${pName}`,
+        sealFile(
+          `${JSON.stringify({
+            fates: 'W',
+            reasons: [],
+            refusals: [],
+            size: pSize,
+            waits: true,
+            seq: 3,
+            files: [cName],
+            written: [true],
+            retired: true,
+            retiredAt: h.io.now(),
+          })}\n`,
+        ),
+      )
+    })
+    h.setStoreGet(async key => {
+      if (outageActive && (key === `replayed:${TABLE}/${pName}` || key === `replayed:v2:${TABLE}/${pName}`)) {
+        outageHits += 1
+        throw new Error('store outage during writeOut slot read')
+      }
+    })
+    const r = await h.newCurrent('cur-outage-rec').backfill(['spill'], 'auto')
+    expect(injectedMark).toBe(true)
+    expect(outageHits).toBeGreaterThan(0)
+    expect(r.error).toBeNull()
+    expect(r.held).toBeNull()
+    expect(r.skippedFiles).toBe(0)
+    expect(h.files.get(pPath)).toBe('')
+    // 1 initial + 1 readLiveJournal + 1 getStashesForParent + 1 fallback listDir + 1 stillOurs (markDone skipped) = 5.
+    expect(listDirCalls).toBe(5)
+  }
+
+  // Arm 3: Supplied listing + journal slot read fails + NO matching done mark
+  // (none, wrong-size/torn mark, or fallback listDir error) -> re-raises original error
+  // and keeps the parent live on disk.
+  for (const variant of ['none', 'non-matching-and-torn', 'fallback-list-throws'] as const) {
+    const h = makeInteropHarness()
+    const pName = `spill-20200101T000000001Z-outage-err-${variant}-p.jsonl`
+    const cName = `spill-20200101T000000002Z-outage-err-${variant}-c.jsonl`
+    const pPath = `${PART_DIR}/${pName}`
+    const pText = packFiles([dlLine('spill', null, `ERR_ROW_${variant}`)])[0]!
+    const pSize = utf8Length(pText)
+    h.files.set(pPath, pText)
+    h.store.set(`replayed:${TABLE}/${pName}`, {
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      size: pSize,
+      waits: true,
+      seq: 2,
+      files: [cName],
+      written: [true],
+    })
+    let readParent = false
+    let armed = false
+    let outageHits = 0
+    let fallbackListAttempted = false
+    h.setRead(async p => {
+      if (p === pPath) readParent = true
+      return undefined
+    })
+    h.setListDir(async dir => {
+      if (dir === PART_DIR && armed && outageHits > 0) {
+        fallbackListAttempted = true
+        if (variant === 'fallback-list-throws') throw new Error('secondary listDir outage')
+      }
+    })
+    h.setPostListDir(async dir => {
+      if (dir !== PART_DIR || !readParent || armed) return
+      armed = true
+      if (variant === 'non-matching-and-torn') {
+        h.files.set(
+          `${PART_DIR}/outcome-done-wrongsz-${pName}`,
+          sealFile(
+            `${JSON.stringify({
+              fates: 'W',
+              reasons: [],
+              refusals: [],
+              size: pSize + 1,
+              waits: true,
+              seq: 3,
+              files: [cName],
+              written: [true],
+              retired: true,
+              retiredAt: h.io.now(),
+            })}\n`,
+          ),
+        )
+        h.files.set(`${PART_DIR}/outcome-done-torn1-${pName}`, '{"truncated":true')
+      }
+    })
+    h.setStoreGet(async key => {
+      if (armed && (key === `replayed:${TABLE}/${pName}` || key === `replayed:v2:${TABLE}/${pName}`)) {
+        outageHits += 1
+        throw new Error(`original slot outage (${variant})`)
+      }
+    })
+    const r = await h.newCurrent(`cur-outage-err-${variant}`).backfill(['spill'], 'auto')
+    expect(armed).toBe(true)
+    expect(outageHits).toBeGreaterThan(0)
+    expect(fallbackListAttempted).toBe(true)
+    expect(r.held ?? '').toContain(`original slot outage (${variant})`)
+    expect(r.held ?? '').not.toContain('secondary listDir outage')
+    expect(r.skippedFiles).toBe(1)
+    expect(h.files.get(pPath)).toBe(pText)
+  }
+})
+
+test('interop: stash or legacy backup published after certification listing is never certified past or dropped', async () => {
+  const seedLateBackup = (
+    h: ReturnType<typeof makeInteropHarness>,
+    mode: 'v1skip-stash' | 'legacy-gmark',
+    tag: string,
+    pName: string,
+    pGen2: string,
+    rowTag: string,
+  ): void => {
+    const partText = packFiles([dlLine('spill', `dl:${pName}#0`, rowTag, `${pName}#0`)])[0]!
+    if (mode === 'v1skip-stash') {
+      const partBody = partText.slice(0, partText.lastIndexOf('\n', partText.length - 2) + 1)
+      const header = JSON.stringify({
+        v1SkippedStash: true,
+        parent: pName,
+        parentSize: utf8Length(pGen2),
+        parentFnv1a: fnv1a(pGen2),
+        partKind: 'spill',
+        deliverName: `spill-20200101T000000004Z-${tag}-deliv.jsonl`,
+        partSize: utf8Length(partText),
+        partFnv1a: fnv1a(partText),
+      })
+      h.files.set(`${PART_DIR}/v1skip-${tag}-${pName}`, sealFile(`${header}\n${partBody}`))
+    } else {
+      const bkName = `spill-20200101T000000004Z-${tag}-legbk.jsonl`
+      h.files.set(`${PART_DIR}/${bkName}`, partText)
+      h.files.set(
+        `${PART_DIR}/outcome-done-${tag}g-${bkName}`,
+        sealFile(
+          `${JSON.stringify({
+            size: utf8Length(partText),
+            sending: true,
+            by: `${tag}g`,
+            stagedFor: pName,
+            stagedForSize: utf8Length(pGen2),
+            replaces: pName,
+            backup: true,
+            v1SkippedBackup: true,
+            backupForSize: utf8Length(pGen2),
+            backupForFnv1a: fnv1a(pGen2),
+            backupFnv1a: fnv1a(partText),
+          })}\n`,
+        ),
+      )
+    }
+  }
+
+  for (const mode of ['v1skip-stash', 'legacy-gmark'] as const) {
+    const sfx = mode === 'v1skip-stash' ? 's' : 'g'
+
+    // Arm 1 (Site 2, written: [true, true], c1 = OLD_A mismatched) &
+    // Arm 2 (Site 2, written: [true, true], c1 already emptied):
+    // Late stash/backup published right AFTER getStashesForParent's certification listDir
+    // and BEFORE digest assignment must NEVER be certified past or dropped.
+    for (const c1State of ['mismatched', 'emptied'] as const) {
+      const h = makeInteropHarness()
+      const tag = `late2${c1State === 'mismatched' ? 'm' : 'e'}${sfx}`
+      const pName = `retry-20200101T000000001Z-${tag}-p.jsonl`
+      const c1Name = `spill-20200101T000000002Z-${tag}-c1.jsonl`
+      const c2Name = `retry-20200101T000000003Z-${tag}-c2.jsonl`
+      const pPath = `${PART_DIR}/${pName}`
+      const pGen2 = packFiles([dlLine('spill', null, 'NEW_A'), dlLine('retry', null, 'NEW_B')])[0]!
+      h.files.set(pPath, pGen2)
+      h.files.set(`${PART_DIR}/${c1Name}`, c1State === 'mismatched' ? packFiles([dlLine('spill', null, 'OLD_A')], pName)[0]! : '')
+      h.files.set(`${PART_DIR}/${c2Name}`, packFiles([dlLine('retry', null, 'NEW_B')], pName)[0]!)
+      h.store.set(`replayed:${TABLE}/${pName}`, {
+        fates: 'WW',
+        reasons: [],
+        refusals: [],
+        size: utf8Length(pGen2),
+        waits: true,
+        seq: 3,
+        files: [c1Name, c2Name],
+        written: [true, true],
+      })
+
+      let readParent = false
+      let seededLate = false
+      h.setRead(async p => {
+        if (p === pPath) readParent = true
+        return undefined
+      })
+      h.setPostListDir(async dir => {
+        if (dir !== PART_DIR || !readParent || seededLate) return
+        seededLate = true
+        seedLateBackup(h, mode, tag, pName, pGen2, 'NEW_A')
+      })
+
+      await h.newCurrent(`cur-${tag}-a`).backfill(['retry'], 'auto')
+      expect(seededLate).toBe(true)
+      expect(h.files.get(pPath)).toBe('')
+      const retiredMarks = [...h.files.entries()].filter(
+        ([k, v]) => k.includes('/outcome-done-') && k.endsWith(`-${pName}`) && v.includes('"retired":true'),
+      )
+      expect(retiredMarks.length).toBeGreaterThan(0)
+      for (const [, rawMark] of retiredMarks) {
+        const markObj = JSON.parse(rawMark.split('\n')[0]!) as { sourceFnv1a?: string; legacyResumed?: boolean }
+        expect(markObj.sourceFnv1a).toBe(fnv1a(pGen2))
+        expect(markObj.legacyResumed).toBe(true)
+      }
+      await h.newCurrent(`cur-${tag}-b`).backfill(['spill', 'retry'], 'auto')
+      await h.newCurrent(`cur-${tag}-c`).backfill(['spill', 'retry'], 'auto')
+      expect(h.count('NEW_A')).toBe(1)
+      expect(h.count('NEW_B')).toBe(1)
+      if (c1State === 'mismatched') expect(h.count('OLD_A')).toBe(1)
+      expect(h.liveDataFiles()).toEqual([])
+    }
+
+    // Arm 3 (Site 2 adversarial identical-row-0): pGen1 and pGen2 share identical ID-less ROW_A
+    // in part 0 so c1 on disk matches pGen2's expected part 0, yet a writer already past its
+    // lease check publishes a skipped-row stash/backup right AFTER the certification listDir.
+    // The resumed legacy retired mark must NOT discard the still-live stash/backup.
+    {
+      const h = makeInteropHarness()
+      const tag = `late2id${sfx}`
+      const pName = `retry-20200101T000000001Z-${tag}-p.jsonl`
+      const c1Name = `spill-20200101T000000002Z-${tag}-c1.jsonl`
+      const c2Name = `retry-20200101T000000003Z-${tag}-c2.jsonl`
+      const pPath = `${PART_DIR}/${pName}`
+      const pGen2 = packFiles([dlLine('spill', null, 'ROW_A'), dlLine('retry', null, 'NEW_B')])[0]!
+      h.files.set(pPath, pGen2)
+      h.files.set(`${PART_DIR}/${c1Name}`, packFiles([dlLine('spill', null, 'ROW_A', `${pName}#0`)], pName)[0]!)
+      h.files.set(`${PART_DIR}/${c2Name}`, packFiles([dlLine('retry', null, 'NEW_B', `${pName}#1`)], pName)[0]!)
+      h.store.set(`replayed:${TABLE}/${pName}`, {
+        fates: 'WW',
+        reasons: [],
+        refusals: [],
+        size: utf8Length(pGen2),
+        waits: true,
+        seq: 3,
+        files: [c1Name, c2Name],
+        written: [true, true],
+      })
+
+      let readParent = false
+      let seededLate = false
+      h.setRead(async p => {
+        if (p === pPath) readParent = true
+        return undefined
+      })
+      h.setPostListDir(async dir => {
+        if (dir !== PART_DIR || !readParent || seededLate) return
+        seededLate = true
+        seedLateBackup(h, mode, tag, pName, pGen2, 'ROW_A')
+      })
+
+      await h.newCurrent(`cur-${tag}-a`).backfill(['retry'], 'auto')
+      expect(seededLate).toBe(true)
+      expect(h.files.get(pPath)).toBe('')
+      const retiredMarks = [...h.files.entries()].filter(
+        ([k, v]) => k.includes('/outcome-done-') && k.endsWith(`-${pName}`) && v.includes('"retired":true'),
+      )
+      expect(retiredMarks.length).toBeGreaterThan(0)
+      for (const [, rawMark] of retiredMarks) {
+        const markObj = JSON.parse(rawMark.split('\n')[0]!) as { sourceFnv1a?: string; legacyResumed?: boolean }
+        expect(markObj.sourceFnv1a).toBe(fnv1a(pGen2))
+        expect(markObj.legacyResumed).toBe(true)
+      }
+      await h.newCurrent(`cur-${tag}-b`).backfill(['spill', 'retry'], 'auto')
+      await h.newCurrent(`cur-${tag}-c`).backfill(['spill', 'retry'], 'auto')
+      // Both pGen1's c1 copy AND pGen2's late skipped-row backup survive.
+      expect(h.count('ROW_A')).toBe(2)
+      expect(h.count('NEW_B')).toBe(1)
+      expect(h.liveDataFiles()).toEqual([])
+    }
+
+    // Arm 4 (Site 3, fates: 'LW', written: [false]): row 0 was landed in pGen1 ('L') and skipped
+    // by 0.1.3; late stash/backup for NEW_A published right AFTER certification listDir must survive.
+    {
+      const h = makeInteropHarness()
+      const tag = `late3lw${sfx}`
+      const pName = `retry-20200101T000000001Z-${tag}-p.jsonl`
+      const c2Name = `retry-20200101T000000003Z-${tag}-c2.jsonl`
+      const pPath = `${PART_DIR}/${pName}`
+      const pGen2 = packFiles([dlLine('spill', null, 'NEW_A'), dlLine('retry', null, 'NEW_B')])[0]!
+      h.files.set(pPath, pGen2)
+      h.store.set(`replayed:${TABLE}/${pName}`, {
+        fates: 'LW',
+        reasons: [],
+        refusals: [],
+        size: utf8Length(pGen2),
+        waits: true,
+        seq: 2,
+        files: [c2Name],
+        written: [false],
+      })
+
+      let readParent = false
+      let seededLate = false
+      h.setRead(async p => {
+        if (p === pPath) readParent = true
+        return undefined
+      })
+      h.setPostListDir(async dir => {
+        if (dir !== PART_DIR || !readParent || seededLate) return
+        seededLate = true
+        seedLateBackup(h, mode, tag, pName, pGen2, 'NEW_A')
+      })
+
+      await h.newCurrent(`cur-${tag}-a`).backfill(['retry'], 'auto')
+      expect(seededLate).toBe(true)
+      expect(h.files.get(pPath)).toBe('')
+      const retiredMarks = [...h.files.entries()].filter(
+        ([k, v]) => k.includes('/outcome-done-') && k.endsWith(`-${pName}`) && v.includes('"retired":true'),
+      )
+      expect(retiredMarks.length).toBeGreaterThan(0)
+      for (const [, rawMark] of retiredMarks) {
+        const markObj = JSON.parse(rawMark.split('\n')[0]!) as { sourceFnv1a?: string; legacyResumed?: boolean }
+        expect(markObj.sourceFnv1a).toBe(fnv1a(pGen2))
+        expect(markObj.legacyResumed).toBe(true)
+      }
+      await h.newCurrent(`cur-${tag}-b`).backfill(['spill', 'retry'], 'auto')
+      await h.newCurrent(`cur-${tag}-c`).backfill(['spill', 'retry'], 'auto')
+      expect(h.count('NEW_A')).toBe(1)
+      expect(h.count('NEW_B')).toBe(1)
+      expect(h.liveDataFiles()).toEqual([])
+    }
+
+    // Arm 5 (Site 1, prepareHeldForForce): held digest-less rewrite resumed under 'force' while
+    // a late stash/backup is published right AFTER the certification listDir inside prepareHeldForForce.
+    {
+      const h = makeInteropHarness()
+      const tag = `late1hf${sfx}`
+      const pName = `retry-20200101T000000001Z-${tag}-p.jsonl`
+      const c2Name = `retry-20200101T000000003Z-${tag}-c2.jsonl`
+      const pPath = `${PART_DIR}/${pName}`
+      const pGen2 = packFiles([dlLine('spill', null, 'NEW_A'), dlLine('retry', null, 'NEW_B')])[0]!
+      h.files.set(pPath, pGen2)
+      h.store.set(`replayed:${TABLE}/${pName}`, {
+        fates: 'LW',
+        reasons: [],
+        refusals: [],
+        size: utf8Length(pGen2),
+        waits: true,
+        seq: 2,
+        files: [c2Name],
+        written: [false],
+      })
+
+      const w = h.newCurrent(`cur-${tag}-held`)
+      // Pass 1 (auto): fail listDir inside getStashesForParent (keeping held sourceFnv1a undefined)
+      // and fail writing c2 so `w` retains `held` in memory without `accountedRowKeys`.
+      let readParentP1 = false
+      let failedCertList = false
+      h.setRead(async p => {
+        if (p === pPath) readParentP1 = true
+        return undefined
+      })
+      h.setListDir(async dir => {
+        if (dir === PART_DIR && readParentP1 && !failedCertList) {
+          failedCertList = true
+          throw new Error('transient listDir error during pass 1')
+        }
+      })
+      h.setWrite(async p => {
+        if (p === `${PART_DIR}/${c2Name}`) throw new Error('stop pass 1 with held rewrite')
+      })
+      await w.backfill(['retry'], 'auto')
+      expect(failedCertList).toBe(true)
+      expect(h.files.get(pPath)).toBe(pGen2)
+
+      // Pass 2 (force on the same writer): prepareHeldForForce runs on the held digest-less
+      // rewrite; publish the late stash/backup right AFTER its certification listDir!
+      h.setListDir(null)
+      h.setWrite(null)
+      let readParentP2 = false
+      let seededLate = false
+      h.setRead(async p => {
+        if (p === pPath) readParentP2 = true
+        return undefined
+      })
+      h.setPostListDir(async dir => {
+        if (dir !== PART_DIR || !readParentP2 || seededLate) return
+        seededLate = true
+        seedLateBackup(h, mode, tag, pName, pGen2, 'NEW_A')
+      })
+      await w.backfill(['retry'], 'force')
+      expect(seededLate).toBe(true)
+      expect(h.files.get(pPath)).toBe('')
+      // Verify force writeOut's cleanupBackups did NOT discard the late stash/backup.
+      const survivingLate =
+        mode === 'v1skip-stash'
+          ? [...h.files.entries()].filter(([k, v]) => k.startsWith(`${PART_DIR}/v1skip-`) && k.endsWith(`-${pName}`) && v !== '')
+          : [...h.files.entries()].filter(([k, v]) => k.startsWith(`${PART_DIR}/spill-`) && k.endsWith(`-${tag}-legbk.jsonl`) && v !== '')
+      expect(survivingLate.length).toBe(1)
+      const retiredMarks = [...h.files.entries()].filter(
+        ([k, v]) => k.includes('/outcome-done-') && k.endsWith(`-${pName}`) && v.includes('"retired":true'),
+      )
+      expect(retiredMarks.length).toBeGreaterThan(0)
+      for (const [, rawMark] of retiredMarks) {
+        const markObj = JSON.parse(rawMark.split('\n')[0]!) as { sourceFnv1a?: string; legacyResumed?: boolean }
+        expect(markObj.sourceFnv1a).toBe(fnv1a(pGen2))
+        expect(markObj.legacyResumed).toBe(true)
+      }
+      await h.newCurrent(`cur-${tag}-b`).backfill(['spill', 'retry'], 'auto')
+      await h.newCurrent(`cur-${tag}-c`).backfill(['spill', 'retry'], 'auto')
+      expect(h.count('NEW_A')).toBe(1)
+      expect(h.count('NEW_B')).toBe(1)
+      expect(h.liveDataFiles()).toEqual([])
+    }
+
+    // Arm 6 (Cross-session propagation): Session A resumes digest-less v1, records
+    // `sourceFnv1a + legacyResumed: true` to store, and crashes before finishing;
+    // a late stash/backup arrives before Session C resumes and retires P.
+    // Session C must preserve `legacyResumed: true` onto P's retired done mark so
+    // the late stash/backup is still delivered.
+    {
+      const h = makeInteropHarness()
+      const tag = `late6pr${sfx}`
+      const pName = `retry-20200101T000000001Z-${tag}-p.jsonl`
+      const c2Name = `spill-20200101T000000002Z-${tag}-c2.jsonl`
+      const c3Name = `retry-20200101T000000003Z-${tag}-c3.jsonl`
+      const pPath = `${PART_DIR}/${pName}`
+      const pGen2 = packFiles([dlLine('spill', null, 'NEW_A'), dlLine('spill', null, 'NEW_B'), dlLine('retry', null, 'NEW_C')])[0]!
+      h.files.set(pPath, pGen2)
+      h.store.set(`replayed:${TABLE}/${pName}`, {
+        fates: 'LWW',
+        reasons: [],
+        refusals: [],
+        size: utf8Length(pGen2),
+        waits: true,
+        seq: 2,
+        files: [c2Name, c3Name],
+        written: [false, false],
+      })
+
+      h.setWrite(async p => {
+        if (p === `${PART_DIR}/${c3Name}`) throw new Error('crash after recording c2')
+      })
+      await h.newCurrent(`cur-${tag}-a`).backfill(['retry'], 'auto')
+      const midStore = h.store.get(`replayed:${TABLE}/${pName}`) as { sourceFnv1a?: string; legacyResumed?: boolean; written?: boolean[] } | undefined
+      expect(midStore?.sourceFnv1a).toBe(fnv1a(pGen2))
+      expect(midStore?.legacyResumed).toBe(true)
+      expect(midStore?.written).toEqual([true, false])
+
+      // Late stash/backup published between Session A and Session C.
+      h.setWrite(null)
+      seedLateBackup(h, mode, tag, pName, pGen2, 'NEW_A')
+      await h.newCurrent(`cur-${tag}-c`).backfill(['retry'], 'auto')
+      expect(h.files.get(pPath)).toBe('')
+      const retiredMarks = [...h.files.entries()].filter(
+        ([k, v]) => k.includes('/outcome-done-') && k.endsWith(`-${pName}`) && v.includes('"retired":true'),
+      )
+      expect(retiredMarks.length).toBeGreaterThan(0)
+      for (const [, rawMark] of retiredMarks) {
+        const markObj = JSON.parse(rawMark.split('\n')[0]!) as { sourceFnv1a?: string; legacyResumed?: boolean }
+        expect(markObj.sourceFnv1a).toBe(fnv1a(pGen2))
+        expect(markObj.legacyResumed).toBe(true)
+      }
+      await h.newCurrent(`cur-${tag}-d`).backfill(['spill', 'retry'], 'auto')
+      await h.newCurrent(`cur-${tag}-e`).backfill(['spill', 'retry'], 'auto')
+      expect(h.count('NEW_A')).toBe(1)
+      expect(h.count('NEW_B')).toBe(1)
+      expect(h.count('NEW_C')).toBe(1)
+      expect(h.liveDataFiles()).toEqual([])
+    }
   }
 })

@@ -2782,9 +2782,11 @@ def clean_dead_letter_checks():
               f'{status_sf_nonl} {err_sf_nonl!r}')
 
         # Verify UTF-16 FNV-1a matches JS charCodeAt (including astral surrogate pair U+1F600).
+        ascii_fnv1a = clean._fnv1a_utf16('{"row":1}\n')
+        astral_fnv1a = clean._fnv1a_utf16('😀\n')
         check('13p7. _fnv1a_utf16 matches deadletter.ts fnv1a on ASCII and astral Unicode',
-              clean._fnv1a_utf16('{"row":1}\n') == '49fc8000' and clean._fnv1a_utf16('😀\n') == '9158a436',
-              f"{clean._fnv1a_utf16('{\"row\":1}\\n')} {clean._fnv1a_utf16('😀\\n')}")
+              ascii_fnv1a == '49fc8000' and astral_fnv1a == '9158a436',
+              f'{ascii_fnv1a} {astral_fnv1a}')
 
         # Restore valid mark, then test >4096-byte live dead-letter file seal verification.
         sf_repl2_mark.write_text(seal(sf_mark_body), encoding='utf-8')

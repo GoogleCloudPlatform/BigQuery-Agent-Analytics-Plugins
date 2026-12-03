@@ -301,6 +301,11 @@ type SupersededV1 = { size: number; seq: number; fates: string; files: string[] 
 type Rewrite = Outcome &
   Source & {
     sourceFnv1a?: string
+    // True when `sourceFnv1a` was inferred while resuming a digest-less legacy
+    // checkpoint rather than from a fresh 0.1.4 send; retired marks carrying
+    // this flag preserve equal-size generation identity without discarding
+    // still-live skipped-row stashes or legacy `v1SkippedBackup` files.
+    legacyResumed?: boolean
     // In-memory digest of the live source bytes read during `resumeRewrite`,
     // used to detect concurrent source swaps before truncation WITHOUT
     // certifying `sourceFnv1a` onto journals resumed from digest-less 0.1.3 records.
@@ -388,6 +393,7 @@ type Rewrite = Outcome &
 type Journal = Outcome & {
   size: number
   sourceFnv1a?: string
+  legacyResumed?: boolean
   files: string[]
   written: boolean[]
   adopted?: string[]
@@ -3676,7 +3682,7 @@ export class Writer {
           const nonSentinels = allRetired.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0)
           const deliveredByDigest =
             backup.forFnv1a !== undefined && backup.forFnv1a !== ''
-              ? nonSentinels.some(rec => typeof rec.sourceFnv1a === 'string' && rec.sourceFnv1a === backup.forFnv1a)
+              ? nonSentinels.some(rec => typeof rec.sourceFnv1a === 'string' && rec.sourceFnv1a === backup.forFnv1a && rec.legacyResumed !== true)
               : nonSentinels.length > 0
           if (deliveredByDigest) {
             const bd = await checkBackupSelf()
@@ -5149,7 +5155,9 @@ export class Writer {
               ),
             ]
             const nonSentinels = allRetired.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0)
-            const deliveredByDigest = nonSentinels.some(rec => typeof rec.sourceFnv1a === 'string' && rec.sourceFnv1a === freshStash.parentFnv1a)
+            const deliveredByDigest = nonSentinels.some(
+              rec => typeof rec.sourceFnv1a === 'string' && rec.sourceFnv1a === freshStash.parentFnv1a && rec.legacyResumed !== true,
+            )
             if (deliveredByDigest) {
               if (!(await confirmOwnStashLease())) {
                 noteSkippedStash(stashEntry.name, freshStash.partKind !== 'rejected')
@@ -7413,7 +7421,13 @@ export class Writer {
     const newest = seqOf(filed) >= seqOf(stored) ? filed : stored
     return {
       found: {
-        journal: { ...newest, written: a.map((w, i) => w || b[i] === true), seq: Math.max(seqOf(stored), seqOf(filed)), retired: stored.retired === true || filed.retired === true },
+        journal: {
+          ...newest,
+          ...(stored.legacyResumed === true || filed.legacyResumed === true ? { legacyResumed: true } : {}),
+          written: a.map((w, i) => w || b[i] === true),
+          seq: Math.max(seqOf(stored), seqOf(filed)),
+          retired: stored.retired === true || filed.retired === true,
+        },
         filed: true,
         ...(v2 ? { v2: true } : {}),
       },
@@ -7444,6 +7458,7 @@ export class Writer {
         return {
           journal: {
             ...base,
+            ...(a.legacyResumed === true || b.legacyResumed === true ? { legacyResumed: true } : {}),
             written: aw.map((w, i) => w || bw[i] === true),
             seq: Math.max(seqOf(a), seqOf(b)),
             retired: a.retired === true || b.retired === true,
@@ -7464,6 +7479,7 @@ export class Writer {
         return {
           journal: {
             ...a,
+            ...(a.legacyResumed === true || b.legacyResumed === true ? { legacyResumed: true } : {}),
             files: aFiles,
             written: aFiles.map(() => true),
             seq: Math.max(seqOf(a), seqOf(b)),
@@ -7500,10 +7516,25 @@ export class Writer {
     const first = await doneIn(entries)
     if (first.done !== undefined) return { journal: first.done, filed: true }
     const doneTorn = first.torn
-    const [v1, v2] = await Promise.all([
-      this.readJournalSlot(source, source.recordKey, source.recordFiles, false),
-      this.readJournalSlot(source, source.v2RecordKey, source.v2RecordFiles, true),
-    ])
+    let v1: { found: Found | undefined; torn: boolean; rawStored?: Partial<Journal> }
+    let v2: { found: Found | undefined; torn: boolean; rawStored?: Partial<Journal> }
+    try {
+      ;[v1, v2] = await Promise.all([
+        this.readJournalSlot(source, source.recordKey, source.recordFiles, false),
+        this.readJournalSlot(source, source.v2RecordKey, source.v2RecordFiles, true),
+      ])
+    } catch (err) {
+      if (initialEntries !== undefined) {
+        let freshDone: Partial<Journal> | undefined
+        try {
+          freshDone = (await doneIn(await this.io.listDir(source.dir))).done
+        } catch {
+          throw err
+        }
+        if (freshDone !== undefined) return { journal: freshDone, filed: true }
+      }
+      throw err
+    }
     if (slots !== undefined) {
       slots.slotsRead = true
       slots.v1Stored = v1.rawStored
@@ -8326,6 +8357,7 @@ export class Writer {
       allPaths.every((p, i) => typeof foundFiles[i] === 'string' && baseOf(foundFiles[i] as string) === baseOf(p))
     if (!sameNames(allPaths, foundFiles) && !retiredPrefix) return false
     if (rewrite.sourceFnv1a === undefined && foundDigest !== undefined) rewrite.sourceFnv1a = foundDigest
+    if (found.journal.legacyResumed === true) rewrite.legacyResumed = true
     const written = writtenOf(found.journal)
     rewrite.files.forEach((file, i) => {
       if (written[i] === true) file.text = null
@@ -8553,7 +8585,10 @@ export class Writer {
         if (h.sourceFnv1a === undefined) {
           const info = await lookupV1SkippedInfo(heldDigest)
           heldListedEntries = info.listedEntries
-          if (!info.hasBackup) h.sourceFnv1a = heldDigest
+          if (!info.hasBackup) {
+            h.sourceFnv1a = heldDigest
+            h.legacyResumed = true
+          }
         }
         h.accountedRowKeys = new Set(lines.lines.map((line, i) => parentRowIdentity(line, source.name, i)))
         if (h.files.length === 0) {
@@ -8636,6 +8671,7 @@ export class Writer {
       ...outcome,
       ...source,
       ...(savedSourceFnv1a !== undefined ? { fnv1a: savedSourceFnv1a, sourceFnv1a: savedSourceFnv1a, liveDigest: savedSourceFnv1a } : {}),
+      ...(journal.legacyResumed === true ? { legacyResumed: true } : {}),
       waits: journal.waits === true || (pendingReconcile !== undefined && pendingReconcile.length > 0) || (stagedFiles !== undefined && stagedFiles.length > 0),
       filed: found.filed,
       seq: seqOf(journal),
@@ -8673,6 +8709,7 @@ export class Writer {
           if (!info.hasBackup) {
             rewrite.sourceFnv1a = curDigest
             rewrite.fnv1a ??= curDigest
+            rewrite.legacyResumed = true
           }
           if (listedOut !== undefined && info.listedEntries !== undefined) listedOut.entries = info.listedEntries
         }
@@ -8705,6 +8742,7 @@ export class Writer {
       if (!v1SkippedInfo.hasBackup) {
         rewrite.sourceFnv1a = liveDigest
         rewrite.fnv1a ??= liveDigest
+        rewrite.legacyResumed = true
       }
     }
     if (needsPendingReconcile || needsForceChildAudit) {
@@ -9730,6 +9768,7 @@ export class Writer {
         ...(uncertainLines && uncertainLines.length > 0 ? { uncertainLines } : {}),
         size,
         ...(rewrite.sourceFnv1a ? { sourceFnv1a: rewrite.sourceFnv1a } : {}),
+        ...(rewrite.legacyResumed === true ? { legacyResumed: true } : {}),
         waits,
         seq,
         files: namesNow,
@@ -11772,7 +11811,7 @@ export class Writer {
           const gMarked = indexed.gMarked
           if (scanPriorBackupsForCleanup) {
             for (const entry of entries) {
-              if (dropAll && rewrite.sourceFnv1a !== undefined && entry.size > 0 && v1SkipStashOf(entry.name) === rewrite.name) {
+              if (dropAll && rewrite.sourceFnv1a !== undefined && rewrite.legacyResumed !== true && entry.size > 0 && v1SkipStashOf(entry.name) === rewrite.name) {
                 try {
                   const sLease = (await this.io.storeGet(`lease:${dest}/${entry.name}`)) as { by?: string; holder?: string; until?: number } | undefined
                   if (
@@ -11826,6 +11865,7 @@ export class Writer {
                 (m.v1SkippedBackup === true
                   ? dropAll &&
                     rewrite.sourceFnv1a !== undefined &&
+                    rewrite.legacyResumed !== true &&
                     rewrite.sourceFnv1a === m.backupForFnv1a &&
                     rewrite.size === m.backupForSize
                   : await isBackupReplacesAccounted(m.replaces, m.backupForSize, m.backupForFnv1a, entries, companionsMap, liveFiles))
@@ -12258,6 +12298,7 @@ export class Writer {
       refusals,
       size,
       ...(rewrite.sourceFnv1a ? { sourceFnv1a: rewrite.sourceFnv1a } : {}),
+      ...(rewrite.legacyResumed === true ? { legacyResumed: true } : {}),
       waits,
       seq,
       files: allFiles,
