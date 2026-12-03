@@ -13,8 +13,8 @@
 # limitations under the License.
 
 # Offline verification for plugins/antigravity/ across Python 3.9, 3.11, 3.13,
-# and 3.15 using only the Python standard library (zero pip installs and zero
-# Google Cloud calls).
+# and 3.15 on Linux plus macOS (Python 3.13) using only the Python standard
+# library (zero pip installs and zero Google Cloud calls).
 #
 # Run here:
 #   - manifest (plugin.json) and root hooks.json structural sanity checks;
@@ -92,23 +92,86 @@ jobs:
           if not isinstance(hooks_doc, dict) or not hooks_doc:
               sys.exit("hooks.json must be a non-empty JSON object")
 
+          cmd_re = re.compile(r"^python3\s+(\./scripts/hook_entrypoint\.py)\s+([A-Za-z0-9_]+)$")
+          matcher_events = {"PreToolUse", "PostToolUse"}
+          lifecycle_events = {"SessionStart", "PreInvocation", "PostInvocation", "Stop", "SessionEnd"}
+          required_events = {"SessionStart", "PreInvocation", "PostInvocation", "Stop", "PreToolUse", "PostToolUse"}
+          known_events = matcher_events | lifecycle_events
+          checked_commands = []
+
+          def _validate_command(group_name: str, event_name: str, item: object) -> None:
+              if not isinstance(item, dict):
+                  sys.exit(f"{group_name}.{event_name} hook item must be an object")
+              if item.get("type") != "command":
+                  sys.exit(
+                      f"{group_name}.{event_name} hook item type must be 'command', "
+                      f"got {item.get('type')!r}"
+                  )
+              if "timeout" in item:
+                  timeout = item["timeout"]
+                  if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+                      sys.exit(
+                          f"{group_name}.{event_name} hook item timeout must be a positive number, "
+                          f"got {timeout!r}"
+                      )
+              cmd = item.get("command", "")
+              if not isinstance(cmd, str) or not cmd.strip():
+                  sys.exit(f"{group_name}.{event_name} hook item missing command")
+              if "PLUGIN_ROOT" in cmd:
+                  sys.exit(f"{group_name}.{event_name} command must not reference PLUGIN_ROOT: {cmd!r}")
+              match = cmd_re.fullmatch(cmd.strip())
+              if match is None:
+                  sys.exit(
+                      f"{group_name}.{event_name} command must invoke "
+                      f"'python3 ./scripts/hook_entrypoint.py <Event>', got {cmd!r}"
+                  )
+              script_rel, cmd_event = match.group(1), match.group(2)
+              if cmd_event != event_name:
+                  sys.exit(
+                      f"{group_name}.{event_name} command event {cmd_event!r} "
+                      f"does not match {event_name!r}"
+                  )
+              if not (plugin_dir / script_rel).is_file():
+                  sys.exit(f"Missing hook script referenced by {event_name}: {script_rel}")
+              checked_commands.append(cmd)
+
           for group_name, group in hooks_doc.items():
               if not isinstance(group, dict):
                   sys.exit(f"Hook group {group_name!r} must be an object")
-              for event_name in ("PreToolUse", "PostToolUse"):
-                  for entry in group.get(event_name, []):
-                      if entry.get("matcher") != "*":
-                          sys.exit(f"{group_name}.{event_name} matcher must be '*', got {entry.get('matcher')!r}")
+              missing_required = required_events - set(group.keys())
+              if missing_required:
+                  sys.exit(f"{group_name} missing required hook events: {sorted(missing_required)}")
               for event_name, entries in group.items():
-                  if not isinstance(entries, list):
-                      continue
-                  for entry in entries:
-                      cmd = entry.get("command", "")
-                      for token in cmd.split():
-                          if token.startswith("./") and not (plugin_dir / token).is_file():
-                              sys.exit(f"Missing hook script referenced by {event_name}: {token}")
+                  if event_name not in known_events:
+                      sys.exit(f"{group_name} has unknown hook event {event_name!r}")
+                  if not isinstance(entries, list) or not entries:
+                      sys.exit(f"{group_name}.{event_name} must be a non-empty list")
+                  if event_name in matcher_events:
+                      for entry in entries:
+                          if not isinstance(entry, dict) or entry.get("matcher") != "*":
+                              sys.exit(f"{group_name}.{event_name} matcher must be '*', got {entry!r}")
+                          if "command" in entry:
+                              sys.exit(f"{group_name}.{event_name} matcher entry must use nested hooks[], not command")
+                          nested = entry.get("hooks")
+                          if not isinstance(nested, list) or not nested:
+                              sys.exit(f"{group_name}.{event_name} matcher entry must define non-empty hooks[]")
+                          for sub_entry in nested:
+                              _validate_command(group_name, event_name, sub_entry)
+                  else:
+                      for entry in entries:
+                          if not isinstance(entry, dict):
+                              sys.exit(f"{group_name}.{event_name} entry must be an object")
+                          if "hooks" in entry:
+                              sys.exit(
+                                  f"{group_name}.{event_name} is a non-matcher lifecycle event "
+                                  "and must not define nested hooks[]"
+                              )
+                          _validate_command(group_name, event_name, entry)
 
-          print(f"Manifest and hooks schema OK: {name} v{manifest.get('version')}")
+          if len(checked_commands) < 6:
+              sys.exit(f"Expected at least 6 validated hook commands, found {len(checked_commands)}")
+
+          print(f"Manifest and hooks schema OK: {name} v{manifest.get('version')} ({len(checked_commands)} commands)")
           EOF
 
       - name: Antigravity plugin unit tests
@@ -250,4 +313,87 @@ jobs:
           if hits:
               sys.exit("Public OSS leak guard failed:\n" + "\n".join(hits))
           print("Public OSS leak guard OK")
+          EOF
+
+  test-macos:
+    name: Antigravity plugin tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Antigravity plugin unit tests (macOS)
+        run: python3 -B -m unittest discover -s plugins/antigravity/tests -p 'test_*.py' -v
+
+      - name: PreToolUse fail-open and zero-__pycache__ smoke check (macOS)
+        run: |
+          python3 -B - << 'EOF'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          plugin_dir = Path("plugins/antigravity").resolve()
+          with tempfile.TemporaryDirectory() as tmp:
+              env = os.environ.copy()
+              env["HOME"] = tmp
+              env["TMPDIR"] = tmp
+              env["BQAA_TRACE_ENABLED"] = "false"
+
+              proc = subprocess.run(
+                  [sys.executable, "./scripts/hook_entrypoint.py", "PreToolUse"],
+                  cwd=plugin_dir,
+                  input='{"conversationId":"conv-macos","toolCall":{"name":"read_file","args":{},"id":"t1"}}',
+                  text=True,
+                  capture_output=True,
+                  env=env,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  sys.exit(f"PreToolUse returned {proc.returncode}: {proc.stderr}")
+              out = json.loads(proc.stdout)
+              if out != {"decision": "allow"}:
+                  sys.exit(f"PreToolUse emitted {out!r}, expected {{'decision': 'allow'}}")
+
+          pycache = list(plugin_dir.rglob("__pycache__"))
+          if pycache:
+              sys.exit(f"Unexpected __pycache__ directories: {pycache}")
+          print("macOS hook fail-open and zero-__pycache__ smoke check OK")
+          EOF
+
+      - name: Operator CLI smoke check (macOS)
+        run: |
+          python3 -B - << 'EOF'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          cli = Path("plugins/antigravity/scripts/bqaa_agy.py").resolve()
+          with tempfile.TemporaryDirectory() as tmp:
+              env = os.environ.copy()
+              env["HOME"] = tmp
+              env["TMPDIR"] = tmp
+
+              status_proc = subprocess.run(
+                  [sys.executable, "-B", str(cli), "--json", "status"],
+                  text=True,
+                  capture_output=True,
+                  env=env,
+                  check=False,
+              )
+              if status_proc.returncode != 0:
+                  sys.exit(f"bqaa_agy.py --json status failed: {status_proc.stderr}")
+              json.loads(status_proc.stdout)
+          print("macOS operator CLI smoke check OK")
           EOF
