@@ -7451,22 +7451,29 @@ export class Writer {
     const otherWritten = newest === stored ? b : a
     const newestDigest = newest === stored ? storedDigest : filedDigest
     const otherDigest = newest === stored ? filedDigest : storedDigest
-    const absorbedFromOther = otherWritten.some((w, i) => w === true && newestWritten[i] !== true)
+    const mergedDigest = newestDigest ?? otherDigest
+    const otherAddsUnverified =
+      otherDigest === undefined &&
+      (otherWritten.some((w, i) => w === true && newestWritten[i] !== true) ||
+        (other.retired === true && newest.retired !== true))
+    const newestIsDigestLessWithOtherDigest = newestDigest === undefined && otherDigest !== undefined
+    const absorbedUnverified = otherAddsUnverified || newestIsDigestLessWithOtherDigest
     const mergedLegacy =
       stored.legacyResumed === true ||
       filed.legacyResumed === true ||
-      (newestDigest !== undefined && absorbedFromOther && otherDigest === undefined)
+      (mergedDigest !== undefined && absorbedUnverified)
     const mergedVerified =
       mergedLegacy &&
-      newestDigest !== undefined &&
+      mergedDigest !== undefined &&
+      !absorbedUnverified &&
       (newest.legacyResumed !== true || newest.legacyPartsVerified === true) &&
-      (other.legacyResumed !== true || other.legacyPartsVerified === true) &&
-      (!absorbedFromOther || otherDigest === newestDigest)
+      (other.legacyResumed !== true || other.legacyPartsVerified === true)
     const { legacyPartsVerified: _dropNewestVerified, ...newestRest } = newest
     return {
       found: {
         journal: {
           ...newestRest,
+          ...(mergedDigest !== undefined ? { sourceFnv1a: mergedDigest } : {}),
           ...(mergedLegacy ? { legacyResumed: true } : {}),
           ...(mergedVerified ? { legacyPartsVerified: true } : {}),
           written: a.map((w, i) => w || b[i] === true),
@@ -7493,6 +7500,13 @@ export class Writer {
     if (v2.found === undefined) return v1.found
     const a = v1.found.journal
     const b = v2.found.journal
+    // If this v2 checkpoint explicitly recorded that it superseded this exact
+    // stale unretired v1 snapshot (which could neither be deleted nor
+    // neutralized in place), resume v2 cleanly before considering any merge so
+    // stale v1 `written`/`retired` bits can never leak into v2.
+    if (matchesSupersededV1(a, normalizeSupersededV1(b.supersedesV1))) {
+      return v2.found
+    }
     const aFiles = Array.isArray(a.files) ? a.files : []
     const bFiles = Array.isArray(b.files) ? b.files : []
     const aDigest = typeof a.sourceFnv1a === 'string' && a.sourceFnv1a !== '' ? a.sourceFnv1a : undefined
@@ -7508,21 +7522,28 @@ export class Writer {
         const otherWritten = base === a ? bw : aw
         const baseDigest = base === a ? aDigest : bDigest
         const otherDigest = base === a ? bDigest : aDigest
-        const absorbedFromOther = otherWritten.some((w, i) => w === true && baseWritten[i] !== true)
+        const mergedDigest = baseDigest ?? otherDigest
+        const otherAddsUnverified =
+          otherDigest === undefined &&
+          (otherWritten.some((w, i) => w === true && baseWritten[i] !== true) ||
+            (other.retired === true && base.retired !== true))
+        const baseIsDigestLessWithOtherDigest = baseDigest === undefined && otherDigest !== undefined
+        const absorbedUnverified = otherAddsUnverified || baseIsDigestLessWithOtherDigest
         const mergedLegacy =
           a.legacyResumed === true ||
           b.legacyResumed === true ||
-          (baseDigest !== undefined && absorbedFromOther && otherDigest === undefined)
+          (mergedDigest !== undefined && absorbedUnverified)
         const mergedVerified =
           mergedLegacy &&
-          baseDigest !== undefined &&
+          mergedDigest !== undefined &&
+          !absorbedUnverified &&
           (base.legacyResumed !== true || base.legacyPartsVerified === true) &&
-          (other.legacyResumed !== true || other.legacyPartsVerified === true) &&
-          (!absorbedFromOther || otherDigest === baseDigest)
+          (other.legacyResumed !== true || other.legacyPartsVerified === true)
         const { legacyPartsVerified: _dropBaseVerified, ...baseRest } = base
         return {
           journal: {
             ...baseRest,
+            ...(mergedDigest !== undefined ? { sourceFnv1a: mergedDigest } : {}),
             ...(mergedLegacy ? { legacyResumed: true } : {}),
             ...(mergedVerified ? { legacyPartsVerified: true } : {}),
             written: aw.map((w, i) => w || bw[i] === true),
@@ -7542,16 +7563,20 @@ export class Writer {
         seqOf(a) > seqOf(b) &&
         bFiles.every((bf, i) => typeof bf === 'string' && typeof aFiles[i] === 'string' && baseOf(aFiles[i] as string) === baseOf(bf))
       ) {
-        const mergedLegacy = a.legacyResumed === true || b.legacyResumed === true
+        const mergedDigest = aDigest ?? bDigest
+        const absorbedUnverified = aDigest === undefined && bDigest !== undefined
+        const mergedLegacy = a.legacyResumed === true || b.legacyResumed === true || absorbedUnverified
         const mergedVerified =
           mergedLegacy &&
-          aDigest !== undefined &&
+          mergedDigest !== undefined &&
+          !absorbedUnverified &&
           (a.legacyResumed !== true || a.legacyPartsVerified === true) &&
           (b.legacyResumed !== true || b.legacyPartsVerified === true)
         const { legacyPartsVerified: _dropAVerified, ...aRest } = a
         return {
           journal: {
             ...aRest,
+            ...(mergedDigest !== undefined ? { sourceFnv1a: mergedDigest } : {}),
             ...(mergedLegacy ? { legacyResumed: true } : {}),
             ...(mergedVerified ? { legacyPartsVerified: true } : {}),
             files: aFiles,
@@ -7563,14 +7588,6 @@ export class Writer {
           v2: true,
         }
       }
-    }
-    // If this v2 checkpoint explicitly recorded that it superseded this exact
-    // stale unretired v1 snapshot (which could neither be deleted nor
-    // neutralized in place), resume v2 cleanly across session restarts instead
-    // of reporting `'conflict'`, while leaving genuine concurrent conflicts
-    // untouched.
-    if (matchesSupersededV1(a, normalizeSupersededV1(b.supersedesV1))) {
-      return v2.found
     }
     return 'conflict'
   }
@@ -8784,7 +8801,8 @@ export class Writer {
         }
         return true
       }
-      if (!/^[WRK]*$/.test(checkOutcome.fates) || !fitsLines(lines, checkOutcome)) {
+      const uniquePaths = new Set(checkPaths.map(p => baseOf(p as string))).size === checkPaths.length
+      if (!uniquePaths || !/^[WRK]*$/.test(checkOutcome.fates) || !fitsLines(lines, checkOutcome)) {
         return liveWrittenPartsCoverAllRows()
       }
       if (checkStampedIds === true || checkStampedIds === false) {
