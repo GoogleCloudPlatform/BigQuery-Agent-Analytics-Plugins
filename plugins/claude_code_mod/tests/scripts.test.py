@@ -2950,7 +2950,7 @@ def clean_dead_letter_checks():
             ('bad-promotedAt-str', '"promotedName":"spill-sk-prom7-custom.jsonl","promotedAt":"bad"', 'invalid promotedAt'),
             ('bad-promotedAt-bool', '"promotedName":"spill-sk-prom7-custom.jsonl","promotedAt":true', 'invalid promotedAt'),
             ('bad-promotedAt-huge400', '"promotedName":"spill-sk-prom7-custom.jsonl","promotedAt":1' + '0' * 400, 'invalid promotedAt'),
-            ('bad-promotedAt-huge5000', '"promotedName":"spill-sk-prom7-custom.jsonl","promotedAt":1' + '0' * 5000, 'invalid stash header JSON'),
+            ('bad-promotedAt-huge5000', '"promotedName":"spill-sk-prom7-custom.jsonl","promotedAt":1' + '0' * 5000, ('invalid stash header JSON', 'invalid promotedAt')),
             ('bad-stagedAt-nan', '"stagedAt":NaN', 'invalid stash header JSON'),
             ('bad-stagedAt-inf', '"stagedAt":Infinity', 'invalid stash header JSON'),
         ]
@@ -2965,10 +2965,31 @@ def clean_dead_letter_checks():
                 encoding='utf-8',
             )
             st_bad, _out_bad, err_bad = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
-            if not (st_bad == 1 and expected_msg in err_bad and sk_prom7_done.exists()):
+            expected_msgs = (expected_msg,) if isinstance(expected_msg, str) else expected_msg
+            if not (st_bad == 1 and any(m in err_bad for m in expected_msgs) and sk_prom7_done.exists()):
                 bad_prom_ok = False
                 bad_prom_detail = f'{label}: status={st_bad} err={err_bad!r}'
                 break
+        if bad_prom_ok and hasattr(sys, 'set_int_max_str_digits') and hasattr(sys, 'get_int_max_str_digits'):
+            # On capped interpreters (e.g. stock CPython with the default 4300-digit cap),
+            # also exercise the 5001-digit promotedAt case with the digit cap lifted so both
+            # the JSON-parse error and OverflowError rejection paths stay pinned.
+            prev_limit = sys.get_int_max_str_digits()
+            try:
+                sys.set_int_max_str_digits(0)
+                sk_stash7.write_text(
+                    seal(
+                        '{"v1SkippedStash":true,"parent":"spill-sk-p7.jsonl","deliverName":"spill-sk-d7.jsonl",'
+                        '"promotedName":"spill-sk-prom7-custom.jsonl","promotedAt":1' + '0' * 5000 + '}\n{"row":1}\n'
+                    ),
+                    encoding='utf-8',
+                )
+                st_unl, _out_unl, err_unl = call(clean.main, '--dir', str(sf_dir.parent), '--execute')
+                if not (st_unl == 1 and 'invalid promotedAt' in err_unl and sk_prom7_done.exists()):
+                    bad_prom_ok = False
+                    bad_prom_detail = f'bad-promotedAt-huge5000-unbounded: status={st_unl} err={err_unl!r}'
+            finally:
+                sys.set_int_max_str_digits(prev_limit)
         if bad_prom_ok:
             for label, body_text, expected_msg in [
                 (

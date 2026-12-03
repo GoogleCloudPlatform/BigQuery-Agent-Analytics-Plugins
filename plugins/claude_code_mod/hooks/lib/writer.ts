@@ -272,12 +272,20 @@ type V1SkippedStash = {
   promotedAt?: number
 }
 
+type DirEntry = { name: string; kind: string; size: number; mtimeMs?: number }
+
 type V1SkippedRunIndex = {
   getStashesForParent: (
     parentName: string,
     parentSize: number,
     parentDigest: string,
-  ) => Promise<{ hasBackup: boolean; v1WrittenParts: V1WrittenPartRef[]; v1Fates?: string; v1Files?: string[] }>
+  ) => Promise<{
+    hasBackup: boolean
+    v1WrittenParts: V1WrittenPartRef[]
+    v1Fates?: string
+    v1Files?: string[]
+    listedEntries?: readonly DirEntry[]
+  }>
 }
 
 // Exact content identity of a pre-dispatch standalone backup (`parent: null`)
@@ -4919,12 +4927,16 @@ export class Writer {
         }
         // Revalidate negative lookups (and legacy-only matches, which may have
         // been migrated into a `v1skip-*` stash carrying `v1WrittenParts` since
-        // our initial listing) under the held parent lease. Unchanged
-        // already-indexed guards require zero extra file reads, preserving O(N)
-        // guard read scaling.
+        // our initial listing) via a fresh directory listing after both the
+        // parent read and any awaited guard indexing. When no further I/O runs
+        // after this listing, return `listedEntries` so an immediate `writeOut`
+        // can reuse it for its initial done-mark scan with zero extra `listDir`
+        // calls while preserving O(N) guard read scaling.
+        let listedEntries: readonly DirEntry[] | undefined
         if (!hasV1SkipMatch) {
           try {
             const liveEntries = await this.io.listDir(dir)
+            let freshAfterList = true
             const liveSizesNow = new Map<string, number>()
             const liveParentStashes: { name: string; size: number; mtimeMs?: number }[] = []
             const liveGMarks: { markName: string; ofName: string; size: number; mtimeMs?: number }[] = []
@@ -4950,6 +4962,7 @@ export class Writer {
                 parsedV1StashCache.has(entry.name) &&
                 parsedV1StashCache.get(entry.name) !== null
               if (alreadyIndexed) continue
+              freshAfterList = false
               indexedV1StashSig.set(entry.name, sig)
               registerV1SkippedStash(parentName, entry.name, entry.size)
               const stash = await readV1SkipStashCached(entry.name, parentName)
@@ -4962,6 +4975,9 @@ export class Writer {
               for (const gm of liveGMarks) {
                 const liveSize = liveSizesNow.get(gm.ofName) ?? 0
                 if (liveSize <= 0 || gm.ofName === parentName) continue
+                const sig = `${gm.size}\0${gm.mtimeMs ?? ''}\0${liveSize}`
+                if (indexedLegacyGMarkSig.get(gm.markName) === sig) continue
+                freshAfterList = false
                 await indexLegacyGMark(gm.markName, gm.ofName, gm.size, gm.mtimeMs, liveSize)
                 if (legacyV1SkippedTorn) return { hasBackup: true, v1WrittenParts: [] }
               }
@@ -4970,6 +4986,7 @@ export class Writer {
                 hasBackup = true
               }
             }
+            if (freshAfterList) listedEntries = liveEntries
           } catch {
             return { hasBackup: true, v1WrittenParts: [] }
           }
@@ -4979,6 +4996,7 @@ export class Writer {
           v1WrittenParts: [...writtenByIdx.values()].sort((a, b) => a.index - b.index),
           ...(v1Fates !== undefined ? { v1Fates } : {}),
           ...(v1Files !== undefined ? { v1Files } : {}),
+          ...(listedEntries !== undefined ? { listedEntries } : {}),
         }
       },
     }
@@ -5853,7 +5871,8 @@ export class Writer {
             found = undefined
           }
         }
-        const known = await this.resumeRewrite(path, source, kindOf(name) ?? 'retry', held, found, trigger, v1SkippedRunIndex)
+        const resumeListed: { entries?: readonly DirEntry[] } = {}
+        const known = await this.resumeRewrite(path, source, kindOf(name) ?? 'retry', held, found, trigger, v1SkippedRunIndex, resumeListed)
         let emptied = true
         if (known === 'unaccounted' && trigger !== 'force') {
           const foreign = await this.hasActiveForeignMark(source)
@@ -5876,7 +5895,15 @@ export class Writer {
           const unwrittenUncertain = resumed.files.filter(f => f.uncertain && f.text !== null)
           let done = false
           try {
-            done = await this.writeOut(path, resumed, c, parentIndex, emptiedInRun, evictV1SkippedStash)
+            done = await this.writeOut(
+              path,
+              resumed,
+              c,
+              parentIndex,
+              emptiedInRun,
+              evictV1SkippedStash,
+              resumed.dir === dir ? resumeListed.entries : undefined,
+            )
           } finally {
             for (const f of unwrittenUncertain) {
               if (f.text === null) {
@@ -7461,6 +7488,7 @@ export class Writer {
   private async readJournal(
     source: Source,
     slots?: { slotsRead: boolean; v1Stored?: Partial<Journal>; v2Stored?: Partial<Journal> },
+    initialEntries?: readonly DirEntry[],
   ): Promise<Found | Pending | 'torn' | 'conflict' | undefined> {
     // In files of their own, each writer's, which no write of a record goes
     // to: any whole one stands, whatever another writer's late write does to
@@ -7468,7 +7496,7 @@ export class Writer {
     // too: the file's outcome may have been done, and none of it goes but by
     // /bqaa-backfill force.
     const doneIn = (entries: readonly { name: string; kind?: string; size: number }[]): Promise<{ done: Partial<Journal> | undefined; torn: boolean }> => this.doneMarks(source, entries)
-    let entries = await this.io.listDir(source.dir)
+    let entries = initialEntries ?? (await this.io.listDir(source.dir))
     const first = await doneIn(entries)
     if (first.done !== undefined) return { journal: first.done, filed: true }
     const doneTorn = first.torn
@@ -8408,6 +8436,7 @@ export class Writer {
     found: Found | undefined,
     trigger?: BackfillReport['trigger'],
     v1SkippedIndex?: V1SkippedRunIndex,
+    listedOut?: { entries?: readonly DirEntry[] },
   ): Promise<Rewrite | 'unaccounted' | undefined> {
     // Looks up any live skipped-row stash (`v1skip-*`) or legacy `g`-marked
     // `v1SkippedBackup` staged for this exact `(source.name, source.size,
@@ -8418,7 +8447,13 @@ export class Writer {
     // 0.1.3 advance can resume the remaining unwritten parts automatically.
     const lookupV1SkippedInfo = async (
       digest: string,
-    ): Promise<{ hasBackup: boolean; v1WrittenParts: V1WrittenPartRef[]; v1Fates?: string; v1Files?: string[] }> => {
+    ): Promise<{
+      hasBackup: boolean
+      v1WrittenParts: V1WrittenPartRef[]
+      v1Fates?: string
+      v1Files?: string[]
+      listedEntries?: readonly DirEntry[]
+    }> => {
       if (source.size <= 0) return { hasBackup: false, v1WrittenParts: [] }
       if (v1SkippedIndex !== undefined) {
         return v1SkippedIndex.getStashesForParent(source.name, source.size, digest)
@@ -8514,8 +8549,11 @@ export class Writer {
         if (h.sourceFnv1a !== undefined && heldDigest !== h.sourceFnv1a) return undefined
         if (h.liveDigest !== undefined && heldDigest !== h.liveDigest) return undefined
         h.liveDigest ??= heldDigest
-        if (h.sourceFnv1a === undefined && !(await lookupV1SkippedInfo(heldDigest)).hasBackup) {
-          h.sourceFnv1a = heldDigest
+        let heldListedEntries: readonly DirEntry[] | undefined
+        if (h.sourceFnv1a === undefined) {
+          const info = await lookupV1SkippedInfo(heldDigest)
+          heldListedEntries = info.listedEntries
+          if (!info.hasBackup) h.sourceFnv1a = heldDigest
         }
         h.accountedRowKeys = new Set(lines.lines.map((line, i) => parentRowIdentity(line, source.name, i)))
         if (h.files.length === 0) {
@@ -8533,6 +8571,7 @@ export class Writer {
             }
           }
         }
+        if (listedOut !== undefined && heldListedEntries !== undefined) listedOut.entries = heldListedEntries
       }
       return h
     }
@@ -8629,9 +8668,13 @@ export class Writer {
         const curDigest = fnv1a(current)
         if (savedSourceFnv1a !== undefined && curDigest !== savedSourceFnv1a) return undefined
         rewrite.liveDigest ??= curDigest
-        if (rewrite.sourceFnv1a === undefined && !(await lookupV1SkippedInfo(curDigest)).hasBackup) {
-          rewrite.sourceFnv1a = curDigest
-          rewrite.fnv1a ??= curDigest
+        if (rewrite.sourceFnv1a === undefined) {
+          const info = await lookupV1SkippedInfo(curDigest)
+          if (!info.hasBackup) {
+            rewrite.sourceFnv1a = curDigest
+            rewrite.fnv1a ??= curDigest
+          }
+          if (listedOut !== undefined && info.listedEntries !== undefined) listedOut.entries = info.listedEntries
         }
       }
       return rewrite
@@ -8648,9 +8691,17 @@ export class Writer {
     const liveDigest = fnv1a(text)
     if (savedSourceFnv1a !== undefined && liveDigest !== savedSourceFnv1a) return undefined
     rewrite.liveDigest ??= liveDigest
-    let v1SkippedInfo: { hasBackup: boolean; v1WrittenParts: V1WrittenPartRef[]; v1Fates?: string; v1Files?: string[] } | undefined
+    let v1SkippedInfo: {
+      hasBackup: boolean
+      v1WrittenParts: V1WrittenPartRef[]
+      v1Fates?: string
+      v1Files?: string[]
+      listedEntries?: readonly DirEntry[]
+    } | undefined
+    let postCertEntries: readonly DirEntry[] | undefined
     if (rewrite.sourceFnv1a === undefined) {
       v1SkippedInfo = await lookupV1SkippedInfo(liveDigest)
+      postCertEntries = v1SkippedInfo.listedEntries
       if (!v1SkippedInfo.hasBackup) {
         rewrite.sourceFnv1a = liveDigest
         rewrite.fnv1a ??= liveDigest
@@ -8674,7 +8725,10 @@ export class Writer {
         }
       }
     }
-    if (written.every(Boolean)) return rewrite
+    if (written.every(Boolean)) {
+      if (listedOut !== undefined && postCertEntries !== undefined) listedOut.entries = postCertEntries
+      return rewrite
+    }
     let texts: { kind: DeadLetterKind; text: string; uncertain?: boolean }[] | null = null
     let layoutMismatchOnDisk = false
     if (fitsLines(lines, outcome)) {
@@ -8731,6 +8785,7 @@ export class Writer {
             if (written[i] !== true) continue
             const partBase = baseOf(generatedPaths[i] as string)
             const partPath = joinPath(source.dir, partBase)
+            postCertEntries = undefined
             if (this.io.exists !== undefined && !(await this.io.exists(partPath))) continue
             let curText = ''
             try {
@@ -8820,6 +8875,7 @@ export class Writer {
       text: written[i] === true ? null : (texts[i]?.text ?? ''),
       ...(journal.uncertain?.[i] === true || texts[i]?.uncertain === true ? { uncertain: true } : {}),
     }))
+    if (listedOut !== undefined && postCertEntries !== undefined) listedOut.entries = postCertEntries
     return rewrite
   }
 
@@ -8851,12 +8907,13 @@ export class Writer {
     parentIndex?: RunParentIndex,
     emptiedInRun?: Set<string>,
     onV1StashEmptied?: (parentName: string, stashName: string) => void,
+    initialEntries?: readonly DirEntry[],
   ): Promise<boolean> {
     rewrite.deferredByLease = undefined
     if (rewrite.fnv1a === undefined && rewrite.sourceFnv1a !== undefined) rewrite.fnv1a = rewrite.sourceFnv1a
     this.rewrites.set(path, rewrite)
     const initialSlots: { slotsRead: boolean; v1Stored?: Partial<Journal>; v2Stored?: Partial<Journal> } = { slotsRead: false }
-    const found = Writer.recorded(await this.readJournal(rewrite, initialSlots))
+    const found = Writer.recorded(await this.readJournal(rewrite, initialSlots, initialEntries))
     const normalizeSlot = (val: unknown): Partial<Journal> | 'torn' | undefined => {
       if (isClearedSlot(val)) return undefined
       return typeof val === 'object' && val !== null && !Array.isArray(val) ? (val as Partial<Journal>) : 'torn'
