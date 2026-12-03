@@ -298,14 +298,22 @@ type BackupFile = { name: string; size: number; fnv1a: string; replaces: string;
 // subsequent 0.1.4 sessions to resume v2 instead of stalling in `'conflict'`.
 type SupersededV1 = { size: number; seq: number; fates: string; files: string[] }
 
+type DoneMarkTrust = 'any' | 'verified' | 'strict-non-legacy'
+
 type Rewrite = Outcome &
   Source & {
     sourceFnv1a?: string
     // True when `sourceFnv1a` was inferred while resuming a digest-less legacy
-    // checkpoint rather than from a fresh 0.1.4 send; retired marks carrying
-    // this flag preserve equal-size generation identity without discarding
-    // still-live skipped-row stashes or legacy `v1SkippedBackup` files.
+    // checkpoint (or absorbing unwritten parts from a digest-less 0.1.3 peer)
+    // rather than from a fresh 0.1.4 send; retired marks carrying this flag
+    // preserve equal-size generation identity without discarding still-live
+    // skipped-row stashes or legacy `v1SkippedBackup` files.
     legacyResumed?: boolean
+    // True alongside `legacyResumed: true` only when live written leftover
+    // parts on disk physically proved this parent generation's rows; allows
+    // non-stash pre-dispatch backups and child reconciliation to treat the
+    // retired mark as verified while skipped-row stashes remain strictly guarded.
+    legacyPartsVerified?: boolean
     // In-memory digest of the live source bytes read during `resumeRewrite`,
     // used to detect concurrent source swaps before truncation WITHOUT
     // certifying `sourceFnv1a` onto journals resumed from digest-less 0.1.3 records.
@@ -394,6 +402,7 @@ type Journal = Outcome & {
   size: number
   sourceFnv1a?: string
   legacyResumed?: boolean
+  legacyPartsVerified?: boolean
   files: string[]
   written: boolean[]
   adopted?: string[]
@@ -3956,7 +3965,12 @@ export class Writer {
             // `event_id` in queries).
             const delivered =
               hasExpected && expected.fnv1a !== ''
-                ? nonSentinels.some(rec => typeof rec.sourceFnv1a === 'string' && rec.sourceFnv1a === expected.fnv1a)
+                ? nonSentinels.some(
+                    rec =>
+                      typeof rec.sourceFnv1a === 'string' &&
+                      rec.sourceFnv1a === expected.fnv1a &&
+                      (rec.legacyResumed !== true || rec.legacyPartsVerified === true),
+                  )
                 : nonSentinels.length > 0
             if (!delivered) return 'missing'
           }
@@ -4167,6 +4181,7 @@ export class Writer {
                     sDone.records.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0),
                     sRef.fnv1a,
                     true,
+                    'verified',
                   )
                   if (sMatches.some(rec => normalizeSkippedRowKeys(rec.skippedRowKeys).length === 0)) {
                     if (sRef.rowKeys !== undefined && sRef.rowKeys.length > 0) {
@@ -4257,6 +4272,7 @@ export class Writer {
               childDoneAll.records.filter(rec => !isEmptiedSentinel(rec)),
               backup.forFnv1a,
               true,
+              'verified',
             )
             if (matchingChildMarks.length > 0) {
               let childFullyCovered = matchingChildMarks.some(rec => normalizeSkippedRowKeys(rec.skippedRowKeys).length === 0)
@@ -4640,6 +4656,8 @@ export class Writer {
                   { ...sourceFor(dir, ref.name, ref.size, c), live: false },
                   entries,
                   ref.fnv1a !== '' ? ref.fnv1a : undefined,
+                  false,
+                  'verified',
                 )
                 if (!childDone.torn && childDone.matched) continue
               }
@@ -4735,7 +4753,7 @@ export class Writer {
                 }
                 const nonSentinelChildMarks = childDoneAll.records.filter(rec => !isEmptiedSentinel(rec))
                 const expectedDigest = ref.fnv1a !== '' ? ref.fnv1a : undefined
-                const matchingChildMarks = Writer.matchingDoneMarks(nonSentinelChildMarks, expectedDigest)
+                const matchingChildMarks = Writer.matchingDoneMarks(nonSentinelChildMarks, expectedDigest, false, 'verified')
                 const coversTarget = matchingChildMarks.some(rec => {
                   const skipped = normalizeSkippedRowKeys(rec.skippedRowKeys)
                   if (skipped.length === 0) return true
@@ -5316,7 +5334,7 @@ export class Writer {
                       break
                     }
                     const legNonSentinels = legDone.records.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0)
-                    if (Writer.matchesDoneMarks(legNonSentinels, freshStash.partFnv1a)) {
+                    if (Writer.matchesDoneMarks(legNonSentinels, freshStash.partFnv1a, 'strict-non-legacy')) {
                       alreadyDelivered = true
                       promotedName = of
                       break
@@ -5376,7 +5394,7 @@ export class Writer {
                   break
                 }
                 const dNonSentinels = dDone.records.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0)
-                const strictDelivered = Writer.matchingDoneMarks(dNonSentinels, freshStash.partFnv1a, true).length > 0
+                const strictDelivered = Writer.matchingDoneMarks(dNonSentinels, freshStash.partFnv1a, true, 'strict-non-legacy').length > 0
                 const digestlessDeliveredAfterPromotion =
                   !strictDelivered &&
                   freshStash.promotedName === candName &&
@@ -7419,11 +7437,29 @@ export class Writer {
     const a = writtenOf(stored)
     const b = writtenOf(filed)
     const newest = seqOf(filed) >= seqOf(stored) ? filed : stored
+    const other = newest === stored ? filed : stored
+    const newestWritten = newest === stored ? a : b
+    const otherWritten = newest === stored ? b : a
+    const newestDigest = typeof newest.sourceFnv1a === 'string' && newest.sourceFnv1a !== '' ? newest.sourceFnv1a : undefined
+    const otherDigest = typeof other.sourceFnv1a === 'string' && other.sourceFnv1a !== '' ? other.sourceFnv1a : undefined
+    const absorbedFromOther = otherWritten.some((w, i) => w === true && newestWritten[i] !== true)
+    const mergedLegacy =
+      stored.legacyResumed === true ||
+      filed.legacyResumed === true ||
+      (newestDigest !== undefined && absorbedFromOther && otherDigest === undefined)
+    const mergedVerified =
+      mergedLegacy &&
+      newestDigest !== undefined &&
+      (newest.legacyResumed !== true || newest.legacyPartsVerified === true) &&
+      (other.legacyResumed !== true || other.legacyPartsVerified === true) &&
+      (!absorbedFromOther || otherDigest !== undefined)
+    const { legacyPartsVerified: _dropNewestVerified, ...newestRest } = newest
     return {
       found: {
         journal: {
-          ...newest,
-          ...(stored.legacyResumed === true || filed.legacyResumed === true ? { legacyResumed: true } : {}),
+          ...newestRest,
+          ...(mergedLegacy ? { legacyResumed: true } : {}),
+          ...(mergedVerified ? { legacyPartsVerified: true } : {}),
           written: a.map((w, i) => w || b[i] === true),
           seq: Math.max(seqOf(stored), seqOf(filed)),
           retired: stored.retired === true || filed.retired === true,
@@ -7455,10 +7491,28 @@ export class Writer {
         const aw = writtenOf(a)
         const bw = writtenOf(b)
         const base = a.retired === true && b.retired !== true && seqOf(a) > seqOf(b) ? a : b
+        const other = base === a ? b : a
+        const baseWritten = base === a ? aw : bw
+        const otherWritten = base === a ? bw : aw
+        const baseDigest = typeof base.sourceFnv1a === 'string' && base.sourceFnv1a !== '' ? base.sourceFnv1a : undefined
+        const otherDigest = typeof other.sourceFnv1a === 'string' && other.sourceFnv1a !== '' ? other.sourceFnv1a : undefined
+        const absorbedFromOther = otherWritten.some((w, i) => w === true && baseWritten[i] !== true)
+        const mergedLegacy =
+          a.legacyResumed === true ||
+          b.legacyResumed === true ||
+          (baseDigest !== undefined && absorbedFromOther && otherDigest === undefined)
+        const mergedVerified =
+          mergedLegacy &&
+          baseDigest !== undefined &&
+          (base.legacyResumed !== true || base.legacyPartsVerified === true) &&
+          (other.legacyResumed !== true || other.legacyPartsVerified === true) &&
+          (!absorbedFromOther || otherDigest !== undefined)
+        const { legacyPartsVerified: _dropBaseVerified, ...baseRest } = base
         return {
           journal: {
-            ...base,
-            ...(a.legacyResumed === true || b.legacyResumed === true ? { legacyResumed: true } : {}),
+            ...baseRest,
+            ...(mergedLegacy ? { legacyResumed: true } : {}),
+            ...(mergedVerified ? { legacyPartsVerified: true } : {}),
             written: aw.map((w, i) => w || bw[i] === true),
             seq: Math.max(seqOf(a), seqOf(b)),
             retired: a.retired === true || b.retired === true,
@@ -7476,10 +7530,19 @@ export class Writer {
         seqOf(a) > seqOf(b) &&
         bFiles.every((bf, i) => typeof bf === 'string' && typeof aFiles[i] === 'string' && baseOf(aFiles[i] as string) === baseOf(bf))
       ) {
+        const aDigest = typeof a.sourceFnv1a === 'string' && a.sourceFnv1a !== '' ? a.sourceFnv1a : undefined
+        const mergedLegacy = a.legacyResumed === true || b.legacyResumed === true
+        const mergedVerified =
+          mergedLegacy &&
+          aDigest !== undefined &&
+          (a.legacyResumed !== true || a.legacyPartsVerified === true) &&
+          (b.legacyResumed !== true || b.legacyPartsVerified === true)
+        const { legacyPartsVerified: _dropAVerified, ...aRest } = a
         return {
           journal: {
-            ...a,
-            ...(a.legacyResumed === true || b.legacyResumed === true ? { legacyResumed: true } : {}),
+            ...aRest,
+            ...(mergedLegacy ? { legacyResumed: true } : {}),
+            ...(mergedVerified ? { legacyPartsVerified: true } : {}),
             files: aFiles,
             written: aFiles.map(() => true),
             seq: Math.max(seqOf(a), seqOf(b)),
@@ -7627,6 +7690,8 @@ export class Writer {
     const marks = entries.filter(entry => (entry.kind === undefined || entry.kind === 'file') && entry.size > 0 && doneMarkerOf(entry.name, source.name) !== null)
     if (marks.length === 0) return Promise.resolve({ done: undefined, torn: false })
     const hasDigest = (j: Partial<Journal>): boolean => typeof j.sourceFnv1a === 'string' && j.sourceFnv1a !== ''
+    const digestRank = (j: Partial<Journal>): number =>
+      !hasDigest(j) ? 0 : j.legacyResumed !== true ? 3 : j.legacyPartsVerified === true ? 2 : 1
     return this.doneMarksAll(source, marks).then(({ records, torn }) => {
       let done: Partial<Journal> | undefined
       for (const kept of records) {
@@ -7636,10 +7701,11 @@ export class Writer {
         }
         const ks = seqOf(kept)
         const ds = seqOf(done)
-        // Prefer a same-seq `sourceFnv1a`-tagged mark over a digest-less 0.1.3
-        // mark regardless of filename sort order so equal-size digest checks
-        // never skip `strictFnv1a` validation.
-        if (ks > ds || (ks === ds && (hasDigest(kept) || !hasDigest(done)))) done = kept
+        // Prefer a same-seq certified `sourceFnv1a` mark over a verified legacy
+        // mark, over an unverified legacy mark, over a digest-less 0.1.3 mark
+        // regardless of filename sort order so equal-size digest checks never
+        // skip `strictFnv1a` validation.
+        if (ks > ds || (ks === ds && digestRank(kept) >= digestRank(done))) done = kept
       }
       return { done, torn }
     })
@@ -7647,13 +7713,23 @@ export class Writer {
 
   // Returns the authoritative retired done marks matching an expected content
   // digest without unmasking an older or same-seq digest-less 0.1.3 mark
-  // superseded by a newer 0.1.4 `sourceFnv1a` mark.
+  // superseded by a newer 0.1.4 `sourceFnv1a` mark. `trust` controls whether
+  // `legacyResumed: true` marks qualify: `'any'` accepts all (generation
+  // identity), `'verified'` requires `legacyPartsVerified === true` on legacy
+  // marks (backup/replacement proof), and `'strict-non-legacy'` rejects all
+  // `legacyResumed` marks (skipped-row stash/backup discard & dedup). Rejected
+  // inferred marks advance `maxExplicitMismatchSeq` so they never unmask older
+  // digest-less 0.1.3 marks.
   private static matchingDoneMarks(
     records: readonly Partial<Journal>[],
     digest?: string,
     strictDigest = false,
+    trust: DoneMarkTrust = strictDigest ? 'verified' : 'any',
   ): Partial<Journal>[] {
     if (records.length === 0) return []
+    const trusted = (r: Partial<Journal>): boolean =>
+      trust === 'any' ||
+      (trust === 'verified' ? r.legacyResumed !== true || r.legacyPartsVerified === true : r.legacyResumed !== true)
     if (digest === undefined || digest === '') {
       let maxSeq = -1
       for (const r of records) {
@@ -7662,14 +7738,20 @@ export class Writer {
       }
       const atMax = records.filter(r => seqOf(r) === maxSeq)
       const withDigest = atMax.filter(r => typeof r.sourceFnv1a === 'string' && r.sourceFnv1a !== '')
-      return withDigest.length > 0 ? withDigest : atMax
+      const chosen = withDigest.length > 0 ? withDigest : atMax
+      return chosen.filter(trusted)
     }
     const exact: Partial<Journal>[] = []
     let maxExplicitMismatchSeq = -1
     for (const r of records) {
       const d = typeof r.sourceFnv1a === 'string' && r.sourceFnv1a !== '' ? r.sourceFnv1a : undefined
       if (d === digest) {
-        exact.push(r)
+        if (trusted(r)) {
+          exact.push(r)
+        } else {
+          const s = seqOf(r)
+          if (s > maxExplicitMismatchSeq) maxExplicitMismatchSeq = s
+        }
       } else if (d !== undefined) {
         const s = seqOf(r)
         if (s > maxExplicitMismatchSeq) maxExplicitMismatchSeq = s
@@ -7686,8 +7768,12 @@ export class Writer {
   // Matches retired done marks against an expected content digest without
   // unmasking an older or same-seq digest-less 0.1.3 mark superseded by a
   // newer 0.1.4 `sourceFnv1a` mark.
-  private static matchesDoneMarks(records: readonly Partial<Journal>[], digest?: string): boolean {
-    return Writer.matchingDoneMarks(records, digest).length > 0
+  private static matchesDoneMarks(
+    records: readonly Partial<Journal>[],
+    digest?: string,
+    trust: DoneMarkTrust = 'any',
+  ): boolean {
+    return Writer.matchingDoneMarks(records, digest, false, trust).length > 0
   }
 
   private async readLiveJournal(
@@ -7757,11 +7843,12 @@ export class Writer {
     entries: readonly { name: string; kind?: string; size: number }[],
     digest?: string,
     strictDigest = false,
+    trust: DoneMarkTrust = strictDigest ? 'verified' : 'any',
   ): Promise<{ matched: boolean; torn: boolean }> {
     const { records, torn } = await this.doneMarksAll({ ...source, fnv1a: undefined, strictFnv1a: undefined }, entries)
     if (torn) return { matched: false, torn: true }
     const nonSentinels = records.filter(r => !isEmptiedSentinel(r))
-    return { matched: Writer.matchingDoneMarks(nonSentinels, digest, strictDigest).length > 0, torn: false }
+    return { matched: Writer.matchingDoneMarks(nonSentinels, digest, strictDigest, trust).length > 0, torn: false }
   }
 
   private async readJournalSlotAll(
@@ -8356,9 +8443,36 @@ export class Writer {
       found.journal.fates === rewrite.fates &&
       allPaths.every((p, i) => typeof foundFiles[i] === 'string' && baseOf(foundFiles[i] as string) === baseOf(p))
     if (!sameNames(allPaths, foundFiles) && !retiredPrefix) return false
-    if (rewrite.sourceFnv1a === undefined && foundDigest !== undefined) rewrite.sourceFnv1a = foundDigest
-    if (found.journal.legacyResumed === true) rewrite.legacyResumed = true
     const written = writtenOf(found.journal)
+    const absorbedUnwritten = rewrite.files.some((file, i) => file.text !== null && written[i] === true)
+    const foundCoversRewriteWritten = rewrite.files.every((file, i) => file.text !== null || written[i] === true)
+    const foundCertifiesWritten =
+      foundDigest !== undefined && found.journal.legacyResumed !== true && foundCoversRewriteWritten
+    if (rewrite.sourceFnv1a === undefined && foundDigest !== undefined) {
+      rewrite.sourceFnv1a = foundDigest
+      if (found.journal.legacyResumed === true || !foundCertifiesWritten) {
+        rewrite.legacyResumed = true
+        if (found.journal.legacyPartsVerified === true && foundCoversRewriteWritten) {
+          rewrite.legacyPartsVerified = true
+        } else {
+          delete rewrite.legacyPartsVerified
+        }
+      }
+    } else if (rewrite.sourceFnv1a !== undefined && foundCertifiesWritten) {
+      delete rewrite.legacyResumed
+      delete rewrite.legacyPartsVerified
+    } else if (
+      rewrite.sourceFnv1a !== undefined &&
+      (found.journal.legacyResumed === true || (absorbedUnwritten && foundDigest === undefined))
+    ) {
+      rewrite.legacyResumed = true
+      if (
+        (absorbedUnwritten && foundDigest === undefined) ||
+        (found.journal.legacyResumed === true && found.journal.legacyPartsVerified !== true)
+      ) {
+        delete rewrite.legacyPartsVerified
+      }
+    }
     rewrite.files.forEach((file, i) => {
       if (written[i] === true) file.text = null
     })
@@ -8569,6 +8683,168 @@ export class Writer {
         return { hasBackup: true, v1WrittenParts: [] }
       }
     }
+    const matchesPartText = (curText: string, expected: string | undefined): boolean =>
+      expected !== undefined && (curText === expected || curText === stripParentSeal(expected))
+    const canonicalJson = (v: unknown): string => {
+      if (v === null || typeof v !== 'object') return JSON.stringify(v)
+      if (Array.isArray(v)) return `[${v.map(x => (x === undefined ? 'null' : canonicalJson(x))).join(',')}]`
+      const obj = v as Record<string, unknown>
+      const keys = Object.keys(obj)
+        .filter(k => obj[k] !== undefined)
+        .sort()
+      return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`
+    }
+    const rowPayloadSig = (line: DeadLetterLine): string => `${line.table}\0${canonicalJson(line.row)}`
+    // Returns true when live written leftover parts on disk physically account
+    // for every row in `lines` — either via exact leftover-layout bytes with no
+    // `'L'` fates, or via canonical `(table, row)` multiset containment across
+    // live deliverable (`spill`/`retry`) written parts parented to `source.name`.
+    const writtenPartsAccountForParent = async (
+      lines: ParsedFile,
+      checkOutcome: Outcome,
+      checkPaths: readonly string[],
+      checkWritten: readonly boolean[],
+      checkStampedIds: boolean | undefined,
+      checkAdopted: readonly string[] | undefined,
+      checkSkippedRowKeys: readonly string[] | undefined,
+      preReadParts?: ReadonlyMap<number, string | null>,
+      matchedOldParts?: ReadonlySet<number>,
+      onDiskRead?: () => void,
+    ): Promise<boolean> => {
+      if (!lines.complete) return false
+      if (checkAdopted !== undefined && checkAdopted.length > 0) return false
+      if (checkSkippedRowKeys !== undefined && checkSkippedRowKeys.length > 0) return false
+      const readCache = new Map<number, string | null>()
+      const readPart = async (idx: number): Promise<string | null> => {
+        if (matchedOldParts?.has(idx)) return null
+        if (readCache.has(idx)) return readCache.get(idx) ?? null
+        if (preReadParts?.has(idx)) {
+          const cached = preReadParts.get(idx) ?? null
+          readCache.set(idx, cached)
+          return cached
+        }
+        onDiskRead?.()
+        const partPath = joinPath(source.dir, baseOf(checkPaths[idx] as string))
+        try {
+          if (this.io.exists !== undefined && !(await this.io.exists(partPath))) {
+            readCache.set(idx, null)
+            return null
+          }
+          const raw = await this.io.readFile(partPath)
+          const res = raw === '' ? null : raw
+          readCache.set(idx, res)
+          return res
+        } catch {
+          readCache.set(idx, null)
+          return null
+        }
+      }
+      const liveWrittenPartsCoverAllRows = async (): Promise<boolean> => {
+        if (lines.unreadable.length > 0 || lines.lines.length === 0) return false
+        if (checkPaths.length === 0 || !checkPaths.some((_, i) => checkWritten[i] === true)) return false
+        const covered = new Map<string, number>()
+        for (let i = 0; i < checkPaths.length; i += 1) {
+          if (checkWritten[i] !== true) continue
+          const partBase = baseOf(checkPaths[i] as string)
+          const partKind = kindOf(partBase)
+          if (partKind !== 'spill' && partKind !== 'retry') continue
+          const curText = await readPart(i)
+          if (curText === null) continue
+          const parsedPart = parseFile(curText)
+          if (!parsedPart.complete || parsedPart.unreadable.length > 0) continue
+          if (parsedPart.parent === null || baseOf(parsedPart.parent) !== source.name) continue
+          for (const partLine of parsedPart.lines) {
+            const sig = rowPayloadSig(partLine)
+            covered.set(sig, (covered.get(sig) ?? 0) + 1)
+          }
+        }
+        if (covered.size === 0) return false
+        const needed = new Map<string, number>()
+        for (const parentLine of lines.lines) {
+          const sig = rowPayloadSig(parentLine)
+          needed.set(sig, (needed.get(sig) ?? 0) + 1)
+        }
+        for (const [sig, count] of needed) {
+          if ((covered.get(sig) ?? 0) < count) return false
+        }
+        return true
+      }
+      if (!/^[WRK]*$/.test(checkOutcome.fates) || !fitsLines(lines, checkOutcome)) {
+        return liveWrittenPartsCoverAllRows()
+      }
+      if (checkStampedIds === true || checkStampedIds === false) {
+        const expected = leftoverFiles(lines, fileKind, checkOutcome, source.name, checkStampedIds).files
+        if (expected.length === checkPaths.length) {
+          let exactOk = true
+          for (let i = 0; i < checkPaths.length; i += 1) {
+            if (kindOf(baseOf(checkPaths[i] as string)) !== expected[i]?.kind) {
+              exactOk = false
+              break
+            }
+            if (checkWritten[i] !== true) continue
+            const curText = await readPart(i)
+            if (curText === null || !matchesPartText(curText, expected[i]?.text)) {
+              exactOk = false
+              break
+            }
+          }
+          if (exactOk) return true
+        }
+        return liveWrittenPartsCoverAllRows()
+      }
+      const unstampedRes = leftoverFiles(lines, fileKind, checkOutcome, source.name, false)
+      const stampedRes = leftoverFiles(lines, fileKind, checkOutcome, source.name, true)
+      if (!stampedRes.stampedIds) {
+        if (unstampedRes.files.length === checkPaths.length) {
+          let exactOk = true
+          for (let i = 0; i < checkPaths.length; i += 1) {
+            if (kindOf(baseOf(checkPaths[i] as string)) !== unstampedRes.files[i]?.kind) {
+              exactOk = false
+              break
+            }
+            if (checkWritten[i] !== true) continue
+            const curText = await readPart(i)
+            if (curText === null || !matchesPartText(curText, unstampedRes.files[i]?.text)) {
+              exactOk = false
+              break
+            }
+          }
+          if (exactOk) return true
+        }
+        return liveWrittenPartsCoverAllRows()
+      }
+      const differs = !sameLeftoverPartitioning(stampedRes.files, unstampedRes.files)
+      let unstampedOk = unstampedRes.files.length === checkPaths.length
+      let stampedOk = stampedRes.files.length === checkPaths.length
+      let eitherOk = !differs && stampedOk
+      if (unstampedOk || stampedOk) {
+        for (let i = 0; i < checkPaths.length; i += 1) {
+          const partKind = kindOf(baseOf(checkPaths[i] as string))
+          const kindU = partKind !== null && partKind === unstampedRes.files[i]?.kind
+          const kindS = partKind !== null && partKind === stampedRes.files[i]?.kind
+          if (unstampedOk && !kindU) unstampedOk = false
+          if (stampedOk && !kindS) stampedOk = false
+          if (eitherOk && !kindU && !kindS) eitherOk = false
+          if (!unstampedOk && !stampedOk && !eitherOk) break
+          if (checkWritten[i] !== true) continue
+          const curText = await readPart(i)
+          if (curText === null) {
+            unstampedOk = false
+            stampedOk = false
+            eitherOk = false
+            break
+          }
+          const matchU = kindU && matchesPartText(curText, unstampedRes.files[i]?.text)
+          const matchS = kindS && matchesPartText(curText, stampedRes.files[i]?.text)
+          if (unstampedOk && !matchU) unstampedOk = false
+          if (stampedOk && !matchS) stampedOk = false
+          if (eitherOk && !matchU && !matchS) eitherOk = false
+          if (!unstampedOk && !stampedOk && !eitherOk) break
+        }
+      }
+      if (unstampedOk || stampedOk || eitherOk) return true
+      return liveWrittenPartsCoverAllRows()
+    }
     const prepareHeldForForce = async (h: Rewrite): Promise<Rewrite | undefined> => {
       if (trigger !== 'force' || found?.journal.retired === true) return h
       h.force = true
@@ -8583,11 +8859,22 @@ export class Writer {
         h.liveDigest ??= heldDigest
         let heldListedEntries: readonly DirEntry[] | undefined
         if (h.sourceFnv1a === undefined) {
+          const proven = await writtenPartsAccountForParent(
+            lines,
+            h,
+            h.files.map(f => baseOf(f.path)),
+            h.files.map(f => f.text === null),
+            h.stampedIds,
+            h.adoptedFiles,
+            h.skippedRowKeys,
+          )
           const info = await lookupV1SkippedInfo(heldDigest)
           heldListedEntries = info.listedEntries
           if (!info.hasBackup) {
             h.sourceFnv1a = heldDigest
             h.legacyResumed = true
+            if (proven) h.legacyPartsVerified = true
+            else delete h.legacyPartsVerified
           }
         }
         h.accountedRowKeys = new Set(lines.lines.map((line, i) => parentRowIdentity(line, source.name, i)))
@@ -8671,7 +8958,10 @@ export class Writer {
       ...outcome,
       ...source,
       ...(savedSourceFnv1a !== undefined ? { fnv1a: savedSourceFnv1a, sourceFnv1a: savedSourceFnv1a, liveDigest: savedSourceFnv1a } : {}),
-      ...(journal.legacyResumed === true ? { legacyResumed: true } : {}),
+      ...(savedSourceFnv1a !== undefined && journal.legacyResumed === true ? { legacyResumed: true } : {}),
+      ...(savedSourceFnv1a !== undefined && journal.legacyResumed === true && journal.legacyPartsVerified === true
+        ? { legacyPartsVerified: true }
+        : {}),
       waits: journal.waits === true || (pendingReconcile !== undefined && pendingReconcile.length > 0) || (stagedFiles !== undefined && stagedFiles.length > 0),
       filed: found.filed,
       seq: seqOf(journal),
@@ -8705,11 +8995,25 @@ export class Writer {
         if (savedSourceFnv1a !== undefined && curDigest !== savedSourceFnv1a) return undefined
         rewrite.liveDigest ??= curDigest
         if (rewrite.sourceFnv1a === undefined) {
+          const curLines = parseFile(current)
+          const proven =
+            adoptedValid &&
+            (await writtenPartsAccountForParent(
+              curLines,
+              outcome,
+              generatedPaths,
+              written,
+              stampedIds,
+              adoptedFiles,
+              skippedRowKeys,
+            ))
           const info = await lookupV1SkippedInfo(curDigest)
           if (!info.hasBackup) {
             rewrite.sourceFnv1a = curDigest
             rewrite.fnv1a ??= curDigest
             rewrite.legacyResumed = true
+            if (proven) rewrite.legacyPartsVerified = true
+            else delete rewrite.legacyPartsVerified
           }
           if (listedOut !== undefined && info.listedEntries !== undefined) listedOut.entries = info.listedEntries
         }
@@ -8737,12 +9041,18 @@ export class Writer {
     } | undefined
     let postCertEntries: readonly DirEntry[] | undefined
     if (rewrite.sourceFnv1a === undefined) {
+      const provenAllWritten =
+        written.every(Boolean) &&
+        adoptedValid &&
+        (await writtenPartsAccountForParent(lines, outcome, generatedPaths, written, stampedIds, adoptedFiles, skippedRowKeys))
       v1SkippedInfo = await lookupV1SkippedInfo(liveDigest)
       postCertEntries = v1SkippedInfo.listedEntries
       if (!v1SkippedInfo.hasBackup) {
         rewrite.sourceFnv1a = liveDigest
         rewrite.fnv1a ??= liveDigest
         rewrite.legacyResumed = true
+        if (provenAllWritten) rewrite.legacyPartsVerified = true
+        else delete rewrite.legacyPartsVerified
       }
     }
     if (needsPendingReconcile || needsForceChildAudit) {
@@ -8769,6 +9079,8 @@ export class Writer {
     }
     let texts: { kind: DeadLetterKind; text: string; uncertain?: boolean }[] | null = null
     let layoutMismatchOnDisk = false
+    const preReadDiskParts = new Map<number, string | null>()
+    const matchedOldParts = new Set<number>()
     if (fitsLines(lines, outcome)) {
       if (stampedIds === true) {
         const stampedRes = leftoverFiles(lines, fileKind, outcome, source.name, true)
@@ -8824,25 +9136,34 @@ export class Writer {
             const partBase = baseOf(generatedPaths[i] as string)
             const partPath = joinPath(source.dir, partBase)
             postCertEntries = undefined
-            if (this.io.exists !== undefined && !(await this.io.exists(partPath))) continue
+            if (this.io.exists !== undefined && !(await this.io.exists(partPath))) {
+              preReadDiskParts.set(i, null)
+              continue
+            }
             let curText = ''
             try {
               curText = await this.io.readFile(partPath)
             } catch (err) {
-              if (isNotFoundError(err)) continue
+              if (isNotFoundError(err)) {
+                preReadDiskParts.set(i, null)
+                continue
+              }
               throw err
             }
-            if (curText === '') continue
+            if (curText === '') {
+              preReadDiskParts.set(i, null)
+              continue
+            }
+            preReadDiskParts.set(i, curText)
             if (stagedOldWrittenByIdx !== undefined) {
               const oldPart = stagedOldWrittenByIdx.get(i)
               if (oldPart !== undefined && oldPart.name === partBase && utf8Length(curText) === oldPart.size && fnv1a(curText) === oldPart.fnv1a) {
+                matchedOldParts.add(i)
                 continue
               }
             }
-            const matchesPart = (expected: string | undefined): boolean =>
-              expected !== undefined && (curText === expected || curText === stripParentSeal(expected))
-            const matchUnstamped = matchesPart(unstampedRes.files[i]?.text)
-            const matchStamped = matchesPart(stampedRes.files[i]?.text)
+            const matchUnstamped = matchesPartText(curText, unstampedRes.files[i]?.text)
+            const matchStamped = matchesPartText(curText, stampedRes.files[i]?.text)
             if (unstampedFits && !matchUnstamped) unstampedFits = false
             if (stampedFits && !matchStamped) stampedFits = false
             if (eitherFits && !matchUnstamped && !matchStamped) eitherFits = false
@@ -8913,6 +9234,26 @@ export class Writer {
       text: written[i] === true ? null : (texts[i]?.text ?? ''),
       ...(journal.uncertain?.[i] === true || texts[i]?.uncertain === true ? { uncertain: true } : {}),
     }))
+    if (savedSourceFnv1a === undefined && rewrite.sourceFnv1a !== undefined && rewrite.legacyResumed === true) {
+      const proven =
+        adoptedValid &&
+        (await writtenPartsAccountForParent(
+          lines,
+          outcome,
+          generatedPaths,
+          written,
+          rewrite.stampedIds,
+          adoptedFiles,
+          skippedRowKeys,
+          preReadDiskParts,
+          matchedOldParts,
+          () => {
+            postCertEntries = undefined
+          },
+        ))
+      if (proven) rewrite.legacyPartsVerified = true
+      else delete rewrite.legacyPartsVerified
+    }
     if (listedOut !== undefined && postCertEntries !== undefined) listedOut.entries = postCertEntries
     return rewrite
   }
@@ -9205,7 +9546,11 @@ export class Writer {
           if (!fitsLines(parsedRetired, retiredOutcome)) {
             return { action: 'defer', ref: fallback, reason: `${base} no longer matches its retired record; deferring reconciliation` }
           }
-          if (retiredDigest !== undefined && retiredDigest === actualDigest) {
+          if (
+            retiredDigest !== undefined &&
+            retiredDigest === actualDigest &&
+            (childFound.journal.legacyResumed !== true || childFound.journal.legacyPartsVerified === true)
+          ) {
             return { action: 'reconciled', ref: { name: base, size: actualSize, fnv1a: actualDigest, needsLeftovers: false } }
           }
           // Legacy retired mark without `sourceFnv1a`: never fabricate proof
@@ -9768,7 +10113,10 @@ export class Writer {
         ...(uncertainLines && uncertainLines.length > 0 ? { uncertainLines } : {}),
         size,
         ...(rewrite.sourceFnv1a ? { sourceFnv1a: rewrite.sourceFnv1a } : {}),
-        ...(rewrite.legacyResumed === true ? { legacyResumed: true } : {}),
+        ...(rewrite.sourceFnv1a && rewrite.legacyResumed === true ? { legacyResumed: true } : {}),
+        ...(rewrite.sourceFnv1a && rewrite.legacyResumed === true && rewrite.legacyPartsVerified === true
+          ? { legacyPartsVerified: true }
+          : {}),
         waits,
         seq,
         files: namesNow,
@@ -10031,7 +10379,8 @@ export class Writer {
                 typeof rec.size === 'number' &&
                 rec.size > 0 &&
                 typeof rec.sourceFnv1a === 'string' &&
-                rec.sourceFnv1a === dRef.fnv1a,
+                rec.sourceFnv1a === dRef.fnv1a &&
+                (rec.legacyResumed !== true || rec.legacyPartsVerified === true),
             )
           } catch {
             rewrite.waits = true
@@ -11670,7 +12019,12 @@ export class Writer {
             const nonSentinels = repDone.records.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0)
             const delivered =
               rep.fnv1a !== ''
-                ? nonSentinels.some(rec => typeof rec.sourceFnv1a === 'string' && rec.sourceFnv1a === rep.fnv1a)
+                ? nonSentinels.some(
+                    rec =>
+                      typeof rec.sourceFnv1a === 'string' &&
+                      rec.sourceFnv1a === rep.fnv1a &&
+                      (rec.legacyResumed !== true || rec.legacyPartsVerified === true),
+                  )
                 : nonSentinels.length > 0
             if (!delivered) return false
           } catch {
@@ -11732,6 +12086,7 @@ export class Writer {
               childDoneAll.records.filter(rec => !isEmptiedSentinel(rec)),
               replacesFnv1a !== undefined && replacesFnv1a !== '' ? replacesFnv1a : undefined,
               true,
+              'verified',
             )
             if (matchingChildMarks.some(rec => normalizeSkippedRowKeys(rec.skippedRowKeys).length === 0)) {
               return true
@@ -11753,6 +12108,7 @@ export class Writer {
                   sDone.records.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0),
                   sRef.fnv1a !== '' ? sRef.fnv1a : undefined,
                   sRef.fnv1a !== '',
+                  'verified',
                 )
                 if (sMatches.some(rec => normalizeSkippedRowKeys(rec.skippedRowKeys).length === 0)) {
                   for (const k of sRef.rowKeys ?? []) deliveredKeys.add(k)
@@ -12298,7 +12654,10 @@ export class Writer {
       refusals,
       size,
       ...(rewrite.sourceFnv1a ? { sourceFnv1a: rewrite.sourceFnv1a } : {}),
-      ...(rewrite.legacyResumed === true ? { legacyResumed: true } : {}),
+      ...(rewrite.sourceFnv1a && rewrite.legacyResumed === true ? { legacyResumed: true } : {}),
+      ...(rewrite.sourceFnv1a && rewrite.legacyResumed === true && rewrite.legacyPartsVerified === true
+        ? { legacyPartsVerified: true }
+        : {}),
       waits,
       seq,
       files: allFiles,
@@ -13245,7 +13604,7 @@ export class Writer {
                       )
                       if (legDone.torn) continue
                       const nonSentinels = legDone.records.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0)
-                      if (Writer.matchesDoneMarks(nonSentinels, part.fnv1a)) {
+                      if (Writer.matchesDoneMarks(nonSentinels, part.fnv1a, 'strict-non-legacy')) {
                         deliveredByVanishedLegacy = true
                         break
                       }
@@ -13279,7 +13638,7 @@ export class Writer {
                 )
                 if (legDone.torn) throw new Error(`torn done mark on legacy skipped-row backup ${leg.name}`)
                 const nonSentinels = legDone.records.filter(rec => !isEmptiedSentinel(rec) && typeof rec.size === 'number' && rec.size > 0)
-                if (Writer.matchesDoneMarks(nonSentinels, part.fnv1a)) {
+                if (Writer.matchesDoneMarks(nonSentinels, part.fnv1a, 'strict-non-legacy')) {
                   alreadyDeliveredByLegacy = true
                   break
                 }
