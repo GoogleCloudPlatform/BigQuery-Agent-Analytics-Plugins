@@ -406,6 +406,93 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertEqual(self.server.inserted_rows, [])
         self.assertEqual(sorted(p.name for p in dest.glob("*.json")), before)
 
+    def test_drain_dest_dir_finds_dry_run_envelope_after_many_live_ones(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        dest = self.root / "external"
+        dest.mkdir()
+        limit = bqaa_agy._MTIME_SCAN_LIMIT
+        # Live envelopes sort first; the one dry-run envelope sorts last.
+        for i in range(limit + 5):
+            (dest / f"a-{i:05d}.json").write_text(json.dumps({"rows": []}))
+        (dest / "z-dry.json").write_text(json.dumps({"rows": [], "dry_run": True}))
+        self.assertTrue(bqaa_agy._dir_holds_dry_run_envelopes(dest))
+        (dest / "z-dry.json").unlink()
+        self.assertFalse(bqaa_agy._dir_holds_dry_run_envelopes(dest))
+
+    def test_dry_run_scan_skips_deeply_nested_envelope(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        dest = self.root / "nested"
+        dest.mkdir()
+        (dest / "a-deep.json").write_text("[" * 200000 + "]" * 200000)
+        self.assertFalse(bqaa_agy._dir_holds_dry_run_envelopes(dest))
+        (dest / "b-dry.json").write_text(json.dumps({"rows": [], "dry_run": True}))
+        self.assertTrue(bqaa_agy._dir_holds_dry_run_envelopes(dest))
+
+    def test_drain_skips_marker_less_envelopes_under_dry_run_dir(self) -> None:
+        """The path check alone protects <spool_root>/dry-run/dest-*."""
+        self.server = LoopbackBQServer()
+        self._enable()
+        host = self._host_dir("app-data")
+        dry_env = {"PLUGIN_DATA": str(host), "BQAA_DRY_RUN": "true"}
+        live_env = {"PLUGIN_DATA": str(host), "BQAA_DRY_RUN": "false"}
+        proc = self._cli("import", str(self._transcript()), "--json", extra_env=dry_env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        dest = Path(self._status(extra_env=dry_env)["spool"]["dest_dir"])
+        self.assertEqual(dest.parent.name, "dry-run")
+        # Strip the per-envelope marker, so only the path can stop the drain.
+        for p in dest.glob("*.json"):
+            envelope = json.loads(p.read_text(encoding="utf-8"))
+            envelope.pop("dry_run", None)
+            p.write_text(json.dumps(envelope), encoding="utf-8")
+        before = sorted(p.name for p in dest.glob("*.json"))
+        self.assertTrue(before)
+        alias = self.root / "alias"
+        alias.symlink_to(dest.parent)
+        for label, dest_arg in (("direct", str(dest)), ("symlinked parent", str(alias / dest.name))):
+            proc = self._cli("drain", "--once", "--dest-dir", dest_arg, "--json", extra_env=live_env)
+            self.assertEqual(proc.returncode, 0, f"{label}: {proc.stdout}{proc.stderr}")
+            self.assertTrue(json.loads(proc.stdout)["dry_run"], label)
+        self.assertEqual(self.server.inserted_rows, [])
+        self.assertEqual(sorted(p.name for p in dest.glob("*.json")), before)
+
+    def test_dry_run_config_never_drains_a_live_dest_dir(self) -> None:
+        self.server = LoopbackBQServer()
+        self._enable()
+        host = self._host_dir("app-data")
+        live_env = {"PLUGIN_DATA": str(host), "BQAA_DRY_RUN": "false"}
+        dry_env = {"PLUGIN_DATA": str(host), "BQAA_DRY_RUN": "true"}
+        proc = self._cli("import", str(self._transcript()), "--json", extra_env=live_env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        live_dest = Path(self._status(extra_env=live_env)["spool"]["dest_dir"])
+        self.assertNotEqual(live_dest.parent.name, "dry-run")
+        before = sorted(p.name for p in live_dest.glob("*.json"))
+        self.assertTrue(before)
+        proc = self._cli("drain", "--once", "--dest-dir", str(live_dest), "--json", extra_env=dry_env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["dry_run"])
+        self.assertEqual(self.server.inserted_rows, [])
+        self.assertEqual(sorted(p.name for p in live_dest.glob("*.json")), before)
+
+    def test_empty_or_whitespace_dest_dir_fails_fast(self) -> None:
+        self.server = LoopbackBQServer()
+        self._enable()
+        for value in ("", "   "):
+            proc = self._cli("drain", "--once", "--dest-dir", value, "--json")
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertIn("--dest-dir must not be empty", json.loads(proc.stdout)["error"])
+        self.assertEqual(self.server.inserted_rows, [])
+
+    def test_dest_dir_surrounding_whitespace_is_ignored(self) -> None:
+        import argparse  # noqa: PLC0415
+
+        import bqaa_agy  # noqa: PLC0415
+
+        args = argparse.Namespace(command="drain", dest_dir="  /tmp/x  ")
+        bqaa_agy._validate_dest_dir(args)
+        self.assertEqual(args.dest_dir, "/tmp/x")
+
     def test_live_spool_root_named_dry_run_still_drains(self) -> None:
         self.server = LoopbackBQServer()
         self._enable()
