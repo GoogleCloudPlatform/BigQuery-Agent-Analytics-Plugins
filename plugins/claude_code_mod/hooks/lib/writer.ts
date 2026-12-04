@@ -5970,30 +5970,52 @@ export class Writer {
                 } else if (heldParents.has(parentName) || leased.includes(parentName)) {
                   waitForHeldParent = true
                 } else {
-                  const pSource = { ...sourceFor(dir, parentName, -1, c), live: false }
-                  const hasUnverifiedAdoption = (j: Partial<Journal> | undefined): boolean =>
-                    j !== undefined &&
-                    Array.isArray(j.unverifiedAdopted) &&
-                    j.unverifiedAdopted.some(u => typeof u === 'string' && baseOf(u) === name)
-                  const hasPendingParentWork = (j: Partial<Journal> | undefined): boolean =>
-                    j !== undefined &&
-                    (normalizeReconciled(j.pendingReconcile, true).some(r => r.name === name) ||
-                      normalizeStagedRefs(j.stagedFiles).some(s => s.replaces === name))
-                  // Read store slots BEFORE live listDir -> doneMarksAll so concurrent
-                  // retirement writing done mark + deleting store stays linearizable.
-                  const [pv2, pv1] = await Promise.all([
-                    this.readJournalSlotAll(pSource.v2RecordKey, pSource.v2RecordFiles),
-                    this.readJournalSlotAll(pSource.recordKey, pSource.recordFiles),
-                  ])
-                  const pSlotJournals = [pv2.stored, ...pv2.filed, pv1.stored, ...pv1.filed]
-                  if (pSlotJournals.some(hasPendingParentWork)) {
+                  let parentLeasedByOther = false
+                  if (isSourceLive(parentName)) {
+                    try {
+                      const pLease = (await this.io.storeGet(`lease:${destinationDir(tableRef(c))}/${parentName}`)) as
+                        | { by?: string; holder?: string; until?: number }
+                        | undefined
+                      if (
+                        pLease &&
+                        typeof pLease.until === 'number' &&
+                        pLease.until > this.io.now() &&
+                        (pLease.by !== me || (typeof pLease.holder === 'string' && pLease.holder !== '' && pLease.holder !== this.mark))
+                      ) {
+                        parentLeasedByOther = true
+                      }
+                    } catch {
+                      // No store: fall through to journal slot & done-mark inspection.
+                    }
+                  }
+                  if (parentLeasedByOther) {
                     waitForHeldParent = true
                   } else {
-                    replayUnverifiedRetired = pSlotJournals.some(hasUnverifiedAdoption)
-                    if (!replayUnverifiedRetired) {
-                      const liveEntries = await this.io.listDir(dir)
-                      const pDoneAll = await this.doneMarksAll(pSource, liveEntries)
-                      replayUnverifiedRetired = pDoneAll.records.some(hasUnverifiedAdoption)
+                    const pSource = { ...sourceFor(dir, parentName, -1, c), live: false }
+                    const hasUnverifiedAdoption = (j: Partial<Journal> | undefined): boolean =>
+                      j !== undefined &&
+                      Array.isArray(j.unverifiedAdopted) &&
+                      j.unverifiedAdopted.some(u => typeof u === 'string' && baseOf(u) === name)
+                    const hasPendingParentWork = (j: Partial<Journal> | undefined): boolean =>
+                      j !== undefined &&
+                      (normalizeReconciled(j.pendingReconcile, true).some(r => r.name === name) ||
+                        normalizeStagedRefs(j.stagedFiles).some(s => s.replaces === name))
+                    // Read store slots BEFORE live listDir -> doneMarksAll so concurrent
+                    // retirement writing done mark + deleting store stays linearizable.
+                    const [pv2, pv1] = await Promise.all([
+                      this.readJournalSlotAll(pSource.v2RecordKey, pSource.v2RecordFiles),
+                      this.readJournalSlotAll(pSource.recordKey, pSource.recordFiles),
+                    ])
+                    const pSlotJournals = [pv2.stored, ...pv2.filed, pv1.stored, ...pv1.filed]
+                    if (isSourceLive(parentName) && pSlotJournals.some(hasPendingParentWork)) {
+                      waitForHeldParent = true
+                    } else {
+                      replayUnverifiedRetired = pSlotJournals.some(hasUnverifiedAdoption)
+                      if (!replayUnverifiedRetired) {
+                        const liveEntries = await this.io.listDir(dir)
+                        const pDoneAll = await this.doneMarksAll(pSource, liveEntries)
+                        replayUnverifiedRetired = pDoneAll.records.some(hasUnverifiedAdoption)
+                      }
                     }
                   }
                 }
@@ -8476,7 +8498,7 @@ export class Writer {
           }
         }
         if (digestOf(done) === undefined) {
-          for (const slotRec of [sub.v1Stored, v1Filed]) {
+          for (const slotRec of [sub.v1Stored, ...sub.v1Filed]) {
             if (slotRec === undefined || slotRec.size !== done.size) continue
             const recDg = digestOf(slotRec)
             if (recDg === undefined || slotRec.legacyResumed === true) continue
@@ -8736,24 +8758,35 @@ export class Writer {
     }
   }
 
-  private static retiredLacksDeliveryProof(j: Partial<Journal>): boolean {
+  private static lacksDeliveryProof(j: Partial<Journal>): boolean {
     return (
-      j.retired === true &&
-      (typeof j.sourceFnv1a !== 'string' ||
-        j.sourceFnv1a === '' ||
-        (j.legacyResumed === true && j.legacyPartsVerified !== true))
+      typeof j.sourceFnv1a !== 'string' ||
+      j.sourceFnv1a === '' ||
+      (j.legacyResumed === true && j.legacyPartsVerified !== true)
     )
+  }
+
+  private static retiredLacksDeliveryProof(j: Partial<Journal>): boolean {
+    return j.retired === true && Writer.lacksDeliveryProof(j)
   }
 
   private static matchesSupersededRecord(journal: Partial<Journal>, superseded: Partial<Journal> | undefined): boolean {
     if (Writer.sameUnaccounted(journal, superseded)) return true
-    return (
-      superseded !== undefined &&
-      superseded.retired === true &&
-      Writer.retiredLacksDeliveryProof(superseded) &&
-      Writer.retiredLacksDeliveryProof(journal) &&
-      (superseded.size === undefined || superseded.size < 0 || journal.size === superseded.size)
-    )
+    if (
+      superseded === undefined ||
+      superseded.retired !== true ||
+      !Writer.retiredLacksDeliveryProof(superseded) ||
+      (superseded.size !== undefined && superseded.size >= 0 && journal.size !== superseded.size)
+    ) {
+      return false
+    }
+    if (Writer.retiredLacksDeliveryProof(journal)) return true
+    const hasActiveV2State =
+      normalizeReconciled(journal.pendingReconcile, true).length > 0 ||
+      normalizeStagedRefs(journal.stagedFiles).length > 0 ||
+      normalizeBackups(journal.backupFiles).length > 0 ||
+      normalizeStagedRefs(journal.deliverableRefs).length > 0
+    return journal.retired !== true && !hasActiveV2State && Writer.lacksDeliveryProof(journal)
   }
 
   private static sameUnaccounted(journal: Partial<Journal>, superseded: Partial<Journal> | undefined): boolean {

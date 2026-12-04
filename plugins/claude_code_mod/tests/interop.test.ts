@@ -10415,11 +10415,13 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
     expect(h.liveDataFiles()).toEqual([])
   }
 
-  // 7. Multiple unverified retired done marks on `cN` (older 0.1.3 digest-less seq 1 + newer 0.1.4
-  // legacyResumed seq 2): superseding `m2` must NEVER unmask `m1` and empty `cN` unsent.
-  {
+  // 7. Multiple unverified records on `cN`:
+  //   - `two-done-marks`: older 0.1.3 digest-less seq 1 + newer 0.1.4 legacyResumed seq 2
+  //   - `v1-store-plus-legc`: surviving unretired 0.1.3 `store[v1]` checkpoint + newer legacyResumed done mark
+  // Superseding the retired mark must NEVER unmask the sibling record and empty `cN` unsent.
+  for (const subMode of ['two-done-marks', 'v1-store-plus-legc'] as const) {
     const h = makeInteropHarness()
-    const tag = 'multimark'
+    const tag = subMode === 'two-done-marks' ? 'multimark' : 'v1legc'
     const pN = `retry-20200101T000000001Z-${tag}-p.jsonl`
     const cN = `spill-20200101T000000002Z-${tag}-c.jsonl`
     const pT = packFiles([dlLine('retry', null, 'MULTI_P')])[0]!
@@ -10428,23 +10430,36 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
     h.files.set(`${PART_DIR}/${cN}`, cT)
     h.store.set(`replayed:${TABLE}/${pN}`, { fates: 'L', reasons: [], refusals: [], size: utf8Length(pT), waits: false, seq: 2, files: [], written: [] })
     h.store.set(`replayed:v2:${TABLE}/${pN}`, { fates: 'W', reasons: [], refusals: [], size: utf8Length(pT), waits: true, seq: 5, files: [cN], written: [true] })
-    h.files.set(
-      `${PART_DIR}/outcome-done-a013-${cN}`,
-      sealFile(
-        `${JSON.stringify({
-          fates: 'L',
-          reasons: [],
-          refusals: [],
-          size: utf8Length(cT),
-          waits: false,
-          seq: 1,
-          files: [],
-          written: [],
-          retired: true,
-          retiredAt: h.io.now(),
-        })}\n`,
-      ),
-    )
+    if (subMode === 'two-done-marks') {
+      h.files.set(
+        `${PART_DIR}/outcome-done-a013-${cN}`,
+        sealFile(
+          `${JSON.stringify({
+            fates: 'L',
+            reasons: [],
+            refusals: [],
+            size: utf8Length(cT),
+            waits: false,
+            seq: 1,
+            files: [],
+            written: [],
+            retired: true,
+            retiredAt: h.io.now(),
+          })}\n`,
+        ),
+      )
+    } else {
+      h.store.set(`replayed:${TABLE}/${cN}`, {
+        fates: 'L',
+        reasons: [],
+        refusals: [],
+        size: utf8Length(cT),
+        waits: false,
+        seq: 1,
+        files: [],
+        written: [],
+      })
+    }
     h.files.set(
       `${PART_DIR}/outcome-done-bleg-${cN}`,
       sealFile(
@@ -10516,6 +10531,7 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
     // Once `gcN` drains cleanly, `P` retires and `cN` clears cleanly without duplicating `GC_GRANDCHILD_ROW`.
     await h.newCurrent(`cur-${tag}-2`).backfill(['spill', 'retry', 'rejected'], 'force')
     expect(h.count('GC_P_ROW')).toBe(1)
+    expect(h.count('GC_CHILD_ROW')).toBe(1)
     expect(h.count('GC_GRANDCHILD_ROW')).toBe(1)
     expect(h.liveDataFiles()).toEqual([])
   }
@@ -10583,9 +10599,14 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
   // 10. Gen 2 `v1` store checkpoint with all-`true` `written: [true]` (`c2Gen2`) beside a
   // Gen 1 digest-less `0.1.3` done mark (`c1Gen1`), plus `strictFound === 'conflict'` when a
   // contradicting `liveDigest` record exists: `readLiveJournal` must NOT accept Gen 1's mark.
-  for (const variant of ['v1-written-true', 'strict-conflict'] as const) {
+  for (const variant of ['v1-written-true', 'v1-written-true-spill-first', 'strict-conflict'] as const) {
     const h = makeInteropHarness()
-    const tag = variant === 'v1-written-true' ? 'rljwrit' : 'rljconf'
+    const tag =
+      variant === 'v1-written-true'
+        ? 'rljwrit'
+        : variant === 'v1-written-true-spill-first'
+          ? 'rljwspf'
+          : 'rljconf'
     const pN = `spill-20200101T000000001Z-${tag}-p.jsonl`
     const c1Gen1 = `retry-20200101T000000000Z-${tag}-g1.jsonl`
     const c2Gen2 = `retry-20200101T000000002Z-${tag}-g2.jsonl`
@@ -10640,11 +10661,23 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
       ),
     )
 
-    const r1 = await h.newCurrent(`cur-${tag}-auto`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    const r1 = await h
+      .newCurrent(`cur-${tag}-auto`)
+      .backfill(variant === 'v1-written-true-spill-first' ? ['spill'] : ['spill', 'retry', 'rejected'], 'auto')
     if (variant === 'strict-conflict') {
       expect(r1.skippedFiles).toBe(1)
       expect(h.files.get(pPath)).toBe(pGen2)
       expect(h.count('NEW_G2_WROW')).toBe(1)
+    } else if (variant === 'v1-written-true-spill-first') {
+      expect(h.files.get(pPath)).toBe('')
+      const d2DoneMarks = [...h.files.entries()].filter(
+        ([k, v]) => k.includes(`/outcome-done-`) && k.endsWith(`-${pN}`) && v.includes(`"sourceFnv1a":"${d2}"`),
+      )
+      expect(d2DoneMarks.length).toBe(1)
+      expect(d2DoneMarks[0]![1]).toContain(c2Gen2)
+      await h.newCurrent(`cur-${tag}-auto2`).backfill(['spill', 'retry', 'rejected'], 'auto')
+      expect(h.count('NEW_G2_WROW')).toBe(1)
+      expect(h.liveDataFiles()).toEqual([])
     } else {
       await h.newCurrent(`cur-${tag}-auto2`).backfill(['spill', 'retry', 'rejected'], 'auto')
       expect(h.count('NEW_G2_WROW')).toBe(1)
@@ -10667,27 +10700,22 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
     const pDigest = fnv1a(pT)
     h.files.set(pPath, pT)
     const stashName = `retry-20200101T000000000Z-v1skip-g-${tag}-s.jsonl`
-    h.files.set(`${PART_DIR}/${stashName}`, packFiles([r0])[0]!)
+    const stashText = packFiles([r0])[0]!
+    h.files.set(`${PART_DIR}/${stashName}`, stashText)
     h.files.set(
-      `${PART_DIR}/outcome-done-bkup-${stashName}`,
+      `${PART_DIR}/outcome-done-bkupg-${stashName}`,
       sealFile(
         `${JSON.stringify({
-          fates: 'L',
-          reasons: [],
-          refusals: [],
-          size: utf8Length(packFiles([r0])[0]!),
-          waits: false,
-          seq: 1,
-          files: [],
-          written: [],
+          size: utf8Length(stashText),
+          sending: true,
+          by: 'bkupg',
+          stagedFor: pN,
+          stagedForSize: pSize,
           backup: true,
-          backupFor: pN,
+          v1SkippedBackup: true,
           backupForSize: pSize,
           backupForFnv1a: pDigest,
-          backupFnv1a: fnv1a(packFiles([r0])[0]!),
-          replaces: stashName,
-          retired: true,
-          retiredAt: h.io.now(),
+          backupFnv1a: fnv1a(stashText),
         })}\n`,
       ),
     )
@@ -10701,47 +10729,61 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
       files: [cN],
       written: [false],
     })
+    let readParent = false
     let injectedFallback = false
-    let outage = false
-    h.setPostListDir(async dir => {
-      if (dir === PART_DIR && h.files.has(`${PART_DIR}/outcome-done-bkup-${stashName}`) && !injectedFallback) {
-        injectedFallback = true
-        outage = true
-        h.files.set(
-          `${PART_DIR}/outcome-done-aold-${pN}`,
-          sealFile(
-            `${JSON.stringify({
-              fates: 'LW',
-              reasons: [],
-              refusals: [],
-              size: pSize,
-              waits: true,
-              seq: 3,
-              files: [cN],
-              written: [true],
-              retired: true,
-              retiredAt: h.io.now(),
-            })}\n`,
-          ),
-        )
-      }
+    let outageHits = 0
+    let seenSlotReads = 0
+    h.setRead(async p => {
+      if (p === pPath) readParent = true
+      return undefined
     })
     h.setStoreGet(async k => {
-      if (outage && (k === `replayed:${TABLE}/${pN}` || k === `replayed:v2:${TABLE}/${pN}`)) {
-        throw new Error('writeOut slot outage during fallbackDoneAccounts')
+      if (k === `replayed:${TABLE}/${pN}` || k === `replayed:v2:${TABLE}/${pN}`) {
+        seenSlotReads += 1
+        // After `readLiveJournal` passes and `resumeRewrite` (`lookupV1SkippedInfo`)
+        // reads `pPath` + populates `initialEntries`, trigger outage on `writeOut`'s slot read.
+        if (readParent && seenSlotReads >= 3) {
+          if (!injectedFallback) {
+            injectedFallback = true
+            h.files.set(
+              `${PART_DIR}/outcome-done-aold-${pN}`,
+              sealFile(
+                `${JSON.stringify({
+                  fates: 'LW',
+                  reasons: [],
+                  refusals: [],
+                  size: pSize,
+                  waits: true,
+                  seq: 3,
+                  files: [cN],
+                  written: [true],
+                  retired: true,
+                  retiredAt: h.io.now(),
+                })}\n`,
+              ),
+            )
+          }
+          outageHits += 1
+          throw new Error('writeOut slot outage during fallbackDoneAccounts')
+        }
       }
       return undefined
     })
 
-    const res1 = await h.newCurrent(`cur-${tag}-out`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    const res1 = await h.newCurrent(`cur-${tag}-out`).backfill(['spill'], 'auto')
     expect(res1.error).toBeNull()
+    expect(injectedFallback).toBe(true)
+    expect(outageHits).toBeGreaterThan(0)
+    expect(res1.held ?? '').toContain('writeOut slot outage during fallbackDoneAccounts')
     expect(h.files.get(pPath)).toBe(pT)
     expect(h.count('FB_UNWRITTEN_1')).toBe(0)
 
-    outage = false
+    h.setStoreGet(null)
+    h.setRead(null)
     h.files.delete(`${PART_DIR}/outcome-done-aold-${pN}`)
-    await h.newCurrent(`cur-${tag}-ok1`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    await h.newCurrent(`cur-${tag}-ok1`).backfill(['spill'], 'auto')
     await h.newCurrent(`cur-${tag}-ok2`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    expect(h.count('FB_LANDED_0')).toBeLessThanOrEqual(1)
     expect(h.count('FB_UNWRITTEN_1')).toBe(1)
     expect(h.liveDataFiles()).toEqual([])
   }
@@ -10796,6 +10838,72 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
     await h.newCurrent(`cur-${tag}-rec2`).backfill(['spill', 'retry', 'rejected'], 'force')
     expect(h.count('PH3_MIX_P')).toBe(1)
     expect(h.count('PH3_MIX_C')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+
+  // 13. Stale `pendingReconcile: [cN]` left in `store[v2]` after `P` already retired & emptied
+  // (`!isSourceLive(P)`) must NOT livelock unverified child `cN` across `auto` or `force`.
+  {
+    const h = makeInteropHarness()
+    const tag = 'stalepend'
+    const pN = `retry-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `spill-20200101T000000002Z-${tag}-c.jsonl`
+    const cT = packFiles([dlLine('spill', null, 'STALE_PEND_C')], pN)[0]!
+    h.files.set(`${PART_DIR}/${pN}`, '')
+    h.files.set(`${PART_DIR}/${cN}`, cT)
+    h.store.set(`replayed:v2:${TABLE}/${pN}`, {
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      size: 64,
+      waits: true,
+      seq: 1,
+      files: [],
+      written: [],
+      pendingReconcile: [{ name: cN, size: utf8Length(cT), fnv1a: fnv1a(cT) }],
+    })
+    h.files.set(
+      `${PART_DIR}/outcome-done-p-${pN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'W',
+          reasons: [],
+          refusals: [],
+          size: 64,
+          sourceFnv1a: '12345678',
+          waits: true,
+          seq: 3,
+          files: [cN],
+          written: [true],
+          adopted: [cN],
+          unverifiedAdopted: [cN],
+          retired: true,
+          retiredAt: h.io.now(),
+        })}\n`,
+      ),
+    )
+    h.files.set(
+      `${PART_DIR}/outcome-done-legc-${cN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'L',
+          reasons: [],
+          refusals: [],
+          size: utf8Length(cT),
+          sourceFnv1a: fnv1a(cT),
+          legacyResumed: true,
+          waits: false,
+          seq: 2,
+          files: [],
+          written: [],
+          retired: true,
+          retiredAt: h.io.now(),
+        })}\n`,
+      ),
+    )
+
+    await h.newCurrent(`cur-${tag}-auto`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    expect(h.count('STALE_PEND_C')).toBe(1)
     expect(h.liveDataFiles()).toEqual([])
   }
 })
