@@ -8097,7 +8097,36 @@ export class Writer {
             this.readJournalSlotAll(source.v2RecordKey, source.v2RecordFiles),
             this.readJournalSlotAll(source.recordKey, source.recordFiles),
           ])
+          const digestOfRec = (rec: Partial<Journal>): string | undefined =>
+            typeof rec.sourceFnv1a === 'string' && rec.sourceFnv1a !== '' ? rec.sourceFnv1a : undefined
+          const v2Records = [v2SlotAll.stored, ...v2SlotAll.filed]
+          const v1Records = [v1SlotAll.stored, ...v1SlotAll.filed]
           const foundFiles = Array.isArray(found.journal.files) ? found.journal.files : []
+          const corroboratesLegacyDone = (rec: Partial<Journal> | undefined): boolean => {
+            if (rec === undefined || rec.size !== source.size || digestOfRec(rec) !== undefined) return false
+            if (rec.legacyResumed === true) return false
+            const recFiles = Array.isArray(rec.files) ? rec.files : []
+            return (
+              seqOf(found.journal) >= seqOf(rec) &&
+              found.journal.fates === rec.fates &&
+              sameNames(foundFiles, recFiles)
+            )
+          }
+          const v2MatchingDigest = v2Records.filter(
+            (r): r is Partial<Journal> => r !== undefined && r.size === source.size && digestOfRec(r) === liveDigest,
+          )
+          const v2AlreadyCommitted = v2MatchingDigest.some(
+            r =>
+              r.retired === true ||
+              writtenOf(r).some(Boolean) ||
+              normalizeReconciled(r.reconciled).length > 0 ||
+              normalizeReconciled(r.pendingReconcile, true).length > 0 ||
+              normalizeStagedRefs(r.stagedFiles).length > 0 ||
+              normalizeStagedRefs(r.deliverableRefs).length > 0,
+          )
+          if (!v2AlreadyCommitted && v1Records.some(corroboratesLegacyDone)) {
+            return { found }
+          }
           const hasContradictingDigestRecord = (rec: Partial<Journal> | undefined, isV2: boolean): boolean => {
             if (rec === undefined || rec.size !== source.size || rec.sourceFnv1a !== liveDigest) return false
             if (isV2 || rec.retired === true) return true
@@ -8111,8 +8140,6 @@ export class Writer {
             }
             return false
           }
-          const v2Records = [v2SlotAll.stored, ...v2SlotAll.filed]
-          const v1Records = [v1SlotAll.stored, ...v1SlotAll.filed]
           if (v2Records.some(r => hasContradictingDigestRecord(r, true)) || v1Records.some(r => hasContradictingDigestRecord(r, false))) {
             const strictFound = await this.readJournal({ ...source, fnv1a: liveDigest, strictFnv1a: true })
             if (strictFound !== undefined) {
@@ -9721,7 +9748,12 @@ export class Writer {
     const ignoreSupersededDone =
       allowSupersede && rewrite.supersededUnaccounted?.retired === true ? rewrite.supersededUnaccounted : undefined
     const fallbackDoneAccounts = (done: Partial<Journal>): boolean => {
-      const expectedDigest = rewrite.sourceFnv1a ?? rewrite.liveDigest
+      const expectedDigest =
+        typeof rewrite.sourceFnv1a === 'string' && rewrite.sourceFnv1a !== ''
+          ? rewrite.sourceFnv1a
+          : typeof rewrite.liveDigest === 'string' && rewrite.liveDigest !== ''
+            ? rewrite.liveDigest
+            : undefined
       const d = typeof done.sourceFnv1a === 'string' && done.sourceFnv1a !== '' ? done.sourceFnv1a : undefined
       if (expectedDigest !== undefined && d === expectedDigest && (done.legacyResumed !== true || done.legacyPartsVerified === true)) {
         return true
@@ -9729,6 +9761,7 @@ export class Writer {
       if (expectedDigest !== undefined && rewrite.legacyResumed !== true) return false
       return (
         !rewrite.force &&
+        seqOf(done) > rewrite.seq &&
         rewrite.files.every(f => f.text === null) &&
         (rewrite.pendingReconcile?.length ?? 0) === 0 &&
         (rewrite.stagedFiles?.length ?? 0) === 0 &&
@@ -10064,6 +10097,162 @@ export class Writer {
             }
           }
           const cjFiles = Array.isArray(childFound.journal.files) ? childFound.journal.files : []
+          const childKindForParts = kindOf(base) ?? 'retry'
+          let cachedDirEntries: readonly DirEntry[] | null | undefined
+          const getDirEntries = async (): Promise<readonly DirEntry[] | null> => {
+            if (cachedDirEntries !== undefined) return cachedDirEntries
+            try {
+              cachedDirEntries = await this.io.listDir(rewrite.dir)
+            } catch {
+              cachedDirEntries = null
+            }
+            return cachedDirEntries
+          }
+          const verifyRetiredChildParts = async (): Promise<'verified-live' | 'verified-drained' | 'unverified'> => {
+            if (cjFiles.length === 0 || !fitsLines(parsedRetired, retiredOutcome)) return 'unverified'
+            const cjBases: string[] = []
+            const seenCj = new Set<string>()
+            for (const f of cjFiles) {
+              if (typeof f !== 'string') return 'unverified'
+              const b = baseOf(f)
+              if (b === '' || b === base || b === rewrite.name || seenCj.has(b)) return 'unverified'
+              seenCj.add(b)
+              cjBases.push(b)
+            }
+            const candidateLayouts =
+              childFound.journal.stampedIds === true
+                ? [leftoverFiles(parsedRetired, childKindForParts, retiredOutcome, base, true).files]
+                : childFound.journal.stampedIds === false
+                  ? [leftoverFiles(parsedRetired, childKindForParts, retiredOutcome, base, false).files]
+                  : [
+                      leftoverFiles(parsedRetired, childKindForParts, retiredOutcome, base, false).files,
+                      leftoverFiles(parsedRetired, childKindForParts, retiredOutcome, base, true).files,
+                    ]
+            const matchingLayouts = candidateLayouts.filter(
+              layout => layout.length === cjBases.length && cjBases.every((b, idx) => kindOf(b) === layout[idx]?.kind),
+            )
+            if (matchingLayouts.length === 0) return 'unverified'
+            const liveSizeCache = new Map<string, number | null>()
+            const partTexts = new Map<string, string | null>()
+            const readPartLiveState = async (partBase: string): Promise<{ live: boolean; text: string | null }> => {
+              let szListed = liveSizeCache.get(partBase)
+              if (szListed === undefined) {
+                if (currentListing !== undefined && currentListing !== null) {
+                  szListed = currentListing.get(partBase) ?? 0
+                } else {
+                  const entriesNow = await getDirEntries()
+                  if (entriesNow === null) {
+                    szListed = null
+                  } else {
+                    const hit = entriesNow.find(e => (e.kind === undefined || e.kind === 'file') && e.name === partBase)
+                    szListed = hit?.size ?? 0
+                  }
+                }
+                liveSizeCache.set(partBase, szListed)
+              }
+              if (szListed === 0) return { live: false, text: '' }
+              if (partTexts.has(partBase)) {
+                const cached = partTexts.get(partBase) ?? null
+                return { live: cached !== null && cached !== '', text: cached }
+              }
+              try {
+                const txt = await this.io.readFile(joinPath(rewrite.dir, partBase))
+                partTexts.set(partBase, txt)
+                return { live: txt !== '', text: txt }
+              } catch {
+                partTexts.set(partBase, null)
+                return { live: false, text: null }
+              }
+            }
+            const verifiedDoneCache = new Map<string, readonly Partial<Journal>[] | null>()
+            const matchesDoneParts = async (partBase: string, expectedText: string, expectedStripped: string): Promise<boolean> => {
+              let recs = verifiedDoneCache.get(partBase)
+              if (recs === undefined) {
+                const entriesNow = await getDirEntries()
+                if (entriesNow === null) {
+                  verifiedDoneCache.set(partBase, null)
+                  return false
+                }
+                try {
+                  const doneAll = await this.doneMarksAll(sourceFor(rewrite.dir, partBase, -1, c), entriesNow)
+                  recs = doneAll.torn ? null : doneAll.records
+                } catch {
+                  recs = null
+                }
+                verifiedDoneCache.set(partBase, recs)
+              }
+              if (recs === null || recs.length === 0) return false
+              const expSizeA = utf8Length(expectedText)
+              const expFnA = fnv1a(expectedText)
+              const expSizeB = utf8Length(expectedStripped)
+              const expFnB = fnv1a(expectedStripped)
+              return recs.some(
+                d =>
+                  d.retired === true &&
+                  (d.legacyResumed !== true || d.legacyPartsVerified === true) &&
+                  typeof d.sourceFnv1a === 'string' &&
+                  d.sourceFnv1a !== '' &&
+                  ((d.size === expSizeA && d.sourceFnv1a === expFnA) || (d.size === expSizeB && d.sourceFnv1a === expFnB)),
+              )
+            }
+            for (const layout of matchingLayouts) {
+              let allMatch = true
+              let anyLive = false
+              for (let i = 0; i < cjBases.length; i += 1) {
+                const partBase = cjBases[i]!
+                const expText = layout[i]!.text
+                const expStripped = stripParentSeal(expText)
+                const st = await readPartLiveState(partBase)
+                if (st.live) {
+                  anyLive = true
+                  if (st.text !== expText && st.text !== expStripped) {
+                    allMatch = false
+                    break
+                  }
+                } else if (st.text === null || !(await matchesDoneParts(partBase, expText, expStripped))) {
+                  allMatch = false
+                  break
+                }
+              }
+              if (allMatch) return anyLive ? 'verified-live' : 'verified-drained'
+            }
+            return 'unverified'
+          }
+          const verifiedPartsState = await verifyRetiredChildParts()
+          if (verifiedPartsState === 'verified-live') {
+            try {
+              const { legacyPartsVerified: _dropOldVerified, ...prevJournal } = childFound.journal
+              await this.io.writeFile(
+                doneFileOf(rewrite.dir, base, this.mark),
+                journalText({
+                  ...prevJournal,
+                  fates: retiredOutcome.fates,
+                  reasons: retiredOutcome.reasons,
+                  refusals: retiredOutcome.refusals,
+                  waits: prevJournal.waits === true,
+                  files: cjFiles.filter((f): f is string => typeof f === 'string' && f !== ''),
+                  written: writtenOf(prevJournal),
+                  size: actualSize,
+                  sourceFnv1a: actualDigest,
+                  legacyResumed: true,
+                  legacyPartsVerified: true,
+                  seq: seqOf(childFound.journal) + 1,
+                  retired: true,
+                  retiredAt: this.io.now(),
+                }),
+              )
+            } catch {
+              // Best-effort certification; grandchild done mark still proves delivery on the next pass.
+            }
+            return {
+              action: 'defer',
+              ref: { name: base, size: actualSize, fnv1a: actualDigest },
+              reason: `${base} has live children; deferring reconciliation`,
+            }
+          }
+          if (verifiedPartsState === 'verified-drained') {
+            return { action: 'reconciled', ref: { name: base, size: actualSize, fnv1a: actualDigest, needsLeftovers: false } }
+          }
           const hasLiveRetiredGrandchild =
             cjFiles.length > 0 &&
             (currentListing === undefined ||
