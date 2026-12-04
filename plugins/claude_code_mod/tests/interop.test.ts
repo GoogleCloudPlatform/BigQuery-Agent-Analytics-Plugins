@@ -11118,6 +11118,234 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
     expect(h.liveDataFiles()).toEqual([])
   }
 
+  // 14a2. Contradicting Gen 2 `v1` (`WW`, `seq: 3`) + older uncommitted Gen 2 `v2` (`WW`, `seq: 1`, `written: [false]`)
+  // beside Gen 1 `0.1.3` `(outcome-, outcome-done seq: 5 LL)` must skip `corroboratesLegacyDone` via the `v1`
+  // contradiction check and recover directly on `'auto'` (`skippedFiles === 0`, killing `M-R11-1`).
+  {
+    const h = makeInteropHarness()
+    const tag = 'corrobA2'
+    const pN = `spill-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `retry-20200101T000000002Z-${tag}-c.jsonl`
+    const pGen1 = packFiles([dlLine('spill', null, 'OLD_A2_ROW'), dlLine('spill', null, 'OLD_A2_TWO')])[0]!
+    const pGen2 = packFiles([dlLine('spill', null, 'NEW_A2_ROW'), dlLine('spill', null, 'NEW_A2_TWO')])[0]!
+    expect(utf8Length(pGen1)).toBe(utf8Length(pGen2))
+    const pSize = utf8Length(pGen2)
+    h.files.set(`${PART_DIR}/${pN}`, pGen2)
+    h.store.set(`replayed:${TABLE}/${pN}`, {
+      fates: 'WW',
+      reasons: ['503'],
+      refusals: [],
+      size: pSize,
+      sourceFnv1a: fnv1a(pGen2),
+      waits: true,
+      seq: 3,
+      files: [cN],
+      written: [false],
+    })
+    h.store.set(`replayed:v2:${TABLE}/${pN}`, {
+      fates: 'WW',
+      reasons: ['503'],
+      refusals: [],
+      size: pSize,
+      sourceFnv1a: fnv1a(pGen2),
+      waits: true,
+      seq: 1,
+      files: [cN],
+      written: [false],
+    })
+    h.files.set(
+      `${PART_DIR}/outcome-${pN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'LL',
+          reasons: [],
+          refusals: [],
+          size: pSize,
+          waits: false,
+          seq: 1,
+          files: [],
+          written: [],
+        })}\n`,
+      ),
+    )
+    h.files.set(
+      `${PART_DIR}/outcome-done-dist013-${pN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'LL',
+          reasons: [],
+          refusals: [],
+          size: pSize,
+          waits: false,
+          seq: 5,
+          files: [],
+          written: [],
+          retired: true,
+          retiredAt: h.io.now(),
+        })}\n`,
+      ),
+    )
+
+    const r1 = await h.newCurrent(`cur-${tag}-auto1`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    expect(r1.skippedFiles).toBe(0)
+    await h.newCurrent(`cur-${tag}-auto2`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    expect(h.count('NEW_A2_ROW')).toBe(1)
+    expect(h.count('NEW_A2_TWO')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+
+  // 14b1. Corroborated `0.1.3` (`WW` `[c1Gen1]`) vs uncommitted Gen 2 `v2` (`LW` `[cN]`):
+  // `'auto'` fails closed on `'conflict'`, `'force'` delivering `'LL'` (`fates !== 'WW'`) still
+  // writes `markDone`, empties `pN`, and never duplicates on subsequent `'force'`.
+  {
+    const h = makeInteropHarness()
+    const tag = 'corrobB-ww'
+    const pN = `spill-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `retry-20200101T000000002Z-${tag}-c.jsonl`
+    const c1Gen1 = `retry-20200101T000000000Z-${tag}-g1.jsonl`
+    const pGen1 = packFiles([dlLine('spill', null, 'OLD_BWW_1'), dlLine('spill', null, 'OLD_BWW_2')])[0]!
+    const pGen2 = packFiles([dlLine('spill', null, 'NEW_BWW_1'), dlLine('spill', null, 'NEW_BWW_2')])[0]!
+    expect(utf8Length(pGen1)).toBe(utf8Length(pGen2))
+    const pSize = utf8Length(pGen2)
+    h.files.set(`${PART_DIR}/${pN}`, pGen2)
+    h.store.set(`replayed:v2:${TABLE}/${pN}`, {
+      fates: 'LW',
+      reasons: [],
+      refusals: [],
+      size: pSize,
+      sourceFnv1a: fnv1a(pGen2),
+      waits: true,
+      seq: 1,
+      files: [cN],
+      written: [false],
+    })
+    h.files.set(
+      `${PART_DIR}/outcome-${pN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'WW',
+          reasons: [],
+          refusals: [],
+          size: pSize,
+          waits: true,
+          seq: 1,
+          files: [c1Gen1],
+          written: [true],
+        })}\n`,
+      ),
+    )
+    h.files.set(
+      `${PART_DIR}/outcome-done-dist013-${pN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'WW',
+          reasons: [],
+          refusals: [],
+          size: pSize,
+          waits: true,
+          seq: 2,
+          files: [c1Gen1],
+          written: [true],
+          retired: true,
+          retiredAt: h.io.now(),
+        })}\n`,
+      ),
+    )
+
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    expect(rAuto.skippedFiles).toBe(1)
+    expect(h.count('NEW_BWW_1')).toBe(0)
+
+    await h.newCurrent(`cur-${tag}-force1`).backfill(['spill', 'retry', 'rejected'], 'force')
+    expect(h.files.get(`${PART_DIR}/${pN}`)).toBe('')
+    expect(h.count('NEW_BWW_1')).toBe(1)
+    expect(h.count('NEW_BWW_2')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+
+    await h.newCurrent(`cur-${tag}-force2`).backfill(['spill', 'retry', 'rejected'], 'force')
+    expect(h.count('NEW_BWW_1')).toBe(1)
+    expect(h.count('NEW_BWW_2')).toBe(1)
+  }
+
+  // 14b2. Corroborated `0.1.3` (`LL`) vs uncommitted Gen 2 `v2` (`LW`) where `'force'` hits a transient
+  // `503` (`LW` -> splits `cNew`): `writeOut` must persist `cNew` + `markDone` instead of failing `catchUp`,
+  // allowing `'auto2'` to drain `cNew` with 0 duplication on subsequent `'force'`.
+  {
+    const h = makeInteropHarness()
+    const tag = 'corrobB-503'
+    const pN = `spill-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `retry-20200101T000000002Z-${tag}-c.jsonl`
+    const pGen1 = packFiles([dlLine('spill', null, 'OLD_B503_1'), dlLine('spill', null, 'OLD_B503_2')])[0]!
+    const pGen2 = packFiles([dlLine('spill', null, 'NEW_B503_1'), dlLine('spill', null, 'NEW_B503_2')])[0]!
+    expect(utf8Length(pGen1)).toBe(utf8Length(pGen2))
+    const pSize = utf8Length(pGen2)
+    h.files.set(`${PART_DIR}/${pN}`, pGen2)
+    h.store.set(`replayed:v2:${TABLE}/${pN}`, {
+      fates: 'LW',
+      reasons: [],
+      refusals: [],
+      size: pSize,
+      sourceFnv1a: fnv1a(pGen2),
+      waits: true,
+      seq: 1,
+      files: [cN],
+      written: [false],
+    })
+    h.files.set(
+      `${PART_DIR}/outcome-${pN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'LL',
+          reasons: [],
+          refusals: [],
+          size: pSize,
+          waits: false,
+          seq: 1,
+          files: [],
+          written: [],
+        })}\n`,
+      ),
+    )
+    h.files.set(
+      `${PART_DIR}/outcome-done-dist013-${pN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'LL',
+          reasons: [],
+          refusals: [],
+          size: pSize,
+          waits: false,
+          seq: 2,
+          files: [],
+          written: [],
+          retired: true,
+          retiredAt: h.io.now(),
+        })}\n`,
+      ),
+    )
+
+    const rAuto1 = await h.newCurrent(`cur-${tag}-auto1`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    expect(rAuto1.skippedFiles).toBe(1)
+    expect(h.count('NEW_B503_1')).toBe(0)
+
+    h.setFetch(async tags => (tags.includes('NEW_B503_2') ? { status: 503, text: 'transient 503 on force' } : null))
+    await h.newCurrent(`cur-${tag}-force1`).backfill(['spill', 'retry', 'rejected'], 'force')
+    h.setFetch(null)
+    expect(h.files.get(`${PART_DIR}/${pN}`)).toBe('')
+    expect(h.count('NEW_B503_1')).toBe(1)
+    expect(h.count('NEW_B503_2')).toBe(0)
+    expect(h.liveDataFiles().length).toBe(1)
+
+    await h.newCurrent(`cur-${tag}-auto2`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    expect(h.count('NEW_B503_1')).toBe(1)
+    expect(h.count('NEW_B503_2')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+
+    await h.newCurrent(`cur-${tag}-force2`).backfill(['spill', 'retry', 'rejected'], 'force')
+    expect(h.count('NEW_B503_1')).toBe(1)
+    expect(h.count('NEW_B503_2')).toBe(1)
+  }
+
   // 14c. Equal-size Gen 2 `v2` checkpoint with `supersedesV1` (`written: [false]`, `seq: 2 === 2`)
   // beside stale Gen 1 `store[v1]` + `outcome-done` recovers Gen 2 directly on `'auto'` (`0` data loss).
   {

@@ -393,6 +393,7 @@ type Rewrite = Outcome &
     deferredByLease?: boolean
     force?: boolean
     supersededUnaccounted?: Partial<Journal>
+    supersededConflictV2?: Partial<Journal>
   }
 
 // The record of a Rewrite, which every writer reads: written before what is
@@ -5683,10 +5684,16 @@ export class Writer {
         }
         let found: Found | Pending | 'torn' | 'conflict' | undefined
         let hadInitialRecord = false
+        let supersededConflictDone: Partial<Journal> | undefined
+        let supersededConflictV2: Partial<Journal> | undefined
         try {
           const liveRead = await this.readLiveJournal(path, source, held)
           found = liveRead.found
           hadInitialRecord = liveRead.found !== undefined || liveRead.strict === true
+          if (liveRead.supersededConflictDone?.retired === true) {
+            supersededConflictDone = liveRead.supersededConflictDone
+            supersededConflictV2 = liveRead.supersededConflictV2
+          }
           if (liveRead.strict && liveRead.liveDigest !== undefined) {
             source.fnv1a = liveRead.liveDigest
             source.strictFnv1a = true
@@ -5718,12 +5725,18 @@ export class Writer {
           }
           return false
         }
+        let liveConflictDone: Partial<Journal> | undefined
+        let liveConflictV2: Partial<Journal> | undefined
         if (found === 'torn' || found === 'conflict') {
           // Its record was cut off part-way (with none whole), or conflicting
           // v1/v2 journals disagree for this source size: nothing of what it
           // left is guessed by seq; the writer holding an outcome finishes it,
           // while any other replay holds the file until /bqaa-backfill force.
           if (await holdTornOrConflict(found)) continue
+          if (found === 'conflict' && supersededConflictDone !== undefined) {
+            liveConflictDone = supersededConflictDone
+            liveConflictV2 = supersededConflictV2
+          }
           found = undefined
         }
         let stagedForParent: string | undefined
@@ -5910,8 +5923,8 @@ export class Writer {
             found = undefined
           }
         }
-        let supersededRetired: Partial<Journal> | undefined
-        let forceV2ForUnverifiedRetired = false
+        let supersededRetired: Partial<Journal> | undefined = liveConflictDone
+        let forceV2ForUnverifiedRetired = liveConflictDone !== undefined
         const resolveSupersededJournal = async (superseded: Partial<Journal>): Promise<'ready' | 'continue'> => {
           supersededRetired = superseded
           forceV2ForUnverifiedRetired = true
@@ -6450,6 +6463,7 @@ export class Writer {
                 liveDigest,
                 forceV2ForProtectedV1 || forceV2ForChildGuard || forceV2ForUnverifiedRetired,
                 evictV1SkippedStash,
+                supersededUnaccounted === liveConflictDone ? liveConflictV2 : undefined,
               )
               if (fileResult === 'skipped') {
                 heldParents.add(name)
@@ -8069,6 +8083,8 @@ export class Writer {
     liveDigest?: string
     strict?: boolean
     staleHeld?: boolean
+    supersededConflictDone?: Partial<Journal>
+    supersededConflictV2?: Partial<Journal>
   }> {
     const found = prefetched !== undefined ? prefetched : await this.readJournal(source)
     const needsDigestCheck =
@@ -8131,7 +8147,7 @@ export class Writer {
             )
             const v2AlreadyCommitted = v2MatchingDigest.some(
               r =>
-                seqOf(r) > seqOf(found.journal) ||
+                (r.legacyResumed !== true && seqOf(r) > seqOf(found.journal)) ||
                 r.retired === true ||
                 writtenOf(r).some(Boolean) ||
                 normalizeSupersededV1(r.supersedesV1) !== undefined ||
@@ -8146,8 +8162,18 @@ export class Writer {
             if (!v2AlreadyCommitted && v2MatchingDigest.length > 0 && v1Records.some(corroboratesLegacyDone)) {
               // Corroborated digest-less 0.1.3 retirement vs uncommitted exact-digest v2:
               // fail closed as 'conflict' so 'auto' neither duplicates 0.1.3 deliveries
-              // nor truncates an equal-size Gen 2 v2 file unsent.
-              return { found: 'conflict', liveDigest }
+              // nor truncates an equal-size Gen 2 v2 file unsent, while preserving both
+              // superseded descriptors for `/bqaa-backfill force`.
+              let v2Con = v2MatchingDigest[0]!
+              for (const r of v2MatchingDigest) {
+                if (seqOf(r) > seqOf(v2Con)) v2Con = r
+              }
+              return {
+                found: 'conflict',
+                liveDigest,
+                supersededConflictDone: found.journal,
+                supersededConflictV2: v2Con,
+              }
             }
           }
           if (v2Records.some(r => hasContradictingDigestRecord(r, true)) || v1Records.some(r => hasContradictingDigestRecord(r, false))) {
@@ -8824,6 +8850,20 @@ export class Writer {
       normalizeBackups(journal.backupFiles).length > 0 ||
       normalizeStagedRefs(journal.deliverableRefs).length > 0
     return journal.retired !== true && !hasActiveV2State && Writer.lacksDeliveryProof(journal)
+  }
+
+  private static matchesConflictV2Snapshot(journal: Partial<Journal>, target: Partial<Journal> | undefined): boolean {
+    if (target === undefined || journal.retired === true || target.retired === true) return false
+    if (writtenOf(journal).some(Boolean) || writtenOf(target).some(Boolean)) return false
+    const jd = typeof journal.sourceFnv1a === 'string' && journal.sourceFnv1a !== '' ? journal.sourceFnv1a : undefined
+    const td = typeof target.sourceFnv1a === 'string' && target.sourceFnv1a !== '' ? target.sourceFnv1a : undefined
+    return (
+      journal.size === target.size &&
+      seqOf(journal) === seqOf(target) &&
+      jd === td &&
+      journal.fates === target.fates &&
+      sameNames(Array.isArray(journal.files) ? journal.files : [], Array.isArray(target.files) ? target.files : [])
+    )
   }
 
   private static sameUnaccounted(journal: Partial<Journal>, superseded: Partial<Journal> | undefined): boolean {
@@ -9812,7 +9852,10 @@ export class Writer {
       found !== 'torn' &&
       found !== 'conflict' &&
       allowSupersede &&
-      Writer.matchesSupersededRecord(found.journal, rewrite.supersededUnaccounted)
+      (Writer.matchesSupersededRecord(found.journal, rewrite.supersededUnaccounted) ||
+        (rewrite.force === true &&
+          found.v2 === true &&
+          Writer.matchesConflictV2Snapshot(found.journal, rewrite.supersededConflictV2)))
     let finished = found !== undefined && found !== 'torn' && found !== 'conflict' && found.journal.retired === true && !initialSupersededMatch
     let finishedJournal: Partial<Journal> | undefined =
       finished && found !== undefined && found !== 'torn' && found !== 'conflict' ? found.journal : undefined
@@ -13479,6 +13522,7 @@ export class Writer {
     report: BackfillReport,
     supersededUnaccounted?: Partial<Journal>,
     allowStagedFor?: string,
+    supersededConflictV2?: Partial<Journal>,
   ): Promise<boolean> {
     const ownUncertain = this.uncertainSources.get(path) === source.size
     if (trigger !== 'force' && ownUncertain) {
@@ -13518,9 +13562,10 @@ export class Writer {
       const rawRead = await this.readJournal(source, undefined, undefined, undefined, ignoreSupersededDone)
       let read = rawRead
       if (
-        rawRead === 'conflict' ||
+        (rawRead === 'conflict' && ignoreSupersededDone === undefined) ||
         (rawRead !== undefined &&
           rawRead !== 'torn' &&
+          rawRead !== 'conflict' &&
           !('pending' in rawRead) &&
           ((typeof rawRead.journal.sourceFnv1a === 'string' && rawRead.journal.sourceFnv1a !== '') ||
             (rawRead.filed === true && rawRead.journal.retired === true)))
@@ -13533,7 +13578,8 @@ export class Writer {
         found !== undefined &&
         found !== 'torn' &&
         found !== 'conflict' &&
-        Writer.matchesSupersededRecord(found.journal, supersededUnaccounted)
+        (Writer.matchesSupersededRecord(found.journal, supersededUnaccounted) ||
+          (trigger === 'force' && found.v2 === true && Writer.matchesConflictV2Snapshot(found.journal, supersededConflictV2)))
       ) {
         found = undefined
       }
@@ -15390,6 +15436,7 @@ export class Writer {
     sourceFnv1a?: string,
     forceV2 = false,
     onV1StashEmptied?: (parentName: string, stashName: string) => void,
+    supersededConflictV2?: Partial<Journal>,
   ): Promise<boolean | 'skipped'> {
     const path = joinPath(dir, name)
     const { lines } = file
@@ -15491,7 +15538,7 @@ export class Writer {
       }
       if (this.replayHalted()) break
       if (!marked) {
-        if (!(await this.markSending(path, source, trigger, report, supersededUnaccounted, allowStagedFor))) break
+        if (!(await this.markSending(path, source, trigger, report, supersededUnaccounted, allowStagedFor, supersededConflictV2))) break
         marked = true
       }
       if (trigger === 'force' && !preGuardChecked) {
@@ -15719,7 +15766,7 @@ export class Writer {
       return true
     }
     if (!marked) {
-      if (this.replayHalted() || !(await this.markSending(path, source, trigger, report, supersededUnaccounted, allowStagedFor))) return false
+      if (this.replayHalted() || !(await this.markSending(path, source, trigger, report, supersededUnaccounted, allowStagedFor, supersededConflictV2))) return false
       marked = true
     }
     // What is left goes to new files first, each kind to files of its own (a
@@ -15787,7 +15834,11 @@ export class Writer {
       files,
       waits: rest.some(f => f.kind !== 'rejected'),
       filed: false,
-      seq: 0,
+      seq: Math.max(
+        0,
+        supersededUnaccounted !== undefined ? seqOf(supersededUnaccounted) : 0,
+        supersededConflictV2 !== undefined ? seqOf(supersededConflictV2) : 0,
+      ),
       ...(useV2 ? { useV2: true } : {}),
       ...(stampedIds ? { stampedIds: true } : {}),
       ...(layoutsDiffer ? { layoutsDiffer: true } : {}),
@@ -15797,6 +15848,7 @@ export class Writer {
       ...(normalizedLandedRowKeys.length > 0 ? { landedRowKeys: normalizedLandedRowKeys } : {}),
       ...(leftoverPartsByRowKey !== undefined ? { leftoverPartsByRowKey } : {}),
       ...(supersededUnaccounted !== undefined ? { supersededUnaccounted } : {}),
+      ...(supersededConflictV2 !== undefined ? { supersededConflictV2 } : {}),
       ...(prePlacedChildGuards !== undefined && prePlacedChildGuards.size > 0 ? { childGuardMarks: prePlacedChildGuards } : {}),
       ...(preStagedBackups !== undefined && preStagedBackups.length > 0 ? { backupFiles: preStagedBackups } : {}),
       ...(guardAttempt !== undefined ? { guardAttempt } : {}),
