@@ -1413,8 +1413,10 @@ def cleanup_stale_states(
       lock_path = directory / f"{prefix}.lock"
       if fcntl is not None:
         probe_fd: int | None = None
+        info: os.stat_result | None = None
         locked = False
         created_lock = False
+        same_inode = False
         try:
           if lock_entry is not None:
             _, lock_st = lock_entry
@@ -1488,6 +1490,8 @@ def cleanup_stale_states(
           if _unlink_lock_if_same_inode(lock_path, info) and lock_entry is not None:
             removed += 1
         except OSError:
+          if created_lock and locked and same_inode and info is not None:
+            _unlink_lock_if_same_inode(lock_path, info)
           continue
         finally:
           if probe_fd is not None:
