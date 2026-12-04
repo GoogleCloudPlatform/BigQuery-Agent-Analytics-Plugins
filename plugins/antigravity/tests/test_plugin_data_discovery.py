@@ -448,13 +448,23 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             self._status(extra_env={"PLUGIN_DATA": str(b)})["spool"]["pending_rows"], pending_b
         )
 
+        # BQAA_SPOOL_DIR: rows land under the explicit root and flush sends
+        # exactly those, leaving the discovered install's queue alone.
         explicit_root = self.root / "explicit-spool"
         env = {"BQAA_SPOOL_DIR": str(explicit_root)}
         proc = self._cli("import", str(self._transcript()), "--json", extra_env=env)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = self._status(extra_env=env)
+        self.assertTrue(out["spool"]["dest_dir"].startswith(str(explicit_root)))
+        explicit_pending = out["spool"]["pending_rows"]
+        self.assertGreater(explicit_pending, 0)
         proc = self._cli("flush", "--json", extra_env=env)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertGreater(json.loads(proc.stdout)["rows_sent"], 0)
+        self.assertEqual(json.loads(proc.stdout)["rows_sent"], explicit_pending)
+        self.assertEqual(self._status(extra_env=env)["spool"]["pending_rows"], 0)
+        self.assertEqual(
+            self._status(extra_env={"PLUGIN_DATA": str(b)})["spool"]["pending_rows"], pending_b
+        )
 
     def test_configured_spool_dir_is_explicit_when_ambiguous(self) -> None:
         # Two host installs (as after an upgrade) and a spool_dir in the global
@@ -486,6 +496,50 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 self.server.close()
                 self.server = None
                 self._global_config().unlink()
+
+    def test_spool_pinned_to_newest_candidate_is_explicit(self) -> None:
+        # The ambiguity error tells people to set spool_dir; pinning it to the
+        # very path status shows (the newest install's spool) must work too.
+        for layer in ("defaults", "project", "env"):
+            with self.subTest(layer=layer):
+                self.server = LoopbackBQServer()
+                self._enable()
+                older = self._host_dir(f"app-{layer}-older")
+                newest = self._host_dir(f"app-{layer}-newest")
+                self._backdate_tree(older, seconds=7200)
+                self.assertEqual(self._status()["plugin_data"]["path"], str(newest))
+                pinned = newest / "spool"
+                env = {}
+                if layer == "env":
+                    env = {"BQAA_SPOOL_DIR": str(pinned)}
+                else:
+                    self._set_spool_dir(layer, pinned)
+
+                proc = self._cli("import", str(self._transcript()), "--json", extra_env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                out = self._status(extra_env=env)
+                self.assertTrue(out["spool"]["dest_dir"].startswith(str(pinned)))
+                self.assertTrue(any("commands use that spool" in w for w in out["warnings"]))
+                self.assertFalse(any("will refuse" in w for w in out["warnings"]))
+                pending = out["spool"]["pending_rows"]
+                self.assertGreater(pending, 0)
+
+                proc = self._cli("flush", "--json", extra_env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["rows_sent"], pending)
+                self.server.close()
+                self.server = None
+                self._global_config().unlink()
+
+    def test_text_status_names_a_configured_spool_when_plugin_data_is_unset(self) -> None:
+        self._enable()
+        env = {"BQAA_SPOOL_DIR": str(self.root / "explicit-spool")}
+        proc = self._cli("status", extra_env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("spool set by spool_dir or BQAA_SPOOL_DIR", proc.stdout)
+        self.assertNotIn("temp-dir fallback", proc.stdout)
+        proc = self._cli("status")
+        self.assertIn("temp-dir fallback", proc.stdout)
 
     def test_ambiguity_error_sanitizes_candidate_paths_in_text_mode(self) -> None:
         self._host_dir("app-a")

@@ -996,11 +996,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
         },
         "spool": stats,
     }
+    spool_from_plugin_data = _spool_root_from_plugin_data(args)
     if len(_PLUGIN_DATA_INFO.get("candidates") or []) > 1:
         payload["plugin_data"]["candidates"] = list(_PLUGIN_DATA_INFO["candidates"])
-        discovered_spool = Path(os.path.abspath(
-            str(Path(str(_PLUGIN_DATA_INFO.get("path") or "")) / "spool")))
-        if Path(os.path.abspath(str(cfg.spool_dir))) == discovered_spool:
+        if spool_from_plugin_data:
             warnings.append(
                 "Multiple host plugin data directories found; showing the most recently "
                 "active one. flush, drain, backfill, and import (without --dry-run) will "
@@ -1012,8 +1011,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 "Multiple host plugin data directories found, but the spool is set by "
                 "spool_dir in config or BQAA_SPOOL_DIR, so commands use that spool."
             )
+    unset_label = ("(unset; temp-dir fallback)" if spool_from_plugin_data
+                   else "(unset; spool set by spool_dir or BQAA_SPOOL_DIR)")
     plugin_data_display = _sanitize_terminal_text(
-        str(payload["plugin_data"]["path"] or "(unset; temp-dir fallback)")
+        str(payload["plugin_data"]["path"] or unset_label)
     )
     lines = [
         f"Status for workspace: {workspace}",
@@ -1842,24 +1843,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             os.environ.pop("PLUGIN_DATA", None)
 
 
-def _spool_root_is_discovered(args: argparse.Namespace, info: dict[str, Any]) -> bool:
-    """True when the spool root resolves to the discovered plugin-data default.
+def _spool_root_from_plugin_data(args: argparse.Namespace) -> bool:
+    """True when the spool root comes from the plugin-data default.
 
-    The spool root can also be set by BQAA_SPOOL_DIR or a `spool_dir` in the
-    global defaults or the matching project config; then it doesn't depend on
-    which host directory was discovered, so there is nothing to guess.
+    The configuration is resolved twice, the second time with PLUGIN_DATA set
+    to a probe path. A spool root that moves with PLUGIN_DATA is the
+    plugin-data default; one that stays put was set by BQAA_SPOOL_DIR or a
+    `spool_dir` in the global defaults or the matching project config, even
+    when it names the same path discovery would pick. If the configuration
+    can't be read, this returns True so callers keep refusing rather than
+    guess.
     """
+    workspace = _normalize_workspace(getattr(args, "workspace", None))
+    config_path = _global_config_path(getattr(args, "config", None))
+    probe_env = dict(os.environ)
+    probe_env["PLUGIN_DATA"] = os.path.join(
+        os.path.abspath(os.sep), "bqaa-plugin-data-probe", str(os.getpid())
+    )
     try:
-        cfg = _resolve_config(
-            _normalize_workspace(getattr(args, "workspace", None)),
-            config_path=_global_config_path(getattr(args, "config", None)),
-        )
-        configured = Path(os.path.abspath(str(cfg.spool_dir)))
+        actual = _resolve_config(workspace, config_path=config_path).spool_dir
+        probed = _resolve_config(workspace, config_path=config_path, env=probe_env).spool_dir
     except (ValueError, OSError, AttributeError):
-        # If the configuration can't be read, keep refusing rather than guess.
         return True
-    discovered = Path(os.path.abspath(str(Path(info["path"]) / "spool")))
-    return configured == discovered
+    return os.path.abspath(str(actual)) != os.path.abspath(str(probed))
 
 
 def _requires_unambiguous_spool(
@@ -1876,8 +1882,9 @@ def _requires_unambiguous_spool(
         return False
     if (os.environ.get("BQAA_SPOOL_DIR") or "").strip():
         return False
-    # A spool_dir from the global or project config is explicit too.
-    if info is not None and info.get("path") and not _spool_root_is_discovered(args, info):
+    # A spool_dir from the global or project config is explicit too, even
+    # when it names the newest discovered install's spool.
+    if info is not None and info.get("path") and not _spool_root_from_plugin_data(args):
         return False
     return True
 
