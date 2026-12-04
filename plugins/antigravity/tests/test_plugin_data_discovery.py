@@ -30,6 +30,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -154,6 +155,30 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         import bqaa_agy  # noqa: PLC0415
 
         return bqaa_agy._global_config_path(env={"HOME": str(self.home)})
+
+    @contextlib.contextmanager
+    def _isolated_layer(self):
+        """Gives one subtest its own server, config, and host installs.
+
+        Yields a list for the host directories the subtest creates; the
+        server, the global config, and those installs are removed afterwards
+        even if the subtest fails, so a later subtest never sees them (and two
+        installs can't tie on a 1-second mtime across subtests).
+        """
+        hosts: list[Path] = []
+        self.server = LoopbackBQServer()
+        try:
+            yield hosts
+        finally:
+            if self.server is not None:
+                self.server.close()
+                self.server = None
+            config = self._global_config()
+            if config.exists():
+                config.unlink()
+            for host in hosts:
+                # <app>/plugin_data/<plugin>: remove the whole <app> install.
+                shutil.rmtree(host.parents[1], ignore_errors=True)
 
     def _set_spool_dir(self, layer: str, spool_dir: Path) -> None:
         """Sets spool_dir in the global config's defaults or matching project."""
@@ -494,21 +519,35 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertEqual(args.dest_dir, "/tmp/x")
 
     def test_live_spool_root_named_dry_run_still_drains(self) -> None:
-        self.server = LoopbackBQServer()
-        self._enable()
-        root = self.root / "custom" / "dry-run"
-        env = {"BQAA_SPOOL_DIR": str(root), "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1"}
-        proc = self._cli("import", str(self._transcript()), "--json", extra_env=env)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        pending = self._status(extra_env=env)["spool"]["pending_rows"]
-        self.assertGreater(pending, 0)
+        # A live spool root that is itself named dry-run drains normally, both
+        # by default and through an explicit --dest-dir (which goes through
+        # _explicit_dest_is_dry_run).
+        for mode in ("default", "dest-dir"):
+            with self.subTest(mode=mode), self._isolated_layer():
+                self._enable()
+                root = self.root / f"custom-{mode}" / "dry-run"
+                tmp = self.root / f"tmp-{mode}"
+                tmp.mkdir()
+                env = {
+                    "BQAA_SPOOL_DIR": str(root),
+                    "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                    "TMPDIR": str(tmp),
+                }
+                proc = self._cli("import", str(self._transcript()), "--json", extra_env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                out = self._status(extra_env=env)
+                pending = out["spool"]["pending_rows"]
+                self.assertGreater(pending, 0)
 
-        proc = self._cli("drain", "--once", "--json", extra_env=env)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        out = json.loads(proc.stdout)
-        self.assertNotIn("dry_run", out)
-        self.assertEqual(out["rows_sent"], pending)
-        self.assertEqual(len(self.server.inserted_rows), pending)
+                args = ["drain", "--once", "--json"]
+                if mode == "dest-dir":
+                    args[2:2] = ["--dest-dir", out["spool"]["dest_dir"]]
+                proc = self._cli(*args, extra_env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                out = json.loads(proc.stdout)
+                self.assertNotIn("dry_run", out)
+                self.assertEqual(out["rows_sent"], pending)
+                self.assertEqual(len(self.server.inserted_rows), pending)
 
     # ------------------------------------- explicit destinations, hygiene
 
@@ -558,11 +597,9 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         # defaults or the matching project config: the spool root doesn't come
         # from discovery, so status and flush agree and flush sends the rows.
         for layer in ("defaults", "project"):
-            with self.subTest(layer=layer):
-                self.server = LoopbackBQServer()
+            with self.subTest(layer=layer), self._isolated_layer() as hosts:
                 self._enable()
-                self._host_dir(f"app-{layer}-a")
-                self._host_dir(f"app-{layer}-b")
+                hosts += [self._host_dir(f"app-{layer}-a"), self._host_dir(f"app-{layer}-b")]
                 spool_root = self.root / f"configured-{layer}"
                 self._set_spool_dir(layer, spool_root)
 
@@ -580,19 +617,16 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertEqual(json.loads(proc.stdout)["rows_sent"], pending)
                 self.assertEqual(self._status()["spool"]["pending_rows"], 0)
-                self.server.close()
-                self.server = None
-                self._global_config().unlink()
 
     def test_spool_pinned_to_newest_candidate_is_explicit(self) -> None:
         # The ambiguity error tells people to set spool_dir; pinning it to the
         # very path status shows (the newest install's spool) must work too.
         for layer in ("defaults", "project", "env"):
-            with self.subTest(layer=layer):
-                self.server = LoopbackBQServer()
+            with self.subTest(layer=layer), self._isolated_layer() as hosts:
                 self._enable()
                 older = self._host_dir(f"app-{layer}-older")
                 newest = self._host_dir(f"app-{layer}-newest")
+                hosts += [older, newest]
                 self._backdate_tree(older, seconds=7200)
                 self.assertEqual(self._status()["plugin_data"]["path"], str(newest))
                 pinned = newest / "spool"
@@ -614,9 +648,6 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 proc = self._cli("flush", "--json", extra_env=env)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertEqual(json.loads(proc.stdout)["rows_sent"], pending)
-                self.server.close()
-                self.server = None
-                self._global_config().unlink()
 
     def test_text_status_names_a_configured_spool_when_plugin_data_is_unset(self) -> None:
         self._enable()
