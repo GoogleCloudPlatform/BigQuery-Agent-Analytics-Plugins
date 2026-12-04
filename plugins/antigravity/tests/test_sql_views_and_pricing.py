@@ -493,7 +493,7 @@ def _transpile_bq_view_to_sqlite(view_sql: str) -> str:
   query = _replace_sql_call(
       query,
       "SAFE_CAST",
-      lambda args: f"bq_safe_cast_int64({re.sub(r'\s+AS\s+INT64\s*$', '', args[0], flags=re.IGNORECASE)})",
+      lambda args: "bq_safe_cast_int64(" + re.sub(r"\s+AS\s+INT64\s*$", "", args[0], flags=re.IGNORECASE) + ")",
   )
   query = _replace_sql_call(
       query,
