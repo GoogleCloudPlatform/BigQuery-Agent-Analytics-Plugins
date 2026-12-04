@@ -205,6 +205,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "transcript_path_hash": "",
       "emitted_steps": [],
       "emitted_planner_steps": [],
+      "awaiting_emitted_steps": [],
       "pending_hook_user_hashes": [],
       "pending_hook_turns": [],
       "transcript_emitted_user_hashes": [],
@@ -597,6 +598,13 @@ def _read_replay_file(
     merged["emitted_planner_steps"] = [
         x for x in p_steps if isinstance(x, int) and not isinstance(x, bool)
     ][-_MAX_PLANNER_STEPS:]
+  a_steps = parsed.get("awaiting_emitted_steps")
+  if isinstance(a_steps, list):
+    merged["awaiting_emitted_steps"] = [
+        x
+        for x in a_steps
+        if isinstance(x, int) and not isinstance(x, bool) and x >= 0
+    ][-_MAX_PLANNER_STEPS:]
   pending_hashes = parsed.get("pending_hook_user_hashes")
   if isinstance(pending_hashes, list):
     merged["pending_hook_user_hashes"] = [
@@ -661,6 +669,16 @@ def _read_state_file(
     merged["emitted_steps"] = []
   if not isinstance(merged.get("emitted_planner_steps"), list):
     merged["emitted_planner_steps"] = []
+  raw_await_steps = merged.get("awaiting_emitted_steps")
+  merged["awaiting_emitted_steps"] = (
+      [
+          x
+          for x in raw_await_steps
+          if isinstance(x, int) and not isinstance(x, bool) and x >= 0
+      ][-_MAX_PLANNER_STEPS:]
+      if isinstance(raw_await_steps, list)
+      else []
+  )
   if not isinstance(merged.get("pending_hook_user_hashes"), list):
     merged["pending_hook_user_hashes"] = []
   if not isinstance(merged.get("pending_hook_turns"), list):
@@ -882,6 +900,10 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
   if isinstance(step_calls, dict) and len(step_calls) > _MAX_PLANNER_STEPS:
     keys = list(step_calls.keys())[-_MAX_PLANNER_STEPS:]
     state["emitted_planner_step_calls"] = {k: step_calls[k] for k in keys}
+
+  await_steps = state.get("awaiting_emitted_steps")
+  if isinstance(await_steps, list) and len(await_steps) > _MAX_PLANNER_STEPS:
+    state["awaiting_emitted_steps"] = await_steps[-_MAX_PLANNER_STEPS:]
 
   tool_meta = state.get("step_tool_meta")
   if isinstance(tool_meta, dict) and len(tool_meta) > _MAX_STEP_TOOL_META:
@@ -1216,6 +1238,16 @@ def _build_replay_checkpoint(
       if isinstance(planner_raw, list)
       else []
   )
+  await_raw = raw_state.get("awaiting_emitted_steps")
+  awaiting_emitted_steps = (
+      [
+          x
+          for x in await_raw
+          if isinstance(x, int) and not isinstance(x, bool) and x >= 0
+      ][-_MAX_PLANNER_STEPS:]
+      if isinstance(await_raw, list)
+      else []
+  )
   pending_raw = raw_state.get("pending_hook_user_hashes")
   pending_hashes = (
       [x for x in pending_raw if _is_hex_hash(x)][-_MAX_USER_INPUT_HASHES:]
@@ -1255,6 +1287,7 @@ def _build_replay_checkpoint(
       and not emitted_planner_step_calls
       and not emitted_steps
       and not emitted_planner_steps
+      and not awaiting_emitted_steps
       and not pending_hashes
       and not pending_turns
       and not open_spans
@@ -1291,6 +1324,7 @@ def _build_replay_checkpoint(
       "emitted_planner_step_calls": emitted_planner_step_calls,
       "emitted_steps": emitted_steps,
       "emitted_planner_steps": emitted_planner_steps,
+      "awaiting_emitted_steps": awaiting_emitted_steps,
       "pending_hook_user_hashes": pending_hashes,
       "pending_hook_turns": pending_turns,
       "transcript_emitted_user_hashes": t_emitted_hashes,

@@ -10722,6 +10722,281 @@ class TestParityAndTranscript(unittest.TestCase):
             [f"{conv_po}:inv-2"],
         )
 
+  def test_session_start_step2_pretool_adoption_rejects_rotated_and_non_tool_collisions(
+      self,
+  ) -> None:
+    # (a) PreToolUse(tf1, stepIdx=2) opens inv-1 and misses Stop; transcript
+    #     rotates to tf2 with a multi-turn backlog whose Turn A has step_index=2.
+    #     Step 2 MUST NOT attach post-rotation Turn A onto stale pre-rotation inv-1.
+    env_rot = self._hook_env("step2_rot_collision")
+    tf1 = self.root / "step2_rot_1.jsonl"
+    tf2 = self.root / "step2_rot_2.jsonl"
+    tf1.write_text(
+        json.dumps({"step_index": 2, "type": "RUN_COMMAND", "content": "old"}) + "\n",
+        encoding="utf-8",
+    )
+    conv_rot = "conv-step2-rot-collision"
+    all_rot: list[dict[str, object]] = []
+
+    def fire_rot(ev: str, tf: Path, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_rot,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              **kw,
+          },
+          env=env_rot,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      all_rot.extend(out)
+      return out
+
+    fire_rot(
+        "PreToolUse",
+        tf1,
+        stepIdx=2,
+        toolCall={"name": "run_command", "id": "tc-rot-c2"},
+    )
+    tf2.write_text(
+        "\n".join([
+            json.dumps(
+                {"step_index": 0, "type": "USER_INPUT", "content": "Rotated Turn A"}
+            ),
+            json.dumps(
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Ans A"}
+            ),
+            json.dumps({"step_index": 2, "type": "RUN_COMMAND", "content": "ok"}),
+            json.dumps(
+                {"step_index": 3, "type": "USER_INPUT", "content": "Rotated Turn B"}
+            ),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire_rot("SessionStart", tf2, lastUserInput="Rotated Turn B")
+    pre_rot = fire_rot(
+        "PreInvocation", tf2, invocationNum=0, lastUserInput="Rotated Turn B"
+    )
+    umr_pairs = [
+        (r["invocation_id"], json.loads(str(r["content"])).get("text_summary"))
+        for r in all_rot
+        if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(
+        umr_pairs,
+        [
+            (f"{conv_rot}:inv-2", "Rotated Turn A"),
+            (f"{conv_rot}:inv-3", "Rotated Turn B"),
+        ],
+    )
+    self.assertEqual(
+        [r["invocation_id"] for r in pre_rot if r["event_type"] == "INVOCATION_STARTING"],
+        [f"{conv_rot}:inv-3"],
+    )
+
+    # (b) Unrotated transcript where an earlier segment has a non-tool step
+    #     (PLANNER_RESPONSE) at step_index == tracked_tool_step MUST NOT adopt
+    #     that earlier segment onto inv-1; live Turn B adopts inv-1 instead.
+    env_nt = self._hook_env("step2_non_tool_collision")
+    tf_nt = self.root / "step2_non_tool.jsonl"
+    tf_nt.write_text("", encoding="utf-8")
+    conv_nt = "conv-step2-non-tool"
+    all_nt: list[dict[str, object]] = []
+
+    def fire_nt(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_nt,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf_nt),
+              **kw,
+          },
+          env=env_nt,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      all_nt.extend(out)
+      return out
+
+    fire_nt(
+        "PreToolUse",
+        stepIdx=2,
+        toolCall={"name": "run_command", "id": "tc-nt-2"},
+    )
+    tf_nt.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Old A"}),
+            json.dumps(
+                {"step_index": 2, "type": "PLANNER_RESPONSE", "content": "Ans A"}
+            ),
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "Live B"}),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire_nt("SessionStart", lastUserInput="Live B")
+    stop_nt = fire_nt(
+        "Stop",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+    )
+    umr_nt = [
+        (r["invocation_id"], json.loads(str(r["content"])).get("text_summary"))
+        for r in all_nt
+        if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(
+        umr_nt,
+        [
+            (f"{conv_nt}:inv-2", "Old A"),
+            (f"{conv_nt}:inv-1", "Live B"),
+        ],
+    )
+    self.assertEqual(
+        [r["invocation_id"] for r in stop_nt if r["event_type"] == "INVOCATION_COMPLETED"],
+        [f"{conv_nt}:inv-1"],
+    )
+
+  def test_unindexed_post_tool_emitted_step_splits_missed_stop_without_breaking_turn2_adoption(
+      self,
+  ) -> None:
+    # (a) Unindexed PreToolUse + PostToolUse (both omitting stepIdx) where
+    #     PostToolUse tails step 1 (RUN_COMMAND) without USER_INPUT, then misses
+    #     Stop: single-turn SessionStart([USER_INPUT(2, "Second")]) + PreInvocation(0)
+    #     MUST emit "Second" once under inv-2 (also across a TTL replay checkpoint).
+    for with_ttl in (False, True):
+      with self.subTest(with_ttl=with_ttl):
+        env_u = self._hook_env(f"unindexed_posttool_emit_{with_ttl}")
+        tf_u = self.root / f"unindexed_posttool_emit_{with_ttl}.jsonl"
+        tf_u.write_text(
+            json.dumps({"step_index": 1, "type": "RUN_COMMAND", "content": "ok"})
+            + "\n",
+            encoding="utf-8",
+        )
+        conv_u = f"conv-unidx-pt-emit-{with_ttl}"
+        all_u: list[dict[str, object]] = []
+
+        def fire_u(ev: str, **kw: object) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": conv_u,
+                  "workspacePaths": [str(self.ws)],
+                  "transcriptPath": str(tf_u),
+                  **kw,
+              },
+              env=env_u,
+              enqueue_fn=lambda _c, r: out.extend(r),
+          )
+          all_u.extend(out)
+          return out
+
+        fire_u("PreToolUse", toolCall={"name": "run_command", "id": "tc-u-e1"})
+        fire_u(
+            "PostToolUse",
+            toolCall={"name": "run_command", "id": "tc-u-e1"},
+            error="",
+        )
+        if with_ttl:
+          st_dir_u = Path(env_u["BQAA_STATE_DIR"])
+          digest_u = state._state_prefix(conv_u)[len("conv-") :]
+          old_t = time.time() - (8 * 86_400)
+          os.utime(st_dir_u / f"conv-{digest_u}.json", (old_t, old_t))
+          os.utime(st_dir_u / f"conv-{digest_u}.lock", (old_t, old_t))
+          state.cleanup_stale_states(st_dir_u)
+          self.assertTrue((st_dir_u / f"replay-{digest_u}.json").exists())
+
+        with tf_u.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps(
+                  {"step_index": 2, "type": "USER_INPUT", "content": "Second"}
+              )
+              + "\n"
+          )
+        fire_u("SessionStart", lastUserInput="Second")
+        pre_u = fire_u("PreInvocation", invocationNum=0, lastUserInput="Second")
+        second_umrs = [
+            r["invocation_id"]
+            for r in all_u
+            if r["event_type"] == "USER_MESSAGE_RECEIVED"
+            and json.loads(str(r["content"])).get("text_summary") == "Second"
+        ]
+        self.assertEqual(second_umrs, [f"{conv_u}:inv-2"])
+        self.assertEqual(
+            [r["invocation_id"] for r in pre_u if r["event_type"] == "INVOCATION_STARTING"],
+            [f"{conv_u}:inv-2"],
+        )
+
+    # (b) Non-regression: after a prior turn populated global emitted_steps={0, 1},
+    #     Turn 2 opens via unindexed PreToolUse (awaiting_emitted_steps=[]);
+    #     SessionStart([USER_INPUT(3, "Turn 2")]) MUST still adopt Turn 2 onto
+    #     inv-2 rather than comparing live_step_idx (3) against global emitted_steps.
+    env_t2 = self._hook_env("turn2_unindexed_pretool_adopt")
+    tf_t2 = self.root / "turn2_unindexed_pretool_adopt.jsonl"
+    tf_t2.write_text(
+        "\n".join([
+            json.dumps(
+                {"step_index": 0, "type": "PLANNER_RESPONSE", "content": "Prior"}
+            ),
+            json.dumps({"step_index": 1, "type": "RUN_COMMAND", "content": "ok"}),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    conv_t2 = "conv-turn2-unidx-adopt"
+    all_t2: list[dict[str, object]] = []
+
+    def fire_t2(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_t2,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf_t2),
+              **kw,
+          },
+          env=env_t2,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      all_t2.extend(out)
+      return out
+
+    fire_t2("SessionStart")
+    r_pt2 = fire_t2(
+        "PreToolUse", toolCall={"name": "run_command", "id": "tc-t2-live"}
+    )
+    self.assertEqual(r_pt2[0]["invocation_id"], f"{conv_t2}:inv-2")
+    with tf_t2.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({"step_index": 3, "type": "USER_INPUT", "content": "Turn 2"})
+          + "\n"
+      )
+    fire_t2("SessionStart", lastUserInput="Turn 2")
+    stop_t2 = fire_t2(
+        "Stop",
+        executionNum=2,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+    )
+    turn2_umrs = [
+        r["invocation_id"]
+        for r in all_t2
+        if r["event_type"] == "USER_MESSAGE_RECEIVED"
+        and json.loads(str(r["content"])).get("text_summary") == "Turn 2"
+    ]
+    self.assertEqual(turn2_umrs, [f"{conv_t2}:inv-2"])
+    self.assertEqual(
+        [r["invocation_id"] for r in stop_t2 if r["event_type"] == "INVOCATION_COMPLETED"],
+        [f"{conv_t2}:inv-2"],
+    )
+
   def test_cleanup_stale_states_unlinks_probe_lock_on_lstat_permission_error(
       self,
   ) -> None:

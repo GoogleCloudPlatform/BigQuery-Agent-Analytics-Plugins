@@ -451,6 +451,7 @@ def _ensure_active_turn(
     state["invocation_start_ms"] = now_ms
     state["turn_active"] = True
     state["turn_awaiting_user_input"] = awaiting_user_input
+    state["awaiting_emitted_steps"] = []
     state["fallback_seq"] = 0
   return trace_id, inv_id, inv_span
 
@@ -965,6 +966,11 @@ def handle_hook(
     emitted_planner_steps: set[int] = {
         int(x) for x in st.get("emitted_planner_steps", []) if isinstance(x, int)
     }
+    awaiting_emitted_steps: set[int] = {
+        int(x)
+        for x in st.get("awaiting_emitted_steps", [])
+        if isinstance(x, int) and not isinstance(x, bool) and x >= 0
+    }
     pending_hook_user_hashes: list[str] = [
         str(x)
         for x in st.get("pending_hook_user_hashes", [])
@@ -1054,7 +1060,8 @@ def handle_hook(
         preserve_live_turn = False
         if bool(st.get("turn_active", False)) and has_existing_ids:
           if awaiting_user_input:
-            preserve_live_turn = True
+            if not transcript_rotated:
+              preserve_live_turn = True
           elif not active_hash:
             if not session_last_user_hash:
               preserve_live_turn = True
@@ -1126,6 +1133,7 @@ def handle_hook(
             st["invocation_start_ms"] = 0
             st["turn_active"] = False
             st["turn_awaiting_user_input"] = False
+            awaiting_emitted_steps.clear()
             st["turn_preseeded"] = False
             st["turn_preseed_textless"] = False
             st["turn_preseed_user_step_index"] = None
@@ -1164,6 +1172,7 @@ def handle_hook(
               if has_existing_ids
               else []
           )
+          prev_emitted_before_seg = set(emitted_steps)
           seg_rows = _emit_segment(
               new_steps,
               inv_id=str(st["invocation_id"]) if has_existing_ids else None,
@@ -1173,6 +1182,8 @@ def handle_hook(
               planner_call_indices=seg_call_indices,
               track_emitted_calls=has_existing_ids,
           )
+          if has_existing_ids and bool(st.get("turn_awaiting_user_input", False)):
+            awaiting_emitted_steps.update(emitted_steps - prev_emitted_before_seg)
           if not has_existing_ids and seg_rows:
             st["invocation_num"] = max(int(st.get("invocation_num") or 0), 1)
             st["max_invocation_num"] = max(
@@ -1281,7 +1292,8 @@ def handle_hook(
                 and has_existing_ids
                 and tracked_tool_steps
                 and any(
-                    isinstance(s.get("step_index"), int)
+                    transcript_mod.step_is_tool_step(s)
+                    and isinstance(s.get("step_index"), int)
                     and not isinstance(s.get("step_index"), bool)
                     and s.get("step_index") in tracked_tool_steps
                     for s in seg_steps[1:]
@@ -1290,6 +1302,7 @@ def handle_hook(
               st["turn_user_hash"] = seg_u_hash
               st["turn_awaiting_user_input"] = False
               awaiting_user_input = False
+              awaiting_emitted_steps.clear()
               _update_last_assistant_from_steps(
                   st, seg_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
               )
@@ -1340,11 +1353,15 @@ def handle_hook(
               and awaiting_user_input
               and not is_late_prior_hook_flush
               and (
-                  transcript_rotated
-                  or (
+                  (
                       live_step_idx is not None
                       and bool(tracked_tool_steps)
                       and live_step_idx > max(tracked_tool_steps)
+                  )
+                  or (
+                      live_step_idx is not None
+                      and bool(awaiting_emitted_steps)
+                      and live_step_idx > max(awaiting_emitted_steps)
                   )
                   or (
                       not tracked_tool_steps
@@ -1431,6 +1448,7 @@ def handle_hook(
           ):
             st["turn_user_hash"] = final_u_hash
             st["turn_awaiting_user_input"] = False
+            awaiting_emitted_steps.clear()
             _update_last_assistant_from_steps(
                 st, live_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
             )
@@ -1470,6 +1488,7 @@ def handle_hook(
             st["invocation_start_ms"] = now_ms
             st["turn_active"] = False
             st["turn_awaiting_user_input"] = False
+            awaiting_emitted_steps.clear()
             st["turn_preseeded"] = True
             st["turn_preseed_user_step_index"] = live_step_idx
             st["turn_preseed_textless"] = bool(
@@ -1715,6 +1734,7 @@ def handle_hook(
               for r in emitted_pre_rows
           ):
             st["turn_awaiting_user_input"] = False
+            awaiting_emitted_steps.clear()
           rows.extend(emitted_pre_rows)
         st["backlog_post_inv_seen"] = False
         if model_call_num is not None:
@@ -1755,6 +1775,7 @@ def handle_hook(
         st["invocation_start_ms"] = now_ms
         st["turn_active"] = True
         st["turn_awaiting_user_input"] = False
+        awaiting_emitted_steps.clear()
         st["turn_preseeded"] = False
         st["turn_preseed_textless"] = False
         st["turn_preseed_user_step_index"] = None
@@ -2065,6 +2086,7 @@ def handle_hook(
         else:
           other_steps.append(s)
 
+      prev_emitted_before_pt = set(emitted_steps)
       if other_steps:
         emitted_other_rows = transcript_mod.steps_to_rows(
             other_steps,
@@ -2098,6 +2120,9 @@ def handle_hook(
             for r in emitted_other_rows
         ):
           st["turn_awaiting_user_input"] = False
+          awaiting_emitted_steps.clear()
+        elif bool(st.get("turn_awaiting_user_input", False)):
+          awaiting_emitted_steps.update(emitted_steps - prev_emitted_before_pt)
         rows.extend(emitted_other_rows)
 
       # If an earlier hook (e.g., a parallel tool's PostToolUse) already tailed
@@ -2200,6 +2225,8 @@ def handle_hook(
         )
         if has_step_idx and matched_step is not None:
           emitted_steps.add(step_idx)
+          if bool(st.get("turn_awaiting_user_input", False)):
+            awaiting_emitted_steps.add(step_idx)
 
     elif event_name == "PostInvocation":
       trace_id, inv_id, inv_span = _ensure_active_turn(
@@ -2257,6 +2284,7 @@ def handle_hook(
       prev_emitted_planner_step_calls = dict(emitted_planner_step_calls)
       emitted_rows: list[dict[str, Any]] = []
       if new_steps:
+        prev_emitted_before_post = set(emitted_steps)
         emitted_rows = transcript_mod.steps_to_rows(
             new_steps,
             cfg,
@@ -2285,6 +2313,13 @@ def handle_hook(
             emitted_planner_call_indices,
             emitted_planner_step_calls,
         )
+        if any(
+            r.get("event_type") == "USER_MESSAGE_RECEIVED" for r in emitted_rows
+        ):
+          st["turn_awaiting_user_input"] = False
+          awaiting_emitted_steps.clear()
+        elif bool(st.get("turn_awaiting_user_input", False)):
+          awaiting_emitted_steps.update(emitted_steps - prev_emitted_before_post)
         rows.extend(emitted_rows)
 
       saw_current_in_tail = False
@@ -2518,6 +2553,7 @@ def handle_hook(
       )
       st["turn_active"] = False
       st["turn_awaiting_user_input"] = False
+      awaiting_emitted_steps.clear()
       st["turn_preseeded"] = False
       st["turn_preseed_textless"] = False
       st["turn_preseed_user_step_index"] = None
@@ -2537,6 +2573,7 @@ def handle_hook(
     _sync_pending_hook_turns(pending_hook_turns, pending_hook_user_hashes)
     st["emitted_steps"] = sorted(emitted_steps)
     st["emitted_planner_steps"] = sorted(emitted_planner_steps)[-64:]
+    st["awaiting_emitted_steps"] = sorted(awaiting_emitted_steps)[-64:]
     st["pending_hook_user_hashes"] = pending_hook_user_hashes[-32:]
     st["pending_hook_turns"] = pending_hook_turns[-32:]
     st["transcript_emitted_user_hashes"] = transcript_emitted_user_hashes[-32:]
