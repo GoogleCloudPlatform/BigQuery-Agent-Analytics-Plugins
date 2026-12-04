@@ -10854,9 +10854,10 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
       .newCurrent(`cur-${tag}-auto`)
       .backfill(variant === 'v1-written-true-spill-first' ? ['spill'] : ['spill', 'retry', 'rejected'], 'auto')
     if (variant === 'strict-conflict') {
-      expect(r1.skippedFiles).toBe(1)
+      expect(r1.skippedFiles).toBe(2)
       expect(h.files.get(pPath)).toBe(pGen2)
-      expect(h.count('NEW_G2_WROW')).toBe(1)
+      expect(h.files.get(`${PART_DIR}/${c2Gen2}`)).toBe(c2Text)
+      expect(h.count('NEW_G2_WROW')).toBe(0)
     } else if (variant === 'v1-written-true-spill-first') {
       expect(h.files.get(pPath)).toBe('')
       const d2DoneMarks = [...h.files.entries()].filter(
@@ -12797,5 +12798,387 @@ test('interop: disjoint retired 0.1.3 child uncertain-replay guard vs generation
     expect(rGen2.skippedFiles).toBe(0)
     expect(h.sentTags).toEqual(['AAAA', 'P_ONLY', 'BBBB'])
     expect(h.files.get(cPath)).toBe('')
+  }
+})
+
+test('interop: parentFate live-conflict wait and v2 resolveSubGroup hold, merged file-backed conflict v2 force resume, strict supersedesV1 corroboration, and suppressed stuck v1 shadow', async () => {
+  // 1a. Live parent with contradicting live-digest v1+v2 behind a file-backed digest-less 0.1.3 done mark
+  // must return `'wait'` from `parentFate` instead of falling through to multi-gen / delivering or dropping.
+  {
+    const h = makeInteropHarness()
+    const tag = 'pf-live-con'
+    const pN = `spill-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `retry-20200101T000000002Z-${tag}-c.jsonl`
+    const pT = packFiles([dlLine('spill', null, 'PF_LIVE_P')])[0]!
+    const cT = packFiles([dlLine('retry', null, 'PF_LIVE_C')], pN)[0]!
+    const pSize = utf8Length(pT)
+    const pDigest = fnv1a(pT)
+    h.files.set(`${PART_DIR}/${pN}`, pT)
+    h.files.set(`${PART_DIR}/${cN}`, cT)
+    h.files.set(
+      `${PART_DIR}/outcome-done-013-${pN}`,
+      sealFile(`${JSON.stringify({ fates: 'L', reasons: [], refusals: [], size: pSize, waits: false, seq: 5, files: [], written: [], retired: true, retiredAt: h.io.now() })}\n`),
+    )
+    h.store.set(`replayed:${TABLE}/${pN}`, {
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      size: pSize,
+      sourceFnv1a: pDigest,
+      waits: false,
+      seq: 2,
+      files: [],
+      written: [],
+    })
+    h.store.set(`replayed:v2:${TABLE}/${pN}`, {
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      size: pSize,
+      sourceFnv1a: pDigest,
+      waits: true,
+      seq: 3,
+      files: [cN],
+      written: [false],
+    })
+
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['retry'], 'auto')
+    expect(rAuto.skippedFiles).toBe(1)
+    expect(rAuto.held ?? '').toMatch(/waits until the replay of the file it came from/i)
+    expect(h.files.get(`${PART_DIR}/${cN}`)).toBe(cT)
+    expect(h.count('PF_LIVE_C')).toBe(0)
+
+    await h.newCurrent(`cur-${tag}-force`).backfill(['spill', 'retry'], 'force')
+    expect(h.count('PF_LIVE_C')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+
+  // 1b. Emptied parent with corroborated digest-less 0.1.3 done mark + uncommitted v2 record
+  // must scan v2 in `resolveSubGroup` so an unlisted live child is preserved as `'ambiguous'`, not dropped.
+  {
+    const h = makeInteropHarness()
+    const tag = 'pf-emp-v2'
+    const pN = `spill-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `retry-20200101T000000002Z-${tag}-c.jsonl`
+    const uPart = `retry-20200101T000000003Z-${tag}-u.jsonl`
+    const wPart = `retry-20200101T000000004Z-${tag}-w.jsonl`
+    const pT = packFiles([dlLine('spill', null, 'PF_EMP_P')])[0]!
+    const cT = packFiles([dlLine('retry', null, 'PF_EMP_C')], pN)[0]!
+    const pSize = utf8Length(pT)
+    const pDigest = fnv1a(pT)
+    h.files.set(`${PART_DIR}/${pN}`, '')
+    h.files.set(`${PART_DIR}/${cN}`, cT)
+    h.files.set(
+      `${PART_DIR}/outcome-done-013-${pN}`,
+      sealFile(`${JSON.stringify({ fates: 'LLL', reasons: [], refusals: [], size: pSize, waits: false, seq: 5, files: [], written: [], retired: true, retiredAt: h.io.now() })}\n`),
+    )
+    h.store.set(`replayed:${TABLE}/${pN}`, {
+      fates: 'LLL',
+      reasons: [],
+      refusals: [],
+      size: pSize,
+      waits: false,
+      seq: 1,
+      files: [],
+      written: [],
+    })
+    h.store.set(`replayed:v2:${TABLE}/${pN}`, {
+      fates: 'LWW',
+      reasons: [],
+      refusals: [],
+      size: pSize,
+      sourceFnv1a: pDigest,
+      waits: true,
+      seq: 4,
+      files: [uPart, wPart],
+      written: [true, false],
+      uncertainLines: [1],
+    })
+
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['retry'], 'auto')
+    expect(rAuto.skippedFiles).toBe(1)
+    expect(rAuto.held ?? '').toMatch(/conflicting replay records/i)
+    expect(h.files.get(`${PART_DIR}/${cN}`)).toBe(cT)
+    expect(h.count('PF_EMP_C')).toBe(0)
+
+    await h.newCurrent(`cur-${tag}-force`).backfill(['retry'], 'force')
+    expect(h.count('PF_EMP_C')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+
+  // 2. File-backed & split store/file `supersededConflictV2` (`outcome2-` + `replayed:v2`)
+  // alongside a retired v1 record must pass `stillOurs()`, write leftovers, clear stale `outcome2-`,
+  // and let higher-seq `replayed:v2` in store beat lower-seq `outcome2-` even when `fates` differ.
+  for (const layout of ['file-only', 'split-store-and-file'] as const) {
+    const h = makeInteropHarness()
+    const tag = `conv2-fb-${layout}`
+    const pN = `spill-20200101T000000001Z-${tag}-p.jsonl`
+    const uPart = `retry-20200101T000000002Z-${tag}-u.jsonl`
+    const wPart = `retry-20200101T000000003Z-${tag}-w.jsonl`
+    const pPath = `${PART_DIR}/${pN}`
+    const pT = packFiles([dlLine('spill', null, `CV2_R1_${layout}`), dlLine('spill', null, `CV2_R2_${layout}`)])[0]!
+    const pSize = utf8Length(pT)
+    const pDigest = fnv1a(pT)
+    h.files.set(pPath, pT)
+    h.files.set(
+      `${PART_DIR}/outcome-done-013-${pN}`,
+      sealFile(`${JSON.stringify({ fates: 'LL', reasons: [], refusals: [], size: pSize, waits: false, seq: 2, files: [], written: [], retired: true, retiredAt: h.io.now() })}\n`),
+    )
+    if (layout === 'file-only') {
+      h.store.set(`replayed:${TABLE}/${pN}`, {
+        fates: 'LL',
+        reasons: [],
+        refusals: [],
+        size: pSize,
+        waits: false,
+        seq: 1,
+        files: [],
+        written: [],
+        retired: true,
+      })
+      h.files.set(
+        `${PART_DIR}/outcome2-${pN}`,
+        sealFile(
+          `${JSON.stringify({
+            fates: 'WW',
+            reasons: [],
+            refusals: [],
+            size: pSize,
+            sourceFnv1a: pDigest,
+            waits: true,
+            seq: 4,
+            files: [wPart],
+            written: [false],
+            uncertainLines: [1],
+          })}\n`,
+        ),
+      )
+    } else {
+      h.files.set(
+        `${PART_DIR}/outcome-${pN}`,
+        sealFile(
+          `${JSON.stringify({
+            fates: 'LL',
+            reasons: [],
+            refusals: [],
+            size: pSize,
+            waits: false,
+            seq: 1,
+            files: [],
+            written: [],
+            retired: true,
+          })}\n`,
+        ),
+      )
+      h.store.set(`replayed:v2:${TABLE}/${pN}`, {
+        fates: 'WW',
+        reasons: [],
+        refusals: [],
+        size: pSize,
+        sourceFnv1a: pDigest,
+        waits: true,
+        seq: 4,
+        files: [uPart, wPart],
+        written: [false, true],
+        uncertainLines: [0],
+      })
+      h.files.set(
+        `${PART_DIR}/outcome2-${pN}`,
+        sealFile(
+          `${JSON.stringify({
+            fates: 'WW',
+            reasons: [],
+            refusals: [],
+            size: pSize,
+            sourceFnv1a: pDigest,
+            waits: true,
+            seq: 3,
+            files: [uPart, wPart],
+            written: [true, false],
+            uncertainLines: [0],
+          })}\n`,
+        ),
+      )
+    }
+
+    // Force pass 1: R1 succeeds, R2 gets 503 so writeOut writes leftover `L` (calling `stillOurs()` BEFORE `record()`).
+    h.setFetch(async tags => {
+      if (tags.includes(`CV2_R2_${layout}`)) return { status: 503, text: 'transient r2 error' }
+      return null
+    })
+    const rForce = await h.newCurrent(`cur-${tag}-force`).backfill(['spill', 'retry'], 'force')
+    expect(rForce.error).toContain('transient r2 error')
+    expect(h.count(`CV2_R1_${layout}`)).toBe(1)
+    expect(h.count(`CV2_R2_${layout}`)).toBe(0)
+    // Parent emptied cleanly (did NOT abort in stillOurs) and stale `outcome2-` was cleared.
+    expect(h.files.get(pPath)).toBe('')
+    expect(h.files.get(`${PART_DIR}/outcome2-${pN}`)).toBe('')
+
+    // Next `auto` delivers R2 once without duplicating R1.
+    h.setStoreDelete(null)
+    h.setFetch(null)
+    await h.newCurrent(`cur-${tag}-auto`).backfill(['spill', 'retry'], 'auto')
+    expect(h.count(`CV2_R1_${layout}`)).toBe(1)
+    expect(h.count(`CV2_R2_${layout}`)).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+
+  // 2b. `readJournalSlot` prefers higher-seq `replayed:v2` in `store` over lower-seq `outcome2-` file
+  // even when `fates` and `files` differ across rewrites.
+  {
+    const h = makeInteropHarness()
+    const tag = 'slot-v2-fates'
+    const cN = `retry-20200101T000000001Z-${tag}-c.jsonl`
+    const oldL = `retry-20200101T000000002Z-${tag}-old.jsonl`
+    const newL = `retry-20200101T000000003Z-${tag}-new.jsonl`
+    const cT = packFiles([dlLine('retry', null, 'SLOT_FATES_R1'), dlLine('retry', null, 'SLOT_FATES_R2')])[0]!
+    const newLT = packFiles([dlLine('retry', null, 'SLOT_FATES_R2')], cN)[0]!
+    const cSize = utf8Length(cT)
+    const cDigest = fnv1a(cT)
+    h.files.set(`${PART_DIR}/${cN}`, cT)
+    h.files.set(`${PART_DIR}/${newL}`, newLT)
+    h.store.set(`replayed:v2:${TABLE}/${cN}`, {
+      fates: 'LW',
+      reasons: [],
+      refusals: [],
+      size: cSize,
+      sourceFnv1a: cDigest,
+      waits: true,
+      seq: 5,
+      files: [newL],
+      written: [true],
+    })
+    h.files.set(
+      `${PART_DIR}/outcome2-${cN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'WW',
+          reasons: [],
+          refusals: [],
+          size: cSize,
+          sourceFnv1a: cDigest,
+          waits: true,
+          seq: 4,
+          files: [oldL],
+          written: [false],
+          uncertainLines: [0],
+        })}\n`,
+      ),
+    )
+
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['retry'], 'auto')
+    expect(rAuto.skippedFiles).toBe(0)
+    expect(h.count('SLOT_FATES_R1')).toBe(0)
+    expect(h.count('SLOT_FATES_R2')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+
+  // 3. `childContentOrSlotsProveDifferentGen()` requires `supersedesV1` to match ALL `corroboratingV1` records
+  // before stamping `diffGenAdopted` onto a retired parent mark.
+  for (const matchSupV1 of [false, true]) {
+    const h = makeInteropHarness()
+    const tag = `supv1-corrob-${matchSupV1}`
+    const pN = `retry-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `spill-20200101T000000002Z-${tag}-c.jsonl`
+    const gcN = `retry-20200101T000000003Z-${tag}-gc.jsonl`
+    const otherGc = `retry-20200101T000000004Z-${tag}-other.jsonl`
+    const pT = packFiles([dlLine('retry', null, `SV1_P_${matchSupV1}`)])[0]!
+    const cT = packFiles([dlLine('spill', null, `SV1_C_${matchSupV1}`)], pN)[0]!
+    const cSize = utf8Length(cT)
+    h.files.set(`${PART_DIR}/${pN}`, pT)
+    h.files.set(`${PART_DIR}/${cN}`, cT)
+    h.files.set(
+      `${PART_DIR}/outcome-done-013-${cN}`,
+      sealFile(`${JSON.stringify({ fates: 'L', reasons: [], refusals: [], size: cSize, waits: false, seq: 5, files: [], written: [], retired: true, retiredAt: h.io.now() })}\n`),
+    )
+    h.store.set(`replayed:${TABLE}/${cN}`, {
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      size: cSize,
+      waits: false,
+      seq: 3,
+      files: [],
+      written: [],
+    })
+    h.store.set(`replayed:v2:${TABLE}/${cN}`, {
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      size: cSize,
+      sourceFnv1a: fnv1a(cT),
+      waits: true,
+      seq: 1,
+      files: [gcN],
+      written: [false],
+      supersedesV1: matchSupV1
+        ? { size: cSize, seq: 3, fates: 'L', files: [] }
+        : { size: cSize, seq: 1, fates: 'W', files: [otherGc] },
+    })
+
+    // Force `P` only (`['retry']`): `classifyChild` evaluates `childContentOrSlotsProveDifferentGen` for `cN`.
+    await h.newCurrent(`cur-${tag}-force-p`).backfill(['retry'], 'force')
+    const pDone = [...h.files.entries()].find(([k, v]) => k.includes('/outcome-done-') && k.endsWith(`-${pN}`) && v.includes('"retired":true'))
+    expect(pDone).toBeDefined()
+    const pDoneParsed = JSON.parse(pDone![1].split('\n')[0]!) as { diffGenAdopted?: string[] }
+    if (matchSupV1) {
+      expect(pDoneParsed.diffGenAdopted).toEqual([cN])
+    } else {
+      expect(pDoneParsed.diffGenAdopted ?? []).toEqual([])
+    }
+  }
+
+  // 4. `v1ShadowNeeded()` tracks `hasRawStuckV1` even when `v1Now.found` is suppressed by `ignoreSupersededDone`
+  // (`retired: true` stuck `v1` record): leftovers emit standalone (`parent: null`) and `markDone` writes
+  // the `fallbackV1Shadow` (`outcome-b-`) when `outcome-done-<mark>d-` fails.
+  {
+    const h = makeInteropHarness()
+    const tag = 'raw-stuck-v1'
+    const pN = `spill-20200101T000000001Z-${tag}-p.jsonl`
+    const pPath = `${PART_DIR}/${pN}`
+    const pT = packFiles([dlLine('spill', null, 'STUCK_V1_R1'), dlLine('spill', null, 'STUCK_V1_R2')])[0]!
+    const pSize = utf8Length(pT)
+    h.files.set(pPath, pT)
+    // Stuck retired `v1` file (`outcome-pN`) with `EIO` preventing clear/overwrite, plus `outcome-done-d` failure
+    // so `markDone` must rely on `v1ShadowNeeded()` -> `fallbackV1Shadow` (`outcome-b-pN`), and `R2` leftover
+    // must be emitted standalone (`parent: null`) so 0.1.3 `auto` delivers `R2` instead of dropping it.
+    const liveChild = `retry-20200101T000000002Z-${tag}-c.jsonl`
+    const liveChildT = packFiles([dlLine('retry', null, 'STUCK_V1_C')], pN)[0]!
+    h.files.set(`${PART_DIR}/${liveChild}`, liveChildT)
+    h.files.set(
+      `${PART_DIR}/outcome-${pN}`,
+      sealFile(`${JSON.stringify({ fates: 'L', reasons: [], refusals: [], size: pSize, waits: true, seq: 1, files: [liveChild], written: [false], retired: true, retiredAt: h.io.now() })}\n`),
+    )
+    h.setFetch(async tags => {
+      if (tags.includes('STUCK_V1_R2')) return { status: 503, text: 'transient r2 fail' }
+      return null
+    })
+    h.setWrite(async (p, txt) => {
+      if (p === `${PART_DIR}/outcome-${pN}` && txt === '') throw new Error('EACCES cannot clear stuck v1')
+      if (p.includes('/outcome-done-') && p.includes('d-') && p.endsWith(`-${pN}`) && txt.includes('"retired":true')) {
+        throw new Error('EIO cannot write v2 done mark')
+      }
+      return undefined
+    })
+
+    await h.newCurrent(`cur-${tag}-force`).backfill(['spill', 'retry'], 'force')
+    expect(h.count('STUCK_V1_R1')).toBe(1)
+    expect(h.count('STUCK_V1_R2')).toBe(0)
+    // `markDone` fell back to `outcome-b-` (`fallbackV1Shadow` = true) because `hasRawStuckV1` armed `v1ShadowNeeded()`.
+    const v1ShadowText = h.files.get(`${PART_DIR}/outcome-b-${pN}`) ?? ''
+    expect(v1ShadowText).toContain('"retired":true')
+    // Leftover file carries `parent: null` (standalone), NOT `parent: pN`.
+    const leftoverEntry = [...h.files.entries()].find(([p, t]) => p.startsWith(`${PART_DIR}/retry-`) && p !== `${PART_DIR}/${liveChild}` && t !== '')
+    expect(leftoverEntry).toBeDefined()
+    expect(leftoverEntry![1]).not.toContain(`"parent":"${pN}"`)
+
+    // `DistWriter` (0.1.3) `auto` delivers standalone leftover R2 cleanly instead of dropping it against stuck `v1`.
+    h.setFetch(null)
+    h.setWrite(null)
+    await h.newDist(`dist-${tag}-auto`).backfill(['spill', 'retry'], 'auto')
+    expect(h.count('STUCK_V1_R1')).toBe(1)
+    expect(h.count('STUCK_V1_R2')).toBe(1)
+    expect(h.count('STUCK_V1_C')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
   }
 })

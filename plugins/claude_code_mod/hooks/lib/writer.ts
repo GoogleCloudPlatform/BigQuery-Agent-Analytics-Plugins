@@ -7695,12 +7695,12 @@ export class Writer {
       // adoption while recovering from a store quota fallback, so prefer the
       // higher-seq checkpoint when both records share `fates`.
       if (!Array.isArray(stored.files) || !Array.isArray(filed.files) || !sameNames(stored.files, filed.files)) {
-        const winner = v2 && stored.fates === filed.fates && seqOf(stored) > seqOf(filed) ? stored : filed
+        const winner = v2 && seqOf(stored) > seqOf(filed) ? stored : filed
         return { found: { journal: winner, filed: true, ...(v2 ? { v2: true } : {}) }, merged: false }
       }
       const storedDigest = digestOf(stored)
       const filedDigest = digestOf(filed)
-      if (storedDigest !== undefined && filedDigest !== undefined && storedDigest !== filedDigest) {
+      if ((storedDigest !== undefined && filedDigest !== undefined && storedDigest !== filedDigest) || (v2 && stored.fates !== filed.fates)) {
         const winner = seqOf(stored) > seqOf(filed) ? stored : filed
         return { found: { journal: winner, filed: true, ...(v2 ? { v2: true } : {}) }, merged: false }
       }
@@ -8317,9 +8317,19 @@ export class Writer {
           // closed as 'conflict' so 'auto' neither resends rows after a completed
           // 0.1.3 replay nor truncates an equal-size Gen 2 file unsent, while
           // preserving both superseded descriptors for `/bqaa-backfill force`.
-          let v2Con = v2MatchingDigest[0]!
-          for (const r of v2MatchingDigest) {
-            if (seqOf(r) > seqOf(v2Con)) v2Con = r
+          const v2Slot = await this.readJournalSlot(
+            { ...source, fnv1a: liveDigest, strictFnv1a: true },
+            source.v2RecordKey,
+            source.v2RecordFiles,
+            true,
+            ignoreSuperseded,
+          )
+          let v2Con = v2Slot.found?.journal
+          if (v2Con === undefined) {
+            v2Con = v2MatchingDigest[0]!
+            for (const r of v2MatchingDigest) {
+              if (seqOf(r) > seqOf(v2Con)) v2Con = r
+            }
           }
           return {
             found: 'conflict',
@@ -8408,28 +8418,17 @@ export class Writer {
           !('pending' in found) &&
           (Array.isArray(found.journal.files) ? found.journal.files : []).some(entry => entry === path || baseOf(entry) === targetName) &&
           normalizeReconciled(found.journal.reconciled).find(entry => entry.name === targetName) === undefined
-        const hadDigestOrConflict =
+        const needsParentDigestCheck =
           found === 'conflict' ||
           (!alreadyNamesTarget &&
             found !== undefined &&
             found !== 'torn' &&
             !('pending' in found) &&
-            typeof found.journal.sourceFnv1a === 'string' &&
-            found.journal.sourceFnv1a !== '')
-        const needsParentDigestCheck =
-          hadDigestOrConflict ||
-          (!alreadyNamesTarget &&
-            found !== undefined &&
-            found !== 'torn' &&
-            found !== 'conflict' &&
-            !('pending' in found) &&
-            found.filed === true &&
-            found.journal.retired === true)
+            ((typeof found.journal.sourceFnv1a === 'string' && found.journal.sourceFnv1a !== '') ||
+              (found.filed === true && found.journal.retired === true)))
         if (needsParentDigestCheck) {
           const liveParent = await this.readLiveJournal(joinPath(dir, parentName), liveParentSource, undefined, found)
-          if (hadDigestOrConflict || liveParent.found !== 'conflict' || liveParent.supersededConflictDone !== undefined) {
-            found = liveParent.found
-          }
+          found = liveParent.found
         }
       } catch {
         return 'wait'
@@ -8686,13 +8685,17 @@ export class Writer {
           }
         }
         if (digestOf(done) === undefined) {
-          for (const slotRec of [sub.v1Stored, ...sub.v1Filed]) {
+          for (const [slotRec, isV2Slot] of [
+            ...[sub.v1Stored, ...sub.v1Filed].map(r => [r, false] as const),
+            ...[sub.v2Stored, ...sub.v2Filed].map(r => [r, true] as const),
+          ]) {
             if (slotRec === undefined || slotRec.size !== done.size) continue
             const recDg = digestOf(slotRec)
             if (recDg === undefined) continue
             const doneFiles = Array.isArray(doneJournal.files) ? doneJournal.files : []
             const recFiles = Array.isArray(slotRec.files) ? slotRec.files : []
             const isLegit013Cont =
+              !isV2Slot &&
               slotRec.retired !== true &&
               seqOf(doneJournal) > seqOf(slotRec) &&
               doneJournal.fates === slotRec.fates &&
@@ -8752,6 +8755,7 @@ export class Writer {
         resolved.push({ journal: v2Merged, canAuthorizeDrop: false })
       }
     }
+    let hasMultipleExplicitDigestsInAnyGroup = false
     for (const rawGroup of bySize.values()) {
       const explicitDigests = new Set<string>()
       for (const r of [...rawGroup.doneRecords, rawGroup.v1Stored, ...rawGroup.v1Filed, rawGroup.v2Stored, ...rawGroup.v2Filed]) {
@@ -8762,6 +8766,7 @@ export class Writer {
         resolveSubGroup(rawGroup)
         continue
       }
+      hasMultipleExplicitDigestsInAnyGroup = true
       // Multiple distinct equal-size 0.1.4 generations (`sourceFnv1a`) coexist
       // at the same byte size: resolve each digest generation separately so an
       // older retired generation's done mark never shadows a newer equal-size
@@ -8847,6 +8852,7 @@ export class Writer {
         if (r.canAuthorizeDrop && r.journal.retired === true) hasMatchingRetiredReconciled = true
         continue
       }
+      if (recState === 'mismatch' && bySize.size === 1 && !hasMultipleExplicitDigestsInAnyGroup) return 'go'
       if (namesTarget(r.journal)) return 'go'
     }
     if (!hasConflict && !doneAll.torn && hasMatchingRetiredReconciled) {
@@ -9212,21 +9218,23 @@ export class Writer {
         const rd = digestOfRec(r)
         if (rd !== undefined && rd !== actualDigest && seqOf(r) >= seqOf(retiredJournal)) return true
       }
-      const hasCorroborated013Completion = nonSentinelDone.some(d => {
-        if (digestOfRec(d) !== undefined || d.legacyResumed === true) return false
-        const dFiles = Array.isArray(d.files) ? d.files : []
-        return v1SameSize.some(
-          v1r =>
-            digestOfRec(v1r) === undefined &&
-            v1r.legacyResumed !== true &&
+      const corroboratingV1 = v1SameSize.filter(v1r => {
+        if (digestOfRec(v1r) !== undefined || v1r.legacyResumed === true) return false
+        const v1Files = Array.isArray(v1r.files) ? v1r.files : []
+        return nonSentinelDone.some(
+          d =>
+            digestOfRec(d) === undefined &&
+            d.legacyResumed !== true &&
             seqOf(d) > seqOf(v1r) &&
             d.fates === v1r.fates &&
-            sameNames(dFiles, Array.isArray(v1r.files) ? v1r.files : []),
+            sameNames(Array.isArray(d.files) ? d.files : [], v1Files),
         )
       })
+      const hasCorroborated013Completion = corroboratingV1.length > 0
       for (const r of v2SameSize) {
         if (digestOfRec(r) === actualDigest && r.retired !== true && r.legacyResumed !== true) {
-          if (!hasCorroborated013Completion || normalizeSupersededV1(r.supersedesV1) !== undefined) {
+          const supV1 = normalizeSupersededV1(r.supersedesV1)
+          if (!hasCorroborated013Completion || (supV1 !== undefined && corroboratingV1.every(v1Rec => matchesSupersededV1(v1Rec, supV1)))) {
             return true
           }
         }
@@ -10341,6 +10349,7 @@ export class Writer {
     let recorded = false
     if (found !== undefined && found !== 'torn' && found !== 'conflict') {
       if (initialSupersededMatch) {
+        rewrite.filed ||= found.filed
         rewrite.seq = Math.max(rewrite.seq, seqOf(found.journal))
       } else if (!Writer.catchUp(rewrite, found)) {
         this.rewrites.delete(path)
@@ -11433,7 +11442,10 @@ export class Writer {
             await this.io.storeSet(activeKey, journal)
             cachedStore.set(activeKey, journal)
             if (!clearedActiveSlot || rewrite.filed) {
-              await clearStaleActiveFiles(undefined, rewrite.filed)
+              await clearStaleActiveFiles(
+                undefined,
+                rewrite.filed || (rewrite.force === true && rewrite.supersededConflictV2 !== undefined),
+              )
               clearedActiveSlot = true
               rewrite.filed = false
             }
@@ -11475,8 +11487,12 @@ export class Writer {
       }
       if (!clearedActiveSlot) {
         await clearStaleActiveStore()
-        await clearStaleActiveFiles(activeFile)
+        await clearStaleActiveFiles(
+          activeFile,
+          rewrite.filed || (rewrite.force === true && rewrite.supersededConflictV2 !== undefined),
+        )
         clearedActiveSlot = true
+        rewrite.filed = false
       }
       await ensureOppositeSlotCleared()
     }
@@ -12490,6 +12506,7 @@ export class Writer {
       await ensureOppositeSlotCleared()
     }
     let stuckV1Journal: Partial<Journal> | 'torn' | undefined
+    let hasRawStuckV1 = false
     let stuckV1Captured = false
     const sameJournalSnapshot = (a: Partial<Journal> | 'torn' | undefined, b: Partial<Journal> | 'torn' | undefined): boolean => {
       if (a === b) return true
@@ -12506,6 +12523,7 @@ export class Writer {
       const v1Now = await this.readJournalSlot(v1ProbeSource, rewrite.recordKey, rewrite.recordFiles, false, ignoreSupersededDone)
       stuckV1Journal = v1Now.found?.journal ?? (v1Now.torn ? 'torn' : undefined)
       const rawStuckV1 = (v1Now.found ?? v1Now.rawFound)?.journal
+      hasRawStuckV1 = rawStuckV1 !== undefined || v1Now.torn
       stuckV1Captured = true
       if (rawStuckV1 !== undefined && rawStuckV1.retired !== true) {
         rewrite.seq = Math.max(rewrite.seq, seqOf(rawStuckV1))
@@ -12530,7 +12548,7 @@ export class Writer {
         }
       }
     }
-    const v1ShadowNeeded = (): boolean => rewrite.useV2 === true && !clearedOppositeSlot && stuckV1Captured && stuckV1Journal !== undefined
+    const v1ShadowNeeded = (): boolean => rewrite.useV2 === true && !clearedOppositeSlot && stuckV1Captured && hasRawStuckV1
     const clearTempMarks = async (onlyNamed?: ReadonlySet<string>): Promise<void> => {
       if (rewrite.tempMarks === undefined || rewrite.tempMarks.size === 0) return
       for (const markedPath of [...rewrite.tempMarks]) {
@@ -12567,7 +12585,14 @@ export class Writer {
           this.readJournalSlot(rewrite, rewrite.v2RecordKey, rewrite.v2RecordFiles, true, ignoreSupersededDone),
         ])
         const latestV1 = v1Slot.found?.journal ?? (v1Slot.torn ? 'torn' : undefined)
-        if (sameJournalSnapshot(latestV1, stuckV1Journal) && v2Slot.found !== undefined && Writer.catchUp(rewrite, v2Slot.found)) {
+        if (
+          sameJournalSnapshot(latestV1, stuckV1Journal) &&
+          v2Slot.found !== undefined &&
+          (Writer.catchUp(rewrite, v2Slot.found) ||
+            (rewrite.force === true &&
+              v2Slot.found.v2 === true &&
+              Writer.matchesConflictV2Snapshot(v2Slot.found.journal, rewrite.supersededConflictV2)))
+        ) {
           found = v2Slot.found
         }
       }
@@ -12576,8 +12601,12 @@ export class Writer {
         found !== 'torn' &&
         found !== 'conflict' &&
         allowSupersede &&
-        Writer.matchesSupersededRecord(found.journal, rewrite.supersededUnaccounted)
+        (Writer.matchesSupersededRecord(found.journal, rewrite.supersededUnaccounted) ||
+          (rewrite.force === true &&
+            found.v2 === true &&
+            Writer.matchesConflictV2Snapshot(found.journal, rewrite.supersededConflictV2)))
       if (isSupersededMatch && found !== undefined && found !== 'torn' && found !== 'conflict') {
+        rewrite.filed ||= found.filed
         rewrite.seq = Math.max(rewrite.seq, seqOf(found.journal))
       }
       if (
