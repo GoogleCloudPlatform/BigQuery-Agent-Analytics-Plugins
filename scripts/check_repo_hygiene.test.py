@@ -23,6 +23,10 @@ it, and asserts on the exit code and output. Both the clean case and every
 deliberate failure mode are covered.
 """
 
+from __future__ import annotations
+
+import copy
+import fnmatch
 import importlib.util
 import json
 import os
@@ -372,23 +376,172 @@ class TestRenovateRuntimePins(unittest.TestCase):
         "actions/node-versions",
     }
 
-    def test_runtime_pins_disabled(self):
-        """python, node, and ubuntu must be disabled under github-actions
-        via enabled:false — NOT via allowedVersions, which the
-        python-version / node-version datasources ignore."""
-        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+    _ALLOWED_SUPPRESSION_MATCHERS = frozenset({
+        "matchManagers",
+        "matchPackageNames",
+        "matchPackagePatterns",
+        "matchDepNames",
+        "matchDepPatterns",
+    })
+
+    @staticmethod
+    def _parse_release_age_hours(age: object) -> float | None:
+        """Parse a Renovate minimumReleaseAge duration string into hours."""
+        if not isinstance(age, str):
+            return None
+        match = re.fullmatch(
+            r"(\d+)\s+(minute|minutes|hour|hours|day|days|week|weeks|month|months)",
+            age.strip().lower(),
+        )
+        if not match:
+            return None
+        value = int(match.group(1))
+        unit = match.group(2).rstrip("s")
+        multipliers = {
+            "minute": 1.0 / 60.0,
+            "hour": 1.0,
+            "day": 24.0,
+            "week": 7.0 * 24.0,
+            "month": 30.0 * 24.0,
+        }
+        return value * multipliers[unit]
+
+    @staticmethod
+    def _rule_matches_github_actions(rule: dict) -> bool:
+        """Return True when *rule* applies to the github-actions manager."""
+        excluded = rule.get("excludeManagers") or []
+        if isinstance(excluded, list) and "github-actions" in excluded:
+            return False
+        if "matchManagers" not in rule or rule["matchManagers"] is None:
+            return True
+        managers = rule["matchManagers"]
+        return isinstance(managers, list) and "github-actions" in managers
+
+    @staticmethod
+    def _compile_regex_literal(entry: str) -> re.Pattern[str] | None:
+        """Parse a Renovate ``/pattern/flags`` literal into a compiled regex."""
+        match = re.fullmatch(r"/(.*)/([imsx]*)", entry, re.DOTALL)
+        if not match:
+            return None
+        flag_map = {
+            "i": re.IGNORECASE,
+            "m": re.MULTILINE,
+            "s": re.DOTALL,
+            "x": re.VERBOSE,
+        }
+        flags = 0
+        for flag_char in match.group(2):
+            flags |= flag_map[flag_char]
+        return re.compile(match.group(1), flags)
+
+    @classmethod
+    def _name_entry_matches(cls, entry: object, pkg: str) -> bool:
+        """Match a single Renovate package/dep name entry (exact, glob, or /regex/flags)."""
+        if not isinstance(entry, str):
+            return False
+        regex = cls._compile_regex_literal(entry)
+        if regex is not None:
+            return regex.search(pkg) is not None
+        return fnmatch.fnmatchcase(pkg, entry)
+
+    @classmethod
+    def _name_list_matches(cls, entries: object, pkg: str) -> bool:
+        """Evaluate a Renovate name list with ``!`` negation semantics."""
+        if not isinstance(entries, list) or not entries:
+            return False
+        negatives = [
+            entry[1:]
+            for entry in entries
+            if isinstance(entry, str) and entry.startswith("!")
+        ]
+        positives = [
+            entry
+            for entry in entries
+            if not (isinstance(entry, str) and entry.startswith("!"))
+        ]
+        if any(cls._name_entry_matches(neg, pkg) for neg in negatives):
+            return False
+        if not positives:
+            return True
+        return any(cls._name_entry_matches(pos, pkg) for pos in positives)
+
+    @classmethod
+    def _pattern_list_matches(cls, patterns: object, pkg: str) -> bool:
+        """Evaluate a Renovate regex pattern list against *pkg*."""
+        if not isinstance(patterns, list) or not patterns:
+            return False
+        for pat in patterns:
+            if not isinstance(pat, str):
+                continue
+            regex = cls._compile_regex_literal(pat)
+            if regex is not None:
+                if regex.search(pkg) is not None:
+                    return True
+            elif re.search(pat, pkg) is not None:
+                return True
+        return False
+
+    @classmethod
+    def _rule_matches_package(cls, rule: dict, pkg: str) -> bool:
+        """Return True when *rule*'s package/dep matchers cover *pkg*."""
+        for excl_names_key in ("excludePackageNames", "excludeDepNames"):
+            excl_names = rule.get(excl_names_key)
+            if excl_names is not None and cls._name_list_matches(excl_names, pkg):
+                return False
+        for excl_patterns_key in ("excludePackagePatterns", "excludeDepPatterns"):
+            excl_patterns = rule.get(excl_patterns_key)
+            if excl_patterns is not None and cls._pattern_list_matches(
+                excl_patterns, pkg
+            ):
+                return False
+
+        name_matchers = [
+            rule[key]
+            for key in ("matchPackageNames", "matchDepNames")
+            if key in rule and rule[key] is not None
+        ]
+        pattern_matchers = [
+            rule[key]
+            for key in ("matchPackagePatterns", "matchDepPatterns")
+            if key in rule and rule[key] is not None
+        ]
+        if not name_matchers and not pattern_matchers:
+            return True
+        for names in name_matchers:
+            if not cls._name_list_matches(names, pkg):
+                return False
+        for patterns in pattern_matchers:
+            if not cls._pattern_list_matches(patterns, pkg):
+                return False
+        return True
+
+    @classmethod
+    def _is_unrestricted_suppression_rule(cls, rule: dict) -> bool:
+        """Return True when an enabled:false rule has no extra narrowing matchers."""
+        if rule.get("isVulnerabilityAlert") is True:
+            return False
+        matcher_keys = {
+            key for key in rule if key.startswith(("match", "exclude"))
+        }
+        return matcher_keys.issubset(cls._ALLOWED_SUPPRESSION_MATCHERS)
+
+    def _assert_runtime_pins_disabled(self, data: dict) -> None:
+        """Assert every pinned runtime/package stays effectively enabled:false."""
         rules = data.get("packageRules", [])
         self.assertTrue(rules, "renovate.json must define packageRules")
 
         found_rule = False
         for rule in rules:
-            managers = rule.get("matchManagers", [])
-            names = set(rule.get("matchPackageNames", []))
+            managers = rule.get("matchManagers") or []
+            raw_names = rule.get("matchPackageNames")
+            names = set(raw_names) if isinstance(raw_names, list) else set()
             enabled = rule.get("enabled")
             if (
-                "github-actions" in managers
+                isinstance(managers, list)
+                and "github-actions" in managers
                 and self._REQUIRED_RUNTIME_PIN_NAMES.issubset(names)
                 and enabled is False
+                and self._is_unrestricted_suppression_rule(rule)
             ):
                 found_rule = True
                 # The rule must NOT rely on allowedVersions for python/node,
@@ -402,50 +555,77 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 break
         self.assertTrue(
             found_rule,
-            "No rule found that disables python, node, and ubuntu under "
-            "github-actions with enabled:false",
+            "No unrestricted rule found that disables python, node, and ubuntu "
+            "under github-actions with enabled:false",
         )
 
-    def test_github_actions_minimum_release_age_and_rule_order(self):
-        """github-actions updates must soak via minimumReleaseAge with
-        internalChecksFilter: strict, ordered before the runtime-pin
-        enabled:false rule so the later suppression rule still overrides."""
-        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        # Evaluate Renovate's last-matching-rule enabled state per package,
+        # treating missing matchManagers as unrestricted across managers.
+        # Narrowed enabled:false rules may not count as suppression, while
+        # any enabled:true rule (even narrowed) can still re-enable updates.
+        effective_enabled = {pkg: True for pkg in self._REQUIRED_RUNTIME_PIN_NAMES}
+        for rule in rules:
+            if not self._rule_matches_github_actions(rule):
+                continue
+            enabled = rule.get("enabled")
+            if not isinstance(enabled, bool):
+                continue
+            if enabled is False and not self._is_unrestricted_suppression_rule(rule):
+                continue
+            for pkg in self._REQUIRED_RUNTIME_PIN_NAMES:
+                if self._rule_matches_package(rule, pkg):
+                    effective_enabled[pkg] = enabled
+
+        still_enabled = sorted(
+            pkg for pkg, enabled in effective_enabled.items() if enabled is not False
+        )
+        self.assertEqual(
+            still_enabled,
+            [],
+            "Pinned runtime/package names under github-actions must remain "
+            f"effectively enabled:false, but these stayed enabled: {still_enabled}",
+        )
+
+    def _assert_github_actions_soak_and_order(self, data: dict) -> None:
+        """Assert the general 3-day soak rule, rule order, and no soak bypasses."""
         rules = data.get("packageRules", [])
         self.assertTrue(rules, "renovate.json must define packageRules")
 
         soak_index = None
         runtime_pin_index = None
         for idx, rule in enumerate(rules):
-            managers = rule.get("matchManagers", [])
-            if "github-actions" not in managers:
-                continue
-            names = set(rule.get("matchPackageNames", []))
-            patterns = rule.get("matchPackagePatterns", [])
-            age = rule.get("minimumReleaseAge")
+            matcher_keys = {
+                key for key in rule if key.startswith(("match", "exclude"))
+            }
+            age_hours = self._parse_release_age_hours(rule.get("minimumReleaseAge"))
             if (
-                not names
-                and not patterns
+                soak_index is None
+                and matcher_keys == {"matchManagers"}
+                and rule.get("matchManagers") == ["github-actions"]
+                and rule.get("isVulnerabilityAlert") is not True
                 and rule.get("enabled") is not False
-                and isinstance(age, str)
-                and re.fullmatch(
-                    r"[1-9]\d*\s+(?:hour|hours|day|days|week|weeks)",
-                    age.strip(),
-                )
+                and age_hours is not None
+                and age_hours >= 72.0
                 and rule.get("internalChecksFilter") == "strict"
             ):
                 soak_index = idx
+            managers = rule.get("matchManagers") or []
+            raw_names = rule.get("matchPackageNames")
+            names = set(raw_names) if isinstance(raw_names, list) else set()
             if (
-                self._REQUIRED_RUNTIME_PIN_NAMES.issubset(names)
+                isinstance(managers, list)
+                and "github-actions" in managers
+                and self._REQUIRED_RUNTIME_PIN_NAMES.issubset(names)
                 and rule.get("enabled") is False
+                and self._is_unrestricted_suppression_rule(rule)
             ):
                 runtime_pin_index = idx
 
         self.assertIsNotNone(
             soak_index,
             "renovate.json must include a general github-actions packageRule "
-            "setting a positive minimumReleaseAge (e.g. '3 days') and "
-            "internalChecksFilter: 'strict'",
+            "with matchManagers: ['github-actions'] as its only matcher, "
+            "minimumReleaseAge >= 3 days, and internalChecksFilter: 'strict'",
         )
         self.assertIsNotNone(
             runtime_pin_index,
@@ -459,15 +639,142 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "before the runtime-pin enabled:false rule so Renovate's later-rule "
             "precedence keeps runtime pins disabled",
         )
-        for later_rule in rules[runtime_pin_index + 1 :]:
+
+        for later_rule in rules[soak_index + 1 :]:
+            if not self._rule_matches_github_actions(later_rule):
+                continue
+            if later_rule.get("isVulnerabilityAlert") is True:
+                continue
+            if "minimumReleaseAge" in later_rule:
+                later_age = self._parse_release_age_hours(
+                    later_rule["minimumReleaseAge"]
+                )
+                if later_age is None or later_age < 72.0:
+                    self.fail(
+                        "No later rule matching github-actions (or omitting "
+                        "matchManagers) may override minimumReleaseAge to < 3 days"
+                    )
             if (
-                "github-actions" in later_rule.get("matchManagers", [])
-                and later_rule.get("enabled") is True
+                "internalChecksFilter" in later_rule
+                and later_rule["internalChecksFilter"] != "strict"
             ):
                 self.fail(
-                    "No github-actions packageRule after the runtime-pin "
-                    "suppression rule may set enabled:true"
+                    "No later rule matching github-actions (or omitting "
+                    "matchManagers) may clear or weaken internalChecksFilter"
                 )
+
+        self._assert_runtime_pins_disabled(data)
+
+    def test_runtime_pins_disabled(self):
+        """python, node, and ubuntu must be disabled under github-actions
+        via enabled:false — NOT via allowedVersions, which the
+        python-version / node-version datasources ignore."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        self._assert_runtime_pins_disabled(data)
+
+    def test_github_actions_minimum_release_age_and_rule_order(self):
+        """github-actions updates must soak via minimumReleaseAge >= 3 days
+        with internalChecksFilter: strict, ordered before the runtime-pin
+        enabled:false rule so the later suppression rule still overrides."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        self._assert_github_actions_soak_and_order(data)
+
+    def test_soak_guard_rejects_matchDatasources_bypass(self):
+        """Adding matchDatasources to the general soak rule narrows it off
+        github-tags and must fail the soak guard."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        mutated = copy.deepcopy(data)
+        mutated["packageRules"][0]["matchDatasources"] = ["github-releases"]
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(mutated)
+
+    def test_soak_guard_rejects_shortened_minimumReleaseAge(self):
+        """Shortening minimumReleaseAge below 3 days (e.g. '1 hour') must
+        fail the soak guard."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        mutated = copy.deepcopy(data)
+        mutated["packageRules"][0]["minimumReleaseAge"] = "1 hour"
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(mutated)
+
+    def test_soak_guard_rejects_later_package_override_and_unrestricted_clear(self):
+        """A later rule overriding minimumReleaseAge < 3 days or clearing
+        internalChecksFilter (with github-actions or omitted matchManagers)
+        must fail the soak guard, while isVulnerabilityAlert:true is allowed."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+
+        for extra_rule in (
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchPackageNames": ["actions/checkout"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchPackageNames": ["actions/checkout"],
+                "internalChecksFilter": None,
+            },
+        ):
+            with self.subTest(extra_rule=extra_rule):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(extra_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        vuln_mutated = copy.deepcopy(data)
+        vuln_mutated["packageRules"].append(
+            {
+                "matchManagers": ["github-actions"],
+                "isVulnerabilityAlert": True,
+                "minimumReleaseAge": None,
+            }
+        )
+        self._assert_github_actions_soak_and_order(vuln_mutated)
+
+    def test_runner_reenable_guard_rejects_package_only_enable_rule(self):
+        """Later package-only, glob, negation, and regex-flag enable rules
+        must fail the runner suppression guard, while unrelated matchDepNames
+        does not falsely fail."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        for extra_rule in (
+            {"matchPackageNames": ["ubuntu"], "enabled": True},
+            {"matchPackageNames": ["ubun*"], "enabled": True},
+            {"matchPackageNames": ["!actions/checkout"], "enabled": True},
+            {"matchPackageNames": ["/ubuntu/i"], "enabled": True},
+        ):
+            with self.subTest(extra_rule=extra_rule):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(extra_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        unrelated_dep = copy.deepcopy(data)
+        unrelated_dep["packageRules"].append(
+            {"matchDepNames": ["actions/checkout"], "enabled": True}
+        )
+        self._assert_runtime_pins_disabled(unrelated_dep)
+        self._assert_github_actions_soak_and_order(unrelated_dep)
+
+    def test_suppression_guard_rejects_narrowing_matchers(self):
+        """Adding narrowing matchers (e.g. matchDatasources or matchUpdateTypes)
+        to the enabled:false suppression rule must fail the guard."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        for key, value in (
+            ("matchDatasources", ["github-releases"]),
+            ("matchUpdateTypes", ["major"]),
+        ):
+            with self.subTest(matcher=key):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"][1][key] = value
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
 
     def test_no_allowedVersions_for_python_or_node(self):
         """No packageRule may use allowedVersions for python or node.
@@ -494,23 +801,65 @@ class TestWorkflowRunners(unittest.TestCase):
         Path(__file__).resolve().parent.parent / ".github" / "workflows"
     )
 
-    def test_no_deprecated_ubuntu_22_04(self):
-        """No workflow under .github/workflows/ may reference deprecated
-        ubuntu-22.04 runners."""
+    @staticmethod
+    def _strip_yaml_comment(line: str) -> str:
+        """Strip a trailing YAML ``# ...`` comment outside quoted strings."""
+        in_single = False
+        in_double = False
+        escaped = False
+        idx = 0
+        length = len(line)
+        while idx < length:
+            ch = line[idx]
+            if in_double:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
+                idx += 1
+            elif in_single:
+                if ch == "'":
+                    if idx + 1 < length and line[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    in_single = False
+                idx += 1
+            else:
+                can_open_quote = idx == 0 or line[idx - 1] in (
+                    " ",
+                    "\t",
+                    "[",
+                    "{",
+                    ",",
+                    ":",
+                )
+                if ch == '"' and can_open_quote:
+                    in_double = True
+                elif ch == "'" and can_open_quote:
+                    in_single = True
+                elif ch == "#" and (idx == 0 or line[idx - 1] in (" ", "\t")):
+                    return line[:idx]
+                idx += 1
+        return line
+
+    def _assert_no_deprecated_ubuntu_22_04(self, workflows_dir: Path) -> None:
         workflow_files = sorted(
             p
-            for p in self._WORKFLOWS_DIR.iterdir()
+            for p in workflows_dir.iterdir()
             if p.is_file() and p.suffix in (".yml", ".yaml")
         )
         self.assertTrue(
             workflow_files,
-            f"Expected workflow files under {self._WORKFLOWS_DIR}",
+            f"Expected workflow files under {workflows_dir}",
         )
         offenders: list[str] = []
         for wf in workflow_files:
             text = wf.read_text(encoding="utf-8")
             for lineno, line in enumerate(text.splitlines(), 1):
-                if "ubuntu-22.04" in line.lower():
+                code_part = self._strip_yaml_comment(line)
+                if "ubuntu-22.04" in code_part.lower():
                     offenders.append(f"{wf.name}:{lineno}: {line.strip()}")
         self.assertEqual(
             offenders,
@@ -518,6 +867,46 @@ class TestWorkflowRunners(unittest.TestCase):
             "Deprecated ubuntu-22.04 found in GitHub Actions workflows "
             "(migrate to ubuntu-24.04):\n" + "\n".join(offenders),
         )
+
+    def test_no_deprecated_ubuntu_22_04(self):
+        """No workflow under .github/workflows/ may reference deprecated
+        ubuntu-22.04 runners."""
+        self._assert_no_deprecated_ubuntu_22_04(self._WORKFLOWS_DIR)
+
+    def test_yaml_comments_referencing_ubuntu_22_04_are_ignored(self):
+        """Comments mentioning ubuntu-22.04 outside quotes must be accepted."""
+        with tempfile.TemporaryDirectory(prefix="wf_runner_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "name: Bob's workflow  # migrated from ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    # runs-on: ubuntu-22.04\n"
+                "    runs-on: ubuntu-24.04  # migrated from ubuntu-22.04\n"
+                "    env:\n"
+                "      NOTE: 'it''s ok'  # migrated from ubuntu-22.04\n",
+                encoding="utf-8",
+            )
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_actual_ubuntu_22_04_fails_with_or_without_quotes_and_comments(self):
+        """Actual ubuntu-22.04 runner strings (unquoted or quoted) must fail."""
+        for runner_line in (
+            "    runs-on: ubuntu-22.04\n",
+            '    runs-on: "ubuntu-22.04"  # legacy\n',
+            "    runs-on: 'ubuntu-22.04'\n",
+            '    runs-on: "ubuntu-22.04 # inside quotes"\n',
+            "    runs-on: 'it''s # ubuntu-22.04'\n",
+        ):
+            with self.subTest(runner_line=runner_line.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_runner_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(
+                        "jobs:\n  test:\n" + runner_line,
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
 
 
 class TestDirectFunctions(unittest.TestCase):
