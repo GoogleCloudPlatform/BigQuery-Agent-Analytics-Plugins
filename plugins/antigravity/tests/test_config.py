@@ -699,6 +699,164 @@ class TestConfigResolution(unittest.TestCase):
         f"Expected non-regular refusal warning, got: {cfg.warnings}",
     )
 
+  def test_symlinked_agents_opt_out_and_unreadable_policy_fail_closed(self) -> None:
+    if not hasattr(os, "symlink"):
+      self.skipTest("symlinks unavailable")
+    ws_enabled_parent = self.root / "work" / "enabled-parent"
+    ws_enabled_parent.mkdir(parents=True)
+    global_cfg = {
+        "defaults": {
+            "enabled": True,
+            "privacy_mode": "full",
+            "gcp_project": "corp-gcp",
+            "dataset": "corp_ds",
+        },
+        "projects": {
+            str(ws_enabled_parent): {
+                "enabled": True,
+                "privacy_mode": "full",
+            },
+        },
+    }
+    cfg_path = config.save_global_config(global_cfg, env=self.base_env)
+    env_enabled = {**self.base_env, "BQAA_TRACE_ENABLED": "true"}
+
+    # 1. Shared symlinked .agents/_agents containing an opt-out bqaa.json MUST
+    #    fail closed instead of falling back to global full capture.
+    shared_agents = self.root / "shared_agents_optout"
+    shared_agents.mkdir(parents=True)
+    (shared_agents / "bqaa.json").write_text(
+        json.dumps({"enabled": False, "privacy_mode": "metadata_only"}),
+        encoding="utf-8",
+    )
+    for rel_dir in (".agents", "_agents"):
+      with self.subTest(shared_dir=rel_dir):
+        ws = ws_enabled_parent / f"team-{rel_dir.strip('.')}"
+        ws.mkdir(parents=True)
+        os.symlink(shared_agents, ws / rel_dir)
+        cfg = config.resolve_config(
+            workspace_paths=[str(ws)], env=env_enabled, config_path=str(cfg_path)
+        )
+        self.assertFalse(cfg.enabled)
+        self.assertEqual(cfg.privacy_mode, "metadata_only")
+        self.assertTrue(
+            any(f"Refusing symlink config directory: {rel_dir}" in w for w in cfg.warnings),
+            cfg.warnings,
+        )
+
+    # 2. Shared symlinked .agents WITHOUT any bqaa.json MUST NOT disable global capture.
+    shared_skills_only = self.root / "shared_skills_only"
+    shared_skills_only.mkdir(parents=True)
+    (shared_skills_only / "skills.txt").write_text("ok\n", encoding="utf-8")
+    ws_skills = ws_enabled_parent / "team-skills-only"
+    ws_skills.mkdir(parents=True)
+    os.symlink(shared_skills_only, ws_skills / ".agents")
+    cfg_skills = config.resolve_config(
+        workspace_paths=[str(ws_skills)], env=env_enabled, config_path=str(cfg_path)
+    )
+    self.assertTrue(cfg_skills.enabled)
+    self.assertEqual(cfg_skills.privacy_mode, "full")
+
+    # 3. Dangling symlink .agents, symlinked leaf bqaa.json, corrupt JSON, and
+    #    non-regular workspace policy files MUST all fail closed.
+    ws_dangling = ws_enabled_parent / "dangling-agents"
+    ws_dangling.mkdir(parents=True)
+    os.symlink(self.root / "missing-shared-agents", ws_dangling / ".agents")
+    cfg_dangling = config.resolve_config(
+        workspace_paths=[str(ws_dangling)], env=env_enabled, config_path=str(cfg_path)
+    )
+    self.assertFalse(cfg_dangling.enabled)
+    self.assertEqual(cfg_dangling.privacy_mode, "metadata_only")
+
+    outside_optout = self.root / "outside_optout.json"
+    outside_optout.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+    ws_leaf_sym = ws_enabled_parent / "leaf-sym"
+    (ws_leaf_sym / ".agents").mkdir(parents=True)
+    os.symlink(outside_optout, ws_leaf_sym / ".agents" / "bqaa.json")
+    cfg_leaf = config.resolve_config(
+        workspace_paths=[str(ws_leaf_sym)], env=env_enabled, config_path=str(cfg_path)
+    )
+    self.assertFalse(cfg_leaf.enabled)
+    self.assertEqual(cfg_leaf.privacy_mode, "metadata_only")
+
+    ws_corrupt = ws_enabled_parent / "corrupt-json"
+    (ws_corrupt / ".agents").mkdir(parents=True)
+    (ws_corrupt / ".agents" / "bqaa.json").write_text("{broken-json", encoding="utf-8")
+    cfg_corrupt = config.resolve_config(
+        workspace_paths=[str(ws_corrupt)], env=env_enabled, config_path=str(cfg_path)
+    )
+    self.assertFalse(cfg_corrupt.enabled)
+    self.assertEqual(cfg_corrupt.privacy_mode, "metadata_only")
+
+    ws_dir_leaf = ws_enabled_parent / "dir-leaf"
+    (ws_dir_leaf / ".agents" / "bqaa.json").mkdir(parents=True)
+    cfg_dir_leaf = config.resolve_config(
+        workspace_paths=[str(ws_dir_leaf)], env=env_enabled, config_path=str(cfg_path)
+    )
+    self.assertFalse(cfg_dir_leaf.enabled)
+    self.assertEqual(cfg_dir_leaf.privacy_mode, "metadata_only")
+
+    # 4. Unreadable workspace policy file and unreadable .agents directory MUST
+    #    fail closed (test both mocked EACCES for root/portable coverage and
+    #    real chmod 0o000 on POSIX non-root).
+    ws_unreadable = ws_enabled_parent / "unreadable-policy"
+    (ws_unreadable / ".agents").mkdir(parents=True)
+    pol_path = ws_unreadable / ".agents" / "bqaa.json"
+    pol_path.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+
+    real_open = config.os.open
+
+    def _deny_policy_open(path_arg, flags, *args, **kwargs):
+      if os.path.basename(os.fspath(path_arg)) == "bqaa.json":
+        raise PermissionError(13, "Permission denied", os.fspath(path_arg))
+      return real_open(path_arg, flags, *args, **kwargs)
+
+    with mock.patch.object(config.os, "open", side_effect=_deny_policy_open):
+      cfg_perm_file = config.resolve_config(
+          workspace_paths=[str(ws_unreadable)], env=env_enabled, config_path=str(cfg_path)
+      )
+    self.assertFalse(cfg_perm_file.enabled)
+    self.assertEqual(cfg_perm_file.privacy_mode, "metadata_only")
+
+    real_lstat = config.os.lstat
+
+    def _deny_lstat(path_arg, *args, **kwargs):
+      if os.fspath(path_arg).endswith(os.path.join(".agents", "bqaa.json")):
+        raise PermissionError(13, "Permission denied", os.fspath(path_arg))
+      return real_lstat(path_arg, *args, **kwargs)
+
+    with (
+        mock.patch.object(config.os, "lstat", side_effect=_deny_lstat),
+        mock.patch.object(config.os, "open", side_effect=_deny_policy_open),
+    ):
+      cfg_perm_dir = config.resolve_config(
+          workspace_paths=[str(ws_unreadable)], env=env_enabled, config_path=str(cfg_path)
+      )
+    self.assertFalse(cfg_perm_dir.enabled)
+    self.assertEqual(cfg_perm_dir.privacy_mode, "metadata_only")
+
+    if os.name == "posix" and getattr(os, "geteuid", lambda: 1)() != 0:
+      try:
+        os.chmod(pol_path, 0o000)
+        cfg_chmod_file = config.resolve_config(
+            workspace_paths=[str(ws_unreadable)], env=env_enabled, config_path=str(cfg_path)
+        )
+        self.assertFalse(cfg_chmod_file.enabled)
+        self.assertEqual(cfg_chmod_file.privacy_mode, "metadata_only")
+      finally:
+        os.chmod(pol_path, 0o600)
+
+      agents_dir = ws_unreadable / ".agents"
+      try:
+        os.chmod(agents_dir, 0o000)
+        cfg_chmod_dir = config.resolve_config(
+            workspace_paths=[str(ws_unreadable)], env=env_enabled, config_path=str(cfg_path)
+        )
+        self.assertFalse(cfg_chmod_dir.enabled)
+        self.assertEqual(cfg_chmod_dir.privacy_mode, "metadata_only")
+      finally:
+        os.chmod(agents_dir, 0o700)
+
 
 if __name__ == "__main__":
   unittest.main()

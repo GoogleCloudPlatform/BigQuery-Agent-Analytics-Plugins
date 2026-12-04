@@ -167,9 +167,13 @@ def _tail_transcript_into_state(
   if not os.path.lexists(tpath):
     return []
   prev_path = str(state.get("transcript_path") or "")
+  prev_path_hash = str(state.get("transcript_path_hash") or "")
+  cur_path_hash = state_mod.path_hash(transcript_path)
   cur_offset = int(state.get("transcript_offset") or 0)
   cur_inode = int(state.get("transcript_inode") or 0)
-  if prev_path and prev_path != transcript_path:
+  if (prev_path and prev_path != transcript_path) or (
+      not prev_path and prev_path_hash and prev_path_hash != cur_path_hash
+  ):
     cur_offset = 0
     cur_inode = 0
 
@@ -194,6 +198,7 @@ def _tail_transcript_into_state(
       break
 
   state["transcript_path"] = transcript_path
+  state["transcript_path_hash"] = cur_path_hash
   state["transcript_offset"] = cur_offset
   state["transcript_inode"] = cur_inode
   return collected

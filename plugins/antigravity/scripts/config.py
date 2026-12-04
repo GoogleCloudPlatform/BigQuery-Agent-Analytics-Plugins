@@ -716,6 +716,27 @@ def _apply_workspace_layer(
   return enabled_opted_out
 
 
+def _workspace_candidate_present(candidate_path: Path, ws_root: Path) -> bool:
+  """Returns True when a workspace policy exists or cannot be probed safely."""
+  try:
+    rel = candidate_path.relative_to(ws_root)
+  except ValueError:
+    rel = None
+  if rel is not None and len(rel.parts) > 1:
+    cur = ws_root
+    for part in rel.parts[:-1]:
+      cur = cur / part
+      if os.path.islink(cur) and not os.path.exists(cur):
+        return True
+  try:
+    os.lstat(candidate_path)
+    return True
+  except (FileNotFoundError, NotADirectoryError):
+    return False
+  except OSError:
+    return True
+
+
 def resolve_config(
     workspace_paths: list[str] | None = None,
     cwd: str | None = None,
@@ -926,7 +947,7 @@ def resolve_config(
     ws_root = _expand_path(primary_workspace, env_map)
     for rel_candidate in WORKSPACE_CONFIG_CANDIDATES:
       candidate_path = ws_root / rel_candidate
-      if os.path.lexists(candidate_path):
+      if _workspace_candidate_present(candidate_path, ws_root):
         ws_cfg, ws_warn = _read_json_dict(
             candidate_path, reject_symlink=True, workspace_root=ws_root
         )
@@ -940,6 +961,16 @@ def resolve_config(
               enabled_overridden_by_project=enabled_overridden_by_project,
           )
           cfg.source_chain.append(f"workspace:{rel_candidate}")
+        else:
+          # Fail closed when an existing workspace policy cannot be read safely
+          # so an opted-out or restricted workspace never reverts to full capture.
+          cfg.enabled = False
+          cfg.privacy_mode = "metadata_only"
+          cfg.warnings.append(
+              "Disabled telemetry for workspace: unreadable or refused workspace"
+              f" config {rel_candidate}"
+          )
+          cfg.source_chain.append(f"workspace:{rel_candidate}:disabled")
         break
 
   # Layer 1: Emergency kill switch unconditionally disables telemetry.

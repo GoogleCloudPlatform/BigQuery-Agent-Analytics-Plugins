@@ -375,24 +375,169 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
           except OSError:
             pass
 
-    # 2. Oversized stdin (> _MAX_STDIN_BYTES) fails open cleanly without double
-    # JSON emission for both PreToolUse and non-PreToolUse hooks.
-    oversized_body = '{"blob":"' + ("A" * (hook_entrypoint._MAX_STDIN_BYTES + 4096)) + '"}'
-    res_pre = self._run_hook(
-        "PreToolUse",
-        oversized_body,
-        {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "demo-p"},
-    )
+    # 2. Bounded stdin reader MUST stop at _MAX_STDIN_BYTES + 1 bytes, accept
+    #    exact 4 MiB payloads cleanly, and leave state and spool empty on
+    #    oversized (> 4 MiB) hook events.
+    limit = hook_entrypoint._MAX_STDIN_BYTES
+
+    class _SpyBinaryReader:
+      def __init__(self, data: bytes, fail_after: int | None = None) -> None:
+        self._data = data
+        self._pos = 0
+        self._fail_after = fail_after
+        self.bytes_read = 0
+
+      def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+          raise AssertionError("Unbounded read(-1) is forbidden")
+        if self._fail_after is not None and self.bytes_read >= self._fail_after:
+          raise AssertionError(
+              f"Reader read past cap: bytes_read={self.bytes_read}, fail_after={self._fail_after}"
+          )
+        chunk = self._data[self._pos : self._pos + n]
+        self._pos += len(chunk)
+        self.bytes_read += len(chunk)
+        if self._fail_after is not None and self.bytes_read > self._fail_after:
+          raise AssertionError(
+              f"Reader exceeded cap: bytes_read={self.bytes_read} > {self._fail_after}"
+          )
+        return chunk
+
+    class _SpyBinaryStdin:
+      def __init__(self, data: bytes, fail_after: int | None = None) -> None:
+        self.buffer = _SpyBinaryReader(data, fail_after=fail_after)
+
+    class _SpyTextStdin:
+      def __init__(self, text: str, fail_after_chars: int | None = None) -> None:
+        self._text = text
+        self._pos = 0
+        self._fail_after = fail_after_chars
+        self.chars_read = 0
+
+      def read(self, n: int = -1) -> str:
+        if n is None or n < 0:
+          raise AssertionError("Unbounded text read(-1) is forbidden")
+        if self._fail_after is not None and n > self._fail_after:
+          raise AssertionError(f"Text read requested {n} > {self._fail_after}")
+        chunk = self._text[self._pos : self._pos + n]
+        self._pos += len(chunk)
+        self.chars_read += len(chunk)
+        return chunk
+
+    # Binary path: 5 MiB input stops at exactly 4 MiB + 1 byte.
+    spy_over = _SpyBinaryStdin(b"A" * (limit + 1024 * 1024), fail_after=limit + 1)
+    with mock.patch.object(hook_entrypoint.sys, "stdin", spy_over):
+      text_over, is_over = hook_entrypoint._read_stdin_bounded()
+    self.assertIsNone(text_over)
+    self.assertTrue(is_over)
+    self.assertEqual(spy_over.buffer.bytes_read, limit + 1)
+
+    # Binary path: exact 4 MiB input is accepted intact.
+    exact_bytes = b"B" * limit
+    spy_exact = _SpyBinaryStdin(exact_bytes, fail_after=limit + 1)
+    with mock.patch.object(hook_entrypoint.sys, "stdin", spy_exact):
+      text_exact, is_exact_over = hook_entrypoint._read_stdin_bounded()
+    self.assertFalse(is_exact_over)
+    self.assertEqual(text_exact, "B" * limit)
+    self.assertEqual(spy_exact.buffer.bytes_read, limit)
+
+    # Text fallback path (no .buffer): exact 4 MiB accepted; 4 MiB + 1 and
+    # multi-byte UTF-8 > 4 MiB rejected while reading <= 4 MiB + 1 chars.
+    spy_txt_exact = _SpyTextStdin("C" * limit, fail_after_chars=limit + 1)
+    with mock.patch.object(hook_entrypoint.sys, "stdin", spy_txt_exact):
+      t_ok, o_ok = hook_entrypoint._read_stdin_bounded()
+    self.assertFalse(o_ok)
+    self.assertEqual(len(t_ok or ""), limit)
+
+    spy_txt_over = _SpyTextStdin("D" * (limit + 50_000), fail_after_chars=limit + 1)
+    with mock.patch.object(hook_entrypoint.sys, "stdin", spy_txt_over):
+      t_no, o_no = hook_entrypoint._read_stdin_bounded()
+    self.assertIsNone(t_no)
+    self.assertTrue(o_no)
+    self.assertEqual(spy_txt_over.chars_read, limit + 1)
+
+    utf8_over_text = "é" * ((limit // 2) + 1)
+    with mock.patch.object(hook_entrypoint.sys, "stdin", _SpyTextStdin(utf8_over_text)):
+      t_u8, o_u8 = hook_entrypoint._read_stdin_bounded()
+    self.assertIsNone(t_u8)
+    self.assertTrue(o_u8)
+
+    # Subprocess E2E: valid JSON hook payloads > 4 MiB fail open cleanly and
+    # leave spool and conversation state completely empty; exact 4 MiB succeeds.
+    over_prefix = json.dumps({
+        "conversationId": "conv-oversized-sub",
+        "workspacePaths": [str(self.ws)],
+        "cwd": str(self.ws),
+        "toolCall": {"name": "read_file", "id": "tc-over", "args": {"path": "x.py"}},
+        "stepIdx": 1,
+    })[:-1]
+    over_pad_len = limit - len(over_prefix.encode("utf-8")) - len(',"blob":""}') + 4096
+    oversized_body = over_prefix + ',"blob":"' + ("A" * over_pad_len) + '"}'
+    self.assertGreater(len(oversized_body.encode("utf-8")), limit)
+
+    over_state = self.root / "oversized_state"
+    over_spool = self.root / "oversized_spool"
+    over_env = {
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "demo-p",
+        "BQAA_STATE_DIR": str(over_state),
+        "BQAA_SPOOL_DIR": str(over_spool),
+    }
+    res_pre = self._run_hook("PreToolUse", oversized_body, over_env)
     self.assertEqual(res_pre.returncode, 0)
     self.assertEqual(res_pre.stdout, '{"decision":"allow"}\n')
 
-    res_post = self._run_hook(
-        "PostInvocation",
-        oversized_body,
-        {"BQAA_TRACE_ENABLED": "true", "BQAA_PROJECT_ID": "demo-p"},
-    )
+    res_post = self._run_hook("PostInvocation", oversized_body, over_env)
     self.assertEqual(res_post.returncode, 0)
     self.assertEqual(res_post.stdout, "{}\n")
+
+    self.assertEqual(list(over_spool.rglob("*")), [])
+    self.assertEqual(list(over_state.glob("conv-*")), [])
+    self.assertEqual(list(over_state.glob("replay-*")), [])
+
+    over_dis_state = self.root / "oversized_disabled_state"
+    over_dis_spool = self.root / "oversized_disabled_spool"
+    res_dis = self._run_hook(
+        "PreToolUse",
+        oversized_body,
+        {
+            "BQAA_CONFIG_PATH": str(self.root / "missing.json"),
+            "BQAA_STATE_DIR": str(over_dis_state),
+            "BQAA_SPOOL_DIR": str(over_dis_spool),
+        },
+    )
+    self.assertEqual(res_dis.returncode, 0)
+    self.assertEqual(res_dis.stdout, '{"decision":"allow"}\n')
+    self.assertFalse(over_dis_state.exists())
+    self.assertFalse(over_dis_spool.exists())
+
+    exact_prefix = json.dumps({
+        "conversationId": "conv-exact-4mib",
+        "workspacePaths": [str(self.ws)],
+        "cwd": str(self.ws),
+        "toolCall": {"name": "read_file", "id": "tc-exact", "args": {"path": "x.py"}},
+        "stepIdx": 1,
+    })[:-1]
+    exact_pad_len = limit - len(exact_prefix.encode("utf-8")) - len(',"blob":""}')
+    exact_body = exact_prefix + ',"blob":"' + ("E" * exact_pad_len) + '"}'
+    self.assertEqual(len(exact_body.encode("utf-8")), limit)
+
+    exact_state = self.root / "exact_4mib_state"
+    exact_spool = self.root / "exact_4mib_spool"
+    res_exact = self._run_hook(
+        "PreToolUse",
+        exact_body,
+        {
+            "BQAA_TRACE_ENABLED": "true",
+            "BQAA_PROJECT_ID": "demo-p",
+            "BQAA_STATE_DIR": str(exact_state),
+            "BQAA_SPOOL_DIR": str(exact_spool),
+        },
+    )
+    self.assertEqual(res_exact.returncode, 0)
+    self.assertEqual(res_exact.stdout, '{"decision":"allow"}\n')
+    self.assertTrue(list(exact_spool.rglob("*.json")), "Expected exact 4 MiB payload to spool")
+    self.assertTrue(list(exact_state.glob("conv-*.json")), "Expected exact 4 MiB payload to save state")
 
     # 3. Non-PreToolUse hooks also fail open (exit 0) if stdout closes early (EPIPE).
     class _BrokenPipeStdout:
@@ -3467,6 +3612,244 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(by_step_d[2]["trace_id"], t1_start_d["trace_id"])
     self.assertEqual(by_step_d[3]["invocation_id"], "conv-repro-d:inv-2")
     self.assertNotEqual(by_step_d[3]["trace_id"], t1_start_d["trace_id"])
+
+  def test_resume_after_ttl_cleanup_preserves_replay_checkpoint_and_dedups_prompt(self) -> None:
+    import state as state_mod  # noqa: PLC0415
+
+    # 1. Hook-first -> flush -> age 8 days -> another chat Stop -> resume:
+    #    must emit exactly 1 USER_MESSAGE_RECEIVED row for the Day-0 prompt
+    #    and never replay stale transcript rows or collide invocation_id.
+    env = self._hook_env("ttl_resume")
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    tfile = self.root / "ttl_resume.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_a = "conv-ttl-resume-a"
+    conv_b = "conv-ttl-stopper-b"
+    all_rows_a: list[dict] = []
+
+    def append_a(step: dict) -> None:
+      with open(tfile, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(step) + "\n")
+
+    def fire_a(event: str, **fields: object) -> list[dict]:
+      out: list[dict] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": conv_a,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      all_rows_a.extend(out)
+      return out
+
+    prompt1 = "Explain why the build failed on Tuesday"
+    reply1 = "Missing dependency in BUILD."
+    fire_a("SessionStart")
+    fire_a("PreInvocation", invocationNum=0, lastUserInput=prompt1)
+    append_a({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": prompt1,
+    })
+    append_a({
+        "step_index": 1,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "model": "gemini-2.5-pro",
+        "content": reply1,
+    })
+    fire_a("PostInvocation", invocationNum=0, modelOutput=reply1)
+    fire_a("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Age conv_a state & lock by 8 days (> 7-day TTL).
+    digest_a = state_mod._state_prefix(conv_a)[len("conv-") :]
+    conv_json_a = st_dir / f"conv-{digest_a}.json"
+    conv_lock_a = st_dir / f"conv-{digest_a}.lock"
+    replay_a = st_dir / f"replay-{digest_a}.json"
+    old_mtime = time.time() - (8 * 86_400)
+    os.utime(conv_json_a, (old_mtime, old_mtime))
+    os.utime(conv_lock_a, (old_mtime, old_mtime))
+
+    # Another chat runs Stop -> cleanup_stale_states expires conv_a into a
+    # content-free replay checkpoint.
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_b,
+            "workspacePaths": [str(self.ws)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: [],
+    )
+    self.assertFalse(conv_json_a.exists())
+    self.assertFalse(conv_lock_a.exists())
+    self.assertTrue(replay_a.exists())
+    if os.name == "posix":
+      self.assertEqual(stat.S_IMODE(os.lstat(replay_a).st_mode), 0o600)
+    replay_raw = replay_a.read_text(encoding="utf-8")
+    self.assertNotIn(prompt1, replay_raw)
+    self.assertNotIn(reply1, replay_raw)
+    self.assertNotIn(conv_a, replay_raw)
+    self.assertNotIn(str(tfile), replay_raw)
+
+    # A second Stop on conv_b does NOT purge the fresh replay checkpoint.
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_b,
+            "workspacePaths": [str(self.ws)],
+            "executionNum": 2,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: [],
+    )
+    self.assertTrue(replay_a.exists())
+
+    # Resume conv_a after 8 days: SessionStart + Turn 2 prompt.
+    resume_ss = fire_a("SessionStart")
+    self.assertEqual(
+        [r["event_type"] for r in resume_ss],
+        ["STATE_DELTA"],
+        f"Unexpected transcript replay on resume: {resume_ss}",
+    )
+    prompt2 = "Now add the missing dep"
+    fire_a("PreInvocation", invocationNum=0, lastUserInput=prompt2)
+    append_a({
+        "step_index": 2,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": prompt2,
+    })
+    append_a({
+        "step_index": 3,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "model": "gemini-2.5-pro",
+        "content": "Added.",
+    })
+    fire_a("Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+
+    user_rows = [
+        r for r in all_rows_a if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(len(user_rows), 2)
+    self.assertEqual(
+        [json.loads(r["content"])["text_summary"] for r in user_rows],
+        [prompt1, prompt2],
+    )
+    self.assertEqual(user_rows[0]["invocation_id"], f"{conv_a}:inv-1")
+    self.assertEqual(user_rows[1]["invocation_id"], f"{conv_a}:inv-2")
+    self.assertEqual(
+        len([r for r in all_rows_a if r["event_type"] == "LLM_RESPONSE"]), 2
+    )
+    self.assertTrue(conv_json_a.exists())
+    self.assertFalse(replay_a.exists())
+
+    # 2. Delayed transcript flush AFTER Day-0 Stop + 8-day TTL expiration + resume:
+    #    SessionStart sees late step 0 USER_INPUT and must still deduplicate it
+    #    against pending_hook_user_hashes preserved in the replay checkpoint.
+    conv_c = "conv-ttl-late-flush-c"
+    tfile_c = self.root / "ttl_late_c.jsonl"
+    tfile_c.write_text("", encoding="utf-8")
+    all_rows_c: list[dict] = []
+
+    def fire_c(event: str, **fields: object) -> list[dict]:
+      out: list[dict] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": conv_c,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile_c),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      all_rows_c.extend(out)
+      return out
+
+    prompt_c = "Late flushed prompt before 8 day pause"
+    fire_c("PreInvocation", invocationNum=0, lastUserInput=prompt_c)
+    fire_c("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    digest_c = state_mod._state_prefix(conv_c)[len("conv-") :]
+    conv_json_c = st_dir / f"conv-{digest_c}.json"
+    conv_lock_c = st_dir / f"conv-{digest_c}.lock"
+    replay_c = st_dir / f"replay-{digest_c}.json"
+    os.utime(conv_json_c, (old_mtime, old_mtime))
+    os.utime(conv_lock_c, (old_mtime, old_mtime))
+
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_b,
+            "workspacePaths": [str(self.ws)],
+            "executionNum": 3,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: [],
+    )
+    self.assertFalse(conv_json_c.exists())
+    self.assertTrue(replay_c.exists())
+
+    with open(tfile_c, "a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 0,
+              "source": "USER_EXPLICIT",
+              "type": "USER_INPUT",
+              "status": "DONE",
+              "content": prompt_c,
+          })
+          + "\n"
+      )
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "source": "MODEL",
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "model": "gemini-2.5-pro",
+              "content": "Late reply",
+          })
+          + "\n"
+      )
+
+    resume_c = fire_c("SessionStart")
+    user_rows_c = [
+        r for r in all_rows_c if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(len(user_rows_c), 1)
+    late_llm_c = [r for r in resume_c if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(late_llm_c), 1)
+    self.assertEqual(late_llm_c[0]["invocation_id"], f"{conv_c}:inv-1")
+
+    # 3. Replay checkpoints also expire once older than replay_ttl_s (90d).
+    ancient_replay = st_dir / "replay-cccc00000000000000000003.json"
+    ancient_replay.write_text('{"version":1,"invocation_num":1}', encoding="utf-8")
+    ancient_mtime = time.time() - (91 * 86_400)
+    os.utime(ancient_replay, (ancient_mtime, ancient_mtime))
+    removed_ancient = state_mod.cleanup_stale_states(st_dir)
+    self.assertEqual(removed_ancient, 1)
+    self.assertFalse(ancient_replay.exists())
 
 
 if __name__ == "__main__":
