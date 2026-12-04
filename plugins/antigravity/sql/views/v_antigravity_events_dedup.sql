@@ -34,11 +34,14 @@
 --      `usage_metadata`), pair them causally (`h.timestamp >= t.timestamp`) and
 --      1-to-1 via mutual ordinal rank (`h_cand_rn = t_cand_rn`) within
 --      `(session_id, invocation_id)` against an authoritative transcript
---      `LLM_RESPONSE` or `LLM_ERROR` row whose model, execution_id, and
---      content/byte fingerprint match, so genuine continuation calls
---      (`invocationNum > 0`) sharing the turn's `invocation_id` stay visible
---      when their transcript step did not flush. Unsuppressed hook-only
---      fallback rows are flagged with `is_hook_fallback = TRUE`.
+--      `LLM_RESPONSE` or `LLM_ERROR` row whose model, execution_id, and either
+--      a matching per-call correlation ID (`call_index`/`step_index`) or
+--      non-metadata-only, non-placeholder text fingerprint match. Without a
+--      per-call correlation ID, metadata-only rows (and omitted/redacted
+--      placeholder strings) are kept rather than collapsed on equal byte
+--      counts alone, so distinct replies of identical byte length stay visible.
+--      Unsuppressed hook-only fallback rows are flagged with
+--      `is_hook_fallback = TRUE`.
 --
 -- Legacy token normalization:
 --   Current writer rows populate `usage_metadata.uncached_input_token_count`
@@ -181,6 +184,19 @@ indexed_events_cte AS (
     ) AS _is_transcript_llm,
     NULLIF(JSON_VALUE(attributes, '$.model'), '') AS _model,
     NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') AS _execution_id,
+    COALESCE(
+      LOWER(COALESCE(JSON_VALUE(attributes, '$.privacy_mode'), '')) = 'metadata_only'
+      OR LOWER(COALESCE(JSON_VALUE(attributes, '$._metadata_only'), '')) = 'true',
+      FALSE
+    ) AS _is_metadata_only,
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+      NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+    ) AS _call_index,
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
+      NULLIF(JSON_VALUE(attributes, '$._step_index'), '')
+    ) AS _step_index,
     JSON_VALUE(content, '$.content') AS _content_text,
     SAFE_CAST(JSON_VALUE(content, '$.content_bytes') AS INT64) AS _content_bytes,
     JSON_VALUE(content, '$.thinking') AS _thinking_text,
@@ -225,43 +241,72 @@ hook_fallback_ranked_edges_cte AS (
     )
     AND (h._model IS NULL OR t._model IS NULL OR h._model = t._model)
     AND (h._execution_id IS NULL OR t._execution_id IS NULL OR h._execution_id = t._execution_id)
+    AND (h._call_index IS NULL OR t._call_index IS NULL OR h._call_index = t._call_index)
+    AND (h._step_index IS NULL OR t._step_index IS NULL OR h._step_index = t._step_index)
     AND (
       (
-        h._content_text IS NOT NULL
-        AND t._content_text IS NOT NULL
-        AND h._content_text = t._content_text
+        (
+          (h._call_index IS NOT NULL AND t._call_index IS NOT NULL AND h._call_index = t._call_index)
+          OR (h._step_index IS NOT NULL AND t._step_index IS NOT NULL AND h._step_index = t._step_index)
+        )
         AND (
           h._content_bytes IS NULL
           OR t._content_bytes IS NULL
           OR h._content_bytes = t._content_bytes
         )
+        AND (
+          h._thinking_bytes IS NULL
+          OR t._thinking_bytes IS NULL
+          OR h._thinking_bytes = t._thinking_bytes
+        )
       )
       OR (
-        (h._content_text IS NULL OR t._content_text IS NULL)
-        AND h._content_bytes IS NOT NULL
-        AND t._content_bytes IS NOT NULL
-        AND h._content_bytes = t._content_bytes
-        AND (h._content_bytes > 0 OR COALESCE(h._thinking_bytes, 0) > 0)
+        NOT h._is_metadata_only
+        AND NOT t._is_metadata_only
+        AND (
+          (
+            h._content_text IS NOT NULL
+            AND t._content_text IS NOT NULL
+            AND h._content_text != ''
+            AND h._content_text = t._content_text
+            AND NOT h._content_text LIKE '[content omitted (%'
+            AND NOT h._content_text LIKE '%[REDACTED%'
+            AND NOT h._content_text LIKE '%...[TRUNCATED]'
+            AND (
+              h._content_bytes IS NULL
+              OR t._content_bytes IS NULL
+              OR h._content_bytes = t._content_bytes
+            )
+          )
+          OR (
+            COALESCE(h._content_text, '') = ''
+            AND COALESCE(t._content_text, '') = ''
+            AND COALESCE(h._content_bytes, 0) = 0
+            AND COALESCE(t._content_bytes, 0) = 0
+            AND h._thinking_text IS NOT NULL
+            AND t._thinking_text IS NOT NULL
+            AND h._thinking_text != ''
+            AND h._thinking_text = t._thinking_text
+            AND NOT h._thinking_text LIKE '[content omitted (%'
+            AND NOT h._thinking_text LIKE '%[REDACTED%'
+            AND NOT h._thinking_text LIKE '%...[TRUNCATED]'
+          )
+        )
+        AND (
+          h._thinking_text IS NULL
+          OR t._thinking_text IS NULL
+          OR (
+            h._thinking_text = t._thinking_text
+            AND NOT h._thinking_text LIKE '[content omitted (%'
+            AND NOT h._thinking_text LIKE '%[REDACTED%'
+            AND NOT h._thinking_text LIKE '%...[TRUNCATED]'
+          )
+        )
+        AND (
+          h._thinking_bytes IS NULL
+          OR (t._thinking_bytes IS NOT NULL AND h._thinking_bytes = t._thinking_bytes)
+        )
       )
-      OR (
-        h._content_text IS NULL
-        AND t._content_text IS NULL
-        AND h._content_bytes IS NULL
-        AND t._content_bytes IS NULL
-        AND h._thinking_text IS NULL
-        AND t._thinking_text IS NULL
-        AND h._thinking_bytes IS NULL
-        AND t._thinking_bytes IS NULL
-      )
-    )
-    AND (
-      h._thinking_text IS NULL
-      OR t._thinking_text IS NULL
-      OR h._thinking_text = t._thinking_text
-    )
-    AND (
-      h._thinking_bytes IS NULL
-      OR (t._thinking_bytes IS NOT NULL AND h._thinking_bytes = t._thinking_bytes)
     )
 ),
 hook_fallback_pair_candidates_cte AS (

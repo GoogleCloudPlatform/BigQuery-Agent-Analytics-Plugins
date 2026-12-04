@@ -470,17 +470,17 @@ def _rewrite_qualify_in_cte(cte_body: str) -> str:
   )
 
 
-def _transpile_bq_view_to_sqlite(view_sql: str) -> str:
-  """Mechanically translates a checked-in BigQuery view SQL file to SQLite."""
-  cleaned = _strip_sql_comments_preserving_strings(view_sql)
-  as_match = re.search(r"\bAS\s+(?=WITH\b|SELECT\b)", cleaned, re.IGNORECASE)
-  if as_match is None:
-    raise AssertionError("Could not locate view AS SELECT/WITH body")
-  query = cleaned[as_match.end() :].strip().rstrip(";").strip()
+def _transpile_bq_query_to_sqlite(cleaned_query: str) -> str:
+  """Mechanically translates a comment-stripped BigQuery SELECT/WITH query to SQLite."""
+  query = cleaned_query.strip().rstrip(";").strip()
   query = query.replace("`{PROJECT}.{DATASET}.{TABLE}`", "agent_events")
   query = query.replace(
       "`{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`",
       "v_antigravity_events_dedup",
+  )
+  query = query.replace(
+      "`{PROJECT}.{DATASET}.v_antigravity_tool_health`",
+      "v_antigravity_tool_health",
   )
 
   # Rewrite QUALIFY inside each named CTE body.
@@ -490,6 +490,12 @@ def _transpile_bq_view_to_sqlite(view_sql: str) -> str:
     if rewritten != body:
       query = query.replace(body, rewritten, 1)
 
+  query = re.sub(
+      r"\bAPPROX_QUANTILES\(([^,]+),\s*100\)\s*\[\s*SAFE_OFFSET\(\s*(\d+)\s*\)\s*\]",
+      r"bq_approx_quantile(\1, \2)",
+      query,
+      flags=re.IGNORECASE,
+  )
   query = _replace_sql_call(
       query,
       "SAFE_CAST",
@@ -526,6 +532,15 @@ def _transpile_bq_view_to_sqlite(view_sql: str) -> str:
       lambda args: f"bq_safe_divide({args[0]}, {args[1]})",
   )
   return query
+
+
+def _transpile_bq_view_to_sqlite(view_sql: str) -> str:
+  """Mechanically translates a checked-in BigQuery view SQL file to SQLite."""
+  cleaned = _strip_sql_comments_preserving_strings(view_sql)
+  as_match = re.search(r"\bAS\s+(?=WITH\b|SELECT\b)", cleaned, re.IGNORECASE)
+  if as_match is None:
+    raise AssertionError("Could not locate view AS SELECT/WITH body")
+  return _transpile_bq_query_to_sqlite(cleaned[as_match.end() :])
 
 
 def _bq_json_value(raw_json: object, path: object) -> str | None:
@@ -589,6 +604,27 @@ def _bq_safe_divide(num: object, den: object) -> float | None:
   return f_num / f_den
 
 
+class _BqApproxQuantileAgg:
+  """SQLite aggregate approximating BigQuery APPROX_QUANTILES(x, 100)[SAFE_OFFSET(k)]."""
+
+  def __init__(self) -> None:
+    self.vals: list[float] = []
+    self.pct: int = 50
+
+  def step(self, val: object, pct: object) -> None:
+    if pct is not None:
+      self.pct = int(pct)
+    if val is not None:
+      self.vals.append(float(val))
+
+  def finalize(self) -> float | None:
+    if not self.vals:
+      return None
+    self.vals.sort()
+    idx = min(len(self.vals) - 1, int((self.pct / 100.0) * (len(self.vals) - 1)))
+    return self.vals[idx]
+
+
 def _open_sqlite_with_agent_events(rows: list[dict[str, object]]) -> sqlite3.Connection:
   conn = sqlite3.connect(":memory:")
   conn.row_factory = sqlite3.Row
@@ -601,6 +637,7 @@ def _open_sqlite_with_agent_events(rows: list[dict[str, object]]) -> sqlite3.Con
   conn.create_function("bq_safe_cast_int64", 1, _bq_safe_cast_int64)
   conn.create_function("bq_timestamp_diff_us", 2, _bq_timestamp_diff_us)
   conn.create_function("bq_safe_divide", 2, _bq_safe_divide)
+  conn.create_aggregate("bq_approx_quantile", 2, _BqApproxQuantileAgg)
 
   col_defs = ", ".join(
       f"{col} INTEGER" if col == "is_truncated" else f"{col} TEXT"
@@ -627,8 +664,9 @@ def _eval_views_in_sqlite(
     *,
     dedup_sql: str | None = None,
     by_model_sql: str | None = None,
+    tool_health_sql: str | None = None,
 ) -> dict[str, list[dict[str, object]]]:
-  """Evaluates the checked-in dedup + model/user rollup views on real rows."""
+  """Evaluates the checked-in dedup + model/user/tool rollup views on real rows."""
   conn = _open_sqlite_with_agent_events(rows)
   try:
     dedup_src = (
@@ -646,6 +684,11 @@ def _eval_views_in_sqlite(
     by_user_src = (_VIEWS_DIR / "v_antigravity_daily_usage_by_user.sql").read_text(
         encoding="utf-8"
     )
+    tool_health_src = (
+        tool_health_sql
+        if tool_health_sql is not None
+        else (_VIEWS_DIR / "v_antigravity_tool_health.sql").read_text(encoding="utf-8")
+    )
     dedup_query = _transpile_bq_view_to_sqlite(dedup_src)
     conn.execute(f"CREATE VIEW v_antigravity_events_dedup AS {dedup_query}")
     dedup_rows = [
@@ -658,10 +701,25 @@ def _eval_views_in_sqlite(
     by_model_rows = [dict(r) for r in conn.execute(by_model_query).fetchall()]
     by_user_query = _transpile_bq_view_to_sqlite(by_user_src)
     by_user_rows = [dict(r) for r in conn.execute(by_user_query).fetchall()]
+    tool_health_query = _transpile_bq_view_to_sqlite(tool_health_src)
+    conn.execute(f"CREATE VIEW v_antigravity_tool_health AS {tool_health_query}")
+    tool_health_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM v_antigravity_tool_health ORDER BY tool_name ASC"
+        ).fetchall()
+    ]
+    q3_raw = _split_sql_statements(_VALUE_QUERIES_SQL.read_text(encoding="utf-8"))[2]
+    q3_clean = _strip_sql_comments_preserving_strings(q3_raw)
+    q3_clean = q3_clean.replace("DATE(@start)", "'2026-12-01'").replace("DATE(@end)", "'2026-12-10'")
+    q3_query = _transpile_bq_query_to_sqlite(q3_clean)
+    q3_rows = [dict(r) for r in conn.execute(q3_query).fetchall()]
     return {
         "dedup": dedup_rows,
         "by_model": by_model_rows,
         "by_user": by_user_rows,
+        "tool_health": tool_health_rows,
+        "query3_tool_health": q3_rows,
     }
   finally:
     conn.close()
@@ -839,8 +897,13 @@ class TestSqlViewsAndPricing(unittest.TestCase):
       )
     self.assertIn("NULLIF(h.session_id, '') IS NOT NULL", edges_sql)
     self.assertIn("NULLIF(h.invocation_id, '') IS NOT NULL", edges_sql)
+    self.assertIn("h.invocation_id = t.invocation_id", edges_sql)
     self.assertIn("TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND) >= 0", edges_sql)
     self.assertIn("h._execution_id = t._execution_id", edges_sql)
+    self.assertIn("NOT h._is_metadata_only", edges_sql)
+    self.assertIn("NOT t._is_metadata_only", edges_sql)
+    self.assertIn("NOT h._content_text LIKE '[content omitted (%'", edges_sql)
+    self.assertIn("NOT h._content_text LIKE '%[REDACTED%'", edges_sql)
     self.assertIn("AS exec_rank", edges_sql)
     self.assertIn("AS model_rank", edges_sql)
     self.assertIn("h._content_text = t._content_text", edges_sql)
@@ -1528,20 +1591,40 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     text = readme_path.read_text(encoding="utf-8")
 
     # Auth precedence must match PR #73 empty DEFAULT_ACCESS_TOKEN_COMMAND = []
-    # and never claim gcloud is the default access_token_command.
+    # and document the exact order: BQAA_ACCESS_TOKEN -> access_token_command
+    # -> ADC OAuth refresh -> gcloud fallback (never CLI ahead of ADC).
     self.assertEqual(config.DEFAULT_ACCESS_TOKEN_COMMAND, [])
     auth_section = _extract_markdown_section(
         text, "Authentication & Credential Precedence"
     )
-    self.assertIn("BQAA_ACCESS_TOKEN", auth_section)
     self.assertIn("defaults to `[]`", auth_section)
-    self.assertIn("ADC OAuth refresh", auth_section)
-    self.assertIn("`gcloud` fallback", auth_section)
     self.assertNotRegex(
         auth_section,
         r"defaults?\s+to\s+`?\[[^\]]*gcloud",
         "examples/README.md must not claim gcloud is the default access_token_command",
     )
+
+    def _assert_auth_order(sec: str) -> None:
+      positions = [
+          ("1. **`BQAA_ACCESS_TOKEN`**", sec.find("1. **`BQAA_ACCESS_TOKEN`**")),
+          ("2. **`access_token_command`**", sec.find("2. **`access_token_command`**")),
+          ("3. **Built-in authorized-user ADC OAuth refresh**", sec.find("3. **Built-in authorized-user ADC OAuth refresh**")),
+          ("4. **`gcloud` fallback**", sec.find("4. **`gcloud` fallback**")),
+      ]
+      for label, pos in positions:
+        self.assertGreaterEqual(pos, 0, f"Missing {label} in auth section")
+      self.assertLess(positions[0][1], positions[1][1])
+      self.assertLess(positions[1][1], positions[2][1])
+      self.assertLess(positions[2][1], positions[3][1])
+
+    _assert_auth_order(auth_section)
+    swapped_auth = (
+        auth_section
+        .replace("3. **Built-in authorized-user ADC OAuth refresh**", "4. **Built-in authorized-user ADC OAuth refresh**")
+        .replace("4. **`gcloud` fallback**", "3. **`gcloud` fallback**")
+    )
+    with self.assertRaises(AssertionError):
+      _assert_auth_order(swapped_auth)
 
     # Workspace security boundary must list all forbidden keys and truthfully
     # describe auto_create_table as allowed (non-tighten-only) in config.py.
@@ -1626,37 +1709,47 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
 
   def test_dedup_view_end_to_end_hook_fallback_continuation_and_ranking(self) -> None:
     """Executes the checked-in SQL views end-to-end in SQLite on real row shapes."""
-    # 1. Confirmed 1-call transcript + hook fallback pair (full and metadata_only)
-    # collapses cleanly to the transcript row with tokens preserved.
-    for privacy in ("full", "metadata_only"):
-      with self.subTest(case="confirmed_pair", privacy=privacy):
+    # 1. Confirmed 1-call transcript + hook fallback pair:
+    # - In full mode, exact non-placeholder text collapses cleanly to 1 row.
+    # - In metadata_only mode without a per-call correlation ID, byte-count
+    #   equality alone must NOT suppress the fallback (safer than collapsing
+    #   distinct same-byte continuation calls); with matching call_index it does.
+    for privacy, hook_extra_attrs, expected_len in (
+        ("full", {}, 1),
+        ("metadata_only", {}, 2),
+        ("metadata_only", {"call_index": 1}, 1),
+    ):
+      with self.subTest(case="confirmed_pair", privacy=privacy, hook_extra=hook_extra_attrs):
+        t_attrs: dict[str, object] = {
+            "step_type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "step_index": 1,
+            "model": "gemini-2.5-pro",
+            "agy_project": "proj-a",
+            "usage_metadata": {
+                "prompt_token_count": 40,
+                "uncached_input_token_count": 40,
+                "candidates_token_count": 15,
+                "total_token_count": 55,
+            },
+        }
+        if "call_index" in hook_extra_attrs:
+          t_attrs["call_index"] = hook_extra_attrs["call_index"]
         transcript_row = schema.make_row(
             event_type="LLM_RESPONSE",
-            session_id=f"sess-pair-{privacy}",
-            invocation_id=f"sess-pair-{privacy}:inv-1",
+            session_id=f"sess-pair-{privacy}-{bool(hook_extra_attrs)}",
+            invocation_id=f"sess-pair-{privacy}-{bool(hook_extra_attrs)}:inv-1",
             user_id="dev@example.com",
             event_id=f"evt-t-{privacy}",
             timestamp="2026-12-03T10:00:01.000000Z",
             privacy_mode=privacy,
             content={"content": "Applied fix.", "content_bytes": 12},
-            attributes={
-                "step_type": "PLANNER_RESPONSE",
-                "source": "MODEL",
-                "step_index": 1,
-                "model": "gemini-2.5-pro",
-                "agy_project": "proj-a",
-                "usage_metadata": {
-                    "prompt_token_count": 40,
-                    "uncached_input_token_count": 40,
-                    "candidates_token_count": 15,
-                    "total_token_count": 55,
-                },
-            },
+            attributes=t_attrs,
         )
         hook_row = schema.make_row(
             event_type="LLM_RESPONSE",
-            session_id=f"sess-pair-{privacy}",
-            invocation_id=f"sess-pair-{privacy}:inv-1",
+            session_id=f"sess-pair-{privacy}-{bool(hook_extra_attrs)}",
+            invocation_id=f"sess-pair-{privacy}-{bool(hook_extra_attrs)}:inv-1",
             user_id="dev@example.com",
             event_id=f"evt-h-{privacy}",
             timestamp="2026-12-03T10:00:02.000000Z",
@@ -1666,15 +1759,16 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "hook",
                 "model": "gemini-2.5-pro",
                 "agy_project": "proj-a",
+                **hook_extra_attrs,
             },
         )
         res = _eval_views_in_sqlite([transcript_row, hook_row])
-        self.assertEqual(len(res["dedup"]), 1)
+        self.assertEqual(len(res["dedup"]), expected_len)
         self.assertEqual(res["dedup"][0]["event_id"], f"evt-t-{privacy}")
         self.assertEqual(res["dedup"][0]["is_hook_fallback"], 0)
         self.assertEqual(res["dedup"][0]["total_token_count"], 55)
         self.assertEqual(len(res["by_model"]), 1)
-        self.assertEqual(res["by_model"][0]["llm_calls"], 1)
+        self.assertEqual(res["by_model"][0]["llm_calls"], expected_len)
         self.assertEqual(res["by_model"][0]["total_token_count"], 55)
 
     # 2. Real 2-call continuation turn driven through hook_entrypoint.handle_hook:
@@ -1780,6 +1874,178 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertEqual({r["model"] for r in e2e_res["by_model"]}, {"gemini-2.5-pro"})
     self.assertEqual(sum(r["llm_calls"] for r in e2e_res["by_model"]), 2)
     self.assertEqual(sum(r["total_token_count"] for r in e2e_res["by_model"]), 55)
+
+    # 2b. Real 2-call continuation turn in metadata_only mode with two distinct
+    # 15-byte replies ("Running pytest." and "All tests pass.") driven through
+    # hook_entrypoint.handle_hook: equal byte counts MUST NOT collapse Call 2!
+    tfile_meta = self.root / "cont_turn_meta.jsonl"
+    conv_meta = "conv-cont-meta-15b"
+    captured_meta: list[dict] = []
+    env_meta = {
+        **env,
+        "BQAA_STATE_DIR": str(self.root / "hook_state_meta"),
+        "BQAA_SPOOL_DIR": str(self.root / "hook_spool_meta"),
+        "BQAA_PRIVACY_MODE": "metadata_only",
+    }
+    base_meta = {
+        "conversationId": conv_meta,
+        "workspacePaths": [str(self.root)],
+        "transcriptPath": str(tfile_meta),
+    }
+    tfile_meta.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-03T10:06:00Z",
+            "content": "Run tests",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {**base_meta, "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "Run tests"},
+        env=env_meta,
+        enqueue_fn=lambda _c, r: captured_meta.extend(r),
+    )
+    with open(tfile_meta, "a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "source": "MODEL",
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "created_at": "2026-12-03T10:06:01Z",
+              "model": "gemini-2.5-pro",
+              "input_tokens": 40,
+              "output_tokens": 15,
+              "content": "Running pytest.",
+              "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest"}}],
+          })
+          + "\n"
+      )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {**base_meta, "invocationNum": 0, "initialNumSteps": 1, "modelOutput": "Running pytest."},
+        env=env_meta,
+        enqueue_fn=lambda _c, r: captured_meta.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {**base_meta, "invocationNum": 1, "initialNumSteps": 2, "lastUserInput": "Run tests"},
+        env=env_meta,
+        enqueue_fn=lambda _c, r: captured_meta.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            **base_meta,
+            "invocationNum": 1,
+            "initialNumSteps": 2,
+            "modelName": "gemini-2.5-pro",
+            "modelOutput": "All tests pass.",
+        },
+        env=env_meta,
+        enqueue_fn=lambda _c, r: captured_meta.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {**base_meta, "executionNum": 1, "terminationReason": "COMPLETED", "fullyIdle": True},
+        env=env_meta,
+        enqueue_fn=lambda _c, r: captured_meta.extend(r),
+    )
+    meta_res = _eval_views_in_sqlite(captured_meta)
+    meta_llms = [r for r in meta_res["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(meta_llms), 2)
+    self.assertEqual([r["is_hook_fallback"] for r in meta_llms], [0, 1])
+    self.assertEqual(sum(r["llm_calls"] for r in meta_res["by_model"]), 2)
+    self.assertEqual(sum(r["llm_calls"] for r in meta_res["by_user"]), 2)
+    self.assertEqual(sum(r["total_token_count"] for r in meta_res["by_model"]), 55)
+
+    # 2c. Identical placeholder/redacted/truncated strings (and _metadata_only=true)
+    # in different calls must NOT collapse without a per-call correlation ID.
+    placeholder_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-ph",
+            invocation_id="sess-ph:inv-1",
+            event_id="evt-ph-t1",
+            timestamp="2026-12-03T10:10:01.000000Z",
+            content={"content": "[content omitted (15 bytes)]", "content_bytes": 15},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-ph",
+            invocation_id="sess-ph:inv-1",
+            event_id="evt-ph-h2",
+            timestamp="2026-12-03T10:10:05.000000Z",
+            content={"content": "[content omitted (15 bytes)]", "content_bytes": 15},
+            attributes={"source": "hook", "model": "gemini-2.5-pro"},
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-red",
+            invocation_id="sess-red:inv-1",
+            event_id="evt-red-t1",
+            timestamp="2026-12-03T10:11:01.000000Z",
+            content={"content": "[REDACTED:api-key]", "content_bytes": 18},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-red",
+            invocation_id="sess-red:inv-1",
+            event_id="evt-red-h2",
+            timestamp="2026-12-03T10:11:05.000000Z",
+            content={"content": "[REDACTED:api-key]", "content_bytes": 18},
+            attributes={"source": "hook", "model": "gemini-2.5-pro"},
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-mflag",
+            invocation_id="sess-mflag:inv-1",
+            event_id="evt-mf-t1",
+            timestamp="2026-12-03T10:12:01.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "_metadata_only": True,
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-mflag",
+            invocation_id="sess-mflag:inv-1",
+            event_id="evt-mf-h2",
+            timestamp="2026-12-03T10:12:05.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={"source": "hook", "_metadata_only": True, "model": "gemini-2.5-pro"},
+        ),
+    ]
+    ph_ids = [r["event_id"] for r in _eval_views_in_sqlite(placeholder_rows)["dedup"]]
+    self.assertEqual(
+        ph_ids,
+        ["evt-ph-t1", "evt-ph-h2", "evt-red-t1", "evt-red-h2", "evt-mf-t1", "evt-mf-h2"],
+    )
 
     # 3. 1-to-1 pairing + thinking-only mismatch + identical content_bytes safety:
     # Call 1 has transcript + duplicate hook fallback; Call 2 has standalone hook
@@ -1997,6 +2263,13 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             ],
             ["h1", "t2"],
         ),
+        "S2b_call1_missing_T_call2_flushed_full_same_text": (
+            [
+                _mk_h("h1", "2026-12-03T10:00:05.1Z", "Done.", "full"),
+                _mk_t("t2", "2026-12-03T10:00:05.3Z", 2, "Done.", "full"),
+            ],
+            ["h1", "t2"],
+        ),
         "Same_second_2_pairs_even_if_eid_reversed": (
             [
                 _mk_t("z_t1", "2026-12-03T10:05:01Z", 1),
@@ -2062,6 +2335,111 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       with self.subTest(topology=topo_name):
         got_ids = [r["event_id"] for r in _eval_views_in_sqlite(topo_rows)["dedup"]]
         self.assertEqual(got_ids, expected_ids)
+
+    # 4d. Cross-invocation and empty-invocation_id rows in the same session_id
+    # with identical model/content MUST NOT pair or collapse.
+    cross_inv_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-cross-inv",
+            invocation_id="sess-cross-inv:inv-1",
+            event_id="evt-ci-t1",
+            timestamp="2026-12-03T10:20:01.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-cross-inv",
+            invocation_id="sess-cross-inv:inv-2",
+            event_id="evt-ci-h2",
+            timestamp="2026-12-03T10:20:05.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={"source": "hook", "model": "gemini-2.5-pro"},
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-empty-inv",
+            invocation_id="",
+            event_id="evt-ei-t1",
+            timestamp="2026-12-03T10:21:01.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-empty-inv",
+            invocation_id="",
+            event_id="evt-ei-h2",
+            timestamp="2026-12-03T10:21:05.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={"source": "hook", "model": "gemini-2.5-pro"},
+        ),
+    ]
+    self.assertEqual(
+        [r["event_id"] for r in _eval_views_in_sqlite(cross_inv_rows)["dedup"]],
+        ["evt-ci-t1", "evt-ci-h2", "evt-ei-t1", "evt-ei-h2"],
+    )
+
+    # 4e. v_antigravity_tool_health and Query 3 must preserve NULL on untimed
+    # tool calls (never coalesce NULL latency to 0).
+    tool_health_rows = [
+        schema.make_row(
+            event_type="TOOL_COMPLETED",
+            session_id="sess-th",
+            invocation_id="sess-th:inv-1",
+            event_id="evt-th-1",
+            timestamp="2026-12-03T10:30:01.000000Z",
+            content={"tool": "run_command"},
+            attributes={"tool_name": "run_command", "step_index": 1, "agy_project": "proj-th"},
+            latency_ms={"total_ms": 200},
+        ),
+        schema.make_row(
+            event_type="TOOL_COMPLETED",
+            session_id="sess-th",
+            invocation_id="sess-th:inv-1",
+            event_id="evt-th-2",
+            timestamp="2026-12-03T10:30:02.000000Z",
+            content={"tool": "run_command"},
+            attributes={"tool_name": "run_command", "step_index": 2, "agy_project": "proj-th"},
+            latency_ms=None,
+        ),
+        schema.make_row(
+            event_type="TOOL_COMPLETED",
+            session_id="sess-th",
+            invocation_id="sess-th:inv-1",
+            event_id="evt-th-3",
+            timestamp="2026-12-03T10:30:03.000000Z",
+            content={"tool": "untimed_tool"},
+            attributes={"tool_name": "untimed_tool", "step_index": 3, "agy_project": "proj-th"},
+            latency_ms=None,
+        ),
+    ]
+    th_eval = _eval_views_in_sqlite(tool_health_rows)
+    th_by_name = {r["tool_name"]: r for r in th_eval["tool_health"]}
+    self.assertEqual(th_by_name["run_command"]["calls"], 2)
+    self.assertEqual(th_by_name["run_command"]["timed_calls"], 1)
+    self.assertEqual(th_by_name["run_command"]["total_latency_ms"], 200)
+    self.assertEqual(th_by_name["run_command"]["avg_latency_ms"], 200.0)
+    self.assertEqual(th_by_name["untimed_tool"]["calls"], 1)
+    self.assertEqual(th_by_name["untimed_tool"]["timed_calls"], 0)
+    self.assertIsNone(th_by_name["untimed_tool"]["total_latency_ms"])
+    self.assertIsNone(th_by_name["untimed_tool"]["avg_latency_ms"])
+    q3_by_name = {r["tool_name"]: r for r in th_eval["query3_tool_health"]}
+    self.assertEqual(q3_by_name["run_command"]["weighted_avg_latency_ms"], 200.0)
+    self.assertIsNone(q3_by_name["untimed_tool"]["weighted_avg_latency_ms"])
 
     # 5. Step 1 event_id dedup ranking: populated model + higher tokens MUST
     # beat longer serialized attributes (import/partial rows).
@@ -2200,10 +2578,10 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         2,
     )
 
-    # 6b. Bypassing content matching in hook_fallback_pair_candidates_cte drops
+    # 6b. Bypassing content matching in hook_fallback_ranked_edges_cte drops
     # the real continuation call in the 2-call turn.
     mutant_coarse_hook = re.sub(
-        r"AND\s*\(\s*\(\s*h\._content_text IS NOT NULL[\s\S]*?OR\s*\(\s*t\._thinking_bytes IS NOT NULL[^\)]*\)\s*\)",
+        r"    AND \(h\._call_index IS NULL[\s\S]*?(?=\),\nhook_fallback_pair_candidates_cte)",
         "",
         dedup_sql,
         count=1,
@@ -2328,7 +2706,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         [
             r["event_id"]
             for r in _eval_views_in_sqlite(
-                topo_cases["S2b_call1_missing_T_call2_flushed_metadata_only"][0],
+                topo_cases["S2b_call1_missing_T_call2_flushed_full_same_text"][0],
                 dedup_sql=mutant_causal,
             )["dedup"]
         ],
@@ -2349,6 +2727,37 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         ],
         ["a_t2", "z_t1", "h2"],
     )
+
+    # 6i. Dropping invocation_id match or NULLIF(h.invocation_id, '') guard
+    # collapses cross-invocation or empty-invocation_id rows.
+    mutant_no_inv_eq = dedup_sql.replace("    AND h.invocation_id = t.invocation_id\n", "", 1)
+    self.assertNotEqual(mutant_no_inv_eq, dedup_sql)
+    self.assertEqual(
+        [r["event_id"] for r in _eval_views_in_sqlite(cross_inv_rows[:2], dedup_sql=mutant_no_inv_eq)["dedup"]],
+        ["evt-ci-t1"],
+    )
+    mutant_no_inv_nullif = dedup_sql.replace("    AND NULLIF(h.invocation_id, '') IS NOT NULL\n", "", 1)
+    self.assertNotEqual(mutant_no_inv_nullif, dedup_sql)
+    self.assertEqual(
+        [r["event_id"] for r in _eval_views_in_sqlite(cross_inv_rows[2:], dedup_sql=mutant_no_inv_nullif)["dedup"]],
+        ["evt-ei-t1"],
+    )
+
+    # 6j. Defaulting missing (NULL) latency to 0 in v_antigravity_tool_health.sql
+    # corrupts timed_calls and weighted/avg latency.
+    tool_health_sql_src = (_VIEWS_DIR / "v_antigravity_tool_health.sql").read_text(encoding="utf-8")
+    mutant_zero_latency = tool_health_sql_src.replace(
+        "    total_latency_ms AS latency_total_ms\n",
+        "    COALESCE(total_latency_ms, 0) AS latency_total_ms\n",
+        1,
+    )
+    self.assertNotEqual(mutant_zero_latency, tool_health_sql_src)
+    th_mut = _eval_views_in_sqlite(tool_health_rows, tool_health_sql=mutant_zero_latency)
+    th_mut_by_name = {r["tool_name"]: r for r in th_mut["tool_health"]}
+    self.assertEqual(th_mut_by_name["run_command"]["timed_calls"], 2)
+    self.assertEqual(th_mut_by_name["run_command"]["avg_latency_ms"], 100.0)
+    q3_mut_by_name = {r["tool_name"]: r for r in th_mut["query3_tool_health"]}
+    self.assertEqual(q3_mut_by_name["run_command"]["weighted_avg_latency_ms"], 100.0)
 
   def test_sql_lexer_helpers_respect_quotes_and_comments(self) -> None:
     sample = (
@@ -2401,6 +2810,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     # active-developer '(unknown)' exclusion (no bare COUNT_DISTINCT(user_id)).
     deploy_section = _extract_markdown_section(text, "2. One-Minute View Deployment")
     self.assertIn("RAW_DATASET", deploy_section)
+    self.assertIn("bigquery.datasets.update", text)
+    self.assertIn("roles/bigquery.dataOwner", text)
     self.assertIn("agent_analytics_raw", deploy_section)
     self.assertIn("agent_analytics_reporting", deploy_section)
     self.assertIn("set -euo pipefail", deploy_section)

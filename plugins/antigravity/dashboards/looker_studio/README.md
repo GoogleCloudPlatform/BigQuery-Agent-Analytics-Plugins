@@ -22,7 +22,12 @@ configurable pricing view in [`sql/model_pricing.sql`](../../sql/model_pricing.s
    [`sql/agent_events_ddl.sql`](../../sql/agent_events_ddl.sql)).
 2. **BigQuery CLI (`bq`) or BigQuery Studio** with permissions to create views
    and tables in `{PROJECT}.{RAW_DATASET}` and `{PROJECT}.{DATASET}`
-   (`roles/bigquery.dataEditor` and `roles/bigquery.jobUser`).
+   (`roles/bigquery.dataEditor` and `roles/bigquery.jobUser`). For Recipe C
+   (`DATASET != RAW_DATASET`), authorizing the 4 rollup views on
+   `{PROJECT}.{RAW_DATASET}` additionally requires `bigquery.datasets.update` on
+   `{PROJECT}.{RAW_DATASET}` (for example via dataset Owner /
+   `roles/bigquery.dataOwner` or `roles/bigquery.admin` on `{RAW_DATASET}`, or
+   having the `{RAW_DATASET}` dataset owner run the Authorized Views step).
 3. **Looker Studio viewer access**: Dashboard builders and viewers need
    `roles/bigquery.jobUser` on the querying project and
    `roles/bigquery.dataViewer` on the reporting dataset `{DATASET}` (see §2
@@ -109,8 +114,11 @@ done
 
 For Recipe C (`DATASET != RAW_DATASET`), authorize the 4 rollup views in
 `${DATASET}` to read `${RAW_DATASET}` via BigQuery Authorized Views before
-granting viewers `roles/bigquery.dataViewer` on `${DATASET}` (see
-[`examples/README.md`](../../examples/README.md) Recipe C).
+granting viewers `roles/bigquery.dataViewer` on `${DATASET}` (requires
+`bigquery.datasets.update` on `${RAW_DATASET}`, e.g. dataset Owner /
+`roles/bigquery.dataOwner` or `roles/bigquery.admin`, or coordination with the
+`${RAW_DATASET}` owner; see [`examples/README.md`](../../examples/README.md)
+Recipe C).
 
 ### Verify Model Pricing Coverage Before Sharing
 
