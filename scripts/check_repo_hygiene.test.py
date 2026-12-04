@@ -26,6 +26,7 @@ deliberate failure mode are covered.
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -363,6 +364,14 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "the Dependency Dashboard auto-closes when no updates are pending",
         )
 
+    _REQUIRED_RUNTIME_PIN_NAMES = {
+        "python",
+        "node",
+        "ubuntu",
+        "actions/python-versions",
+        "actions/node-versions",
+    }
+
     def test_runtime_pins_disabled(self):
         """python, node, and ubuntu must be disabled under github-actions
         via enabled:false — NOT via allowedVersions, which the
@@ -371,13 +380,6 @@ class TestRenovateRuntimePins(unittest.TestCase):
         rules = data.get("packageRules", [])
         self.assertTrue(rules, "renovate.json must define packageRules")
 
-        required_names = {
-            "python",
-            "node",
-            "ubuntu",
-            "actions/python-versions",
-            "actions/node-versions",
-        }
         found_rule = False
         for rule in rules:
             managers = rule.get("matchManagers", [])
@@ -385,7 +387,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
             enabled = rule.get("enabled")
             if (
                 "github-actions" in managers
-                and required_names.issubset(names)
+                and self._REQUIRED_RUNTIME_PIN_NAMES.issubset(names)
                 and enabled is False
             ):
                 found_rule = True
@@ -404,6 +406,69 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "github-actions with enabled:false",
         )
 
+    def test_github_actions_minimum_release_age_and_rule_order(self):
+        """github-actions updates must soak via minimumReleaseAge with
+        internalChecksFilter: strict, ordered before the runtime-pin
+        enabled:false rule so the later suppression rule still overrides."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        rules = data.get("packageRules", [])
+        self.assertTrue(rules, "renovate.json must define packageRules")
+
+        soak_index = None
+        runtime_pin_index = None
+        for idx, rule in enumerate(rules):
+            managers = rule.get("matchManagers", [])
+            if "github-actions" not in managers:
+                continue
+            names = set(rule.get("matchPackageNames", []))
+            patterns = rule.get("matchPackagePatterns", [])
+            age = rule.get("minimumReleaseAge")
+            if (
+                not names
+                and not patterns
+                and rule.get("enabled") is not False
+                and isinstance(age, str)
+                and re.fullmatch(
+                    r"[1-9]\d*\s+(?:hour|hours|day|days|week|weeks)",
+                    age.strip(),
+                )
+                and rule.get("internalChecksFilter") == "strict"
+            ):
+                soak_index = idx
+            if (
+                self._REQUIRED_RUNTIME_PIN_NAMES.issubset(names)
+                and rule.get("enabled") is False
+            ):
+                runtime_pin_index = idx
+
+        self.assertIsNotNone(
+            soak_index,
+            "renovate.json must include a general github-actions packageRule "
+            "setting a positive minimumReleaseAge (e.g. '3 days') and "
+            "internalChecksFilter: 'strict'",
+        )
+        self.assertIsNotNone(
+            runtime_pin_index,
+            "No rule found that disables python, node, and ubuntu under "
+            "github-actions with enabled:false",
+        )
+        self.assertLess(
+            soak_index,
+            runtime_pin_index,
+            "The general github-actions minimumReleaseAge rule must appear "
+            "before the runtime-pin enabled:false rule so Renovate's later-rule "
+            "precedence keeps runtime pins disabled",
+        )
+        for later_rule in rules[runtime_pin_index + 1 :]:
+            if (
+                "github-actions" in later_rule.get("matchManagers", [])
+                and later_rule.get("enabled") is True
+            ):
+                self.fail(
+                    "No github-actions packageRule after the runtime-pin "
+                    "suppression rule may set enabled:true"
+                )
+
     def test_no_allowedVersions_for_python_or_node(self):
         """No packageRule may use allowedVersions for python or node.
         The python-version and node-version datasources do not support
@@ -420,6 +485,39 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     f"Rule for {bad} uses allowedVersions, which is ignored "
                     "by python/node datasources — use enabled:false instead",
                 )
+
+
+class TestWorkflowRunners(unittest.TestCase):
+    """Verify GitHub Actions workflows do not use deprecated runner images."""
+
+    _WORKFLOWS_DIR = (
+        Path(__file__).resolve().parent.parent / ".github" / "workflows"
+    )
+
+    def test_no_deprecated_ubuntu_22_04(self):
+        """No workflow under .github/workflows/ may reference deprecated
+        ubuntu-22.04 runners."""
+        workflow_files = sorted(
+            p
+            for p in self._WORKFLOWS_DIR.iterdir()
+            if p.is_file() and p.suffix in (".yml", ".yaml")
+        )
+        self.assertTrue(
+            workflow_files,
+            f"Expected workflow files under {self._WORKFLOWS_DIR}",
+        )
+        offenders: list[str] = []
+        for wf in workflow_files:
+            text = wf.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if "ubuntu-22.04" in line.lower():
+                    offenders.append(f"{wf.name}:{lineno}: {line.strip()}")
+        self.assertEqual(
+            offenders,
+            [],
+            "Deprecated ubuntu-22.04 found in GitHub Actions workflows "
+            "(migrate to ubuntu-24.04):\n" + "\n".join(offenders),
+        )
 
 
 class TestDirectFunctions(unittest.TestCase):
