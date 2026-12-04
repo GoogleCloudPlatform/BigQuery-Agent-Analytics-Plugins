@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta, timezone
 import errno
 import io
@@ -44,6 +45,7 @@ import config  # noqa: E402
 import hook_entrypoint  # noqa: E402
 import sanitize  # noqa: E402
 import schema  # noqa: E402
+import state  # noqa: E402
 import transcript  # noqa: E402
 
 
@@ -3092,6 +3094,10 @@ class TestParityAndTranscript(unittest.TestCase):
         ("2026-01-01T00:00:00.1234567Z", "2026-01-01T00:00:00.123456Z"),
         ("2026-01-01T00:00:00.12345678Z", "2026-01-01T00:00:00.123456Z"),
         ("2026-01-01T00:00:00.123456789Z", "2026-01-01T00:00:00.123456Z"),
+        ("2026-01-01T00:00:00.1234567890Z", "2026-01-01T00:00:00.123456Z"),
+        ("2026-01-01T00:00:00.123456789012Z", "2026-01-01T00:00:00.123456Z"),
+        ("2026-01-01T00:00:00.123456789012345+0530", "2025-12-31T18:30:00.123456Z"),
+        ("2026-01-01T00:00:00.987654321098-07:00", "2026-01-01T07:00:00.987654Z"),
         ("2026-01-01T00:00:00.123456789z", "2026-01-01T00:00:00.123456Z"),
         ("2026-01-01T00:00:00.123456789+05:30", "2025-12-31T18:30:00.123456Z"),
         ("2026-01-01T00:00:00.123456789+0530", "2025-12-31T18:30:00.123456Z"),
@@ -3104,7 +3110,6 @@ class TestParityAndTranscript(unittest.TestCase):
         ("2026-01-01T12:30-0700", "2026-01-01T19:30:00.000000Z"),
         ("2026-01-01 12:30-0530", "2026-01-01T18:00:00.000000Z"),
         ("2026-01-01T12:30Z", "2026-01-01T12:30:00.000000Z"),
-        ("2026-01-01T12:30+0530", "2026-01-01T07:00:00.000000Z"),
         ("2026-01-01T12:30:45+0530", "2026-01-01T07:00:45.000000Z"),
     ]
     for raw_ts, expected in cases:
@@ -3157,7 +3162,12 @@ class TestParityAndTranscript(unittest.TestCase):
       )
       return out
 
-    fire("PreInvocation", invocationNum=0, lastUserInput="explain this")
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        lastUserInput="explain this",
+        initialNumSteps=1,
+    )
     # PostInvocation fires before PLANNER_RESPONSE flushes to transcript.
     rows_call0 = fire(
         "PostInvocation",
@@ -3187,7 +3197,12 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(fb_retry[0]["event_id"], fb0["event_id"])
 
     # Next model call (invocationNum=1) within the same turn gets a distinct deterministic event_id.
-    fire("PreInvocation", invocationNum=1, lastUserInput="explain this")
+    fire(
+        "PreInvocation",
+        invocationNum=1,
+        lastUserInput="explain this",
+        initialNumSteps=2,
+    )
     rows_call1 = fire(
         "PostInvocation",
         invocationNum=1,
@@ -3242,6 +3257,36 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(auth_attrs.get("call_index"), fb1_attrs.get("call_index"))
     self.assertIsNotNone(auth_attrs.get("step_index"))
     self.assertEqual(json.loads(fb0["attributes"]).get("call_index"), 0)
+
+    # Call 0 in a subsequent turn MUST receive a distinct deterministic event_id
+    # from Turn 1's call 0 fallback (scoped by invocation_id).
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        lastUserInput="second turn prompt",
+        initialNumSteps=3,
+    )
+    turn2_call0_rows = [
+        r
+        for r in fire(
+            "PostInvocation",
+            invocationNum=0,
+            modelOutput="Turn 2 draft answer.",
+        )
+        if r["event_type"] == "LLM_RESPONSE"
+    ]
+    self.assertEqual(len(turn2_call0_rows), 1)
+    self.assertNotEqual(turn2_call0_rows[0]["invocation_id"], fb0["invocation_id"])
+    self.assertNotEqual(turn2_call0_rows[0]["event_id"], fb0["event_id"])
+    self.assertEqual(
+        json.loads(turn2_call0_rows[0]["attributes"]).get("call_index"), 0
+    )
+    fire(
+        "Stop",
+        executionNum=2,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+    )
 
     # Explicit stepIdx on PostInvocation fallback propagates step_index too.
     fire(
@@ -5787,8 +5832,6 @@ class TestParityAndTranscript(unittest.TestCase):
   def test_post_tool_use_before_pre_tool_use_reconciles_without_stale_open_span(
       self,
   ) -> None:
-    import state as state_mod  # noqa: PLC0415
-
     # (a) Forced completion before start registration (with both toolCall.id and
     #     stepIdx-only payloads): leaves open_tool_spans empty, matches span_id
     #     and invocation_id, and reconciles step_tool_meta latency for Stop.
@@ -5804,7 +5847,6 @@ class TestParityAndTranscript(unittest.TestCase):
         clock_ms = [1_000]
         pre_captured_clock = threading.Event()
         post_completed = threading.Event()
-        real_now_ms = hook_entrypoint._now_ms
 
         def _controlled_now_ms() -> int:
           if threading.current_thread().name == f"pre-{case_name}":
@@ -5923,17 +5965,34 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertEqual(
             json.loads(str(auth_tc[0]["latency_ms"])), {"total_ms": 35}
         )
-        del real_now_ms
 
     # (b) Concurrent fast overtake within bounded wait catches PreToolUse start
-    #     and emits TOOL_COMPLETED with latency directly.
+    #     and emits TOOL_COMPLETED with latency directly (synchronized via
+    #     threading.Event rather than wall-clock sleep).
     env_wait = self._hook_env("tool_race_wait")
     conv_wait = "conv-tool-race-wait"
     post_wait_rows: list[dict[str, object]] = []
     pre_wait_rows: list[dict[str, object]] = []
+    post_missed_first_peek = threading.Event()
+    pre_registered_span = threading.Event()
+    peek_count = [0]
+    real_locked = state.locked_conversation_state
+    real_sleep = hook_entrypoint.time.sleep
 
-    def _delayed_pre_10ms() -> None:
-      time.sleep(0.015)
+    @contextlib.contextmanager
+    def _coordinated_locked(*args: object, **kwargs: object):
+      is_peek = kwargs.get("write_back") is False
+      with real_locked(*args, **kwargs) as st:
+        if is_peek:
+          peek_count[0] += 1
+        yield st
+
+    def _coordinated_sleep(_seconds: float) -> None:
+      post_missed_first_peek.set()
+      self.assertTrue(pre_registered_span.wait(timeout=5.0))
+
+    def _delayed_pre_on_event() -> None:
+      self.assertTrue(post_missed_first_peek.wait(timeout=5.0))
       hook_entrypoint.handle_hook(
           "PreToolUse",
           {
@@ -5945,6 +6004,7 @@ class TestParityAndTranscript(unittest.TestCase):
           env=env_wait,
           enqueue_fn=lambda _c, r: pre_wait_rows.extend(r),
       )
+      pre_registered_span.set()
 
     hook_entrypoint.handle_hook(
         "PreInvocation",
@@ -5957,27 +6017,39 @@ class TestParityAndTranscript(unittest.TestCase):
         env=env_wait,
         enqueue_fn=lambda _c, _r: None,
     )
-    worker = threading.Thread(target=_delayed_pre_10ms)
-    worker.start()
-    hook_entrypoint.handle_hook(
-        "PostToolUse",
-        {
-            "conversationId": conv_wait,
-            "workspacePaths": [str(self.ws)],
-            "toolCall": {"name": "read_file", "id": "tc-fast"},
-            "stepIdx": 2,
-            "error": "",
-        },
-        env=env_wait,
-        enqueue_fn=lambda _c, r: post_wait_rows.extend(r),
-    )
-    worker.join(timeout=5.0)
+    with (
+        mock.patch.object(
+            state, "locked_conversation_state", side_effect=_coordinated_locked
+        ),
+        mock.patch.object(hook_entrypoint, "_POST_TOOL_WAIT_OPEN_SPAN_S", 2.0),
+        mock.patch.object(
+            hook_entrypoint.time, "sleep", side_effect=_coordinated_sleep
+        ),
+    ):
+      worker = threading.Thread(target=_delayed_pre_on_event)
+      worker.start()
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              "conversationId": conv_wait,
+              "workspacePaths": [str(self.ws)],
+              "toolCall": {"name": "read_file", "id": "tc-fast"},
+              "stepIdx": 2,
+              "error": "",
+          },
+          env=env_wait,
+          enqueue_fn=lambda _c, r: post_wait_rows.extend(r),
+      )
+      worker.join(timeout=5.0)
+    self.assertFalse(worker.is_alive())
+    self.assertGreaterEqual(peek_count[0], 2)
     self.assertEqual(len(post_wait_rows), 1)
     self.assertEqual(len(pre_wait_rows), 1)
     self.assertEqual(post_wait_rows[0]["span_id"], pre_wait_rows[0]["span_id"])
     self.assertIsNotNone(post_wait_rows[0]["latency_ms"])
     st_wait = json.loads(self._state_file(env_wait).read_text(encoding="utf-8"))
     self.assertEqual(st_wait["open_tool_spans"], {})
+    del real_sleep
 
   def test_backlog_replay_never_overwrites_live_turn_b(self) -> None:
     for start_via in ("pre_invocation", "pre_tool_use"):
@@ -6330,20 +6402,50 @@ class TestParityAndTranscript(unittest.TestCase):
         pending,
         explicit_call_num=2,
         emitted_steps={1},
-        align_tail=False,
+        strict_ambiguous=False,
     )
     self.assertEqual(skipped, [0])
     self.assertEqual(pending, [1])
 
-    tail_pending = [0, 1]
-    aligned = hook_entrypoint._planner_call_indices_for_steps(
-        {"current_call_index": 2},
-        [{"step_index": 4, "type": "PLANNER_RESPONSE"}],
-        tail_pending,
-        align_tail=True,
+    # Bounded partial drain resolves the call whose boundary contains the step
+    # and keeps unresolved pending entries intact.
+    bounded_pending_0 = [0, 1]
+    bounded_0 = hook_entrypoint._planner_call_indices_for_steps(
+        {
+            "current_call_index": 1,
+            "llm_call_bounds": {"0": {"min": 1}, "1": {"min": 3}},
+        },
+        [{"step_index": 1, "type": "PLANNER_RESPONSE"}],
+        bounded_pending_0,
+        strict_ambiguous=True,
     )
-    self.assertEqual(aligned, [1])
-    self.assertEqual(tail_pending, [])
+    self.assertEqual(bounded_0, [0])
+    self.assertEqual(bounded_pending_0, [1])
+
+    bounded_pending_1 = [0, 1]
+    bounded_1 = hook_entrypoint._planner_call_indices_for_steps(
+        {
+            "current_call_index": 1,
+            "llm_call_bounds": {"0": {"min": 1}, "1": {"min": 3}},
+        },
+        [{"step_index": 4, "type": "PLANNER_RESPONSE"}],
+        bounded_pending_1,
+        strict_ambiguous=True,
+    )
+    self.assertEqual(bounded_1, [1])
+    self.assertEqual(bounded_pending_1, [0])
+
+    # Without separating bounds, a partial strict drain leaves call_index unset
+    # and keeps pending entries untouched rather than shifting onto the tail.
+    ambig_pending = [0, 1]
+    ambig = hook_entrypoint._planner_call_indices_for_steps(
+        {"current_call_index": 1},
+        [{"step_index": 1, "type": "PLANNER_RESPONSE"}],
+        ambig_pending,
+        strict_ambiguous=True,
+    )
+    self.assertEqual(ambig, [None])
+    self.assertEqual(ambig_pending, [0, 1])
 
     env = self._hook_env("staggered_fifo")
     tfile = self.root / "staggered_fifo.jsonl"
@@ -6998,7 +7100,7 @@ class TestParityAndTranscript(unittest.TestCase):
             {"step_index": 3, "type": "PLANNER_RESPONSE"},
         ],
         pending_exp,
-        align_tail=False,
+        strict_ambiguous=False,
     )
     self.assertEqual(res_exp, [1])
     self.assertEqual(pending_exp, [])
@@ -7008,7 +7110,7 @@ class TestParityAndTranscript(unittest.TestCase):
         {},
         [{"step_index": 1, "type": "PLANNER_RESPONSE", "call_index": 0}],
         pending_exp_only,
-        align_tail=False,
+        strict_ambiguous=False,
     )
     self.assertEqual(res_exp_only, [])
     self.assertEqual(pending_exp_only, [1])
@@ -7022,7 +7124,7 @@ class TestParityAndTranscript(unittest.TestCase):
         ],
         pending_dup,
         emitted_steps=set(),
-        align_tail=False,
+        strict_ambiguous=False,
     )
     self.assertEqual(res_dup, [0])
     self.assertEqual(pending_dup, [1])
@@ -7046,7 +7148,7 @@ class TestParityAndTranscript(unittest.TestCase):
         batch_steps,
         pending_batch,
         emitted_steps=emitted_steps,
-        align_tail=False,
+        strict_ambiguous=False,
     )
     self.assertEqual(indices, [0, 1])
     self.assertEqual(pending_batch, [])
@@ -7685,6 +7787,1401 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(
         json.loads(str(tools[0]["attributes"])).get("tool_name"), "run_command"
     )
+
+  def test_partial_flush_at_stop_never_shifts_call_index(self) -> None:
+    for with_bounds in (True, False):
+      with self.subTest(with_bounds=with_bounds):
+        tag = "with_bounds" if with_bounds else "no_bounds"
+        env = self._hook_env(f"stop_partial_{tag}")
+        tfile = self.root / f"stop_partial_{tag}.jsonl"
+        tfile.write_text("", encoding="utf-8")
+        conv_id = f"conv-stop-partial-{tag}"
+        emitted: list[dict[str, object]] = []
+
+        def fire(event: str, **fields: object) -> None:
+          hook_entrypoint.handle_hook(
+              event,
+              {
+                  "conversationId": conv_id,
+                  "workspacePaths": [str(self.ws)],
+                  "transcriptPath": str(tfile),
+                  **fields,
+              },
+              env=env,
+              enqueue_fn=lambda _c, r: emitted.extend(r),
+          )
+
+        pre0_kwargs: dict[str, object] = {
+            "invocationNum": 0,
+            "lastUserInput": "Run command then answer",
+        }
+        pre1_kwargs: dict[str, object] = {
+            "invocationNum": 1,
+            "lastUserInput": "Run command then answer",
+        }
+        if with_bounds:
+          pre0_kwargs["initialNumSteps"] = 1
+          pre1_kwargs["initialNumSteps"] = 3
+
+        fire("PreInvocation", **pre0_kwargs)
+        fire(
+            "PostInvocation",
+            invocationNum=0,
+            modelOutput="",
+            modelThinking="",
+            modelName="gemini-2.5-pro",
+        )
+        fire("PreInvocation", **pre1_kwargs)
+        fire(
+            "PostInvocation",
+            invocationNum=1,
+            modelOutput="Final call 1 answer",
+            modelName="gemini-2.5-pro",
+        )
+
+        # At Stop, only Call 0's planner reply and tool result reached the transcript.
+        tfile.write_text(
+            "\n".join([
+                json.dumps({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "content": "Run command then answer",
+                }),
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "",
+                    "tool_calls": [{"name": "run_command", "id": "tc-p0"}],
+                    "model": "gemini-2.5-pro",
+                }),
+                json.dumps({
+                    "step_index": 2,
+                    "type": "RUN_COMMAND",
+                    "status": "DONE",
+                    "exit_code": 0,
+                    "content": "ok",
+                }),
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        fire(
+            "Stop",
+            executionNum=1,
+            terminationReason="COMPLETED",
+            fullyIdle=True,
+        )
+
+        tx_llms = [
+            r
+            for r in emitted
+            if r["event_type"] == "LLM_RESPONSE"
+            and json.loads(str(r["attributes"])).get("source") != "hook"
+        ]
+        self.assertEqual(len(tx_llms), 1)
+        tx_attrs = json.loads(str(tx_llms[0]["attributes"]))
+        self.assertEqual(tx_attrs["step_index"], 1)
+        if with_bounds:
+          self.assertEqual(tx_attrs.get("call_index"), 0)
+        else:
+          self.assertNotIn("call_index", tx_attrs)
+
+        fb_llms = [
+            r
+            for r in emitted
+            if r["event_type"] == "LLM_RESPONSE"
+            and json.loads(str(r["attributes"])).get("source") == "hook"
+        ]
+        self.assertEqual(len(fb_llms), 1)
+        self.assertEqual(
+            json.loads(str(fb_llms[0]["attributes"])).get("call_index"), 1
+        )
+
+  def test_resume_after_missed_stop_emits_new_prompt_once(self) -> None:
+    for pre_crash_tail in (False, True):
+      for ss_last_user in ("Second", ""):
+        with self.subTest(
+            pre_crash_tail=pre_crash_tail, ss_last_user=ss_last_user
+        ):
+          tag = f"missed_stop_{int(pre_crash_tail)}_{'named' if ss_last_user else 'empty'}"
+          env = self._hook_env(tag)
+          tfile = self.root / f"{tag}.jsonl"
+          tfile.write_text("", encoding="utf-8")
+          conv_id = f"conv-{tag}"
+          emitted: list[dict[str, object]] = []
+
+          def fire(event: str, **fields: object) -> list[dict[str, object]]:
+            out: list[dict[str, object]] = []
+            hook_entrypoint.handle_hook(
+                event,
+                {
+                    "conversationId": conv_id,
+                    "workspacePaths": [str(self.ws)],
+                    "transcriptPath": str(tfile),
+                    **fields,
+                },
+                env=env,
+                enqueue_fn=lambda _c, r: out.extend(r),
+            )
+            emitted.extend(out)
+            return out
+
+          pre1 = fire("PreInvocation", invocationNum=0, lastUserInput="First")
+          inv1_id = pre1[0]["invocation_id"]
+          if pre_crash_tail:
+            tfile.write_text(
+                "\n".join([
+                    json.dumps({
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "content": "First",
+                    }),
+                    json.dumps({
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "content": "Answer 1",
+                        "model": "gemini-2.5-pro",
+                    }),
+                ])
+                + "\n",
+                encoding="utf-8",
+            )
+          fire("PostInvocation", invocationNum=0, modelOutput="Answer 1")
+
+          # Process exits before Stop; transcript now holds First / answer / Second.
+          if pre_crash_tail:
+            with tfile.open("a", encoding="utf-8") as fh:
+              fh.write(
+                  json.dumps({
+                      "step_index": 2,
+                      "source": "USER_EXPLICIT",
+                      "type": "USER_INPUT",
+                      "status": "DONE",
+                      "content": "Second",
+                  })
+                  + "\n"
+              )
+          else:
+            tfile.write_text(
+                "\n".join([
+                    json.dumps({
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "content": "First",
+                    }),
+                    json.dumps({
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "content": "Answer 1",
+                        "model": "gemini-2.5-pro",
+                    }),
+                    json.dumps({
+                        "step_index": 2,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "content": "Second",
+                    }),
+                ])
+                + "\n",
+                encoding="utf-8",
+            )
+
+          ss_kwargs: dict[str, object] = {}
+          if ss_last_user:
+            ss_kwargs["lastUserInput"] = ss_last_user
+          ss_rows = fire("SessionStart", **ss_kwargs)
+          pre2_rows = fire(
+              "PreInvocation", invocationNum=0, lastUserInput="Second"
+          )
+
+          second_users = [
+              r
+              for r in emitted
+              if r["event_type"] == "USER_MESSAGE_RECEIVED"
+              and json.loads(str(r["content"])).get("text_summary") == "Second"
+          ]
+          self.assertEqual(len(second_users), 1)
+          self.assertNotEqual(second_users[0]["invocation_id"], inv1_id)
+          pre2_starts = [
+              r for r in pre2_rows if r["event_type"] == "INVOCATION_STARTING"
+          ]
+          self.assertEqual(len(pre2_starts), 1)
+          self.assertEqual(
+              pre2_starts[0]["invocation_id"], second_users[0]["invocation_id"]
+          )
+          self.assertEqual(
+              [r for r in pre2_rows if r["event_type"] == "USER_MESSAGE_RECEIVED"],
+              [],
+          )
+          if not pre_crash_tail:
+            ans1_rows = [
+                r
+                for r in ss_rows
+                if r["event_type"] == "LLM_RESPONSE"
+                and json.loads(str(r["content"])).get("content") == "Answer 1"
+            ]
+            self.assertEqual(len(ans1_rows), 1)
+            self.assertEqual(ans1_rows[0]["invocation_id"], inv1_id)
+
+  def test_preserve_live_turn_after_consumed_hash_and_stale_preseed_repeat(
+      self,
+  ) -> None:
+    # (a) Active Turn B already consumed its prompt hash; SessionStart with
+    #     empty lastUserInput on a rotated backlog transcript preserves Turn B.
+    env_a = self._hook_env("preserve_consumed_hash")
+    tfile_live = self.root / "preserve_live_b.jsonl"
+    tfile_backlog = self.root / "preserve_backlog_a.jsonl"
+    conv_a = "conv-preserve-consumed-hash"
+    tfile_live.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Live Turn B",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    pre_b: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_a,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_live),
+            "invocationNum": 0,
+            "lastUserInput": "Live Turn B",
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, r: pre_b.extend(r),
+    )
+    inv_b = pre_b[0]["invocation_id"]
+    st_mid = json.loads(self._state_file(env_a).read_text(encoding="utf-8"))
+    self.assertEqual(st_mid["pending_hook_user_hashes"], [])
+    self.assertTrue(st_mid["turn_active"])
+
+    tfile_backlog.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Older Backlog A",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Done A",
+                "model": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    ss_a: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_a,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_backlog),
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, r: ss_a.extend(r),
+    )
+    st_after_ss = json.loads(self._state_file(env_a).read_text(encoding="utf-8"))
+    self.assertTrue(st_after_ss["turn_active"])
+    self.assertEqual(st_after_ss["invocation_id"], inv_b)
+
+    # (b) Stale turn_preseeded=True completes without hooks, then Turn 2 repeats
+    #     the exact same prompt before SessionStart -> Turn 2 pre-seeds inv-2.
+    env_b = self._hook_env("stale_preseed_repeat")
+    tfile_b = self.root / "stale_preseed_repeat.jsonl"
+    conv_b = "conv-stale-preseed-repeat"
+    tfile_b.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "retry",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    ss1_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_b,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_b),
+            "lastUserInput": "retry",
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, r: ss1_rows.extend(r),
+    )
+    st_pre1 = json.loads(self._state_file(env_b).read_text(encoding="utf-8"))
+    self.assertTrue(st_pre1["turn_preseeded"])
+    self.assertEqual(st_pre1["invocation_id"], f"{conv_b}:inv-1")
+
+    with tfile_b.open("a", encoding="utf-8") as fh:
+      fh.write(
+          "\n".join([
+              json.dumps({
+                  "step_index": 1,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "Done 1",
+                  "model": "gemini-2.5-pro",
+              }),
+              json.dumps({
+                  "step_index": 2,
+                  "source": "USER_EXPLICIT",
+                  "type": "USER_INPUT",
+                  "status": "DONE",
+                  "content": "retry",
+              }),
+          ])
+          + "\n"
+      )
+    ss2_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_b,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_b),
+            "lastUserInput": "retry",
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, r: ss2_rows.extend(r),
+    )
+    st_pre2 = json.loads(self._state_file(env_b).read_text(encoding="utf-8"))
+    self.assertTrue(st_pre2["turn_preseeded"])
+    self.assertEqual(st_pre2["invocation_id"], f"{conv_b}:inv-2")
+
+    pre2_b: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_b,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_b),
+            "invocationNum": 0,
+            "lastUserInput": "retry",
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, r: pre2_b.extend(r),
+    )
+    self.assertEqual(
+        [r for r in pre2_b if r["event_type"] == "USER_MESSAGE_RECEIVED"], []
+    )
+    self.assertEqual(pre2_b[0]["invocation_id"], f"{conv_b}:inv-2")
+
+  def test_attachment_only_preseeded_prompt_stays_in_single_trace_with_mismatch_guards(
+      self,
+  ) -> None:
+    # (a) Screenshot-only USER_INPUT (empty content, non-empty media) stays in
+    #     one trace/invocation across SessionStart -> PreInvocation -> Stop.
+    env = self._hook_env("media_only_adopt")
+    tfile = self.root / "media_only_adopt.jsonl"
+    conv_id = "conv-media-only-adopt"
+    tfile.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "",
+            "media": [{"mime_type": "image/png", "uri": "file:///shot.png"}],
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    emitted: list[dict[str, object]] = []
+
+    def fire(event: str, **fields: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      emitted.extend(out)
+      return out
+
+    ss_rows = fire("SessionStart", lastUserInput="")
+    pre_rows = fire(
+        "PreInvocation", invocationNum=0, lastUserInput="", initialNumSteps=1
+    )
+    with tfile.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "Looks like a dashboard screenshot.",
+              "model": "gemini-2.5-pro",
+          })
+          + "\n"
+      )
+    fire("PostInvocation", invocationNum=0, modelOutput="Looks like a dashboard screenshot.")
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    turn_rows = [r for r in emitted if r["event_type"] != "STATE_DELTA"]
+    inv_ids = {r["invocation_id"] for r in turn_rows}
+    trace_ids = {r["trace_id"] for r in turn_rows}
+    self.assertEqual(inv_ids, {f"{conv_id}:inv-1"})
+    self.assertEqual(len(trace_ids), 1)
+    user_rows = [r for r in ss_rows if r["event_type"] == "USER_MESSAGE_RECEIVED"]
+    self.assertEqual(len(user_rows), 1)
+    self.assertEqual(pre_rows[0]["event_type"], "INVOCATION_STARTING")
+    self.assertEqual(pre_rows[0]["invocation_id"], f"{conv_id}:inv-1")
+
+    # (b) Mismatch guard: textless pre-seed + non-empty text PreInvocation -> inv-2.
+    env_mm = self._hook_env("media_only_text_mismatch")
+    tfile_mm = self.root / "media_only_text_mismatch.jsonl"
+    conv_mm = "conv-media-only-text-mismatch"
+    tfile_mm.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "",
+            "media": [{"mime_type": "image/png", "uri": "file:///shot.png"}],
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_mm,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_mm),
+            "lastUserInput": "",
+        },
+        env=env_mm,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    mm_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_mm,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_mm),
+            "invocationNum": 0,
+            "lastUserInput": "different text prompt",
+        },
+        env=env_mm,
+        enqueue_fn=lambda _c, r: mm_rows.extend(r),
+    )
+    self.assertEqual(mm_rows[0]["invocation_id"], f"{conv_mm}:inv-2")
+
+    # (c) Non-first call (invocationNum=1) does NOT adopt a textless pre-seed.
+    env_c1 = self._hook_env("media_only_call1_guard")
+    tfile_c1 = self.root / "media_only_call1_guard.jsonl"
+    conv_c1 = "conv-media-only-call1-guard"
+    tfile_c1.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "",
+            "media": [{"mime_type": "image/png", "uri": "file:///shot.png"}],
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_c1,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_c1),
+        },
+        env=env_c1,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    c1_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_c1,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_c1),
+            "invocationNum": 1,
+            "lastUserInput": "",
+        },
+        env=env_c1,
+        enqueue_fn=lambda _c, r: c1_rows.extend(r),
+    )
+    self.assertEqual(c1_rows[0]["invocation_id"], f"{conv_c1}:inv-2")
+
+    # (d) Legacy empty-hash state without turn_preseed_textless MUST NOT adopt.
+    env_leg = self._hook_env("legacy_empty_preseed_guard")
+    conv_leg = "conv-legacy-empty-preseed"
+    with state.locked_conversation_state(env_leg["BQAA_STATE_DIR"], conv_leg) as st:
+      st["invocation_num"] = 1
+      st["max_invocation_num"] = 1
+      st["trace_id"] = "a" * 32
+      st["invocation_id"] = f"{conv_leg}:inv-1"
+      st["invocation_span_id"] = "b" * 16
+      st["turn_preseeded"] = True
+      st["turn_active"] = False
+      st["turn_user_hash"] = ""
+    leg_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_leg,
+            "workspacePaths": [str(self.ws)],
+            "invocationNum": 0,
+            "lastUserInput": "",
+        },
+        env=env_leg,
+        enqueue_fn=lambda _c, r: leg_rows.extend(r),
+    )
+    self.assertEqual(leg_rows[0]["invocation_id"], f"{conv_leg}:inv-2")
+
+    # (e) New unemitted media-only USER_INPUT in transcript prevents adopting old
+    #     textless pre-seed.
+    env_new = self._hook_env("media_only_new_user_guard")
+    tfile_new = self.root / "media_only_new_user_guard.jsonl"
+    conv_new = "conv-media-only-new-user"
+    tfile_new.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "",
+            "media": [{"mime_type": "image/png", "uri": "file:///shot1.png"}],
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_new,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_new),
+        },
+        env=env_new,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    with tfile_new.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 2,
+              "source": "USER_EXPLICIT",
+              "type": "USER_INPUT",
+              "status": "DONE",
+              "content": "",
+              "media": [{"mime_type": "image/png", "uri": "file:///shot2.png"}],
+          })
+          + "\n"
+      )
+    new_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_new,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile_new),
+            "invocationNum": 0,
+            "lastUserInput": "",
+        },
+        env=env_new,
+        enqueue_fn=lambda _c, r: new_rows.extend(r),
+    )
+    self.assertEqual(new_rows[0]["invocation_id"], f"{conv_new}:inv-2")
+
+  def test_oversized_and_unreadable_state_files_fail_closed_and_preserve_replay(
+      self,
+  ) -> None:
+    st_dir = self.root / "st_oversized_guard"
+    state.ensure_private_dir(st_dir)
+    conv_id = "conv-oversized-state-guard"
+    digest = state._conv_digest(conv_id)
+    conv_json = st_dir / f"conv-{digest}.json"
+    conv_lock = st_dir / f"conv-{digest}.lock"
+    replay_json = st_dir / f"replay-{digest}.json"
+
+    # Build a >16 MiB valid JSON state file (invocation_num=7).
+    base_doc = state._default_state(conv_id)
+    base_doc["invocation_num"] = 7
+    base_doc["max_invocation_num"] = 7
+    base_doc["transcript_offset"] = 1234
+    base_doc["pad"] = "X" * (16 * 1024 * 1024 + 512)
+    conv_json.write_text(json.dumps(base_doc), encoding="utf-8")
+    conv_lock.write_text("", encoding="utf-8")
+    old_mtime = time.time() - (8 * 86_400)
+    os.utime(conv_json, (old_mtime, old_mtime))
+    os.utime(conv_lock, (old_mtime, old_mtime))
+
+    # cleanup_stale_states MUST NOT unlink oversized conv-*.json without checkpoint.
+    removed = state.cleanup_stale_states(st_dir)
+    self.assertEqual(removed, 0)
+    self.assertTrue(conv_json.exists())
+    self.assertTrue(conv_lock.exists())
+    self.assertFalse(replay_json.exists())
+
+    # locked_conversation_state MUST raise rather than silently reset to 0 or
+    # overwrite conv-*.json / unlink replay-*.json.
+    replay_json.write_text(
+        json.dumps({"version": 1, "invocation_num": 6, "transcript_offset": 900}),
+        encoding="utf-8",
+    )
+    with self.assertRaises(OSError):
+      with state.locked_conversation_state(st_dir, conv_id, write_back=False):
+        pass
+    with self.assertRaises(OSError):
+      with state.locked_conversation_state(st_dir, conv_id, write_back=True):
+        pass
+    self.assertGreater(conv_json.stat().st_size, 16 * 1024 * 1024)
+    self.assertTrue(replay_json.exists())
+
+    # Hook CLI fails open (exit 0) without clobbering the oversized state file.
+    sub_env = os.environ.copy()
+    sub_env.update({
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "demo-p",
+        "BQAA_STATE_DIR": str(st_dir),
+        "BQAA_SPOOL_DIR": str(self.root / "spool_oversized_guard"),
+        "BQAA_NO_SPAWN_DRAINER": "1",
+    })
+    res = subprocess.run(
+        [sys.executable, "-B", str(_SCRIPTS_DIR / "hook_entrypoint.py"), "Stop"],
+        input=json.dumps({
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        }),
+        text=True,
+        capture_output=True,
+        env=sub_env,
+        cwd=str(_PLUGIN_DIR),
+        timeout=15,
+        check=False,
+    )
+    self.assertEqual(res.returncode, 0)
+    self.assertEqual(res.stdout, "{}\n")
+    self.assertGreater(conv_json.stat().st_size, 16 * 1024 * 1024)
+
+    # Corrupt (invalid JSON) conv-*.json: _preserve_replay_checkpoint returns
+    # False so cleanup keeps it, while _read_state_file falls back to replay-*.json.
+    conv_corrupt = "conv-corrupt-replay-fallback"
+    c_digest = state._conv_digest(conv_corrupt)
+    c_json = st_dir / f"conv-{c_digest}.json"
+    c_lock = st_dir / f"conv-{c_digest}.lock"
+    c_replay = st_dir / f"replay-{c_digest}.json"
+    c_json.write_text("{corrupt-json", encoding="utf-8")
+    c_lock.write_text("", encoding="utf-8")
+    c_replay.write_text(
+        json.dumps({
+            "version": 1,
+            "invocation_num": 4,
+            "max_invocation_num": 4,
+            "transcript_offset": 512,
+        }),
+        encoding="utf-8",
+    )
+    os.utime(c_json, (old_mtime, old_mtime))
+    os.utime(c_lock, (old_mtime, old_mtime))
+    self.assertFalse(state._preserve_replay_checkpoint(st_dir, c_digest, c_json))
+    self.assertEqual(state.cleanup_stale_states(st_dir), 0)
+    self.assertTrue(c_json.exists())
+    with state.locked_conversation_state(
+        st_dir, conv_corrupt, write_back=False
+    ) as recovered:
+      self.assertEqual(recovered["invocation_num"], 4)
+      self.assertEqual(recovered["transcript_offset"], 512)
+
+  def test_session_start_mid_turn_assigns_call_index_and_drains_pending_queue(
+      self,
+  ) -> None:
+    env = self._hook_env("ss_mid_turn_call_idx")
+    tfile = self.root / "ss_mid_turn_call_idx.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-ss-mid-turn-call-idx"
+    emitted: list[dict[str, object]] = []
+
+    def fire(event: str, **fields: object) -> None:
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: emitted.extend(r),
+      )
+
+    fire("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="Mid turn")
+    fire("PostInvocation", invocationNum=0, modelOutput="Call 0 pending")
+    fire("PreInvocation", invocationNum=1, initialNumSteps=3, lastUserInput="Mid turn")
+    fire("PostInvocation", invocationNum=1, modelOutput="Call 1 pending")
+
+    # SessionStart tails step 1 & step 3 mid-turn (no USER_INPUT in this batch).
+    tfile.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Call 0 tx",
+                "tool_calls": [{"name": "bash", "id": "tc-ss-0"}],
+                "model": "gemini-2.5-pro",
+            }),
+            json.dumps({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Call 1 tx",
+                "tool_calls": [{"name": "bash", "id": "tc-ss-1"}],
+                "model": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire("SessionStart")
+    st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_mid["pending_llm_call_indices"], [])
+
+    fire("PreInvocation", invocationNum=2, initialNumSteps=5, lastUserInput="Mid turn")
+    with tfile.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 5,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "Call 2 tx",
+              "model": "gemini-2.5-pro",
+          })
+          + "\n"
+      )
+    fire("PostInvocation", invocationNum=2, modelOutput="Call 2 tx")
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    tx_pairs = [
+        (
+            json.loads(str(r["attributes"]))["step_index"],
+            json.loads(str(r["attributes"])).get("call_index"),
+        )
+        for r in emitted
+        if r["event_type"] == "LLM_RESPONSE"
+        and json.loads(str(r["attributes"])).get("source") != "hook"
+    ]
+    self.assertEqual(tx_pairs, [(1, 0), (3, 1), (5, 2)])
+
+  def test_pre_invocation_adopt_does_not_stamp_upcoming_call_num_on_prior_planner_step(
+      self,
+  ) -> None:
+    env = self._hook_env("preinv_no_stamp_prior")
+    tfile = self.root / "preinv_no_stamp_prior.jsonl"
+    conv_id = "conv-preinv-no-stamp-prior"
+    tfile.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Adopt without call bleed",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    emitted: list[dict[str, object]] = []
+
+    def fire(event: str, **fields: object) -> None:
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: emitted.extend(r),
+      )
+
+    fire("SessionStart", lastUserInput="Adopt without call bleed")
+    # Call 0 writes step 1 before PreInvocation(invocationNum=1) runs.
+    with tfile.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "Call 0 reply",
+              "tool_calls": [{"name": "bash", "id": "tc-ns-0"}],
+              "model": "gemini-2.5-pro",
+          })
+          + "\n"
+      )
+    fire(
+        "PreInvocation",
+        invocationNum=1,
+        initialNumSteps=1,
+        lastUserInput="Adopt without call bleed",
+    )
+    with tfile.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 3,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "Call 1 reply",
+              "model": "gemini-2.5-pro",
+          })
+          + "\n"
+      )
+    fire("PostInvocation", invocationNum=1, modelOutput="Call 1 reply")
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    tx_by_step = {
+        json.loads(str(r["attributes"]))["step_index"]: json.loads(
+            str(r["attributes"])
+        ).get("call_index")
+        for r in emitted
+        if r["event_type"] == "LLM_RESPONSE"
+        and json.loads(str(r["attributes"])).get("source") != "hook"
+    }
+    self.assertIsNone(tx_by_step[1])
+    self.assertEqual(tx_by_step[3], 1)
+
+  def test_stop_clears_transcript_emitted_user_hashes_for_repeated_prompt(
+      self,
+  ) -> None:
+    env = self._hook_env("stop_clears_tx_user_hashes")
+    tfile = self.root / "stop_clears_tx_user_hashes.jsonl"
+    conv_id = "conv-stop-clears-tx-user-hashes"
+    tfile.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "retry",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "lastUserInput": "retry",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "executionNum": 1,
+            "terminationReason": "CANCELLED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_after["transcript_emitted_user_hashes"], [])
+
+    next_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 0,
+            "lastUserInput": "retry",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: next_rows.extend(r),
+    )
+    self.assertEqual(
+        [r["event_type"] for r in next_rows],
+        ["USER_MESSAGE_RECEIVED", "INVOCATION_STARTING"],
+    )
+
+  def test_post_invocation_saw_planner_gates_by_call_index_when_baseline_zero(
+      self,
+  ) -> None:
+    env = self._hook_env("saw_planner_call_gate")
+    tfile = self.root / "saw_planner_call_gate.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-saw-planner-call-gate"
+    emitted: list[dict[str, object]] = []
+
+    def fire(event: str, **fields: object) -> None:
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: emitted.extend(r),
+      )
+
+    fire("PreInvocation", invocationNum=0, lastUserInput="Gate by call index")
+    fire("PostInvocation", invocationNum=0, modelOutput="", modelThinking="")
+    # PreInvocation(1) omits initialNumSteps (baseline=0).
+    fire("PreInvocation", invocationNum=1, lastUserInput="Gate by call index")
+
+    # Out-of-order PostToolUse emits Call 0's step 1 (call_index=0) before PostInvocation(1).
+    tfile.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Gate by call index",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "",
+                "tool_calls": [{"name": "bash", "id": "tc-gate-0"}],
+                "model": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire("PostToolUse", toolCall={"name": "bash", "id": "tc-gate-0"}, stepIdx=2)
+    fire(
+        "PostInvocation",
+        invocationNum=1,
+        modelOutput="Call 1 fallback",
+        modelName="gemini-2.5-pro",
+    )
+    fire("PreInvocation", invocationNum=2, lastUserInput="Gate by call index")
+    fire(
+        "PostInvocation",
+        invocationNum=2,
+        modelOutput="Call 2 fallback",
+        modelName="gemini-2.5-pro",
+    )
+    with tfile.open("a", encoding="utf-8") as fh:
+      fh.write(
+          "\n".join([
+              json.dumps({
+                  "step_index": 3,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "Call 1 tx",
+                  "tool_calls": [{"name": "bash", "id": "tc-gate-1"}],
+                  "model": "gemini-2.5-pro",
+              }),
+              json.dumps({
+                  "step_index": 5,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "Call 2 tx",
+                  "model": "gemini-2.5-pro",
+              }),
+          ])
+          + "\n"
+      )
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    fb_calls = [
+        json.loads(str(r["attributes"])).get("call_index")
+        for r in emitted
+        if r["event_type"] == "LLM_RESPONSE"
+        and json.loads(str(r["attributes"])).get("source") == "hook"
+    ]
+    self.assertEqual(fb_calls, [1, 2])
+    tx_pairs = [
+        (
+            json.loads(str(r["attributes"]))["step_index"],
+            json.loads(str(r["attributes"])).get("call_index"),
+        )
+        for r in emitted
+        if r["event_type"] == "LLM_RESPONSE"
+        and json.loads(str(r["attributes"])).get("source") != "hook"
+    ]
+    self.assertEqual(tx_pairs, [(1, 0), (3, 1), (5, 2)])
+
+  def test_cleanup_ignores_non_24hex_files_clamps_max_inv_and_drops_metadata_only_reply(
+      self,
+  ) -> None:
+    st_dir = self.root / "st_cleanup_strict_name"
+    state.ensure_private_dir(st_dir)
+    old_mtime = time.time() - (95 * 86_400)
+
+    # 1. Exact 24-hex regex: backup/custom files are never checkpointed or removed.
+    valid_digest = "0123456789abcdef01234567"
+    backup_conv = st_dir / f"conv-{valid_digest}.backup.json"
+    custom_conv = st_dir / "conv-custom.json"
+    backup_replay = st_dir / f"replay-{valid_digest}.backup.json"
+    for p in (backup_conv, custom_conv, backup_replay):
+      p.write_text('{"invocation_num":3}', encoding="utf-8")
+      os.utime(p, (old_mtime, old_mtime))
+
+    # Real 24-hex stale conv file written in full mode with reply text.
+    real_conv = "conv-metadata-mode-switch"
+    real_digest = state._conv_digest(real_conv)
+    real_json = st_dir / f"conv-{real_digest}.json"
+    real_lock = st_dir / f"conv-{real_digest}.lock"
+    real_replay = st_dir / f"replay-{real_digest}.json"
+    full_doc = state._default_state(real_conv)
+    full_doc["invocation_num"] = 2
+    full_doc["max_invocation_num"] = 2
+    full_doc["turn_active"] = True
+    full_doc["last_assistant_text"] = "Sensitive full reply"
+    full_doc["last_assistant_text_bytes"] = 20
+    full_doc["last_assistant_text_truncated"] = True
+    real_json.write_text(json.dumps(full_doc), encoding="utf-8")
+    real_lock.write_text("", encoding="utf-8")
+    os.utime(real_json, (old_mtime, old_mtime))
+    os.utime(real_lock, (old_mtime, old_mtime))
+
+    removed = state.cleanup_stale_states(st_dir, privacy_mode="metadata_only")
+    self.assertEqual(removed, 2)
+    self.assertTrue(backup_conv.exists())
+    self.assertTrue(custom_conv.exists())
+    self.assertTrue(backup_replay.exists())
+    self.assertFalse(real_json.exists())
+    self.assertFalse(real_lock.exists())
+    self.assertTrue(real_replay.exists())
+
+    # 2. Replay checkpoint drops last_assistant_text under metadata_only.
+    replay_doc = json.loads(real_replay.read_text(encoding="utf-8"))
+    self.assertNotIn("last_assistant_text", replay_doc)
+    self.assertFalse(replay_doc["last_assistant_text_truncated"])
+    self.assertEqual(replay_doc["last_assistant_text_bytes"], 20)
+
+    # 3. Pre-R5 state omitting max_invocation_num clamps max_invocation_num >= invocation_num.
+    legacy_conv = "conv-pre-r5-max-inv"
+    leg_digest = state._conv_digest(legacy_conv)
+    leg_json = st_dir / f"conv-{leg_digest}.json"
+    leg_json.write_text(
+        json.dumps({"version": 2, "conversation_id": legacy_conv, "invocation_num": 5}),
+        encoding="utf-8",
+    )
+    with state.locked_conversation_state(
+        st_dir, legacy_conv, write_back=False
+    ) as loaded:
+      self.assertEqual(loaded["invocation_num"], 5)
+      self.assertEqual(loaded["max_invocation_num"], 5)
+
+  def test_media_only_turn1_missed_stop_never_merges_turn2_and_preserves_pretool_adopt(
+      self,
+  ) -> None:
+    # (a) Media-only Turn 1 -> missed Stop -> Turn 2 text ("Second") with both
+    #     named and empty SessionStart lastUserInput emits "Second" ONCE under inv-2.
+    for ss_last_user in ("Second", ""):
+      with self.subTest(turn2="text", ss_last_user=ss_last_user):
+        tag = f"media_missed_text_{'named' if ss_last_user else 'empty'}"
+        env = self._hook_env(tag)
+        tfile = self.root / f"{tag}.jsonl"
+        tfile.write_text("", encoding="utf-8")
+        conv_id = f"conv-{tag}"
+        emitted: list[dict[str, object]] = []
+
+        def fire(event: str, **fields: object) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              event,
+              {
+                  "conversationId": conv_id,
+                  "workspacePaths": [str(self.ws)],
+                  "transcriptPath": str(tfile),
+                  **fields,
+              },
+              env=env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+          )
+          emitted.extend(out)
+          return out
+
+        pre1 = fire(
+            "PreInvocation",
+            invocationNum=0,
+            lastUserInput="",
+            initialNumSteps=0,
+        )
+        inv1_id = pre1[0]["invocation_id"]
+        self.assertEqual(inv1_id, f"{conv_id}:inv-1")
+        tfile.write_text(
+            "\n".join([
+                json.dumps({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "content": "",
+                    "media": [{"mime_type": "image/png", "uri": "file:///s1.png"}],
+                }),
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Described screenshot 1",
+                    "model": "gemini-2.5-pro",
+                }),
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        fire(
+            "PostInvocation",
+            invocationNum=0,
+            modelOutput="Described screenshot 1",
+        )
+        # Process exits before Stop; Turn 2 text prompt lands in transcript.
+        with tfile.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 2,
+                  "source": "USER_EXPLICIT",
+                  "type": "USER_INPUT",
+                  "status": "DONE",
+                  "content": "Second",
+              })
+              + "\n"
+          )
+
+        ss_kwargs: dict[str, object] = {}
+        if ss_last_user:
+          ss_kwargs["lastUserInput"] = ss_last_user
+        fire("SessionStart", **ss_kwargs)
+        pre2 = fire(
+            "PreInvocation",
+            invocationNum=0,
+            lastUserInput="Second",
+            initialNumSteps=2,
+        )
+        second_users = [
+            r
+            for r in emitted
+            if r["event_type"] == "USER_MESSAGE_RECEIVED"
+            and json.loads(str(r["content"])).get("text_summary") == "Second"
+        ]
+        self.assertEqual(len(second_users), 1)
+        self.assertEqual(second_users[0]["invocation_id"], f"{conv_id}:inv-2")
+        self.assertEqual(
+            [r for r in pre2 if r["event_type"] == "USER_MESSAGE_RECEIVED"], []
+        )
+        pre2_starts = [
+            r for r in pre2 if r["event_type"] == "INVOCATION_STARTING"
+        ]
+        self.assertEqual(len(pre2_starts), 1)
+        self.assertEqual(pre2_starts[0]["invocation_id"], f"{conv_id}:inv-2")
+
+    # (b) Media-only Turn 1 -> missed Stop -> Media-only Turn 2 emits Turn 2 ONCE
+    #     under inv-2 and adopts inv-2 in PreInvocation.
+    with self.subTest(turn2="media_only"):
+      env_m = self._hook_env("media_missed_media2")
+      tfile_m = self.root / "media_missed_media2.jsonl"
+      tfile_m.write_text("", encoding="utf-8")
+      conv_m = "conv-media-missed-media2"
+      emitted_m: list[dict[str, object]] = []
+
+      def fire_m(event: str, **fields: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            event,
+            {
+                "conversationId": conv_m,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tfile_m),
+                **fields,
+            },
+            env=env_m,
+            enqueue_fn=lambda _c, r: out.extend(r),
+        )
+        emitted_m.extend(out)
+        return out
+
+      fire_m("PreInvocation", invocationNum=0, lastUserInput="", initialNumSteps=0)
+      tfile_m.write_text(
+          "\n".join([
+              json.dumps({
+                  "step_index": 0,
+                  "source": "USER_EXPLICIT",
+                  "type": "USER_INPUT",
+                  "status": "DONE",
+                  "content": "",
+                  "media": [{"mime_type": "image/png", "uri": "file:///s1.png"}],
+              }),
+              json.dumps({
+                  "step_index": 1,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "Described screenshot 1",
+                  "model": "gemini-2.5-pro",
+              }),
+          ])
+          + "\n",
+          encoding="utf-8",
+      )
+      fire_m(
+          "PostInvocation",
+          invocationNum=0,
+          modelOutput="Described screenshot 1",
+      )
+      with tfile_m.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({
+                "step_index": 2,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "",
+                "media": [{"mime_type": "image/png", "uri": "file:///s2.png"}],
+            })
+            + "\n"
+        )
+      ss_m = fire_m("SessionStart", lastUserInput="")
+      pre2_m = fire_m(
+          "PreInvocation", invocationNum=0, lastUserInput="", initialNumSteps=3
+      )
+      turn2_users = [
+          r for r in ss_m if r["event_type"] == "USER_MESSAGE_RECEIVED"
+      ]
+      self.assertEqual(len(turn2_users), 1)
+      self.assertEqual(turn2_users[0]["invocation_id"], f"{conv_m}:inv-2")
+      self.assertEqual(
+          [r for r in pre2_m if r["event_type"] == "USER_MESSAGE_RECEIVED"], []
+      )
+      self.assertEqual(pre2_m[0]["event_type"], "INVOCATION_STARTING")
+      self.assertEqual(pre2_m[0]["invocation_id"], f"{conv_m}:inv-2")
+
+    # (c) Genuine PreToolUse-opened live turn adopts its media-only USER_INPUT
+    #     into inv-1, clears turn_awaiting_user_input, and a subsequent missed
+    #     Stop + Turn 2 still pre-seeds inv-2 cleanly.
+    with self.subTest(turn2="pretool_adopt_then_missed_stop"):
+      env_pt = self._hook_env("pretool_adopt_media_then_turn2")
+      tfile_pt = self.root / "pretool_adopt_media_then_turn2.jsonl"
+      tfile_pt.write_text("", encoding="utf-8")
+      conv_pt = "conv-pretool-adopt-media"
+      emitted_pt: list[dict[str, object]] = []
+
+      def fire_pt(event: str, **fields: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            event,
+            {
+                "conversationId": conv_pt,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tfile_pt),
+                **fields,
+            },
+            env=env_pt,
+            enqueue_fn=lambda _c, r: out.extend(r),
+        )
+        emitted_pt.extend(out)
+        return out
+
+      pt_start = fire_pt(
+          "PreToolUse",
+          toolCall={"name": "read_file", "id": "tc-pt-media"},
+          stepIdx=1,
+      )
+      self.assertEqual(pt_start[0]["invocation_id"], f"{conv_pt}:inv-1")
+      tfile_pt.write_text(
+          "\n".join([
+              json.dumps({
+                  "step_index": 0,
+                  "source": "USER_EXPLICIT",
+                  "type": "USER_INPUT",
+                  "status": "DONE",
+                  "content": "",
+                  "media": [{"mime_type": "image/png", "uri": "file:///pt.png"}],
+              }),
+              json.dumps({
+                  "step_index": 1,
+                  "type": "RUN_COMMAND",
+                  "status": "DONE",
+                  "exit_code": 0,
+                  "content": "ok",
+              }),
+          ])
+          + "\n",
+          encoding="utf-8",
+      )
+      ss1_pt = fire_pt("SessionStart", lastUserInput="")
+      adopted_users = [
+          r for r in ss1_pt if r["event_type"] == "USER_MESSAGE_RECEIVED"
+      ]
+      self.assertEqual(len(adopted_users), 1)
+      self.assertEqual(adopted_users[0]["invocation_id"], f"{conv_pt}:inv-1")
+      st_mid = json.loads(self._state_file(env_pt).read_text(encoding="utf-8"))
+      self.assertFalse(st_mid["turn_awaiting_user_input"])
+
+      # Now Turn 2 starts after a missed Stop on inv-1.
+      with tfile_pt.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({
+                "step_index": 2,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Followup",
+            })
+            + "\n"
+        )
+      ss2_pt = fire_pt("SessionStart", lastUserInput="Followup")
+      pre2_pt = fire_pt(
+          "PreInvocation",
+          invocationNum=0,
+          lastUserInput="Followup",
+          initialNumSteps=3,
+      )
+      followup_users = [
+          r
+          for r in ss2_pt + pre2_pt
+          if r["event_type"] == "USER_MESSAGE_RECEIVED"
+      ]
+      self.assertEqual(len(followup_users), 1)
+      self.assertEqual(followup_users[0]["invocation_id"], f"{conv_pt}:inv-2")
+      self.assertEqual(pre2_pt[0]["invocation_id"], f"{conv_pt}:inv-2")
 
 
 if __name__ == "__main__":

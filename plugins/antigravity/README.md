@@ -48,7 +48,13 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `gcloud`, and never perform network I/O. `PreToolUse` is wrapped in a
   top-level `try/except/finally` guard that always prints
   `{"decision": "allow"}` and exits `0`, even on malformed input or disk errors,
-  so your coding session is never blocked.
+  so your coding session is never blocked. Hook `stdin` payloads are bounded at
+  **4 MiB**; oversized hook payloads are skipped fail-open (printing
+  `{"decision": "allow"}` for `PreToolUse` or `{}` for other hooks, exiting `0`,
+  and recording a diagnostic line in `<state_dir>/errors.log` when enabled)
+  rather than emitting a truncated hook row, while transcript tailing recovers
+  steps from `transcript_full.jsonl` (stream-skipping individual lines over
+  4 MiB).
 - **Full parity via `transcript_full.jsonl`**: Hook payloads alone can omit
   large model outputs, thinking blocks, tool results, or non-zero command exit
   codes. Tailing `transcript_full.jsonl` from a saved byte offset recovers
