@@ -11492,7 +11492,6 @@ export class Writer {
           rewrite.filed || (rewrite.force === true && rewrite.supersededConflictV2 !== undefined),
         )
         clearedActiveSlot = true
-        rewrite.filed = false
       }
       await ensureOppositeSlotCleared()
     }

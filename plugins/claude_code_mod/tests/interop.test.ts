@@ -13181,4 +13181,63 @@ test('interop: parentFate live-conflict wait and v2 resolveSubGroup hold, merged
     expect(h.count('STUCK_V1_C')).toBe(1)
     expect(h.liveDataFiles()).toEqual([])
   }
+
+  // 5. `record()` keeps `rewrite.filed = true` after first-write store fallback writes `activeFile`
+  // so a subsequent `record()` in the same `writeOut` that succeeds in `storeSet` (here `:12546`
+  // persisting `supersedesV1` after `:12487` fell back to disk) clears the stale lower-seq
+  // `outcome2-` file before Phase 3 defers prior to `markDone`.
+  {
+    const h = makeInteropHarness()
+    const tag = 'filed-cleared-on-store-recovery'
+    const pN = `spill-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `retry-20200101T000000002Z-${tag}-c.jsonl`
+    const pT = packFiles([dlLine('spill', null, 'FILERECOV_P')])[0]!
+    const pSize = utf8Length(pT)
+    h.files.set(`${PART_DIR}/${pN}`, pT)
+    // Linked child hits a transient EIO during Phase 3 (`v2StoreSetCalls >= 2`), deferring Phase 3
+    // (`reconcileBlocked = true`) so `writeOut` exits before `markDone` and only `record()`'s
+    // `clearStaleActiveFiles` can remove the fallback `outcome2-` file.
+    h.files.set(`${PART_DIR}/${cN}`, packFiles([dlLine('retry', null, 'FILERECOV_CHILD')], pN)[0]!)
+    // Stuck non-retired `v1` file (`outcome-pN`) that cannot be cleared keeps `!clearedOppositeSlot`
+    // true so `:12546` immediately runs a second `record()` after `:12487` fell back to `outcome2-`.
+    h.files.set(
+      `${PART_DIR}/outcome-${pN}`,
+      sealFile(`${JSON.stringify({ fates: 'L', reasons: [], refusals: [], size: pSize, waits: false, seq: 1, files: [], written: [] })}\n`),
+    )
+
+    let v2StoreSetCalls = 0
+    h.setRead(async p => {
+      if (p === `${PART_DIR}/${cN}` && v2StoreSetCalls >= 2) throw new Error('EIO reading child in Phase 3')
+      return undefined
+    })
+    h.setWrite(async (p, txt) => {
+      if (p === `${PART_DIR}/outcome-${pN}` && txt === '') throw new Error('EACCES cannot clear stuck v1')
+    })
+    h.setStoreSet(async key => {
+      if (key === `replayed:v2:${TABLE}/${pN}`) {
+        v2StoreSetCalls += 1
+        if (v2StoreSetCalls === 1) throw new Error('transient storeSet outage')
+      }
+    })
+
+    const rForce = await h.newCurrent(`cur-${tag}-force`).backfill(['spill', 'retry'], 'force')
+    expect(v2StoreSetCalls).toBeGreaterThanOrEqual(2)
+    expect(rForce.error).toBeNull()
+    expect([
+      h.files.get(`${PART_DIR}/outcome2-${pN}`) ?? '',
+      h.files.get(`${PART_DIR}/outcome2-b-${pN}`) ?? '',
+    ]).toEqual(['', ''])
+    const storedV2 = h.store.get(`replayed:v2:${TABLE}/${pN}`) as { seq?: number; supersedesV1?: unknown } | undefined
+    expect(storedV2?.seq ?? 0).toBeGreaterThanOrEqual(2)
+    expect(storedV2?.supersedesV1).toBeDefined()
+
+    // Clear hooks and verify clean delivery without duplicating rows (`FILERECOV_P` already counted in prior v1 `fates: 'L'`).
+    h.setRead(null)
+    h.setWrite(null)
+    h.setStoreSet(null)
+    await h.newCurrent(`cur-${tag}-auto`).backfill(['spill', 'retry'], 'auto')
+    expect(h.count('FILERECOV_P')).toBe(0)
+    expect(h.count('FILERECOV_CHILD')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
 })
