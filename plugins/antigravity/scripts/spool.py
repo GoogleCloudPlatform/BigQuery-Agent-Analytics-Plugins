@@ -256,15 +256,29 @@ def ensure_secure_dir(path: Path, *, root_boundary: Path | None = None) -> Path:
     return path
 
 
-def check_dir_security(path: Path) -> tuple[bool, str]:
+def check_dir_security(
+    path: Path, *, root_boundary: Path | None = None
+) -> tuple[bool, str]:
     """Non-mutating security audit of a spool/state directory (used by doctor)."""
+    boundary: Path | None = None
+    if root_boundary is not None and (
+        root_boundary == path or root_boundary in path.parents
+    ):
+        boundary = root_boundary
     plugin_base = _find_plugin_base_dir(path)
+    if plugin_base is not None and (
+        boundary is None
+        or plugin_base == boundary
+        or plugin_base in boundary.parents
+    ):
+        boundary = plugin_base
+
     segments: list[Path] = []
-    if plugin_base is not None:
+    if boundary is not None:
         cur = path
         while True:
             segments.append(cur)
-            if cur == plugin_base or cur.parent == cur:
+            if cur == boundary or cur.parent == cur:
                 break
             cur = cur.parent
         segments.reverse()

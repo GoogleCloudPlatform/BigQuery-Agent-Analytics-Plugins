@@ -612,19 +612,59 @@ class TestSpoolPluginBaseDirHardening(unittest.TestCase):
       ok2, _ = spool.check_dir_security(spool.destination_dir(cfg))
       self.assertFalse(ok2)
 
-    # Custom spool_dir outside plugin base with 0777 is also refused with hint.
+    # Custom spool_dir outside plugin base with 0777 is also refused with hint,
+    # and check_dir_security(..., root_boundary=...) catches it even before
+    # dest-<hash> exists (matching enqueue_rows).
     custom_spool = self.root / "custom_ww_spool"
     custom_spool.mkdir()
     os.chmod(custom_spool, 0o777)
     custom_cfg = _StubConfig(spool_dir=str(custom_spool))
+    custom_dest_uncreated = spool.destination_dir(custom_cfg)
+    self.assertFalse(custom_dest_uncreated.exists())
+    ok_ww_custom, msg_ww_custom = spool.check_dir_security(
+        custom_dest_uncreated, root_boundary=custom_spool
+    )
+    self.assertFalse(ok_ww_custom, msg_ww_custom)
+    self.assertIn(str(custom_spool), msg_ww_custom)
     with self.assertRaises(spool.SpoolSecurityError) as ctx3:
       spool.enqueue_rows(custom_cfg, [_sample_row("evt-ww-custom")])
     self.assertIn("chmod 700", str(ctx3.exception))
     self.assertIn(str(custom_spool), str(ctx3.exception))
     self.assertEqual(stat.S_IMODE(os.lstat(custom_spool).st_mode), 0o777)
 
-    # Target directory itself (seg == path) with 0777 is refused directly.
+    # Symlink custom spool_dir is also caught by check_dir_security with
+    # root_boundary even when dest-<hash> does not exist yet.
+    sym_target = self.root / "sym_custom_target"
+    sym_target.mkdir(mode=0o700)
+    sym_custom_spool = self.root / "sym_custom_spool"
+    os.symlink(sym_target, sym_custom_spool)
+    sym_custom_cfg = _StubConfig(spool_dir=str(sym_custom_spool))
+    ok_sym_custom, msg_sym_custom = spool.check_dir_security(
+        spool.destination_dir(sym_custom_cfg), root_boundary=sym_custom_spool
+    )
+    self.assertFalse(ok_sym_custom, msg_sym_custom)
+    self.assertIn(str(sym_custom_spool), msg_sym_custom)
+
+    # Intermediate dry-run/ directory under a 0700 custom spool_dir is also
+    # audited when root_boundary is supplied.
     os.chmod(custom_spool, 0o700)
+    dry_run_dir = custom_spool / spool.DRY_RUN_DIRNAME
+    dry_run_dir.mkdir()
+    os.chmod(dry_run_dir, 0o777)
+    dry_cfg = _StubConfig(spool_dir=str(custom_spool), dry_run=True)
+    ok_dry, msg_dry = spool.check_dir_security(
+        spool.destination_dir(dry_cfg), root_boundary=custom_spool
+    )
+    self.assertFalse(ok_dry, msg_dry)
+    self.assertIn(str(dry_run_dir), msg_dry)
+    os.chmod(dry_run_dir, 0o700)
+    ok_dry_clean, msg_dry_clean = spool.check_dir_security(
+        spool.destination_dir(dry_cfg), root_boundary=custom_spool
+    )
+    self.assertTrue(ok_dry_clean, msg_dry_clean)
+    self.assertEqual(msg_dry_clean, "ok (not yet created)")
+
+    # Target directory itself (seg == path) with 0777 is refused directly.
     custom_dest = spool.destination_dir(custom_cfg)
     custom_dest.mkdir()
     os.chmod(custom_dest, 0o777)
@@ -1026,7 +1066,16 @@ class TestAntigravityCiWorkflowValidation(unittest.TestCase):
     )
     self.assertIn('python-version: ["3.9", "3.11", "3.13", "3.15"]', text)
     self.assertIn("name: Antigravity plugin tests (macOS)", text)
-    self.assertIn("runs-on: macos-15", text)
+    macos_runs_on_re = re.compile(
+        r"(?ms)^  test-macos:\n(?:[ \t]+[^\n]*\n)*?[ \t]+runs-on:[ \t]+macos-15[ \t]*(?:#.*)?$"
+    )
+    self.assertRegex(text, macos_runs_on_re)
+    # Exact runner pin check must reject suffixed runners such as macos-15-intel.
+    self.assertIsNone(
+        macos_runs_on_re.search(
+            text.replace("runs-on: macos-15", "runs-on: macos-15-intel")
+        )
+    )
 
     script = self._extract_schema_check_script(text)
 
