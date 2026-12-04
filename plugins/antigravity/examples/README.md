@@ -113,7 +113,9 @@ Writers receive **only**:
 
 - `bigquery.datasets.get` on the parent `${DATASET}` dataset (**required** for
   `tabledata.insertAll` streaming and `bqaa_agy.py doctor --live`; metadata-only,
-  never grants `bigquery.tables.getData`), and
+  never grants `bigquery.tables.getData`, and `doctor --live` passes
+  `datasetView=METADATA` so `bigquery.datasets.getIamPolicy` is not required
+  even when fine-grained dataset ACLs are enabled), and
 - `bigquery.tables.get` + `bigquery.tables.updateData` on the pre-created
   `${TABLE}` table — never `bigquery.tables.getData` or
   `bigquery.tables.create`, so individual developers cannot read other
@@ -147,22 +149,43 @@ PY
 )"
 bq --project_id="${PROJECT}" query --use_legacy_sql=false <<<"${ddl_sql}"
 
-# 2. Define a table-scoped write-only custom role (no bigquery.tables.getData
-#    and no bigquery.tables.create) and a dataset-metadata custom role
-#    (bigquery.datasets.get, required for insertAll and doctor --live).
-gcloud iam roles create bqaaEventWriter \
-  --project="${PROJECT}" \
-  --title="BQAA Event Write-Only" \
-  --description="Append rows to agent_events without read or table-create permissions." \
-  --permissions="bigquery.tables.get,bigquery.tables.updateData" \
-  --stage=GA
+# 2. Define (or update on upgrade) a table-scoped write-only custom role (no
+#    bigquery.tables.getData and no bigquery.tables.create) and a
+#    dataset-metadata custom role (bigquery.datasets.get, required for
+#    insertAll and doctor --live).
+if gcloud iam roles describe bqaaEventWriter --project="${PROJECT}" >/dev/null 2>&1; then
+  gcloud iam roles update bqaaEventWriter \
+    --project="${PROJECT}" \
+    --title="BQAA Event Write-Only" \
+    --description="Append rows to agent_events without read or table-create permissions." \
+    --permissions="bigquery.tables.get,bigquery.tables.updateData" \
+    --stage=GA \
+    --quiet
+else
+  gcloud iam roles create bqaaEventWriter \
+    --project="${PROJECT}" \
+    --title="BQAA Event Write-Only" \
+    --description="Append rows to agent_events without read or table-create permissions." \
+    --permissions="bigquery.tables.get,bigquery.tables.updateData" \
+    --stage=GA
+fi
 
-gcloud iam roles create bqaaDatasetMetadata \
-  --project="${PROJECT}" \
-  --title="BQAA Dataset Metadata" \
-  --description="Read dataset metadata only (required for tabledata.insertAll and doctor --live)." \
-  --permissions="bigquery.datasets.get" \
-  --stage=GA
+if gcloud iam roles describe bqaaDatasetMetadata --project="${PROJECT}" >/dev/null 2>&1; then
+  gcloud iam roles update bqaaDatasetMetadata \
+    --project="${PROJECT}" \
+    --title="BQAA Dataset Metadata" \
+    --description="Read dataset metadata only (required for tabledata.insertAll and doctor --live)." \
+    --permissions="bigquery.datasets.get" \
+    --stage=GA \
+    --quiet
+else
+  gcloud iam roles create bqaaDatasetMetadata \
+    --project="${PROJECT}" \
+    --title="BQAA Dataset Metadata" \
+    --description="Read dataset metadata only (required for tabledata.insertAll and doctor --live)." \
+    --permissions="bigquery.datasets.get" \
+    --stage=GA
+fi
 
 # 3. Bind the table write-only role directly on the pre-created table.
 bq add-iam-policy-binding \
@@ -349,7 +372,9 @@ gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
 
 Then also grant `projects/${PROJECT}/roles/bqaaDatasetMetadata`
 (`bigquery.datasets.get`, required for `tabledata.insertAll` and
-`bqaa_agy.py doctor --live` without granting `bigquery.tables.getData`) to
+`bqaa_agy.py doctor --live`—which requests `datasetView=METADATA` so
+`bigquery.datasets.getIamPolicy` is not needed under fine-grained dataset
+ACLs—without granting `bigquery.tables.getData`) to
 `serviceAccount:${SA_EMAIL}` on the parent `${DATASET}` dataset via BigQuery
 Studio (**Dataset -> Sharing -> Permissions**), Infrastructure as Code
 (`google_bigquery_dataset_access` alongside any Recipe C Authorized Views, never

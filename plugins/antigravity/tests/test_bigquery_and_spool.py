@@ -133,6 +133,8 @@ class MockBigQueryServer:
         self._lock = threading.Lock()
         self._insert_responses: list[tuple[int, str]] = []
         self._create_responses: list[tuple[int, str]] = []
+        self._get_responses: list[tuple[int, str]] = []
+        self._require_dataset_metadata_view = False
         self._server = http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), self._make_handler()
         )
@@ -154,6 +156,15 @@ class MockBigQueryServer:
         with self._lock:
             self._create_responses.append((status, text))
 
+    def queue_get(self, status: int, body: Any) -> None:
+        text = body if isinstance(body, str) else json.dumps(body)
+        with self._lock:
+            self._get_responses.append((status, text))
+
+    def require_dataset_metadata_view(self, enabled: bool = True) -> None:
+        with self._lock:
+            self._require_dataset_metadata_view = enabled
+
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
@@ -165,6 +176,45 @@ class MockBigQueryServer:
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
+
+            def do_GET(self) -> None:  # noqa: N802
+                with parent._lock:
+                    parent.requests.append({
+                        "method": "GET",
+                        "path": self.path,
+                        "auth": self.headers.get("Authorization"),
+                        "body": None,
+                        "raw": "",
+                    })
+                    if (
+                        parent._require_dataset_metadata_view
+                        and "/datasets/" in self.path
+                        and "/tables/" not in self.path
+                        and "datasetView=METADATA" not in self.path
+                    ):
+                        status, text = (
+                            403,
+                            json.dumps({
+                                "error": {
+                                    "code": 403,
+                                    "status": "PERMISSION_DENIED",
+                                    "message": "bigquery.datasets.getIamPolicy required without datasetView=METADATA",
+                                }
+                            }),
+                        )
+                    elif parent._get_responses:
+                        status, text = parent._get_responses.pop(0)
+                    else:
+                        status, text = (200, "{}")
+                encoded = text.encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                try:
+                    self.wfile.write(encoded)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length") or "0")
@@ -251,6 +301,74 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertTrue(body["ignoreUnknownValues"])
         self.assertEqual(body["rows"][0]["insertId"], "evt-happy-1")
         self.assertEqual(list(body["rows"][0]["json"].keys()), EXPECTED_17_COLUMNS)
+
+    def test_check_access_uses_metadata_dataset_view(self) -> None:
+        self.assertEqual(
+            bigquery_rest.dataset_url("p", "d", api_base="https://example.invalid/bigquery/v2"),
+            "https://example.invalid/bigquery/v2/projects/p/datasets/d",
+        )
+        self.assertEqual(
+            bigquery_rest.dataset_url(
+                "p",
+                "d",
+                api_base="https://example.invalid/bigquery/v2",
+                dataset_view="METADATA",
+            ),
+            "https://example.invalid/bigquery/v2/projects/p/datasets/d?datasetView=METADATA",
+        )
+
+        # Simulate a fine-grained ACL dataset that rejects GET without datasetView=METADATA.
+        self.server.require_dataset_metadata_view(True)
+        self.server.queue_get(200, {"kind": "bigquery#dataset"})
+        self.server.queue_get(200, {"kind": "bigquery#table"})
+
+        res = self.client.check_access("test-gcp-proj", "agent_analytics", "agent_events")
+        self.assertEqual(
+            res,
+            {
+                "token_ok": True,
+                "dataset_exists": True,
+                "table_exists": True,
+                "error": None,
+            },
+        )
+        self.assertEqual(len(self.server.requests), 2)
+        ds_req, tbl_req = self.server.requests
+        self.assertEqual(ds_req["method"], "GET")
+        self.assertEqual(ds_req["auth"], "Bearer tok-initial")
+        self.assertTrue(
+            ds_req["path"].endswith(
+                "/projects/test-gcp-proj/datasets/agent_analytics?datasetView=METADATA"
+            ),
+            f"Unexpected dataset GET path: {ds_req['path']!r}",
+        )
+        self.assertEqual(tbl_req["method"], "GET")
+        self.assertTrue(
+            tbl_req["path"].endswith(
+                "/projects/test-gcp-proj/datasets/agent_analytics/tables/agent_events"
+            ),
+            f"Unexpected table GET path: {tbl_req['path']!r}",
+        )
+
+        # Missing table (404) still reports dataset_exists=True, table_exists=False, error=None.
+        self.server.requests.clear()
+        self.server.queue_get(200, {"kind": "bigquery#dataset"})
+        self.server.queue_get(
+            404,
+            {"error": {"code": 404, "message": "Not found: Table test-gcp-proj:agent_analytics.agent_events"}},
+        )
+        res_missing_tbl = self.client.check_access(
+            "test-gcp-proj", "agent_analytics", "agent_events"
+        )
+        self.assertEqual(
+            res_missing_tbl,
+            {
+                "token_ok": True,
+                "dataset_exists": True,
+                "table_exists": False,
+                "error": None,
+            },
+        )
 
     def test_404_table_missing_auto_creates_17_col_table_and_retries(self) -> None:
         self.server.queue_insert(

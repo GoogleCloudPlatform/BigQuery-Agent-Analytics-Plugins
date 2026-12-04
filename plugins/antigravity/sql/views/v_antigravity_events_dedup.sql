@@ -34,12 +34,18 @@
 --   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` rows
 --      (`attributes.source = 'hook'`, `attributes.step_type IS NULL`, and no
 --      `usage_metadata`), pair them causally (`h.timestamp >= t.timestamp`) and
---      1-to-1 via mutual ordinal rank (`h_cand_rn = t_cand_rn`, preferring
---      smallest `time_diff_us` ahead of execution/model affinity) within
---      `(session_id, invocation_id)` against an authoritative transcript
---      `LLM_RESPONSE` or `LLM_ERROR` row ONLY when both share an explicit
---      per-call correlation ID (`call_index`/`_call_index` or
---      `step_index`/`_step_index`) and compatible model and execution_id.
+--      1-to-1 in two passes within `(session_id, invocation_id)` against an
+--      authoritative transcript `LLM_RESPONSE` or `LLM_ERROR` row ONLY when
+--      both share an explicit per-call correlation ID
+--      (`call_index`/`_call_index` or `step_index`/`_step_index`) and
+--      compatible model and execution_id: Pass 1 locks mutual-best degree-1
+--      leaves and exact-affinity pairs (`h_deg = 1 OR t_deg = 1 OR step_rank = 0
+--      OR exec_rank = 0 OR model_rank = 0`, ordered by leaf priority first, then
+--      `step_rank ASC, exec_rank ASC, model_rank ASC, time_diff_us ASC`), and
+--      Pass 2 recomputes residual degrees on remaining unmatched hooks and
+--      transcripts and pairs them by mutual ordinal rank (`h_cand_rn = t_cand_rn`,
+--      ordered by residual leaf priority first, then `time_diff_us ASC,
+--      step_rank ASC, exec_rank ASC, model_rank ASC`).
 --      Without a shared per-call correlation ID, ambiguous hook fallback rows
 --      are kept rather than collapsed on equal reply text or byte counts so
 --      continuation calls with identical replies stay visible.
@@ -119,7 +125,11 @@ normalized_usage_cte AS (
     raw_candidates_token_count,
     raw_total_token_count,
     CASE
-      WHEN raw_uncached_input_token_count IS NOT NULL THEN raw_prompt_token_count
+      WHEN raw_uncached_input_token_count IS NOT NULL THEN
+        COALESCE(
+          raw_prompt_token_count,
+          raw_uncached_input_token_count + COALESCE(raw_cached_content_token_count, 0)
+        )
       WHEN raw_prompt_token_count IS NOT NULL OR raw_cached_content_token_count IS NOT NULL THEN
         COALESCE(raw_prompt_token_count, 0) + COALESCE(raw_cached_content_token_count, 0)
       ELSE NULL
@@ -132,7 +142,10 @@ normalized_usage_cte AS (
       WHEN raw_uncached_input_token_count IS NOT NULL THEN
         COALESCE(
           raw_total_token_count,
-          COALESCE(raw_prompt_token_count, 0)
+          COALESCE(
+            raw_prompt_token_count,
+            raw_uncached_input_token_count + COALESCE(raw_cached_content_token_count, 0)
+          )
             + COALESCE(raw_cache_creation_input_token_count, 0)
             + COALESCE(raw_candidates_token_count, 0)
         )
@@ -177,7 +190,7 @@ event_id_deduped_cte AS (
     _norm_uncached_input_token_count,
     _norm_total_token_count
   FROM normalized_usage_cte
-  QUALIFY event_id IS NULL
+  QUALIFY NULLIF(event_id, '') IS NULL
     OR ROW_NUMBER() OVER (
          PARTITION BY event_id
          ORDER BY
@@ -320,31 +333,22 @@ indexed_events_cte AS (
     ) AS _step_index
   FROM tool_deduped_cte
 ),
-hook_fallback_ranked_edges_cte AS (
+hook_fallback_edges_cte AS (
   SELECT
     h.session_id,
     h.invocation_id,
     h._row_seq AS hook_row_seq,
     t._row_seq AS transcript_row_seq,
+    IF(h._step_index IS NOT NULL AND t._step_index IS NOT NULL AND h._step_index = t._step_index, 0, 1) AS step_rank,
     IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) AS exec_rank,
     IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) AS model_rank,
     COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) AS time_diff_us,
-    ROW_NUMBER() OVER (
+    COUNT(*) OVER (
       PARTITION BY h.session_id, h.invocation_id, h._row_seq
-      ORDER BY
-        COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) ASC,
-        IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) ASC,
-        IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) ASC,
-        t._row_seq ASC
-    ) AS h_cand_rn,
-    ROW_NUMBER() OVER (
+    ) AS h_deg,
+    COUNT(*) OVER (
       PARTITION BY t.session_id, t.invocation_id, t._row_seq
-      ORDER BY
-        COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) ASC,
-        IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) ASC,
-        IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) ASC,
-        h._row_seq ASC
-    ) AS t_cand_rn
+    ) AS t_deg
   FROM indexed_events_cte AS h
   JOIN indexed_events_cte AS t
     ON h._is_hook_fallback
@@ -367,27 +371,144 @@ hook_fallback_ranked_edges_cte AS (
       OR (h._step_index IS NOT NULL AND t._step_index IS NOT NULL AND h._step_index = t._step_index)
     )
 ),
-hook_fallback_pair_candidates_cte AS (
+hook_fallback_pass1_ranked_cte AS (
   SELECT
     session_id,
     invocation_id,
     hook_row_seq,
     transcript_row_seq,
+    ROW_NUMBER() OVER (
+      PARTITION BY session_id, invocation_id, hook_row_seq
+      ORDER BY
+        IF(h_deg = 1 OR t_deg = 1, 0, 1) ASC,
+        step_rank ASC,
+        exec_rank ASC,
+        model_rank ASC,
+        time_diff_us ASC,
+        transcript_row_seq ASC
+    ) AS p1_h_rn,
+    ROW_NUMBER() OVER (
+      PARTITION BY session_id, invocation_id, transcript_row_seq
+      ORDER BY
+        IF(h_deg = 1 OR t_deg = 1, 0, 1) ASC,
+        step_rank ASC,
+        exec_rank ASC,
+        model_rank ASC,
+        time_diff_us ASC,
+        hook_row_seq ASC
+    ) AS p1_t_rn
+  FROM hook_fallback_edges_cte
+  WHERE h_deg = 1 OR t_deg = 1 OR step_rank = 0 OR exec_rank = 0 OR model_rank = 0
+),
+hook_fallback_pass1_matched_cte AS (
+  SELECT
+    session_id,
+    invocation_id,
+    hook_row_seq,
+    transcript_row_seq
+  FROM hook_fallback_pass1_ranked_cte
+  WHERE p1_h_rn = 1 AND p1_t_rn = 1
+),
+hook_fallback_pass2_unmatched_cte AS (
+  SELECT
+    e.session_id,
+    e.invocation_id,
+    e.hook_row_seq,
+    e.transcript_row_seq,
+    e.step_rank,
+    e.exec_rank,
+    e.model_rank,
+    e.time_diff_us,
+    COUNT(*) OVER (
+      PARTITION BY e.session_id, e.invocation_id, e.hook_row_seq
+    ) AS p2_h_deg,
+    COUNT(*) OVER (
+      PARTITION BY e.session_id, e.invocation_id, e.transcript_row_seq
+    ) AS p2_t_deg
+  FROM hook_fallback_edges_cte AS e
+  LEFT JOIN hook_fallback_pass1_matched_cte AS mh
+    ON e.session_id = mh.session_id
+    AND e.invocation_id = mh.invocation_id
+    AND e.hook_row_seq = mh.hook_row_seq
+  LEFT JOIN hook_fallback_pass1_matched_cte AS mt
+    ON e.session_id = mt.session_id
+    AND e.invocation_id = mt.invocation_id
+    AND e.transcript_row_seq = mt.transcript_row_seq
+  WHERE mh.hook_row_seq IS NULL
+    AND mt.transcript_row_seq IS NULL
+),
+hook_fallback_pass2_ranked_cte AS (
+  SELECT
+    e.session_id,
+    e.invocation_id,
+    e.hook_row_seq,
+    e.transcript_row_seq,
+    e.step_rank,
+    e.exec_rank,
+    e.model_rank,
+    e.time_diff_us,
+    ROW_NUMBER() OVER (
+      PARTITION BY e.session_id, e.invocation_id, e.hook_row_seq
+      ORDER BY
+        IF(e.p2_h_deg = 1 OR e.p2_t_deg = 1, 0, 1) ASC,
+        e.time_diff_us ASC,
+        e.step_rank ASC,
+        e.exec_rank ASC,
+        e.model_rank ASC,
+        e.transcript_row_seq ASC
+    ) AS h_cand_rn,
+    ROW_NUMBER() OVER (
+      PARTITION BY e.session_id, e.invocation_id, e.transcript_row_seq
+      ORDER BY
+        IF(e.p2_h_deg = 1 OR e.p2_t_deg = 1, 0, 1) ASC,
+        e.time_diff_us ASC,
+        e.step_rank ASC,
+        e.exec_rank ASC,
+        e.model_rank ASC,
+        e.hook_row_seq ASC
+    ) AS t_cand_rn
+  FROM hook_fallback_pass2_unmatched_cte AS e
+),
+hook_fallback_pass2_candidates_cte AS (
+  SELECT
+    session_id,
+    invocation_id,
+    hook_row_seq,
+    transcript_row_seq,
+    step_rank,
     exec_rank,
     model_rank,
     time_diff_us,
     h_cand_rn,
     t_cand_rn
-  FROM hook_fallback_ranked_edges_cte
+  FROM hook_fallback_pass2_ranked_cte
   WHERE h_cand_rn = t_cand_rn
   QUALIFY ROW_NUMBER() OVER (
     PARTITION BY session_id, invocation_id, hook_row_seq
     ORDER BY
       h_cand_rn ASC,
       time_diff_us ASC,
+      step_rank ASC,
       exec_rank ASC,
       model_rank ASC,
       transcript_row_seq ASC
+  ) = 1
+),
+hook_fallback_pass2_matched_cte AS (
+  SELECT
+    session_id,
+    invocation_id,
+    hook_row_seq
+  FROM hook_fallback_pass2_candidates_cte
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY session_id, invocation_id, transcript_row_seq
+    ORDER BY
+      t_cand_rn ASC,
+      time_diff_us ASC,
+      step_rank ASC,
+      exec_rank ASC,
+      model_rank ASC,
+      hook_row_seq ASC
   ) = 1
 ),
 matched_hook_fallbacks_cte AS (
@@ -395,16 +516,13 @@ matched_hook_fallbacks_cte AS (
     session_id,
     invocation_id,
     hook_row_seq
-  FROM hook_fallback_pair_candidates_cte
-  QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY session_id, invocation_id, transcript_row_seq
-    ORDER BY
-      t_cand_rn ASC,
-      time_diff_us ASC,
-      exec_rank ASC,
-      model_rank ASC,
-      hook_row_seq ASC
-  ) = 1
+  FROM hook_fallback_pass1_matched_cte
+  UNION ALL
+  SELECT
+    session_id,
+    invocation_id,
+    hook_row_seq
+  FROM hook_fallback_pass2_matched_cte
 ),
 canonical_events_cte AS (
   SELECT

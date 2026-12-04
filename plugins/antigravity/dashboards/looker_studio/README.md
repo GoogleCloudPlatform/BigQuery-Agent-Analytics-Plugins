@@ -219,7 +219,7 @@ Therefore:
     `bigquery.datasets.setIamPolicy`. Alternatively grant
     `roles/bigquery.dataOwner` on `${RAW_DATASET}` + `roles/bigquery.dataEditor`
     on `${DATASET}`, or have the `${RAW_DATASET}` owner run registration and
-    upgrades; see [`examples/README.md`](../../examples/README.md) Recipe C).
+    upgrades; see [`examples/README.md`](../../examples/README.md) Recipe C.
 
 ### Verify Model Pricing Coverage Before Sharing
 

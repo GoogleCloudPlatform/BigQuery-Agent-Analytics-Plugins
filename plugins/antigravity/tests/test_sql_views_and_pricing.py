@@ -672,6 +672,7 @@ def _eval_views_in_sqlite(
     dedup_sql: str | None = None,
     by_model_sql: str | None = None,
     tool_health_sql: str | None = None,
+    q3_sql: str | None = None,
 ) -> dict[str, list[dict[str, object]]]:
   """Evaluates the checked-in dedup + model/user/tool rollup views on real rows."""
   conn = _open_sqlite_with_agent_events(rows)
@@ -716,7 +717,11 @@ def _eval_views_in_sqlite(
             "SELECT * FROM v_antigravity_tool_health ORDER BY tool_name ASC"
         ).fetchall()
     ]
-    q3_raw = _split_sql_statements(_VALUE_QUERIES_SQL.read_text(encoding="utf-8"))[2]
+    q3_raw = (
+        q3_sql
+        if q3_sql is not None
+        else _split_sql_statements(_VALUE_QUERIES_SQL.read_text(encoding="utf-8"))[2]
+    )
     q3_clean = _strip_sql_comments_preserving_strings(q3_raw)
     q3_clean = q3_clean.replace("DATE(@start)", "'2026-12-01'").replace("DATE(@end)", "'2026-12-10'")
     q3_query = _transpile_bq_query_to_sqlite(q3_clean)
@@ -830,6 +835,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     # presence, user_id attribution, and serialized attributes length so
     # partial re-imports never drop cached tokens or beat metered rows.
     step1_sql = _extract_cte_body(text, "event_id_deduped_cte")
+    self.assertIn("QUALIFY NULLIF(event_id, '') IS NULL", step1_sql)
     self.assertRegex(
         step1_sql,
         r"ROW_NUMBER\(\)\s+OVER\s*\(\s*PARTITION BY event_id\s+ORDER BY\s+timestamp ASC",
@@ -916,14 +922,23 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     self.assertRegex(step2_sql, r"\bevent_id\s+ASC\b")
 
     # Step 3: PostInvocation hook-only fallback LLM_RESPONSE 1-to-1 causal
-    # correlation inside indexed_events_cte + hook_fallback_ranked_edges_cte +
-    # hook_fallback_pair_candidates_cte + matched_hook_fallbacks_cte +
+    # two-pass correlation inside indexed_events_cte + hook_fallback_edges_cte +
+    # hook_fallback_pass1_ranked_cte + hook_fallback_pass1_matched_cte +
+    # hook_fallback_pass2_ranked_cte + hook_fallback_pass2_candidates_cte +
+    # hook_fallback_pass2_matched_cte + matched_hook_fallbacks_cte +
     # canonical_events_cte: suppressed ONLY via explicit shared per-call ID
-    # (_call_index or _step_index), partitioned by (session_id, invocation_id),
-    # and ordered by time_diff_us ASC ahead of exec_rank/model_rank.
+    # (_call_index or _step_index), partitioned by (session_id, invocation_id).
+    # Pass 1 locks mutual-best exact affinity (step_rank/exec_rank/model_rank
+    # ahead of time_diff_us); Pass 2 pairs remaining unmatched rows by mutual
+    # ordinal rank (time_diff_us ahead of step_rank/exec_rank/model_rank).
     indexed_sql = _extract_cte_body(text, "indexed_events_cte")
-    edges_sql = _extract_cte_body(text, "hook_fallback_ranked_edges_cte")
-    pair_sql = _extract_cte_body(text, "hook_fallback_pair_candidates_cte")
+    edges_sql = _extract_cte_body(text, "hook_fallback_edges_cte")
+    p1_ranked_sql = _extract_cte_body(text, "hook_fallback_pass1_ranked_cte")
+    p1_matched_sql = _extract_cte_body(text, "hook_fallback_pass1_matched_cte")
+    p2_unmatched_sql = _extract_cte_body(text, "hook_fallback_pass2_unmatched_cte")
+    p2_ranked_sql = _extract_cte_body(text, "hook_fallback_pass2_ranked_cte")
+    p2_cand_sql = _extract_cte_body(text, "hook_fallback_pass2_candidates_cte")
+    p2_matched_sql = _extract_cte_body(text, "hook_fallback_pass2_matched_cte")
     matched_sql = _extract_cte_body(text, "matched_hook_fallbacks_cte")
     step3_sql = _extract_cte_body(text, "canonical_events_cte")
     self.assertRegex(
@@ -954,6 +969,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
       )
     self.assertIn("NULLIF(h.session_id, '') IS NOT NULL", edges_sql)
     self.assertIn("NULLIF(h.invocation_id, '') IS NOT NULL", edges_sql)
+    self.assertIn("h.session_id = t.session_id", edges_sql)
     self.assertIn("h.invocation_id = t.invocation_id", edges_sql)
     self.assertIn("TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND) >= 0", edges_sql)
     self.assertIn("h._execution_id = t._execution_id", edges_sql)
@@ -961,23 +977,50 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     self.assertIn("h._step_index = t._step_index", edges_sql)
     self.assertNotIn("_content_text", edges_sql)
     self.assertNotIn("_content_bytes", edges_sql)
+    self.assertIn("AS step_rank", edges_sql)
     self.assertIn("AS exec_rank", edges_sql)
     self.assertIn("AS model_rank", edges_sql)
-    self.assertIn("PARTITION BY h.session_id, h.invocation_id, h._row_seq", edges_sql)
-    self.assertIn("PARTITION BY t.session_id, t.invocation_id, t._row_seq", edges_sql)
+    self.assertIn("AS h_deg", edges_sql)
+    self.assertIn("AS t_deg", edges_sql)
+    self.assertIn(
+        "WHERE h_deg = 1 OR t_deg = 1 OR step_rank = 0 OR exec_rank = 0 OR model_rank = 0",
+        p1_ranked_sql,
+    )
+    for rn_alias in ("p1_h_rn", "p1_t_rn"):
+      win_order = p1_ranked_sql.split(f") AS {rn_alias}", 1)[0].rsplit("ORDER BY", 1)[1]
+      lf_pos = win_order.find("IF(h_deg = 1 OR t_deg = 1, 0, 1) ASC")
+      st_pos = win_order.find("step_rank ASC")
+      ex_pos = win_order.find("exec_rank ASC")
+      md_pos = win_order.find("model_rank ASC")
+      td_pos = win_order.find("time_diff_us ASC")
+      self.assertGreaterEqual(lf_pos, 0)
+      self.assertLess(lf_pos, st_pos)
+      self.assertLess(st_pos, ex_pos)
+      self.assertLess(ex_pos, md_pos)
+      self.assertLess(md_pos, td_pos)
+    self.assertIn("WHERE p1_h_rn = 1 AND p1_t_rn = 1", p1_matched_sql)
+    self.assertIn("AS p2_h_deg", p2_unmatched_sql)
+    self.assertIn("AS p2_t_deg", p2_unmatched_sql)
+    self.assertIn("PARTITION BY e.session_id, e.invocation_id, e.hook_row_seq", p2_ranked_sql)
+    self.assertIn("PARTITION BY e.session_id, e.invocation_id, e.transcript_row_seq", p2_ranked_sql)
     for rn_alias in ("h_cand_rn", "t_cand_rn"):
-      win_order = edges_sql.split(f") AS {rn_alias}", 1)[0].rsplit("ORDER BY", 1)[1]
-      td_pos = win_order.find("TIMESTAMP_DIFF(")
-      ex_pos = win_order.find("h._execution_id")
-      md_pos = win_order.find("h._model")
-      self.assertGreaterEqual(td_pos, 0)
-      self.assertLess(td_pos, ex_pos)
-      self.assertLess(td_pos, md_pos)
-    self.assertIn("AS h_cand_rn", edges_sql)
-    self.assertIn("AS t_cand_rn", edges_sql)
-    self.assertIn("WHERE h_cand_rn = t_cand_rn", pair_sql)
-    self.assertIn("PARTITION BY session_id, invocation_id, hook_row_seq", pair_sql)
-    self.assertIn("PARTITION BY session_id, invocation_id, transcript_row_seq", matched_sql)
+      win_order = p2_ranked_sql.split(f") AS {rn_alias}", 1)[0].rsplit("ORDER BY", 1)[1]
+      lf_pos = win_order.find("IF(e.p2_h_deg = 1 OR e.p2_t_deg = 1, 0, 1) ASC")
+      td_pos = win_order.find("e.time_diff_us ASC")
+      st_pos = win_order.find("e.step_rank ASC")
+      ex_pos = win_order.find("e.exec_rank ASC")
+      md_pos = win_order.find("e.model_rank ASC")
+      self.assertGreaterEqual(lf_pos, 0)
+      self.assertLess(lf_pos, td_pos)
+      self.assertLess(td_pos, st_pos)
+      self.assertLess(st_pos, ex_pos)
+      self.assertLess(ex_pos, md_pos)
+    self.assertIn("WHERE h_cand_rn = t_cand_rn", p2_cand_sql)
+    self.assertIn("PARTITION BY session_id, invocation_id, hook_row_seq", p2_cand_sql)
+    self.assertIn("PARTITION BY session_id, invocation_id, transcript_row_seq", p2_matched_sql)
+    self.assertIn("FROM hook_fallback_pass1_matched_cte", matched_sql)
+    self.assertIn("UNION ALL", matched_sql)
+    self.assertIn("FROM hook_fallback_pass2_matched_cte", matched_sql)
     self.assertIn("LEFT JOIN matched_hook_fallbacks_cte AS m", step3_sql)
     self.assertIn("ON e.session_id = m.session_id", step3_sql)
     self.assertIn("AND e.invocation_id = m.invocation_id", step3_sql)
@@ -1039,7 +1082,8 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     )
     self.assertRegex(
         code,
-        r"WHEN\s+raw_uncached_input_token_count\s+IS\s+NOT\s+NULL\s+THEN\s+raw_prompt_token_count\s+"
+        r"WHEN\s+raw_uncached_input_token_count\s+IS\s+NOT\s+NULL\s+THEN\s+"
+        r"COALESCE\(\s*raw_prompt_token_count,\s*raw_uncached_input_token_count\s*\+\s*COALESCE\(raw_cached_content_token_count,\s*0\)\s*\)\s+"
         r"WHEN\s+raw_prompt_token_count\s+IS\s+NOT\s+NULL\s+OR\s+raw_cached_content_token_count\s+IS\s+NOT\s+NULL\s+THEN\s+"
         r"COALESCE\(raw_prompt_token_count,\s*0\)\s*\+\s*COALESCE\(raw_cached_content_token_count,\s*0\)",
     )
@@ -2097,8 +2141,44 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     )
     self.assertRegex(
         recipe_a_bash,
+        r"if\s+gcloud\s+iam\s+roles\s+describe\s+bqaaEventWriter\s+--project=\"\$\{PROJECT\}\"",
+        "Recipe A must check whether bqaaEventWriter already exists before creating under set -e",
+    )
+    self.assertRegex(
+        recipe_a_bash,
+        r"gcloud\s+iam\s+roles\s+update\s+bqaaEventWriter[\s\S]*?--permissions=\"bigquery\.tables\.get,bigquery\.tables\.updateData\"[\s\S]*?--quiet",
+        "Recipe A must update bqaaEventWriter cleanly on upgrade",
+    )
+    self.assertRegex(
+        recipe_a_bash,
+        r"if\s+gcloud\s+iam\s+roles\s+describe\s+bqaaDatasetMetadata\s+--project=\"\$\{PROJECT\}\"",
+        "Recipe A must check whether bqaaDatasetMetadata already exists before creating under set -e",
+    )
+    self.assertRegex(
+        recipe_a_bash,
+        r"gcloud\s+iam\s+roles\s+update\s+bqaaDatasetMetadata[\s\S]*?--permissions=\"bigquery\.datasets\.get\"[\s\S]*?--quiet",
+        "Recipe A must update bqaaDatasetMetadata cleanly on upgrade",
+    )
+    self.assertRegex(
+        recipe_a_bash,
         r"gcloud\s+iam\s+roles\s+create\s+bqaaDatasetMetadata[\s\S]*?--permissions=\"bigquery\.datasets\.get\"",
         "Recipe A bash fence must define custom role granting bigquery.datasets.get",
+    )
+    self.assertIn("datasetView=METADATA", recipe_a)
+    self.assertIn("datasetView=METADATA", recipe_d)
+    plugin_readme = (_PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+    self.assertIn("bigquery.datasets.get", plugin_readme)
+    self.assertIn("datasetView=METADATA", plugin_readme)
+    looker_readme = (_PLUGIN_ROOT / "dashboards" / "looker_studio" / "README.md").read_text(
+        encoding="utf-8"
+    )
+    self.assertNotIn(
+        "; see [`examples/README.md`](../../examples/README.md) Recipe C).",
+        looker_readme,
+    )
+    self.assertIn(
+        "; see [`examples/README.md`](../../examples/README.md) Recipe C.",
+        looker_readme,
     )
     recipe_b_bash = "\n".join(re.findall(r"```bash\n([\s\S]*?)```", recipe_b))
     self.assertRegex(
@@ -2896,14 +2976,107 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             ],
             ["t1", "h2"],
         ),
+        "Counterexample_B": (
+            [
+                _mk_t("t1", "2026-12-03T10:00:00.0Z", 1, exec_id="exec-A", call_index=1, model=None),
+                _mk_t("t2", "2026-12-03T10:00:01.0Z", 2, exec_id="exec-B", call_index=1, model=None),
+                _mk_h("h2", "2026-12-03T10:00:02.0Z", exec_id=None, call_index=1, model=None),
+                _mk_h("h1", "2026-12-03T10:00:03.0Z", exec_id="exec-A", call_index=1, model=None),
+            ],
+            ["t1", "t2"],
+        ),
+        "Counterexample_B_same_model": (
+            [
+                _mk_t("t2", "2026-12-03T10:00:00.0Z", 2, exec_id="exec-B", call_index=1, model="gemini-2.5-pro"),
+                _mk_t("t1", "2026-12-03T10:00:01.0Z", 1, exec_id="exec-A", call_index=1, model="gemini-2.5-pro"),
+                _mk_h("h2", "2026-12-03T10:00:02.0Z", exec_id=None, call_index=1, model="gemini-2.5-pro"),
+                _mk_h("h1", "2026-12-03T10:00:03.0Z", exec_id="exec-A", call_index=1, model="gemini-2.5-pro"),
+            ],
+            ["t2", "t1"],
+        ),
+        "Counterexample_A": (
+            [
+                _mk_t("t2", "2026-12-03T10:00:00.0Z", 1, exec_id=None, call_index=1, model=None),
+                _mk_t("t1", "2026-12-03T10:00:00.0Z", 2, exec_id="exec-1", call_index=1, model=None),
+                _mk_h("h1", "2026-12-03T10:00:02.0Z", exec_id="exec-1", call_index=1, model=None),
+                _mk_h("h2", "2026-12-03T10:00:02.0Z", exec_id=None, call_index=1, model=None),
+            ],
+            ["t1", "t2"],
+        ),
+        "Asymmetric_3_edge_NULL_exec_path": (
+            [
+                _mk_t("t1", "2026-12-03T10:00:00.0Z", 1, exec_id="exec-1", call_index=1, model=None),
+                _mk_t("t2", "2026-12-03T10:00:01.0Z", 2, exec_id=None, call_index=1, model=None),
+                _mk_h("h1", "2026-12-03T10:00:02.0Z", exec_id="exec-1", call_index=1, model=None),
+                _mk_h("h2", "2026-12-03T10:00:03.0Z", exec_id="exec-2", call_index=1, model=None),
+            ],
+            ["t1", "t2"],
+        ),
+        "Asymmetric_3_edge_NULL_model_path": (
+            [
+                _mk_t("t1", "2026-12-03T10:00:00.0Z", 1, call_index=1, model="gemini-2.5-pro"),
+                _mk_t("t2", "2026-12-03T10:00:01.0Z", 2, call_index=1, model=None),
+                _mk_h("h1", "2026-12-03T10:00:02.0Z", call_index=1, model="gemini-2.5-pro"),
+                _mk_h("h2", "2026-12-03T10:00:03.0Z", call_index=1, model="gemini-2.5-flash"),
+            ],
+            ["t1", "t2"],
+        ),
+        "Mixed_step_index_same_second_null_model": (
+            [
+                _mk_t("t1", "2026-12-03T10:05:01Z", 1, call_index=1, model=None),
+                _mk_t("t2", "2026-12-03T10:05:01Z", 2, call_index=1, model=None),
+                _mk_h("h1", "2026-12-03T10:05:01.2Z", call_index=1, step_index=1, model=None),
+                _mk_h("h2", "2026-12-03T10:05:01.8Z", call_index=1, step_index=None, model=None),
+            ],
+            ["t1", "t2"],
+        ),
+        "Mixed_step_index_same_second_same_model": (
+            [
+                _mk_t("t1", "2026-12-03T10:05:01Z", 1, call_index=1, model="gemini-2.5-pro"),
+                _mk_t("t2", "2026-12-03T10:05:01Z", 2, call_index=1, model="gemini-2.5-pro"),
+                _mk_h("h2", "2026-12-03T10:05:01.2Z", call_index=1, step_index=None, model="gemini-2.5-pro"),
+                _mk_h("h1", "2026-12-03T10:05:01.8Z", call_index=1, step_index=1, model="gemini-2.5-pro"),
+            ],
+            ["t1", "t2"],
+        ),
+        "CE5_model": (
+            [
+                _mk_t("t1", "2026-12-03T10:00:00.0Z", 1, call_index=1, model="gemini-2.5-pro"),
+                _mk_h("h1", "2026-12-03T10:00:01.0Z", call_index=1, model=None),
+                _mk_t("t2", "2026-12-03T10:00:02.0Z", 2, call_index=1, model=None),
+                _mk_h("h2", "2026-12-03T10:00:03.0Z", call_index=1, model="gemini-2.5-pro"),
+            ],
+            ["t1", "t2"],
+        ),
+        "CE1": (
+            [
+                _mk_t("t1", "2026-12-03T10:00:01.0Z", 1, exec_id="exec-1", call_index=1, model="gemini-2.5-pro"),
+                _mk_t("t2", "2026-12-03T10:00:01.1Z", 2, exec_id=None, call_index=1, model="gemini-2.5-pro"),
+                _mk_h("h1", "2026-12-03T10:00:01.2Z", exec_id=None, call_index=1, model="gemini-2.5-pro"),
+                _mk_h("h2", "2026-12-03T10:00:01.8Z", exec_id="exec-2", call_index=1, model="gemini-2.5-pro"),
+            ],
+            ["t1", "t2"],
+        ),
+        "CE3_pass2_residual_deg1": (
+            [
+                _mk_t("t2", "2026-12-03T10:00:00.0Z", 2, exec_id=None, call_index=1, model="gemini-2.5-flash"),
+                _mk_t("t1", "2026-12-03T10:00:01.0Z", 1, exec_id="exec-1", call_index=1, model=None),
+                _mk_h("h1", "2026-12-03T10:00:01.2Z", exec_id="exec-1", call_index=1, model=None),
+                _mk_t("t3", "2026-12-03T10:00:02.0Z", 3, exec_id=None, call_index=1, model=None),
+                _mk_h("h2", "2026-12-03T10:00:02.5Z", exec_id=None, call_index=1, model=None),
+                _mk_h("h3", "2026-12-03T10:00:03.5Z", exec_id=None, call_index=1, model="gemini-2.5-pro"),
+            ],
+            ["t2", "t1", "t3"],
+        ),
     }
     for topo_name, (topo_rows, expected_ids) in topo_cases.items():
       with self.subTest(topology=topo_name):
         got_ids = [r["event_id"] for r in _eval_views_in_sqlite(topo_rows)["dedup"]]
         self.assertEqual(got_ids, expected_ids)
 
-    # 4d. Cross-invocation and empty-invocation_id rows in the same session_id
-    # with identical model/content/call_index MUST NOT pair or collapse.
+    # 4d. Cross-invocation, cross-session (same invocation_id + call_index),
+    # empty-invocation_id, and empty-session_id rows with identical
+    # model/content/call_index MUST NOT pair or collapse.
     cross_inv_rows = [
         schema.make_row(
             event_type="LLM_RESPONSE",
@@ -2955,14 +3128,75 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             content={"content": "Done.", "content_bytes": 5},
             attributes={"source": "hook", "model": "gemini-2.5-pro", "call_index": 1},
         ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-cross-a",
+            invocation_id="shared-inv-1",
+            event_id="evt-cs-t1",
+            timestamp="2026-12-03T10:22:01.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "call_index": 1,
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-cross-b",
+            invocation_id="shared-inv-1",
+            event_id="evt-cs-h2",
+            timestamp="2026-12-03T10:22:05.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={"source": "hook", "model": "gemini-2.5-pro", "call_index": 1},
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="",
+            invocation_id="shared-inv-empty-sess",
+            event_id="evt-es-t1",
+            timestamp="2026-12-03T10:23:01.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "call_index": 1,
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="",
+            invocation_id="shared-inv-empty-sess",
+            event_id="evt-es-h2",
+            timestamp="2026-12-03T10:23:05.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={"source": "hook", "model": "gemini-2.5-pro", "call_index": 1},
+        ),
     ]
     self.assertEqual(
         [r["event_id"] for r in _eval_views_in_sqlite(cross_inv_rows)["dedup"]],
-        ["evt-ci-t1", "evt-ci-h2", "evt-ei-t1", "evt-ei-h2"],
+        [
+            "evt-ci-t1",
+            "evt-ci-h2",
+            "evt-ei-t1",
+            "evt-ei-h2",
+            "evt-cs-t1",
+            "evt-cs-h2",
+            "evt-es-t1",
+            "evt-es-h2",
+        ],
     )
 
     # 4e. v_antigravity_tool_health and Query 3 must preserve NULL on untimed
-    # tool calls (never coalesce NULL latency to 0).
+    # tool calls (never coalesce NULL latency to 0) and weight multi-day
+    # averages by timed_calls rather than total calls (day 1: 100ms + 1 untimed,
+    # day 2: 300ms -> true avg 200ms vs buggy untimed-weighted avg 166.67ms).
     tool_health_rows = [
         schema.make_row(
             event_type="TOOL_COMPLETED",
@@ -2972,7 +3206,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             timestamp="2026-12-03T10:30:01.000000Z",
             content={"tool": "run_command"},
             attributes={"tool_name": "run_command", "step_index": 1, "agy_project": "proj-th"},
-            latency_ms={"total_ms": 200},
+            latency_ms={"total_ms": 100},
         ),
         schema.make_row(
             event_type="TOOL_COMPLETED",
@@ -2986,6 +3220,16 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         ),
         schema.make_row(
             event_type="TOOL_COMPLETED",
+            session_id="sess-th-day2",
+            invocation_id="sess-th-day2:inv-1",
+            event_id="evt-th-2b",
+            timestamp="2026-12-04T10:30:01.000000Z",
+            content={"tool": "run_command"},
+            attributes={"tool_name": "run_command", "step_index": 1, "agy_project": "proj-th"},
+            latency_ms={"total_ms": 300},
+        ),
+        schema.make_row(
+            event_type="TOOL_COMPLETED",
             session_id="sess-th",
             invocation_id="sess-th:inv-1",
             event_id="evt-th-3",
@@ -2996,18 +3240,86 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         ),
     ]
     th_eval = _eval_views_in_sqlite(tool_health_rows)
-    th_by_name = {r["tool_name"]: r for r in th_eval["tool_health"]}
-    self.assertEqual(th_by_name["run_command"]["calls"], 2)
-    self.assertEqual(th_by_name["run_command"]["timed_calls"], 1)
-    self.assertEqual(th_by_name["run_command"]["total_latency_ms"], 200)
-    self.assertEqual(th_by_name["run_command"]["avg_latency_ms"], 200.0)
-    self.assertEqual(th_by_name["untimed_tool"]["calls"], 1)
-    self.assertEqual(th_by_name["untimed_tool"]["timed_calls"], 0)
-    self.assertIsNone(th_by_name["untimed_tool"]["total_latency_ms"])
-    self.assertIsNone(th_by_name["untimed_tool"]["avg_latency_ms"])
+    th_by_day_name = {(r["event_date"], r["tool_name"]): r for r in th_eval["tool_health"]}
+    self.assertEqual(th_by_day_name[("2026-12-03", "run_command")]["calls"], 2)
+    self.assertEqual(th_by_day_name[("2026-12-03", "run_command")]["timed_calls"], 1)
+    self.assertEqual(th_by_day_name[("2026-12-03", "run_command")]["total_latency_ms"], 100)
+    self.assertEqual(th_by_day_name[("2026-12-03", "run_command")]["avg_latency_ms"], 100.0)
+    self.assertEqual(th_by_day_name[("2026-12-04", "run_command")]["calls"], 1)
+    self.assertEqual(th_by_day_name[("2026-12-04", "run_command")]["timed_calls"], 1)
+    self.assertEqual(th_by_day_name[("2026-12-04", "run_command")]["total_latency_ms"], 300)
+    self.assertEqual(th_by_day_name[("2026-12-04", "run_command")]["avg_latency_ms"], 300.0)
+    self.assertEqual(th_by_day_name[("2026-12-03", "untimed_tool")]["calls"], 1)
+    self.assertEqual(th_by_day_name[("2026-12-03", "untimed_tool")]["timed_calls"], 0)
+    self.assertIsNone(th_by_day_name[("2026-12-03", "untimed_tool")]["total_latency_ms"])
+    self.assertIsNone(th_by_day_name[("2026-12-03", "untimed_tool")]["avg_latency_ms"])
     q3_by_name = {r["tool_name"]: r for r in th_eval["query3_tool_health"]}
     self.assertEqual(q3_by_name["run_command"]["weighted_avg_latency_ms"], 200.0)
     self.assertIsNone(q3_by_name["untimed_tool"]["weighted_avg_latency_ms"])
+
+    # 4f. Empty-string event_id rows stay distinct (never collapse in Step 1),
+    # and _norm_total_token_count preserves uncached + cached tokens when
+    # uncached_input_token_count is present while prompt/total are NULL.
+    empty_eid_1 = schema.make_row(
+        event_type="LLM_RESPONSE",
+        session_id="sess-empty-eid",
+        invocation_id="sess-empty-eid:inv-1",
+        event_id="placeholder-1",
+        timestamp="2026-12-03T10:40:01.000000Z",
+        content={"content": "First", "content_bytes": 5},
+        attributes={"source": "MODEL", "model": "gemini-2.5-pro"},
+    )
+    empty_eid_1["event_id"] = ""
+    empty_eid_2 = schema.make_row(
+        event_type="LLM_RESPONSE",
+        session_id="sess-empty-eid",
+        invocation_id="sess-empty-eid:inv-2",
+        event_id="placeholder-2",
+        timestamp="2026-12-03T10:40:02.000000Z",
+        content={"content": "Second", "content_bytes": 6},
+        attributes={"source": "MODEL", "model": "gemini-2.5-pro"},
+    )
+    empty_eid_2["event_id"] = ""
+    edge_step1_rows = [
+        empty_eid_1,
+        empty_eid_2,
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-partial-uncached",
+            invocation_id="sess-partial-uncached:inv-1",
+            event_id="evt-partial-uncached",
+            timestamp="2026-12-03T10:40:03.000000Z",
+            content={"content": "Third", "content_bytes": 5},
+            attributes={
+                "source": "MODEL",
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {
+                    "uncached_input_token_count": 10,
+                    "cached_content_token_count": 1000,
+                    "candidates_token_count": 5,
+                },
+            },
+        ),
+    ]
+    edge_step1_eval = _eval_views_in_sqlite(edge_step1_rows)
+    edge_step1_res = edge_step1_eval["dedup"]
+    self.assertEqual(len(edge_step1_res), 3)
+    self.assertEqual(
+        [r["event_id"] for r in edge_step1_res],
+        ["", "", "evt-partial-uncached"],
+    )
+    self.assertEqual(edge_step1_res[2]["prompt_token_count"], 1010)
+    self.assertEqual(edge_step1_res[2]["total_token_count"], 1015)
+    partial_by_model = _eval_views_in_sqlite([edge_step1_rows[2]])["by_model"]
+    self.assertEqual(len(partial_by_model), 1)
+    self.assertEqual(partial_by_model[0]["prompt_token_count"], 1010)
+    self.assertEqual(partial_by_model[0]["cached_content_token_count"], 1000)
+    self.assertEqual(partial_by_model[0]["total_token_count"], 1015)
+    self.assertLessEqual(
+        partial_by_model[0]["cached_content_token_count"]
+        / partial_by_model[0]["prompt_token_count"],
+        1.0,
+    )
 
     # 5. Step 1 event_id dedup ranking: populated model + higher tokens MUST
     # beat longer serialized attributes (import/partial rows).
@@ -3337,10 +3649,10 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         2,
     )
 
-    # 6b. Bypassing content matching in hook_fallback_ranked_edges_cte drops
+    # 6b. Bypassing correlation matching in hook_fallback_edges_cte drops
     # the real continuation call in the 2-call turn.
     mutant_coarse_hook = re.sub(
-        r"    AND \(h\._call_index IS NULL[\s\S]*?(?=\),\nhook_fallback_pair_candidates_cte)",
+        r"    AND \(h\._call_index IS NULL[\s\S]*?(?=\),\nhook_fallback_pass1_ranked_cte)",
         "",
         dedup_sql,
         count=1,
@@ -3520,6 +3832,157 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         ["t1"],
     )
 
+    # 6g. Dropping h.session_id = t.session_id collapses cross-session pairs
+    # sharing invocation_id + call_index (proves 4d fixture catches regression).
+    mutant_drop_sess = dedup_sql.replace(
+        "    AND h.session_id = t.session_id\n",
+        "",
+        1,
+    )
+    self.assertNotEqual(mutant_drop_sess, dedup_sql)
+    self.assertNotIn(
+        "evt-cs-h2",
+        [
+            r["event_id"]
+            for r in _eval_views_in_sqlite(
+                cross_inv_rows,
+                dedup_sql=mutant_drop_sess,
+            )["dedup"]
+        ],
+    )
+
+    # 6h. Weighting Q3 average latency by calls instead of timed_calls produces
+    # 166.7 ms instead of 200.0 ms on the 2-day fixture (proves 4e catches it).
+    q3_orig = _split_sql_statements(_VALUE_QUERIES_SQL.read_text(encoding="utf-8"))[2]
+    q3_mutant_calls = q3_orig.replace(
+        "    total_latency_ms,\n    timed_calls,\n",
+        "    avg_latency_ms,\n    total_latency_ms,\n    timed_calls,\n",
+        1,
+    ).replace(
+        "SAFE_DIVIDE(SUM(total_latency_ms), SUM(timed_calls))",
+        "SAFE_DIVIDE(SUM(avg_latency_ms * calls), SUM(calls))",
+        1,
+    )
+    self.assertNotEqual(q3_mutant_calls, q3_orig)
+    q3_mut_by_name = {
+        r["tool_name"]: r
+        for r in _eval_views_in_sqlite(tool_health_rows, q3_sql=q3_mutant_calls)[
+            "query3_tool_health"
+        ]
+    }
+    self.assertEqual(q3_mut_by_name["run_command"]["weighted_avg_latency_ms"], 166.7)
+
+    # 6i. Disabling Pass 1 leaks fallback rows on Counterexample_A, dropping
+    # Pass 1 leaf priority leaks on CE5_model & CE1, and dropping Pass 2
+    # residual leaf priority leaks on CE3_pass2_residual_deg1.
+    mutant_no_pass1 = dedup_sql.replace(
+        "  WHERE h_deg = 1 OR t_deg = 1 OR step_rank = 0 OR exec_rank = 0 OR model_rank = 0\n",
+        "  WHERE FALSE\n",
+        1,
+    )
+    self.assertNotEqual(mutant_no_pass1, dedup_sql)
+    ce_a_mut_ids = [
+        r["event_id"]
+        for r in _eval_views_in_sqlite(
+            topo_cases["Counterexample_A"][0],
+            dedup_sql=mutant_no_pass1,
+        )["dedup"]
+    ]
+    self.assertGreater(
+        len(ce_a_mut_ids),
+        2,
+        f"Disabling Pass 1 must leak a fallback row on Counterexample_A, got {ce_a_mut_ids}",
+    )
+
+    mutant_no_p1_deg1 = dedup_sql.replace(
+        "        IF(h_deg = 1 OR t_deg = 1, 0, 1) ASC,\n",
+        "",
+    ).replace(
+        "  WHERE h_deg = 1 OR t_deg = 1 OR step_rank = 0 OR exec_rank = 0 OR model_rank = 0\n",
+        "  WHERE step_rank = 0 OR exec_rank = 0 OR model_rank = 0\n",
+        1,
+    )
+    self.assertNotEqual(mutant_no_p1_deg1, dedup_sql)
+    for ce_name in ("CE5_model", "CE1"):
+      ce_mut_ids = [
+          r["event_id"]
+          for r in _eval_views_in_sqlite(
+              topo_cases[ce_name][0],
+              dedup_sql=mutant_no_p1_deg1,
+          )["dedup"]
+      ]
+      self.assertGreater(
+          len(ce_mut_ids),
+          2,
+          f"Dropping Pass 1 degree-1 priority must leak on {ce_name}, got {ce_mut_ids}",
+      )
+
+    mutant_no_p2_deg1 = dedup_sql.replace(
+        "        IF(e.p2_h_deg = 1 OR e.p2_t_deg = 1, 0, 1) ASC,\n",
+        "",
+    )
+    self.assertNotEqual(mutant_no_p2_deg1, dedup_sql)
+    ce3_mut_ids = [
+        r["event_id"]
+        for r in _eval_views_in_sqlite(
+            topo_cases["CE3_pass2_residual_deg1"][0],
+            dedup_sql=mutant_no_p2_deg1,
+        )["dedup"]
+    ]
+    self.assertEqual(
+        ce3_mut_ids,
+        ["t2", "t1", "t3", "h3"],
+        f"Dropping Pass 2 residual degree-1 priority must leak h3 on CE3, got {ce3_mut_ids}",
+    )
+
+    # 6j. Restoring `QUALIFY event_id IS NULL` collapses distinct empty-string
+    # event_id rows, and dropping the partial-uncached fallback in either
+    # _norm_prompt_token_count or _norm_total_token_count breaks token totals.
+    mutant_empty_eid = dedup_sql.replace(
+        "  QUALIFY NULLIF(event_id, '') IS NULL\n",
+        "  QUALIFY event_id IS NULL\n",
+        1,
+    )
+    self.assertNotEqual(mutant_empty_eid, dedup_sql)
+    self.assertEqual(
+        len(_eval_views_in_sqlite(edge_step1_rows, dedup_sql=mutant_empty_eid)["dedup"]),
+        2,
+    )
+    mutant_drop_prompt_fallback = dedup_sql.replace(
+        "      WHEN raw_uncached_input_token_count IS NOT NULL THEN\n"
+        "        COALESCE(\n"
+        "          raw_prompt_token_count,\n"
+        "          raw_uncached_input_token_count + COALESCE(raw_cached_content_token_count, 0)\n"
+        "        )\n",
+        "      WHEN raw_uncached_input_token_count IS NOT NULL THEN raw_prompt_token_count\n",
+        1,
+    )
+    self.assertNotEqual(mutant_drop_prompt_fallback, dedup_sql)
+    prompt_mut_eval = _eval_views_in_sqlite(
+        [edge_step1_rows[2]], dedup_sql=mutant_drop_prompt_fallback
+    )
+    self.assertIsNone(prompt_mut_eval["dedup"][0]["prompt_token_count"])
+    self.assertEqual(prompt_mut_eval["by_model"][0]["prompt_token_count"], 0)
+    self.assertEqual(prompt_mut_eval["by_model"][0]["cached_content_token_count"], 1000)
+
+    mutant_drop_cached_in_norm = dedup_sql.replace(
+        "          COALESCE(\n"
+        "            raw_prompt_token_count,\n"
+        "            raw_uncached_input_token_count + COALESCE(raw_cached_content_token_count, 0)\n"
+        "          )\n"
+        "            + COALESCE(raw_cache_creation_input_token_count, 0)",
+        "          COALESCE(raw_prompt_token_count, 0)\n"
+        "            + COALESCE(raw_cache_creation_input_token_count, 0)",
+        1,
+    )
+    self.assertNotEqual(mutant_drop_cached_in_norm, dedup_sql)
+    self.assertEqual(
+        _eval_views_in_sqlite(edge_step1_rows, dedup_sql=mutant_drop_cached_in_norm)[
+            "dedup"
+        ][2]["total_token_count"],
+        5,
+    )
+
     # 6g. Dropping >= 0 causal guard pairs H1 forward-in-time with T2.
     mutant_causal = dedup_sql.replace(
         "      OR TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND) >= 0\n",
@@ -3541,43 +4004,65 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         ["t2"],
     )
 
-    # 6h. Dropping WHERE h_cand_rn = t_cand_rn causes 2-stage greedy collision
-    # to drop (h2, t2) and leak h2 on same-second shared call_index 2-call turns.
+    # 6h. Dropping WHERE h_cand_rn = t_cand_rn in Pass 2 causes 2-stage greedy
+    # collision to drop (h2, t2) and leak h2 on same-second shared call_index
+    # 2-call turns that fall through to Pass 2.
     mutant_rank_pair = dedup_sql.replace("  WHERE h_cand_rn = t_cand_rn\n", "", 1)
     self.assertNotEqual(mutant_rank_pair, dedup_sql)
+    pass2_shared_call_rows = [
+        _mk_t("t1", "2026-12-03T10:05:01.0Z", 1, call_index=1, model=None),
+        _mk_t("t2", "2026-12-03T10:05:01.1Z", 2, call_index=1, model=None),
+        _mk_h("h1", "2026-12-03T10:05:01.2Z", call_index=1, model=None),
+        _mk_h("h2", "2026-12-03T10:05:01.8Z", call_index=1, model=None),
+    ]
     self.assertEqual(
         [
             r["event_id"]
             for r in _eval_views_in_sqlite(
-                topo_cases["Same_second_shared_call_id_2_pairs"][0],
+                pass2_shared_call_rows,
                 dedup_sql=mutant_rank_pair,
             )["dedup"]
         ],
         ["t1", "t2", "h2"],
     )
 
-    # 6k. Putting exec_rank/model_rank ahead of time_diff_us in h_cand_rn/t_cand_rn
-    # causes asymmetric preference to leak h2 when call_index is shared.
-    mutant_exec_first = dedup_sql.replace(
+    # 6k. Putting time_diff_us ahead of degree-1 leaf priority and exact
+    # affinity in Pass 1 locks a mismatched closer pair and leaks the
+    # incompatible fallback row on CE1 and Counterexample_B_same_model.
+    mutant_time_before_affinity_p1 = dedup_sql.replace(
         "      ORDER BY\n"
-        "        COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) ASC,\n"
-        "        IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) ASC,\n"
-        "        IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) ASC,\n",
+        "        IF(h_deg = 1 OR t_deg = 1, 0, 1) ASC,\n"
+        "        step_rank ASC,\n"
+        "        exec_rank ASC,\n"
+        "        model_rank ASC,\n"
+        "        time_diff_us ASC,\n",
         "      ORDER BY\n"
-        "        IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) ASC,\n"
-        "        IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) ASC,\n"
-        "        COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) ASC,\n",
+        "        time_diff_us ASC,\n"
+        "        IF(h_deg = 1 OR t_deg = 1, 0, 1) ASC,\n"
+        "        step_rank ASC,\n"
+        "        exec_rank ASC,\n"
+        "        model_rank ASC,\n",
     )
-    self.assertNotEqual(mutant_exec_first, dedup_sql)
+    self.assertNotEqual(mutant_time_before_affinity_p1, dedup_sql)
     self.assertEqual(
         [
             r["event_id"]
             for r in _eval_views_in_sqlite(
-                topo_cases["Shared_call_id_time_diff_before_exec_rank"][0],
-                dedup_sql=mutant_exec_first,
+                topo_cases["CE1"][0],
+                dedup_sql=mutant_time_before_affinity_p1,
             )["dedup"]
         ],
         ["t1", "t2", "h2"],
+    )
+    self.assertEqual(
+        [
+            r["event_id"]
+            for r in _eval_views_in_sqlite(
+                topo_cases["Counterexample_B_same_model"][0],
+                dedup_sql=mutant_time_before_affinity_p1,
+            )["dedup"]
+        ],
+        ["t2", "t1", "h1"],
     )
 
     # 6l. Dropping LLM_ERROR from _is_transcript_llm leaks hook fallback paired
@@ -3634,7 +4119,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     mutant_no_inv_nullif = dedup_sql.replace("    AND NULLIF(h.invocation_id, '') IS NOT NULL\n", "", 1)
     self.assertNotEqual(mutant_no_inv_nullif, dedup_sql)
     self.assertEqual(
-        [r["event_id"] for r in _eval_views_in_sqlite(cross_inv_rows[2:], dedup_sql=mutant_no_inv_nullif)["dedup"]],
+        [r["event_id"] for r in _eval_views_in_sqlite(cross_inv_rows[2:4], dedup_sql=mutant_no_inv_nullif)["dedup"]],
         ["evt-ei-t1"],
     )
 
@@ -3648,11 +4133,11 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     )
     self.assertNotEqual(mutant_zero_latency, tool_health_sql_src)
     th_mut = _eval_views_in_sqlite(tool_health_rows, tool_health_sql=mutant_zero_latency)
-    th_mut_by_name = {r["tool_name"]: r for r in th_mut["tool_health"]}
-    self.assertEqual(th_mut_by_name["run_command"]["timed_calls"], 2)
-    self.assertEqual(th_mut_by_name["run_command"]["avg_latency_ms"], 100.0)
+    th_mut_by_day_name = {(r["event_date"], r["tool_name"]): r for r in th_mut["tool_health"]}
+    self.assertEqual(th_mut_by_day_name[("2026-12-03", "run_command")]["timed_calls"], 2)
+    self.assertEqual(th_mut_by_day_name[("2026-12-03", "run_command")]["avg_latency_ms"], 50.0)
     q3_mut_by_name = {r["tool_name"]: r for r in th_mut["query3_tool_health"]}
-    self.assertEqual(q3_mut_by_name["run_command"]["weighted_avg_latency_ms"], 100.0)
+    self.assertEqual(q3_mut_by_name["run_command"]["weighted_avg_latency_ms"], 133.3)
 
   def test_sql_lexer_helpers_respect_quotes_and_comments(self) -> None:
     sample = (
