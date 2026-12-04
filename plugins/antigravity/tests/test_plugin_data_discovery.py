@@ -145,6 +145,26 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         for p in paths:
             os.utime(p, (when, when))
 
+    @classmethod
+    def _backdate_tree(cls, root: Path, seconds: float) -> None:
+        """Backdates `root` and everything under it."""
+        cls._backdate(root, *root.rglob("*"), seconds=seconds)
+
+    def _global_config(self) -> Path:
+        import bqaa_agy  # noqa: PLC0415
+
+        return bqaa_agy._global_config_path(env={"HOME": str(self.home)})
+
+    def _set_spool_dir(self, layer: str, spool_dir: Path) -> None:
+        """Sets spool_dir in the global config's defaults or matching project."""
+        path = self._global_config()
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        if layer == "defaults":
+            cfg.setdefault("defaults", {})["spool_dir"] = str(spool_dir)
+        else:
+            cfg["projects"][str(self.workspace)]["spool_dir"] = str(spool_dir)
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+
     # ------------------------------------------------------- basic precedence
 
     def test_unset_without_host_dir_falls_back_to_tmpdir(self) -> None:
@@ -227,8 +247,9 @@ class PluginDataDiscoveryTest(unittest.TestCase):
 
     def test_most_recently_active_dir_wins_using_nested_spool_writes(self) -> None:
         self._enable()
-        active = self._host_dir("app-active")
-        idle = self._host_dir("app-idle")
+        # The busy install sorts last by name, so only activity can pick it.
+        active = self._host_dir("app-zz-busy")
+        idle = self._host_dir("app-aa-idle")
         pending = self._spool_rows_into(active)
         # Top-level dirs of the active install look old; only the nested
         # spool/dest-<hash>/ envelopes are fresh. The idle install looks newer
@@ -408,13 +429,24 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.server = LoopbackBQServer()
         self._enable()
         a = self._host_dir("app-a")
-        self._host_dir("app-b")
+        b = self._host_dir("app-b")
         pending_a = self._spool_rows_into(a)
+        pending_b = self._spool_rows_into(b)
+        # b is the more recently active install, so it is the one discovery
+        # would pick; draining a's destination must still drain a only.
+        self._backdate_tree(a, seconds=7200)
+        self.assertEqual(self._status()["plugin_data"]["path"], str(b))
         dest_a = self._status(extra_env={"PLUGIN_DATA": str(a)})["spool"]["dest_dir"]
 
         proc = self._cli("drain", "--once", "--dest-dir", dest_a, "--json")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(json.loads(proc.stdout)["rows_sent"], pending_a)
+        self.assertEqual(
+            self._status(extra_env={"PLUGIN_DATA": str(a)})["spool"]["pending_rows"], 0
+        )
+        self.assertEqual(
+            self._status(extra_env={"PLUGIN_DATA": str(b)})["spool"]["pending_rows"], pending_b
+        )
 
         explicit_root = self.root / "explicit-spool"
         env = {"BQAA_SPOOL_DIR": str(explicit_root)}
@@ -423,6 +455,35 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         proc = self._cli("flush", "--json", extra_env=env)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertGreater(json.loads(proc.stdout)["rows_sent"], 0)
+
+    def test_configured_spool_dir_is_explicit_when_ambiguous(self) -> None:
+        # Two host installs (as after an upgrade) and a spool_dir in the global
+        # defaults or the matching project config: the spool root doesn't come
+        # from discovery, so status and flush agree and flush sends the rows.
+        for layer in ("defaults", "project"):
+            with self.subTest(layer=layer):
+                self.server = LoopbackBQServer()
+                self._enable()
+                self._host_dir(f"app-{layer}-a")
+                self._host_dir(f"app-{layer}-b")
+                spool_root = self.root / f"configured-{layer}"
+                self._set_spool_dir(layer, spool_root)
+
+                proc = self._cli("import", str(self._transcript()), "--json")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                out = self._status()
+                self.assertEqual(out["plugin_data"]["source"], "discovered_ambiguous")
+                self.assertTrue(out["spool"]["dest_dir"].startswith(str(spool_root)))
+                pending = out["spool"]["pending_rows"]
+                self.assertGreater(pending, 0)
+
+                proc = self._cli("flush", "--json")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["rows_sent"], pending)
+                self.assertEqual(self._status()["spool"]["pending_rows"], 0)
+                self.server.close()
+                self.server = None
+                self._global_config().unlink()
 
     def test_ambiguity_error_sanitizes_candidate_paths_in_text_mode(self) -> None:
         self._host_dir("app-a")

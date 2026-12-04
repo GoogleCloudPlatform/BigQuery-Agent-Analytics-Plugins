@@ -1814,7 +1814,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     saved_plugin_data = os.environ.get("PLUGIN_DATA")
     try:
         info = _apply_plugin_data_dir(getattr(args, "plugin_data", None))
-        if info["source"] == "discovered_ambiguous" and _requires_unambiguous_spool(args):
+        if info["source"] == "discovered_ambiguous" and _requires_unambiguous_spool(args, info):
             raise ValueError(_ambiguous_plugin_data_error(args.command, info["candidates"]))
         return int(args.func(args))
     except (ValueError, FileNotFoundError, OSError) as exc:
@@ -1832,7 +1832,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             os.environ.pop("PLUGIN_DATA", None)
 
 
-def _requires_unambiguous_spool(args: argparse.Namespace) -> bool:
+def _spool_root_is_discovered(args: argparse.Namespace, info: dict[str, Any]) -> bool:
+    """True when the spool root resolves to the discovered plugin-data default.
+
+    The spool root can also be set by BQAA_SPOOL_DIR or a `spool_dir` in the
+    global defaults or the matching project config; then it doesn't depend on
+    which host directory was discovered, so there is nothing to guess.
+    """
+    try:
+        cfg = _resolve_config(
+            _normalize_workspace(getattr(args, "workspace", None)),
+            config_path=_global_config_path(getattr(args, "config", None)),
+        )
+        configured = Path(os.path.abspath(str(cfg.spool_dir)))
+    except (ValueError, OSError, AttributeError):
+        # If the configuration can't be read, keep refusing rather than guess.
+        return True
+    discovered = Path(os.path.abspath(str(Path(info["path"]) / "spool")))
+    return configured == discovered
+
+
+def _requires_unambiguous_spool(
+    args: argparse.Namespace, info: dict[str, Any] | None = None
+) -> bool:
     command = getattr(args, "command", "")
     if command not in _SPOOL_MUTATING_COMMANDS:
         return False
@@ -1843,6 +1865,9 @@ def _requires_unambiguous_spool(args: argparse.Namespace) -> bool:
     if command == "drain" and getattr(args, "dest_dir", None):
         return False
     if (os.environ.get("BQAA_SPOOL_DIR") or "").strip():
+        return False
+    # A spool_dir from the global or project config is explicit too.
+    if info is not None and info.get("path") and not _spool_root_is_discovered(args, info):
         return False
     return True
 
