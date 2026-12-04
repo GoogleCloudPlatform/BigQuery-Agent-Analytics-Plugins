@@ -26,7 +26,6 @@ deliberate failure mode are covered.
 from __future__ import annotations
 
 import copy
-import fnmatch
 import importlib.util
 import json
 import math
@@ -345,6 +344,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
 
     _RENOVATE_PATH = (
         Path(__file__).resolve().parent.parent / "renovate.json"
+    )
+
+    _WORKFLOWS_DIR = (
+        Path(__file__).resolve().parent.parent / ".github" / "workflows"
     )
 
     def _assert_helpers_pinGitHubActionDigests_active(self, data: dict) -> None:
@@ -714,6 +717,50 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 idx += 1
         return False
 
+    @staticmethod
+    def _glob_to_regex(glob: str) -> re.Pattern[str] | None:
+        """Convert a brace-expanded glob into a case-insensitive regex (single ``*`` stays within one segment)."""
+        out: list[str] = [r"\A"]
+        idx = 0
+        length = len(glob)
+        while idx < length:
+            ch = glob[idx]
+            if ch == "*":
+                is_double = idx + 1 < length and glob[idx + 1] == "*"
+                if is_double or glob == "*":
+                    out.append(".*")
+                    idx += 2 if is_double else 1
+                    continue
+                out.append("[^/]*")
+                idx += 1
+                continue
+            if ch == "?":
+                out.append("[^/]")
+                idx += 1
+                continue
+            if ch == "[":
+                scan = idx + 1
+                if scan < length and glob[scan] == "!":
+                    scan += 1
+                if scan < length and glob[scan] == "]":
+                    scan += 1
+                end = glob.find("]", scan)
+                if end == -1:
+                    return None
+                body = glob[idx + 1 : end]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append("(?!/)" + "[" + body + "]")
+                idx = end + 1
+                continue
+            out.append(re.escape(ch))
+            idx += 1
+        out.append(r"\Z")
+        try:
+            return re.compile("".join(out), re.DOTALL | re.IGNORECASE)
+        except re.error:
+            return None
+
     @classmethod
     def _name_entry_matches(cls, entry: object, target: str) -> bool | None:
         """Match one Renovate matcher entry (case-insensitive glob/brace or /regex/flags).
@@ -730,11 +777,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
         expanded_list = cls._expand_braces(entry)
         if expanded_list is None:
             return None
-        target_low = target.lower()
         for expanded in expanded_list:
             if cls._has_unsafe_glob_syntax(expanded):
                 return None
-            if fnmatch.fnmatchcase(target_low, expanded.lower()):
+            glob_re = cls._glob_to_regex(expanded)
+            if glob_re is None:
+                return None
+            if glob_re.match(target) is not None:
                 return True
         return False
 
@@ -743,50 +792,52 @@ class TestRenovateRuntimePins(unittest.TestCase):
         cls, entries: object, target: str, *, default_on_unknown: bool
     ) -> bool:
         """Evaluate a Renovate matcher list with ``!`` negation, globs, braces, and regex."""
-        if not isinstance(entries, list):
+        if not isinstance(entries, list) or not entries:
             return default_on_unknown
-        if not entries:
-            return False
-        matched_positive = False
-        unknown_positive = False
-        has_positive = False
+        has_positive = any(
+            not (isinstance(entry, str) and entry.startswith("!") and not entry.startswith("!("))
+            for entry in entries
+        )
+        matched = not has_positive
+        saw_unknown = False
+        saw_neg_match = False
         for entry in entries:
-            if isinstance(entry, str) and entry.startswith("!"):
+            if (
+                isinstance(entry, str)
+                and entry.startswith("!")
+                and not entry.startswith("!(")
+            ):
                 if entry.startswith("!!"):
                     neg_match = None
                 else:
                     neg_match = cls._name_entry_matches(entry[1:], target)
                 if neg_match is True:
-                    return False
-                if neg_match is None and not default_on_unknown:
-                    return False
+                    matched = False
+                    saw_neg_match = True
+                elif neg_match is None:
+                    saw_unknown = True
             else:
-                has_positive = True
                 pos_match = cls._name_entry_matches(entry, target)
                 if pos_match is True:
-                    matched_positive = True
+                    matched = True
+                    if saw_neg_match:
+                        saw_unknown = True
                 elif pos_match is None:
-                    unknown_positive = True
-        if not has_positive:
-            return True
-        if matched_positive:
-            return True
-        if unknown_positive:
+                    saw_unknown = True
+        if saw_unknown:
             return default_on_unknown
-        return False
+        return matched
 
     @classmethod
     def _pattern_list_matches(
         cls, patterns: object, target: str, *, default_on_unknown: bool
     ) -> bool:
         """Evaluate a Renovate regex pattern list against *target*."""
-        if not isinstance(patterns, list):
+        if not isinstance(patterns, list) or not patterns:
             return default_on_unknown
-        if not patterns:
-            return False
         saw_unknown = False
         for pat in patterns:
-            if not isinstance(pat, str):
+            if not isinstance(pat, str) or pat.startswith("!"):
                 saw_unknown = True
                 continue
             is_regex, regex = cls._compile_regex_literal(pat)
@@ -913,7 +964,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
 
     @classmethod
     def _is_unrestricted_suppression_rule(cls, rule: dict) -> bool:
-        """Return True when an enabled:false rule has no extra narrowing matchers."""
+        """Return True when an enabled:false rule has no extra or empty narrowing matchers."""
         if (
             "isVulnerabilityAlert" in rule
             or cls._has_rule_extends(rule)
@@ -923,7 +974,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
         matcher_keys = {
             key for key in rule if key.startswith(("match", "exclude"))
         }
-        return matcher_keys.issubset(cls._ALLOWED_SUPPRESSION_MATCHERS)
+        if not matcher_keys.issubset(cls._ALLOWED_SUPPRESSION_MATCHERS):
+            return False
+        for key in matcher_keys:
+            val = rule.get(key)
+            if not isinstance(val, list) or len(val) == 0:
+                return False
+        return True
 
     @classmethod
     def _is_general_github_actions_rule(cls, rule: dict) -> bool:
@@ -1021,11 +1078,53 @@ class TestRenovateRuntimePins(unittest.TestCase):
             for nested_key in (
                 *self._UPDATE_TYPE_BLOCKS,
                 *self._VULNERABILITY_ALERT_BLOCKS,
+                "force",
             ):
                 if nested_key in block:
                     self.fail(
                         f"{block_ctx} must not nest {nested_key!r} overrides"
                     )
+
+    def _assert_force_block_safe(
+        self, container: dict, *, context: str
+    ) -> None:
+        """Audit Renovate ``force`` override blocks on *container*."""
+        if "force" not in container:
+            return
+        force_block = container["force"]
+        force_ctx = f"{context}.force"
+        self.assertIsInstance(
+            force_block, dict, f"{force_ctx} must be a JSON object"
+        )
+        if self._has_rule_extends(force_block):
+            self.fail(
+                f"{force_ctx} must not use extends ({force_block.get('extends')!r})"
+            )
+        if self._has_non_empty_list_or_invalid(force_block, "ignorePresets"):
+            self.fail(
+                f"{force_ctx} must not set ignorePresets "
+                f"({force_block.get('ignorePresets')!r})"
+            )
+        if self._has_non_empty_list_or_invalid(force_block, "packageRules"):
+            self.fail(f"{force_ctx} must not define nested packageRules")
+        if "allowedVersions" in force_block:
+            self.fail(f"{force_ctx} must not set allowedVersions")
+        if "enabled" in force_block:
+            enabled = force_block["enabled"]
+            if context != "packageRule" or enabled is True or not isinstance(enabled, bool):
+                self.fail(
+                    f"{force_ctx} must not set enabled={enabled!r}"
+                )
+        self._assert_soak_overrides_not_weakened(force_block, context=force_ctx)
+        for nested_key in (
+            *self._UPDATE_TYPE_BLOCKS,
+            *self._VULNERABILITY_ALERT_BLOCKS,
+            "force",
+        ):
+            if nested_key in force_block:
+                self.fail(
+                    f"{force_ctx} must not nest {nested_key!r} overrides"
+                )
 
     def _assert_vulnerability_alert_blocks_safe(
         self, container: dict, *, context: str
@@ -1052,6 +1151,15 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 self.fail(
                     f"{block_ctx} must not define nested packageRules"
                 )
+            for nested_key in (
+                *self._UPDATE_TYPE_BLOCKS,
+                *self._VULNERABILITY_ALERT_BLOCKS,
+                "force",
+            ):
+                if nested_key in block:
+                    self.fail(
+                        f"{block_ctx} must not nest {nested_key!r} overrides"
+                    )
 
     def _assert_github_actions_manager_block_safe(self, data: dict) -> None:
         """Audit top-level ``github-actions`` manager block overrides."""
@@ -1096,6 +1204,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self._assert_vulnerability_alert_blocks_safe(
             ga_block, context="renovate.json['github-actions']"
         )
+        self._assert_force_block_safe(
+            ga_block, context="renovate.json['github-actions']"
+        )
 
     def _assert_top_level_presets_safe(self, data: dict) -> None:
         """Fail closed if top-level presets, ignorePresets, manager blocks, or
@@ -1133,6 +1244,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self._assert_vulnerability_alert_blocks_safe(
             data, context="renovate.json"
         )
+        self._assert_force_block_safe(data, context="renovate.json")
 
     def _find_soak_rule(self, data: dict) -> dict:
         """Locate the general github-actions soak rule dynamically."""
@@ -1215,6 +1327,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 rule, self._GITHUB_ACTIONS_DATASOURCES, fail_closed_match=True
             ):
                 self._assert_update_type_blocks_safe(
+                    rule, context="packageRule"
+                )
+                self._assert_vulnerability_alert_blocks_safe(
+                    rule, context="packageRule"
+                )
+                self._assert_force_block_safe(
                     rule, context="packageRule"
                 )
             if self._has_rule_extends(rule):
@@ -1305,6 +1423,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
                         f"extends ({rule.get('extends')!r})"
                     )
                 self._assert_update_type_blocks_safe(
+                    rule, context="packageRule"
+                )
+                self._assert_vulnerability_alert_blocks_safe(
+                    rule, context="packageRule"
+                )
+                self._assert_force_block_safe(
                     rule, context="packageRule"
                 )
 
@@ -1457,6 +1581,56 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     "matchManagers) may weaken minimumReleaseAgeBehaviour"
                 )
 
+        # Also verify every workflow-pinned GitHub Action stays soaked across
+        # both github-tags and github-releases in rule order.
+        pinned_actions = TestWorkflowRunners._collect_workflow_pinned_actions(
+            self._WORKFLOWS_DIR
+        )
+        self.assertTrue(
+            pinned_actions,
+            f"Expected pinned GitHub Actions under {self._WORKFLOWS_DIR}",
+        )
+        for action_pkg in sorted(pinned_actions):
+            for ds in ("github-tags", "github-releases"):
+                eff_age = top_age
+                eff_filter = top_filter
+                eff_behaviour = top_behaviour
+                for rule in rules:
+                    if not (
+                        self._rule_matches_github_actions(
+                            rule, fail_closed_match=True
+                        )
+                        and self._rule_matches_record(
+                            rule,
+                            action_pkg,
+                            action_pkg,
+                            (ds,),
+                            fail_closed_match=True,
+                        )
+                    ):
+                        continue
+                    if "minimumReleaseAge" in rule or "stabilityDays" in rule:
+                        eff_age = self._extract_rule_release_age_hours(rule)
+                    if "internalChecksFilter" in rule:
+                        eff_filter = rule["internalChecksFilter"]
+                    if "minimumReleaseAgeBehaviour" in rule:
+                        eff_behaviour = rule["minimumReleaseAgeBehaviour"]
+                if eff_age is None or eff_age < 72.0:
+                    self.fail(
+                        f"Effective minimumReleaseAge for {action_pkg!r} on {ds} "
+                        f"must be >= 3 days, got {eff_age!r}"
+                    )
+                if eff_filter != "strict":
+                    self.fail(
+                        f"Effective internalChecksFilter for {action_pkg!r} on {ds} "
+                        f"must be 'strict', got {eff_filter!r}"
+                    )
+                if eff_behaviour != "timestamp-required":
+                    self.fail(
+                        f"Effective minimumReleaseAgeBehaviour for {action_pkg!r} "
+                        f"on {ds} must be 'timestamp-required', got {eff_behaviour!r}"
+                    )
+
         self._assert_runtime_pins_disabled(data)
 
     def test_runtime_pins_disabled(self):
@@ -1606,12 +1780,72 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchManagers": ["github-actions"],
                 "minimumReleaseAgeBehaviour": "timestamp-optional",
             },
+            {
+                "excludeManagers": ["!(github-actions)"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "excludeDatasources": ["!(github-tags)"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchManagers": ["npm", "!(npm)"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchManagers": ["npm", "!!github-actions"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchManagers": [],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": [],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchManagers": ["*", "!github-actions", "github-actions"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "force": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "vulnerabilityAlerts": {"extends": [":enableRenovate"]},
+            },
         ):
             with self.subTest(extra_rule=extra_rule):
                 mutated = copy.deepcopy(data)
                 mutated["packageRules"].append(extra_rule)
                 with self.assertRaises(AssertionError):
                     self._assert_github_actions_soak_and_order(mutated)
+
+        # Top-level and github-actions manager-level force blocks must fail.
+        for force_block in (
+            {"minimumReleaseAge": "0 days"},
+            {"enabled": True},
+            {"enabled": False},
+            {"extends": [":enableRenovate"]},
+        ):
+            with self.subTest(top_force=force_block):
+                mutated = copy.deepcopy(data)
+                mutated["force"] = force_block
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+
+            with self.subTest(ga_force=force_block):
+                mutated = copy.deepcopy(data)
+                mutated["github-actions"] = {"force": force_block}
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
 
         # Top-level, soak-rule, and pre-soak minimumReleaseAgeBehaviour: timestamp-optional must fail.
         opt_mutated = copy.deepcopy(data)
@@ -1663,7 +1897,6 @@ class TestRenovateRuntimePins(unittest.TestCase):
             {"excludeManagers": ["github-actions"], "minimumReleaseAge": "1 day"},
             {"matchDatasources": ["pypi"], "minimumReleaseAge": "1 day"},
             {"excludeDatasources": ["!npm"], "minimumReleaseAge": "1 day"},
-            {"matchManagers": ["github-actions"], "matchDatasources": [], "minimumReleaseAge": "1 day"},
         ):
             with self.subTest(unrelated_rule=unrelated_rule):
                 ok_mutated = copy.deepcopy(data)
@@ -1708,8 +1941,15 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchManagers": ["github-actions"],
                 "extends": [":enableRenovate"],
             },
-            # Complex/unparseable patterns must fail closed.
+            # Complex/unparseable patterns, extglobs, empty matchers, segment
+            # boundaries, and *Patterns !negations must fail closed.
             {"matchPackageNames": ["@(python|node)"], "enabled": True},
+            {"excludePackageNames": ["!(ubuntu)"], "enabled": True},
+            {"excludePackageNames": ["*-versions"], "matchPackageNames": ["actions/python-versions"], "enabled": True},
+            {"excludePackageNames": ["*[!x]*"], "matchPackageNames": ["actions/python-versions"], "enabled": True},
+            {"matchManagers": ["github-actions"], "matchPackageNames": [], "enabled": True},
+            {"matchManagers": ["github-actions"], "matchPackagePatterns": ["!npm"], "enabled": True},
+            {"matchManagers": ["github-actions"], "matchPackagePatterns": [], "enabled": True},
             {"matchPackageNames": ["{a..z}"], "enabled": True},
             {"matchPackageNames": ["[^x]*"], "enabled": True},
             {"matchPackageNames": ["{unbalanced"], "enabled": True},
@@ -1719,6 +1959,58 @@ class TestRenovateRuntimePins(unittest.TestCase):
             with self.subTest(extra_rule=extra_rule):
                 mutated = copy.deepcopy(data)
                 mutated["packageRules"].append(extra_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+            # Empty/null matchers on enabled:false and mixed !negation+positive
+            # suppression rules must not suppress or re-disable pins.
+        for bad_suppression_rule in (
+            {
+                "matchManagers": ["!github-actions", "github-actions"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["*", "!github-actions", "github-actions"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "enabled": False,
+            },
+        ):
+            with self.subTest(bad_suppression_rule=bad_suppression_rule):
+                mutated = copy.deepcopy(data)
+                pin_rule = self._find_runtime_pin_rule(mutated)
+                pin_rule.clear()
+                pin_rule.update(bad_suppression_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        for trailing_disable in (
+            {"matchPackageNames": [], "enabled": False},
+            {"matchManagers": [], "enabled": False},
+            {"matchPackageNames": None, "enabled": False},
+        ):
+            with self.subTest(trailing_disable=trailing_disable):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(
+                    {"matchPackageNames": ["ubuntu"], "enabled": True}
+                )
+                mutated["packageRules"].append(trailing_disable)
                 with self.assertRaises(AssertionError):
                     self._assert_runtime_pins_disabled(mutated)
                 with self.assertRaises(AssertionError):
@@ -1802,6 +2094,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 {"packageRules": [{"matchPackageNames": ["ubuntu"], "enabled": True}]},
                 {"extends": [":enableRenovate"]},
                 {"ignorePresets": ["helpers:pinGitHubActionDigests"]},
+                {"force": {"minimumReleaseAge": "0 days"}},
+                {"major": {"extends": [":enableRenovate"]}},
+                {"major": {"minimumReleaseAge": "0 days"}},
+                {"vulnerabilityAlerts": {"minimumReleaseAge": "0 days"}},
                 None,
                 ["invalid"],
             ):
@@ -1910,49 +2206,266 @@ class TestWorkflowRunners(unittest.TestCase):
     _WORKFLOWS_DIR = (
         Path(__file__).resolve().parent.parent / ".github" / "workflows"
     )
+    _YAML_SIMPLE_ESCAPES = {
+        "\\": "\\",
+        '"': '"',
+        "/": "/",
+        "0": "\0",
+        "a": "\a",
+        "b": "\b",
+        "t": "\t",
+        "\t": "\t",
+        "n": "\n",
+        "v": "\v",
+        "f": "\f",
+        "r": "\r",
+        "e": "\x1b",
+        " ": " ",
+        "N": "\x85",
+        "_": "\xa0",
+        "L": "\u2028",
+        "P": "\u2029",
+    }
+
+    @classmethod
+    def _decode_yaml_double_quoted_escapes(cls, raw: str) -> str:
+        """Decode YAML double-quoted escape sequences and line-folding continuations."""
+        out: list[str] = []
+        idx = 0
+        length = len(raw)
+        while idx < length:
+            ch = raw[idx]
+            if ch == "\\" and idx + 1 < length:
+                nxt = raw[idx + 1]
+                if nxt in ("\n", "\r"):
+                    idx += 2
+                    if nxt == "\r" and idx < length and raw[idx] == "\n":
+                        idx += 1
+                    while idx < length and raw[idx] in (" ", "\t"):
+                        idx += 1
+                    continue
+                if nxt == "x" and idx + 3 < length:
+                    hex_part = raw[idx + 2 : idx + 4]
+                    if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                        out.append(chr(int(hex_part, 16)))
+                        idx += 4
+                        continue
+                if nxt == "u" and idx + 5 < length:
+                    hex_part = raw[idx + 2 : idx + 6]
+                    if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                        out.append(chr(int(hex_part, 16)))
+                        idx += 6
+                        continue
+                if nxt == "U" and idx + 9 < length:
+                    hex_part = raw[idx + 2 : idx + 10]
+                    if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                        out.append(chr(int(hex_part, 16)))
+                        idx += 10
+                        continue
+                if nxt in cls._YAML_SIMPLE_ESCAPES:
+                    out.append(cls._YAML_SIMPLE_ESCAPES[nxt])
+                    idx += 2
+                    continue
+                out.append(ch)
+                idx += 1
+            elif ch == "\n":
+                idx += 1
+                while idx < length and raw[idx] in (" ", "\t"):
+                    idx += 1
+                out.append(" ")
+            else:
+                out.append(ch)
+                idx += 1
+        return "".join(out)
 
     @staticmethod
-    def _strip_yaml_comment(line: str) -> str:
-        """Strip a trailing YAML ``# ...`` comment outside quoted strings."""
-        in_single = False
-        in_double = False
-        escaped = False
-        idx = 0
-        length = len(line)
-        while idx < length:
-            ch = line[idx]
-            if in_double:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_double = False
-                idx += 1
-            elif in_single:
-                if ch == "'":
-                    if idx + 1 < length and line[idx + 1] == "'":
+    def _parse_block_scalar_header(rest_of_line: str) -> tuple[bool, int | None]:
+        """Parse a YAML ``|``/``>`` block-scalar header, returning ``(is_header, explicit_indent)``."""
+        stripped = rest_of_line.lstrip(" \t")
+        if not stripped or stripped[0] not in ("|", ">"):
+            return False, None
+        match = re.fullmatch(
+            r"(?:[+-]([1-9])?|([1-9])[+-]?)?(?:[ \t]+(?:#.*)?)?",
+            stripped[1:],
+        )
+        if not match:
+            return False, None
+        digit = match.group(1) or match.group(2)
+        return True, (int(digit) if digit else None)
+
+    @classmethod
+    def _scan_yaml_lines(cls, text: str) -> list[tuple[int, str, bool]]:
+        """Return ``(lineno, code_without_comments_and_decoded, in_block_scalar)`` per line.
+
+        Tracks quote and flow-collection depth across lines so multiline quoted
+        flow mappings, JSON-style mappings without spaces after ``:``, plain-scalar
+        apostrophes after whitespace (``Build '90s app  # ...``), block scalars,
+        multiline double-quoted continuations, and hex/unicode escapes are handled.
+        """
+        results: list[tuple[int, str, bool]] = []
+        quote: str | None = None
+        double_buf: list[str] = []
+        double_start_line = 1
+        block_parent_indent: int | None = None
+        block_indent: int | None = None
+        flow_depth = 0
+
+        lines = text.splitlines()
+        for lineno, line in enumerate(lines, 1):
+            stripped_leading = line.lstrip(" ")
+            indent = len(line) - len(stripped_leading)
+
+            if quote is None:
+                if block_parent_indent is not None:
+                    if not line.strip():
+                        results.append((lineno, "", True))
+                        continue
+                    if block_indent is None:
+                        if indent > block_parent_indent:
+                            block_indent = indent
+                            results.append((lineno, line, True))
+                            continue
+                        block_parent_indent = None
+                    elif indent >= block_indent:
+                        results.append((lineno, line, True))
+                        continue
+                    else:
+                        block_parent_indent = None
+                        block_indent = None
+
+            out_chars: list[str] = []
+            idx = 0
+            length = len(line)
+            at_node_start = True
+
+            while idx < length:
+                ch = line[idx]
+                if quote == '"':
+                    if ch == "\\" and idx + 1 < length:
+                        double_buf.append(ch)
+                        double_buf.append(line[idx + 1])
                         idx += 2
                         continue
-                    in_single = False
-                idx += 1
-            else:
-                can_open_quote = idx == 0 or line[idx - 1] in (
-                    " ",
-                    "\t",
-                    "[",
-                    "{",
-                    ",",
-                    ":",
-                )
-                if ch == '"' and can_open_quote:
-                    in_double = True
-                elif ch == "'" and can_open_quote:
-                    in_single = True
-                elif ch == "#" and (idx == 0 or line[idx - 1] in (" ", "\t")):
-                    return line[:idx]
-                idx += 1
-        return line
+                    if ch == '"':
+                        decoded = cls._decode_yaml_double_quoted_escapes(
+                            "".join(double_buf)
+                        )
+                        out_chars.append(f'"{decoded}"')
+                        double_buf.clear()
+                        quote = None
+                        at_node_start = False
+                        idx += 1
+                        continue
+                    double_buf.append(ch)
+                    idx += 1
+                elif quote == "'":
+                    out_chars.append(ch)
+                    if ch == "'":
+                        if idx + 1 < length and line[idx + 1] == "'":
+                            out_chars.append("'")
+                            idx += 2
+                            continue
+                        quote = None
+                        at_node_start = False
+                    idx += 1
+                else:
+                    if ch in (" ", "\t"):
+                        out_chars.append(ch)
+                        idx += 1
+                        continue
+                    if ch == "#" and (idx == 0 or line[idx - 1] in (" ", "\t")):
+                        break
+                    if ch == '"' and at_node_start:
+                        quote = '"'
+                        double_buf.clear()
+                        double_start_line = lineno
+                        idx += 1
+                        continue
+                    if ch == "'" and at_node_start:
+                        quote = "'"
+                        out_chars.append(ch)
+                        idx += 1
+                        continue
+                    out_chars.append(ch)
+                    next_is_ws_or_eol = idx + 1 == length or line[idx + 1] in (
+                        " ",
+                        "\t",
+                    )
+                    if ch in ("[", "{"):
+                        if at_node_start or flow_depth > 0:
+                            flow_depth += 1
+                            at_node_start = True
+                        else:
+                            at_node_start = False
+                    elif ch in ("]", "}"):
+                        if flow_depth > 0:
+                            flow_depth -= 1
+                        at_node_start = False
+                    elif ch == ",":
+                        at_node_start = flow_depth > 0
+                    elif (
+                        (ch == ":" and (next_is_ws_or_eol or flow_depth > 0))
+                        or (ch in ("-", "?") and at_node_start and next_is_ws_or_eol)
+                    ):
+                        if next_is_ws_or_eol:
+                            is_block, explicit_indent = cls._parse_block_scalar_header(
+                                line[idx + 1 :]
+                            )
+                            if is_block:
+                                block_parent_indent = indent
+                                block_indent = (
+                                    indent + explicit_indent
+                                    if explicit_indent is not None
+                                    else None
+                                )
+                                break
+                        at_node_start = True
+                    else:
+                        at_node_start = False
+                    idx += 1
+
+            if quote == '"':
+                double_buf.append("\n")
+
+            results.append((lineno, "".join(out_chars), False))
+
+        if quote == '"' and double_buf:
+            decoded = cls._decode_yaml_double_quoted_escapes("".join(double_buf))
+            results.append((double_start_line, f'"{decoded}"', False))
+        return results
+
+    @classmethod
+    def _strip_yaml_comment(cls, line: str) -> str:
+        """Strip a trailing YAML ``# ...`` comment outside quoted strings."""
+        scanned = cls._scan_yaml_lines(line)
+        return scanned[0][1] if scanned else line
+
+    @classmethod
+    def _collect_workflow_pinned_actions(cls, workflows_dir: Path) -> set[str]:
+        """Extract owner/repo GitHub Actions referenced via ``uses:`` outside comments/block scalars."""
+        actions: set[str] = set()
+        uses_re = re.compile(
+            r'(?:(?:^|\n)[ \t]*(?:-[ \t]*)?|\{[ \t]*|,[ \t]*)["\']?uses["\']?[ \t]*:[ \t]*(?:\n+[ \t]*(?=["\']))?["\']?([^"\'\s@#},]+)'
+        )
+        for wf in sorted(workflows_dir.iterdir()):
+            if not (wf.is_file() and wf.suffix in (".yml", ".yaml")):
+                continue
+            text = wf.read_text(encoding="utf-8")
+            logical_lines: list[str] = []
+            for _lineno, code_line, in_block in cls._scan_yaml_lines(text):
+                if in_block:
+                    logical_lines.append("")
+                else:
+                    logical_lines.append(code_line)
+            joined = "\n".join(logical_lines)
+            for match in uses_re.finditer(joined):
+                ref = match.group(1)
+                if ref.startswith("./") or ref.startswith("docker://"):
+                    continue
+                parts = ref.split("/")
+                if len(parts) >= 2:
+                    actions.add(f"{parts[0]}/{parts[1]}")
+        return actions
 
     def _assert_no_deprecated_ubuntu_22_04(self, workflows_dir: Path) -> None:
         workflow_files = sorted(
@@ -1967,15 +2480,22 @@ class TestWorkflowRunners(unittest.TestCase):
         offenders: list[str] = []
         for wf in workflow_files:
             text = wf.read_text(encoding="utf-8")
-            for lineno, line in enumerate(text.splitlines(), 1):
-                code_part = self._strip_yaml_comment(line)
-                if "ubuntu-22.04" in code_part.lower():
-                    offenders.append(f"{wf.name}:{lineno}: {line.strip()}")
+            raw_lines = text.splitlines()
+            for lineno, code_part, _in_block in self._scan_yaml_lines(text):
+                lowered = code_part.lower()
+                if "ubuntu-22.04" in lowered or "ubuntu-${{" in lowered:
+                    raw_line = (
+                        raw_lines[lineno - 1].strip()
+                        if 1 <= lineno <= len(raw_lines)
+                        else code_part.strip()
+                    )
+                    offenders.append(f"{wf.name}:{lineno}: {raw_line}")
         self.assertEqual(
             offenders,
             [],
-            "Deprecated ubuntu-22.04 found in GitHub Actions workflows "
-            "(migrate to ubuntu-24.04):\n" + "\n".join(offenders),
+            "Deprecated ubuntu-22.04 (or dynamic ubuntu-${{ ... }}) found in "
+            "GitHub Actions workflows (migrate to ubuntu-24.04):\n"
+            + "\n".join(offenders),
         )
 
     def test_no_deprecated_ubuntu_22_04(self):
@@ -1984,35 +2504,95 @@ class TestWorkflowRunners(unittest.TestCase):
         self._assert_no_deprecated_ubuntu_22_04(self._WORKFLOWS_DIR)
 
     def test_yaml_comments_referencing_ubuntu_22_04_are_ignored(self):
-        """Comments mentioning ubuntu-22.04 outside quotes must be accepted."""
+        """Comments mentioning ubuntu-22.04 outside quotes (including plain-scalar
+        apostrophes after spaces) must be accepted."""
+        self.assertEqual(
+            self._strip_yaml_comment("name: Build '90s app  # migrated from ubuntu-22.04"),
+            "name: Build '90s app  ",
+        )
         with tempfile.TemporaryDirectory(prefix="wf_runner_ok_") as tmp:
             wf_dir = Path(tmp)
             (wf_dir / "ci.yml").write_text(
-                "name: Bob's workflow  # migrated from ubuntu-22.04\n"
+                "name: Build '90s app  # migrated from ubuntu-22.04\n"
                 "jobs:\n"
                 "  test:\n"
                 "    # runs-on: ubuntu-22.04\n"
                 "    runs-on: ubuntu-24.04  # migrated from ubuntu-22.04\n"
                 "    env:\n"
-                "      NOTE: 'it''s ok'  # migrated from ubuntu-22.04\n",
+                "      A: Bob's build  # old: ubuntu-22.04\n"
+                "      B: Fix foo, '90s build  # old: ubuntu-22.04\n"
+                "      C: CI - '90s mode  # old: ubuntu-22.04\n"
+                "      D: Build [1\n"
+                "      E: https://x:'90s  # old: ubuntu-22.04\n"
+                "      F: 'it''s ok'  # migrated from ubuntu-22.04\n"
+                '      G: "escaped \\" # quote"  # old: ubuntu-22.04\n'
+                '      H: {"a":"val #1", "runs-on":"ubuntu-24.04"}  # old: ubuntu-22.04\n'
+                "    steps:\n"
+                "      - name: Script\n"
+                "        run: |\n"
+                "          echo \"don't break\n"
+                "          still bash\"\n"
+                "      - run: echo ok  # old: ubuntu-22.04\n",
                 encoding="utf-8",
             )
             self._assert_no_deprecated_ubuntu_22_04(wf_dir)
 
-    def test_actual_ubuntu_22_04_fails_with_or_without_quotes_and_comments(self):
-        """Actual ubuntu-22.04 runner strings (unquoted or quoted) must fail."""
-        for runner_line in (
+    def test_collect_workflow_pinned_actions_ignores_block_scalars_and_parses_flow_mappings(self):
+        """Action extraction ignores uses: inside name/run blocks (incl. |2) and
+        parses single-line, multi-action flow, JSON-quoted, and multiline uses:."""
+        with tempfile.TemporaryDirectory(prefix="wf_actions_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - name: Check uses: fake/ignored\n"
+                "        run: |2\n"
+                "            echo deeper first line\n"
+                "          uses: fake/block-scalar@v1\n"
+                "      - {uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1}\n"
+                '      - {"uses":"actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"}\n'
+                "      - steps: [{uses: actions/upload-artifact@aaa}, {uses: actions/download-artifact@bbb}]\n"
+                '      - uses: "actions/\\\n'
+                '          setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"\n'
+                "      - uses: ./local/action\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self._collect_workflow_pinned_actions(wf_dir),
+                {
+                    "actions/checkout",
+                    "actions/setup-python",
+                    "actions/upload-artifact",
+                    "actions/download-artifact",
+                    "actions/setup-node",
+                },
+            )
+
+    def test_actual_ubuntu_22_04_fails_with_escapes_continuations_and_expressions(self):
+        """Actual ubuntu-22.04 runners (literal, quoted, multiline continuation,
+        hex/unicode escapes, multiline flow mapping, or ubuntu-${{ ... }}) must fail."""
+        for runner_snippet in (
             "    runs-on: ubuntu-22.04\n",
             '    runs-on: "ubuntu-22.04"  # legacy\n',
             "    runs-on: 'ubuntu-22.04'\n",
             '    runs-on: "ubuntu-22.04 # inside quotes"\n',
             "    runs-on: 'it''s # ubuntu-22.04'\n",
+            '    runs-on: "ubuntu-\\\n      22.04"\n',
+            '    runs-on: "\\x75buntu-\\u00322.04"\n',
+            "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            '    env: {"a": "line 1\n      # still inside quote", "runs-on": "ubuntu-22.04"}\n',
+            '    env: {"a":"val #1", "runs-on":"ubuntu-22.04"}\n',
+            "    env: {'a':'val #1', 'runs-on':'ubuntu-22.04'}\n",
+            '    name: Fix a, \'90s build\n    runs-on: "\\x75buntu-22.04"\n',
+            '    name: CI - \'90s mode\n    runs-on: "\\x75buntu-22.04"\n',
         ):
-            with self.subTest(runner_line=runner_line.strip()):
+            with self.subTest(runner_snippet=runner_snippet.strip()):
                 with tempfile.TemporaryDirectory(prefix="wf_runner_bad_") as tmp:
                     wf_dir = Path(tmp)
                     (wf_dir / "ci.yml").write_text(
-                        "jobs:\n  test:\n" + runner_line,
+                        "jobs:\n  test:\n" + runner_snippet,
                         encoding="utf-8",
                     )
                     with self.assertRaises(AssertionError):
