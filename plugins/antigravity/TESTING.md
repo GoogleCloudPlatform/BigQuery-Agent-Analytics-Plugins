@@ -22,6 +22,7 @@ What each test module verifies:
 | [`tests/test_hooks_and_transcript.py`](tests/test_hooks_and_transcript.py) | `plugin.json` and root `hooks.json` structure, `PreToolUse` fail-open `{"decision": "allow"}` across malformed/empty/faulted runs, 6-hook lifecycle, scrubbed hook parity via `transcript_full.jsonl` (including `exit_code` recovery), symlink rejection, deterministic `event_id`, one trace per turn (including turn 1 when `SessionStart` tails the prompt), and no raw reply text in the state file (none at all under `metadata_only`). |
 | [`tests/test_bigquery_and_spool.py`](tests/test_bigquery_and_spool.py) | Loopback BigQuery REST v2 `tabledata.insertAll`, `404` table auto-create (`tables.insert` + `409` idempotency), `404` missing dataset dead-lettering, `403` `rateLimitExceeded` retry vs `accessDenied` dead-letter, `401` token refresh, the built-in credential chain (ADC refresh without `gcloud`), slow-drip HTTP wall-clock deadline enforcement, `0700` spool permissions, and `flock` single-drainer locking. |
 | [`tests/test_cli_and_e2e.py`](tests/test_cli_and_e2e.py) | `bqaa_agy.py` subcommands (`enable`, `disable`, `projects`, `status`, `doctor`, `flush`, `backfill`, `import`, `drain`), parent/subparser `--json` flag parity, `--dry-run` safety, `doctor` credential detection, redacted `access_token_command` in `projects`/`status`, and zero `__pycache__` creation. |
+| [`tests/test_plugin_data_discovery.py`](tests/test_plugin_data_discovery.py) | CLI resolves the same spool as hooks: `--plugin-data` flag (before or after the subcommand; empty values rejected) > `PLUGIN_DATA` env > auto-discovered `~/.gemini/*/plugin_data/<plugin>` > temp-dir fallback; `~` expansion; ranking by nested `spool/dest-*` activity with deterministic ties (pinning `spool.dest_dir` under the winning host directory); `flush`/`drain`/`import`/`backfill` refusing (and touching no queue) when several directories exist; `flush` draining a discovered spool end to end; one-level scan boundary; symlinked components (including `~/.gemini` itself) ignored; empty/whitespace `--dest-dir` rejected while leaving queued rows in both the default spool and a space-named directory untouched; `drain --dest-dir` never uploading dry-run envelopes (live config with absolute, relative, `.`, `..`, symlinked, and copied `--dest-dir` paths), and `drain` without `--dest-dir` skipping when the config is dry-run, while a live spool root named `dry-run` still drains; explicit `--dest-dir` (drained even when another install is more recently active) / `BQAA_SPOOL_DIR` / configured `spool_dir` (global defaults or matching project, including a pin to the newest install's own spool) allowed when ambiguous; sanitized candidate paths on stderr; CLI matching rows written by the real `hook_entrypoint.py`; `PLUGIN_DATA` restored by `main()`; `BQAA_DISABLE_PLUGIN_DATA_DISCOVERY` opt-out. |
 
 ## 2. Repository Hygiene Checks
 
@@ -118,15 +119,50 @@ verify that an edit does not accidentally rely on optional hook stdin fields:
 4. **Run a real Antigravity session** in that workspace:
    - Send a prompt that invokes a file read tool and a shell command that exits
      non-zero (for example, `false` or `exit 2`).
-5. **Flush and verify spool state**:
+5. **Check the spool, flush, and check again**:
 
    ```bash
+   python3 -B plugins/antigravity/scripts/bqaa_agy.py status --json   # before
    python3 -B plugins/antigravity/scripts/bqaa_agy.py flush --json
-   python3 -B plugins/antigravity/scripts/bqaa_agy.py status --json
+   python3 -B plugins/antigravity/scripts/bqaa_agy.py status --json   # after
    ```
 
+   Hooks spool rows under the host-provided `PLUGIN_DATA` directory
+   (`~/.gemini/<app-data-dir>/plugin_data/bigquery-agent-analytics-antigravity/`).
+   When `PLUGIN_DATA` is unset in your shell, the CLI looks for that directory
+   one level under `~/.gemini` (`~/.gemini` itself and every directory below it
+   must be a real directory owned by you; symlinks are not followed). Check
+   `plugin_data.source` in `status --json`:
+
+   | `plugin_data.source` | Meaning |
+   | :--- | :--- |
+   | `flag` / `env` | You chose the directory with `--plugin-data` or `PLUGIN_DATA`. |
+   | `discovered` | Exactly one host directory was found and is used. |
+   | `discovered_ambiguous` | Several were found. `status` shows the most recently active one (listed in `plugin_data.candidates`), but `flush`, `drain`, `backfill`, and `import` (without `--dry-run`) refuse to run until you pass `--plugin-data <dir>` or set `PLUGIN_DATA`. Commands whose destination is already explicit (`drain --dest-dir`, `BQAA_SPOOL_DIR`, or a `spool_dir` in the global defaults or the matching project config) still run. |
+   | `unset` / `discovery_disabled` | No host directory is used (none found, or `BQAA_DISABLE_PLUGIN_DATA_DISCOVERY=1`); the CLI uses the temp-dir spool (which may still hold queued hook output — check `spool.dest_dir` and `spool.pending_rows`), unless `spool_dir` or `BQAA_SPOOL_DIR` sets the spool (text `status` then says so). |
+
+   Confirm `spool.dest_dir` is the spool you expect, then compare
+   `spool.pending_rows` from the two `status` runs against `rows_sent` from
+   `flush`, and `spool.pending_files` against `pending_remaining` (which
+   counts envelope files, not rows).
+
+   > **Note on the first drain**: With `auto_create_table` on, the first insert
+   > into a missing table returns `404`; the drainer creates the table and
+   > retries, and that drain normally finishes `ok`. If BigQuery still returns
+   > `404` right after table creation (brief streaming metadata lag), or on any
+   > other retryable failure, the drain finishes `outcome = "retry"` when every
+   > attempted batch fails transiently (or `outcome = "partial"` when other rows
+   > in the same run succeeded or were dead-lettered), leaving the retryable
+   > rows in `pending_rows` for a later drain. A permanent insert error (or a
+   > missing *dataset*, which is rejected rather than created) moves the rows to
+   > dead-letter storage, visible as `dead_letter_rows` in `status` and
+   > replayable with `backfill` once fixed. Judge a drain by `rows_sent`,
+   > `pending_rows`, and `dead_letter_rows` rather than `outcome` alone.
+
 6. **Query BigQuery** to confirm all lifecycle rows landed with expected
-   `agent` (`agy_project`), token counts, latency, and `exit_code`:
+   `agent` (`agy_project`), token counts, latency, and `exit_code`. Provisional
+   `TOOL_COMPLETED` rows (see the note below) are emitted in ordinary sessions,
+   not only edge cases, so dedupe before counting tool calls:
 
    ```bash
    bq --project_id="${BQAA_PROJECT_ID}" query --use_legacy_sql=false \
@@ -149,11 +185,33 @@ verify that an edit does not accidentally rely on optional hook stdin fields:
    Expect `USER_MESSAGE_RECEIVED`, `INVOCATION_STARTING`, `TOOL_STARTING`,
    `TOOL_COMPLETED` (including `status = "ERROR"` and `exit_code = "2"` for the
    failed shell command), `LLM_RESPONSE`, `AGENT_RESPONSE`, and
-   `INVOCATION_COMPLETED`.
+   `INVOCATION_COMPLETED`. Depending on the session you may also see
+   `STATE_DELTA` and `LLM_ERROR`.
+
+   > **Note on ordering**: Hook-emitted rows normally use the wall clock at hook
+   > time (except matched `PostToolUse` `TOOL_COMPLETED` rows, which reuse the
+   > transcript step's `created_at` when present), while transcript-derived rows
+   > use the step's `created_at`, so events in the same second can sort out of
+   > logical order with `ORDER BY timestamp` alone (for example a
+   > `TOOL_COMPLETED` ahead of its `TOOL_STARTING`). For a logical timeline,
+   > group by `session_id` and `invocation_id`, put `INVOCATION_STARTING` first
+   > and `INVOCATION_COMPLETED` last (these rows have no step index), and order
+   > the rows in between by
+   > `SAFE_CAST(JSON_VALUE(attributes, '$.step_index') AS INT64)` (`JSON_VALUE`
+   > returns a string, so sorting it directly puts step 10 before step 2), with
+   > each `*_STARTING` row before its matching completion.
+
+   > **Note on `attributes.model`**: When the host runs with automatic model
+   > selection and does not report a resolved per-call model, rows carry
+   > `model = "auto"`. Hook-emitted rows can reuse the last model value cached
+   > for the conversation, and when neither the transcript step nor the hook
+   > supplies a model, `model` is absent. Per-model cost for those calls is
+   > unknown.
 
    > **Note on `attributes.transcript_pending`**: If `PostToolUse` fires before
-   > `transcript_full.jsonl` finishes flushing (such as on backgrounded commands
-   > or large output backlogs), a provisional `TOOL_COMPLETED` row is emitted
+   > `transcript_full.jsonl` finishes flushing (common in normal sessions, and
+   > especially on backgrounded commands or large output backlogs), a
+   > provisional `TOOL_COMPLETED` row is emitted
    > with `JSON_VALUE(attributes, '$.transcript_pending') = 'true'` and a
    > distinct `event_id`, followed later by the authoritative transcript
    > `TOOL_COMPLETED` row carrying `exit_code` and `ERROR` status. Always dedupe
