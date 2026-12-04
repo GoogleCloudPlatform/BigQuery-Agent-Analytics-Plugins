@@ -23,8 +23,10 @@
 -- Deduplication order:
 --   1. Deduplicate retried or re-imported rows by `event_id` (earliest
 --      timestamp, deterministically tie-breaking same-timestamp re-imports in
---      favor of richer usage_metadata tokens, populated model, latency,
---      attributes length, and content).
+--      favor of richer legacy-normalized token totals, cached input, output,
+--      and prompt tokens, then explicit uncached field presence, populated
+--      model, latency, non-empty attributed user_id, attributes length, and
+--      content).
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
@@ -63,7 +65,7 @@ OPTIONS (
   description = 'Canonically deduplicated Antigravity plugin events (event_id + TOOL_COMPLETED transcript_pending + PostInvocation hook-fallback LLM_RESPONSE dedup) with all 17 base columns and typed convenience fields.'
 )
 AS
-WITH event_id_deduped_cte AS (
+WITH raw_usage_cte AS (
   SELECT
     timestamp,
     event_id,
@@ -81,20 +83,120 @@ WITH event_id_deduped_cte AS (
     latency_ms,
     status,
     error_message,
-    is_truncated
+    is_truncated,
+    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') AS INT64) AS raw_prompt_token_count,
+    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') AS INT64) AS raw_uncached_input_token_count,
+    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.cached_content_token_count') AS INT64) AS raw_cached_content_token_count,
+    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.cache_creation_input_token_count') AS INT64) AS raw_cache_creation_input_token_count,
+    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64) AS raw_candidates_token_count,
+    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64) AS raw_total_token_count
   FROM `{PROJECT}.{DATASET}.{TABLE}`
   WHERE JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'
+),
+normalized_usage_cte AS (
+  SELECT
+    timestamp,
+    event_id,
+    event_type,
+    agent,
+    session_id,
+    invocation_id,
+    user_id,
+    trace_id,
+    span_id,
+    parent_span_id,
+    content,
+    content_parts,
+    attributes,
+    latency_ms,
+    status,
+    error_message,
+    is_truncated,
+    raw_prompt_token_count,
+    raw_uncached_input_token_count,
+    raw_cached_content_token_count,
+    raw_cache_creation_input_token_count,
+    raw_candidates_token_count,
+    raw_total_token_count,
+    CASE
+      WHEN raw_uncached_input_token_count IS NOT NULL THEN raw_prompt_token_count
+      WHEN raw_prompt_token_count IS NOT NULL OR raw_cached_content_token_count IS NOT NULL THEN
+        COALESCE(raw_prompt_token_count, 0) + COALESCE(raw_cached_content_token_count, 0)
+      ELSE NULL
+    END AS _norm_prompt_token_count,
+    CASE
+      WHEN raw_uncached_input_token_count IS NOT NULL THEN raw_uncached_input_token_count
+      ELSE raw_prompt_token_count
+    END AS _norm_uncached_input_token_count,
+    CASE
+      WHEN raw_uncached_input_token_count IS NOT NULL THEN
+        COALESCE(
+          raw_total_token_count,
+          COALESCE(raw_prompt_token_count, 0)
+            + COALESCE(raw_cache_creation_input_token_count, 0)
+            + COALESCE(raw_candidates_token_count, 0)
+        )
+      WHEN raw_prompt_token_count IS NOT NULL
+        OR raw_cached_content_token_count IS NOT NULL
+        OR raw_cache_creation_input_token_count IS NOT NULL
+        OR raw_candidates_token_count IS NOT NULL
+        THEN COALESCE(raw_prompt_token_count, 0)
+          + COALESCE(raw_cached_content_token_count, 0)
+          + COALESCE(raw_cache_creation_input_token_count, 0)
+          + COALESCE(raw_candidates_token_count, 0)
+      ELSE raw_total_token_count
+    END AS _norm_total_token_count
+  FROM raw_usage_cte
+),
+event_id_deduped_cte AS (
+  SELECT
+    timestamp,
+    event_id,
+    event_type,
+    agent,
+    session_id,
+    invocation_id,
+    user_id,
+    trace_id,
+    span_id,
+    parent_span_id,
+    content,
+    content_parts,
+    attributes,
+    latency_ms,
+    status,
+    error_message,
+    is_truncated,
+    raw_prompt_token_count,
+    raw_uncached_input_token_count,
+    raw_cached_content_token_count,
+    raw_cache_creation_input_token_count,
+    raw_candidates_token_count,
+    raw_total_token_count,
+    _norm_prompt_token_count,
+    _norm_uncached_input_token_count,
+    _norm_total_token_count
+  FROM normalized_usage_cte
   QUALIFY event_id IS NULL
     OR ROW_NUMBER() OVER (
          PARTITION BY event_id
          ORDER BY
            timestamp ASC,
-           IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC,
-           SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64) DESC NULLS LAST,
-           SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64) DESC NULLS LAST,
-           IF(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NOT NULL, 0, 1) ASC,
+           IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,
+           _norm_total_token_count DESC NULLS LAST,
+           IF(raw_cached_content_token_count IS NOT NULL, 0, 1) ASC,
+           raw_cached_content_token_count DESC NULLS LAST,
+           raw_candidates_token_count DESC NULLS LAST,
+           IF(_norm_prompt_token_count IS NOT NULL, 0, 1) ASC,
+           _norm_prompt_token_count DESC NULLS LAST,
+           IF(raw_uncached_input_token_count IS NOT NULL, 0, 1) ASC,
            IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC,
            IF(latency_ms IS NOT NULL, 0, 1) ASC,
+           CASE
+             WHEN user_id IS NOT NULL AND user_id != '' AND user_id != '(unknown)' THEN 0
+             WHEN user_id IS NOT NULL AND user_id != '' THEN 1
+             ELSE 2
+           END ASC,
            LENGTH(COALESCE(TO_JSON_STRING(attributes), '')) DESC,
            COALESCE(TO_JSON_STRING(attributes), '') DESC,
            COALESCE(TO_JSON_STRING(content), '') DESC
@@ -118,7 +220,16 @@ tool_deduped_cte AS (
     latency_ms,
     status,
     error_message,
-    is_truncated
+    is_truncated,
+    raw_prompt_token_count,
+    raw_uncached_input_token_count,
+    raw_cached_content_token_count,
+    raw_cache_creation_input_token_count,
+    raw_candidates_token_count,
+    raw_total_token_count,
+    _norm_prompt_token_count,
+    _norm_uncached_input_token_count,
+    _norm_total_token_count
   FROM event_id_deduped_cte
   QUALIFY event_type IS NULL
     OR event_type != 'TOOL_COMPLETED'
@@ -157,6 +268,15 @@ indexed_events_cte AS (
     status,
     error_message,
     is_truncated,
+    raw_prompt_token_count,
+    raw_uncached_input_token_count,
+    raw_cached_content_token_count,
+    raw_cache_creation_input_token_count,
+    raw_candidates_token_count,
+    raw_total_token_count,
+    _norm_prompt_token_count,
+    _norm_uncached_input_token_count,
+    _norm_total_token_count,
     ROW_NUMBER() OVER (
       PARTITION BY session_id, invocation_id
       ORDER BY
@@ -305,6 +425,15 @@ canonical_events_cte AS (
     e.status,
     e.error_message,
     e.is_truncated,
+    e.raw_prompt_token_count,
+    e.raw_uncached_input_token_count,
+    e.raw_cached_content_token_count,
+    e.raw_cache_creation_input_token_count,
+    e.raw_candidates_token_count,
+    e.raw_total_token_count,
+    e._norm_prompt_token_count,
+    e._norm_uncached_input_token_count,
+    e._norm_total_token_count,
     e._is_hook_fallback
   FROM indexed_events_cte AS e
   LEFT JOIN matched_hook_fallbacks_cte AS m
@@ -312,34 +441,6 @@ canonical_events_cte AS (
     AND e.invocation_id = m.invocation_id
     AND e._row_seq = m.hook_row_seq
   WHERE m.hook_row_seq IS NULL
-),
-parsed_usage_cte AS (
-  SELECT
-    timestamp,
-    event_id,
-    event_type,
-    agent,
-    session_id,
-    invocation_id,
-    user_id,
-    trace_id,
-    span_id,
-    parent_span_id,
-    content,
-    content_parts,
-    attributes,
-    latency_ms,
-    status,
-    error_message,
-    is_truncated,
-    _is_hook_fallback,
-    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') AS INT64) AS raw_prompt_token_count,
-    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') AS INT64) AS raw_uncached_input_token_count,
-    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.cached_content_token_count') AS INT64) AS raw_cached_content_token_count,
-    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.cache_creation_input_token_count') AS INT64) AS raw_cache_creation_input_token_count,
-    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64) AS raw_candidates_token_count,
-    SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64) AS raw_total_token_count
-  FROM canonical_events_cte
 )
 SELECT
   timestamp,
@@ -379,39 +480,14 @@ SELECT
     ) AS INT64
   ) AS exit_code,
   SAFE_CAST(JSON_VALUE(attributes, '$.step_index') AS INT64) AS step_index,
-  CASE
-    WHEN raw_uncached_input_token_count IS NOT NULL THEN raw_prompt_token_count
-    WHEN raw_prompt_token_count IS NOT NULL OR raw_cached_content_token_count IS NOT NULL THEN
-      COALESCE(raw_prompt_token_count, 0) + COALESCE(raw_cached_content_token_count, 0)
-    ELSE NULL
-  END AS prompt_token_count,
-  CASE
-    WHEN raw_uncached_input_token_count IS NOT NULL THEN raw_uncached_input_token_count
-    ELSE raw_prompt_token_count
-  END AS uncached_input_token_count,
+  _norm_prompt_token_count AS prompt_token_count,
+  _norm_uncached_input_token_count AS uncached_input_token_count,
   raw_cached_content_token_count AS cached_content_token_count,
   raw_cache_creation_input_token_count AS cache_creation_input_token_count,
   raw_candidates_token_count AS candidates_token_count,
-  CASE
-    WHEN raw_uncached_input_token_count IS NOT NULL THEN
-      COALESCE(
-        raw_total_token_count,
-        COALESCE(raw_prompt_token_count, 0)
-          + COALESCE(raw_cache_creation_input_token_count, 0)
-          + COALESCE(raw_candidates_token_count, 0)
-      )
-    WHEN raw_prompt_token_count IS NOT NULL
-      OR raw_cached_content_token_count IS NOT NULL
-      OR raw_cache_creation_input_token_count IS NOT NULL
-      OR raw_candidates_token_count IS NOT NULL
-      THEN COALESCE(raw_prompt_token_count, 0)
-        + COALESCE(raw_cached_content_token_count, 0)
-        + COALESCE(raw_cache_creation_input_token_count, 0)
-        + COALESCE(raw_candidates_token_count, 0)
-    ELSE raw_total_token_count
-  END AS total_token_count,
+  _norm_total_token_count AS total_token_count,
   SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_latency_ms,
   JSON_VALUE(attributes, '$.privacy_mode') AS privacy_mode,
   JSON_VALUE(attributes, '$.writer.version') AS plugin_version,
   _is_hook_fallback AS is_hook_fallback
-FROM parsed_usage_cte;
+FROM canonical_events_cte;

@@ -23,6 +23,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -636,6 +637,11 @@ def _open_sqlite_with_agent_events(rows: list[dict[str, object]]) -> sqlite3.Con
   conn.create_function("bq_safe_cast_int64", 1, _bq_safe_cast_int64)
   conn.create_function("bq_timestamp_diff_us", 2, _bq_timestamp_diff_us)
   conn.create_function("bq_safe_divide", 2, _bq_safe_divide)
+  conn.create_function(
+      "GREATEST",
+      2,
+      lambda a, b: None if (a is None or b is None) else max(a, b),
+  )
   conn.create_aggregate("bq_approx_quantile", 2, _BqApproxQuantileAgg)
 
   col_defs = ", ".join(
@@ -819,47 +825,62 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         "JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'",
         text,
     )
-    # Step 1: event_id deduplication with usage_metadata token presence and
-    # richness ranked strictly ahead of model presence and serialized attributes
-    # length so partial/live-planner rows without tokens never beat metered
-    # imported rows, and verbose metadata never beats complete rows.
+    # Step 1: event_id deduplication with legacy-normalized usage_metadata token
+    # totals ranked strictly ahead of explicit schema field presence, model
+    # presence, user_id attribution, and serialized attributes length so
+    # partial re-imports never drop cached tokens or beat metered rows.
     step1_sql = _extract_cte_body(text, "event_id_deduped_cte")
     self.assertRegex(
         step1_sql,
         r"ROW_NUMBER\(\)\s+OVER\s*\(\s*PARTITION BY event_id\s+ORDER BY\s+timestamp ASC",
     )
-    total_present_pos = step1_sql.find(
-        "IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC"
+    norm_total_present_pos = step1_sql.find(
+        "IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC"
     )
+    norm_total_desc_pos = step1_sql.find("_norm_total_token_count DESC NULLS LAST")
+    cached_present_pos = step1_sql.find(
+        "IF(raw_cached_content_token_count IS NOT NULL, 0, 1) ASC"
+    )
+    cached_desc_pos = step1_sql.find("raw_cached_content_token_count DESC NULLS LAST")
+    candidates_desc_pos = step1_sql.find("raw_candidates_token_count DESC NULLS LAST")
+    norm_prompt_present_pos = step1_sql.find(
+        "IF(_norm_prompt_token_count IS NOT NULL, 0, 1) ASC"
+    )
+    norm_prompt_desc_pos = step1_sql.find("_norm_prompt_token_count DESC NULLS LAST")
     uncached_present_pos = step1_sql.find(
-        "IF(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NOT NULL, 0, 1) ASC"
-    )
-    total_desc_pos = step1_sql.find(
-        "SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64) DESC NULLS LAST"
-    )
-    candidates_desc_pos = step1_sql.find(
-        "SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64) DESC NULLS LAST"
+        "IF(raw_uncached_input_token_count IS NOT NULL, 0, 1) ASC"
     )
     model_pos = step1_sql.find(
         "IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC"
     )
+    user_id_pos = step1_sql.find("WHEN user_id IS NOT NULL AND user_id != ''")
     attr_len_pos = step1_sql.find(
         "LENGTH(COALESCE(TO_JSON_STRING(attributes), '')) DESC"
     )
     for label, pos in (
-        ("total_token_count presence", total_present_pos),
-        ("uncached_input_token_count presence", uncached_present_pos),
-        ("total_token_count DESC", total_desc_pos),
-        ("candidates_token_count DESC", candidates_desc_pos),
+        ("_norm_total_token_count presence", norm_total_present_pos),
+        ("_norm_total_token_count DESC", norm_total_desc_pos),
+        ("raw_cached_content_token_count presence", cached_present_pos),
+        ("raw_cached_content_token_count DESC", cached_desc_pos),
+        ("raw_candidates_token_count DESC", candidates_desc_pos),
+        ("_norm_prompt_token_count presence", norm_prompt_present_pos),
+        ("_norm_prompt_token_count DESC", norm_prompt_desc_pos),
+        ("raw_uncached_input_token_count presence", uncached_present_pos),
         ("model presence", model_pos),
+        ("user_id presence", user_id_pos),
         ("attributes length", attr_len_pos),
     ):
       self.assertGreaterEqual(pos, 0, f"Missing {label} tie-breaker in Step 1")
-    self.assertLess(total_present_pos, total_desc_pos)
-    self.assertLess(total_desc_pos, candidates_desc_pos)
-    self.assertLess(candidates_desc_pos, uncached_present_pos)
+    self.assertLess(norm_total_present_pos, norm_total_desc_pos)
+    self.assertLess(norm_total_desc_pos, cached_present_pos)
+    self.assertLess(cached_present_pos, cached_desc_pos)
+    self.assertLess(cached_desc_pos, candidates_desc_pos)
+    self.assertLess(candidates_desc_pos, norm_prompt_present_pos)
+    self.assertLess(norm_prompt_present_pos, norm_prompt_desc_pos)
+    self.assertLess(norm_prompt_desc_pos, uncached_present_pos)
     self.assertLess(uncached_present_pos, model_pos)
-    self.assertLess(model_pos, attr_len_pos)
+    self.assertLess(model_pos, user_id_pos)
+    self.assertLess(user_id_pos, attr_len_pos)
     self.assertIn("COALESCE(TO_JSON_STRING(attributes), '') DESC", step1_sql)
     self.assertIn("COALESCE(TO_JSON_STRING(content), '') DESC", step1_sql)
     self.assertNotRegex(step1_sql, r"\bevent_id\s+ASC\b")
@@ -1025,7 +1046,11 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     self.assertRegex(
         code,
         r"WHEN\s+raw_uncached_input_token_count\s+IS\s+NOT\s+NULL\s+THEN\s+raw_uncached_input_token_count\s+"
-        r"ELSE\s+raw_prompt_token_count\s+END\s+AS\s+uncached_input_token_count",
+        r"ELSE\s+raw_prompt_token_count\s+END\s+AS\s+_norm_uncached_input_token_count",
+    )
+    self.assertRegex(
+        code,
+        r"_norm_uncached_input_token_count\s+AS\s+uncached_input_token_count",
     )
     self.assertRegex(
         code,
@@ -1332,6 +1357,84 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         r"COALESCE\(cache_creation_input_token_count,\s*0\)\s*\*\s*\(cache_write_per_1m_usd\s*-\s*uncached_input_per_1m_usd\)",
     )
 
+    # Behavioral SQLite execution of the actual v_antigravity_daily_estimated_cost
+    # view SQL against premium (+$1.50/1M write -> -$1.50 net savings) and
+    # discounted (+$0.50/1M write vs $2.00/1M uncached -> +$1.50 net savings)
+    # cache-write fixtures, killing both inner and outer IF(... < 0, 0, ...) clamps.
+    def _eval_pricing_view(cost_view_sql: str) -> dict[str, dict[str, object]]:
+      conn = _open_sqlite_with_agent_events([])
+      try:
+        conn.execute(
+            "CREATE TABLE v_antigravity_daily_usage_by_model ("
+            "event_date TEXT, agy_project TEXT, model TEXT, sessions INTEGER, "
+            "active_users INTEGER, llm_calls INTEGER, llm_errors INTEGER, "
+            "prompt_token_count INTEGER, uncached_input_token_count INTEGER, "
+            "cached_content_token_count INTEGER, cache_creation_input_token_count INTEGER, "
+            "candidates_token_count INTEGER, total_token_count INTEGER, cache_hit_share REAL)"
+        )
+        conn.execute(
+            "CREATE TABLE antigravity_model_pricing ("
+            "model_pattern TEXT, uncached_input_per_1m_usd REAL, "
+            "cached_input_per_1m_usd REAL, cache_write_per_1m_usd REAL, "
+            "output_per_1m_usd REAL, effective_date TEXT, notes TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO antigravity_model_pricing VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("custom-premium%", 2.0, 0.5, 3.5, 10.0, "2026-01-01", "premium write"),
+                ("custom-discount%", 2.0, 0.5, 0.5, 10.0, "2026-01-01", "discounted write"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO v_antigravity_daily_usage_by_model VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("2026-12-03", "proj-p", "custom-premium-1", 1, 1, 1, 0, 0, 0, 0, 1_000_000, 0, 1_000_000, 0.0),
+                ("2026-12-03", "proj-d", "custom-discount-1", 1, 1, 1, 0, 0, 0, 0, 1_000_000, 0, 1_000_000, 0.0),
+            ],
+        )
+        cleaned = _strip_sql_comments_preserving_strings(cost_view_sql)
+        as_match = re.search(r"\bAS\s+(?=WITH\b|SELECT\b)", cleaned, re.IGNORECASE)
+        self.assertIsNotNone(as_match)
+        q = _transpile_bq_query_to_sqlite(cleaned[as_match.end() :])
+        q = q.replace(
+            "`{PROJECT}.{DATASET}.v_antigravity_daily_usage_by_model`",
+            "v_antigravity_daily_usage_by_model",
+        ).replace(
+            "`{PROJECT}.{DATASET}.antigravity_model_pricing`",
+            "antigravity_model_pricing",
+        )
+        rows = [dict(r) for r in conn.execute(q).fetchall()]
+        return {str(r["model"]): r for r in rows}
+      finally:
+        conn.close()
+
+    pricing_rows = _eval_pricing_view(view_sql)
+    self.assertEqual(pricing_rows["custom-premium-1"]["estimated_net_cache_savings_usd"], -1.5)
+    self.assertEqual(pricing_rows["custom-discount-1"]["estimated_net_cache_savings_usd"], 1.5)
+
+    # Mutants: clamping write diff or full net savings via IF(... < 0, 0, ...) fails.
+    mutant_clamp_diff = view_sql.replace(
+        "(cache_write_per_1m_usd - uncached_input_per_1m_usd)",
+        "IF((cache_write_per_1m_usd - uncached_input_per_1m_usd) < 0, 0.0, (cache_write_per_1m_usd - uncached_input_per_1m_usd))",
+        1,
+    )
+    self.assertNotEqual(mutant_clamp_diff, view_sql)
+    self.assertEqual(
+        _eval_pricing_view(mutant_clamp_diff)["custom-discount-1"]["estimated_net_cache_savings_usd"],
+        0.0,
+    )
+    mutant_clamp_net = re.sub(
+        r"ROUND\(\s*\(\s*\(\s*COALESCE\(cached_content_token_count,\s*0\)[\s\S]*?\)\s*/\s*1000000\.0,\s*6\s*\)",
+        "ROUND(IF((((COALESCE(cached_content_token_count, 0) * (uncached_input_per_1m_usd - cached_input_per_1m_usd)) - (COALESCE(cache_creation_input_token_count, 0) * (cache_write_per_1m_usd - uncached_input_per_1m_usd))) / 1000000.0) < 0, 0.0, ((COALESCE(cached_content_token_count, 0) * (uncached_input_per_1m_usd - cached_input_per_1m_usd)) - (COALESCE(cache_creation_input_token_count, 0) * (cache_write_per_1m_usd - uncached_input_per_1m_usd))) / 1000000.0), 6)",
+        view_sql,
+        count=1,
+    )
+    self.assertNotEqual(mutant_clamp_net, view_sql)
+    self.assertEqual(
+        _eval_pricing_view(mutant_clamp_net)["custom-premium-1"]["estimated_net_cache_savings_usd"],
+        0.0,
+    )
+
     # All USD output columns in the estimated cost view must be explicitly
     # prefixed `estimated_`.
     usd_aliases = [
@@ -1443,6 +1546,54 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         stmts[5],
         r"user_id\s*!=\s*'\(unknown\)'",
         "Query 6 must exclude unattributed '(unknown)' rows",
+    )
+
+    # Behavioral SQLite test for Query 6: NULL, '', '(unknown)', and valid
+    # user_id rows in v_antigravity_daily_usage_by_user so swapping AND -> OR
+    # leaks excluded rows.
+    def _run_q6(q6_bq_sql: str) -> list[dict[str, object]]:
+      conn = _open_sqlite_with_agent_events([])
+      try:
+        conn.execute(
+            "CREATE TABLE v_antigravity_daily_usage_by_user ("
+            "event_date TEXT, user_id TEXT, agy_project TEXT, sessions INTEGER, "
+            "turns INTEGER, llm_calls INTEGER, llm_errors INTEGER, tool_calls INTEGER, "
+            "tool_failures INTEGER, prompt_token_count INTEGER, "
+            "uncached_input_token_count INTEGER, cached_content_token_count INTEGER, "
+            "cache_creation_input_token_count INTEGER, candidates_token_count INTEGER, "
+            "total_token_count INTEGER, cache_hit_share REAL)"
+        )
+        conn.executemany(
+            "INSERT INTO v_antigravity_daily_usage_by_user VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("2026-12-03", None, "proj-q6", 1, 1, 1, 0, 0, 0, 10, 10, 0, 0, 5, 15, 0.0),
+                ("2026-12-03", "", "proj-q6", 1, 1, 1, 0, 0, 0, 10, 10, 0, 0, 5, 15, 0.0),
+                ("2026-12-03", "(unknown)", "proj-q6", 1, 1, 1, 0, 0, 0, 10, 10, 0, 0, 5, 15, 0.0),
+                ("2026-12-03", "alice@example.com", "proj-q6", 1, 2, 3, 0, 1, 0, 40, 20, 20, 0, 10, 50, 0.5),
+            ],
+        )
+        q6_clean = _strip_sql_comments_preserving_strings(q6_bq_sql)
+        q6_clean = q6_clean.replace("DATE(@start)", "'2026-12-03'").replace("DATE(@end)", "'2026-12-04'")
+        q6_sqlite = _transpile_bq_query_to_sqlite(q6_clean).replace(
+            "`{PROJECT}.{DATASET}.v_antigravity_daily_usage_by_user`",
+            "v_antigravity_daily_usage_by_user",
+        )
+        return [dict(r) for r in conn.execute(q6_sqlite).fetchall()]
+      finally:
+        conn.close()
+
+    q6_rows = _run_q6(stmts[5])
+    self.assertEqual([r["user_id"] for r in q6_rows], ["alice@example.com"])
+    q6_or_mutant = stmts[5].replace(
+        "    AND user_id != ''\n    AND user_id != '(unknown)'",
+        "    AND (user_id != '' OR user_id != '(unknown)')",
+        1,
+    )
+    self.assertNotEqual(q6_or_mutant, stmts[5])
+    q6_or_rows = _run_q6(q6_or_mutant)
+    self.assertEqual(
+        {r["user_id"] for r in q6_or_rows},
+        {"", "(unknown)", "alice@example.com"},
     )
 
     # Behavioral SQLite test for Query 4: a single turn spanning UTC midnight
@@ -1905,6 +2056,23 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bigquery.tables.getData", recipe_c_norm)
     self.assertIn("bigquery.datasets.get", recipe_c_norm)
     self.assertIn("bigquery.datasets.setIamPolicy", recipe_c_norm)
+    self.assertIn("default dataset acls", recipe_c_norm.lower())
+    self.assertIn("fine-grained dataset acls", recipe_c_norm.lower())
+    self.assertIn("bq show --dataset_view=ACL", recipe_c_norm)
+    self.assertIn("bq update --update_mode=UPDATE_ACL", recipe_c_norm)
+    self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
+    self.assertRegex(
+        recipe_c_norm.lower(),
+        r"`bigquery\.datasets\.setiampolicy` instead of `bigquery\.datasets\.update`",
+    )
+    self.assertRegex(
+        recipe_c_norm.lower(),
+        r"fine-grained dataset acls[^.]*\*\*both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views require \*\*`bigquery\.datasets\.setiampolicy`\*\*",
+    )
+    self.assertNotIn(
+        "fine-grained dataset acls**: initial registration uses bigquery.datasets.get + bigquery.datasets.update",
+        recipe_c_norm.lower(),
+    )
     self.assertIn("roles/bigquery.dataOwner", recipe_c_norm)
     self.assertIn("roles/bigquery.dataViewer", recipe_c_norm)
     self.assertIn("roles/bigquery.dataEditor", recipe_c_norm)
@@ -1920,6 +2088,13 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("set -euo pipefail", recipe_a)
     self.assertNotIn("| bq ", recipe_a)
     recipe_a_bash = "\n".join(re.findall(r"```bash\n([\s\S]*?)```", recipe_a))
+    self.assertIn('if ! bq --project_id="${PROJECT}" show --dataset', recipe_a_bash)
+    subprocess.run(
+        ["bash", "-n", "-"],
+        input=recipe_a_bash,
+        text=True,
+        check=True,
+    )
     self.assertRegex(
         recipe_a_bash,
         r"gcloud\s+iam\s+roles\s+create\s+bqaaDatasetMetadata[\s\S]*?--permissions=\"bigquery\.datasets\.get\"",
@@ -3037,6 +3212,110 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertEqual(lvz_res["dedup"][0]["uncached_input_token_count"], 35)
     self.assertEqual(lvz_res["by_model"][0]["total_token_count"], 55)
 
+    # Pair F: Legacy cached row (no uncached_input_token_count, raw total=15,
+    # normalized total=1015) vs partial re-import (uncached_input_token_count=10,
+    # cached=0, raw/normalized total=15) MUST keep the legacy cached row in both
+    # input row orderings.
+    legacy_cached_row = schema.make_row(
+        event_type="LLM_RESPONSE",
+        session_id="sess-rank-6",
+        invocation_id="sess-rank-6:inv-1",
+        event_id="evt-rank-legacy-cached",
+        timestamp="2026-12-03T13:05:00.000000Z",
+        content={"content": "Ok", "content_bytes": 2},
+        attributes={
+            "source": "MODEL",
+            "model": "gemini-2.5-pro",
+            "agy_project": "proj-rank-legacy-cached",
+            "usage_metadata": {
+                "prompt_token_count": 10,
+                "cached_content_token_count": 1000,
+                "candidates_token_count": 5,
+                "total_token_count": 15,
+            },
+        },
+    )
+    partial_reimport_row = schema.make_row(
+        event_type="LLM_RESPONSE",
+        session_id="sess-rank-6",
+        invocation_id="sess-rank-6:inv-1",
+        event_id="evt-rank-legacy-cached",
+        timestamp="2026-12-03T13:05:00.000000Z",
+        content={"content": "Ok", "content_bytes": 2},
+        attributes={
+            "source": "MODEL",
+            "model": "gemini-2.5-pro",
+            "agy_project": "proj-rank-legacy-cached",
+            "usage_metadata": {
+                "prompt_token_count": 10,
+                "uncached_input_token_count": 10,
+                "cached_content_token_count": 0,
+                "candidates_token_count": 5,
+                "total_token_count": 15,
+            },
+        },
+    )
+    for ordered_rows in (
+        [legacy_cached_row, partial_reimport_row],
+        [partial_reimport_row, legacy_cached_row],
+    ):
+      f_res = _eval_views_in_sqlite(ordered_rows)
+      self.assertEqual(len(f_res["dedup"]), 1)
+      self.assertEqual(f_res["dedup"][0]["total_token_count"], 1015)
+      self.assertEqual(f_res["dedup"][0]["cached_content_token_count"], 1000)
+      self.assertEqual(f_res["dedup"][0]["prompt_token_count"], 1010)
+      self.assertEqual(f_res["dedup"][0]["uncached_input_token_count"], 10)
+      self.assertEqual(f_res["by_model"][0]["total_token_count"], 1015)
+      self.assertEqual(f_res["by_model"][0]["cached_content_token_count"], 1000)
+
+    # Pair G: Non-empty attributed user_id beats NULL / '(unknown)' on
+    # otherwise identical duplicate rows in both row orderings.
+    for anon_uid in (None, "(unknown)"):
+      anon_row = schema.make_row(
+          event_type="LLM_RESPONSE",
+          session_id="sess-rank-7",
+          invocation_id="sess-rank-7:inv-1",
+          event_id="evt-rank-user-attr",
+          timestamp="2026-12-03T13:06:00.000000Z",
+          user_id=anon_uid,
+          content={"content": "Ok", "content_bytes": 2},
+          attributes={
+              "source": "MODEL",
+              "model": "gemini-2.5-pro",
+              "agy_project": "proj-rank-user",
+              "usage_metadata": {
+                  "prompt_token_count": 10,
+                  "uncached_input_token_count": 10,
+                  "candidates_token_count": 5,
+                  "total_token_count": 15,
+              },
+          },
+      )
+      named_row = schema.make_row(
+          event_type="LLM_RESPONSE",
+          session_id="sess-rank-7",
+          invocation_id="sess-rank-7:inv-1",
+          event_id="evt-rank-user-attr",
+          timestamp="2026-12-03T13:06:00.000000Z",
+          user_id="alice@example.com",
+          content={"content": "Ok", "content_bytes": 2},
+          attributes={
+              "source": "MODEL",
+              "model": "gemini-2.5-pro",
+              "agy_project": "proj-rank-user",
+              "usage_metadata": {
+                  "prompt_token_count": 10,
+                  "uncached_input_token_count": 10,
+                  "candidates_token_count": 5,
+                  "total_token_count": 15,
+              },
+          },
+      )
+      for ordered_rows in ([anon_row, named_row], [named_row, anon_row]):
+        g_res = _eval_views_in_sqlite(ordered_rows)
+        self.assertEqual(len(g_res["dedup"]), 1)
+        self.assertEqual(g_res["dedup"][0]["user_id"], "alice@example.com")
+
     # 6. Negative / mutation checks: bypassing any dedup predicate or restoring
     # the old coarse/length-first clauses MUST fail.
     dedup_sql = (_VIEWS_DIR / "v_antigravity_events_dedup.sql").read_text(encoding="utf-8")
@@ -3074,11 +3353,12 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     )
 
     # 6c. Putting LENGTH(attributes) ahead of tokens/model fails ranking check,
-    # and putting model presence ahead of total_token_count loses Pair D tokens.
+    # putting model presence ahead of _norm_total_token_count loses Pair D tokens,
+    # and ranking on raw_total_token_count + raw_uncached_input_token_count fails Pair F.
     mutant_len_first = dedup_sql.replace(
-        "           IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC,\n",
+        "           IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,\n",
         "           LENGTH(COALESCE(TO_JSON_STRING(attributes), '')) DESC,\n"
-        "           IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC,\n",
+        "           IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,\n",
         1,
     ).replace(
         "           LENGTH(COALESCE(TO_JSON_STRING(attributes), '')) DESC,\n"
@@ -3095,14 +3375,14 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertEqual(mutant_rank["evt-rank-tokens"]["total_token_count"], 10)
 
     mutant_model_first = dedup_sql.replace(
-        "           IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC,\n",
+        "           IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,\n",
         "           IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC,\n"
-        "           IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC,\n",
+        "           IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,\n",
         1,
     ).replace(
-        "           IF(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NOT NULL, 0, 1) ASC,\n"
+        "           IF(raw_uncached_input_token_count IS NOT NULL, 0, 1) ASC,\n"
         "           IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC,",
-        "           IF(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NOT NULL, 0, 1) ASC,",
+        "           IF(raw_uncached_input_token_count IS NOT NULL, 0, 1) ASC,",
         1,
     )
     self.assertNotEqual(mutant_model_first, dedup_sql)
@@ -3115,20 +3395,49 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertEqual(mvt_mut["by_model"][0]["total_token_count"], 0)
 
     mutant_uncached_before_total = dedup_sql.replace(
-        "           IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC,\n",
-        "           IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC,\n"
-        "           IF(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NOT NULL, 0, 1) ASC,\n",
+        "           IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,\n",
+        "           IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,\n"
+        "           IF(raw_uncached_input_token_count IS NOT NULL, 0, 1) ASC,\n",
         1,
     ).replace(
-        "           SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64) DESC NULLS LAST,\n"
-        "           IF(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NOT NULL, 0, 1) ASC,",
-        "           SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64) DESC NULLS LAST,",
+        "           _norm_prompt_token_count DESC NULLS LAST,\n"
+        "           IF(raw_uncached_input_token_count IS NOT NULL, 0, 1) ASC,",
+        "           _norm_prompt_token_count DESC NULLS LAST,",
         1,
     )
     self.assertNotEqual(mutant_uncached_before_total, dedup_sql)
     lvz_mut = _eval_views_in_sqlite(legacy_vs_zero_new_rows, dedup_sql=mutant_uncached_before_total)
     self.assertEqual(lvz_mut["dedup"][0]["total_token_count"], 0)
     self.assertEqual(lvz_mut["by_model"][0]["total_token_count"], 0)
+
+    mutant_raw_total_before_norm = dedup_sql.replace(
+        "           IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,\n"
+        "           _norm_total_token_count DESC NULLS LAST,\n"
+        "           IF(raw_cached_content_token_count IS NOT NULL, 0, 1) ASC,\n"
+        "           raw_cached_content_token_count DESC NULLS LAST,\n"
+        "           raw_candidates_token_count DESC NULLS LAST,\n"
+        "           IF(_norm_prompt_token_count IS NOT NULL, 0, 1) ASC,\n"
+        "           _norm_prompt_token_count DESC NULLS LAST,\n"
+        "           IF(raw_uncached_input_token_count IS NOT NULL, 0, 1) ASC,",
+        "           IF(raw_total_token_count IS NOT NULL, 0, 1) ASC,\n"
+        "           raw_total_token_count DESC NULLS LAST,\n"
+        "           IF(raw_uncached_input_token_count IS NOT NULL, 0, 1) ASC,\n"
+        "           IF(raw_cached_content_token_count IS NOT NULL, 0, 1) ASC,\n"
+        "           raw_cached_content_token_count DESC NULLS LAST,\n"
+        "           raw_candidates_token_count DESC NULLS LAST,\n"
+        "           IF(_norm_prompt_token_count IS NOT NULL, 0, 1) ASC,\n"
+        "           _norm_prompt_token_count DESC NULLS LAST,",
+        1,
+    )
+    self.assertNotEqual(mutant_raw_total_before_norm, dedup_sql)
+    f_mut = _eval_views_in_sqlite(
+        [legacy_cached_row, partial_reimport_row],
+        dedup_sql=mutant_raw_total_before_norm,
+    )
+    self.assertEqual(f_mut["dedup"][0]["total_token_count"], 15)
+    self.assertEqual(f_mut["dedup"][0]["cached_content_token_count"], 0)
+    self.assertEqual(f_mut["by_model"][0]["total_token_count"], 15)
+    self.assertEqual(f_mut["by_model"][0]["cached_content_token_count"], 0)
 
     # 6d. Bypassing is_hook_fallback filter in by_model leaks '(unknown)' spend.
     mutant_by_model = by_model_sql.replace(
@@ -3408,9 +3717,42 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("roles/bigquery.dataEditor", text)
     self.assertIn("Who runs view upgrades", prereq_norm)
     self.assertIn("before* Authorized View registration", prereq_norm)
+    self.assertIn("default dataset acls", prereq_norm.lower())
+    self.assertIn("fine-grained dataset acls", prereq_norm.lower())
+    self.assertIn("bq show --dataset_view=ACL", prereq_norm)
+    self.assertIn("bq update --update_mode=UPDATE_ACL", prereq_norm)
+    self.assertNotRegex(" ".join(text.split()).lower(), r"bq update[^`\"')]*--dataset_view")
+    self.assertRegex(
+        prereq_norm.lower(),
+        r"`bigquery\.datasets\.setiampolicy` instead of `bigquery\.datasets\.update`",
+    )
+    self.assertRegex(
+        prereq_norm.lower(),
+        r"fine-grained dataset acls[^.]*\*\*both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views require \*\*`bigquery\.datasets\.setiampolicy`\*\*",
+    )
+    self.assertNotIn(
+        "initial authorized view registration still uses `bigquery.datasets.get` + `bigquery.datasets.update`",
+        prereq_norm.lower(),
+    )
     self.assertIn("4 authorized rollup views", prereq_norm)
     self.assertIn("4 authorized rollup views", deploy_norm)
-    self.assertIn("with `v_antigravity_events_dedup` unchanged", deploy_norm)
+    self.assertIn("default dataset acls", deploy_norm.lower())
+    self.assertIn("fine-grained dataset acls", deploy_norm.lower())
+    self.assertIn("bq show --dataset_view=ACL", deploy_norm)
+    self.assertIn("bq update --update_mode=UPDATE_ACL", deploy_norm)
+    self.assertRegex(
+        deploy_norm.lower(),
+        r"`bigquery\.datasets\.setiampolicy` instead of `bigquery\.datasets\.update`",
+    )
+    self.assertRegex(
+        deploy_norm.lower(),
+        r"under \*\*fine-grained dataset acls\*\*[^.]*\*\*both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades require `bigquery\.datasets\.setiampolicy`",
+    )
+    self.assertNotIn(
+        "suffices for initial authorized view registration and—under **default dataset acls**",
+        deploy_norm.lower(),
+    )
+    self.assertIn("v_antigravity_events_dedup` is unchanged", deploy_norm)
     self.assertIn("agent_analytics_raw", deploy_section)
     self.assertIn("agent_analytics_reporting", deploy_section)
     self.assertIn("set -euo pipefail", deploy_section)
