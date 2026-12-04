@@ -40,6 +40,8 @@ schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
 _MAX_EMITTED_STEPS = 4096
 _MAX_USER_INPUT_HASHES = 32
 _MAX_OPEN_TOOL_SPANS = 256
+_MAX_COMPLETED_TOOL_SPANS = 256
+_MAX_PENDING_LLM_CALLS = 64
 _MAX_PLANNER_STEPS = 64
 _MAX_STEP_TOOL_META = 64
 _MAX_PLANNER_TOOL_NAMES = 64
@@ -143,10 +145,6 @@ def _state_prefix(conversation_id: str) -> str:
   return f"conv-{_conv_digest(conversation_id)}"
 
 
-def _replay_prefix(conversation_id: str) -> str:
-  return f"replay-{_conv_digest(conversation_id)}"
-
-
 def path_hash(path_str: str) -> str:
   """Returns a content-free short SHA-256 digest for a file path."""
   return hashlib.sha256(path_str.encode("utf-8")).hexdigest()[:24] if path_str else ""
@@ -167,20 +165,25 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "updated_at": time.time(),
       "session_started": False,
       "invocation_num": 0,
+      "max_invocation_num": 0,
       "invocation_id": "",
       "trace_id": "",
       "invocation_span_id": "",
       "invocation_start_ms": 0,
       "turn_active": False,
       "turn_preseeded": False,
+      "backlog_post_inv_seen": False,
       "turn_user_hash": "",
       "pre_inv_step_baseline": 0,
       "fallback_seq": 0,
+      "current_call_index": None,
+      "pending_llm_call_indices": [],
       "last_assistant_text": "",
       "last_assistant_text_bytes": 0,
       "last_assistant_text_truncated": False,
       "last_model": "",
       "open_tool_spans": {},
+      "completed_tool_spans": {},
       "step_tool_meta": {},
       "pending_planner_tool_names": [],
       "transcript_offset": 0,
@@ -225,6 +228,63 @@ def _sanitize_open_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
         "step_idx": clean_step,
     }
   return out
+
+
+def _sanitize_completed_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, dict[str, Any]] = {}
+  items = list(raw.items())[-_MAX_COMPLETED_TOOL_SPANS:]
+  for k, v in items:
+    if not isinstance(k, str) or not k or not isinstance(v, dict):
+      continue
+    span_id = v.get("span_id")
+    completed_ms = v.get("completed_ms")
+    name = v.get("name")
+    step_idx = v.get("step_idx")
+    clean_step = (
+        step_idx
+        if isinstance(step_idx, int) and not isinstance(step_idx, bool)
+        else None
+    )
+    entry: dict[str, Any] = {
+        "span_id": str(span_id)[:64] if isinstance(span_id, str) else "",
+        "completed_ms": (
+            completed_ms
+            if isinstance(completed_ms, int)
+            and not isinstance(completed_ms, bool)
+            and completed_ms >= 0
+            else 0
+        ),
+        "name": str(name)[:128] if isinstance(name, str) else "unknown",
+        "step_idx": clean_step,
+    }
+    for id_key, max_len in (
+        ("trace_id", 64),
+        ("invocation_id", 128),
+        ("parent_span_id", 64),
+    ):
+      val = v.get(id_key)
+      if isinstance(val, str) and val:
+        entry[id_key] = val[:max_len]
+    out[k[:128]] = entry
+  return out
+
+
+def _sanitize_call_index(raw: Any) -> int | None:
+  if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+    return raw
+  return None
+
+
+def _sanitize_call_index_list(raw: Any) -> list[int]:
+  if not isinstance(raw, list):
+    return []
+  return [
+      x
+      for x in raw[-_MAX_PENDING_LLM_CALLS:]
+      if isinstance(x, int) and not isinstance(x, bool) and x >= 0
+  ]
 
 
 def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
@@ -346,7 +406,10 @@ def _read_json_nofollow(
 
 
 def _read_replay_file(
-    replay_path: Path, conversation_id: str
+    replay_path: Path,
+    conversation_id: str,
+    *,
+    privacy_mode: str | None = None,
 ) -> dict[str, Any]:
   merged = _default_state(conversation_id)
   try:
@@ -367,6 +430,15 @@ def _read_replay_file(
   inv_num = parsed.get("invocation_num")
   if isinstance(inv_num, int) and not isinstance(inv_num, bool) and inv_num >= 0:
     merged["invocation_num"] = inv_num
+  max_inv_num = parsed.get("max_invocation_num")
+  if (
+      isinstance(max_inv_num, int)
+      and not isinstance(max_inv_num, bool)
+      and max_inv_num >= 0
+  ):
+    merged["max_invocation_num"] = max(max_inv_num, merged["invocation_num"])
+  else:
+    merged["max_invocation_num"] = merged["invocation_num"]
   inv_start = parsed.get("invocation_start_ms")
   if isinstance(inv_start, int) and not isinstance(inv_start, bool) and inv_start >= 0:
     merged["invocation_start_ms"] = inv_start
@@ -385,6 +457,9 @@ def _read_replay_file(
   turn_preseeded = parsed.get("turn_preseeded")
   if isinstance(turn_preseeded, bool):
     merged["turn_preseeded"] = turn_preseeded
+  backlog_post = parsed.get("backlog_post_inv_seen")
+  if isinstance(backlog_post, bool):
+    merged["backlog_post_inv_seen"] = backlog_post
   turn_user_hash = parsed.get("turn_user_hash")
   if _is_hex_hash(turn_user_hash):
     merged["turn_user_hash"] = turn_user_hash
@@ -398,6 +473,16 @@ def _read_replay_file(
   reply_truncated = parsed.get("last_assistant_text_truncated")
   if isinstance(reply_truncated, bool):
     merged["last_assistant_text_truncated"] = reply_truncated
+  reply_text = parsed.get("last_assistant_text")
+  if (
+      privacy_mode != "metadata_only"
+      and isinstance(reply_text, str)
+      and reply_text
+  ):
+    merged["last_assistant_text"] = reply_text
+    _re_redact_loaded_reply_text(merged, is_legacy=False)
+  elif privacy_mode == "metadata_only":
+    _drop_text_for_privacy_mode(merged, privacy_mode)
   last_model = parsed.get("last_model")
   if isinstance(last_model, str) and last_model:
     merged["last_model"] = last_model[:128]
@@ -408,6 +493,12 @@ def _read_replay_file(
       and fallback_seq >= 0
   ):
     merged["fallback_seq"] = fallback_seq
+  merged["current_call_index"] = _sanitize_call_index(
+      parsed.get("current_call_index")
+  )
+  merged["pending_llm_call_indices"] = _sanitize_call_index_list(
+      parsed.get("pending_llm_call_indices")
+  )
   emitted = parsed.get("emitted_steps")
   if isinstance(emitted, list):
     merged["emitted_steps"] = [
@@ -435,6 +526,9 @@ def _read_replay_file(
   merged["open_tool_spans"] = _sanitize_open_tool_spans(
       parsed.get("open_tool_spans")
   )
+  merged["completed_tool_spans"] = _sanitize_completed_tool_spans(
+      parsed.get("completed_tool_spans")
+  )
   merged["step_tool_meta"] = _sanitize_step_tool_meta(
       parsed.get("step_tool_meta")
   )
@@ -455,7 +549,9 @@ def _read_state_file(
     parsed = _read_json_nofollow(path, raise_on_io_error=True)
   except FileNotFoundError:
     if replay_path is not None:
-      return _read_replay_file(replay_path, conversation_id)
+      return _read_replay_file(
+          replay_path, conversation_id, privacy_mode=privacy_mode
+      )
     return _default_state(conversation_id)
   if parsed is None:
     return _default_state(conversation_id)
@@ -463,6 +559,8 @@ def _read_state_file(
   merged.update(parsed)
   if not isinstance(merged.get("open_tool_spans"), dict):
     merged["open_tool_spans"] = {}
+  if not isinstance(merged.get("completed_tool_spans"), dict):
+    merged["completed_tool_spans"] = {}
   if not isinstance(merged.get("step_tool_meta"), dict):
     merged["step_tool_meta"] = {}
   if not isinstance(merged.get("pending_planner_tool_names"), list):
@@ -477,6 +575,27 @@ def _read_state_file(
     merged["pending_hook_turns"] = []
   if not isinstance(merged.get("transcript_emitted_user_hashes"), list):
     merged["transcript_emitted_user_hashes"] = []
+  merged["pending_llm_call_indices"] = _sanitize_call_index_list(
+      merged.get("pending_llm_call_indices")
+  )
+  merged["current_call_index"] = _sanitize_call_index(
+      merged.get("current_call_index")
+  )
+  if (
+      not isinstance(merged.get("max_invocation_num"), int)
+      or isinstance(merged.get("max_invocation_num"), bool)
+      or int(merged.get("max_invocation_num") or 0) < 0
+  ):
+    merged["max_invocation_num"] = (
+        int(merged["invocation_num"])
+        if isinstance(merged.get("invocation_num"), int)
+        and not isinstance(merged.get("invocation_num"), bool)
+        and int(merged["invocation_num"]) >= 0
+        else 0
+    )
+  merged["backlog_post_inv_seen"] = bool(
+      merged.get("backlog_post_inv_seen") is True
+  )
   if not isinstance(merged.get("last_assistant_text"), str):
     merged["last_assistant_text"] = ""
   version = parsed.get("version")
@@ -625,6 +744,15 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
     keys = list(spans.keys())[-_MAX_OPEN_TOOL_SPANS:]
     state["open_tool_spans"] = {k: spans[k] for k in keys}
 
+  cspans = state.get("completed_tool_spans")
+  if isinstance(cspans, dict) and len(cspans) > _MAX_COMPLETED_TOOL_SPANS:
+    keys = list(cspans.keys())[-_MAX_COMPLETED_TOOL_SPANS:]
+    state["completed_tool_spans"] = {k: cspans[k] for k in keys}
+
+  call_hist = state.get("pending_llm_call_indices")
+  if isinstance(call_hist, list) and len(call_hist) > _MAX_PENDING_LLM_CALLS:
+    state["pending_llm_call_indices"] = call_hist[-_MAX_PENDING_LLM_CALLS:]
+
   tool_meta = state.get("step_tool_meta")
   if isinstance(tool_meta, dict) and len(tool_meta) > _MAX_STEP_TOOL_META:
     keys = list(tool_meta.keys())[-_MAX_STEP_TOOL_META:]
@@ -665,8 +793,9 @@ def locked_conversation_state(
     *,
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
     privacy_mode: str | None = None,
+    write_back: bool = True,
 ) -> Iterator[dict[str, Any]]:
-  """Acquires a bounded per-conversation lock, loads state, and saves on exit."""
+  """Acquires a bounded per-conversation lock and loads state, saving when write_back is True."""
   directory = ensure_private_dir(state_dir)
   digest = _conv_digest(conversation_id or "default")
   lock_path = directory / f"conv-{digest}.lock"
@@ -740,13 +869,14 @@ def locked_conversation_state(
     # a caller can put reply text on disk under metadata_only.
     _drop_text_for_privacy_mode(state, privacy_mode)
     yield state
-    _drop_text_for_privacy_mode(state, privacy_mode)
-    _write_state_atomic(state_path, state)
-    if os.path.lexists(replay_path) and not os.path.islink(replay_path):
-      try:
-        os.unlink(replay_path)
-      except OSError:
-        pass
+    if write_back:
+      _drop_text_for_privacy_mode(state, privacy_mode)
+      _write_state_atomic(state_path, state)
+      if os.path.lexists(replay_path) and not os.path.islink(replay_path):
+        try:
+          os.unlink(replay_path)
+        except OSError:
+          pass
   finally:
     if lock_fd is not None:
       if acquired and fcntl is not None:
@@ -809,7 +939,7 @@ def append_error_log(
 
 
 def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None:
-  """Extracts a strictly content-free replay checkpoint before expiring state."""
+  """Extracts a replay checkpoint before expiring stale state."""
   offset_raw = raw_state.get("transcript_offset")
   offset = (
       offset_raw
@@ -834,6 +964,14 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
       inv_raw
       if isinstance(inv_raw, int) and not isinstance(inv_raw, bool) and inv_raw >= 0
       else 0
+  )
+  max_inv_raw = raw_state.get("max_invocation_num")
+  max_inv_num = (
+      max(max_inv_raw, inv_num)
+      if isinstance(max_inv_raw, int)
+      and not isinstance(max_inv_raw, bool)
+      and max_inv_raw >= 0
+      else inv_num
   )
   inv_start_raw = raw_state.get("invocation_start_ms")
   inv_start_ms = (
@@ -863,6 +1001,7 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
   )
   turn_active = bool(raw_state.get("turn_active") is True)
   turn_preseeded = bool(raw_state.get("turn_preseeded") is True)
+  backlog_post = bool(raw_state.get("backlog_post_inv_seen") is True)
   turn_user_hash = (
       str(raw_state["turn_user_hash"])
       if _is_hex_hash(raw_state.get("turn_user_hash"))
@@ -877,6 +1016,26 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
       else 0
   )
   reply_truncated = bool(raw_state.get("last_assistant_text_truncated") is True)
+  raw_reply = raw_state.get("last_assistant_text")
+  replay_reply_text = ""
+  # Only a paused/active turn in full mode keeps redacted reply text for a
+  # deferred Stop fallback; metadata_only already keeps last_assistant_text="".
+  if (turn_active or turn_preseeded) and isinstance(raw_reply, str) and raw_reply:
+    raw_ver = raw_state.get("version")
+    is_legacy_src = (
+        not isinstance(raw_ver, int)
+        or isinstance(raw_ver, bool)
+        or raw_ver < _STATE_VERSION
+    )
+    tmp_reply = {
+        "last_assistant_text": raw_reply,
+        "last_assistant_text_truncated": reply_truncated,
+    }
+    _re_redact_loaded_reply_text(tmp_reply, is_legacy=is_legacy_src)
+    replay_reply_text = str(tmp_reply.get("last_assistant_text") or "")
+    reply_truncated = bool(tmp_reply.get("last_assistant_text_truncated"))
+    if reply_bytes <= 0:
+      reply_bytes = len(raw_reply.encode("utf-8", errors="replace"))
   last_model_raw = raw_state.get("last_model")
   last_model = (
       last_model_raw[:128]
@@ -890,6 +1049,10 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
       and not isinstance(fallback_seq_raw, bool)
       and fallback_seq_raw >= 0
       else 0
+  )
+  current_call_idx = _sanitize_call_index(raw_state.get("current_call_index"))
+  pending_llm_calls = _sanitize_call_index_list(
+      raw_state.get("pending_llm_call_indices")
   )
   emitted_raw = raw_state.get("emitted_steps")
   emitted_steps = (
@@ -917,6 +1080,9 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
       else []
   )
   open_spans = _sanitize_open_tool_spans(raw_state.get("open_tool_spans"))
+  completed_spans = _sanitize_completed_tool_spans(
+      raw_state.get("completed_tool_spans")
+  )
   tool_meta = _sanitize_step_tool_meta(raw_state.get("step_tool_meta"))
   planner_tool_names = _sanitize_planner_tool_names(
       raw_state.get("pending_planner_tool_names")
@@ -924,45 +1090,59 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
   if (
       offset == 0
       and inv_num == 0
+      and max_inv_num == 0
       and not turn_active
       and not turn_preseeded
+      and not backlog_post
       and reply_bytes == 0
+      and not replay_reply_text
       and not last_model
       and fallback_seq == 0
+      and current_call_idx is None
+      and not pending_llm_calls
       and not emitted_steps
       and not emitted_planner_steps
       and not pending_hashes
       and not pending_turns
       and not open_spans
+      and not completed_spans
       and not tool_meta
   ):
     return None
-  return {
+  ckpt: dict[str, Any] = {
       "version": _REPLAY_VERSION,
       "transcript_offset": offset,
       "transcript_inode": inode,
       "transcript_path_hash": tpath_hash,
       "invocation_num": inv_num,
+      "max_invocation_num": max_inv_num,
       "invocation_start_ms": inv_start_ms,
       "pre_inv_step_baseline": baseline,
       "trace_id": trace_id,
       "invocation_span_id": inv_span,
       "turn_active": turn_active,
       "turn_preseeded": turn_preseeded,
+      "backlog_post_inv_seen": backlog_post,
       "turn_user_hash": turn_user_hash,
       "last_assistant_text_bytes": reply_bytes,
       "last_assistant_text_truncated": reply_truncated,
       "last_model": last_model,
       "fallback_seq": fallback_seq,
+      "current_call_index": current_call_idx,
+      "pending_llm_call_indices": pending_llm_calls,
       "emitted_steps": emitted_steps,
       "emitted_planner_steps": emitted_planner_steps,
       "pending_hook_user_hashes": pending_hashes,
       "pending_hook_turns": pending_turns,
       "transcript_emitted_user_hashes": t_emitted_hashes,
       "open_tool_spans": open_spans,
+      "completed_tool_spans": completed_spans,
       "step_tool_meta": tool_meta,
       "pending_planner_tool_names": planner_tool_names,
   }
+  if replay_reply_text:
+    ckpt["last_assistant_text"] = replay_reply_text
+  return ckpt
 
 
 def _preserve_replay_checkpoint(
@@ -1011,7 +1191,7 @@ def cleanup_stale_states(
     ttl_s: int = 7 * 86_400,
     replay_ttl_s: int = _DEFAULT_REPLAY_TTL_S,
 ) -> int:
-  """Expires stale conversation state/lock pairs into content-free replay checkpoints."""
+  """Expires stale conversation state/lock pairs into replay checkpoints."""
   removed = 0
   target = Path(state_dir).expanduser()
   if not os.path.lexists(target):
