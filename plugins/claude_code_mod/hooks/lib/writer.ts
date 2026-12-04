@@ -8743,6 +8743,15 @@ export class Writer {
       if (!lines.complete) return false
       if (checkAdopted !== undefined && checkAdopted.length > 0) return false
       if (checkSkippedRowKeys !== undefined && checkSkippedRowKeys.length > 0) return false
+      const checkBases: string[] = []
+      const seenCheckBases = new Set<string>()
+      for (const p of checkPaths) {
+        if (typeof p !== 'string') return false
+        const base = baseOf(p)
+        if (base === '' || base === source.name || seenCheckBases.has(base)) return false
+        seenCheckBases.add(base)
+        checkBases.push(base)
+      }
       const readCache = new Map<number, string | null>()
       const readPart = async (idx: number): Promise<string | null> => {
         if (matchedOldParts?.has(idx)) return null
@@ -8753,7 +8762,7 @@ export class Writer {
           return cached
         }
         onDiskRead?.()
-        const partPath = joinPath(source.dir, baseOf(checkPaths[idx] as string))
+        const partPath = joinPath(source.dir, checkBases[idx] as string)
         try {
           if (this.io.exists !== undefined && !(await this.io.exists(partPath))) {
             readCache.set(idx, null)
@@ -8771,12 +8780,16 @@ export class Writer {
       const liveWrittenPartsCoverAllRows = async (): Promise<boolean> => {
         if (lines.unreadable.length > 0 || lines.lines.length === 0) return false
         if (checkPaths.length === 0 || !checkPaths.some((_, i) => checkWritten[i] === true)) return false
+        const unwrittenBases = new Set<string>()
+        for (let i = 0; i < checkPaths.length; i += 1) {
+          if (checkWritten[i] !== true) unwrittenBases.add(checkBases[i] as string)
+        }
         const covered = new Map<string, number>()
         const seenParts = new Set<string>()
         for (let i = 0; i < checkPaths.length; i += 1) {
           if (checkWritten[i] !== true) continue
-          const partBase = baseOf(checkPaths[i] as string)
-          if (seenParts.has(partBase)) continue
+          const partBase = checkBases[i] as string
+          if (partBase === '' || partBase === source.name || unwrittenBases.has(partBase) || seenParts.has(partBase)) continue
           seenParts.add(partBase)
           const partKind = kindOf(partBase)
           if (partKind !== 'spill' && partKind !== 'retry') continue
@@ -8801,8 +8814,7 @@ export class Writer {
         }
         return true
       }
-      const uniquePaths = new Set(checkPaths.map(p => baseOf(p as string))).size === checkPaths.length
-      if (!uniquePaths || !/^[WRK]*$/.test(checkOutcome.fates) || !fitsLines(lines, checkOutcome)) {
+      if (!/^[WRK]*$/.test(checkOutcome.fates) || !fitsLines(lines, checkOutcome)) {
         return liveWrittenPartsCoverAllRows()
       }
       if (checkStampedIds === true || checkStampedIds === false) {
@@ -8810,7 +8822,7 @@ export class Writer {
         if (expected.length === checkPaths.length) {
           let exactOk = true
           for (let i = 0; i < checkPaths.length; i += 1) {
-            if (kindOf(baseOf(checkPaths[i] as string)) !== expected[i]?.kind) {
+            if (kindOf(checkBases[i] as string) !== expected[i]?.kind) {
               exactOk = false
               break
             }
@@ -8831,7 +8843,7 @@ export class Writer {
         if (unstampedRes.files.length === checkPaths.length) {
           let exactOk = true
           for (let i = 0; i < checkPaths.length; i += 1) {
-            if (kindOf(baseOf(checkPaths[i] as string)) !== unstampedRes.files[i]?.kind) {
+            if (kindOf(checkBases[i] as string) !== unstampedRes.files[i]?.kind) {
               exactOk = false
               break
             }
@@ -8852,7 +8864,7 @@ export class Writer {
       let eitherOk = !differs && stampedOk
       if (unstampedOk || stampedOk) {
         for (let i = 0; i < checkPaths.length; i += 1) {
-          const partKind = kindOf(baseOf(checkPaths[i] as string))
+          const partKind = kindOf(checkBases[i] as string)
           const kindU = partKind !== null && partKind === unstampedRes.files[i]?.kind
           const kindS = partKind !== null && partKind === stampedRes.files[i]?.kind
           if (unstampedOk && !kindU) unstampedOk = false
