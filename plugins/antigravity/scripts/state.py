@@ -189,11 +189,111 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "emitted_steps": [],
       "emitted_planner_steps": [],
       "pending_hook_user_hashes": [],
+      "pending_hook_turns": [],
       "transcript_emitted_user_hashes": [],
   }
 
 
-def _read_json_nofollow(path: Path, *, max_bytes: int = 16 * 1024 * 1024) -> dict[str, Any] | None:
+def _sanitize_open_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, dict[str, Any]] = {}
+  items = list(raw.items())[-_MAX_OPEN_TOOL_SPANS:]
+  for k, v in items:
+    if not isinstance(k, str) or not k or not isinstance(v, dict):
+      continue
+    span_id = v.get("span_id")
+    started_ms = v.get("started_ms")
+    name = v.get("name")
+    step_idx = v.get("step_idx")
+    clean_step = (
+        step_idx
+        if isinstance(step_idx, int) and not isinstance(step_idx, bool)
+        else None
+    )
+    out[k[:128]] = {
+        "span_id": str(span_id)[:64] if isinstance(span_id, str) else "",
+        "started_ms": (
+            started_ms
+            if isinstance(started_ms, int)
+            and not isinstance(started_ms, bool)
+            and started_ms >= 0
+            else 0
+        ),
+        "name": str(name)[:128] if isinstance(name, str) else "unknown",
+        "step_idx": clean_step,
+    }
+  return out
+
+
+def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, dict[str, Any]] = {}
+  items = list(raw.items())[-_MAX_STEP_TOOL_META:]
+  for k, v in items:
+    if not isinstance(k, str) or not k or not isinstance(v, dict):
+      continue
+    entry: dict[str, Any] = {}
+    if isinstance(v.get("tool_name"), str) and v["tool_name"]:
+      entry["tool_name"] = v["tool_name"][:128]
+    if isinstance(v.get("tool_call_id"), str) and v["tool_call_id"]:
+      entry["tool_call_id"] = v["tool_call_id"][:128]
+    if isinstance(v.get("span_id"), str) and v["span_id"]:
+      entry["span_id"] = v["span_id"][:64]
+    lat = v.get("latency_ms")
+    if isinstance(lat, dict):
+      clean_lat = {
+          str(lk)[:32]: int(lv)
+          for lk, lv in lat.items()
+          if isinstance(lv, int) and not isinstance(lv, bool) and lv >= 0
+      }
+      if clean_lat:
+        entry["latency_ms"] = clean_lat
+    if entry:
+      out[k[:32]] = entry
+  return out
+
+
+def _sanitize_pending_hook_turns(raw: Any) -> list[dict[str, Any]]:
+  if not isinstance(raw, list):
+    return []
+  out: list[dict[str, Any]] = []
+  for item in raw[-_MAX_USER_INPUT_HASHES:]:
+    if not isinstance(item, dict):
+      continue
+    h = item.get("h")
+    n = item.get("n")
+    t = item.get("t")
+    s = item.get("s")
+    if (
+        _is_hex_hash(h)
+        and isinstance(n, int)
+        and not isinstance(n, bool)
+        and n > 0
+        and _is_hex_hash(t)
+        and _is_hex_hash(s)
+    ):
+      out.append({"h": h, "n": n, "t": t, "s": s})
+  return out
+
+
+def _sanitize_planner_tool_names(raw: Any) -> list[str]:
+  if not isinstance(raw, list):
+    return []
+  return [
+      str(x)[:128]
+      for x in raw[-_MAX_PLANNER_TOOL_NAMES:]
+      if isinstance(x, str) and x
+  ]
+
+
+def _read_json_nofollow(
+    path: Path,
+    *,
+    max_bytes: int = 16 * 1024 * 1024,
+    raise_on_io_error: bool = False,
+) -> dict[str, Any] | None:
   flags = (
       os.O_RDONLY
       | getattr(os, "O_NOFOLLOW", 0)
@@ -210,6 +310,8 @@ def _read_json_nofollow(path: Path, *, max_bytes: int = 16 * 1024 * 1024) -> dic
   except OSError as exc:
     if exc.errno in (errno.ELOOP, errno.EMLINK):
       raise PermissionError(f"Refusing symlink state file: {path}") from exc
+    if raise_on_io_error:
+      raise
     return None
   try:
     info = os.fstat(fd)
@@ -220,9 +322,13 @@ def _read_json_nofollow(path: Path, *, max_bytes: int = 16 * 1024 * 1024) -> dic
     handle = os.fdopen(fd, "r", encoding="utf-8")
     fd = None
     with handle:
-      parsed = json.loads(handle.read())
+      raw_text = handle.read()
   except PermissionError:
     raise
+  except OSError:
+    if raise_on_io_error:
+      raise
+    return None
   except Exception:
     return None
   finally:
@@ -231,6 +337,10 @@ def _read_json_nofollow(path: Path, *, max_bytes: int = 16 * 1024 * 1024) -> dic
         os.close(fd)
       except OSError:
         pass
+  try:
+    parsed = json.loads(raw_text)
+  except Exception:
+    return None
   return parsed if isinstance(parsed, dict) else None
 
 
@@ -256,12 +366,27 @@ def _read_replay_file(
   inv_num = parsed.get("invocation_num")
   if isinstance(inv_num, int) and not isinstance(inv_num, bool) and inv_num >= 0:
     merged["invocation_num"] = inv_num
+  inv_start = parsed.get("invocation_start_ms")
+  if isinstance(inv_start, int) and not isinstance(inv_start, bool) and inv_start >= 0:
+    merged["invocation_start_ms"] = inv_start
+  baseline = parsed.get("pre_inv_step_baseline")
+  if isinstance(baseline, int) and not isinstance(baseline, bool) and baseline >= 0:
+    merged["pre_inv_step_baseline"] = baseline
   trace_id = parsed.get("trace_id")
   inv_span = parsed.get("invocation_span_id")
   if _is_hex_hash(trace_id) and _is_hex_hash(inv_span) and merged["invocation_num"] > 0:
     merged["trace_id"] = trace_id
     merged["invocation_span_id"] = inv_span
     merged["invocation_id"] = f"{conversation_id}:inv-{merged['invocation_num']}"
+  turn_active = parsed.get("turn_active")
+  if isinstance(turn_active, bool):
+    merged["turn_active"] = turn_active
+  turn_preseeded = parsed.get("turn_preseeded")
+  if isinstance(turn_preseeded, bool):
+    merged["turn_preseeded"] = turn_preseeded
+  turn_user_hash = parsed.get("turn_user_hash")
+  if _is_hex_hash(turn_user_hash):
+    merged["turn_user_hash"] = turn_user_hash
   emitted = parsed.get("emitted_steps")
   if isinstance(emitted, list):
     merged["emitted_steps"] = [
@@ -277,6 +402,24 @@ def _read_replay_file(
     merged["pending_hook_user_hashes"] = [
         x for x in pending_hashes if _is_hex_hash(x)
     ][-_MAX_USER_INPUT_HASHES:]
+  merged["pending_hook_turns"] = _sanitize_pending_hook_turns(
+      parsed.get("pending_hook_turns")
+  )
+  if merged["turn_preseeded"]:
+    t_hashes = parsed.get("transcript_emitted_user_hashes")
+    if isinstance(t_hashes, list):
+      merged["transcript_emitted_user_hashes"] = [
+          x for x in t_hashes if _is_hex_hash(x)
+      ][-_MAX_USER_INPUT_HASHES:]
+  merged["open_tool_spans"] = _sanitize_open_tool_spans(
+      parsed.get("open_tool_spans")
+  )
+  merged["step_tool_meta"] = _sanitize_step_tool_meta(
+      parsed.get("step_tool_meta")
+  )
+  merged["pending_planner_tool_names"] = _sanitize_planner_tool_names(
+      parsed.get("pending_planner_tool_names")
+  )
   return merged
 
 
@@ -309,6 +452,8 @@ def _read_state_file(
     merged["emitted_planner_steps"] = []
   if not isinstance(merged.get("pending_hook_user_hashes"), list):
     merged["pending_hook_user_hashes"] = []
+  if not isinstance(merged.get("pending_hook_turns"), list):
+    merged["pending_hook_turns"] = []
   if not isinstance(merged.get("transcript_emitted_user_hashes"), list):
     merged["transcript_emitted_user_hashes"] = []
   if not isinstance(merged.get("last_assistant_text"), str):
@@ -446,6 +591,10 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
   if isinstance(u_hashes, list) and len(u_hashes) > _MAX_USER_INPUT_HASHES:
     state["pending_hook_user_hashes"] = u_hashes[-_MAX_USER_INPUT_HASHES:]
 
+  u_turns = state.get("pending_hook_turns")
+  if isinstance(u_turns, list) and len(u_turns) > _MAX_USER_INPUT_HASHES:
+    state["pending_hook_turns"] = u_turns[-_MAX_USER_INPUT_HASHES:]
+
   t_hashes = state.get("transcript_emitted_user_hashes")
   if isinstance(t_hashes, list) and len(t_hashes) > _MAX_USER_INPUT_HASHES:
     state["transcript_emitted_user_hashes"] = t_hashes[-_MAX_USER_INPUT_HASHES:]
@@ -509,14 +658,50 @@ def locked_conversation_state(
       | getattr(os, "O_NOFOLLOW", 0)
       | getattr(os, "O_CLOEXEC", 0)
   )
-  lock_fd = os.open(lock_path, lock_flags, 0o600)
+  deadline = time.monotonic() + max(0.0, lock_timeout_s)
+  lock_fd: int | None = None
   acquired = False
   try:
-    if not _acquire_flock_bounded(lock_fd, timeout_s=lock_timeout_s):
-      raise TimeoutError(
-          f"Timed out acquiring conversation state lock after {lock_timeout_s:.3f}s"
-      )
-    acquired = True
+    while True:
+      cand_fd = os.open(lock_path, lock_flags, 0o600)
+      remaining = max(0.0, deadline - time.monotonic())
+      if not _acquire_flock_bounded(cand_fd, timeout_s=remaining):
+        try:
+          os.close(cand_fd)
+        except OSError:
+          pass
+        raise TimeoutError(
+            f"Timed out acquiring conversation state lock after {lock_timeout_s:.3f}s"
+        )
+      # Verify the locked fd is still the live directory entry in case
+      # cleanup_stale_states unlinked it before flock succeeded.
+      try:
+        fd_info = os.fstat(cand_fd)
+        path_info = os.lstat(lock_path)
+        same_inode = (
+            stat.S_ISREG(path_info.st_mode)
+            and fd_info.st_ino == path_info.st_ino
+            and fd_info.st_dev == path_info.st_dev
+        )
+      except OSError:
+        same_inode = False
+      if same_inode:
+        lock_fd = cand_fd
+        acquired = True
+        break
+      if fcntl is not None:
+        try:
+          fcntl.flock(cand_fd, fcntl.LOCK_UN)
+        except OSError:
+          pass
+      try:
+        os.close(cand_fd)
+      except OSError:
+        pass
+      if time.monotonic() >= deadline:
+        raise TimeoutError(
+            f"Timed out acquiring conversation state lock after {lock_timeout_s:.3f}s"
+        )
     try:
       if os.utime in getattr(os, "supports_fd", set()):
         os.utime(lock_fd, None)
@@ -542,15 +727,16 @@ def locked_conversation_state(
       except OSError:
         pass
   finally:
-    if acquired and fcntl is not None:
+    if lock_fd is not None:
+      if acquired and fcntl is not None:
+        try:
+          fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+          pass
       try:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
       except OSError:
         pass
-    try:
-      os.close(lock_fd)
-    except OSError:
-      pass
 
 
 def append_error_log(
@@ -628,6 +814,22 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
       if isinstance(inv_raw, int) and not isinstance(inv_raw, bool) and inv_raw >= 0
       else 0
   )
+  inv_start_raw = raw_state.get("invocation_start_ms")
+  inv_start_ms = (
+      inv_start_raw
+      if isinstance(inv_start_raw, int)
+      and not isinstance(inv_start_raw, bool)
+      and inv_start_raw >= 0
+      else 0
+  )
+  baseline_raw = raw_state.get("pre_inv_step_baseline")
+  baseline = (
+      baseline_raw
+      if isinstance(baseline_raw, int)
+      and not isinstance(baseline_raw, bool)
+      and baseline_raw >= 0
+      else 0
+  )
   trace_id = (
       str(raw_state["trace_id"])
       if _is_hex_hash(raw_state.get("trace_id"))
@@ -636,6 +838,13 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
   inv_span = (
       str(raw_state["invocation_span_id"])
       if _is_hex_hash(raw_state.get("invocation_span_id"))
+      else ""
+  )
+  turn_active = bool(raw_state.get("turn_active") is True)
+  turn_preseeded = bool(raw_state.get("turn_preseeded") is True)
+  turn_user_hash = (
+      str(raw_state["turn_user_hash"])
+      if _is_hex_hash(raw_state.get("turn_user_hash"))
       else ""
   )
   emitted_raw = raw_state.get("emitted_steps")
@@ -656,12 +865,29 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
       if isinstance(pending_raw, list)
       else []
   )
+  pending_turns = _sanitize_pending_hook_turns(raw_state.get("pending_hook_turns"))
+  t_emitted_raw = raw_state.get("transcript_emitted_user_hashes")
+  t_emitted_hashes = (
+      [x for x in t_emitted_raw if _is_hex_hash(x)][-_MAX_USER_INPUT_HASHES:]
+      if turn_preseeded and isinstance(t_emitted_raw, list)
+      else []
+  )
+  open_spans = _sanitize_open_tool_spans(raw_state.get("open_tool_spans"))
+  tool_meta = _sanitize_step_tool_meta(raw_state.get("step_tool_meta"))
+  planner_tool_names = _sanitize_planner_tool_names(
+      raw_state.get("pending_planner_tool_names")
+  )
   if (
       offset == 0
       and inv_num == 0
+      and not turn_active
+      and not turn_preseeded
       and not emitted_steps
       and not emitted_planner_steps
       and not pending_hashes
+      and not pending_turns
+      and not open_spans
+      and not tool_meta
   ):
     return None
   return {
@@ -670,32 +896,46 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
       "transcript_inode": inode,
       "transcript_path_hash": tpath_hash,
       "invocation_num": inv_num,
+      "invocation_start_ms": inv_start_ms,
+      "pre_inv_step_baseline": baseline,
       "trace_id": trace_id,
       "invocation_span_id": inv_span,
+      "turn_active": turn_active,
+      "turn_preseeded": turn_preseeded,
+      "turn_user_hash": turn_user_hash,
       "emitted_steps": emitted_steps,
       "emitted_planner_steps": emitted_planner_steps,
       "pending_hook_user_hashes": pending_hashes,
+      "pending_hook_turns": pending_turns,
+      "transcript_emitted_user_hashes": t_emitted_hashes,
+      "open_tool_spans": open_spans,
+      "step_tool_meta": tool_meta,
+      "pending_planner_tool_names": planner_tool_names,
   }
 
 
 def _preserve_replay_checkpoint(
     directory: Path, digest: str, json_path: Path
-) -> None:
+) -> bool:
+  """Persists a replay checkpoint; returns False so callers keep source on failure."""
   if not digest:
-    return
+    return False
   try:
-    parsed = _read_json_nofollow(json_path)
+    parsed = _read_json_nofollow(json_path, raise_on_io_error=True)
+  except FileNotFoundError:
+    return True
   except Exception:
-    return
+    return False
   if parsed is None:
-    return
+    return True
   ckpt = _build_replay_checkpoint(parsed)
   if ckpt is None:
-    return
+    return True
   try:
     _write_json_atomic(directory / f"replay-{digest}.json", ckpt)
   except Exception:
-    pass
+    return False
+  return True
 
 
 def cleanup_stale_states(
@@ -787,15 +1027,18 @@ def cleanup_stale_states(
           except FileNotFoundError:
             has_json = False
           if has_json:
-            _preserve_replay_checkpoint(directory, digest, json_path)
+            if not _preserve_replay_checkpoint(directory, digest, json_path):
+              continue
             try:
               os.unlink(json_path)
               removed += 1
             except FileNotFoundError:
               pass
           try:
-            os.unlink(lock_path)
-            removed += 1
+            live_lock = os.lstat(lock_path)
+            if stat.S_ISREG(live_lock.st_mode) and live_lock.st_ino == info.st_ino:
+              os.unlink(lock_path)
+              removed += 1
           except FileNotFoundError:
             pass
         except OSError:
@@ -819,8 +1062,10 @@ def cleanup_stale_states(
           try:
             st = os.lstat(fpath)
             if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
-              if fpath == json_path:
-                _preserve_replay_checkpoint(directory, digest, json_path)
+              if fpath == json_path and not _preserve_replay_checkpoint(
+                  directory, digest, json_path
+              ):
+                break
               os.unlink(fpath)
               removed += 1
           except OSError:

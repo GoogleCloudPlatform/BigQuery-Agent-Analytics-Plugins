@@ -375,10 +375,12 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
           except OSError:
             pass
 
-    # 2. Bounded stdin reader MUST stop at _MAX_STDIN_BYTES + 1 bytes, accept
+    # 2. Bounded stdin reader MUST stop at 4 MiB + 1 bytes, accept
     #    exact 4 MiB payloads cleanly, and leave state and spool empty on
-    #    oversized (> 4 MiB) hook events.
-    limit = hook_entrypoint._MAX_STDIN_BYTES
+    #    oversized (> 4 MiB) hook events. Use explicit literal byte counts so
+    #    lowering the production cap fails this test.
+    expected_limit = 4 * 1024 * 1024
+    expected_over = 4 * 1024 * 1024 + 1
 
     class _SpyBinaryReader:
       def __init__(self, data: bytes, fail_after: int | None = None) -> None:
@@ -425,45 +427,51 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
         return chunk
 
     # Binary path: 5 MiB input stops at exactly 4 MiB + 1 byte.
-    spy_over = _SpyBinaryStdin(b"A" * (limit + 1024 * 1024), fail_after=limit + 1)
+    spy_over = _SpyBinaryStdin(
+        b"A" * (expected_limit + 1024 * 1024), fail_after=expected_over
+    )
     with mock.patch.object(hook_entrypoint.sys, "stdin", spy_over):
       text_over, is_over = hook_entrypoint._read_stdin_bounded()
     self.assertIsNone(text_over)
     self.assertTrue(is_over)
-    self.assertEqual(spy_over.buffer.bytes_read, limit + 1)
+    self.assertEqual(spy_over.buffer.bytes_read, expected_over)
 
     # Binary path: exact 4 MiB input is accepted intact.
-    exact_bytes = b"B" * limit
-    spy_exact = _SpyBinaryStdin(exact_bytes, fail_after=limit + 1)
+    exact_bytes = b"B" * expected_limit
+    spy_exact = _SpyBinaryStdin(exact_bytes, fail_after=expected_over)
     with mock.patch.object(hook_entrypoint.sys, "stdin", spy_exact):
       text_exact, is_exact_over = hook_entrypoint._read_stdin_bounded()
     self.assertFalse(is_exact_over)
-    self.assertEqual(text_exact, "B" * limit)
-    self.assertEqual(spy_exact.buffer.bytes_read, limit)
+    self.assertEqual(text_exact, "B" * expected_limit)
+    self.assertEqual(spy_exact.buffer.bytes_read, expected_limit)
 
     # Text fallback path (no .buffer): exact 4 MiB accepted; 4 MiB + 1 and
     # multi-byte UTF-8 > 4 MiB rejected while reading <= 4 MiB + 1 chars.
-    spy_txt_exact = _SpyTextStdin("C" * limit, fail_after_chars=limit + 1)
+    spy_txt_exact = _SpyTextStdin(
+        "C" * expected_limit, fail_after_chars=expected_over
+    )
     with mock.patch.object(hook_entrypoint.sys, "stdin", spy_txt_exact):
       t_ok, o_ok = hook_entrypoint._read_stdin_bounded()
     self.assertFalse(o_ok)
-    self.assertEqual(len(t_ok or ""), limit)
+    self.assertEqual(len(t_ok or ""), expected_limit)
 
-    spy_txt_over = _SpyTextStdin("D" * (limit + 50_000), fail_after_chars=limit + 1)
+    spy_txt_over = _SpyTextStdin(
+        "D" * (expected_limit + 50_000), fail_after_chars=expected_over
+    )
     with mock.patch.object(hook_entrypoint.sys, "stdin", spy_txt_over):
       t_no, o_no = hook_entrypoint._read_stdin_bounded()
     self.assertIsNone(t_no)
     self.assertTrue(o_no)
-    self.assertEqual(spy_txt_over.chars_read, limit + 1)
+    self.assertEqual(spy_txt_over.chars_read, expected_over)
 
-    utf8_over_text = "é" * ((limit // 2) + 1)
+    utf8_over_text = "é" * ((expected_limit // 2) + 1)
     with mock.patch.object(hook_entrypoint.sys, "stdin", _SpyTextStdin(utf8_over_text)):
       t_u8, o_u8 = hook_entrypoint._read_stdin_bounded()
     self.assertIsNone(t_u8)
     self.assertTrue(o_u8)
 
-    # Subprocess E2E: valid JSON hook payloads > 4 MiB fail open cleanly and
-    # leave spool and conversation state completely empty; exact 4 MiB succeeds.
+    # Subprocess E2E: valid JSON hook payloads at 4 MiB + 1 fail open cleanly
+    # and leave spool and conversation state completely empty; exact 4 MiB passes.
     over_prefix = json.dumps({
         "conversationId": "conv-oversized-sub",
         "workspacePaths": [str(self.ws)],
@@ -471,9 +479,9 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
         "toolCall": {"name": "read_file", "id": "tc-over", "args": {"path": "x.py"}},
         "stepIdx": 1,
     })[:-1]
-    over_pad_len = limit - len(over_prefix.encode("utf-8")) - len(',"blob":""}') + 4096
+    over_pad_len = expected_over - len(over_prefix.encode("utf-8")) - len(',"blob":""}')
     oversized_body = over_prefix + ',"blob":"' + ("A" * over_pad_len) + '"}'
-    self.assertGreater(len(oversized_body.encode("utf-8")), limit)
+    self.assertEqual(len(oversized_body.encode("utf-8")), expected_over)
 
     over_state = self.root / "oversized_state"
     over_spool = self.root / "oversized_spool"
@@ -518,9 +526,9 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
         "toolCall": {"name": "read_file", "id": "tc-exact", "args": {"path": "x.py"}},
         "stepIdx": 1,
     })[:-1]
-    exact_pad_len = limit - len(exact_prefix.encode("utf-8")) - len(',"blob":""}')
+    exact_pad_len = expected_limit - len(exact_prefix.encode("utf-8")) - len(',"blob":""}')
     exact_body = exact_prefix + ',"blob":"' + ("E" * exact_pad_len) + '"}'
-    self.assertEqual(len(exact_body.encode("utf-8")), limit)
+    self.assertEqual(len(exact_body.encode("utf-8")), expected_limit)
 
     exact_state = self.root / "exact_4mib_state"
     exact_spool = self.root / "exact_4mib_spool"
@@ -620,7 +628,7 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
         ("hostile_ws_warnings_post", "PostInvocation", valid_payload, {"BQAA_CONFIG_PATH": str(self.root / "missing.json")}, {}),
         ("invalid_json_stdin_pretool", "PreToolUse", "{broken-stdin", {"BQAA_CONFIG_PATH": str(self.root / "missing.json")}, {"decision": "allow"}),
         ("invalid_json_stdin_stop", "Stop", "{broken-stdin", {"BQAA_CONFIG_PATH": str(self.root / "missing.json")}, {}),
-        ("oversized_disabled_post", "PostInvocation", "X" * (hook_entrypoint._MAX_STDIN_BYTES + 1024), {"BQAA_CONFIG_PATH": str(self.root / "missing.json")}, {}),
+        ("oversized_disabled_post", "PostInvocation", "X" * (4 * 1024 * 1024 + 1), {"BQAA_CONFIG_PATH": str(self.root / "missing.json")}, {}),
     ]
     for idx, (label, ev, stdin_text, extra_env, expected) in enumerate(cases):
       with self.subTest(case=label):
@@ -3850,6 +3858,665 @@ class TestParityAndTranscript(unittest.TestCase):
     removed_ancient = state_mod.cleanup_stale_states(st_dir)
     self.assertEqual(removed_ancient, 1)
     self.assertFalse(ancient_replay.exists())
+
+  def test_session_start_resume_after_tool_call_does_not_duplicate_prompt(self) -> None:
+    for idx, session_last_user in enumerate(("", "Inspect server logs")):
+      with self.subTest(session_last_user=session_last_user):
+        env = self._hook_env(f"resume_tool_{idx}")
+        tfile = self.root / f"resume_tool_{idx}.jsonl"
+        tfile.write_text(
+            "\n".join([
+                json.dumps({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "content": "Inspect server logs",
+                }),
+                json.dumps({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "model": "gemini-2.5-pro",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "tc-1",
+                        "name": "run_command",
+                        "args_json": json.dumps({"command": "ls"}),
+                    }],
+                }),
+                json.dumps({
+                    "step_index": 2,
+                    "type": "RUN_COMMAND",
+                    "status": "DONE",
+                    "command": "ls",
+                    "content": "app.log",
+                    "exit_code": 0,
+                }),
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        conv_id = f"conv-resume-tool-{idx}"
+        all_rows: list[dict[str, object]] = []
+
+        def fire(event_name: str, **extra: object) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              event_name,
+              {
+                  "conversationId": conv_id,
+                  "workspacePaths": [str(self.ws)],
+                  "transcriptPath": str(tfile),
+                  **extra,
+              },
+              env=env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+          )
+          all_rows.extend(out)
+          return out
+
+        start_rows = fire("SessionStart", lastUserInput=session_last_user)
+        start_users = [
+            r for r in start_rows if r["event_type"] == "USER_MESSAGE_RECEIVED"
+        ]
+        self.assertEqual(len(start_users), 1)
+        self.assertEqual(start_users[0]["invocation_id"], f"{conv_id}:inv-1")
+
+        pre_rows = fire(
+            "PreInvocation",
+            invocationNum=1,
+            lastUserInput="Inspect server logs",
+            initialNumSteps=3,
+        )
+        self.assertEqual(
+            [r for r in pre_rows if r["event_type"] == "USER_MESSAGE_RECEIVED"],
+            [],
+        )
+        self.assertEqual(
+            [r for r in pre_rows if r["event_type"] == "INVOCATION_STARTING"][0][
+                "invocation_id"
+            ],
+            f"{conv_id}:inv-1",
+        )
+
+        with open(tfile, "a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 3,
+                  "source": "MODEL",
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "model": "gemini-2.5-pro",
+                  "content": "Found clean logs.",
+              })
+              + "\n"
+          )
+
+        fire("PostInvocation", invocationNum=1, modelOutput="Found clean logs.")
+        fire(
+            "Stop",
+            executionNum=1,
+            terminationReason="COMPLETED",
+            fullyIdle=True,
+        )
+
+        user_rows = [
+            r for r in all_rows if r["event_type"] == "USER_MESSAGE_RECEIVED"
+        ]
+        self.assertEqual(len(user_rows), 1)
+        self.assertEqual(
+            {
+                r["invocation_id"]
+                for r in all_rows
+                if r.get("invocation_id")
+            },
+            {f"{conv_id}:inv-1"},
+        )
+
+  def test_cleanup_stale_states_keeps_source_state_when_checkpoint_write_fails(
+      self,
+  ) -> None:
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("ckpt_fail_closed")
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    tfile = self.root / "ckpt_fail_closed.jsonl"
+    tfile.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Preserve cursor on disk error",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    conv_id = "conv-ckpt-fail-closed"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 0,
+            "lastUserInput": "Preserve cursor on disk error",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: [],
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: [],
+    )
+
+    digest = state_mod._state_prefix(conv_id)[len("conv-") :]
+    conv_json = st_dir / f"conv-{digest}.json"
+    conv_lock = st_dir / f"conv-{digest}.lock"
+    replay_json = st_dir / f"replay-{digest}.json"
+    before_doc = json.loads(conv_json.read_text(encoding="utf-8"))
+    saved_offset = int(before_doc["transcript_offset"])
+    self.assertGreater(saved_offset, 0)
+
+    old_mtime = time.time() - (8 * 86_400)
+    os.utime(conv_json, (old_mtime, old_mtime))
+    os.utime(conv_lock, (old_mtime, old_mtime))
+
+    with mock.patch.object(
+        state_mod, "_write_json_atomic", side_effect=OSError("disk full")
+    ):
+      removed_write_err = state_mod.cleanup_stale_states(st_dir)
+    self.assertEqual(removed_write_err, 0)
+    self.assertTrue(conv_json.exists())
+    self.assertTrue(conv_lock.exists())
+    self.assertFalse(replay_json.exists())
+
+    real_read_nofollow = state_mod._read_json_nofollow
+    with mock.patch.object(
+        state_mod,
+        "_read_json_nofollow",
+        side_effect=OSError("simulated I/O error"),
+    ):
+      removed_read_err = state_mod.cleanup_stale_states(st_dir)
+    self.assertIsNotNone(real_read_nofollow)
+    self.assertEqual(removed_read_err, 0)
+    self.assertTrue(conv_json.exists())
+    self.assertTrue(conv_lock.exists())
+    self.assertFalse(replay_json.exists())
+
+    with state_mod.locked_conversation_state(st_dir, conv_id) as st:
+      self.assertEqual(st["invocation_num"], 1)
+      self.assertEqual(st["transcript_offset"], saved_offset)
+      self.assertEqual(st["emitted_steps"], [0])
+
+  def test_ttl_cleanup_preserves_open_tool_timing_turn_active_and_preseed(
+      self,
+  ) -> None:
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("ttl_open_tool_and_preseed")
+    st_dir = Path(env["BQAA_STATE_DIR"])
+
+    # Part A: Open tool left waiting across 8-day TTL expiration.
+    conv_open = "conv-ttl-open-tool"
+    conv_other = "conv-ttl-cleaner"
+    clock_ms = [1_000_000]
+    all_open_rows: list[dict[str, object]] = []
+
+    def fire_open(event_name: str, **extra: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event_name,
+          {
+              "conversationId": conv_open,
+              "workspacePaths": [str(self.ws)],
+              **extra,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      all_open_rows.extend(out)
+      return out
+
+    with mock.patch.object(
+        hook_entrypoint, "_now_ms", side_effect=lambda: clock_ms[0]
+    ):
+      fire_open(
+          "PreInvocation",
+          invocationNum=0,
+          lastUserInput="Approve sensitive command",
+      )
+      pre_tool_rows = fire_open(
+          "PreToolUse",
+          toolCall={
+              "name": "run_command",
+              "id": "tc-wait-8d",
+              "args": {"command": "echo sensitive_arg"},
+          },
+          stepIdx=1,
+      )
+      pre_span_id = pre_tool_rows[0]["span_id"]
+
+      digest_open = state_mod._state_prefix(conv_open)[len("conv-") :]
+      conv_json_open = st_dir / f"conv-{digest_open}.json"
+      conv_lock_open = st_dir / f"conv-{digest_open}.lock"
+      replay_open = st_dir / f"replay-{digest_open}.json"
+      old_mtime = time.time() - (8 * 86_400)
+      os.utime(conv_json_open, (old_mtime, old_mtime))
+      os.utime(conv_lock_open, (old_mtime, old_mtime))
+
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": conv_other,
+              "workspacePaths": [str(self.ws)],
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env,
+          enqueue_fn=lambda _c, _r: [],
+      )
+      self.assertFalse(conv_json_open.exists())
+      self.assertTrue(replay_open.exists())
+
+      replay_text = replay_open.read_text(encoding="utf-8")
+      replay_doc = json.loads(replay_text)
+      self.assertNotIn("Approve sensitive command", replay_text)
+      self.assertNotIn("echo sensitive_arg", replay_text)
+      self.assertNotIn("last_assistant_text", replay_doc)
+      self.assertTrue(replay_doc["turn_active"])
+      self.assertFalse(replay_doc["turn_preseeded"])
+      self.assertIn("tc-wait-8d", replay_doc["open_tool_spans"])
+
+      clock_ms[0] = 1_005_500
+      post_tool_rows = fire_open(
+          "PostToolUse",
+          toolCall={"name": "run_command", "id": "tc-wait-8d"},
+          stepIdx=1,
+          result="ok",
+      )
+      self.assertEqual(len(post_tool_rows), 1)
+      self.assertEqual(post_tool_rows[0]["event_type"], "TOOL_COMPLETED")
+      self.assertEqual(
+          post_tool_rows[0]["invocation_id"], f"{conv_open}:inv-1"
+      )
+      self.assertEqual(post_tool_rows[0]["span_id"], pre_span_id)
+      self.assertEqual(
+          json.loads(str(post_tool_rows[0]["latency_ms"])),
+          {"total_ms": 5500},
+      )
+
+      cont_rows = fire_open(
+          "PreInvocation",
+          invocationNum=1,
+          lastUserInput="Approve sensitive command",
+      )
+      self.assertEqual(
+          [r for r in cont_rows if r["event_type"] == "USER_MESSAGE_RECEIVED"],
+          [],
+      )
+      self.assertEqual(
+          [r for r in cont_rows if r["event_type"] == "INVOCATION_STARTING"],
+          [],
+      )
+      fire_open("PostInvocation", invocationNum=1, modelOutput="Finished")
+      stop_rows = fire_open(
+          "Stop",
+          executionNum=1,
+          terminationReason="COMPLETED",
+          fullyIdle=True,
+      )
+      self.assertEqual(
+          [r for r in stop_rows if r["event_type"] == "INVOCATION_COMPLETED"][0][
+              "invocation_id"
+          ],
+          f"{conv_open}:inv-1",
+      )
+
+    self.assertEqual(
+        len([
+            r
+            for r in all_open_rows
+            if r["event_type"] == "USER_MESSAGE_RECEIVED"
+        ]),
+        1,
+    )
+
+    # Part B: turn_preseeded=True survives 8-day TTL expiration without
+    # re-emitting the paused prompt on resume, while completed turns after TTL
+    # still emit repeated prompts.
+    conv_pre = "conv-ttl-preseeded"
+    tfile_pre = self.root / "ttl_preseeded.jsonl"
+    prompt_pre = "Continue preseeded prompt across TTL"
+    tfile_pre.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": prompt_pre,
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    all_pre_rows: list[dict[str, object]] = []
+
+    def fire_pre(event_name: str, **extra: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event_name,
+          {
+              "conversationId": conv_pre,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile_pre),
+              **extra,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      all_pre_rows.extend(out)
+      return out
+
+    start_pre = fire_pre("SessionStart", lastUserInput="")
+    self.assertEqual(
+        len([r for r in start_pre if r["event_type"] == "USER_MESSAGE_RECEIVED"]),
+        1,
+    )
+
+    digest_pre = state_mod._state_prefix(conv_pre)[len("conv-") :]
+    conv_json_pre = st_dir / f"conv-{digest_pre}.json"
+    conv_lock_pre = st_dir / f"conv-{digest_pre}.lock"
+    replay_pre = st_dir / f"replay-{digest_pre}.json"
+    os.utime(conv_json_pre, (old_mtime, old_mtime))
+    os.utime(conv_lock_pre, (old_mtime, old_mtime))
+    state_mod.cleanup_stale_states(st_dir)
+    self.assertFalse(conv_json_pre.exists())
+    self.assertTrue(replay_pre.exists())
+    replay_pre_text = replay_pre.read_text(encoding="utf-8")
+    self.assertNotIn(prompt_pre, replay_pre_text)
+    self.assertTrue(json.loads(replay_pre_text)["turn_preseeded"])
+
+    resume_pre = fire_pre(
+        "PreInvocation", invocationNum=0, lastUserInput=prompt_pre
+    )
+    self.assertEqual(
+        [r for r in resume_pre if r["event_type"] == "USER_MESSAGE_RECEIVED"],
+        [],
+    )
+    self.assertEqual(
+        [r for r in resume_pre if r["event_type"] == "INVOCATION_STARTING"][0][
+            "invocation_id"
+        ],
+        f"{conv_pre}:inv-1",
+    )
+
+  def test_inactive_preseeded_turn_does_not_absorb_different_prompt(
+      self,
+  ) -> None:
+    env = self._hook_env("preseed_mismatch")
+    tfile = self.root / "preseed_mismatch.jsonl"
+    prompt_a = "Original paused prompt"
+    prompt_b = "Completely different follow-up"
+    tfile.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": prompt_a,
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    conv_id = "conv-preseed-mismatch"
+    all_rows: list[dict[str, object]] = []
+
+    def fire(event_name: str, **extra: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event_name,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **extra,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      all_rows.extend(out)
+      return out
+
+    start_rows = fire("SessionStart", lastUserInput="")
+    self.assertEqual(
+        [r for r in start_rows if r["event_type"] == "USER_MESSAGE_RECEIVED"][0][
+            "invocation_id"
+        ],
+        f"{conv_id}:inv-1",
+    )
+
+    pre_b = fire("PreInvocation", invocationNum=0, lastUserInput=prompt_b)
+    inv_b_users = [
+        r for r in pre_b if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    inv_b_starts = [
+        r for r in pre_b if r["event_type"] == "INVOCATION_STARTING"
+    ]
+    self.assertEqual(len(inv_b_users), 1)
+    self.assertEqual(inv_b_users[0]["invocation_id"], f"{conv_id}:inv-2")
+    self.assertEqual(inv_b_starts[0]["invocation_id"], f"{conv_id}:inv-2")
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Repeating prompt_a later MUST still emit under inv-3 because its abandoned
+    # pre-seed hash was cleared on mismatch.
+    pre_a_again = fire("PreInvocation", invocationNum=0, lastUserInput=prompt_a)
+    inv_a_users = [
+        r for r in pre_a_again if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(len(inv_a_users), 1)
+    self.assertEqual(inv_a_users[0]["invocation_id"], f"{conv_id}:inv-3")
+
+  def test_delayed_batch_with_two_pending_hook_prompts_keeps_per_turn_invocations(
+      self,
+  ) -> None:
+    env = self._hook_env("delayed_two_pending")
+    tfile = self.root / "delayed_two_pending.jsonl"
+    conv_id = "conv-delayed-two"
+    all_rows: list[dict[str, object]] = []
+
+    def fire(event_name: str, **extra: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event_name,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **extra,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      all_rows.extend(out)
+      return out
+
+    p1_rows = fire("PreInvocation", invocationNum=0, lastUserInput="First delayed prompt")
+    t1_trace = p1_rows[0]["trace_id"]
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    p2_rows = fire("PreInvocation", invocationNum=0, lastUserInput="Second delayed prompt")
+    t2_trace = p2_rows[0]["trace_id"]
+    fire("Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+
+    tfile.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "First delayed prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-2.5-pro",
+                "content": "First answer",
+            }),
+            json.dumps({
+                "step_index": 2,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Second delayed prompt",
+            }),
+            json.dumps({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-2.5-pro",
+                "content": "Second answer",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+
+    session_rows = fire("SessionStart")
+    self.assertEqual(
+        [r for r in session_rows if r["event_type"] == "USER_MESSAGE_RECEIVED"],
+        [],
+    )
+    llm_rows = [r for r in session_rows if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_rows), 2)
+    self.assertEqual(llm_rows[0]["invocation_id"], f"{conv_id}:inv-1")
+    self.assertEqual(llm_rows[0]["trace_id"], t1_trace)
+    self.assertEqual(llm_rows[1]["invocation_id"], f"{conv_id}:inv-2")
+    self.assertEqual(llm_rows[1]["trace_id"], t2_trace)
+
+    p3_rows = fire("PreInvocation", invocationNum=0, lastUserInput="Third prompt")
+    self.assertEqual(
+        [r for r in p3_rows if r["event_type"] == "USER_MESSAGE_RECEIVED"][0][
+            "invocation_id"
+        ],
+        f"{conv_id}:inv-3",
+    )
+    self.assertEqual(
+        len([r for r in all_rows if r["event_type"] == "USER_MESSAGE_RECEIVED"]),
+        3,
+    )
+
+  def test_concurrent_cleanup_and_lock_acquisition_preserves_mutual_exclusion(
+      self,
+  ) -> None:
+    import state as state_mod  # noqa: PLC0415
+
+    if state_mod.fcntl is None:
+      self.skipTest("POSIX fcntl unavailable")
+
+    st_dir = self.root / "concurrent_cleanup_lock_state"
+    state_mod.ensure_private_dir(st_dir)
+    conv_id = "conv-lock-cleanup-race"
+    digest = state_mod._state_prefix(conv_id)[len("conv-") :]
+    conv_json = st_dir / f"conv-{digest}.json"
+    conv_lock = st_dir / f"conv-{digest}.lock"
+
+    with state_mod.locked_conversation_state(st_dir, conv_id) as st:
+      st["invocation_num"] = 10
+      st["transcript_offset"] = 128
+
+    old_mtime = time.time() - (8 * 86_400)
+    os.utime(conv_json, (old_mtime, old_mtime))
+    os.utime(conv_lock, (old_mtime, old_mtime))
+
+    worker_a_opened = threading.Event()
+    worker_b_in_cs = threading.Event()
+    race_injected = [False]
+    active_lock = threading.Lock()
+    active_workers = [0]
+    max_concurrent = [0]
+    errors: list[BaseException] = []
+
+    def _run_worker() -> None:
+      try:
+        with state_mod.locked_conversation_state(
+            st_dir, conv_id, lock_timeout_s=5.0
+        ) as st:
+          with active_lock:
+            active_workers[0] += 1
+            if active_workers[0] > max_concurrent[0]:
+              max_concurrent[0] = active_workers[0]
+          if threading.current_thread().name == "worker-b":
+            worker_b_in_cs.set()
+            time.sleep(0.08)
+          st["invocation_num"] = int(st.get("invocation_num") or 0) + 1
+      except BaseException as exc:  # pragma: no cover - surfaced in assertEqual
+        errors.append(exc)
+      finally:
+        with active_lock:
+          if active_workers[0] > 0:
+            active_workers[0] -= 1
+
+    worker_a = threading.Thread(target=_run_worker, name="worker-a")
+    worker_b = threading.Thread(target=_run_worker, name="worker-b")
+
+    real_acquire = state_mod._acquire_flock_bounded
+    real_unlink = state_mod.os.unlink
+
+    def _spy_acquire(lock_fd: int, timeout_s: float = 0.1) -> bool:
+      if threading.current_thread().name == "worker-a":
+        worker_a_opened.set()
+      return real_acquire(lock_fd, timeout_s=timeout_s)
+
+    def _spy_unlink(target: object, *args: object, **kwargs: object) -> None:
+      if (
+          not race_injected[0]
+          and str(target) == str(conv_lock)
+      ):
+        race_injected[0] = True
+        worker_a.start()
+        self.assertTrue(worker_a_opened.wait(timeout=5.0))
+        time.sleep(0.02)
+        real_unlink(target, *args, **kwargs)
+        worker_b.start()
+        self.assertTrue(worker_b_in_cs.wait(timeout=5.0))
+        return
+      real_unlink(target, *args, **kwargs)
+
+    with (
+        mock.patch.object(
+            state_mod, "_acquire_flock_bounded", side_effect=_spy_acquire
+        ),
+        mock.patch.object(state_mod.os, "unlink", side_effect=_spy_unlink),
+    ):
+      state_mod.cleanup_stale_states(st_dir)
+
+    worker_a.join(timeout=5.0)
+    worker_b.join(timeout=5.0)
+    self.assertFalse(worker_a.is_alive())
+    self.assertFalse(worker_b.is_alive())
+    self.assertEqual(errors, [])
+    self.assertTrue(race_injected[0])
+    self.assertEqual(max_concurrent[0], 1)
+
+    with state_mod.locked_conversation_state(st_dir, conv_id) as final_st:
+      self.assertEqual(final_st["invocation_num"], 12)
+      self.assertEqual(final_st["transcript_offset"], 128)
 
 
 if __name__ == "__main__":

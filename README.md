@@ -26,7 +26,13 @@ For Claude Code, run only one tracer per table: `bigquery-agent-analytics-mod`
 and `bigquery-agent-analytics-tracing` write the same Claude Code events, so
 with both on, every Claude Code event is written twice.
 `bigquery-agent-analytics-antigravity` traces Antigravity sessions separately
-and can share the same `agent_events` table alongside one Claude Code plugin.
+and writes the 17-column `agent_events` v2 schema (with `event_id`). Keep
+Antigravity on a separate BigQuery table from `bigquery-agent-analytics-tracing`
+(whose 16-column v1 schema lacks `event_id`—with `ignoreUnknownValues`, sharing
+an un-migrated 16-column table silently drops `event_id`); it may share a
+17-column `agent_events` v2 table with `bigquery-agent-analytics-mod` or ADK
+after ensuring `event_id` exists (see
+[`plugins/antigravity/sql/agent_events_ddl.sql`](plugins/antigravity/sql/agent_events_ddl.sql)).
 
 ## Install
 

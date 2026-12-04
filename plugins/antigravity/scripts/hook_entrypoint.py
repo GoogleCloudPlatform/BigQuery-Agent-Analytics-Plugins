@@ -120,10 +120,15 @@ def _is_live_turn_candidate(
     return False
   if session_last_user_hash and first_hash and first_hash != session_last_user_hash:
     return False
+  turn_completed = False
   for step in live_steps[1:]:
     stype = str(step.get("type") or "").upper()
-    if stype == "PLANNER_RESPONSE" or transcript_mod.step_is_tool_step(step):
-      return False
+    if stype == "PLANNER_RESPONSE":
+      turn_completed = not bool(step.get("tool_calls"))
+    elif transcript_mod.step_is_tool_step(step):
+      turn_completed = False
+  if turn_completed:
+    return False
   return True
 
 
@@ -202,6 +207,54 @@ def _tail_transcript_into_state(
   state["transcript_offset"] = cur_offset
   state["transcript_inode"] = cur_inode
   return collected
+
+
+def _pop_pending_hook_turn_ids(
+    pending_hook_turns: list[dict[str, Any]],
+    uhash: str,
+    conversation_id: str,
+    fallback_st: Mapping[str, Any],
+) -> tuple[str, str, str]:
+  for idx, entry in enumerate(pending_hook_turns):
+    if entry.get("h") == uhash:
+      pending_hook_turns.pop(idx)
+      inv_num = entry.get("n")
+      t_id = entry.get("t")
+      p_span = entry.get("s")
+      if (
+          isinstance(inv_num, int)
+          and not isinstance(inv_num, bool)
+          and inv_num > 0
+          and isinstance(t_id, str)
+          and t_id
+          and isinstance(p_span, str)
+          and p_span
+      ):
+        return t_id, f"{conversation_id}:inv-{inv_num}", p_span
+      break
+  return (
+      str(fallback_st["trace_id"]),
+      str(fallback_st["invocation_id"]),
+      str(fallback_st["invocation_span_id"]),
+  )
+
+
+def _sync_pending_hook_turns(
+    pending_hook_turns: list[dict[str, Any]],
+    pending_hook_user_hashes: list[str],
+) -> None:
+  if not pending_hook_turns:
+    return
+  remaining: dict[str, int] = {}
+  for uhash in pending_hook_user_hashes:
+    remaining[uhash] = remaining.get(uhash, 0) + 1
+  kept_reversed: list[dict[str, Any]] = []
+  for entry in reversed(pending_hook_turns):
+    ehash = entry.get("h")
+    if isinstance(ehash, str) and remaining.get(ehash, 0) > 0:
+      remaining[ehash] -= 1
+      kept_reversed.append(entry)
+  pending_hook_turns[:] = list(reversed(kept_reversed))
 
 
 def _ensure_active_turn(
@@ -355,6 +408,11 @@ def handle_hook(
         for x in st.get("pending_hook_user_hashes", [])
         if isinstance(x, str)
     ]
+    pending_hook_turns: list[dict[str, Any]] = [
+        dict(x)
+        for x in st.get("pending_hook_turns", [])
+        if isinstance(x, Mapping) and isinstance(x.get("h"), str)
+    ]
     transcript_emitted_user_hashes: list[str] = [
         str(x)
         for x in st.get("transcript_emitted_user_hashes", [])
@@ -484,11 +542,9 @@ def handle_hook(
             rows.extend(prefix_rows)
 
           # 2. Emit earlier USER_INPUT turns in the backlog batch under their
-          #    own deterministic per-turn IDs (or under the prior turn's IDs if
-          #    the very first step is a late flush of the prior hook-emitted prompt).
-          for idx_pos, (seg_start, seg_end) in enumerate(
-              zip(user_indices[:-1], user_indices[1:])
-          ):
+          #    own deterministic per-turn IDs (or under the matching prior
+          #    hook turn's IDs when it is a late flush of a hook-emitted prompt).
+          for seg_start, seg_end in zip(user_indices[:-1], user_indices[1:]):
             seg_steps = new_steps[seg_start:seg_end]
             seg_u_text = transcript_mod.extract_user_request_text(
                 str(seg_steps[0].get("content") or "")
@@ -497,20 +553,22 @@ def handle_hook(
                 transcript_mod.user_input_hash(seg_u_text) if seg_u_text else ""
             )
             if (
-                idx_pos == 0
-                and has_existing_ids
+                has_existing_ids
                 and seg_u_hash
                 and seg_u_hash in pending_hook_user_hashes
             ):
+              seg_t_id, seg_inv_id, seg_span = _pop_pending_hook_turn_ids(
+                  pending_hook_turns, seg_u_hash, conversation_id, st
+              )
               _update_last_assistant_from_steps(
                   st, seg_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
               )
               rows.extend(
                   _emit_segment(
                       seg_steps,
-                      inv_id=str(st["invocation_id"]),
-                      t_id=str(st["trace_id"]),
-                      p_span=str(st["invocation_span_id"]),
+                      inv_id=seg_inv_id,
+                      t_id=seg_t_id,
+                      p_span=seg_span,
                       record_transcript_hashes=False,
                   )
               )
@@ -538,18 +596,20 @@ def handle_hook(
               bool(final_u_hash)
               and final_u_hash in pending_hook_user_hashes
               and has_existing_ids
-              and last_u == first_u
           )
           if is_late_prior_hook_flush:
+            late_t_id, late_inv_id, late_span = _pop_pending_hook_turn_ids(
+                pending_hook_turns, final_u_hash, conversation_id, st
+            )
             _update_last_assistant_from_steps(
                 st, live_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
             )
             rows.extend(
                 _emit_segment(
                     live_steps,
-                    inv_id=str(st["invocation_id"]),
-                    t_id=str(st["trace_id"]),
-                    p_span=str(st["invocation_span_id"]),
+                    inv_id=late_inv_id,
+                    t_id=late_t_id,
+                    p_span=late_span,
                     record_transcript_hashes=False,
                 )
             )
@@ -567,6 +627,7 @@ def handle_hook(
             st["invocation_start_ms"] = now_ms
             st["turn_active"] = False
             st["turn_preseeded"] = True
+            st["turn_user_hash"] = final_u_hash
             _update_last_assistant_from_steps(
                 st, live_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
             )
@@ -633,10 +694,15 @@ def handle_hook(
           (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0,
       )
 
+      preseed_hash = str(st.get("turn_user_hash") or "")
+      prompt_matches_preseed = (
+          not preseed_hash or not uhash or uhash == preseed_hash
+      )
       is_adopt_preseeded = (
           bool(st.get("turn_preseeded", False))
           and has_active_ids
           and not bool(st.get("turn_active", False))
+          and prompt_matches_preseed
       )
       is_continuation = (
           not is_adopt_preseeded
@@ -686,6 +752,12 @@ def handle_hook(
           inv_id = str(st["invocation_id"])
           inv_span = str(st["invocation_span_id"])
         else:
+          if (
+              bool(st.get("turn_preseeded", False))
+              and preseed_hash
+              and preseed_hash in transcript_emitted_user_hashes
+          ):
+            transcript_emitted_user_hashes.remove(preseed_hash)
           inv_num = int(st.get("invocation_num") or 0) + 1
           trace_id = uuid.uuid4().hex
           inv_id = f"{conversation_id}:inv-{inv_num}"
@@ -745,6 +817,12 @@ def handle_hook(
             transcript_emitted_user_hashes.remove(uhash)
           else:
             pending_hook_user_hashes.append(uhash)
+            pending_hook_turns.append({
+                "h": uhash,
+                "n": inv_num,
+                "t": trace_id,
+                "s": inv_span,
+            })
             rows.append(
                 schema_mod.make_row(
                     event_type="USER_MESSAGE_RECEIVED",
@@ -1249,9 +1327,11 @@ def handle_hook(
       st["turn_user_hash"] = ""
       pending_planner_tool_names.clear()
 
+    _sync_pending_hook_turns(pending_hook_turns, pending_hook_user_hashes)
     st["emitted_steps"] = sorted(emitted_steps)
     st["emitted_planner_steps"] = sorted(emitted_planner_steps)[-64:]
     st["pending_hook_user_hashes"] = pending_hook_user_hashes[-32:]
+    st["pending_hook_turns"] = pending_hook_turns[-32:]
     st["transcript_emitted_user_hashes"] = transcript_emitted_user_hashes[-32:]
     st["step_tool_meta"] = step_tool_meta
     st["pending_planner_tool_names"] = pending_planner_tool_names[-64:]
