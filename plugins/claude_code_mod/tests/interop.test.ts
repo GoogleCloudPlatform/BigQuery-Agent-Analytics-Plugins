@@ -5409,7 +5409,7 @@ test('interop: interrupted 0.1.3 advance on 3-part checkpoint [true,true,false] 
 })
 
 test('interop: digest-less resumes index skipped-row guards once per run in O(N) instead of O(N^2)', async () => {
-  const measureGuardReads = async (N: number, mode: 'v1skip-stash' | 'legacy-gmark'): Promise<number> => {
+  const measureGuardReads = async (N: number, mode: 'v1skip-stash' | 'legacy-gmark'): Promise<{ guardReads: number; listDirCalls: number }> => {
     const h = makeInteropHarness()
     for (let i = 0; i < N; i += 1) {
       const idx = String(i).padStart(2, '0')
@@ -5471,26 +5471,37 @@ test('interop: digest-less resumes index skipped-row guards once per run in O(N)
       }
     }
     let guardReads = 0
+    let listDirCalls = 0
     h.setRead(async p => {
       if (p.includes('/v1skip-') || (p.includes('/outcome-done-bk') && p.includes('g-'))) guardReads += 1
       return undefined
     })
+    h.setListDir(async dir => {
+      if (dir === PART_DIR) listDirCalls += 1
+    })
     await h.newCurrent(`cur-scale-${mode}-${N}`).backfill(['spill'], 'auto')
-    return guardReads
+    return { guardReads, listDirCalls }
   }
 
   // New v1skip-* stashes read each held stash at most once (N reads total in pre-loop reconcile,
-  // ZERO unrelated stash reads across the N digest-less resumes — O(N), not O(N^2)).
+  // ZERO unrelated stash reads across the N digest-less resumes — O(N), not O(N^2)), and negative
+  // revalidation hands its fresh post-certification listing directly to writeOut's initial scan with
+  // ZERO extra listDir calls (17 / 49, not 21 / 61).
   const stash4 = await measureGuardReads(4, 'v1skip-stash')
   const stash12 = await measureGuardReads(12, 'v1skip-stash')
-  expect(stash4).toBe(4)
-  expect(stash12).toBe(12)
+  expect(stash4.guardReads).toBe(4)
+  expect(stash12.guardReads).toBe(12)
+  expect(stash4.listDirCalls).toBe(17)
+  expect(stash12.listDirCalls).toBe(49)
 
-  // Legacy g-marked v1SkippedBackups are indexed ONCE per run (exactly N reads, NOT N^2 = 16 / 144).
+  // Legacy g-marked v1SkippedBackups are indexed ONCE per run (exactly N reads, NOT N^2 = 16 / 144),
+  // with ZERO extra listDir calls on negative revalidation (17 / 49, not 21 / 61).
   const legacy4 = await measureGuardReads(4, 'legacy-gmark')
   const legacy12 = await measureGuardReads(12, 'legacy-gmark')
-  expect(legacy4).toBe(4)
-  expect(legacy12).toBe(12)
+  expect(legacy4.guardReads).toBe(4)
+  expect(legacy12.guardReads).toBe(12)
+  expect(legacy4.listDirCalls).toBe(17)
+  expect(legacy12.listDirCalls).toBe(49)
 })
 
 test('interop: first parent deferral stages v1skip-* before releasing parent lease so 0.1.3 cannot preempt and lose NEW_A', async () => {
@@ -6204,6 +6215,361 @@ test('interop: stale negative stash lookup revalidates under parent lease before
     expect(h.count('NEW_A')).toBe(1)
     expect(h.count('NEW_B')).toBe(1)
     expect(h.liveDataFiles()).toEqual([])
+  }
+
+  // Multi-parent arm: after p0 completes a clean negative resume earlier in the SAME pass,
+  // a stash staged for p1 right before Session A acquires p1's lease is still detected via
+  // p1's own fresh certification listing (never reusing a stale listing from p0).
+  for (const mode of ['v1skip-stash', 'legacy-gmark'] as const) {
+    const h = makeInteropHarness()
+    const p0Name = `retry-20200101T000000000Z-reval2-${mode}-p0.jsonl`
+    const c0Name = `retry-20200101T000000000Z-reval2-${mode}-c0.jsonl`
+    const p0Text = packFiles([dlLine('retry', null, 'P0_ROW')])[0]!
+    h.files.set(`${PART_DIR}/${p0Name}`, p0Text)
+    h.store.set(`replayed:${TABLE}/${p0Name}`, {
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      size: utf8Length(p0Text),
+      waits: true,
+      seq: 2,
+      files: [c0Name],
+      written: [true],
+    })
+
+    const p1Name = `retry-20200101T000000001Z-reval2-${mode}-p1.jsonl`
+    const c1Name = `spill-20200101T000000002Z-reval2-${mode}-c1.jsonl`
+    const c2Name = `retry-20200101T000000003Z-reval2-${mode}-c2.jsonl`
+    const p1Path = `${PART_DIR}/${p1Name}`
+    const p1Gen1 = packFiles([dlLine('spill', null, 'OLD_A'), dlLine('retry', null, 'OLD_B')])[0]!
+    const p1Gen2 = packFiles([dlLine('spill', null, 'NEW_A'), dlLine('retry', null, 'NEW_B')])[0]!
+    expect(utf8Length(p1Gen2)).toBe(utf8Length(p1Gen1))
+    h.files.set(p1Path, p1Gen2)
+    h.files.set(`${PART_DIR}/${c1Name}`, packFiles([dlLine('spill', null, 'OLD_A')], p1Name)[0]!)
+    h.store.set(`replayed:${TABLE}/${p1Name}`, {
+      fates: 'WW',
+      reasons: [],
+      refusals: [],
+      size: utf8Length(p1Gen1),
+      sourceFnv1a: fnv1a(p1Gen1),
+      waits: true,
+      seq: 2,
+      files: [c1Name, c2Name],
+      written: [true, false],
+    })
+
+    let interleavedP1 = false
+    let p0EmptiedBeforeP1 = false
+    let stashesAfterB = 0
+    let v1WrittenAfterD: boolean[] | undefined
+    let parentAfterD: string | undefined
+    h.setStoreGet(async key => {
+      if (interleavedP1 || key !== `lease:${TABLE}/${p1Name}`) return
+      // Capture preconditions inside the hook and assert after backfill returns
+      // (backfillRun's lease try/catch swallows errors thrown during lease storeGet).
+      p0EmptiedBeforeP1 = h.files.get(`${PART_DIR}/${p0Name}`) === ''
+      interleavedP1 = true
+      h.setStoreGet(null)
+      if (mode === 'v1skip-stash') {
+        await h.newCurrent(`cur-reval2-b-${mode}`).backfill(['retry'], 'auto')
+        stashesAfterB = [...h.files.entries()].filter(([k, v]) => k.includes(`/v1skip-`) && k.endsWith(`-${p1Name}`) && v !== '').length
+      } else {
+        const bkName = `spill-20200101T000000004Z-reval2-legbk.jsonl`
+        const bkText = packFiles([dlLine('spill', `dl:${p1Name}#0`, 'NEW_A', `${p1Name}#0`)])[0]!
+        h.files.set(`${PART_DIR}/${bkName}`, bkText)
+        h.files.set(
+          `${PART_DIR}/outcome-done-oldleg2g-${bkName}`,
+          sealFile(
+            `${JSON.stringify({
+              size: utf8Length(bkText),
+              sending: true,
+              by: 'oldleg2g',
+              stagedFor: p1Name,
+              stagedForSize: utf8Length(p1Gen2),
+              replaces: p1Name,
+              backup: true,
+              v1SkippedBackup: true,
+              backupForSize: utf8Length(p1Gen2),
+              backupForFnv1a: fnv1a(p1Gen2),
+              backupFnv1a: fnv1a(bkText),
+            })}\n`,
+          ),
+        )
+      }
+      h.setWrite(async (p, text) => {
+        if (p.includes('/outcome-done-') && p.endsWith(`-${p1Name}`) && text.includes('"retired":true')) {
+          throw new Error('0.1.3 stops before markDone')
+        }
+        if (p === p1Path && text === '') throw new Error('0.1.3 stops before truncate')
+      })
+      await h.newDist(`dist-reval2-${mode}`).backfill(['retry'], 'auto')
+      h.setWrite(null)
+      v1WrittenAfterD = (h.store.get(`replayed:${TABLE}/${p1Name}`) as { written?: boolean[] } | undefined)?.written
+      parentAfterD = h.files.get(p1Path)
+    })
+
+    await h.newCurrent(`cur-reval2-a-${mode}`).backfill(['retry'], 'auto')
+    expect(interleavedP1).toBe(true)
+    expect(p0EmptiedBeforeP1).toBe(true)
+    if (mode === 'v1skip-stash') expect(stashesAfterB).toBe(1)
+    expect(v1WrittenAfterD).toEqual([true, true])
+    expect(parentAfterD).toBe(p1Gen2)
+    expect(h.files.get(p1Path)).toBe('')
+    await h.newCurrent(`cur-reval2-c-${mode}`).backfill(['spill', 'retry'], 'auto')
+    await h.newCurrent(`cur-reval2-d-${mode}`).backfill(['spill', 'retry'], 'auto')
+    expect(h.count('NEW_A')).toBe(1)
+    expect(h.count('NEW_B')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+})
+
+test('interop: negative stash lookup re-lists fresh after parent read and guard indexing under overlapping writers', async () => {
+  const seedSkippedBackup = (
+    h: ReturnType<typeof makeInteropHarness>,
+    mode: 'v1skip-stash' | 'legacy-gmark',
+    tag: string,
+    pName: string,
+    pGen2: string,
+  ): void => {
+    const bkName = `spill-20200101T000000004Z-${tag}-bk.jsonl`
+    const bkText = packFiles([dlLine('spill', `dl:${pName}#0`, 'NEW_A', `${pName}#0`)])[0]!
+    if (mode === 'v1skip-stash') {
+      const partBody = bkText.slice(0, bkText.lastIndexOf('\n', bkText.length - 2) + 1)
+      const header = JSON.stringify({
+        v1SkippedStash: true,
+        parent: pName,
+        parentSize: utf8Length(pGen2),
+        parentFnv1a: fnv1a(pGen2),
+        partKind: 'spill',
+        deliverName: bkName,
+        partSize: utf8Length(bkText),
+        partFnv1a: fnv1a(bkText),
+      })
+      h.files.set(`${PART_DIR}/v1skip-${tag}-${pName}`, sealFile(`${header}\n${partBody}`))
+    } else {
+      h.files.set(`${PART_DIR}/${bkName}`, bkText)
+      h.files.set(
+        `${PART_DIR}/outcome-done-${tag}g-${bkName}`,
+        sealFile(
+          `${JSON.stringify({
+            size: utf8Length(bkText),
+            sending: true,
+            by: `${tag}g`,
+            stagedFor: pName,
+            stagedForSize: utf8Length(pGen2),
+            replaces: pName,
+            backup: true,
+            v1SkippedBackup: true,
+            backupForSize: utf8Length(pGen2),
+            backupForFnv1a: fnv1a(pGen2),
+            backupFnv1a: fnv1a(bkText),
+          })}\n`,
+        ),
+      )
+    }
+  }
+
+  for (const mode of ['v1skip-stash', 'legacy-gmark'] as const) {
+    // Arm A: non-atomic lease race — Session A acquires lease (clock does NOT expire),
+    // then right before Session A's readJournalSlot reads `replayed:.../pName`, Session B
+    // overwrites the lease, stages the skipped-row backup, and 0.1.3 advances v1 to
+    // digest-less written:[true,true]. Because certification re-lists fresh after the
+    // parent read, Session A still sees the backup and never certifies sourceFnv1a.
+    {
+      const h = makeInteropHarness()
+      const pName = `retry-20200101T000000001Z-causalA-${mode}-p.jsonl`
+      const c1Name = `spill-20200101T000000002Z-causalA-${mode}-c1.jsonl`
+      const c2Name = `retry-20200101T000000003Z-causalA-${mode}-c2.jsonl`
+      const pPath = `${PART_DIR}/${pName}`
+      const pGen1 = packFiles([dlLine('spill', null, 'OLD_A'), dlLine('retry', null, 'OLD_B')])[0]!
+      const pGen2 = packFiles([dlLine('spill', null, 'NEW_A'), dlLine('retry', null, 'NEW_B')])[0]!
+      expect(utf8Length(pGen2)).toBe(utf8Length(pGen1))
+      h.files.set(pPath, pGen2)
+      h.files.set(`${PART_DIR}/${c1Name}`, packFiles([dlLine('spill', null, 'OLD_A')], pName)[0]!)
+      h.store.set(`replayed:${TABLE}/${pName}`, {
+        fates: 'WW',
+        reasons: [],
+        refusals: [],
+        size: utf8Length(pGen1),
+        sourceFnv1a: fnv1a(pGen1),
+        waits: true,
+        seq: 2,
+        files: [c1Name, c2Name],
+        written: [true, false],
+      })
+
+      let leaseSetByA = false
+      let interleaved = false
+      let stashesAfterB = 0
+      let v1WrittenAfterD: boolean[] | undefined
+      let parentAfterD: string | undefined
+      h.setStoreSet(async key => {
+        if (key === `lease:${TABLE}/${pName}`) leaseSetByA = true
+      })
+      h.setStoreGet(async key => {
+        if (!leaseSetByA || interleaved || key !== `replayed:${TABLE}/${pName}`) return
+        interleaved = true
+        h.setStoreGet(null)
+        h.setStoreSet(null)
+        // Model the non-atomic lease overwrite: B passed lease check before A's storeSet.
+        h.store.delete(`lease:${TABLE}/${pName}`)
+        if (mode === 'v1skip-stash') {
+          await h.newCurrent(`cur-causalA-b-${mode}`).backfill(['retry'], 'auto')
+          stashesAfterB = [...h.files.entries()].filter(([k, v]) => k.includes(`/v1skip-`) && k.endsWith(`-${pName}`) && v !== '').length
+        } else {
+          // Writer id in legacy `outcome-done-<id>g-...` marks must match `[0-9a-z]+`.
+          seedSkippedBackup(h, mode, 'causala', pName, pGen2)
+        }
+        h.setWrite(async (p, text) => {
+          if (p.includes('/outcome-done-') && p.endsWith(`-${pName}`) && text.includes('"retired":true')) {
+            throw new Error('0.1.3 stops before markDone')
+          }
+          if (p === pPath && text === '') throw new Error('0.1.3 stops before truncate')
+        })
+        await h.newDist(`dist-causalA-${mode}`).backfill(['retry'], 'auto')
+        h.setWrite(null)
+        v1WrittenAfterD = (h.store.get(`replayed:${TABLE}/${pName}`) as { written?: boolean[] } | undefined)?.written
+        parentAfterD = h.files.get(pPath)
+      })
+
+      await h.newCurrent(`cur-causalA-a-${mode}`).backfill(['retry'], 'auto')
+      expect(leaseSetByA).toBe(true)
+      expect(interleaved).toBe(true)
+      if (mode === 'v1skip-stash') expect(stashesAfterB).toBe(1)
+      expect(v1WrittenAfterD).toEqual([true, true])
+      expect(parentAfterD).toBe(pGen2)
+      expect(h.files.get(pPath)).toBe('')
+      await h.newCurrent(`cur-causalA-c-${mode}`).backfill(['spill', 'retry'], 'auto')
+      await h.newCurrent(`cur-causalA-d-${mode}`).backfill(['spill', 'retry'], 'auto')
+      expect(h.count('NEW_A')).toBe(1)
+      expect(h.count('NEW_B')).toBe(1)
+      expect(h.liveDataFiles()).toEqual([])
+    }
+
+    // Arm B (unleased storeSet failure), Arm C (lease expires during resumeRewrite readFile),
+    // Arm D (overlapping writer already past lease check publishes backup after readLiveJournal
+    // snapshot and before parent readFile, while Session A's lease is still live/unexpired),
+    // and Arm E (overlapping writer publishes backup during awaited ensureLegacyV1SkippedIndex
+    // guard indexing, after parent readFile completes).
+    // In every case, certification MUST use a fresh directory listing after both the parent read
+    // and awaited guard indexing so `sourceFnv1a` is NOT certified and `NEW_A` is delivered once.
+    for (const fault of [
+      'unleased-storeSet-throws',
+      'lease-expired-during-readFile',
+      'overlapping-live-lease-before-parent-read',
+      'overlapping-live-lease-during-guard-indexing',
+    ] as const) {
+      const h = makeInteropHarness()
+      const suffix = mode === 'v1skip-stash' ? 's' : 'g'
+      const tag =
+        fault === 'unleased-storeSet-throws'
+          ? `unl${suffix}`
+          : fault === 'lease-expired-during-readFile'
+            ? `exp${suffix}`
+            : fault === 'overlapping-live-lease-before-parent-read'
+              ? `ovp${suffix}`
+              : `ovg${suffix}`
+      const pName = `retry-20200101T000000001Z-${tag}-p.jsonl`
+      const c1Name = `spill-20200101T000000002Z-${tag}-c1.jsonl`
+      const c2Name = `retry-20200101T000000003Z-${tag}-c2.jsonl`
+      const pPath = `${PART_DIR}/${pName}`
+      const pGen2 = packFiles([dlLine('spill', null, 'NEW_A'), dlLine('retry', null, 'NEW_B')])[0]!
+      h.files.set(pPath, pGen2)
+      h.files.set(`${PART_DIR}/${c1Name}`, packFiles([dlLine('spill', null, 'OLD_A')], pName)[0]!)
+      h.files.set(`${PART_DIR}/${c2Name}`, packFiles([dlLine('retry', null, 'NEW_B')], pName)[0]!)
+      h.store.set(`replayed:${TABLE}/${pName}`, {
+        fates: 'WW',
+        reasons: [],
+        refusals: [],
+        size: utf8Length(pGen2),
+        waits: true,
+        seq: 3,
+        files: [c1Name, c2Name],
+        written: [true, true],
+      })
+
+      let unrelatedMarkPath = ''
+      if (fault === 'overlapping-live-lease-during-guard-indexing') {
+        // Seed an unrelated legacy g-mark so getStashesForParent awaits
+        // ensureLegacyV1SkippedIndex() after the parent readFile completes.
+        const otherParent = `spill-20200101T000000009Z-${tag}-other-p.jsonl`
+        const otherBk = `retry-20200101T000000008Z-${tag}-other-bk.jsonl`
+        const otherText = packFiles([dlLine('retry', null, 'OTHER_ROW')])[0]!
+        h.files.set(`${PART_DIR}/${otherParent}`, otherText)
+        h.files.set(`${PART_DIR}/${otherBk}`, otherText)
+        h.store.set(`lease:${TABLE}/${otherParent}`, { by: 'other-owner', until: h.io.now() + 5 * 60 * 1000 })
+        h.store.set(`lease:${TABLE}/${otherBk}`, { by: 'other-owner', until: h.io.now() + 5 * 60 * 1000 })
+        unrelatedMarkPath = `${PART_DIR}/outcome-done-unrel${tag}g-${otherBk}`
+        h.files.set(
+          unrelatedMarkPath,
+          sealFile(
+            `${JSON.stringify({
+              size: utf8Length(otherText),
+              sending: true,
+              by: `unrel${tag}g`,
+              stagedFor: otherParent,
+              stagedForSize: utf8Length(otherText),
+              replaces: otherParent,
+              backup: true,
+              v1SkippedBackup: true,
+              backupForSize: utf8Length(otherText),
+              backupForFnv1a: fnv1a(otherText),
+              backupFnv1a: fnv1a(otherText),
+            })}\n`,
+          ),
+        )
+      }
+
+      let leaseFailed = false
+      let leaseSucceeded = false
+      h.setStoreSet(async key => {
+        if (key !== `lease:${TABLE}/${pName}`) return
+        if (fault === 'unleased-storeSet-throws') {
+          leaseFailed = true
+          throw new Error('store quota exceeded on lease write')
+        }
+        leaseSucceeded = true
+      })
+
+      const triggerPath = fault === 'overlapping-live-lease-during-guard-indexing' ? unrelatedMarkPath : pPath
+      let stagedAtHook = false
+      h.setRead(async p => {
+        if (stagedAtHook || p !== triggerPath) return undefined
+        stagedAtHook = true
+        h.setRead(null)
+        if (fault === 'lease-expired-during-readFile') {
+          h.advance(10 * 60 * 1000 + 1)
+        }
+        seedSkippedBackup(h, mode, tag, pName, pGen2)
+        return undefined
+      })
+
+      await h.newCurrent(`cur-${tag}-a`).backfill(['retry'], 'auto')
+      h.setStoreSet(null)
+      if (fault === 'unleased-storeSet-throws') {
+        expect(leaseFailed).toBe(true)
+      } else {
+        expect(leaseSucceeded).toBe(true)
+      }
+      expect(stagedAtHook).toBe(true)
+      expect(h.files.get(pPath)).toBe('')
+      // Verify the retired done mark did NOT certify `sourceFnv1a` for `pGen2`.
+      const retiredMarks = [...h.files.entries()].filter(
+        ([k, v]) => k.includes('/outcome-done-') && k.endsWith(`-${pName}`) && v.includes('"retired":true'),
+      )
+      expect(retiredMarks.length).toBeGreaterThan(0)
+      for (const [, rawMark] of retiredMarks) {
+        const markObj = JSON.parse(rawMark.split('\n')[0]!) as { sourceFnv1a?: string }
+        expect(markObj.sourceFnv1a).toBeUndefined()
+      }
+      await h.newCurrent(`cur-${tag}-b`).backfill(['spill', 'retry'], 'auto')
+      await h.newCurrent(`cur-${tag}-c`).backfill(['spill', 'retry'], 'auto')
+      expect(h.count('NEW_A')).toBe(1)
+      expect(h.count('NEW_B')).toBe(1)
+      if (fault !== 'overlapping-live-lease-during-guard-indexing') {
+        expect(h.liveDataFiles()).toEqual([])
+      }
+    }
   }
 })
 
