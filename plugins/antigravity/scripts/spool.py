@@ -470,15 +470,16 @@ def quarantine_rows(
 
 
 def quarantine_corrupt_file(dest_dir: Path, corrupt_path: Path, error: str) -> Path | None:
-    """Move a corrupt spool file into dead-letter storage so it cannot block later batches."""
+    """Move a corrupt spool file into dead-letter storage so it cannot block later batches.
+
+    If the original file cannot be safely opened or read (for example due to a
+    permission or I/O error), leaves the original untouched in place and raises
+    OSError rather than writing an empty stub and unlinking unread data.
+    """
     dl_dir = dead_letter_dir(dest_dir)
     ensure_secure_dir(dl_dir, root_boundary=dest_dir)
-    preview = ""
-    try:
-        raw = _open_regular_nofollow_read(corrupt_path)
-        preview = _redact(raw[:2048].decode("utf-8", errors="replace"), max_chars=500)
-    except Exception:
-        preview = ""
+    raw = _open_regular_nofollow_read(corrupt_path)
+    preview = _redact(raw[:2048].decode("utf-8", errors="replace"), max_chars=500)
     dl_envelope = {
         "version": SPOOL_VERSION,
         "destination": {},

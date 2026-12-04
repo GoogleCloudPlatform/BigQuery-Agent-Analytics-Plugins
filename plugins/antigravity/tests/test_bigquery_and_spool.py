@@ -841,6 +841,301 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         # The detached drainer resolves the same built-in chain on its own.
         self.assertIsNone(captured["env"].get("BQAA_ACCESS_TOKEN_COMMAND"))
 
+    def test_drainer_stops_immediately_on_initial_or_late_dry_run_envelope(self) -> None:
+        # 1. Initial locked whole-queue scan catches a dry_run envelope sorting
+        #    after a live envelope BEFORE sending anything.
+        dest_init = self.spool_root / "dest-init-dry"
+        dest_init.mkdir(parents=True, mode=0o700)
+        spool.write_envelope_atomic(
+            dest_init,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-live-first")],
+            },
+            filename="001-live.json",
+        )
+        spool.write_envelope_atomic(
+            dest_init,
+            {
+                "version": 1,
+                "dry_run": True,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-dry-second")],
+            },
+            filename="002-dry.json",
+        )
+        res_init = drainer.drain_destination(
+            dest_init, self.cfg, once=True, client=self.client
+        )
+        self.assertTrue(res_init.get("dry_run"))
+        self.assertEqual(res_init["outcome"], "dry_run")
+        self.assertEqual(res_init["rows_sent"], 0)
+        self.assertEqual(res_init["pending_remaining"], 2)
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(
+            [p.name for p in spool.list_pending_files(dest_init)],
+            ["001-live.json", "002-dry.json"],
+        )
+
+        # 2. Per-envelope guard during a running drain: if a dry_run envelope is
+        #    copied into dest_dir while a drain is already running, it is left
+        #    pending untouched and the drain stops immediately.
+        dest_late = self.spool_root / "dest-late-dry"
+        dest_late.mkdir(parents=True, mode=0o700)
+        spool.write_envelope_atomic(
+            dest_late,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-live-before-copy")],
+            },
+            filename="001-live.json",
+        )
+        self.server.queue_insert(200, {})
+        real_insert = self.client.insert_rows
+        copied = [False]
+
+        def _insert_and_copy_dry(*args: Any, **kwargs: Any) -> Any:
+            out = real_insert(*args, **kwargs)
+            if not copied[0]:
+                copied[0] = True
+                spool.write_envelope_atomic(
+                    dest_late,
+                    {
+                        "version": 1,
+                        "dry_run": True,
+                        "destination": {
+                            "project": "test-gcp-proj",
+                            "dataset": "agent_analytics",
+                            "table": "agent_events",
+                        },
+                        "rows": [make_sample_row("evt-copied-dry")],
+                    },
+                    filename="002-copied-dry.json",
+                )
+                spool.write_envelope_atomic(
+                    dest_late,
+                    {
+                        "version": 1,
+                        "destination": {
+                            "project": "test-gcp-proj",
+                            "dataset": "agent_analytics",
+                            "table": "agent_events",
+                        },
+                        "rows": [make_sample_row("evt-after-dry")],
+                    },
+                    filename="003-after-dry.json",
+                )
+            return out
+
+        with mock.patch.object(self.client, "insert_rows", side_effect=_insert_and_copy_dry):
+            res_late = drainer.drain_destination(
+                dest_late,
+                self.cfg,
+                once=False,
+                idle_exit_s=0.3,
+                deadline_s=5.0,
+                client=self.client,
+            )
+        self.assertTrue(res_late.get("dry_run"))
+        self.assertEqual(res_late["outcome"], "dry_run")
+        self.assertEqual(res_late["rows_sent"], 1)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertEqual(
+            [p.name for p in spool.list_pending_files(dest_late)],
+            ["002-copied-dry.json", "003-after-dry.json"],
+        )
+
+    def test_quarantine_and_drainer_never_unlink_unreadable_envelope(self) -> None:
+        dest = self.spool_root / "dest-unreadable"
+        dest.mkdir(parents=True, mode=0o700)
+        unreadable = spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-protected-data")],
+            },
+            filename="001-unreadable.json",
+        )
+        original_bytes = unreadable.read_bytes()
+
+        # (a) Direct quarantine_corrupt_file on an unreadable file raises OSError,
+        #     leaves the original intact, and writes no dead-letter stub.
+        real_open = spool._open_regular_nofollow_read
+
+        def _fail_unreadable(path: Path) -> bytes:
+            if path == unreadable:
+                raise spool.SpoolSecurityError("Cannot safely open: Permission denied")
+            return real_open(path)
+
+        with mock.patch.object(spool, "_open_regular_nofollow_read", side_effect=_fail_unreadable):
+            with self.assertRaises(OSError):
+                spool.quarantine_corrupt_file(dest, unreadable, "simulated")
+        self.assertTrue(unreadable.exists())
+        self.assertEqual(unreadable.read_bytes(), original_bytes)
+        self.assertEqual(spool.list_dead_letter_files(dest), [])
+
+        # (b) On POSIX non-root, real chmod 0o000 also preserves original during
+        #     full drain_destination while still draining a healthy sibling file.
+        healthy = spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-healthy-sibling")],
+            },
+            filename="002-healthy.json",
+        )
+        corrupt = dest / "003-corrupt.json"
+        corrupt.write_text("{invalid-json", encoding="utf-8")
+        self.server.queue_insert(200, {})
+
+        use_real_chmod = os.name == "posix" and getattr(os, "geteuid", lambda: 0)() != 0
+        if use_real_chmod:
+            os.chmod(unreadable, 0o000)
+        try:
+            if use_real_chmod:
+                res = drainer.drain_destination(
+                    dest, self.cfg, once=True, client=self.client
+                )
+            else:
+                with mock.patch.object(
+                    spool, "_open_regular_nofollow_read", side_effect=_fail_unreadable
+                ):
+                    res = drainer.drain_destination(
+                        dest, self.cfg, once=True, client=self.client
+                    )
+        finally:
+            if use_real_chmod:
+                os.chmod(unreadable, 0o600)
+
+        self.assertEqual(res["outcome"], "partial")
+        self.assertEqual(res["rows_sent"], 1)
+        self.assertEqual(res["files_retried"], 1)
+        self.assertEqual(res["files_dead_lettered"], 1)
+        self.assertEqual(res["pending_remaining"], 1)
+        self.assertTrue(unreadable.exists())
+        self.assertEqual(unreadable.read_bytes(), original_bytes)
+        self.assertFalse(healthy.exists())
+        self.assertFalse(corrupt.exists())
+        dl_files = spool.list_dead_letter_files(dest)
+        self.assertEqual(len(dl_files), 1)
+        dl_env = spool.read_envelope(dl_files[0])
+        self.assertEqual(dl_env["original_file"], "003-corrupt.json")
+        self.assertIn("{invalid-json", dl_env["preview"])
+
+    def test_unreadable_envelope_uses_exponential_backoff_and_skips_until_due(
+        self,
+    ) -> None:
+        dest = self.spool_root / "dest-unreadable-backoff"
+        dest.mkdir(parents=True, mode=0o700)
+        unreadable = spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-unreadable-exp")],
+            },
+            filename="001-unreadable.json",
+        )
+        sibling = spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-sibling-ok")],
+            },
+            filename="002-sibling.json",
+        )
+        self.server.queue_insert(200, {})
+        self.server.queue_insert(200, {})
+
+        backoff_attempts: list[int] = []
+        unreadable_reads = [0]
+        can_read_unreadable = [False]
+        fake_clock = [1000.0]
+        real_read = spool.read_envelope
+        real_backoff = drainer.compute_backoff_s
+
+        def _controlled_read(path: Path) -> dict[str, Any]:
+            if path == unreadable:
+                unreadable_reads[0] += 1
+                if not can_read_unreadable[0]:
+                    raise spool.SpoolSecurityError("Permission denied")
+            return real_read(path)
+
+        def _controlled_backoff(attempts: int) -> float:
+            backoff_attempts.append(attempts)
+            # Deterministic exponential schedule: 1s, 2s, 4s...
+            return float(1 << (attempts - 1))
+
+        def _advancing_sleep(seconds: float) -> None:
+            fake_clock[0] += seconds
+            # After the 2nd backoff window passes, restore readability.
+            if len(backoff_attempts) >= 2:
+                can_read_unreadable[0] = True
+
+        # During pass 1, sibling succeeds (did_work=True), so loop immediately
+        # re-enters with fake_clock unchanged: unreadable MUST be skipped while
+        # next_at > now (zero extra read_envelope calls or files_retried bumps).
+        with (
+            mock.patch.object(spool, "read_envelope", side_effect=_controlled_read),
+            mock.patch.object(drainer, "compute_backoff_s", side_effect=_controlled_backoff),
+            mock.patch.object(drainer.time, "time", side_effect=lambda: fake_clock[0]),
+            mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_clock[0]),
+            mock.patch.object(drainer.time, "sleep", side_effect=_advancing_sleep),
+        ):
+            res = drainer.drain_destination(
+                dest,
+                self.cfg,
+                once=False,
+                idle_exit_s=0.1,
+                deadline_s=20.0,
+                client=self.client,
+            )
+
+        # Pass 0 initial scan read it once (1), then attempt 1 (2), skipped on
+        # immediate sibling re-loop, attempt 2 after +1s (3), then readable
+        # after +2s (4) and drained!
+        self.assertEqual(backoff_attempts, [1, 2])
+        self.assertEqual(res["files_retried"], 2)
+        self.assertEqual(res["rows_sent"], 2)
+        self.assertEqual(res["pending_remaining"], 0)
+        self.assertFalse(unreadable.exists())
+        self.assertFalse(sibling.exists())
+        self.assertEqual(unreadable_reads[0], 4)
+        del real_backoff
+
 
 class RedactDiagnosticTests(unittest.TestCase):
     def test_redact_diagnostic_runs_sanitize_and_fallback_patterns(self) -> None:

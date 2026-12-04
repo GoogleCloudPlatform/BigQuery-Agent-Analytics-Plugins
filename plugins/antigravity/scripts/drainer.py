@@ -64,6 +64,34 @@ DEFAULT_IDLE_EXIT_S = 5.0
 MAX_BACKOFF_S = 300.0
 
 
+class _DryRunEnvelopeError(Exception):
+    """Internal signal raised when a pending envelope carries the dry_run marker."""
+
+
+def _scan_dir_for_dry_run_envelopes(
+    dest_dir: Path,
+    *,
+    deadline: float | None = None,
+) -> tuple[bool, bool]:
+    """Scans all pending envelopes in ``dest_dir`` for ``dry_run: true``.
+
+    Returns ``(found_dry_run, timed_out)``. Respects ``deadline`` (monotonic
+    seconds) when supplied so bounded drains honor ``--timeout``.
+    """
+    for env_path in _spool.list_pending_files(dest_dir):
+        if deadline is not None and time.monotonic() >= deadline:
+            return False, True
+        try:
+            if bool(_spool.read_envelope(env_path).get("dry_run")):
+                return True, False
+        except Exception:  # noqa: BLE001
+            # Unreadable or malformed envelopes (including deeply nested JSON
+            # that raises RecursionError) are skipped here and handled safely
+            # during locked envelope processing.
+            continue
+    return False, False
+
+
 def compute_backoff_s(attempts: int) -> float:
     """Compute jittered exponential backoff in seconds (capped at 300 s)."""
     exp = min(max(0, attempts - 1), 9)
@@ -239,19 +267,56 @@ def _process_envelope_file(
     batch_size: int,
     max_batch_bytes: int,
     stats: dict[str, Any],
+    unreadable_backoff: dict[Path, tuple[int, float]] | None = None,
 ) -> float | None:
     """Process one spool envelope file.
 
     Returns ``None`` if processed/removed, or a future ``next_attempt_at``
     epoch timestamp if the file remains deferred for retry.
     """
+    if unreadable_backoff is not None and not ignore_backoff:
+        prev_entry = unreadable_backoff.get(env_path)
+        if prev_entry is not None and prev_entry[1] > now:
+            return prev_entry[1]
+
+    def _defer_unreadable(exc: OSError) -> float:
+        prev_attempts = (
+            unreadable_backoff[env_path][0]
+            if unreadable_backoff is not None and env_path in unreadable_backoff
+            else 0
+        )
+        new_attempts = prev_attempts + 1
+        retry_at = now + compute_backoff_s(new_attempts)
+        if unreadable_backoff is not None:
+            unreadable_backoff[env_path] = (new_attempts, retry_at)
+        stats["files_retried"] += 1
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"unreadable_envelope: {exc}", 1000
+        )
+        return retry_at
+
     try:
         envelope = _spool.read_envelope(env_path)
+    except OSError as exc:
+        # Leave unreadable files untouched rather than quarantining an empty
+        # stub and unlinking unread data.
+        return _defer_unreadable(exc)
     except Exception as exc:
-        _spool.quarantine_corrupt_file(dest_dir, env_path, str(exc))
+        try:
+            _spool.quarantine_corrupt_file(dest_dir, env_path, str(exc))
+        except OSError as qexc:
+            return _defer_unreadable(qexc)
+        if unreadable_backoff is not None:
+            unreadable_backoff.pop(env_path, None)
         stats["files_dead_lettered"] += 1
         stats["last_error"] = _bq_rest.redact_diagnostic(f"corrupt_envelope: {exc}", 1000)
         return None
+
+    if unreadable_backoff is not None:
+        unreadable_backoff.pop(env_path, None)
+
+    if bool(envelope.get("dry_run")):
+        raise _DryRunEnvelopeError(f"Dry-run envelope detected: {env_path.name}")
 
     next_attempt_at = float(envelope.get("next_attempt_at") or 0.0)
     if not ignore_backoff and next_attempt_at > now:
@@ -421,7 +486,7 @@ def drain_destination(
         }
 
     _spool.ensure_secure_dir(dest_dir, root_boundary=dest_dir)
-    overall_deadline = time.monotonic() + max(0.1, float(deadline_s))
+    overall_deadline = time.monotonic() + max(0.01, float(deadline_s))
     lock_wait = min(2.0, max(0.0, float(deadline_s))) if once else 0.0
 
     stats: dict[str, Any] = {
@@ -450,9 +515,11 @@ def drain_destination(
         or _spool.DEFAULT_MAX_BATCH_BYTES
     )
 
+    unreadable_backoff: dict[Path, tuple[int, float]] = {}
     pass_num = 0
     while True:
         exited_idle = False
+        dry_run_aborted = False
         with acquire_dest_lock(
             dest_dir, wait_s=lock_wait if pass_num == 0 else 0.0
         ) as acquired:
@@ -461,6 +528,21 @@ def drain_destination(
                     stats["outcome"] = "locked"
                     stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
                 return stats
+
+            if pass_num == 0:
+                has_dry_run, scan_timed_out = _scan_dir_for_dry_run_envelopes(
+                    dest_dir, deadline=overall_deadline
+                )
+                if has_dry_run:
+                    stats["dry_run"] = True
+                    stats["outcome"] = "dry_run"
+                    stats["last_error"] = "dry_run_envelope_detected"
+                    stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
+                    return stats
+                if scan_timed_out:
+                    stats["outcome"] = "idle"
+                    stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
+                    return stats
 
             if active_client is None:
                 active_client = client or _bq_rest.BigQueryRestClient.from_config(
@@ -487,6 +569,11 @@ def drain_destination(
                     continue
 
                 idle_since = None
+                if unreadable_backoff:
+                    pending_set = set(pending)
+                    for stale_path in list(unreadable_backoff):
+                        if stale_path not in pending_set:
+                            unreadable_backoff.pop(stale_path, None)
                 earliest_next: float | None = None
                 did_work = False
                 now_wall = time.time()
@@ -494,25 +581,32 @@ def drain_destination(
                 for env_path in pending:
                     if time.monotonic() >= overall_deadline:
                         break
-                    deferred_until = _process_envelope_file(
-                        env_path,
-                        dest_dir,
-                        cfg,
-                        active_client,
-                        now=now_wall,
-                        ignore_backoff=ignore_backoff,
-                        max_retry_age_s=max_retry_age_s,
-                        batch_size=batch_size,
-                        max_batch_bytes=max_batch_bytes,
-                        stats=stats,
-                    )
+                    try:
+                        deferred_until = _process_envelope_file(
+                            env_path,
+                            dest_dir,
+                            cfg,
+                            active_client,
+                            now=now_wall,
+                            ignore_backoff=ignore_backoff,
+                            max_retry_age_s=max_retry_age_s,
+                            batch_size=batch_size,
+                            max_batch_bytes=max_batch_bytes,
+                            stats=stats,
+                            unreadable_backoff=unreadable_backoff,
+                        )
+                    except _DryRunEnvelopeError:
+                        stats["dry_run"] = True
+                        stats["last_error"] = "dry_run_envelope_detected"
+                        dry_run_aborted = True
+                        break
                     if deferred_until is None:
                         did_work = True
                     else:
                         if earliest_next is None or deferred_until < earliest_next:
                             earliest_next = deferred_until
 
-                if once:
+                if once or dry_run_aborted:
                     break
 
                 if not did_work:
@@ -525,7 +619,9 @@ def drain_destination(
                     time.sleep(min(wait_for, remaining_budget, 2.0))
 
             stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
-            if stats["files_retried"] > 0 and stats["rows_sent"] == 0 and stats["rows_dead_lettered"] == 0:
+            if dry_run_aborted:
+                stats["outcome"] = "dry_run"
+            elif stats["files_retried"] > 0 and stats["rows_sent"] == 0 and stats["rows_dead_lettered"] == 0:
                 stats["outcome"] = "retry"
             elif stats["rows_dead_lettered"] > 0 and stats["rows_sent"] == 0 and stats["files_retried"] == 0:
                 stats["outcome"] = "rejected"
@@ -557,6 +653,7 @@ def drain_destination(
         # non-blocking re-acquire; if another drainer already owns the lock, exit.
         if (
             once
+            or dry_run_aborted
             or not exited_idle
             or time.monotonic() >= overall_deadline
             or not _spool.list_pending_files(dest_dir)
