@@ -175,6 +175,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "turn_preseeded": False,
       "turn_user_hash": "",
       "pre_inv_step_baseline": 0,
+      "fallback_seq": 0,
       "last_assistant_text": "",
       "last_assistant_text_bytes": 0,
       "last_assistant_text_truncated": False,
@@ -349,7 +350,7 @@ def _read_replay_file(
 ) -> dict[str, Any]:
   merged = _default_state(conversation_id)
   try:
-    parsed = _read_json_nofollow(replay_path)
+    parsed = _read_json_nofollow(replay_path, raise_on_io_error=True)
   except FileNotFoundError:
     return merged
   if parsed is None:
@@ -387,6 +388,26 @@ def _read_replay_file(
   turn_user_hash = parsed.get("turn_user_hash")
   if _is_hex_hash(turn_user_hash):
     merged["turn_user_hash"] = turn_user_hash
+  reply_bytes = parsed.get("last_assistant_text_bytes")
+  if (
+      isinstance(reply_bytes, int)
+      and not isinstance(reply_bytes, bool)
+      and reply_bytes >= 0
+  ):
+    merged["last_assistant_text_bytes"] = reply_bytes
+  reply_truncated = parsed.get("last_assistant_text_truncated")
+  if isinstance(reply_truncated, bool):
+    merged["last_assistant_text_truncated"] = reply_truncated
+  last_model = parsed.get("last_model")
+  if isinstance(last_model, str) and last_model:
+    merged["last_model"] = last_model[:128]
+  fallback_seq = parsed.get("fallback_seq")
+  if (
+      isinstance(fallback_seq, int)
+      and not isinstance(fallback_seq, bool)
+      and fallback_seq >= 0
+  ):
+    merged["fallback_seq"] = fallback_seq
   emitted = parsed.get("emitted_steps")
   if isinstance(emitted, list):
     merged["emitted_steps"] = [
@@ -431,7 +452,7 @@ def _read_state_file(
     replay_path: Path | None = None,
 ) -> dict[str, Any]:
   try:
-    parsed = _read_json_nofollow(path)
+    parsed = _read_json_nofollow(path, raise_on_io_error=True)
   except FileNotFoundError:
     if replay_path is not None:
       return _read_replay_file(replay_path, conversation_id)
@@ -847,6 +868,29 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
       if _is_hex_hash(raw_state.get("turn_user_hash"))
       else ""
   )
+  reply_bytes_raw = raw_state.get("last_assistant_text_bytes")
+  reply_bytes = (
+      reply_bytes_raw
+      if isinstance(reply_bytes_raw, int)
+      and not isinstance(reply_bytes_raw, bool)
+      and reply_bytes_raw >= 0
+      else 0
+  )
+  reply_truncated = bool(raw_state.get("last_assistant_text_truncated") is True)
+  last_model_raw = raw_state.get("last_model")
+  last_model = (
+      last_model_raw[:128]
+      if isinstance(last_model_raw, str) and last_model_raw
+      else ""
+  )
+  fallback_seq_raw = raw_state.get("fallback_seq")
+  fallback_seq = (
+      fallback_seq_raw
+      if isinstance(fallback_seq_raw, int)
+      and not isinstance(fallback_seq_raw, bool)
+      and fallback_seq_raw >= 0
+      else 0
+  )
   emitted_raw = raw_state.get("emitted_steps")
   emitted_steps = (
       [x for x in emitted_raw if isinstance(x, int) and not isinstance(x, bool)][-_MAX_EMITTED_STEPS:]
@@ -882,6 +926,9 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
       and inv_num == 0
       and not turn_active
       and not turn_preseeded
+      and reply_bytes == 0
+      and not last_model
+      and fallback_seq == 0
       and not emitted_steps
       and not emitted_planner_steps
       and not pending_hashes
@@ -903,6 +950,10 @@ def _build_replay_checkpoint(raw_state: dict[str, Any]) -> dict[str, Any] | None
       "turn_active": turn_active,
       "turn_preseeded": turn_preseeded,
       "turn_user_hash": turn_user_hash,
+      "last_assistant_text_bytes": reply_bytes,
+      "last_assistant_text_truncated": reply_truncated,
+      "last_model": last_model,
+      "fallback_seq": fallback_seq,
       "emitted_steps": emitted_steps,
       "emitted_planner_steps": emitted_planner_steps,
       "pending_hook_user_hashes": pending_hashes,
@@ -936,6 +987,23 @@ def _preserve_replay_checkpoint(
   except Exception:
     return False
   return True
+
+
+def _unlink_lock_if_same_inode(
+    lock_path: Path, lock_info: os.stat_result
+) -> bool:
+  try:
+    live_lock = os.lstat(lock_path)
+    if (
+        stat.S_ISREG(live_lock.st_mode)
+        and live_lock.st_ino == lock_info.st_ino
+        and live_lock.st_dev == lock_info.st_dev
+    ):
+      os.unlink(lock_path)
+      return True
+  except OSError:
+    pass
+  return False
 
 
 def cleanup_stale_states(
@@ -1000,47 +1068,76 @@ def cleanup_stale_states(
         continue
 
       json_path = directory / f"{prefix}.json"
-      if lock_entry is not None and fcntl is not None:
-        lock_path, lock_st = lock_entry
+      lock_path = directory / f"{prefix}.lock"
+      if fcntl is not None:
         probe_fd: int | None = None
         locked = False
+        created_lock = False
         try:
-          probe_fd = os.open(lock_path, lock_open_flags)
-          info = os.fstat(probe_fd)
-          if not stat.S_ISREG(info.st_mode) or info.st_ino != lock_st.st_ino:
-            continue
+          if lock_entry is not None:
+            _, lock_st = lock_entry
+            probe_fd = os.open(lock_path, lock_open_flags)
+            info = os.fstat(probe_fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_ino != lock_st.st_ino:
+              continue
+          else:
+            try:
+              probe_fd = os.open(
+                  lock_path, lock_open_flags | os.O_CREAT | os.O_EXCL, 0o600
+              )
+              created_lock = True
+            except FileExistsError:
+              probe_fd = os.open(lock_path, lock_open_flags)
+            info = os.fstat(probe_fd)
+            if not stat.S_ISREG(info.st_mode):
+              continue
+
           try:
             fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             locked = True
           except BlockingIOError:
             continue
+
+          # Verify the locked fd is still the live directory entry before
+          # inspecting or unlinking state files.
+          try:
+            path_info = os.lstat(lock_path)
+            same_inode = (
+                stat.S_ISREG(path_info.st_mode)
+                and info.st_ino == path_info.st_ino
+                and info.st_dev == path_info.st_dev
+            )
+          except OSError:
+            same_inode = False
+          if not same_inode:
+            continue
+
           # Re-check freshness under the lock so a concurrent hook that just
           # updated .json or refreshed .lock is never unlinked.
-          if os.fstat(probe_fd).st_mtime >= cutoff:
+          if not created_lock and os.fstat(probe_fd).st_mtime >= cutoff:
             continue
           has_json = False
           try:
             jst = os.lstat(json_path)
             if not stat.S_ISREG(jst.st_mode) or jst.st_mtime >= cutoff:
+              if created_lock:
+                _unlink_lock_if_same_inode(lock_path, info)
               continue
             has_json = True
           except FileNotFoundError:
             has_json = False
           if has_json:
             if not _preserve_replay_checkpoint(directory, digest, json_path):
+              if created_lock:
+                _unlink_lock_if_same_inode(lock_path, info)
               continue
             try:
               os.unlink(json_path)
               removed += 1
             except FileNotFoundError:
               pass
-          try:
-            live_lock = os.lstat(lock_path)
-            if stat.S_ISREG(live_lock.st_mode) and live_lock.st_ino == info.st_ino:
-              os.unlink(lock_path)
-              removed += 1
-          except FileNotFoundError:
-            pass
+          if _unlink_lock_if_same_inode(lock_path, info) and lock_entry is not None:
+            removed += 1
         except OSError:
           continue
         finally:

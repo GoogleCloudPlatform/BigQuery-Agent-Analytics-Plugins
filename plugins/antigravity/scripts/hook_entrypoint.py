@@ -273,7 +273,14 @@ def _ensure_active_turn(
     state["invocation_id"] = inv_id
     state["invocation_span_id"] = inv_span
     state["invocation_start_ms"] = now_ms
+    state["fallback_seq"] = 0
   return trace_id, inv_id, inv_span
+
+
+def _clear_reply_text(state: dict[str, Any]) -> None:
+  state["last_assistant_text"] = ""
+  state["last_assistant_text_bytes"] = 0
+  state["last_assistant_text_truncated"] = False
 
 
 def _update_last_assistant_from_steps(
@@ -478,7 +485,12 @@ def handle_hook(
               hook_context=payload,
           )
 
-        def _emit_backlog_turn(seg_steps: list[dict[str, Any]]) -> None:
+        def _emit_backlog_turn(
+            seg_steps: list[dict[str, Any]],
+            *,
+            preserve_turn_user_hash: str = "",
+        ) -> None:
+          _clear_reply_text(st)
           _update_last_assistant_from_steps(
               st, seg_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
           )
@@ -494,8 +506,11 @@ def handle_hook(
           st["trace_id"] = seg_trace
           st["invocation_id"] = seg_inv_id
           st["invocation_span_id"] = seg_span
+          st["invocation_start_ms"] = 0
           st["turn_active"] = False
           st["turn_preseeded"] = False
+          st["turn_user_hash"] = preserve_turn_user_hash
+          st["fallback_seq"] = 0
           rows.extend(
               _emit_segment(
                   seg_steps,
@@ -619,6 +634,7 @@ def handle_hook(
               pending_hook_user_hashes,
               transcript_mod,
           ):
+            _clear_reply_text(st)
             pre_inv_num = int(st.get("invocation_num") or 0) + 1
             st["invocation_num"] = pre_inv_num
             st["trace_id"] = uuid.uuid4().hex
@@ -628,6 +644,7 @@ def handle_hook(
             st["turn_active"] = False
             st["turn_preseeded"] = True
             st["turn_user_hash"] = final_u_hash
+            st["fallback_seq"] = 0
             _update_last_assistant_from_steps(
                 st, live_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
             )
@@ -641,7 +658,23 @@ def handle_hook(
                 )
             )
           else:
-            _emit_backlog_turn(live_steps)
+            # Preserve the last segment's prompt hash alongside its turn IDs
+            # when it could still be continued (e.g. a force_continue hook
+            # after a non-tool PLANNER_RESPONSE), unless SessionStart already
+            # saw a different prompt or a pending hook turn owns this hash.
+            preserve_hash = (
+                final_u_hash
+                if (
+                    final_u_hash
+                    and final_u_hash not in pending_hook_user_hashes
+                    and (
+                        not session_last_user_hash
+                        or final_u_hash == session_last_user_hash
+                    )
+                )
+                else ""
+            )
+            _emit_backlog_turn(live_steps, preserve_turn_user_hash=preserve_hash)
       session_meta: dict[str, Any] = {}
       if cwd:
         session_meta["cwd"] = cwd
@@ -711,6 +744,30 @@ def handle_hook(
           and model_call_num is not None
           and model_call_num > 0
       )
+      pretailed_steps: list[dict[str, Any]] | None = None
+      is_adopt_backlog_continuation = False
+      if (
+          not is_adopt_preseeded
+          and not is_continuation
+          and not bool(st.get("turn_active", False))
+          and not bool(st.get("turn_preseeded", False))
+          and has_active_ids
+          and model_call_num is not None
+          and model_call_num > 0
+          and bool(preseed_hash)
+          and prompt_matches_preseed
+      ):
+        pretailed_steps = _tail_transcript_into_state(
+            st,
+            transcript_path,
+            cfg.state_dir,
+            state_mod=state_mod,
+            transcript_mod=transcript_mod,
+        )
+        if not any(
+            _is_unemitted_user_input(s, emitted_steps) for s in pretailed_steps
+        ):
+          is_adopt_backlog_continuation = True
 
       if is_continuation:
         trace_id = str(st["trace_id"])
@@ -746,7 +803,7 @@ def handle_hook(
               )
           )
       else:
-        if is_adopt_preseeded:
+        if is_adopt_preseeded or is_adopt_backlog_continuation:
           inv_num = int(st.get("invocation_num") or 1)
           trace_id = str(st["trace_id"])
           inv_id = str(st["invocation_id"])
@@ -762,18 +819,24 @@ def handle_hook(
           trace_id = uuid.uuid4().hex
           inv_id = f"{conversation_id}:inv-{inv_num}"
           inv_span = uuid.uuid4().hex[:16]
+          st["fallback_seq"] = 0
 
         st["invocation_num"] = inv_num
         st["trace_id"] = trace_id
         st["invocation_id"] = inv_id
         st["invocation_span_id"] = inv_span
-        st["invocation_start_ms"] = now_ms
+        st["invocation_start_ms"] = (
+            int(st.get("invocation_start_ms") or now_ms)
+            if (is_adopt_preseeded or is_adopt_backlog_continuation)
+            else now_ms
+        )
         st["turn_active"] = True
         st["turn_preseeded"] = False
-        st["turn_user_hash"] = uhash
-        st["last_assistant_text"] = ""
-        st["last_assistant_text_bytes"] = 0
-        st["last_assistant_text_truncated"] = False
+        st["turn_user_hash"] = (
+            (uhash or preseed_hash) if is_adopt_backlog_continuation else uhash
+        )
+        if not (is_adopt_preseeded or is_adopt_backlog_continuation):
+          _clear_reply_text(st)
 
         # Keep unconsumed pending_hook_user_hashes bounded rather than wiping
         # them so a prior turn's late-read USER_INPUT line is still
@@ -781,12 +844,16 @@ def handle_hook(
         # prompts across turns.
         turn_emitted_user_hashes: set[str] = set()
 
-        new_steps = _tail_transcript_into_state(
-            st,
-            transcript_path,
-            cfg.state_dir,
-            state_mod=state_mod,
-            transcript_mod=transcript_mod,
+        new_steps = (
+            pretailed_steps
+            if pretailed_steps is not None
+            else _tail_transcript_into_state(
+                st,
+                transcript_path,
+                cfg.state_dir,
+                state_mod=state_mod,
+                transcript_mod=transcript_mod,
+            )
         )
         _update_last_assistant_from_steps(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
@@ -810,7 +877,7 @@ def handle_hook(
               )
           )
 
-        if last_user:
+        if last_user and not is_adopt_backlog_continuation:
           if uhash in turn_emitted_user_hashes:
             pass
           elif uhash in transcript_emitted_user_hashes:
@@ -1196,11 +1263,12 @@ def handle_hook(
         }
         if model_name:
           attrs["model"] = model_name
-        fallback_step_key = (
-            f"{inv_id}:call-{model_call_num}"
-            if model_call_num is not None
-            else f"{inv_id}:baseline-{baseline}"
-        )
+        if model_call_num is not None:
+          fallback_step_key = f"{inv_id}:call-{model_call_num}"
+        else:
+          fallback_seq = int(st.get("fallback_seq") or 0) + 1
+          st["fallback_seq"] = fallback_seq
+          fallback_step_key = f"{inv_id}:baseline-{baseline}:seq-{fallback_seq}"
         fallback_event_id = schema_mod.deterministic_event_id(
             conversation_id, "LLM_RESPONSE", fallback_step_key, "hook_fallback"
         )
@@ -1325,6 +1393,9 @@ def handle_hook(
       st["turn_active"] = False
       st["turn_preseeded"] = False
       st["turn_user_hash"] = ""
+      st["invocation_start_ms"] = 0
+      st["fallback_seq"] = 0
+      _clear_reply_text(st)
       pending_planner_tool_names.clear()
 
     _sync_pending_hook_turns(pending_hook_turns, pending_hook_user_hashes)
