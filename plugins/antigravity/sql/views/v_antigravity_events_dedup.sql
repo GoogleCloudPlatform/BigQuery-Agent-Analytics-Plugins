@@ -23,17 +23,22 @@
 -- Deduplication order:
 --   1. Deduplicate retried or re-imported rows by `event_id` (earliest
 --      timestamp, deterministically tie-breaking same-timestamp re-imports in
---      favor of richer usage metadata, latency, attributes, and content).
+--      favor of populated model, richer usage_metadata tokens, latency,
+--      attributes length, and content).
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
 --      with deterministic usage, latency, and `event_id` tie-breakers.
 --   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` rows
 --      (`attributes.source = 'hook'`, `attributes.step_type IS NULL`, and no
---      `usage_metadata`), suppress them whenever an authoritative transcript
---      `LLM_RESPONSE` or `LLM_ERROR` row exists in the same
---      `(session_id, invocation_id)`. Unsuppressed hook-only fallback rows are
---      flagged with `is_hook_fallback = TRUE`.
+--      `usage_metadata`), pair them causally (`h.timestamp >= t.timestamp`) and
+--      1-to-1 via mutual ordinal rank (`h_cand_rn = t_cand_rn`) within
+--      `(session_id, invocation_id)` against an authoritative transcript
+--      `LLM_RESPONSE` or `LLM_ERROR` row whose model, execution_id, and
+--      content/byte fingerprint match, so genuine continuation calls
+--      (`invocationNum > 0`) sharing the turn's `invocation_id` stay visible
+--      when their transcript step did not flush. Unsuppressed hook-only
+--      fallback rows are flagged with `is_hook_fallback = TRUE`.
 --
 -- Legacy token normalization:
 --   Current writer rows populate `usage_metadata.uncached_input_token_count`
@@ -76,11 +81,13 @@ WITH event_id_deduped_cte AS (
          PARTITION BY event_id
          ORDER BY
            timestamp ASC,
+           IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC,
            IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC,
            IF(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NOT NULL, 0, 1) ASC,
+           SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64) DESC NULLS LAST,
+           SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64) DESC NULLS LAST,
            IF(latency_ms IS NOT NULL, 0, 1) ASC,
            LENGTH(COALESCE(TO_JSON_STRING(attributes), '')) DESC,
-           SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64) DESC NULLS LAST,
            COALESCE(TO_JSON_STRING(attributes), '') DESC,
            COALESCE(TO_JSON_STRING(content), '') DESC
        ) = 1
@@ -123,7 +130,7 @@ tool_deduped_cte AS (
            event_id ASC
        ) = 1
 ),
-canonical_events_cte AS (
+indexed_events_cte AS (
   SELECT
     timestamp,
     event_id,
@@ -141,32 +148,181 @@ canonical_events_cte AS (
     latency_ms,
     status,
     error_message,
-    is_truncated
-  FROM tool_deduped_cte
-  QUALIFY NOT COALESCE(
-    event_type = 'LLM_RESPONSE'
-    AND COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
-    AND JSON_VALUE(attributes, '$.step_type') IS NULL
-    AND JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') IS NULL
-    AND JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NULL
-    AND JSON_VALUE(attributes, '$.usage_metadata.cached_content_token_count') IS NULL
-    AND JSON_VALUE(attributes, '$.usage_metadata.cache_creation_input_token_count') IS NULL
-    AND JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') IS NULL
-    AND JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NULL
-    AND NULLIF(session_id, '') IS NOT NULL
-    AND NULLIF(invocation_id, '') IS NOT NULL
-    AND COALESCE(
-      LOGICAL_OR(
-        COALESCE(event_type IN ('LLM_RESPONSE', 'LLM_ERROR'), FALSE)
-        AND (
-          COALESCE(JSON_VALUE(attributes, '$.source'), '') != 'hook'
-          OR JSON_VALUE(attributes, '$.step_type') IS NOT NULL
-        )
-      ) OVER (PARTITION BY session_id, invocation_id),
+    is_truncated,
+    ROW_NUMBER() OVER (
+      ORDER BY
+        timestamp ASC,
+        IF(SAFE_CAST(JSON_VALUE(attributes, '$.step_index') AS INT64) IS NOT NULL, 0, 1) ASC,
+        SAFE_CAST(JSON_VALUE(attributes, '$.step_index') AS INT64) ASC,
+        COALESCE(event_id, '') ASC,
+        COALESCE(span_id, '') ASC,
+        COALESCE(TO_JSON_STRING(attributes), '') ASC,
+        COALESCE(TO_JSON_STRING(content), '') ASC
+    ) AS _row_seq,
+    COALESCE(
+      event_type = 'LLM_RESPONSE'
+      AND COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
+      AND JSON_VALUE(attributes, '$.step_type') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.cached_content_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.cache_creation_input_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') IS NULL
+      AND JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NULL,
       FALSE
-    ),
-    FALSE
-  )
+    ) AS _is_hook_fallback,
+    COALESCE(
+      COALESCE(event_type IN ('LLM_RESPONSE', 'LLM_ERROR'), FALSE)
+      AND (
+        COALESCE(JSON_VALUE(attributes, '$.source'), '') != 'hook'
+        OR JSON_VALUE(attributes, '$.step_type') IS NOT NULL
+      ),
+      FALSE
+    ) AS _is_transcript_llm,
+    NULLIF(JSON_VALUE(attributes, '$.model'), '') AS _model,
+    NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') AS _execution_id,
+    JSON_VALUE(content, '$.content') AS _content_text,
+    SAFE_CAST(JSON_VALUE(content, '$.content_bytes') AS INT64) AS _content_bytes,
+    JSON_VALUE(content, '$.thinking') AS _thinking_text,
+    SAFE_CAST(JSON_VALUE(content, '$.thinking_bytes') AS INT64) AS _thinking_bytes
+  FROM tool_deduped_cte
+),
+hook_fallback_ranked_edges_cte AS (
+  SELECT
+    h._row_seq AS hook_row_seq,
+    t._row_seq AS transcript_row_seq,
+    IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) AS exec_rank,
+    IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) AS model_rank,
+    COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) AS time_diff_us,
+    ROW_NUMBER() OVER (
+      PARTITION BY h._row_seq
+      ORDER BY
+        IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) ASC,
+        IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) ASC,
+        COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) ASC,
+        t._row_seq ASC
+    ) AS h_cand_rn,
+    ROW_NUMBER() OVER (
+      PARTITION BY t._row_seq
+      ORDER BY
+        IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) ASC,
+        IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) ASC,
+        COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) ASC,
+        h._row_seq ASC
+    ) AS t_cand_rn
+  FROM indexed_events_cte AS h
+  JOIN indexed_events_cte AS t
+    ON h._is_hook_fallback
+    AND t._is_transcript_llm
+    AND NULLIF(h.session_id, '') IS NOT NULL
+    AND NULLIF(h.invocation_id, '') IS NOT NULL
+    AND h.session_id = t.session_id
+    AND h.invocation_id = t.invocation_id
+    AND (
+      h.timestamp IS NULL
+      OR t.timestamp IS NULL
+      OR TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND) >= 0
+    )
+    AND (h._model IS NULL OR t._model IS NULL OR h._model = t._model)
+    AND (h._execution_id IS NULL OR t._execution_id IS NULL OR h._execution_id = t._execution_id)
+    AND (
+      (
+        h._content_text IS NOT NULL
+        AND t._content_text IS NOT NULL
+        AND h._content_text = t._content_text
+        AND (
+          h._content_bytes IS NULL
+          OR t._content_bytes IS NULL
+          OR h._content_bytes = t._content_bytes
+        )
+      )
+      OR (
+        (h._content_text IS NULL OR t._content_text IS NULL)
+        AND h._content_bytes IS NOT NULL
+        AND t._content_bytes IS NOT NULL
+        AND h._content_bytes = t._content_bytes
+        AND (h._content_bytes > 0 OR COALESCE(h._thinking_bytes, 0) > 0)
+      )
+      OR (
+        h._content_text IS NULL
+        AND t._content_text IS NULL
+        AND h._content_bytes IS NULL
+        AND t._content_bytes IS NULL
+        AND h._thinking_text IS NULL
+        AND t._thinking_text IS NULL
+        AND h._thinking_bytes IS NULL
+        AND t._thinking_bytes IS NULL
+      )
+    )
+    AND (
+      h._thinking_text IS NULL
+      OR t._thinking_text IS NULL
+      OR h._thinking_text = t._thinking_text
+    )
+    AND (
+      h._thinking_bytes IS NULL
+      OR (t._thinking_bytes IS NOT NULL AND h._thinking_bytes = t._thinking_bytes)
+    )
+),
+hook_fallback_pair_candidates_cte AS (
+  SELECT
+    hook_row_seq,
+    transcript_row_seq,
+    exec_rank,
+    model_rank,
+    time_diff_us,
+    h_cand_rn,
+    t_cand_rn
+  FROM hook_fallback_ranked_edges_cte
+  WHERE h_cand_rn = t_cand_rn
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY hook_row_seq
+    ORDER BY
+      h_cand_rn ASC,
+      exec_rank ASC,
+      model_rank ASC,
+      time_diff_us ASC,
+      transcript_row_seq ASC
+  ) = 1
+),
+matched_hook_fallbacks_cte AS (
+  SELECT
+    hook_row_seq
+  FROM hook_fallback_pair_candidates_cte
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY transcript_row_seq
+    ORDER BY
+      t_cand_rn ASC,
+      exec_rank ASC,
+      model_rank ASC,
+      time_diff_us ASC,
+      hook_row_seq ASC
+  ) = 1
+),
+canonical_events_cte AS (
+  SELECT
+    e.timestamp,
+    e.event_id,
+    e.event_type,
+    e.agent,
+    e.session_id,
+    e.invocation_id,
+    e.user_id,
+    e.trace_id,
+    e.span_id,
+    e.parent_span_id,
+    e.content,
+    e.content_parts,
+    e.attributes,
+    e.latency_ms,
+    e.status,
+    e.error_message,
+    e.is_truncated,
+    e._is_hook_fallback
+  FROM indexed_events_cte AS e
+  LEFT JOIN matched_hook_fallbacks_cte AS m
+    ON e._row_seq = m.hook_row_seq
+  WHERE m.hook_row_seq IS NULL
 ),
 parsed_usage_cte AS (
   SELECT
@@ -187,6 +343,7 @@ parsed_usage_cte AS (
     status,
     error_message,
     is_truncated,
+    _is_hook_fallback,
     SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.prompt_token_count') AS INT64) AS raw_prompt_token_count,
     SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') AS INT64) AS raw_uncached_input_token_count,
     SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.cached_content_token_count') AS INT64) AS raw_cached_content_token_count,
@@ -267,16 +424,5 @@ SELECT
   SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_latency_ms,
   JSON_VALUE(attributes, '$.privacy_mode') AS privacy_mode,
   JSON_VALUE(attributes, '$.writer.version') AS plugin_version,
-  COALESCE(
-    event_type = 'LLM_RESPONSE'
-    AND COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'
-    AND JSON_VALUE(attributes, '$.step_type') IS NULL
-    AND raw_prompt_token_count IS NULL
-    AND raw_uncached_input_token_count IS NULL
-    AND raw_cached_content_token_count IS NULL
-    AND raw_cache_creation_input_token_count IS NULL
-    AND raw_candidates_token_count IS NULL
-    AND raw_total_token_count IS NULL,
-    FALSE
-  ) AS is_hook_fallback
+  _is_hook_fallback AS is_hook_fallback
 FROM parsed_usage_cte;

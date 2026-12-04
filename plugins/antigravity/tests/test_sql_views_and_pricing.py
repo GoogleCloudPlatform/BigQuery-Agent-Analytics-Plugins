@@ -18,9 +18,11 @@ Looker Studio blueprint, and configuration examples.
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -33,6 +35,7 @@ if _SCRIPTS_DIR not in sys.path:
   sys.path.insert(0, _SCRIPTS_DIR)
 
 import config  # noqa: E402
+import hook_entrypoint  # noqa: E402
 import schema  # noqa: E402
 
 _VIEWS_DIR = _PLUGIN_ROOT / "sql" / "views"
@@ -241,6 +244,429 @@ def _extract_markdown_section(text: str, heading: str) -> str:
   return "".join(collected)
 
 
+def _strip_sql_comments_preserving_strings(sql: str) -> str:
+  """Removes SQL comments while keeping string literals intact."""
+  out: list[str] = []
+  quote_char: str | None = None
+  n = len(sql)
+  idx = 0
+  while idx < n:
+    ch = sql[idx]
+    if quote_char is not None:
+      out.append(ch)
+      if ch == quote_char and idx + 1 < n and sql[idx + 1] == quote_char:
+        out.append(sql[idx + 1])
+        idx += 2
+        continue
+      if ch == "\\" and idx + 1 < n:
+        out.append(sql[idx + 1])
+        idx += 2
+        continue
+      if ch == quote_char:
+        quote_char = None
+      idx += 1
+      continue
+    if ch == "-" and idx + 1 < n and sql[idx + 1] == "-":
+      idx += 2
+      while idx < n and sql[idx] != "\n":
+        idx += 1
+      out.append(" ")
+      continue
+    if ch == "/" and idx + 1 < n and sql[idx + 1] == "*":
+      end = sql.find("*/", idx + 2)
+      idx = n if end == -1 else end + 2
+      out.append(" ")
+      continue
+    if ch in ("'", '"', "`"):
+      quote_char = ch
+      out.append(ch)
+      idx += 1
+      continue
+    out.append(ch)
+    idx += 1
+  return "".join(out)
+
+
+def _split_top_level_args(text: str) -> list[str]:
+  """Splits comma-separated SQL expressions at paren depth 0."""
+  args: list[str] = []
+  buf: list[str] = []
+  depth = 0
+  quote_char: str | None = None
+  n = len(text)
+  idx = 0
+  while idx < n:
+    ch = text[idx]
+    if quote_char is not None:
+      buf.append(ch)
+      if ch == quote_char and idx + 1 < n and text[idx + 1] == quote_char:
+        buf.append(text[idx + 1])
+        idx += 2
+        continue
+      if ch == "\\" and idx + 1 < n:
+        buf.append(text[idx + 1])
+        idx += 2
+        continue
+      if ch == quote_char:
+        quote_char = None
+      idx += 1
+      continue
+    if ch in ("'", '"', "`"):
+      quote_char = ch
+      buf.append(ch)
+      idx += 1
+      continue
+    if ch == "(":
+      depth += 1
+    elif ch == ")":
+      depth -= 1
+    elif ch == "," and depth == 0:
+      args.append("".join(buf).strip())
+      buf = []
+      idx += 1
+      continue
+    buf.append(ch)
+    idx += 1
+  tail = "".join(buf).strip()
+  if tail:
+    args.append(tail)
+  return args
+
+
+def _replace_sql_call(sql: str, func_name: str, replacer) -> str:
+  """Replaces all occurrences of `func_name(...)` outside SQL strings."""
+  pattern = re.compile(rf"\b{re.escape(func_name)}\s*\(", re.IGNORECASE)
+  current = sql
+  while True:
+    # Scan quote-aware for the first match outside string literals.
+    in_quote: str | None = None
+    match_span: tuple[int, int] | None = None
+    i = 0
+    n = len(current)
+    while i < n:
+      ch = current[i]
+      if in_quote is not None:
+        if ch == in_quote and i + 1 < n and current[i + 1] == in_quote:
+          i += 2
+          continue
+        if ch == "\\" and i + 1 < n:
+          i += 2
+          continue
+        if ch == in_quote:
+          in_quote = None
+        i += 1
+        continue
+      if ch in ("'", '"', "`"):
+        in_quote = ch
+        i += 1
+        continue
+      m = pattern.match(current, i)
+      if m is not None and (i == 0 or not (current[i - 1].isalnum() or current[i - 1] == "_")):
+        match_span = (m.start(), m.end())
+        break
+      i += 1
+    if match_span is None:
+      return current
+    start, open_end = match_span
+    depth = 1
+    in_quote = None
+    j = open_end
+    while j < n and depth > 0:
+      ch = current[j]
+      if in_quote is not None:
+        if ch == in_quote and j + 1 < n and current[j + 1] == in_quote:
+          j += 2
+          continue
+        if ch == "\\" and j + 1 < n:
+          j += 2
+          continue
+        if ch == in_quote:
+          in_quote = None
+        j += 1
+        continue
+      if ch in ("'", '"', "`"):
+        in_quote = ch
+        j += 1
+        continue
+      if ch == "(":
+        depth += 1
+      elif ch == ")":
+        depth -= 1
+      j += 1
+    if depth != 0:
+      raise AssertionError(f"Unclosed {func_name}( call in SQL")
+    inner = current[open_end : j - 1]
+    args = _split_top_level_args(inner)
+    replacement = replacer(args)
+    current = current[:start] + replacement + current[j:]
+
+
+def _find_top_level_keyword(sql: str, keyword: str, start: int = 0) -> int | None:
+  """Finds a SQL keyword at paren depth 0 outside string literals."""
+  pat = re.compile(rf"\b{re.escape(keyword)}\b", re.IGNORECASE)
+  in_quote: str | None = None
+  depth = 0
+  i = start
+  n = len(sql)
+  while i < n:
+    ch = sql[i]
+    if in_quote is not None:
+      if ch == in_quote and i + 1 < n and sql[i + 1] == in_quote:
+        i += 2
+        continue
+      if ch == "\\" and i + 1 < n:
+        i += 2
+        continue
+      if ch == in_quote:
+        in_quote = None
+      i += 1
+      continue
+    if ch in ("'", '"', "`"):
+      in_quote = ch
+      i += 1
+      continue
+    if ch == "(":
+      depth += 1
+    elif ch == ")":
+      depth -= 1
+    elif depth == 0:
+      m = pat.match(sql, i)
+      if m is not None and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")):
+        return m.start()
+    i += 1
+  return None
+
+
+def _rewrite_qualify_in_cte(cte_body: str) -> str:
+  """Rewrites BigQuery `SELECT ... FROM ... QUALIFY <pred>` to a SQLite subquery."""
+  qualify_idx = _find_top_level_keyword(cte_body, "QUALIFY")
+  if qualify_idx is None:
+    return cte_body
+  select_idx = _find_top_level_keyword(cte_body, "SELECT")
+  from_idx = _find_top_level_keyword(cte_body, "FROM", start=(select_idx or 0) + 6)
+  if select_idx is None or from_idx is None:
+    raise AssertionError("Cannot parse SELECT/FROM for QUALIFY rewrite")
+  select_exprs = cte_body[select_idx + len("SELECT") : from_idx].strip()
+  from_clause = cte_body[from_idx:qualify_idx].strip()
+  qualify_pred = cte_body[qualify_idx + len("QUALIFY") :].strip()
+
+  outer_cols: list[str] = []
+  for expr in _split_top_level_args(select_exprs):
+    as_m = re.search(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", expr, re.IGNORECASE)
+    if as_m is not None:
+      outer_cols.append(as_m.group(1))
+    else:
+      ident_m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", expr)
+      if ident_m is None:
+        raise AssertionError(f"Cannot derive output column name from {expr!r}")
+      outer_cols.append(ident_m.group(1))
+
+  cols_csv = ", ".join(outer_cols)
+  return (
+      f"SELECT {cols_csv} FROM (\n"
+      f"  SELECT {select_exprs}, ({qualify_pred}) AS _qualify_keep\n"
+      f"  {from_clause}\n"
+      f") WHERE _qualify_keep"
+  )
+
+
+def _transpile_bq_view_to_sqlite(view_sql: str) -> str:
+  """Mechanically translates a checked-in BigQuery view SQL file to SQLite."""
+  cleaned = _strip_sql_comments_preserving_strings(view_sql)
+  as_match = re.search(r"\bAS\s+(?=WITH\b|SELECT\b)", cleaned, re.IGNORECASE)
+  if as_match is None:
+    raise AssertionError("Could not locate view AS SELECT/WITH body")
+  query = cleaned[as_match.end() :].strip().rstrip(";").strip()
+  query = query.replace("`{PROJECT}.{DATASET}.{TABLE}`", "agent_events")
+  query = query.replace(
+      "`{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`",
+      "v_antigravity_events_dedup",
+  )
+
+  # Rewrite QUALIFY inside each named CTE body.
+  for cte_name in _CTE_DEF_RE.findall(query):
+    body = _extract_cte_body(query, cte_name)
+    rewritten = _rewrite_qualify_in_cte(body)
+    if rewritten != body:
+      query = query.replace(body, rewritten, 1)
+
+  query = _replace_sql_call(
+      query,
+      "SAFE_CAST",
+      lambda args: f"bq_safe_cast_int64({re.sub(r'\s+AS\s+INT64\s*$', '', args[0], flags=re.IGNORECASE)})",
+  )
+  query = _replace_sql_call(
+      query,
+      "TIMESTAMP_DIFF",
+      lambda args: f"bq_timestamp_diff_us({args[0]}, {args[1]})",
+  )
+  query = _replace_sql_call(
+      query,
+      "COUNTIF",
+      lambda args: f"SUM(CASE WHEN ({args[0]}) THEN 1 ELSE 0 END)",
+  )
+  query = _replace_sql_call(
+      query,
+      "IF",
+      lambda args: f"IIF({args[0]}, {args[1]}, {args[2]})",
+  )
+  query = _replace_sql_call(
+      query,
+      "JSON_VALUE",
+      lambda args: f"bq_json_value({args[0]}, {args[1]})",
+  )
+  query = _replace_sql_call(
+      query,
+      "TO_JSON_STRING",
+      lambda args: f"bq_to_json_string({args[0]})",
+  )
+  query = _replace_sql_call(
+      query,
+      "SAFE_DIVIDE",
+      lambda args: f"bq_safe_divide({args[0]}, {args[1]})",
+  )
+  return query
+
+
+def _bq_json_value(raw_json: object, path: object) -> str | None:
+  if raw_json is None or not isinstance(path, str) or not path.startswith("$."):
+    return None
+  try:
+    cur: object = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+  except Exception:
+    return None
+  for seg in path[2:].split("."):
+    idx_m = re.match(r"^([A-Za-z0-9_]+)\[(\d+)\]$", seg)
+    if idx_m is not None:
+      key, arr_idx = idx_m.group(1), int(idx_m.group(2))
+      if not isinstance(cur, dict) or key not in cur:
+        return None
+      arr = cur[key]
+      if not isinstance(arr, list) or arr_idx >= len(arr):
+        return None
+      cur = arr[arr_idx]
+    else:
+      if not isinstance(cur, dict) or seg not in cur:
+        return None
+      cur = cur[seg]
+  if cur is None or isinstance(cur, (dict, list)):
+    return None
+  if isinstance(cur, bool):
+    return "true" if cur else "false"
+  return str(cur)
+
+
+def _bq_safe_cast_int64(val: object) -> int | None:
+  if val is None or isinstance(val, bool):
+    return None
+  try:
+    return int(val)
+  except (ValueError, TypeError):
+    return None
+
+
+def _bq_timestamp_diff_us(a: object, b: object) -> int | None:
+  if not isinstance(a, str) or not isinstance(b, str):
+    return None
+  try:
+    dt_a = datetime.fromisoformat(a.strip().replace("Z", "+00:00"))
+    dt_b = datetime.fromisoformat(b.strip().replace("Z", "+00:00"))
+  except ValueError:
+    return None
+  return int(round((dt_a - dt_b).total_seconds() * 1_000_000))
+
+
+def _bq_safe_divide(num: object, den: object) -> float | None:
+  if num is None or den is None:
+    return None
+  try:
+    f_num = float(num)
+    f_den = float(den)
+  except (ValueError, TypeError):
+    return None
+  if f_den == 0.0:
+    return None
+  return f_num / f_den
+
+
+def _open_sqlite_with_agent_events(rows: list[dict[str, object]]) -> sqlite3.Connection:
+  conn = sqlite3.connect(":memory:")
+  conn.row_factory = sqlite3.Row
+  conn.create_function("bq_json_value", 2, _bq_json_value)
+  conn.create_function(
+      "bq_to_json_string",
+      1,
+      lambda v: v if isinstance(v, str) else (json.dumps(v) if v is not None else None),
+  )
+  conn.create_function("bq_safe_cast_int64", 1, _bq_safe_cast_int64)
+  conn.create_function("bq_timestamp_diff_us", 2, _bq_timestamp_diff_us)
+  conn.create_function("bq_safe_divide", 2, _bq_safe_divide)
+
+  col_defs = ", ".join(
+      f"{col} INTEGER" if col == "is_truncated" else f"{col} TEXT"
+      for col in schema.AGENT_EVENTS_COLUMNS
+  )
+  conn.execute(f"CREATE TABLE agent_events ({col_defs})")
+  placeholders = ", ".join("?" for _ in schema.AGENT_EVENTS_COLUMNS)
+  insert_sql = f"INSERT INTO agent_events ({', '.join(schema.AGENT_EVENTS_COLUMNS)}) VALUES ({placeholders})"
+  for row in rows:
+    values = []
+    for col in schema.AGENT_EVENTS_COLUMNS:
+      val = row.get(col)
+      if col == "content_parts" and not isinstance(val, (str, type(None))):
+        val = json.dumps(val)
+      elif col == "is_truncated" and val is not None:
+        val = 1 if bool(val) else 0
+      values.append(val)
+    conn.execute(insert_sql, values)
+  return conn
+
+
+def _eval_views_in_sqlite(
+    rows: list[dict[str, object]],
+    *,
+    dedup_sql: str | None = None,
+    by_model_sql: str | None = None,
+) -> dict[str, list[dict[str, object]]]:
+  """Evaluates the checked-in dedup + model/user rollup views on real rows."""
+  conn = _open_sqlite_with_agent_events(rows)
+  try:
+    dedup_src = (
+        dedup_sql
+        if dedup_sql is not None
+        else (_VIEWS_DIR / "v_antigravity_events_dedup.sql").read_text(encoding="utf-8")
+    )
+    by_model_src = (
+        by_model_sql
+        if by_model_sql is not None
+        else (_VIEWS_DIR / "v_antigravity_daily_usage_by_model.sql").read_text(
+            encoding="utf-8"
+        )
+    )
+    by_user_src = (_VIEWS_DIR / "v_antigravity_daily_usage_by_user.sql").read_text(
+        encoding="utf-8"
+    )
+    dedup_query = _transpile_bq_view_to_sqlite(dedup_src)
+    conn.execute(f"CREATE VIEW v_antigravity_events_dedup AS {dedup_query}")
+    dedup_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM v_antigravity_events_dedup ORDER BY timestamp ASC, COALESCE(event_id, '') ASC"
+        ).fetchall()
+    ]
+    by_model_query = _transpile_bq_view_to_sqlite(by_model_src)
+    by_model_rows = [dict(r) for r in conn.execute(by_model_query).fetchall()]
+    by_user_query = _transpile_bq_view_to_sqlite(by_user_src)
+    by_user_rows = [dict(r) for r in conn.execute(by_user_query).fetchall()]
+    return {
+        "dedup": dedup_rows,
+        "by_model": by_model_rows,
+        "by_user": by_user_rows,
+    }
+  finally:
+    conn.close()
+
+
 def _all_sql_files() -> list[Path]:
   return [
       *[_VIEWS_DIR / name for name in _EXPECTED_VIEW_FILES],
@@ -310,21 +736,41 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         "JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'",
         text,
     )
-    # Step 1: event_id deduplication with truly deterministic content-bearing
-    # tie-breakers (never a no-op trailing `event_id ASC` inside PARTITION BY event_id).
+    # Step 1: event_id deduplication with populated model and token counts
+    # ranked strictly ahead of serialized attributes length so partial/import
+    # rows with verbose metadata never beat complete priced live rows.
     step1_sql = _extract_cte_body(text, "event_id_deduped_cte")
     self.assertRegex(
         step1_sql,
         r"ROW_NUMBER\(\)\s+OVER\s*\(\s*PARTITION BY event_id\s+ORDER BY\s+timestamp ASC",
     )
-    self.assertIn(
-        "IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC",
-        step1_sql,
+    model_pos = step1_sql.find(
+        "IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC"
     )
-    self.assertIn(
-        "SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64) DESC NULLS LAST",
-        step1_sql,
+    total_present_pos = step1_sql.find(
+        "IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC"
     )
+    total_desc_pos = step1_sql.find(
+        "SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64) DESC NULLS LAST"
+    )
+    candidates_desc_pos = step1_sql.find(
+        "SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64) DESC NULLS LAST"
+    )
+    attr_len_pos = step1_sql.find(
+        "LENGTH(COALESCE(TO_JSON_STRING(attributes), '')) DESC"
+    )
+    for label, pos in (
+        ("model presence", model_pos),
+        ("total_token_count presence", total_present_pos),
+        ("total_token_count DESC", total_desc_pos),
+        ("candidates_token_count DESC", candidates_desc_pos),
+        ("attributes length", attr_len_pos),
+    ):
+      self.assertGreaterEqual(pos, 0, f"Missing {label} tie-breaker in Step 1")
+    self.assertLess(model_pos, attr_len_pos)
+    self.assertLess(total_present_pos, attr_len_pos)
+    self.assertLess(total_desc_pos, attr_len_pos)
+    self.assertLess(candidates_desc_pos, attr_len_pos)
     self.assertIn("COALESCE(TO_JSON_STRING(attributes), '') DESC", step1_sql)
     self.assertIn("COALESCE(TO_JSON_STRING(content), '') DESC", step1_sql)
     self.assertNotRegex(step1_sql, r"\bevent_id\s+ASC\b")
@@ -359,13 +805,25 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     )
     self.assertRegex(step2_sql, r"\bevent_id\s+ASC\b")
 
-    # Step 3: PostInvocation hook-only fallback LLM_RESPONSE suppression when
-    # an authoritative transcript LLM row exists in the same (session_id, invocation_id),
-    # guarding both NULL and empty-string IDs and all 6 usage_metadata fields.
+    # Step 3: PostInvocation hook-only fallback LLM_RESPONSE 1-to-1 causal
+    # correlation inside indexed_events_cte + hook_fallback_ranked_edges_cte +
+    # hook_fallback_pair_candidates_cte + matched_hook_fallbacks_cte +
+    # canonical_events_cte (never coarse LOGICAL_OR over the whole
+    # invocation_id, which drops continuation calls).
+    indexed_sql = _extract_cte_body(text, "indexed_events_cte")
+    edges_sql = _extract_cte_body(text, "hook_fallback_ranked_edges_cte")
+    pair_sql = _extract_cte_body(text, "hook_fallback_pair_candidates_cte")
+    matched_sql = _extract_cte_body(text, "matched_hook_fallbacks_cte")
     step3_sql = _extract_cte_body(text, "canonical_events_cte")
-    self.assertRegex(step3_sql, r"QUALIFY\s+NOT\s+COALESCE\(")
-    self.assertIn("COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'", step3_sql)
-    self.assertIn("JSON_VALUE(attributes, '$.step_type') IS NULL", step3_sql)
+    step_idx_pos = indexed_sql.find(
+        "SAFE_CAST(JSON_VALUE(attributes, '$.step_index') AS INT64) ASC"
+    )
+    event_id_pos = indexed_sql.find("COALESCE(event_id, '') ASC")
+    self.assertGreaterEqual(step_idx_pos, 0)
+    self.assertGreaterEqual(event_id_pos, 0)
+    self.assertLess(step_idx_pos, event_id_pos)
+    self.assertIn("COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'", indexed_sql)
+    self.assertIn("JSON_VALUE(attributes, '$.step_type') IS NULL", indexed_sql)
     for usage_field in (
         "prompt_token_count",
         "uncached_input_token_count",
@@ -376,34 +834,52 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     ):
       self.assertIn(
           f"JSON_VALUE(attributes, '$.usage_metadata.{usage_field}') IS NULL",
-          step3_sql,
-          f"Step 3 canonical_events_cte must guard $.usage_metadata.{usage_field} IS NULL",
+          indexed_sql,
+          f"Step 3 indexed_events_cte must guard $.usage_metadata.{usage_field} IS NULL",
       )
-    self.assertIn("NULLIF(session_id, '') IS NOT NULL", step3_sql)
-    self.assertIn("NULLIF(invocation_id, '') IS NOT NULL", step3_sql)
-    self.assertRegex(
-        step3_sql,
-        r"LOGICAL_OR\([\s\S]*?'LLM_RESPONSE',\s*'LLM_ERROR'[\s\S]*?\)\s+OVER\s*\(\s*PARTITION BY session_id,\s*invocation_id\s*\)",
-    )
-    # `is_hook_fallback` must verify all 6 raw usage_metadata token fields are NULL.
+    self.assertIn("NULLIF(h.session_id, '') IS NOT NULL", edges_sql)
+    self.assertIn("NULLIF(h.invocation_id, '') IS NOT NULL", edges_sql)
+    self.assertIn("TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND) >= 0", edges_sql)
+    self.assertIn("h._execution_id = t._execution_id", edges_sql)
+    self.assertIn("AS exec_rank", edges_sql)
+    self.assertIn("AS model_rank", edges_sql)
+    self.assertIn("h._content_text = t._content_text", edges_sql)
+    self.assertIn("h._content_bytes = t._content_bytes", edges_sql)
+    self.assertIn("PARTITION BY h._row_seq", edges_sql)
+    self.assertIn("PARTITION BY t._row_seq", edges_sql)
+    self.assertIn("AS h_cand_rn", edges_sql)
+    self.assertIn("AS t_cand_rn", edges_sql)
+    self.assertIn("WHERE h_cand_rn = t_cand_rn", pair_sql)
+    self.assertIn("PARTITION BY hook_row_seq", pair_sql)
+    self.assertIn("PARTITION BY transcript_row_seq", matched_sql)
+    self.assertIn("LEFT JOIN matched_hook_fallbacks_cte AS m", step3_sql)
+    self.assertIn("WHERE m.hook_row_seq IS NULL", step3_sql)
+    self.assertNotIn("LOGICAL_OR(", code)
+    # `_is_hook_fallback` in indexed_events_cte must verify event_type, source,
+    # step_type, and all 6 usage_metadata token fields, and final SELECT must
+    # project `_is_hook_fallback AS is_hook_fallback` without drifting.
     hook_fallback_match = re.search(
-        r"COALESCE\(([\s\S]*?),\s*FALSE\s*\)\s+AS\s+is_hook_fallback\b", text
+        r"COALESCE\(([\s\S]*?),\s*FALSE\s*\)\s+AS\s+_is_hook_fallback\b", indexed_sql
     )
-    self.assertIsNotNone(hook_fallback_match, "Missing is_hook_fallback expression")
+    self.assertIsNotNone(hook_fallback_match, "Missing _is_hook_fallback expression")
     hook_fallback_expr = hook_fallback_match.group(1)
-    for raw_tok in (
-        "raw_prompt_token_count",
-        "raw_uncached_input_token_count",
-        "raw_cached_content_token_count",
-        "raw_cache_creation_input_token_count",
-        "raw_candidates_token_count",
-        "raw_total_token_count",
+    self.assertIn("event_type = 'LLM_RESPONSE'", hook_fallback_expr)
+    self.assertIn("COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'", hook_fallback_expr)
+    self.assertIn("JSON_VALUE(attributes, '$.step_type') IS NULL", hook_fallback_expr)
+    for usage_tok in (
+        "prompt_token_count",
+        "uncached_input_token_count",
+        "cached_content_token_count",
+        "cache_creation_input_token_count",
+        "candidates_token_count",
+        "total_token_count",
     ):
-      self.assertRegex(
+      self.assertIn(
+          f"JSON_VALUE(attributes, '$.usage_metadata.{usage_tok}') IS NULL",
           hook_fallback_expr,
-          rf"\b{raw_tok}\s+IS\s+NULL\b",
-          f"is_hook_fallback must check {raw_tok} IS NULL",
+          f"_is_hook_fallback must check $.usage_metadata.{usage_tok} IS NULL",
       )
+    self.assertRegex(code, r"\b_is_hook_fallback\s+AS\s+is_hook_fallback\b")
     # Exposes all 17 base columns plus 16 typed convenience columns.
     for col in schema.AGENT_EVENTS_COLUMNS:
       self.assertRegex(
@@ -585,10 +1061,11 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     by_model_text = (_VIEWS_DIR / "v_antigravity_daily_usage_by_model.sql").read_text(
         encoding="utf-8"
     )
-    self.assertIn("WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')", by_model_text)
-    self.assertIn("NOT (COALESCE(is_hook_fallback, FALSE) AND NULLIF(model, '') IS NULL)", by_model_text)
-    self.assertIn("COUNTIF(event_type = 'LLM_RESPONSE') AS llm_calls", by_model_text)
-    self.assertIn("COUNTIF(event_type = 'LLM_ERROR') AS llm_errors", by_model_text)
+    by_model_code = _strip_sql_comments_preserving_strings(by_model_text)
+    self.assertIn("WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')", by_model_code)
+    self.assertIn("NOT (COALESCE(is_hook_fallback, FALSE) AND NULLIF(model, '') IS NULL)", by_model_code)
+    self.assertIn("COUNTIF(event_type = 'LLM_RESPONSE') AS llm_calls", by_model_code)
+    self.assertIn("COUNTIF(event_type = 'LLM_ERROR') AS llm_errors", by_model_code)
 
     # Active users in project and model rollup views must exclude NULL, empty,
     # and '(unknown)' user_id values (never bare COUNT(DISTINCT user_id)).
@@ -1095,12 +1572,16 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     )
     self.assertTrue(resolved.auto_create_table)
 
-    # Consistent bigquery.datasets.get IAM across Recipes A, B, and D (never optional).
+    # Consistent bigquery.datasets.get IAM across Recipes A, B, and D (never optional),
+    # and safe Terraform/bq access guidance that never revokes Recipe C Authorized Views.
     recipe_a = _extract_markdown_section(
         text, "Recipe A: Strict Write-Only Ingestion (Pre-Created Table, Recommended for Teams)"
     )
     recipe_b = _extract_markdown_section(
         text, "Recipe B: Self-Service / Developer Sandbox (Auto-Create Table Enabled)"
+    )
+    recipe_c = _extract_markdown_section(
+        text, "Recipe C: Read-Only Analysts & Looker Studio Viewers (Authorized Views)"
     )
     recipe_d = _extract_markdown_section(
         text, "Recipe D: Keyless Service Account Impersonation"
@@ -1116,6 +1597,18 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           r"bigquery\.datasets\.get[^\n]*optional",
           f"{label} must not mark bigquery.datasets.get as optional",
       )
+      self.assertIn(
+          "google_bigquery_dataset_access",
+          section,
+          f"{label} must recommend google_bigquery_dataset_access for dataset grants",
+      )
+    self.assertNotIn("google_bigquery_dataset_iam_member", recipe_b)
+    self.assertNotIn("google_bigquery_dataset_iam_member", recipe_d)
+    self.assertIn("google_bigquery_dataset_access", recipe_c)
+    self.assertIn("Do **not** use", recipe_a)
+    self.assertIn("datasets.setIamPolicy", recipe_a)
+    self.assertIn("bq show --format=prettyjson", recipe_a)
+    self.assertIn("bq show --format=prettyjson", recipe_d)
     self.assertIn("set -euo pipefail", recipe_a)
     self.assertNotIn("| bq ", recipe_a)
     recipe_a_bash = "\n".join(re.findall(r"```bash\n([\s\S]*?)```", recipe_a))
@@ -1129,6 +1622,732 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         recipe_b_bash,
         r"gcloud\s+iam\s+roles\s+create\s+bqaaSandboxWriter[\s\S]*?--permissions=\"[^\"]*bigquery\.datasets\.get[^\"]*\"",
         "Recipe B bash fence must include bigquery.datasets.get in bqaaSandboxWriter",
+    )
+
+  def test_dedup_view_end_to_end_hook_fallback_continuation_and_ranking(self) -> None:
+    """Executes the checked-in SQL views end-to-end in SQLite on real row shapes."""
+    # 1. Confirmed 1-call transcript + hook fallback pair (full and metadata_only)
+    # collapses cleanly to the transcript row with tokens preserved.
+    for privacy in ("full", "metadata_only"):
+      with self.subTest(case="confirmed_pair", privacy=privacy):
+        transcript_row = schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id=f"sess-pair-{privacy}",
+            invocation_id=f"sess-pair-{privacy}:inv-1",
+            user_id="dev@example.com",
+            event_id=f"evt-t-{privacy}",
+            timestamp="2026-12-03T10:00:01.000000Z",
+            privacy_mode=privacy,
+            content={"content": "Applied fix.", "content_bytes": 12},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "model": "gemini-2.5-pro",
+                "agy_project": "proj-a",
+                "usage_metadata": {
+                    "prompt_token_count": 40,
+                    "uncached_input_token_count": 40,
+                    "candidates_token_count": 15,
+                    "total_token_count": 55,
+                },
+            },
+        )
+        hook_row = schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id=f"sess-pair-{privacy}",
+            invocation_id=f"sess-pair-{privacy}:inv-1",
+            user_id="dev@example.com",
+            event_id=f"evt-h-{privacy}",
+            timestamp="2026-12-03T10:00:02.000000Z",
+            privacy_mode=privacy,
+            content={"content": "Applied fix.", "content_bytes": 12},
+            attributes={
+                "source": "hook",
+                "model": "gemini-2.5-pro",
+                "agy_project": "proj-a",
+            },
+        )
+        res = _eval_views_in_sqlite([transcript_row, hook_row])
+        self.assertEqual(len(res["dedup"]), 1)
+        self.assertEqual(res["dedup"][0]["event_id"], f"evt-t-{privacy}")
+        self.assertEqual(res["dedup"][0]["is_hook_fallback"], 0)
+        self.assertEqual(res["dedup"][0]["total_token_count"], 55)
+        self.assertEqual(len(res["by_model"]), 1)
+        self.assertEqual(res["by_model"][0]["llm_calls"], 1)
+        self.assertEqual(res["by_model"][0]["total_token_count"], 55)
+
+    # 2. Real 2-call continuation turn driven through hook_entrypoint.handle_hook:
+    # Call 1 has a transcript PLANNER_RESPONSE, Call 2 (same invocation_id) has
+    # only a PostInvocation hook fallback. Both LLM calls must survive!
+    tfile = self.root / "cont_turn.jsonl"
+    conv_id = "conv-cont-e2e"
+    captured: list[dict] = []
+    env = {
+        **self.base_env,
+        "BQAA_TRACE_ENABLED": "true",
+        "BQAA_PROJECT_ID": "example-gcp-project",
+        "BQAA_DATASET": "agent_analytics",
+        "BQAA_STATE_DIR": str(self.root / "hook_state"),
+        "BQAA_SPOOL_DIR": str(self.root / "hook_spool"),
+        "BQAA_DRY_RUN": "1",
+        "BQAA_NO_SPAWN_DRAINER": "1",
+        "BQAA_PRIVACY_MODE": "full",
+    }
+    base = {
+        "conversationId": conv_id,
+        "workspacePaths": [str(self.root)],
+        "transcriptPath": str(tfile),
+    }
+    tfile.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-03T10:05:00Z",
+            "content": "Run tests",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {**base, "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "Run tests"},
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    with open(tfile, "a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "source": "MODEL",
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "created_at": "2026-12-03T10:05:01Z",
+              "model": "gemini-2.5-pro",
+              "input_tokens": 40,
+              "output_tokens": 15,
+              "content": "Running pytest.",
+              "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest"}}],
+          })
+          + "\n"
+      )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {**base, "invocationNum": 0, "initialNumSteps": 1, "modelOutput": "Running pytest."},
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {**base, "invocationNum": 1, "initialNumSteps": 2, "lastUserInput": "Run tests"},
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    # Call 2 transcript step never flushes before PostInvocation; hook emits fallback.
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            **base,
+            "invocationNum": 1,
+            "initialNumSteps": 2,
+            "modelName": "gemini-2.5-pro",
+            "modelOutput": "All tests pass.",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {**base, "executionNum": 1, "terminationReason": "COMPLETED", "fullyIdle": True},
+        env=env,
+        enqueue_fn=lambda _c, r: captured.extend(r),
+    )
+
+    e2e_res = _eval_views_in_sqlite(captured)
+    for row in e2e_res["dedup"]:
+      if row["event_type"] != "LLM_RESPONSE":
+        self.assertEqual(
+            row["is_hook_fallback"],
+            0,
+            f"Non-LLM row {row['event_type']} must have is_hook_fallback=0",
+        )
+    e2e_llms = [r for r in e2e_res["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(e2e_llms), 2)
+    self.assertEqual([r["is_hook_fallback"] for r in e2e_llms], [0, 1])
+    self.assertTrue(e2e_res["by_model"])
+    self.assertEqual({r["model"] for r in e2e_res["by_model"]}, {"gemini-2.5-pro"})
+    self.assertEqual(sum(r["llm_calls"] for r in e2e_res["by_model"]), 2)
+    self.assertEqual(sum(r["total_token_count"] for r in e2e_res["by_model"]), 55)
+
+    # 3. 1-to-1 pairing + thinking-only mismatch + identical content_bytes safety:
+    # Call 1 has transcript + duplicate hook fallback; Call 2 has standalone hook
+    # fallback with identical text; Call 3 has thinking-only fallback vs empty
+    # tool-call transcript without thinking.
+    pair_plus_cont_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-pair-plus",
+            invocation_id="sess-pair-plus:inv-1",
+            event_id="evt-t1",
+            timestamp="2026-12-03T11:00:01.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-pair-plus",
+            invocation_id="sess-pair-plus:inv-1",
+            event_id="evt-h1-dup",
+            timestamp="2026-12-03T11:00:01.200000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={"source": "hook", "model": "gemini-2.5-pro"},
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-pair-plus",
+            invocation_id="sess-pair-plus:inv-1",
+            event_id="evt-h2-cont",
+            timestamp="2026-12-03T11:00:05.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={"source": "hook", "model": "gemini-2.5-pro"},
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-think",
+            invocation_id="sess-think:inv-1",
+            event_id="evt-think-t1",
+            timestamp="2026-12-03T11:01:00.000000Z",
+            content={"content": "", "content_bytes": 0, "tool_calls": [{"name": "read_file"}]},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {"total_token_count": 20, "uncached_input_token_count": 15, "candidates_token_count": 5},
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-think",
+            invocation_id="sess-think:inv-1",
+            event_id="evt-think-h2",
+            timestamp="2026-12-03T11:01:03.000000Z",
+            content={"content": "", "content_bytes": 0, "thinking": "Plan next.", "thinking_bytes": 10},
+            attributes={"source": "hook", "model": "gemini-2.5-pro"},
+        ),
+    ]
+    pair_plus_res = _eval_views_in_sqlite(pair_plus_cont_rows)
+    kept_ids = [r["event_id"] for r in pair_plus_res["dedup"]]
+    self.assertEqual(
+        kept_ids,
+        ["evt-t1", "evt-h2-cont", "evt-think-t1", "evt-think-h2"],
+    )
+
+    # 4. Model-less standalone fallback: survives dedup with is_hook_fallback=1,
+    # excluded from v_antigravity_daily_usage_by_model (no '(unknown)' spend),
+    # while still counted in v_antigravity_daily_usage_by_user.
+    standalone_hook = schema.make_row(
+        event_type="LLM_RESPONSE",
+        session_id="sess-modelless",
+        invocation_id="sess-modelless:inv-1",
+        user_id="dev@example.com",
+        event_id="evt-modelless-h",
+        timestamp="2026-12-03T12:00:00.000000Z",
+        content={"content": "Fallback only.", "content_bytes": 14},
+        attributes={"source": "hook", "agy_project": "proj-b"},
+    )
+    standalone_res = _eval_views_in_sqlite([standalone_hook])
+    self.assertEqual(len(standalone_res["dedup"]), 1)
+    self.assertEqual(standalone_res["dedup"][0]["is_hook_fallback"], 1)
+    self.assertIsNone(standalone_res["dedup"][0]["model"])
+    self.assertEqual(standalone_res["by_model"], [])
+    self.assertEqual(len(standalone_res["by_user"]), 1)
+    self.assertEqual(standalone_res["by_user"][0]["llm_calls"], 1)
+
+    # 4b. Zero-usage model-less transcript PLANNER_RESPONSE, imported
+    # LLM_RESPONSE, hook+step_type LLM_RESPONSE, and non-LLM hook rows must all
+    # keep is_hook_fallback=0 and stay visible in by_model as '(unknown)'.
+    non_fallback_rows = [
+        schema.make_row(
+            event_type="USER_MESSAGE_RECEIVED",
+            session_id="sess-non-fb",
+            invocation_id="sess-non-fb:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-hook-user",
+            timestamp="2026-12-03T12:10:00.000000Z",
+            content={"text_summary": "hi"},
+            attributes={"source": "hook", "invocation_num": 0, "agy_project": "proj-c"},
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-non-fb",
+            invocation_id="sess-non-fb:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-t-zero-modelless",
+            timestamp="2026-12-03T12:10:01.000000Z",
+            content={"content": "Unmetered.", "content_bytes": 10},
+            attributes={"step_type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 1, "agy_project": "proj-c"},
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-non-fb-import",
+            invocation_id="sess-non-fb-import:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-import-zero-modelless",
+            timestamp="2026-12-03T12:11:00.000000Z",
+            content={"content": "Imported.", "content_bytes": 9},
+            attributes={"source": "import", "agy_project": "proj-c"},
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-non-fb-steptype",
+            invocation_id="sess-non-fb-steptype:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-hook-steptype",
+            timestamp="2026-12-03T12:12:00.000000Z",
+            content={"content": "With step_type.", "content_bytes": 15},
+            attributes={"source": "hook", "step_type": "PLANNER_RESPONSE", "agy_project": "proj-c"},
+        ),
+    ]
+    non_fb_res = _eval_views_in_sqlite(non_fallback_rows)
+    self.assertEqual([r["is_hook_fallback"] for r in non_fb_res["dedup"]], [0, 0, 0, 0])
+    self.assertEqual(len(non_fb_res["by_model"]), 1)
+    self.assertEqual(non_fb_res["by_model"][0]["model"], "(unknown)")
+    self.assertEqual(non_fb_res["by_model"][0]["llm_calls"], 3)
+
+    # 4c. Causal + mutual ordinal rank-pairing across all 9 adversarial
+    # multi-call topologies (multi-second streaming, metadata_only forward
+    # continuation, same-second reversed event_id vs step_index, 3-call turns,
+    # and execution_id mismatches).
+    def _mk_t(
+        eid: str,
+        ts: str,
+        step: int,
+        txt: str = "Done.",
+        privacy: str = "full",
+        exec_id: str | None = None,
+    ) -> dict[str, object]:
+      attrs: dict[str, object] = {
+          "step_type": "PLANNER_RESPONSE",
+          "source": "MODEL",
+          "step_index": step,
+          "model": "gemini-2.5-pro",
+          "usage_metadata": {
+              "total_token_count": 30,
+              "uncached_input_token_count": 20,
+              "candidates_token_count": 10,
+          },
+      }
+      if exec_id is not None:
+        attrs["execution_id"] = exec_id
+      return schema.make_row(
+          event_type="LLM_RESPONSE",
+          session_id="s-topo",
+          invocation_id="s-topo:inv-1",
+          event_id=eid,
+          timestamp=ts,
+          privacy_mode=privacy,
+          content={"content": txt, "content_bytes": len(txt.encode("utf-8"))},
+          attributes=attrs,
+      )
+
+    def _mk_h(
+        eid: str,
+        ts: str,
+        txt: str = "Done.",
+        privacy: str = "full",
+        exec_id: str | None = None,
+    ) -> dict[str, object]:
+      attrs: dict[str, object] = {"source": "hook", "model": "gemini-2.5-pro"}
+      if exec_id is not None:
+        attrs["execution_id"] = exec_id
+      return schema.make_row(
+          event_type="LLM_RESPONSE",
+          session_id="s-topo",
+          invocation_id="s-topo:inv-1",
+          event_id=eid,
+          timestamp=ts,
+          privacy_mode=privacy,
+          content={"content": txt, "content_bytes": len(txt.encode("utf-8"))},
+          attributes=attrs,
+      )
+
+    topo_cases: dict[str, tuple[list[dict[str, object]], list[str]]] = {
+        "S1_5s_stream_2_pairs": (
+            [
+                _mk_t("t1", "2026-12-03T10:00:00.0Z", 1),
+                _mk_h("h1", "2026-12-03T10:00:05.1Z"),
+                _mk_t("t2", "2026-12-03T10:00:05.3Z", 2),
+                _mk_h("h2", "2026-12-03T10:00:06.1Z"),
+            ],
+            ["t1", "t2"],
+        ),
+        "S2b_call1_missing_T_call2_flushed_metadata_only": (
+            [
+                _mk_h("h1", "2026-12-03T10:00:05.1Z", "Checked git.", "metadata_only"),
+                _mk_t("t2", "2026-12-03T10:00:05.3Z", 2, "Tests green.", "metadata_only"),
+            ],
+            ["h1", "t2"],
+        ),
+        "Same_second_2_pairs_even_if_eid_reversed": (
+            [
+                _mk_t("z_t1", "2026-12-03T10:05:01Z", 1),
+                _mk_t("a_t2", "2026-12-03T10:05:01Z", 2),
+                _mk_h("h1", "2026-12-03T10:05:01.2Z"),
+                _mk_h("h2", "2026-12-03T10:05:01.8Z"),
+            ],
+            ["a_t2", "z_t1"],
+        ),
+        "1_T_2_H_continuation": (
+            [
+                _mk_t("t1", "2026-12-03T11:00:01.0Z", 1),
+                _mk_h("h1", "2026-12-03T11:00:01.2Z"),
+                _mk_h("h2_cont", "2026-12-03T11:00:05.0Z"),
+            ],
+            ["t1", "h2_cont"],
+        ),
+        "2_T_1_H_second_call_fallback": (
+            [
+                _mk_t("t1", "2026-12-03T11:00:01.0Z", 1),
+                _mk_t("t2", "2026-12-03T11:00:05.0Z", 2),
+                _mk_h("h2", "2026-12-03T11:00:05.2Z"),
+            ],
+            ["t1", "t2"],
+        ),
+        "Same_second_2_T_1_H": (
+            [
+                _mk_t("t1", "2026-12-03T10:05:01Z", 1),
+                _mk_t("t2", "2026-12-03T10:05:01Z", 2),
+                _mk_h("h1", "2026-12-03T10:05:01.2Z"),
+            ],
+            ["t1", "t2"],
+        ),
+        "3_calls_middle_flushed_cleanly": (
+            [
+                _mk_t("t1", "2026-12-03T10:00:00.0Z", 1),
+                _mk_h("h1", "2026-12-03T10:00:01.0Z"),
+                _mk_t("t2", "2026-12-03T10:00:02.0Z", 2),
+                _mk_t("t3", "2026-12-03T10:00:04.0Z", 3),
+                _mk_h("h3", "2026-12-03T10:00:04.2Z"),
+            ],
+            ["t1", "t2", "t3"],
+        ),
+        "3_calls_middle_standalone_hook": (
+            [
+                _mk_t("t1", "2026-12-03T10:00:00.0Z", 1),
+                _mk_h("h1", "2026-12-03T10:00:00.2Z"),
+                _mk_h("h2_standalone", "2026-12-03T10:00:02.0Z"),
+                _mk_t("t3", "2026-12-03T10:00:04.0Z", 3),
+                _mk_h("h3", "2026-12-03T10:00:04.2Z"),
+            ],
+            ["t1", "h2_standalone", "t3"],
+        ),
+        "Execution_id_mismatch_stays_unpaired": (
+            [
+                _mk_t("t1", "2026-12-03T10:00:01.0Z", 1, exec_id="exec-1"),
+                _mk_h("h2", "2026-12-03T10:00:01.2Z", exec_id="exec-2"),
+            ],
+            ["t1", "h2"],
+        ),
+    }
+    for topo_name, (topo_rows, expected_ids) in topo_cases.items():
+      with self.subTest(topology=topo_name):
+        got_ids = [r["event_id"] for r in _eval_views_in_sqlite(topo_rows)["dedup"]]
+        self.assertEqual(got_ids, expected_ids)
+
+    # 5. Step 1 event_id dedup ranking: populated model + higher tokens MUST
+    # beat longer serialized attributes (import/partial rows).
+    ranking_rows = [
+        # Pair A: long attributes without model/usage vs complete live row.
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-rank-1",
+            invocation_id="sess-rank-1:inv-1",
+            event_id="evt-rank-model",
+            timestamp="2026-12-03T13:00:00.000000Z",
+            content={"content": "Ok", "content_bytes": 2},
+            attributes={"source": "import", "extra_pad": "x" * 200},
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-rank-1",
+            invocation_id="sess-rank-1:inv-1",
+            event_id="evt-rank-model",
+            timestamp="2026-12-03T13:00:00.000000Z",
+            content={"content": "Ok", "content_bytes": 2},
+            attributes={
+                "source": "MODEL",
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {
+                    "prompt_token_count": 35,
+                    "uncached_input_token_count": 35,
+                    "candidates_token_count": 20,
+                    "total_token_count": 55,
+                },
+            },
+        ),
+        # Pair B: partial 10-token row with long attributes vs 55-token row.
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-rank-2",
+            invocation_id="sess-rank-2:inv-1",
+            event_id="evt-rank-tokens",
+            timestamp="2026-12-03T13:01:00.000000Z",
+            content={"content": "Ok", "content_bytes": 2},
+            attributes={
+                "source": "MODEL",
+                "model": "gemini-2.5-pro",
+                "extra_pad": "y" * 200,
+                "usage_metadata": {
+                    "prompt_token_count": 7,
+                    "uncached_input_token_count": 7,
+                    "candidates_token_count": 3,
+                    "total_token_count": 10,
+                },
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-rank-2",
+            invocation_id="sess-rank-2:inv-1",
+            event_id="evt-rank-tokens",
+            timestamp="2026-12-03T13:01:00.000000Z",
+            content={"content": "Ok", "content_bytes": 2},
+            attributes={
+                "source": "MODEL",
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {
+                    "prompt_token_count": 35,
+                    "uncached_input_token_count": 35,
+                    "candidates_token_count": 20,
+                    "total_token_count": 55,
+                },
+            },
+        ),
+        # Pair C: equal total_token_count=55, higher candidates_token_count=20
+        # beats candidates_token_count=5 despite shorter attributes.
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-rank-3",
+            invocation_id="sess-rank-3:inv-1",
+            event_id="evt-rank-out",
+            timestamp="2026-12-03T13:02:00.000000Z",
+            content={"content": "Ok", "content_bytes": 2},
+            attributes={
+                "source": "MODEL",
+                "model": "gemini-2.5-pro",
+                "extra_pad": "z" * 200,
+                "usage_metadata": {
+                    "prompt_token_count": 50,
+                    "uncached_input_token_count": 50,
+                    "candidates_token_count": 5,
+                    "total_token_count": 55,
+                },
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-rank-3",
+            invocation_id="sess-rank-3:inv-1",
+            event_id="evt-rank-out",
+            timestamp="2026-12-03T13:02:00.000000Z",
+            content={"content": "Ok", "content_bytes": 2},
+            attributes={
+                "source": "MODEL",
+                "model": "gemini-2.5-pro",
+                "usage_metadata": {
+                    "prompt_token_count": 35,
+                    "uncached_input_token_count": 35,
+                    "candidates_token_count": 20,
+                    "total_token_count": 55,
+                },
+            },
+        ),
+    ]
+    rank_res = _eval_views_in_sqlite(ranking_rows)
+    by_eid = {r["event_id"]: r for r in rank_res["dedup"]}
+    self.assertEqual(by_eid["evt-rank-model"]["model"], "gemini-2.5-pro")
+    self.assertEqual(by_eid["evt-rank-model"]["total_token_count"], 55)
+    self.assertEqual(by_eid["evt-rank-tokens"]["total_token_count"], 55)
+    self.assertEqual(by_eid["evt-rank-out"]["candidates_token_count"], 20)
+
+    # 6. Negative / mutation checks: bypassing any dedup predicate or restoring
+    # the old coarse/length-first clauses MUST fail.
+    dedup_sql = (_VIEWS_DIR / "v_antigravity_events_dedup.sql").read_text(encoding="utf-8")
+    by_model_sql = (_VIEWS_DIR / "v_antigravity_daily_usage_by_model.sql").read_text(
+        encoding="utf-8"
+    )
+
+    # 6a. Bypassing matched_hook_fallbacks_cte leaks confirmed pair duplicate.
+    mutant_no_hook_dedup = dedup_sql.replace(
+        "WHERE m.hook_row_seq IS NULL",
+        "WHERE TRUE",
+    )
+    self.assertNotEqual(mutant_no_hook_dedup, dedup_sql)
+    self.assertEqual(
+        len(_eval_views_in_sqlite(
+            [pair_plus_cont_rows[0], pair_plus_cont_rows[1]],
+            dedup_sql=mutant_no_hook_dedup,
+        )["dedup"]),
+        2,
+    )
+
+    # 6b. Bypassing content matching in hook_fallback_pair_candidates_cte drops
+    # the real continuation call in the 2-call turn.
+    mutant_coarse_hook = re.sub(
+        r"AND\s*\(\s*\(\s*h\._content_text IS NOT NULL[\s\S]*?OR\s*\(\s*t\._thinking_bytes IS NOT NULL[^\)]*\)\s*\)",
+        "",
+        dedup_sql,
+        count=1,
+    )
+    self.assertNotEqual(mutant_coarse_hook, dedup_sql)
+    mutant_e2e = _eval_views_in_sqlite(captured, dedup_sql=mutant_coarse_hook)
+    self.assertEqual(
+        len([r for r in mutant_e2e["dedup"] if r["event_type"] == "LLM_RESPONSE"]),
+        1,
+    )
+
+    # 6c. Putting LENGTH(attributes) ahead of model/tokens fails ranking check.
+    mutant_len_first = dedup_sql.replace(
+        "IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC,\n",
+        "LENGTH(COALESCE(TO_JSON_STRING(attributes), '')) DESC,\n"
+        "           IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC,\n",
+    ).replace(
+        "           LENGTH(COALESCE(TO_JSON_STRING(attributes), '')) DESC,\n"
+        "           COALESCE(TO_JSON_STRING(attributes), '') DESC,",
+        "           COALESCE(TO_JSON_STRING(attributes), '') DESC,",
+    )
+    self.assertNotEqual(mutant_len_first, dedup_sql)
+    mutant_rank = {
+        r["event_id"]: r
+        for r in _eval_views_in_sqlite(ranking_rows, dedup_sql=mutant_len_first)["dedup"]
+    }
+    self.assertIsNone(mutant_rank["evt-rank-model"]["model"])
+    self.assertEqual(mutant_rank["evt-rank-tokens"]["total_token_count"], 10)
+
+    # 6d. Bypassing is_hook_fallback filter in by_model leaks '(unknown)' spend.
+    mutant_by_model = by_model_sql.replace(
+        "AND NOT (COALESCE(is_hook_fallback, FALSE) AND NULLIF(model, '') IS NULL)",
+        "",
+    )
+    self.assertNotEqual(mutant_by_model, by_model_sql)
+    mutant_standalone = _eval_views_in_sqlite(
+        [standalone_hook], by_model_sql=mutant_by_model
+    )
+    self.assertEqual(len(mutant_standalone["by_model"]), 1)
+    self.assertEqual(mutant_standalone["by_model"][0]["model"], "(unknown)")
+
+    # 6e. Dropping event_type, source, step_type, or source+step_type from
+    # _is_hook_fallback (or final is_hook_fallback) fails the non-fallback
+    # invariant (either flipping is_hook_fallback=1 or deleting valid rows).
+    def _non_fb_invariant_holds(res: dict[str, list[dict[str, object]]]) -> bool:
+      return (
+          len(res["dedup"]) == 4
+          and all(r["is_hook_fallback"] == 0 for r in res["dedup"])
+          and len(res["by_model"]) == 1
+          and res["by_model"][0]["model"] == "(unknown)"
+          and res["by_model"][0]["llm_calls"] == 3
+      )
+
+    self.assertTrue(_non_fb_invariant_holds(non_fb_res))
+    fb_mutants = [
+        ("drop_event_type", dedup_sql.replace("      event_type = 'LLM_RESPONSE'\n", "      TRUE\n", 1)),
+        ("drop_source", dedup_sql.replace("      AND COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'\n", "", 1)),
+        ("drop_step_type", dedup_sql.replace("      AND JSON_VALUE(attributes, '$.step_type') IS NULL\n", "", 1)),
+        (
+            "drop_source_and_step_type",
+            dedup_sql.replace(
+                "      AND COALESCE(JSON_VALUE(attributes, '$.source'), '') = 'hook'\n"
+                "      AND JSON_VALUE(attributes, '$.step_type') IS NULL\n",
+                "",
+                1,
+            ),
+        ),
+        (
+            "drift_final_select_drop_source_and_step_type",
+            dedup_sql.replace(
+                "  _is_hook_fallback AS is_hook_fallback\n",
+                "  COALESCE(\n"
+                "    event_type = 'LLM_RESPONSE'\n"
+                "    AND raw_prompt_token_count IS NULL\n"
+                "    AND raw_uncached_input_token_count IS NULL\n"
+                "    AND raw_cached_content_token_count IS NULL\n"
+                "    AND raw_cache_creation_input_token_count IS NULL\n"
+                "    AND raw_candidates_token_count IS NULL\n"
+                "    AND raw_total_token_count IS NULL,\n"
+                "    FALSE\n"
+                "  ) AS is_hook_fallback\n",
+                1,
+            ),
+        ),
+    ]
+    for m_name, m_sql in fb_mutants:
+      self.assertNotEqual(m_sql, dedup_sql, f"Mutant {m_name} failed to apply")
+      self.assertFalse(
+          _non_fb_invariant_holds(_eval_views_in_sqlite(non_fallback_rows, dedup_sql=m_sql)),
+          f"Mutant {m_name} must fail non_fallback_rows invariant",
+      )
+
+    # 6f. Dropping _execution_id check pairs mismatched execution_ids.
+    mutant_exec = dedup_sql.replace(
+        "    AND (h._execution_id IS NULL OR t._execution_id IS NULL OR h._execution_id = t._execution_id)\n",
+        "",
+        1,
+    )
+    self.assertNotEqual(mutant_exec, dedup_sql)
+    self.assertEqual(
+        [
+            r["event_id"]
+            for r in _eval_views_in_sqlite(
+                topo_cases["Execution_id_mismatch_stays_unpaired"][0],
+                dedup_sql=mutant_exec,
+            )["dedup"]
+        ],
+        ["t1"],
+    )
+
+    # 6g. Dropping >= 0 causal guard pairs H1 forward-in-time with T2.
+    mutant_causal = dedup_sql.replace(
+        "      OR TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND) >= 0\n",
+        "      OR TRUE\n",
+        1,
+    ).replace(
+        "TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND)",
+        "ABS(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND))",
+    )
+    self.assertNotEqual(mutant_causal, dedup_sql)
+    self.assertEqual(
+        [
+            r["event_id"]
+            for r in _eval_views_in_sqlite(
+                topo_cases["S2b_call1_missing_T_call2_flushed_metadata_only"][0],
+                dedup_sql=mutant_causal,
+            )["dedup"]
+        ],
+        ["t2"],
+    )
+
+    # 6h. Dropping WHERE h_cand_rn = t_cand_rn causes 2-stage greedy collision
+    # to drop (h2, a_t2) and leak h2 on same-second 2-call turns.
+    mutant_rank_pair = dedup_sql.replace("  WHERE h_cand_rn = t_cand_rn\n", "", 1)
+    self.assertNotEqual(mutant_rank_pair, dedup_sql)
+    self.assertEqual(
+        [
+            r["event_id"]
+            for r in _eval_views_in_sqlite(
+                topo_cases["Same_second_2_pairs_even_if_eid_reversed"][0],
+                dedup_sql=mutant_rank_pair,
+            )["dedup"]
+        ],
+        ["a_t2", "z_t1", "h2"],
     )
 
   def test_sql_lexer_helpers_respect_quotes_and_comments(self) -> None:

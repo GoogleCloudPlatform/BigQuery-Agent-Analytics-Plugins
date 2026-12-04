@@ -170,10 +170,21 @@ bq add-iam-policy-binding \
 4. Grant `projects/${PROJECT}/roles/bqaaDatasetMetadata`
    (`bigquery.datasets.get`) to `${WRITER_MEMBER}` on the parent `${DATASET}`
    dataset via BigQuery Studio (**Dataset -> Sharing -> Permissions**),
-   Infrastructure as Code (`google_bigquery_dataset_iam_member`), or
-   `bq update --source` (BigQuery dataset access entries are managed via
-   dataset sharing / `access[]` rather than table-style
-   `bq add-iam-policy-binding`).
+   Infrastructure as Code (`google_bigquery_dataset_access`, or a single
+   `google_bigquery_dataset` `access` block that owns all dataset entries), or
+   `bq update --source` (export first with
+   `bq show --format=prettyjson "${PROJECT}:${DATASET}"` and append to the
+   existing `access[]` list so existing owners and Recipe C Authorized Views are
+   preserved).
+
+   > **Terraform & Authorized Views warning**: Do **not** use
+   > `google_bigquery_dataset_iam_member`, `google_bigquery_dataset_iam_binding`,
+   > or `google_bigquery_dataset_iam_policy` on a dataset that uses Recipe C
+   > Authorized Views (`google_bigquery_dataset_access` or `access` blocks).
+   > Dataset IAM policy resources invoke `datasets.setIamPolicy`, which conflicts
+   > with `access` entries and strips Authorized Views from the dataset. Keep
+   > all dataset grants and Authorized Views under `google_bigquery_dataset_access`
+   > (or a single `google_bigquery_dataset` `access` block).
 
 ### Recipe B: Self-Service / Developer Sandbox (Auto-Create Table Enabled)
 
@@ -200,7 +211,9 @@ gcloud iam roles create bqaaSandboxWriter \
 
 Then assign `projects/${PROJECT}/roles/bqaaSandboxWriter` to your developer
 principal on the `${DATASET}` dataset via BigQuery Studio (**Dataset -> Sharing
--> Permissions**) or Infrastructure as Code (`google_bigquery_dataset_iam_member`).
+-> Permissions**) or Infrastructure as Code (`google_bigquery_dataset_access`;
+avoid mixing `google_bigquery_dataset_iam_*` resources with
+`google_bigquery_dataset_access` or `access` blocks on the same dataset).
 
 ### Recipe C: Read-Only Analysts & Looker Studio Viewers (Authorized Views)
 
@@ -222,7 +235,11 @@ without exposing raw prompt/response payloads in `agent_events`:
      [`sql/views/`](../sql/views/v_antigravity_events_dedup.sql)) in
      `agent_analytics_reporting`, pointing their `FROM` references at
      `agent_analytics_raw.v_antigravity_events_dedup` and authorizing those four
-     views on `agent_analytics_raw` via BigQuery Authorized Views.
+     views on `agent_analytics_raw` via BigQuery Authorized Views (manage both
+     these Authorized Views and Recipe A/D `bqaaDatasetMetadata` writer grants on
+     `agent_analytics_raw` with `google_bigquery_dataset_access` or one shared
+     `google_bigquery_dataset` `access` block — never mix with
+     `google_bigquery_dataset_iam_*`).
    - Deploy `antigravity_model_pricing` and `v_antigravity_daily_estimated_cost`
      (from [`sql/model_pricing.sql`](../sql/model_pricing.sql)) inside
      `agent_analytics_reporting`, where `v_antigravity_daily_estimated_cost`
@@ -273,7 +290,10 @@ Then also grant `projects/${PROJECT}/roles/bqaaDatasetMetadata`
 `bqaa_agy.py doctor --live` without granting `bigquery.tables.getData`) to
 `serviceAccount:${SA_EMAIL}` on the parent `${DATASET}` dataset via BigQuery
 Studio (**Dataset -> Sharing -> Permissions**), Infrastructure as Code
-(`google_bigquery_dataset_iam_member`), or `bq update --source`.
+(`google_bigquery_dataset_access` alongside any Recipe C Authorized Views, never
+`google_bigquery_dataset_iam_*`), or `bq update --source` (after exporting and
+merging existing `access[]` entries via
+`bq show --format=prettyjson "${PROJECT}:${DATASET}"`).
 
 See [`../README.md`](../README.md) for the full configuration precedence chain
 and operator CLI reference.
