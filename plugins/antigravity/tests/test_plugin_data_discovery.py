@@ -287,7 +287,7 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         out = self._status()
         self.assertEqual(out["plugin_data"]["source"], "discovered_ambiguous")
         self.assertEqual(out["plugin_data"]["path"], str(active))
-        self.assertTrue(out["spool"]["dest_dir"].startswith(str(active)))
+        self.assertEqual(Path(out["spool"]["dest_dir"]).parent, active / "spool")
         self.assertEqual(out["spool"]["pending_rows"], pending)
         self.assertEqual(sorted(out["plugin_data"]["candidates"]), sorted([str(active), str(idle)]))
         self.assertTrue(any("Multiple host plugin data directories" in w for w in out["warnings"]))
@@ -334,6 +334,7 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         out = self._status()
         self.assertEqual(out["plugin_data"]["candidates"], [str(a), str(z)])
         self.assertEqual(out["plugin_data"]["path"], str(a))
+        self.assertEqual(Path(out["spool"]["dest_dir"]).parent, a / "spool")
 
     # ------------------------------------------- single dir end-to-end flush
 
@@ -501,13 +502,42 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in live_dest.glob("*.json")), before)
 
     def test_empty_or_whitespace_dest_dir_fails_fast(self) -> None:
+        import spool  # noqa: PLC0415
+
         self.server = LoopbackBQServer()
         self._enable()
+        host = self._host_dir("app-data")
+        pending = self._spool_rows_into(host)
+        default_dest = Path(self._status()["spool"]["dest_dir"])
+        default_files = sorted(p.name for p in default_dest.glob("*.json"))
+        self.assertTrue(default_files)
+
+        # Also seed a live envelope in a relative directory named "   " so a
+        # regression that passes whitespace straight to drainer would drain it.
+        spaces_dir = self.workspace / "   "
+        spaces_dir.mkdir(mode=0o700)
+        os.chmod(spaces_dir, 0o700)
+        for src in default_dest.glob("*.json"):
+            dst = spaces_dir / src.name
+            dst.write_bytes(src.read_bytes())
+            os.chmod(dst, 0o600)
+        spaces_files = sorted(p.name for p in spaces_dir.glob("*.json"))
+        self.assertEqual(spaces_files, default_files)
+
         for value in ("", "   "):
             proc = self._cli("drain", "--once", "--dest-dir", value, "--json")
             self.assertEqual(proc.returncode, 1, proc.stdout)
             self.assertIn("--dest-dir must not be empty", json.loads(proc.stdout)["error"])
+
         self.assertEqual(self.server.inserted_rows, [])
+        self.assertEqual(self._status()["spool"]["pending_rows"], pending)
+        self.assertEqual(sorted(p.name for p in default_dest.glob("*.json")), default_files)
+        self.assertEqual(sorted(p.name for p in spaces_dir.glob("*.json")), spaces_files)
+        spaces_rows = sum(
+            len(spool.read_envelope(p).get("rows", []))
+            for p in spool.list_pending_files(spaces_dir)
+        )
+        self.assertEqual(spaces_rows, pending)
 
     def test_dest_dir_surrounding_whitespace_is_ignored(self) -> None:
         import argparse  # noqa: PLC0415
