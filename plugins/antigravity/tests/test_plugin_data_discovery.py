@@ -88,14 +88,17 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         return env
 
     def _cli(
-        self, *args: str, extra_env: dict[str, str] | None = None
+        self,
+        *args: str,
+        extra_env: dict[str, str] | None = None,
+        cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(_CLI_PATH), "--workspace", str(self.workspace), *args],
             capture_output=True,
             text=True,
             env=self._env(extra_env),
-            cwd=str(self.workspace),
+            cwd=str(cwd or self.workspace),
             check=False,
         )
 
@@ -343,6 +346,167 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             self.assertTrue(json.loads(proc.stdout)["dry_run"])
         self.assertEqual(self.server.inserted_rows, [])
         self.assertEqual(self._status()["spool"]["pending_rows"], pending)
+
+    def test_drain_dest_dir_guard_holds_with_live_config(self) -> None:
+        """Dry-run envelopes stay put even when the active config is live."""
+        self.server = LoopbackBQServer()
+        self._enable()
+        host = self._host_dir("app-data")
+        dry_env = {"PLUGIN_DATA": str(host), "BQAA_DRY_RUN": "true"}
+        live_env = {"PLUGIN_DATA": str(host), "BQAA_DRY_RUN": "false"}
+        proc = self._cli("import", str(self._transcript()), "--json", extra_env=dry_env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        dest = Path(self._status(extra_env=dry_env)["spool"]["dest_dir"])
+        self.assertEqual(dest.parent.name, "dry-run")
+        before = sorted(p.name for p in dest.glob("*.json"))
+        self.assertTrue(before)
+
+        # A copy outside the spool tree is caught by the envelope marker.
+        elsewhere = self.root / "elsewhere" / dest.name
+        elsewhere.mkdir(parents=True)
+        for p in dest.glob("*.json"):
+            (elsewhere / p.name).write_bytes(p.read_bytes())
+        alias = self.root / "alias"
+        alias.symlink_to(dest.parent)
+
+        cases = [
+            ("absolute", str(dest), self.workspace),
+            ("relative from dry-run/", dest.name, dest.parent),
+            ("dot from dest", ".", dest),
+            ("dot-dot", str(dest / ".." / dest.name), self.workspace),
+            ("symlinked parent", str(alias / dest.name), self.workspace),
+            ("copy elsewhere", str(elsewhere), self.workspace),
+        ]
+        for label, dest_arg, cwd in cases:
+            proc = self._cli("drain", "--once", "--dest-dir", dest_arg, "--json",
+                             extra_env=live_env, cwd=cwd)
+            self.assertEqual(proc.returncode, 0, f"{label}: {proc.stdout}{proc.stderr}")
+            self.assertTrue(json.loads(proc.stdout)["dry_run"], label)
+        self.assertEqual(self.server.inserted_rows, [])
+        self.assertEqual(sorted(p.name for p in dest.glob("*.json")), before)
+
+    def test_live_spool_root_named_dry_run_still_drains(self) -> None:
+        self.server = LoopbackBQServer()
+        self._enable()
+        root = self.root / "custom" / "dry-run"
+        env = {"BQAA_SPOOL_DIR": str(root), "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1"}
+        proc = self._cli("import", str(self._transcript()), "--json", extra_env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        pending = self._status(extra_env=env)["spool"]["pending_rows"]
+        self.assertGreater(pending, 0)
+
+        proc = self._cli("drain", "--once", "--json", extra_env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertNotIn("dry_run", out)
+        self.assertEqual(out["rows_sent"], pending)
+        self.assertEqual(len(self.server.inserted_rows), pending)
+
+    # ------------------------------------- explicit destinations, hygiene
+
+    def test_explicit_destination_is_allowed_when_ambiguous(self) -> None:
+        self.server = LoopbackBQServer()
+        self._enable()
+        a = self._host_dir("app-a")
+        self._host_dir("app-b")
+        pending_a = self._spool_rows_into(a)
+        dest_a = self._status(extra_env={"PLUGIN_DATA": str(a)})["spool"]["dest_dir"]
+
+        proc = self._cli("drain", "--once", "--dest-dir", dest_a, "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["rows_sent"], pending_a)
+
+        explicit_root = self.root / "explicit-spool"
+        env = {"BQAA_SPOOL_DIR": str(explicit_root)}
+        proc = self._cli("import", str(self._transcript()), "--json", extra_env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        proc = self._cli("flush", "--json", extra_env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertGreater(json.loads(proc.stdout)["rows_sent"], 0)
+
+    def test_ambiguity_error_sanitizes_candidate_paths_in_text_mode(self) -> None:
+        self._host_dir("app-a")
+        self._host_dir("app\x1b[31mevil")
+        proc = self._cli("flush")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("will not guess", proc.stderr)
+        self.assertNotIn("\x1b", proc.stderr)
+
+    def test_symlinked_gemini_root_is_not_scanned(self) -> None:
+        real_root = self.root / "real-gemini"
+        candidate = real_root / "app" / "plugin_data" / _PLUGIN_NAME
+        (candidate / "spool").mkdir(parents=True)
+        (self.home / ".gemini").symlink_to(real_root)
+        out = self._status()
+        self.assertEqual(out["plugin_data"]["source"], "unset")
+
+    def test_main_restores_preexisting_plugin_data(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        original = str(self.root / "original")
+        env = {"HOME": str(self.home), "TMPDIR": str(self.root / "tmp"), "PLUGIN_DATA": original}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = bqaa_agy.main([
+                    "--workspace", str(self.workspace),
+                    "--plugin-data", str(self.root / "override"), "--json", "status",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(os.environ["PLUGIN_DATA"], original)
+
+    # ------------------------------------------ real hook entrypoint parity
+
+    def test_cli_sees_rows_written_by_real_hook_entrypoint(self) -> None:
+        """Seeds the spool through hook_entrypoint.py (as the host would run it)."""
+        self._enable()
+        host = self._host_dir("app-data")
+        transcript = self.root / "hook" / "transcript_full.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text("\n".join([
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+                        "status": "DONE", "content": "check exit code"}),
+            json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                        "status": "DONE", "model": "test-model", "input_tokens": 120,
+                        "cache_read_tokens": 20, "output_tokens": 45, "content": "Running",
+                        "tool_calls": [{"name": "run_command", "args": {"command": "exit 2"}}]}),
+            json.dumps({"step_index": 2, "source": "SYSTEM", "type": "RUN_COMMAND",
+                        "status": "ERROR", "exit_code": 2, "content": "command failed"}),
+        ]) + "\n", encoding="utf-8")
+        payload = {
+            "conversationId": "hook-parity-test",
+            "workspacePaths": [str(self.workspace)],
+            "transcriptPath": str(transcript),
+            "cwd": str(self.workspace),
+            "hookEventName": "PostToolUse",
+            "stepIdx": 2,
+            "toolCall": {"id": "tc-1", "name": "run_command", "args": {"command": "exit 2"}},
+            "error": "",
+        }
+        # Host-provided environment: PLUGIN_DATA is set for hooks. Dry-run keeps
+        # the hook's background drainer from sending anything.
+        hook_env = self._env({"PLUGIN_DATA": str(host), "BQAA_DRY_RUN": "true"})
+        proc = subprocess.run(
+            [sys.executable, "./scripts/hook_entrypoint.py", "PostToolUse"],
+            cwd=str(_PLUGIN_ROOT), input=json.dumps(payload), text=True,
+            capture_output=True, env=hook_env, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # Ground truth from the filesystem, independent of CLI path resolution.
+        hook_dirs = {p.parent for p in host.glob("spool/dry-run/dest-*/*.json")}
+        self.assertEqual(len(hook_dirs), 1, f"hook spool files: {hook_dirs}")
+        hook_dest = hook_dirs.pop()
+        hook_rows = sum(
+            len(json.loads(p.read_text(encoding="utf-8")).get("rows", []))
+            for p in hook_dest.glob("*.json")
+        )
+        self.assertGreater(hook_rows, 0)
+
+        # Operator view from a plain shell: no PLUGIN_DATA.
+        out = self._status(extra_env={"BQAA_DRY_RUN": "true"})
+        self.assertEqual(out["plugin_data"]["source"], "discovered")
+        self.assertEqual(out["spool"]["dest_dir"], str(hook_dest))
+        self.assertEqual(out["spool"]["pending_rows"], hook_rows)
 
 
 if __name__ == "__main__":

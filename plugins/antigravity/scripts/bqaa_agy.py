@@ -205,6 +205,10 @@ def _candidate_activity_mtime(path: Path) -> float:
         if _note(dry_root) is not None:
             dest_dirs += [d for d in _scan_files(dry_root) if d.name.startswith("dest-")]
         for dest in dest_dirs:
+            # Check dead-letter/ explicitly so many pending files cannot push it
+            # past the per-directory scan limit.
+            if _note(dest / "dead-letter") is not None:
+                _scan_files(dest / "dead-letter")
             for sub in _scan_files(dest):  # pending envelopes, status file, dead-letter/
                 _scan_files(sub)
     if _note(path / "state") is not None:
@@ -225,6 +229,9 @@ def _discover_plugin_data_dirs(env: Mapping[str, str] | None = None) -> list[Pat
     gemini_dir = home / ".gemini"
     getuid = getattr(os, "geteuid", None)
     euid = int(getuid()) if getuid is not None else None
+    # The search root itself must also be a real directory owned by the user.
+    if _lstat_dir_owned(gemini_dir, euid) is None:
+        return []
     found: list[Path] = []
     try:
         children = sorted(gemini_dir.iterdir(), key=lambda p: p.name)
@@ -280,7 +287,7 @@ def _apply_plugin_data_dir(explicit: str | None, env: Any = None) -> dict[str, A
 
 
 def _ambiguous_plugin_data_error(command: str, candidates: Sequence[str]) -> str:
-    listed = "\n".join(f"  - {c}" for c in candidates)
+    listed = "\n".join(f"  - {_sanitize_terminal_text(c)}" for c in candidates)
     return (
         f"`{command}` found {len(candidates)} host plugin data directories and will not "
         "guess which spool to use:\n"
@@ -992,8 +999,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         payload["plugin_data"]["candidates"] = list(_PLUGIN_DATA_INFO["candidates"])
         warnings.append(
             "Multiple host plugin data directories found; showing the most recently "
-            "active one. flush/drain/import/backfill will refuse to run until you "
-            "pass --plugin-data or set PLUGIN_DATA."
+            "active one. flush, drain, backfill, and import (without --dry-run) will "
+            "refuse to run until you pass --plugin-data or set PLUGIN_DATA."
         )
     plugin_data_display = _sanitize_terminal_text(
         str(payload["plugin_data"]["path"] or "(unset; temp-dir fallback)")
@@ -1580,21 +1587,67 @@ def _cmd_import(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _normalized_dest_paths(raw: str) -> list[Path]:
+    """Absolute lexical form and fully resolved form of a user-supplied path."""
+    lexical = Path(os.path.abspath(_expand_user_path(raw, os.environ)))
+    forms = [lexical]
+    try:
+        resolved = lexical.resolve()
+    except (OSError, RuntimeError):
+        resolved = lexical
+    if resolved != lexical:
+        forms.append(resolved)
+    return forms
+
+
+def _dir_holds_dry_run_envelopes(dest: Path) -> bool:
+    """True if any pending envelope in `dest` is marked `"dry_run": true`."""
+    for path in _spool.list_pending_files(dest)[:_MTIME_SCAN_LIMIT]:
+        try:
+            if bool(_spool.read_envelope(path).get("dry_run")):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def _explicit_dest_is_dry_run(raw_dest: str, cfg: Any) -> bool:
+    """Decides whether an explicit `drain --dest-dir` points at a dry-run spool.
+
+    Compares the normalized and symlink-resolved parent of the destination with
+    `<configured spool root>/dry-run` (so relative, `..`, and symlinked paths are
+    handled and a real spool root that is itself named `dry-run` is not
+    mistaken for one), and also honors the per-envelope `dry_run` marker.
+    """
+    root = _spool._spool_root(cfg)
+    dry_roots = {p / _spool.DRY_RUN_DIRNAME for p in _normalized_dest_paths(str(root))}
+    for form in _normalized_dest_paths(raw_dest):
+        if form.parent in dry_roots:
+            return True
+    return _dir_holds_dry_run_envelopes(_normalized_dest_paths(raw_dest)[-1])
+
+
 def _cmd_drain(args: argparse.Namespace) -> int:
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
     cfg = _resolve_config(workspace, config_path=cfg_path)
-    dest = Path(args.dest_dir).expanduser() if args.dest_dir else _spool.destination_dir(cfg)
+    if args.dest_dir:
+        dest = _normalized_dest_paths(args.dest_dir)[0]
+        skip = bool(getattr(cfg, "dry_run", False)) or _explicit_dest_is_dry_run(args.dest_dir, cfg)
+    else:
+        # Without --dest-dir the target is under dry-run/ only when cfg.dry_run.
+        dest = _spool.destination_dir(cfg)
+        skip = bool(getattr(cfg, "dry_run", False))
     # Same guard as `flush`: dry-run envelopes are inspection copies and must
     # never be uploaded (or removed) by a foreground drain.
-    if bool(getattr(cfg, "dry_run", False)) or dest.parent.name == _spool.DRY_RUN_DIRNAME:
-        stats = _spool.spool_stats(cfg)
+    if skip:
+        pending = _spool.list_pending_files(dest)
         payload = {
             "action": "drain",
             "dry_run": True,
             "dest_dir": str(dest),
             "message": "dry_run is enabled or dest_dir is a dry-run spool; skipped network drain",
-            "spool": stats,
+            "pending_files": len(pending),
         }
         _emit(
             payload,
@@ -1768,7 +1821,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if bool(getattr(args, "json", False)):
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         else:
-            print(f"error: {exc}", file=sys.stderr)
+            safe = "\n".join(_sanitize_terminal_text(line) for line in str(exc).splitlines())
+            print(f"error: {safe}", file=sys.stderr)
         return 1
     finally:
         # Do not leak the resolved PLUGIN_DATA into in-process callers.
@@ -1784,6 +1838,11 @@ def _requires_unambiguous_spool(args: argparse.Namespace) -> bool:
         return False
     # `import --dry-run` parses and redacts only; it never touches the spool.
     if command == "import" and bool(getattr(args, "dry_run", False)):
+        return False
+    # The destination is already explicit, so discovery is not consulted.
+    if command == "drain" and getattr(args, "dest_dir", None):
+        return False
+    if (os.environ.get("BQAA_SPOOL_DIR") or "").strip():
         return False
     return True
 
