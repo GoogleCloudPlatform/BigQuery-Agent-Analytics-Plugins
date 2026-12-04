@@ -406,6 +406,38 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertEqual(self.server.inserted_rows, [])
         self.assertEqual(sorted(p.name for p in dest.glob("*.json")), before)
 
+    def test_drain_dest_dir_finds_dry_run_envelope_after_many_live_ones(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        dest = self.root / "external"
+        dest.mkdir()
+        limit = bqaa_agy._MTIME_SCAN_LIMIT
+        # Live envelopes sort first; the one dry-run envelope sorts last.
+        for i in range(limit + 5):
+            (dest / f"a-{i:05d}.json").write_text(json.dumps({"rows": []}))
+        (dest / "z-dry.json").write_text(json.dumps({"rows": [], "dry_run": True}))
+        self.assertTrue(bqaa_agy._dir_holds_dry_run_envelopes(dest))
+        (dest / "z-dry.json").unlink()
+        self.assertFalse(bqaa_agy._dir_holds_dry_run_envelopes(dest))
+
+    def test_empty_or_whitespace_dest_dir_fails_fast(self) -> None:
+        self.server = LoopbackBQServer()
+        self._enable()
+        for value in ("", "   "):
+            proc = self._cli("drain", "--once", "--dest-dir", value, "--json")
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertIn("--dest-dir must not be empty", json.loads(proc.stdout)["error"])
+        self.assertEqual(self.server.inserted_rows, [])
+
+    def test_dest_dir_surrounding_whitespace_is_ignored(self) -> None:
+        import argparse  # noqa: PLC0415
+
+        import bqaa_agy  # noqa: PLC0415
+
+        args = argparse.Namespace(command="drain", dest_dir="  /tmp/x  ")
+        bqaa_agy._validate_dest_dir(args)
+        self.assertEqual(args.dest_dir, "/tmp/x")
+
     def test_live_spool_root_named_dry_run_still_drains(self) -> None:
         self.server = LoopbackBQServer()
         self._enable()

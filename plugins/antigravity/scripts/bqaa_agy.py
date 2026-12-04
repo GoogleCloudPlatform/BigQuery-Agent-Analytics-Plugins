@@ -1612,8 +1612,13 @@ def _normalized_dest_paths(raw: str) -> list[Path]:
 
 
 def _dir_holds_dry_run_envelopes(dest: Path) -> bool:
-    """True if any pending envelope in `dest` is marked `"dry_run": true`."""
-    for path in _spool.list_pending_files(dest)[:_MTIME_SCAN_LIMIT]:
+    """True if any pending envelope in `dest` is marked `"dry_run": true`.
+
+    Every pending envelope is checked, not just the first _MTIME_SCAN_LIMIT:
+    this guards a drain that is about to read all of them anyway, and a
+    dry-run envelope sorting after many live ones must still stop it.
+    """
+    for path in _spool.list_pending_files(dest):
         try:
             if bool(_spool.read_envelope(path).get("dry_run")):
                 return True
@@ -1824,6 +1829,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     had_plugin_data = "PLUGIN_DATA" in os.environ
     saved_plugin_data = os.environ.get("PLUGIN_DATA")
     try:
+        _validate_dest_dir(args)
         info = _apply_plugin_data_dir(getattr(args, "plugin_data", None))
         if info["source"] == "discovered_ambiguous" and _requires_unambiguous_spool(args, info):
             raise ValueError(_ambiguous_plugin_data_error(args.command, info["candidates"]))
@@ -1841,6 +1847,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             os.environ["PLUGIN_DATA"] = saved_plugin_data or ""
         else:
             os.environ.pop("PLUGIN_DATA", None)
+
+
+def _validate_dest_dir(args: argparse.Namespace) -> None:
+    """Rejects an empty or whitespace-only `drain --dest-dir`, like --plugin-data.
+
+    An empty value would otherwise read as "no destination" and drain the
+    default spool, and whitespace would be taken as a relative path.
+    """
+    raw = getattr(args, "dest_dir", None)
+    if raw is None:
+        return
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError("--dest-dir must not be empty")
+    args.dest_dir = stripped
 
 
 def _spool_root_from_plugin_data(args: argparse.Namespace) -> bool:
