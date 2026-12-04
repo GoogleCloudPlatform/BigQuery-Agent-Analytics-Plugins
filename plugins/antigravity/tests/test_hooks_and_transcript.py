@@ -10997,6 +10997,183 @@ class TestParityAndTranscript(unittest.TestCase):
         [f"{conv_t2}:inv-2"],
     )
 
+    # (c) Unindexed PreToolUse -> PreInvocation(continuation, invocationNum=1)
+    #     emits non-USER_INPUT step 1 -> missed Stop -> SessionStart([USER_INPUT(2, "Second")])
+    #     + PreInvocation(0) MUST split cleanly onto inv-2 without duplicating "Second".
+    env_pc = self._hook_env("unindexed_preinv_cont_emit")
+    tf_pc = self.root / "unindexed_preinv_cont_emit.jsonl"
+    tf_pc.write_text("", encoding="utf-8")
+    conv_pc = "conv-unidx-preinv-cont"
+    all_pc: list[dict[str, object]] = []
+
+    def fire_pc(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_pc,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf_pc),
+              **kw,
+          },
+          env=env_pc,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      all_pc.extend(out)
+      return out
+
+    fire_pc("PreToolUse", toolCall={"name": "run_command", "id": "tc-pc-1"})
+    tf_pc.write_text(
+        json.dumps({"step_index": 1, "type": "RUN_COMMAND", "content": "ok"})
+        + "\n",
+        encoding="utf-8",
+    )
+    fire_pc("PreInvocation", invocationNum=1, lastUserInput="")
+    with tf_pc.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps(
+              {"step_index": 2, "type": "USER_INPUT", "content": "Second"}
+          )
+          + "\n"
+      )
+    fire_pc("SessionStart", lastUserInput="Second")
+    pre_pc = fire_pc("PreInvocation", invocationNum=0, lastUserInput="Second")
+    second_umrs_pc = [
+        r["invocation_id"]
+        for r in all_pc
+        if r["event_type"] == "USER_MESSAGE_RECEIVED"
+        and json.loads(str(r["content"])).get("text_summary") == "Second"
+    ]
+    self.assertEqual(second_umrs_pc, [f"{conv_pc}:inv-2"])
+    self.assertEqual(
+        [r["invocation_id"] for r in pre_pc if r["event_type"] == "INVOCATION_STARTING"],
+        [f"{conv_pc}:inv-2"],
+    )
+
+    # (d) Unindexed PreToolUse -> missed Stop -> SessionStart with prefix
+    #     [PLANNER_RESPONSE(0), RUN_COMMAND(1)] + live [USER_INPUT(2, "Second"),
+    #     RUN_COMMAND(3)] (has_live_tool_step=True): prefix populates
+    #     awaiting_emitted_steps={0, 1}, so Step 3 splits "Second" onto inv-2.
+    env_px = self._hook_env("unindexed_prefix_live_tool")
+    tf_px = self.root / "unindexed_prefix_live_tool.jsonl"
+    tf_px.write_text("", encoding="utf-8")
+    conv_px = "conv-unidx-prefix-live-tool"
+    all_px: list[dict[str, object]] = []
+
+    def fire_px(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_px,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf_px),
+              **kw,
+          },
+          env=env_px,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      all_px.extend(out)
+      return out
+
+    fire_px("PreToolUse", toolCall={"name": "run_command", "id": "tc-px-1"})
+    tf_px.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "content": "",
+                "tool_calls": [{"name": "run_command", "id": "tc-px-1"}],
+            }),
+            json.dumps({"step_index": 1, "type": "RUN_COMMAND", "content": "ok"}),
+            json.dumps(
+                {"step_index": 2, "type": "USER_INPUT", "content": "Second"}
+            ),
+            json.dumps(
+                {"step_index": 3, "type": "RUN_COMMAND", "content": "ok2"}
+            ),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire_px("SessionStart", lastUserInput="Second")
+    pre_px = fire_px("PreInvocation", invocationNum=0, lastUserInput="Second")
+    second_umrs_px = [
+        r["invocation_id"]
+        for r in all_px
+        if r["event_type"] == "USER_MESSAGE_RECEIVED"
+        and json.loads(str(r["content"])).get("text_summary") == "Second"
+    ]
+    self.assertEqual(second_umrs_px, [f"{conv_px}:inv-2"])
+    self.assertEqual(
+        [r["invocation_id"] for r in pre_px if r["event_type"] == "INVOCATION_STARTING"],
+        [f"{conv_px}:inv-2"],
+    )
+
+    # (e) Corrupt ID-less state carrying stale awaiting_emitted_steps=[99]:
+    #     opening a new turn via _ensure_active_turn clears BOTH the state dict
+    #     and the local awaiting_emitted_steps set persisted to disk.
+    env_st = self._hook_env("corrupt_idless_awaiting_steps")
+    conv_st = "conv-corrupt-idless-await"
+    with state.locked_conversation_state(
+        env_st["BQAA_STATE_DIR"], conv_st
+    ) as st_doc:
+      st_doc["trace_id"] = ""
+      st_doc["invocation_id"] = ""
+      st_doc["invocation_span_id"] = ""
+      st_doc["awaiting_emitted_steps"] = [99]
+    hook_entrypoint.handle_hook(
+        "PreToolUse",
+        {
+            "conversationId": conv_st,
+            "workspacePaths": [str(self.ws)],
+            "toolCall": {"name": "run_command", "id": "tc-idless"},
+        },
+        env=env_st,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    persisted_st = json.loads(self._state_file(env_st).read_text(encoding="utf-8"))
+    self.assertEqual(persisted_st["awaiting_emitted_steps"], [])
+
+    # (f) Negative stepIdx on PostToolUse matched_step MUST NOT enter
+    #     awaiting_emitted_steps.
+    env_neg = self._hook_env("posttool_neg_step_idx")
+    tf_neg = self.root / "posttool_neg_step_idx.jsonl"
+    tf_neg.write_text(
+        json.dumps({"step_index": -1, "type": "RUN_COMMAND", "content": "ok"})
+        + "\n",
+        encoding="utf-8",
+    )
+    conv_neg = "conv-posttool-neg-step"
+    hook_entrypoint.handle_hook(
+        "PreToolUse",
+        {
+            "conversationId": conv_neg,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_neg),
+            "toolCall": {"name": "run_command", "id": "tc-neg"},
+        },
+        env=env_neg,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostToolUse",
+        {
+            "conversationId": conv_neg,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_neg),
+            "stepIdx": -1,
+            "toolCall": {"name": "run_command", "id": "tc-neg"},
+            "error": "",
+        },
+        env=env_neg,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    persisted_neg = json.loads(
+        self._state_file(env_neg).read_text(encoding="utf-8")
+    )
+    self.assertEqual(persisted_neg["awaiting_emitted_steps"], [])
+
   def test_cleanup_stale_states_unlinks_probe_lock_on_lstat_permission_error(
       self,
   ) -> None:

@@ -435,6 +435,7 @@ def _ensure_active_turn(
     now_ms: int,
     *,
     awaiting_user_input: bool = False,
+    awaiting_emitted_steps: set[int] | None = None,
 ) -> tuple[str, str, str]:
   trace_id = str(state.get("trace_id") or "")
   inv_id = str(state.get("invocation_id") or "")
@@ -452,6 +453,8 @@ def _ensure_active_turn(
     state["turn_active"] = True
     state["turn_awaiting_user_input"] = awaiting_user_input
     state["awaiting_emitted_steps"] = []
+    if awaiting_emitted_steps is not None:
+      awaiting_emitted_steps.clear()
     state["fallback_seq"] = 0
   return trace_id, inv_id, inv_span
 
@@ -1183,7 +1186,9 @@ def handle_hook(
               track_emitted_calls=has_existing_ids,
           )
           if has_existing_ids and bool(st.get("turn_awaiting_user_input", False)):
-            awaiting_emitted_steps.update(emitted_steps - prev_emitted_before_seg)
+            awaiting_emitted_steps.update(
+                x for x in (emitted_steps - prev_emitted_before_seg) if x >= 0
+            )
           if not has_existing_ids and seg_rows:
             st["invocation_num"] = max(int(st.get("invocation_num") or 0), 1)
             st["max_invocation_num"] = max(
@@ -1194,6 +1199,9 @@ def handle_hook(
           first_u = user_indices[0]
           last_u = user_indices[-1]
           had_prefix_rows = False
+          tracked_tool_steps = _tracked_tool_step_indices(
+              step_tool_meta, st.get("open_tool_spans", {})
+          )
           # 1. Flush trailing steps before the first USER_INPUT under prior turn
           #    IDs (if any) without forcing them onto the newly pre-seeded turn.
           if first_u > 0:
@@ -1212,6 +1220,7 @@ def handle_hook(
                 if has_existing_ids
                 else []
             )
+            prev_emitted_before_prefix = set(emitted_steps)
             prefix_rows = _emit_segment(
                 prefix_steps,
                 inv_id=str(st["invocation_id"]) if has_existing_ids else None,
@@ -1221,6 +1230,17 @@ def handle_hook(
                 planner_call_indices=prefix_call_indices,
                 track_emitted_calls=has_existing_ids,
             )
+            if (
+                has_existing_ids
+                and awaiting_user_input
+                and not transcript_rotated
+                and not tracked_tool_steps
+            ):
+              awaiting_emitted_steps.update(
+                  x
+                  for x in (emitted_steps - prev_emitted_before_prefix)
+                  if x >= 0
+              )
             if not has_existing_ids and prefix_rows:
               st["invocation_num"] = max(int(st.get("invocation_num") or 0), 1)
               st["max_invocation_num"] = max(
@@ -1239,9 +1259,6 @@ def handle_hook(
           # 2. Emit earlier USER_INPUT turns in the backlog batch under their
           #    own deterministic per-turn IDs (or under the matching prior
           #    hook turn's IDs when it is a late flush of a hook-emitted prompt).
-          tracked_tool_steps = _tracked_tool_step_indices(
-              step_tool_meta, st.get("open_tool_spans", {})
-          )
           for seg_start, seg_end in zip(user_indices[:-1], user_indices[1:]):
             seg_steps = new_steps[seg_start:seg_end]
             seg_u_text = transcript_mod.extract_user_request_text(
@@ -1702,6 +1719,7 @@ def handle_hook(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
         )
         if new_steps:
+          prev_emitted_before_pre = set(emitted_steps)
           emitted_pre_rows = transcript_mod.steps_to_rows(
               new_steps,
               cfg,
@@ -1735,6 +1753,10 @@ def handle_hook(
           ):
             st["turn_awaiting_user_input"] = False
             awaiting_emitted_steps.clear()
+          elif bool(st.get("turn_awaiting_user_input", False)):
+            awaiting_emitted_steps.update(
+                x for x in (emitted_steps - prev_emitted_before_pre) if x >= 0
+            )
           rows.extend(emitted_pre_rows)
         st["backlog_post_inv_seen"] = False
         if model_call_num is not None:
@@ -1947,7 +1969,11 @@ def handle_hook(
           trace_id, inv_id, inv_span = c_trace, c_inv, c_parent
         else:
           trace_id, inv_id, inv_span = _ensure_active_turn(
-              st, conversation_id, now_ms, awaiting_user_input=True
+              st,
+              conversation_id,
+              now_ms,
+              awaiting_user_input=True,
+              awaiting_emitted_steps=awaiting_emitted_steps,
           )
         completed_ms = int(completed_entry.get("completed_ms") or 0)
         if has_step_idx:
@@ -1965,7 +1991,11 @@ def handle_hook(
             }
       else:
         trace_id, inv_id, inv_span = _ensure_active_turn(
-            st, conversation_id, now_ms, awaiting_user_input=True
+            st,
+            conversation_id,
+            now_ms,
+            awaiting_user_input=True,
+            awaiting_emitted_steps=awaiting_emitted_steps,
         )
         open_spans = st.setdefault("open_tool_spans", {})
         open_spans[span_key] = {
@@ -2007,7 +2037,11 @@ def handle_hook(
 
     elif event_name == "PostToolUse":
       trace_id, inv_id, inv_span = _ensure_active_turn(
-          st, conversation_id, now_ms, awaiting_user_input=True
+          st,
+          conversation_id,
+          now_ms,
+          awaiting_user_input=True,
+          awaiting_emitted_steps=awaiting_emitted_steps,
       )
       tool_call = payload.get("toolCall")
       tc_map = tool_call if isinstance(tool_call, Mapping) else {}
@@ -2122,7 +2156,9 @@ def handle_hook(
           st["turn_awaiting_user_input"] = False
           awaiting_emitted_steps.clear()
         elif bool(st.get("turn_awaiting_user_input", False)):
-          awaiting_emitted_steps.update(emitted_steps - prev_emitted_before_pt)
+          awaiting_emitted_steps.update(
+              x for x in (emitted_steps - prev_emitted_before_pt) if x >= 0
+          )
         rows.extend(emitted_other_rows)
 
       # If an earlier hook (e.g., a parallel tool's PostToolUse) already tailed
@@ -2225,12 +2261,15 @@ def handle_hook(
         )
         if has_step_idx and matched_step is not None:
           emitted_steps.add(step_idx)
-          if bool(st.get("turn_awaiting_user_input", False)):
+          if bool(st.get("turn_awaiting_user_input", False)) and step_idx >= 0:
             awaiting_emitted_steps.add(step_idx)
 
     elif event_name == "PostInvocation":
       trace_id, inv_id, inv_span = _ensure_active_turn(
-          st, conversation_id, now_ms
+          st,
+          conversation_id,
+          now_ms,
+          awaiting_emitted_steps=awaiting_emitted_steps,
       )
       raw_mc = payload.get("invocationNum")
       model_call_num = (
@@ -2319,7 +2358,9 @@ def handle_hook(
           st["turn_awaiting_user_input"] = False
           awaiting_emitted_steps.clear()
         elif bool(st.get("turn_awaiting_user_input", False)):
-          awaiting_emitted_steps.update(emitted_steps - prev_emitted_before_post)
+          awaiting_emitted_steps.update(
+              x for x in (emitted_steps - prev_emitted_before_post) if x >= 0
+          )
         rows.extend(emitted_rows)
 
       saw_current_in_tail = False
@@ -2439,7 +2480,10 @@ def handle_hook(
 
     elif event_name == "Stop":
       trace_id, inv_id, inv_span = _ensure_active_turn(
-          st, conversation_id, now_ms
+          st,
+          conversation_id,
+          now_ms,
+          awaiting_emitted_steps=awaiting_emitted_steps,
       )
       new_steps = _tail_transcript_into_state(
           st,
