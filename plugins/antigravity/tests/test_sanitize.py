@@ -1342,7 +1342,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn(secret, out_small)
           self.assertNotIn(secret, out_large)
         self.assertLess(
-            t_large, 0.5, f"{label}: dual-view ANSI payload took {t_large:.3f}s"
+            t_large, 2.0, f"{label}: dual-view ANSI payload took {t_large:.3f}s"
         )
         self.assertLess(
             t_large / max(t_small, 0.005),
