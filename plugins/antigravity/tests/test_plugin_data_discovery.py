@@ -61,6 +61,7 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.workspace.mkdir(parents=True)
         (self.root / "tmp").mkdir()
         self.server: LoopbackBQServer | None = None
+        self._layer_hosts: list[Path] | None = None
 
     def tearDown(self) -> None:
         if self.server is not None:
@@ -71,6 +72,8 @@ class PluginDataDiscoveryTest(unittest.TestCase):
 
     def _host_dir(self, app_dir: str) -> Path:
         path = self.home / ".gemini" / app_dir / "plugin_data" / _PLUGIN_NAME
+        if self._layer_hosts is not None:
+            self._layer_hosts.append(path)
         (path / "spool").mkdir(parents=True)
         return path
 
@@ -158,27 +161,44 @@ class PluginDataDiscoveryTest(unittest.TestCase):
 
     @contextlib.contextmanager
     def _isolated_layer(self):
-        """Gives one subtest its own server, config, and host installs.
+        """Gives one subtest its own server, temp HOME/workspace, and host installs.
 
-        Yields a list for the host directories the subtest creates; the
-        server, the global config, and those installs are removed afterwards
-        even if the subtest fails, so a later subtest never sees them (and two
-        installs can't tie on a 1-second mtime across subtests).
+        Each layer runs against a fresh per-layer TemporaryDirectory for HOME
+        and workspace, and registered host paths are tracked before creation,
+        so even a partial setup failure cannot leak state into a subsequent
+        layer, and cleanup errors surface instead of being swallowed.
         """
+        layer_tmp = tempfile.TemporaryDirectory()
+        prev_home = self.home
+        prev_workspace = self.workspace
+        prev_server = self.server
+        prev_layer_hosts = self._layer_hosts
         hosts: list[Path] = []
-        self.server = LoopbackBQServer()
+        layer_server: LoopbackBQServer | None = None
         try:
+            self.home = Path(layer_tmp.name) / "home"
+            self.workspace = self.home / "ws"
+            self.workspace.mkdir(parents=True)
+            self._layer_hosts = hosts
+            layer_server = LoopbackBQServer()
+            self.server = layer_server
             yield hosts
         finally:
-            if self.server is not None:
-                self.server.close()
-                self.server = None
-            config = self._global_config()
-            if config.exists():
-                config.unlink()
-            for host in hosts:
-                # <app>/plugin_data/<plugin>: remove the whole <app> install.
-                shutil.rmtree(host.parents[1], ignore_errors=True)
+            try:
+                if layer_server is not None:
+                    layer_server.close()
+            finally:
+                self.server = prev_server
+                self.home = prev_home
+                self.workspace = prev_workspace
+                self._layer_hosts = prev_layer_hosts
+                try:
+                    for host in hosts:
+                        install_root = host.parents[1]
+                        if install_root.exists():
+                            shutil.rmtree(install_root)
+                finally:
+                    layer_tmp.cleanup()
 
     def _set_spool_dir(self, layer: str, spool_dir: Path) -> None:
         """Sets spool_dir in the global config's defaults or matching project."""
@@ -536,6 +556,7 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 proc = self._cli("import", str(self._transcript()), "--json", extra_env=env)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 out = self._status(extra_env=env)
+                self.assertEqual(Path(out["spool"]["dest_dir"]).parent.resolve(), root.resolve())
                 pending = out["spool"]["pending_rows"]
                 self.assertGreater(pending, 0)
 
@@ -597,9 +618,10 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         # defaults or the matching project config: the spool root doesn't come
         # from discovery, so status and flush agree and flush sends the rows.
         for layer in ("defaults", "project"):
-            with self.subTest(layer=layer), self._isolated_layer() as hosts:
+            with self.subTest(layer=layer), self._isolated_layer():
                 self._enable()
-                hosts += [self._host_dir(f"app-{layer}-a"), self._host_dir(f"app-{layer}-b")]
+                self._host_dir(f"app-{layer}-a")
+                self._host_dir(f"app-{layer}-b")
                 spool_root = self.root / f"configured-{layer}"
                 self._set_spool_dir(layer, spool_root)
 
@@ -622,11 +644,10 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         # The ambiguity error tells people to set spool_dir; pinning it to the
         # very path status shows (the newest install's spool) must work too.
         for layer in ("defaults", "project", "env"):
-            with self.subTest(layer=layer), self._isolated_layer() as hosts:
+            with self.subTest(layer=layer), self._isolated_layer():
                 self._enable()
                 older = self._host_dir(f"app-{layer}-older")
                 newest = self._host_dir(f"app-{layer}-newest")
-                hosts += [older, newest]
                 self._backdate_tree(older, seconds=7200)
                 self.assertEqual(self._status()["plugin_data"]["path"], str(newest))
                 pinned = newest / "spool"
@@ -742,6 +763,65 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertEqual(out["plugin_data"]["source"], "discovered")
         self.assertEqual(out["spool"]["dest_dir"], str(hook_dest))
         self.assertEqual(out["spool"]["pending_rows"], hook_rows)
+
+    # ---------------------------------------------- test harness isolation
+
+    def test_isolated_layer_cleans_up_on_partial_setup_failure(self) -> None:
+        outer_home = self.home
+        outer_workspace = self.workspace
+        orig_mkdir = Path.mkdir
+
+        def _fail_second_host_mkdir(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if "app-second" in path.parts:
+                raise OSError("simulated mkdir failure")
+            return orig_mkdir(path, *args, **kwargs)
+
+        with self.assertRaisesRegex(OSError, "simulated mkdir failure"):
+            with self._isolated_layer():
+                self._enable()
+                first = self._host_dir("app-first")
+                layer_tmp_dir = self.home.parent
+                with mock.patch.object(
+                    Path, "mkdir", autospec=True, side_effect=_fail_second_host_mkdir
+                ):
+                    self._host_dir("app-second")
+
+        self.assertIsNone(self.server)
+        self.assertEqual(self.home, outer_home)
+        self.assertEqual(self.workspace, outer_workspace)
+        self.assertFalse(first.exists())
+        self.assertFalse(layer_tmp_dir.exists())
+        self.assertEqual(self._status()["plugin_data"]["source"], "unset")
+
+        with self._isolated_layer():
+            out = self._status()
+            self.assertEqual(out["plugin_data"]["source"], "unset")
+            self.assertEqual(out["plugin_data"].get("candidates", []), [])
+
+    def test_isolated_layer_surfaces_cleanup_errors(self) -> None:
+        outer_home = self.home
+        outer_workspace = self.workspace
+        orig_rmtree = shutil.rmtree
+        install_root_holder: list[Path] = []
+
+        def _failing_rmtree(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if install_root_holder and Path(path) == install_root_holder[0]:
+                if kwargs.get("ignore_errors") or (args and args[0]):
+                    return None
+                raise OSError("simulated cleanup failure")
+            return orig_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(shutil, "rmtree", side_effect=_failing_rmtree):
+            with self.assertRaisesRegex(OSError, "simulated cleanup failure"):
+                with self._isolated_layer():
+                    host = self._host_dir("app-locked")
+                    install_root_holder.append(host.parents[1])
+                    layer_tmp_dir = self.home.parent
+
+        self.assertIsNone(self.server)
+        self.assertEqual(self.home, outer_home)
+        self.assertEqual(self.workspace, outer_workspace)
+        self.assertFalse(layer_tmp_dir.exists())
 
 
 if __name__ == "__main__":
