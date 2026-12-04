@@ -7924,16 +7924,23 @@ test('interop: writeOut supplied-listing fallback recovers concurrent retired ma
     expect(h.files.get(pPath)).toBe(pText)
   }
 
-  // Arm 4: Pending rewrite (`sourceFnv1a = D2`, one pending spill) + store slot outage
+  // Arm 4: Pending rewrite (with or without explicit `sourceFnv1a`) + store slot outage
   // alongside an older same-size digest-less 0.1.3 retired mark must keep the original
-  // slot outage error and deliver `NEW_GEN2_ROW` once after store recovery — both when a
-  // newer explicit `D1` mismatching done mark is on disk AND when no `D1` done mark is on
-  // disk (late sole digest-less 0.1.3 retirement during store outage).
-  for (const variant of ['explicit-mismatch-plus-older-013', 'sole-late-013'] as const) {
+  // slot outage error and deliver the pending row once after store recovery:
+  //   - explicit-mismatch-plus-older-013: newer explicit `D1` mismatch hides older 0.1.3 mark
+  //   - sole-late-013: unrelated Gen 1 0.1.3 mark (`files: [c1Gen1]`) never hides Gen 2's store checkpoint
+  //   - digestless-v1-pending-outage: `initialEntries` fallback via `canFallbackRetire` rejects digest-less 0.1.3 mark
+  for (const variant of ['explicit-mismatch-plus-older-013', 'sole-late-013', 'digestless-v1-pending-outage'] as const) {
     const h = makeInteropHarness()
-    const tag = variant === 'explicit-mismatch-plus-older-013' ? 'outgen-exp' : 'outgen-sole'
+    const tag =
+      variant === 'explicit-mismatch-plus-older-013'
+        ? 'outgen-exp'
+        : variant === 'sole-late-013'
+          ? 'outgen-sole'
+          : 'outgen-dlv1'
     const pName = `spill-20200101T000000001Z-${tag}-p.jsonl`
     const cName = `retry-20200101T000000002Z-${tag}-c.jsonl`
+    const c1Gen1Name = `retry-20200101T000000000Z-${tag}-g1.jsonl`
     const pPath = `${PART_DIR}/${pName}`
     const pGen1 = packFiles([dlLine('spill', null, 'OLD_GEN1_ROW')])[0]!
     const pGen2 = packFiles([dlLine('spill', null, 'NEW_GEN2_ROW')])[0]!
@@ -7946,28 +7953,19 @@ test('interop: writeOut supplied-listing fallback recovers concurrent retired ma
       reasons: [],
       refusals: [],
       size: pSize,
-      sourceFnv1a: fnv1a(pGen2),
+      ...(variant !== 'digestless-v1-pending-outage' ? { sourceFnv1a: fnv1a(pGen2) } : {}),
       waits: true,
       seq: 2,
       files: [cName],
       written: [false],
     })
-    if (variant === 'explicit-mismatch-plus-older-013') {
-      // Seed the explicit mismatching Gen 1 mark during `lookupV1SkippedInfo` listing
-      // alongside the older Gen 1 digest-less mark so `first` does not short-circuit
-      // before `readJournalSlot` throws, yet `freshDone` at `:7621` sees BOTH marks.
-    }
 
     let readParent = false
     let injectedLate = false
     let outageActive = false
     let outageHits = 0
-    h.setRead(async p => {
-      if (p === pPath) readParent = true
-      return undefined
-    })
-    h.setPostListDir(async dir => {
-      if (dir !== PART_DIR || !readParent || injectedLate) return
+    const injectFallbackMarks = (): void => {
+      if (injectedLate) return
       injectedLate = true
       outageActive = true
       if (variant === 'explicit-mismatch-plus-older-013') {
@@ -8000,20 +7998,47 @@ test('interop: writeOut supplied-listing fallback recovers concurrent retired ma
             size: pSize,
             waits: true,
             seq: variant === 'explicit-mismatch-plus-older-013' ? 1 : 3,
-            files: [cName],
+            files: variant === 'sole-late-013' ? [c1Gen1Name] : [cName],
             written: [true],
             retired: true,
             retiredAt: h.io.now(),
           })}\n`,
         ),
       )
+    }
+    h.setRead(async p => {
+      if (p === pPath) readParent = true
+      return undefined
     })
-    h.setStoreGet(async key => {
-      if (outageActive && (key === `replayed:${TABLE}/${pName}` || key === `replayed:v2:${TABLE}/${pName}`)) {
-        outageHits += 1
-        throw new Error(`store outage (${variant})`)
-      }
-    })
+    if (variant === 'digestless-v1-pending-outage') {
+      // Inject inside `storeGet` during `writeOut`'s `readJournalSlot` (AFTER
+      // `resumeRewrite`'s `lookupV1SkippedInfo` built `initialEntries`), forcing
+      // `readJournal`'s `catch` fallback + `canFallbackRetire` to execute!
+      let seenSlotReadCount = 0
+      h.setStoreGet(async key => {
+        if (key === `replayed:${TABLE}/${pName}` || key === `replayed:v2:${TABLE}/${pName}`) {
+          seenSlotReadCount += 1
+          if (readParent && seenSlotReadCount >= 3) {
+            injectFallbackMarks()
+          }
+          if (outageActive) {
+            outageHits += 1
+            throw new Error(`store outage (${variant})`)
+          }
+        }
+      })
+    } else {
+      h.setPostListDir(async dir => {
+        if (dir !== PART_DIR || !readParent || injectedLate) return
+        injectFallbackMarks()
+      })
+      h.setStoreGet(async key => {
+        if (outageActive && (key === `replayed:${TABLE}/${pName}` || key === `replayed:v2:${TABLE}/${pName}`)) {
+          outageHits += 1
+          throw new Error(`store outage (${variant})`)
+        }
+      })
+    }
 
     const r1 = await h.newCurrent(`cur-${tag}-1`).backfill(['spill'], 'auto')
     expect(injectedLate).toBe(true)
@@ -8022,16 +8047,19 @@ test('interop: writeOut supplied-listing fallback recovers concurrent retired ma
     expect(r1.held ?? '').toContain(`store outage (${variant})`)
     expect(h.files.get(pPath)).toBe(pGen2)
 
-    // Store recovers -> pending generation 2 row is delivered cleanly without loss or duplication.
-    outageActive = false
-    h.setPostListDir(null)
-    h.setRead(null)
-    h.setStoreGet(null)
-    await h.newCurrent(`cur-${tag}-2`).backfill(['spill', 'retry'], 'auto')
-    await h.newCurrent(`cur-${tag}-3`).backfill(['spill', 'retry'], 'auto')
-    expect(h.count('NEW_GEN2_ROW')).toBe(1)
-    expect(h.files.get(pPath)).toBe('')
-    expect(h.liveDataFiles()).toEqual([])
+    // Store recovers -> for variants with a `sourceFnv1a = D2` store checkpoint, pending gen 2 row
+    // is delivered cleanly without loss or duplication.
+    if (variant !== 'digestless-v1-pending-outage') {
+      outageActive = false
+      h.setPostListDir(null)
+      h.setRead(null)
+      h.setStoreGet(null)
+      await h.newCurrent(`cur-${tag}-2`).backfill(['spill', 'retry'], 'auto')
+      await h.newCurrent(`cur-${tag}-3`).backfill(['spill', 'retry'], 'auto')
+      expect(h.count('NEW_GEN2_ROW')).toBe(1)
+      expect(h.files.get(pPath)).toBe('')
+      expect(h.liveDataFiles()).toEqual([])
+    }
   }
 })
 
@@ -9985,8 +10013,8 @@ test('interop: one-sided digest slot merges, supersedesV1 precedence, retired-bi
 
   // Arm 6 (Positive control): When all written leftover parts on disk match the parent rows
   // verbatim (unique deliverable basenames, no `'L'` fates), `writtenPartsAccountForParent`
-  // MUST certify `legacyPartsVerified: true` (allowing `'verified'` cleanup of superseded
-  // non-stash backups) while `'strict-non-legacy'` still preserves any late `v1skip-*` stash.
+  // MUST certify `legacyPartsVerified: true` alongside `legacyResumed: true` and deliver
+  // every row cleanly once.
   {
     const h = makeInteropHarness()
     const tag = 'posctrl'
@@ -10030,6 +10058,304 @@ test('interop: one-sided digest slot merges, supersedesV1 precedence, retired-bi
     await h.newCurrent(`cur-${tag}-2`).backfill(['spill', 'retry'], 'auto')
     expect(h.count('POS_ROW_1')).toBe(1)
     expect(h.count('POS_ROW_2')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+})
+
+test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, same-scan live companions, v1ShadowNeeded mixed strip, and legit 0.1.3 continuation)', async () => {
+  // 1. Same-writer `held` retry + crashed new-writer `v2` recovery on `unverifiedAdopted` child:
+  // when leftover write fails after `v2` store checkpoint lands, neither same-writer retry nor
+  // fresh-writer crash recovery loses unwritten leftovers or duplicates already-landed rows.
+  for (const recovery of ['same-writer-held', 'fresh-writer-crash'] as const) {
+    const h = makeInteropHarness()
+    const tag = `unvrec-${recovery}`
+    const pN = `retry-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `spill-20200101T000000002Z-${tag}-c.jsonl`
+    const pT = packFiles([dlLine('retry', null, `P_OK_${tag}`)])[0]!
+    const cT = packFiles([dlLine('spill', null, `C_ROW1_${tag}`), dlLine('spill', null, `C_ROW2_${tag}`)], pN)[0]!
+    h.files.set(`${PART_DIR}/${pN}`, pT)
+    h.files.set(`${PART_DIR}/${cN}`, cT)
+    h.store.set(`replayed:${TABLE}/${pN}`, { fates: 'L', reasons: [], refusals: [], size: utf8Length(pT), waits: false, seq: 2, files: [], written: [] })
+    h.store.set(`replayed:v2:${TABLE}/${pN}`, { fates: 'W', reasons: [], refusals: [], size: utf8Length(pT), waits: true, seq: 5, files: [cN], written: [true] })
+    h.files.set(
+      `${PART_DIR}/outcome-done-legc-${cN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'LL',
+          reasons: [],
+          refusals: [],
+          size: utf8Length(cT),
+          sourceFnv1a: fnv1a(cT),
+          legacyResumed: true,
+          waits: false,
+          seq: 2,
+          files: [],
+          written: [],
+          retired: true,
+          retiredAt: h.io.now(),
+        })}\n`,
+      ),
+    )
+
+    let failedChildLeftover = false
+    h.setFetch(async tags => {
+      if (tags.includes(`C_ROW2_${tag}`)) return { status: 503, text: 'transient row2 fail' }
+      return null
+    })
+    h.setWrite(async (p, txt) => {
+      if (p.includes(`/${cN}`) || !p.endsWith('.jsonl') || !txt.includes(`C_ROW2_${tag}`)) return
+      failedChildLeftover = true
+      throw new Error('simulated mid-writeOut leftover failure')
+    })
+
+    const w1 = h.newCurrent(`cur-${tag}-1`)
+    await w1.backfill(['spill', 'retry', 'rejected'], 'force')
+    expect(failedChildLeftover).toBe(true)
+    expect(h.count(`C_ROW1_${tag}`)).toBe(1)
+    expect(h.count(`C_ROW2_${tag}`)).toBe(0)
+    expect(h.files.get(`${PART_DIR}/${cN}`)).toBe(cT)
+
+    h.setFetch(null)
+    h.setWrite(null)
+    const w2 = recovery === 'same-writer-held' ? w1 : h.newCurrent(`cur-${tag}-2`)
+    await w2.backfill(['spill', 'retry', 'rejected'], 'auto')
+    await h.newCurrent(`cur-${tag}-3`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    expect(h.count(`P_OK_${tag}`)).toBe(1)
+    expect(h.count(`C_ROW1_${tag}`)).toBe(1)
+    expect(h.count(`C_ROW2_${tag}`)).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+
+  // 2. Concurrent `auto` mutual exclusion / foreign `uncertain: true` mark on `unverifiedAdopted` child:
+  // `markSending` must still inspect `marksDetailed` rather than short-circuiting on `legc1`.
+  {
+    const h = makeInteropHarness()
+    const tag = 'unvmutex'
+    const pN = `retry-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `spill-20200101T000000002Z-${tag}-c.jsonl`
+    const cT = packFiles([dlLine('spill', null, 'MUTEX_CHILD_ROW')], pN)[0]!
+    h.files.set(`${PART_DIR}/${cN}`, cT)
+    h.files.set(
+      `${PART_DIR}/outcome-done-p-${pN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'W',
+          reasons: [],
+          refusals: [],
+          size: 128,
+          waits: true,
+          seq: 5,
+          files: [cN],
+          written: [true],
+          unverifiedAdopted: [cN],
+          retired: true,
+          retiredAt: h.io.now(),
+        })}\n`,
+      ),
+    )
+    h.files.set(
+      `${PART_DIR}/outcome-done-legc-${cN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'L',
+          reasons: [],
+          refusals: [],
+          size: utf8Length(cT),
+          sourceFnv1a: fnv1a(cT),
+          legacyResumed: true,
+          waits: false,
+          seq: 2,
+          files: [],
+          written: [],
+          retired: true,
+          retiredAt: h.io.now(),
+        })}\n`,
+      ),
+    )
+    h.files.set(
+      `${PART_DIR}/outcome-done-peer-${cN}`,
+      sealFile(`${JSON.stringify({ size: utf8Length(cT), sending: true, uncertain: true, by: 'peer' })}\n`),
+    )
+
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    expect(rAuto.skippedFiles).toBe(1)
+    expect(h.count('MUTEX_CHILD_ROW')).toBe(0)
+    expect(h.files.get(`${PART_DIR}/${cN}`)).toBe(cT)
+
+    await h.newCurrent(`cur-${tag}-force`).backfill(['spill', 'retry', 'rejected'], 'force')
+    expect(h.count('MUTEX_CHILD_ROW')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+
+  // 3. Single `'auto'` scan where `P` retires with `unverifiedAdopted` and deletes `store[v2]` in step 1,
+  // and `cName` runs later in the SAME scan -> live `doneMarksAll` detects `unverifiedAdopted`.
+  {
+    const h = makeInteropHarness()
+    const tag = 'unvsamescan'
+    const pN = `spill-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `retry-20200101T000000002Z-${tag}-c.jsonl`
+    const pT = packFiles([dlLine('spill', null, 'SAME_SCAN_P')])[0]!
+    const cT = packFiles([dlLine('retry', null, 'SAME_SCAN_C')], pN)[0]!
+    h.files.set(`${PART_DIR}/${pN}`, pT)
+    h.files.set(`${PART_DIR}/${cN}`, cT)
+    h.store.set(`replayed:v2:${TABLE}/${pN}`, {
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      size: utf8Length(pT),
+      sourceFnv1a: fnv1a(pT),
+      waits: true,
+      seq: 5,
+      files: [cN],
+      written: [true],
+      adopted: [cN],
+      unverifiedAdopted: [cN],
+    })
+    h.files.set(
+      `${PART_DIR}/outcome-done-legc-${cN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'L',
+          reasons: [],
+          refusals: [],
+          size: utf8Length(cT),
+          sourceFnv1a: fnv1a(cT),
+          legacyResumed: true,
+          waits: false,
+          seq: 2,
+          files: [],
+          written: [],
+          retired: true,
+          retiredAt: h.io.now(),
+        })}\n`,
+      ),
+    )
+
+    await h.newCurrent(`cur-${tag}-1`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    expect(h.count('SAME_SCAN_C')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+
+  // 4. `v1ShadowNeeded()` + mixed unverified retired child `[MIX_P, MIX_C_EXTRA]` strips `MIX_P`
+  // into a standalone replacement (`parent: null`) without duplicating `MIX_P`.
+  {
+    const h = makeInteropHarness()
+    const tag = 'v1shadmix'
+    const pM = `retry-20200101T000000001Z-${tag}-p.jsonl`
+    const cM = `spill-20200101T000000002Z-${tag}-c.jsonl`
+    const gOther = `spill-20200101T000000000Z-${tag}-other.jsonl`
+    const pMT = packFiles([dlLine('retry', null, 'SHAD_MIX_P')])[0]!
+    const cMT = packFiles([dlLine('spill', null, 'SHAD_MIX_P', `${pM}#0`), dlLine('spill', null, 'SHAD_MIX_C')], pM)[0]!
+    h.files.set(`${PART_DIR}/${pM}`, pMT)
+    h.files.set(`${PART_DIR}/${cM}`, cMT)
+    h.files.set(`${PART_DIR}/${gOther}`, packFiles([dlLine('spill', null, 'SHAD_OTHER')])[0]!)
+    // Stale v1 record that refuses deletion/clearing so `v1ShadowNeeded()` triggers, naming `gOther`
+    // while `cM` is omitted from `v1` and has an unverified retired mark.
+    const v1Key = `replayed:${TABLE}/${pM}`
+    h.store.set(v1Key, {
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      size: utf8Length(pMT),
+      waits: true,
+      seq: 2,
+      files: [gOther],
+      written: [true],
+    })
+    h.store.set(`replayed:v2:${TABLE}/${pM}`, {
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      size: utf8Length(pMT),
+      waits: true,
+      seq: 5,
+      files: [cM],
+      written: [true],
+    })
+    h.files.set(
+      `${PART_DIR}/outcome-done-legmix-${cM}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'LL',
+          reasons: [],
+          refusals: [],
+          size: utf8Length(cMT),
+          sourceFnv1a: fnv1a(cMT),
+          legacyResumed: true,
+          waits: false,
+          seq: 2,
+          files: [],
+          written: [],
+          retired: true,
+          retiredAt: h.io.now(),
+        })}\n`,
+      ),
+    )
+    h.setStoreDelete(async k => {
+      if (k === v1Key) throw new Error('EACCES v1 store delete')
+    })
+
+    await h.newCurrent(`cur-${tag}-1`).backfill(['spill', 'retry', 'rejected'], 'force')
+    expect(h.count('SHAD_MIX_P')).toBe(1)
+    expect(h.count('SHAD_MIX_C')).toBe(0)
+    expect(h.files.get(`${PART_DIR}/${cM}`)).toBe('')
+
+    h.setStoreDelete(null)
+    await h.newCurrent(`cur-${tag}-2`).backfill(['spill', 'retry', 'rejected'], 'force')
+    expect(h.count('SHAD_MIX_P')).toBe(1)
+    expect(h.count('SHAD_MIX_C')).toBe(1)
+    expect(h.count('SHAD_OTHER')).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+
+  // 5. Legitimate `0.1.3` (`DistWriter`) store-fallback continuation of `0.1.4`'s `v1` checkpoint
+  // (`sourceFnv1a: D, written: [false], seq: 1`) must NOT be overridden by `readLiveJournal`.
+  {
+    const h = makeInteropHarness()
+    const tag = 'distcont013'
+    const pN = `retry-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `spill-20200101T000000002Z-${tag}-c.jsonl`
+    const pT = packFiles([dlLine('retry', null, 'CONT_013_ROW')])[0]!
+    h.files.set(`${PART_DIR}/${pN}`, pT)
+    h.store.set(`replayed:${TABLE}/${pN}`, {
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      size: utf8Length(pT),
+      sourceFnv1a: fnv1a(pT),
+      stampedIds: true,
+      waits: true,
+      seq: 1,
+      files: [cN],
+      written: [false],
+    })
+    // Simulate `0.1.3` finishing `pN` via companion file + digest-less done mark while `v1` store remained stale.
+    h.files.set(
+      `${PART_DIR}/outcome-${pN}`,
+      sealFile(`${JSON.stringify({ fates: 'W', reasons: [], refusals: [], size: utf8Length(pT), waits: true, seq: 2, files: [cN], written: [true] })}\n`),
+    )
+    h.files.set(
+      `${PART_DIR}/outcome-done-dist013-${pN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'W',
+          reasons: [],
+          refusals: [],
+          size: utf8Length(pT),
+          waits: true,
+          seq: 3,
+          files: [cN],
+          written: [true],
+          retired: true,
+          retiredAt: h.io.now(),
+        })}\n`,
+      ),
+    )
+
+    const r = await h.newCurrent(`cur-${tag}-1`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    expect(r.error).toBeNull()
+    expect(h.files.get(`${PART_DIR}/${pN}`)).toBe('')
+    expect(h.count('CONT_013_ROW')).toBe(0)
     expect(h.liveDataFiles()).toEqual([])
   }
 })

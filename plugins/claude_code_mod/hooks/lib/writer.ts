@@ -5704,22 +5704,26 @@ export class Writer {
           continue
         }
         this.deleteHeldPath(path)
-        if (found === 'torn' || found === 'conflict') {
-          // Its record was cut off part-way (with none whole), or conflicting
-          // v1/v2 journals disagree for this source size: nothing of what it
-          // left is guessed by seq; the writer holding an outcome finishes it,
-          // while any other replay holds the file until /bqaa-backfill force.
+        const holdTornOrConflict = async (kind: 'torn' | 'conflict'): Promise<boolean> => {
           if (held === undefined && trigger !== 'force') {
             const msg =
-              found === 'conflict'
+              kind === 'conflict'
                 ? `conflicting replay records exist for ${name}; /bqaa-backfill force replays the file afresh`
                 : `the replay record of ${name} is cut off part-way; /bqaa-backfill force replays the file afresh`
             const foreign = await this.hasActiveForeignMark(source)
             this.noteHeld(report, trigger, msg, path, foreign.mayBeActive, foreign.activeCertain)
             report.skippedFiles += 1
             if (kindOf(name) !== 'rejected') tally.waiting += 1
-            continue
+            return true
           }
+          return false
+        }
+        if (found === 'torn' || found === 'conflict') {
+          // Its record was cut off part-way (with none whole), or conflicting
+          // v1/v2 journals disagree for this source size: nothing of what it
+          // left is guessed by seq; the writer holding an outcome finishes it,
+          // while any other replay holds the file until /bqaa-backfill force.
+          if (await holdTornOrConflict(found)) continue
           found = undefined
         }
         let stagedForParent: string | undefined
@@ -5913,7 +5917,42 @@ export class Writer {
           (typeof j.sourceFnv1a !== 'string' ||
             j.sourceFnv1a === '' ||
             (j.legacyResumed === true && j.legacyPartsVerified !== true))
-        if (
+        const resolveSupersededJournal = async (superseded: Partial<Journal>): Promise<'ready' | 'continue'> => {
+          supersededRetired = superseded
+          forceV2ForUnverifiedRetired = true
+          const reRead = await this.readJournal(source, undefined, undefined, undefined, superseded)
+          if (reRead === 'torn' || reRead === 'conflict') {
+            if (await holdTornOrConflict(reRead)) return 'continue'
+            found = undefined
+            return 'ready'
+          }
+          if (reRead !== undefined && 'pending' in reRead) {
+            const ownUncertain = this.uncertainSources.get(path) === source.size
+            const hasForeignActive = (reRead.activeBy ?? []).some(by => by !== this.mark)
+            const hasCertainActive = (reRead.nonUncertainBy ?? []).some(by => by !== this.mark)
+            if (held === undefined && trigger !== 'force' && (ownUncertain || reRead.pending.some(by => by !== this.mark))) {
+              const msg =
+                !hasCertainActive && (ownUncertain || reRead.uncertain === true)
+                  ? `a replay of ${name} sent rows and has recorded no outcome (no answer before the session ended); /bqaa-backfill force replays the file afresh`
+                  : `a replay of ${name} sent rows and has recorded no outcome; if that session stopped, /bqaa-backfill force replays the file afresh`
+              this.noteHeld(report, trigger, msg, path, hasForeignActive, hasCertainActive)
+              report.skippedFiles += 1
+              if (kindOf(name) !== 'rejected') tally.waiting += 1
+              return 'continue'
+            }
+            found = undefined
+            return 'ready'
+          }
+          found = reRead
+          return 'ready'
+        }
+        if (held !== undefined && held.supersededUnaccounted?.retired === true) {
+          supersededRetired = held.supersededUnaccounted
+          forceV2ForUnverifiedRetired = true
+          if (found !== undefined && !('pending' in found) && Writer.sameUnaccounted(found.journal, supersededRetired)) {
+            if ((await resolveSupersededJournal(supersededRetired)) === 'continue') continue
+          }
+        } else if (
           held === undefined &&
           found !== undefined &&
           !('pending' in found) &&
@@ -5921,38 +5960,64 @@ export class Writer {
           source.size > 0 &&
           source.size <= HOST_FILE_BYTES
         ) {
-          let replayUnverifiedRetired = trigger === 'force'
-          if (!replayUnverifiedRetired) {
-            try {
-              const rawChild = await this.io.readFile(path)
-              if (rawChild !== '' && utf8Length(rawChild) === source.size) {
-                const parsedChild = parseFile(rawChild)
-                const parentName = parsedChild.complete && parsedChild.parent !== null ? baseOf(parsedChild.parent) : null
-                if (parentName !== null && parentName !== name) {
+          let replayUnverifiedRetired = false
+          let deferredToParent = false
+          let waitForHeldParent = false
+          let holdParentLookupError: string | undefined
+          try {
+            const rawChild = await this.io.readFile(path)
+            if (rawChild !== '' && utf8Length(rawChild) === source.size) {
+              const parsedChild = parseFile(rawChild)
+              const parentName = parsedChild.complete && parsedChild.parent !== null ? baseOf(parsedChild.parent) : null
+              if (parentName !== null && parentName !== name) {
+                if (trigger === 'force' && isSourceLive(parentName) && pendingLiveFiles.has(parentName) && !deferredChildren.has(name)) {
+                  deferredToParent = true
+                } else if (trigger === 'force' && heldParents.has(parentName)) {
+                  waitForHeldParent = true
+                } else {
                   const pSource = { ...sourceFor(dir, parentName, -1, c), live: false }
-                  const pDoneAll = await this.doneMarksAll(pSource, companions.get(parentName) ?? [])
                   const hasUnverifiedAdoption = (j: Partial<Journal> | undefined): boolean =>
                     j !== undefined &&
                     Array.isArray(j.unverifiedAdopted) &&
                     j.unverifiedAdopted.some(u => typeof u === 'string' && baseOf(u) === name)
-                  replayUnverifiedRetired = pDoneAll.records.some(hasUnverifiedAdoption)
+                  // Read store slots BEFORE live listDir -> doneMarksAll so concurrent
+                  // retirement writing done mark + deleting store stays linearizable.
+                  const [pv2, pv1] = await Promise.all([
+                    this.readJournalSlotAll(pSource.v2RecordKey, pSource.v2RecordFiles),
+                    this.readJournalSlotAll(pSource.recordKey, pSource.recordFiles),
+                  ])
+                  replayUnverifiedRetired = [pv2.stored, ...pv2.filed, pv1.stored, ...pv1.filed].some(hasUnverifiedAdoption)
                   if (!replayUnverifiedRetired) {
-                    const [pv2, pv1] = await Promise.all([
-                      this.readJournalSlotAll(pSource.v2RecordKey, pSource.v2RecordFiles),
-                      this.readJournalSlotAll(pSource.recordKey, pSource.recordFiles),
-                    ])
-                    replayUnverifiedRetired = [pv2.stored, ...pv2.filed, pv1.stored, ...pv1.filed].some(hasUnverifiedAdoption)
+                    const liveEntries = await this.io.listDir(dir)
+                    const pDoneAll = await this.doneMarksAll(pSource, liveEntries)
+                    replayUnverifiedRetired = pDoneAll.records.some(hasUnverifiedAdoption)
                   }
                 }
               }
-            } catch {
-              replayUnverifiedRetired = false
             }
+          } catch (err) {
+            holdParentLookupError = `cannot inspect parent record for unverified child ${name}: ${messageOf(err)}`
+          }
+          if (deferredToParent) {
+            deferredChildren.add(name)
+            files.push(name)
+            pendingLiveFiles.add(name)
+            continue
+          }
+          if (waitForHeldParent) {
+            parentWaits.push(name)
+            report.skippedFiles += 1
+            if (kindOf(name) !== 'rejected') tally.waiting += 1
+            continue
+          }
+          if (holdParentLookupError !== undefined) {
+            report.held ??= diagnostic(holdParentLookupError)
+            report.skippedFiles += 1
+            if (kindOf(name) !== 'rejected') tally.waiting += 1
+            continue
           }
           if (replayUnverifiedRetired) {
-            supersededRetired = found.journal
-            forceV2ForUnverifiedRetired = true
-            found = undefined
+            if ((await resolveSupersededJournal(found.journal)) === 'continue') continue
           }
         }
         const resumeListed: { entries?: readonly DirEntry[] } = {}
@@ -5977,6 +6042,10 @@ export class Writer {
           (known === 'unaccounted' && trigger === 'force' && found !== undefined && !('pending' in found) ? found.journal : undefined)
         const resumed = known === 'unaccounted' ? undefined : known
         if (resumed !== undefined) {
+          if (supersededRetired !== undefined) {
+            resumed.supersededUnaccounted ??= supersededRetired
+            resumed.useV2 = true
+          }
           const unwrittenUncertain = resumed.files.filter(f => f.uncertain && f.text !== null)
           let done = false
           try {
@@ -7456,6 +7525,7 @@ export class Writer {
     recordKey: string,
     recordFiles: readonly string[],
     v2: boolean,
+    ignoreSuperseded?: Partial<Journal>,
   ): Promise<{ found: Found | undefined; torn: boolean; rawStored?: Partial<Journal> }> {
     // A record of another size (or another verified content digest) is not
     // this file's (`size` -1: any size). When non-strict digest matching is
@@ -7465,9 +7535,11 @@ export class Writer {
     let maxExplicitMismatchSeq = -1
     const digestOf = (journal: Partial<Journal> | undefined): string | undefined =>
       journal !== undefined && typeof journal.sourceFnv1a === 'string' && journal.sourceFnv1a !== '' ? journal.sourceFnv1a : undefined
+    const isIgnored = (journal: Partial<Journal> | undefined): boolean =>
+      ignoreSuperseded !== undefined && journal !== undefined && Writer.sameUnaccounted(journal, ignoreSuperseded)
     const noteExplicitMismatch = (journal: Partial<Journal> | undefined): void => {
-      if (journal === undefined || (source.size >= 0 && journal.size !== source.size)) return
-      if (source.fnv1a !== undefined && !source.strictFnv1a) {
+      if (journal === undefined || isIgnored(journal) || (source.size >= 0 && journal.size !== source.size)) return
+      if (source.fnv1a !== undefined && source.fnv1a !== '' && !source.strictFnv1a) {
         const d = digestOf(journal)
         if (d !== undefined && d !== source.fnv1a) {
           maxExplicitMismatchSeq = Math.max(maxExplicitMismatchSeq, seqOf(journal))
@@ -7475,14 +7547,14 @@ export class Writer {
       }
     }
     const fitsDigest = (journal: Partial<Journal>): boolean => {
-      if (source.fnv1a === undefined) return true
+      if (source.fnv1a === undefined || source.fnv1a === '') return true
       const d = digestOf(journal)
       if (source.strictFnv1a) return d !== undefined && d === source.fnv1a
       if (d !== undefined) return d === source.fnv1a
       return seqOf(journal) > maxExplicitMismatchSeq
     }
     const fitsSizeAndDigest = (journal: Partial<Journal> | undefined): journal is Partial<Journal> =>
-      journal !== undefined && (source.size < 0 || journal.size === source.size) && fitsDigest(journal)
+      journal !== undefined && !isIgnored(journal) && (source.size < 0 || journal.size === source.size) && fitsDigest(journal)
     const rawRead = await this.io.storeGet(recordKey)
     const read = isClearedSlot(rawRead) ? undefined : (rawRead as Partial<Journal>)
     noteExplicitMismatch(read)
@@ -7496,7 +7568,7 @@ export class Writer {
       // file, or before the file is replayed afresh).
       const kept = text === '' && this.io.exists !== undefined && source.live ? 'torn' : journalOf(text)
       if (kept === 'torn') slotTorn = true
-      else if (kept !== undefined && (source.size < 0 || kept.size === source.size)) {
+      else if (kept !== undefined && !isIgnored(kept) && (source.size < 0 || kept.size === source.size)) {
         noteExplicitMismatch(kept)
         fileCandidates.push(kept)
       }
@@ -7678,13 +7750,15 @@ export class Writer {
     slots?: { slotsRead: boolean; v1Stored?: Partial<Journal>; v2Stored?: Partial<Journal> },
     initialEntries?: readonly DirEntry[],
     canFallbackRetire?: (done: Partial<Journal>) => boolean,
+    ignoreSuperseded?: Partial<Journal>,
   ): Promise<Found | Pending | 'torn' | 'conflict' | undefined> {
     // In files of their own, each writer's, which no write of a record goes
     // to: any whole one stands, whatever another writer's late write does to
     // its own. One cut off part-way, with no other whole record, is cut off
     // too: the file's outcome may have been done, and none of it goes but by
     // /bqaa-backfill force.
-    const doneIn = (entries: readonly { name: string; kind?: string; size: number }[]): Promise<{ done: Partial<Journal> | undefined; torn: boolean }> => this.doneMarks(source, entries)
+    const doneIn = (entries: readonly { name: string; kind?: string; size: number }[]): Promise<{ done: Partial<Journal> | undefined; torn: boolean }> =>
+      this.doneMarks(source, entries, ignoreSuperseded)
     let entries = initialEntries ?? (await this.io.listDir(source.dir))
     const first = await doneIn(entries)
     if (first.done !== undefined) return { journal: first.done, filed: true }
@@ -7693,8 +7767,8 @@ export class Writer {
     let v2: { found: Found | undefined; torn: boolean; rawStored?: Partial<Journal> }
     try {
       ;[v1, v2] = await Promise.all([
-        this.readJournalSlot(source, source.recordKey, source.recordFiles, false),
-        this.readJournalSlot(source, source.v2RecordKey, source.v2RecordFiles, true),
+        this.readJournalSlot(source, source.recordKey, source.recordFiles, false, ignoreSuperseded),
+        this.readJournalSlot(source, source.v2RecordKey, source.v2RecordFiles, true, ignoreSuperseded),
       ])
     } catch (err) {
       if (initialEntries !== undefined) {
@@ -7716,7 +7790,14 @@ export class Writer {
       slots.v2Stored = v2.rawStored
     }
     const picked = Writer.pickJournalSlots(v1, v2)
-    if (picked !== undefined) return picked
+    if (
+      picked !== undefined &&
+      (ignoreSuperseded === undefined ||
+        picked === 'conflict' ||
+        !Writer.sameUnaccounted(picked.journal, ignoreSuperseded))
+    ) {
+      return picked
+    }
     // No record whole in the store or beside the file: a writer may have
     // finished the file while those were read, and it writes its done mark
     // before it lets the store's record go, and before it lets its mark
@@ -7798,7 +7879,11 @@ export class Writer {
   // write was cut off before any of the file went (marksOn reads it as this
   // writer's, which a replay goes past). Another writer's, or one beside an
   // emptied file, is cut off as before.
-  private doneMarks(source: Source, entries: readonly { name: string; kind?: string; size: number }[]): Promise<{ done: Partial<Journal> | undefined; torn: boolean }> {
+  private doneMarks(
+    source: Source,
+    entries: readonly { name: string; kind?: string; size: number }[],
+    ignoreSuperseded?: Partial<Journal>,
+  ): Promise<{ done: Partial<Journal> | undefined; torn: boolean }> {
     const marks = entries.filter(entry => (entry.kind === undefined || entry.kind === 'file') && entry.size > 0 && doneMarkerOf(entry.name, source.name) !== null)
     if (marks.length === 0) return Promise.resolve({ done: undefined, torn: false })
     const hasDigest = (j: Partial<Journal>): boolean => typeof j.sourceFnv1a === 'string' && j.sourceFnv1a !== ''
@@ -7808,10 +7893,12 @@ export class Writer {
     // matching so a newer explicit mismatching `sourceFnv1a` mark is never dropped
     // before comparing sequences against an older digest-less 0.1.3 mark.
     return this.doneMarksAll({ ...source, fnv1a: undefined, strictFnv1a: undefined }, marks).then(({ records, torn }) => {
-      const candidates =
+      const matched =
         source.fnv1a !== undefined && source.fnv1a !== ''
           ? Writer.matchingDoneMarks(records, source.fnv1a, source.strictFnv1a === true, 'any')
           : records
+      const candidates =
+        ignoreSuperseded !== undefined ? matched.filter(r => !Writer.sameUnaccounted(r, ignoreSuperseded)) : matched
       let done: Partial<Journal> | undefined
       for (const kept of candidates) {
         if (done === undefined) {
@@ -7930,17 +8017,27 @@ export class Writer {
           const rawCheck = await this.io.readFile(path)
           if (rawCheck !== '' && utf8Length(rawCheck) === source.size) {
             const liveDigest = fnv1a(rawCheck)
-            const [v2Raw, v1Raw] = await Promise.all([this.io.storeGet(source.v2RecordKey), this.io.storeGet(source.recordKey)])
-            const hasMatchingStoreDigest = (raw: unknown, isV2: boolean): boolean => {
-              if (isClearedSlot(raw) || raw === 'torn' || typeof raw !== 'object' || raw === null || Array.isArray(raw)) return false
-              const rec = raw as Partial<Journal>
-              return (
-                rec.size === source.size &&
-                rec.sourceFnv1a === liveDigest &&
-                (isV2 || rec.retired === true || (rec.legacyResumed !== true && writtenOf(rec).some(w => !w)))
-              )
+            const [v2SlotAll, v1SlotAll] = await Promise.all([
+              this.readJournalSlotAll(source.v2RecordKey, source.v2RecordFiles),
+              this.readJournalSlotAll(source.recordKey, source.recordFiles),
+            ])
+            const foundFiles = Array.isArray(found.journal.files) ? found.journal.files : []
+            const hasContradictingDigestRecord = (rec: Partial<Journal> | undefined, isV2: boolean): boolean => {
+              if (rec === undefined || rec.size !== source.size || rec.sourceFnv1a !== liveDigest) return false
+              if (isV2 || rec.retired === true) return true
+              if (rec.legacyResumed !== true && writtenOf(rec).some(w => !w)) {
+                const recFiles = Array.isArray(rec.files) ? rec.files : []
+                const isLegit013Continuation =
+                  seqOf(found.journal) > seqOf(rec) &&
+                  found.journal.fates === rec.fates &&
+                  sameNames(foundFiles, recFiles)
+                return !isLegit013Continuation
+              }
+              return false
             }
-            if (hasMatchingStoreDigest(v2Raw, true) || hasMatchingStoreDigest(v1Raw, false)) {
+            const v2Records = [v2SlotAll.stored, ...v2SlotAll.filed]
+            const v1Records = [v1SlotAll.stored, ...v1SlotAll.filed]
+            if (v2Records.some(r => hasContradictingDigestRecord(r, true)) || v1Records.some(r => hasContradictingDigestRecord(r, false))) {
               const strictFound = await this.readJournal({ ...source, fnv1a: liveDigest, strictFnv1a: true })
               if (strictFound !== undefined && strictFound !== 'torn' && strictFound !== 'conflict' && !('pending' in strictFound)) {
                 return {
@@ -9498,6 +9595,9 @@ export class Writer {
     if (rewrite.fnv1a === undefined && rewrite.sourceFnv1a !== undefined) rewrite.fnv1a = rewrite.sourceFnv1a
     this.rewrites.set(path, rewrite)
     const initialSlots: { slotsRead: boolean; v1Stored?: Partial<Journal>; v2Stored?: Partial<Journal> } = { slotsRead: false }
+    const allowSupersede = rewrite.force === true || rewrite.supersededUnaccounted?.retired === true
+    const ignoreSupersededDone =
+      allowSupersede && rewrite.supersededUnaccounted?.retired === true ? rewrite.supersededUnaccounted : undefined
     const fallbackDoneAccounts = (done: Partial<Journal>): boolean => {
       if (rewrite.sourceFnv1a === undefined) return true
       const d = typeof done.sourceFnv1a === 'string' && done.sourceFnv1a !== '' ? done.sourceFnv1a : undefined
@@ -9507,10 +9607,15 @@ export class Writer {
       return (
         rewrite.legacyResumed === true &&
         rewrite.files.every(f => f.text === null) &&
-        Writer.catchUp(rewrite, { journal: done, filed: true })
+        sameNames(
+          [...rewrite.files.map(f => f.path), ...(rewrite.adoptedFiles ?? [])],
+          Array.isArray(done.files) ? done.files : [],
+        )
       )
     }
-    const found = Writer.recorded(await this.readJournal(rewrite, initialSlots, initialEntries, fallbackDoneAccounts))
+    const found = Writer.recorded(
+      await this.readJournal(rewrite, initialSlots, initialEntries, fallbackDoneAccounts, ignoreSupersededDone),
+    )
     const normalizeSlot = (val: unknown): Partial<Journal> | 'torn' | undefined => {
       if (isClearedSlot(val)) return undefined
       return typeof val === 'object' && val !== null && !Array.isArray(val) ? (val as Partial<Journal>) : 'torn'
@@ -9532,7 +9637,6 @@ export class Writer {
     // Finished already (the file left again, by a late copy, say), here or
     // at any check below: the mark that it was done stands as it is, never
     // written again, and only the file is emptied.
-    const allowSupersede = rewrite.force === true || rewrite.supersededUnaccounted?.retired === true
     const initialSupersededMatch =
       found !== undefined &&
       found !== 'torn' &&
@@ -9836,13 +9940,20 @@ export class Writer {
           const cjFiles = Array.isArray(childFound.journal.files) ? childFound.journal.files : []
           const hasLiveRetiredGrandchild =
             cjFiles.length > 0 &&
-            (currentListing === null ||
-              (currentListing !== undefined && cjFiles.some(f => typeof f === 'string' && (currentListing.get(baseOf(f)) ?? 0) > 0)))
-          if (
-            !forceStandalone &&
-            !hasLiveRetiredGrandchild &&
-            (retiredRemainingEntries.length < parsedRetired.lines.length || retiredRemainingUnreadable.length < parsedRetired.unreadable.length)
-          ) {
+            (currentListing === undefined ||
+              currentListing === null ||
+              cjFiles.some(f => typeof f === 'string' && (currentListing.get(baseOf(f)) ?? 0) > 0))
+          const hasCoveredRow =
+            retiredRemainingEntries.length < parsedRetired.lines.length ||
+            retiredRemainingUnreadable.length < parsedRetired.unreadable.length
+          if (hasLiveRetiredGrandchild && (hasCoveredRow || forceStandalone)) {
+            return {
+              action: 'defer',
+              ref: { name: base, size: actualSize, fnv1a: actualDigest },
+              reason: `${base} has live children; deferring reconciliation`,
+            }
+          }
+          if (!hasLiveRetiredGrandchild && (hasCoveredRow || forceStandalone)) {
             return {
               action: 'replace',
               ref: {
@@ -11561,7 +11672,9 @@ export class Writer {
     // says. That outcome goes on, at the next replay, and no more of this one.
     const stillOurs = async (): Promise<boolean> => {
       const latestSlots: { slotsRead: boolean; v1Stored?: Partial<Journal>; v2Stored?: Partial<Journal> } = { slotsRead: false }
-      let found = Writer.recorded(await this.readJournal(rewrite, latestSlots))
+      let found = Writer.recorded(
+        await this.readJournal(rewrite, latestSlots, undefined, undefined, ignoreSupersededDone),
+      )
       if (latestSlots.slotsRead) {
         cachedStore.set(rewrite.recordKey, normalizeSlot(latestSlots.v1Stored))
         cachedStore.set(rewrite.v2RecordKey, normalizeSlot(latestSlots.v2Stored))
@@ -11573,8 +11686,8 @@ export class Writer {
       // 0.1.3 and 0.1.4).
       if (found === 'conflict' && rewrite.useV2 && !clearedOppositeSlot && stuckV1Captured) {
         const [v1Slot, v2Slot] = await Promise.all([
-          this.readJournalSlot(v1ProbeSource, rewrite.recordKey, rewrite.recordFiles, false),
-          this.readJournalSlot(rewrite, rewrite.v2RecordKey, rewrite.v2RecordFiles, true),
+          this.readJournalSlot(v1ProbeSource, rewrite.recordKey, rewrite.recordFiles, false, ignoreSupersededDone),
+          this.readJournalSlot(rewrite, rewrite.v2RecordKey, rewrite.v2RecordFiles, true, ignoreSupersededDone),
         ])
         const latestV1 = v1Slot.found?.journal ?? (v1Slot.torn ? 'torn' : undefined)
         if (sameJournalSnapshot(latestV1, stuckV1Journal) && v2Slot.found !== undefined && Writer.catchUp(rewrite, v2Slot.found)) {
@@ -11768,22 +11881,25 @@ export class Writer {
           }
           if (info.state === 'ok' && info.complete && info.parent === rewrite.name) {
             let childAlreadyRetired = false
-            try {
-              const adoptedSource = sourceFor(rewrite.dir, adoptedName, sz, c)
-              const cd = await this.doneMarksAll(adoptedSource, adoptCompanions.get(adoptedName) ?? [])
-              if (!cd.torn && cd.records.length > 0) {
-                const hasExplicitDigest = cd.records.some(r => typeof r.sourceFnv1a === 'string' && r.sourceFnv1a !== '')
-                if (!hasExplicitDigest) {
+            if (rewrite.unverifiedAdoptedFiles?.includes(adoptedName) !== true) {
+              try {
+                const rawAdopted = await this.io.readFile(joinPath(rewrite.dir, adoptedName))
+                if (rawAdopted === '') {
                   childAlreadyRetired = true
                 } else {
-                  const rawAdopted = await this.io.readFile(joinPath(rewrite.dir, adoptedName))
-                  if (rawAdopted === '' || Writer.matchesDoneMarks(cd.records, fnv1a(rawAdopted))) {
+                  const adoptedSource = sourceFor(rewrite.dir, adoptedName, sz, c)
+                  const cd = await this.doneMarksAll(adoptedSource, adoptCompanions.get(adoptedName) ?? [])
+                  if (
+                    !cd.torn &&
+                    cd.records.length > 0 &&
+                    Writer.matchesDoneMarks(cd.records, fnv1a(rawAdopted), 'verified')
+                  ) {
                     childAlreadyRetired = true
                   }
                 }
+              } catch {
+                childAlreadyRetired = false
               }
-            } catch {
-              childAlreadyRetired = false
             }
             if (!childAlreadyRetired && !getPendingRefs().some(r => r.name === adoptedName) && !getReconciledRefs().some(r => r.name === adoptedName)) {
               toStandalone.push({ name: adoptedName, size: sz, fnv1a: '' })
@@ -13090,7 +13206,8 @@ export class Writer {
       // file) is taken for no writer. With a record cut off part-way, which
       // comes with no marks, they are read now, and the done marks once more
       // after them.
-      const read = await this.readJournal(source)
+      const ignoreSupersededDone = supersededUnaccounted?.retired === true ? supersededUnaccounted : undefined
+      const read = await this.readJournal(source, undefined, undefined, undefined, ignoreSupersededDone)
       let found = Writer.recorded(read)
       if (
         (trigger === 'force' || supersededUnaccounted?.retired === true) &&
@@ -13112,7 +13229,7 @@ export class Writer {
         othersActive = detailed.activeBy.filter(by => by !== this.mark)
         othersCertain = detailed.nonUncertainBy.filter(by => by !== this.mark)
         otherUncertain ||= detailed.uncertain
-        const last = await this.doneMarks(source, await this.io.listDir(source.dir))
+        const last = await this.doneMarks(source, await this.io.listDir(source.dir), ignoreSupersededDone)
         if (last.done !== undefined) found = { journal: last.done, filed: true }
       } else if (read !== undefined && 'pending' in read) {
         const ignoreStaged =
