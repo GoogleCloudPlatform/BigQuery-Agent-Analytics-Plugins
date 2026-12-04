@@ -1622,7 +1622,10 @@ def _dir_holds_dry_run_envelopes(dest: Path) -> bool:
         try:
             if bool(_spool.read_envelope(path).get("dry_run")):
                 return True
-        except (OSError, ValueError):
+        except Exception:  # noqa: BLE001
+            # An unreadable or malformed envelope (including JSON nested deep
+            # enough to raise RecursionError) is skipped here, as the drainer
+            # quarantines it, rather than crashing the command.
             continue
     return False
 
