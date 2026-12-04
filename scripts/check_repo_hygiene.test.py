@@ -712,6 +712,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 close = pattern.find("]", j)
                 if close == -1:
                     return True
+                inner = pattern[idx + 1 : close]
+                if "[" in inner or "[:" in inner:
+                    return True
                 idx = close + 1
             else:
                 idx += 1
@@ -727,6 +730,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
             ch = glob[idx]
             if ch == "*":
                 is_double = idx + 1 < length and glob[idx + 1] == "*"
+                if is_double and idx + 2 < length and glob[idx + 2] == "/":
+                    out.append("(?:.*/)?")
+                    idx += 3
+                    continue
                 if is_double or glob == "*":
                     out.append(".*")
                     idx += 2 if is_double else 1
@@ -835,6 +842,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         """Evaluate a Renovate regex pattern list against *target*."""
         if not isinstance(patterns, list) or not patterns:
             return default_on_unknown
+        matched = False
         saw_unknown = False
         for pat in patterns:
             if not isinstance(pat, str) or pat.startswith("!"):
@@ -845,14 +853,14 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 if regex is None:
                     saw_unknown = True
                 elif regex.search(target) is not None:
-                    return True
+                    matched = True
             else:
                 try:
                     if re.search(pat, target) is not None:
-                        return True
+                        matched = True
                 except re.error:
                     saw_unknown = True
-        return default_on_unknown if saw_unknown else False
+        return default_on_unknown if saw_unknown else matched
 
     @classmethod
     def _rule_matches_github_actions(
@@ -1079,6 +1087,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 *self._UPDATE_TYPE_BLOCKS,
                 *self._VULNERABILITY_ALERT_BLOCKS,
                 "force",
+                "github-actions",
             ):
                 if nested_key in block:
                     self.fail(
@@ -1120,6 +1129,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
             *self._UPDATE_TYPE_BLOCKS,
             *self._VULNERABILITY_ALERT_BLOCKS,
             "force",
+            "github-actions",
         ):
             if nested_key in force_block:
                 self.fail(
@@ -1155,6 +1165,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 *self._UPDATE_TYPE_BLOCKS,
                 *self._VULNERABILITY_ALERT_BLOCKS,
                 "force",
+                "github-actions",
             ):
                 if nested_key in block:
                     self.fail(
@@ -1810,6 +1821,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "minimumReleaseAge": "0 days",
             },
             {
+                "matchManagers": ["**/github-actions"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
                 "matchManagers": ["github-actions"],
                 "force": {"minimumReleaseAge": "0 days"},
             },
@@ -1830,6 +1845,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
             {"enabled": True},
             {"enabled": False},
             {"extends": [":enableRenovate"]},
+            {"github-actions": {"minimumReleaseAge": "0 days"}},
+            {"github-actions": {"enabled": True}},
         ):
             with self.subTest(top_force=force_block):
                 mutated = copy.deepcopy(data)
@@ -1947,6 +1964,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
             {"excludePackageNames": ["!(ubuntu)"], "enabled": True},
             {"excludePackageNames": ["*-versions"], "matchPackageNames": ["actions/python-versions"], "enabled": True},
             {"excludePackageNames": ["*[!x]*"], "matchPackageNames": ["actions/python-versions"], "enabled": True},
+            {"matchManagers": ["github-actions"], "excludePackagePatterns": [".*", "!ubuntu"], "enabled": True},
+            {"matchPackageNames": ["**/ubuntu"], "enabled": True},
+            {"matchManagers": ["github-actions"], "matchPackageNames": ["[[:alpha:]]*"], "enabled": True},
             {"matchManagers": ["github-actions"], "matchPackageNames": [], "enabled": True},
             {"matchManagers": ["github-actions"], "matchPackagePatterns": ["!npm"], "enabled": True},
             {"matchManagers": ["github-actions"], "matchPackagePatterns": [], "enabled": True},
@@ -1964,8 +1984,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._assert_github_actions_soak_and_order(mutated)
 
-            # Empty/null matchers on enabled:false and mixed !negation+positive
-            # suppression rules must not suppress or re-disable pins.
+        # Empty/null matchers on enabled:false and mixed !negation+positive
+        # suppression rules must not suppress or re-disable pins.
         for bad_suppression_rule in (
             {
                 "matchManagers": ["!github-actions", "github-actions"],
@@ -2004,6 +2024,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
             {"matchPackageNames": [], "enabled": False},
             {"matchManagers": [], "enabled": False},
             {"matchPackageNames": None, "enabled": False},
+            {"matchManagers": ["github-actions"], "matchPackagePatterns": [".*", "!ubuntu"], "enabled": False},
         ):
             with self.subTest(trailing_disable=trailing_disable):
                 mutated = copy.deepcopy(data)
@@ -2063,6 +2084,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 {"enabled": True},
                 {"extends": [":enableRenovate"]},
                 {"packageRules": [{"matchPackageNames": ["ubuntu"], "enabled": True}]},
+                {"github-actions": {"minimumReleaseAge": "0 days"}},
             ):
                 with self.subTest(update_type=block_name, bad_block=bad_block):
                     mutated = copy.deepcopy(data)
@@ -2098,6 +2120,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 {"major": {"extends": [":enableRenovate"]}},
                 {"major": {"minimumReleaseAge": "0 days"}},
                 {"vulnerabilityAlerts": {"minimumReleaseAge": "0 days"}},
+                {"github-actions": {"minimumReleaseAge": "0 days"}},
                 None,
                 ["invalid"],
             ):
@@ -2259,9 +2282,11 @@ class TestWorkflowRunners(unittest.TestCase):
                 if nxt == "U" and idx + 9 < length:
                     hex_part = raw[idx + 2 : idx + 10]
                     if all(c in "0123456789abcdefABCDEF" for c in hex_part):
-                        out.append(chr(int(hex_part, 16)))
-                        idx += 10
-                        continue
+                        code = int(hex_part, 16)
+                        if code <= 0x10FFFF:
+                            out.append(chr(code))
+                            idx += 10
+                            continue
                 if nxt in cls._YAML_SIMPLE_ESCAPES:
                     out.append(cls._YAML_SIMPLE_ESCAPES[nxt])
                     idx += 2
@@ -2337,6 +2362,7 @@ class TestWorkflowRunners(unittest.TestCase):
             idx = 0
             length = len(line)
             at_node_start = True
+            node_indent = indent
 
             while idx < length:
                 ch = line[idx]
@@ -2412,13 +2438,19 @@ class TestWorkflowRunners(unittest.TestCase):
                                 line[idx + 1 :]
                             )
                             if is_block:
-                                block_parent_indent = indent
+                                parent_col = node_indent if ch == ":" else indent
+                                block_parent_indent = parent_col
                                 block_indent = (
-                                    indent + explicit_indent
+                                    parent_col + explicit_indent
                                     if explicit_indent is not None
                                     else None
                                 )
                                 break
+                        if ch in ("-", "?") and flow_depth == 0:
+                            scan_col = idx + 1
+                            while scan_col < length and line[scan_col] in (" ", "\t"):
+                                scan_col += 1
+                            node_indent = scan_col
                         at_node_start = True
                     else:
                         at_node_start = False
@@ -2510,6 +2542,10 @@ class TestWorkflowRunners(unittest.TestCase):
             self._strip_yaml_comment("name: Build '90s app  # migrated from ubuntu-22.04"),
             "name: Build '90s app  ",
         )
+        self.assertEqual(
+            self._decode_yaml_double_quoted_escapes("\\U00110000"),
+            "\\U00110000",
+        )
         with tempfile.TemporaryDirectory(prefix="wf_runner_ok_") as tmp:
             wf_dir = Path(tmp)
             (wf_dir / "ci.yml").write_text(
@@ -2551,6 +2587,9 @@ class TestWorkflowRunners(unittest.TestCase):
                 "        run: |2\n"
                 "            echo deeper first line\n"
                 "          uses: fake/block-scalar@v1\n"
+                "      - name: |2\n"
+                "          echo hi\n"
+                "        uses: actions/cache@ccc\n"
                 "      - {uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1}\n"
                 '      - {"uses":"actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"}\n'
                 "      - steps: [{uses: actions/upload-artifact@aaa}, {uses: actions/download-artifact@bbb}]\n"
@@ -2562,6 +2601,7 @@ class TestWorkflowRunners(unittest.TestCase):
             self.assertEqual(
                 self._collect_workflow_pinned_actions(wf_dir),
                 {
+                    "actions/cache",
                     "actions/checkout",
                     "actions/setup-python",
                     "actions/upload-artifact",
