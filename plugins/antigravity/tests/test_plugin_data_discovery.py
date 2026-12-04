@@ -30,7 +30,6 @@ import contextlib
 import io
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 import time
@@ -61,7 +60,6 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.workspace.mkdir(parents=True)
         (self.root / "tmp").mkdir()
         self.server: LoopbackBQServer | None = None
-        self._layer_hosts: list[Path] | None = None
 
     def tearDown(self) -> None:
         if self.server is not None:
@@ -72,8 +70,6 @@ class PluginDataDiscoveryTest(unittest.TestCase):
 
     def _host_dir(self, app_dir: str) -> Path:
         path = self.home / ".gemini" / app_dir / "plugin_data" / _PLUGIN_NAME
-        if self._layer_hosts is not None:
-            self._layer_hosts.append(path)
         (path / "spool").mkdir(parents=True)
         return path
 
@@ -164,41 +160,43 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         """Gives one subtest its own server, temp HOME/workspace, and host installs.
 
         Each layer runs against a fresh per-layer TemporaryDirectory for HOME
-        and workspace, and registered host paths are tracked before creation,
-        so even a partial setup failure cannot leak state into a subsequent
-        layer, and cleanup errors surface instead of being swallowed.
+        and workspace, so even a partial setup failure cannot leak state into a
+        subsequent layer. Teardown steps run independently, cleanup errors
+        surface when the body succeeds, and a body exception is never masked by
+        a secondary teardown error.
         """
         layer_tmp = tempfile.TemporaryDirectory()
         prev_home = self.home
         prev_workspace = self.workspace
         prev_server = self.server
-        prev_layer_hosts = self._layer_hosts
-        hosts: list[Path] = []
         layer_server: LoopbackBQServer | None = None
+        body_exc: BaseException | None = None
         try:
             self.home = Path(layer_tmp.name) / "home"
             self.workspace = self.home / "ws"
             self.workspace.mkdir(parents=True)
-            self._layer_hosts = hosts
             layer_server = LoopbackBQServer()
             self.server = layer_server
-            yield hosts
+            yield
+        except BaseException as exc:
+            body_exc = exc
+            raise
         finally:
-            try:
-                if layer_server is not None:
-                    layer_server.close()
-            finally:
-                self.server = prev_server
-                self.home = prev_home
-                self.workspace = prev_workspace
-                self._layer_hosts = prev_layer_hosts
+            cleanup_errors: list[BaseException] = []
+            if layer_server is not None:
                 try:
-                    for host in hosts:
-                        install_root = host.parents[1]
-                        if install_root.exists():
-                            shutil.rmtree(install_root)
-                finally:
-                    layer_tmp.cleanup()
+                    layer_server.close()
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+            self.server = prev_server
+            self.home = prev_home
+            self.workspace = prev_workspace
+            try:
+                layer_tmp.cleanup()
+            except BaseException as exc:
+                cleanup_errors.append(exc)
+            if body_exc is None and cleanup_errors:
+                raise cleanup_errors[0]
 
     def _set_spool_dir(self, layer: str, spool_dir: Path) -> None:
         """Sets spool_dir in the global config's defaults or matching project."""
@@ -770,58 +768,157 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         outer_home = self.home
         outer_workspace = self.workspace
         orig_mkdir = Path.mkdir
+        orig_close = LoopbackBQServer.close
+        closed_servers: list[LoopbackBQServer] = []
+
+        def _spy_close(srv: LoopbackBQServer) -> None:
+            closed_servers.append(srv)
+            orig_close(srv)
 
         def _fail_second_host_mkdir(path: Path, *args: Any, **kwargs: Any) -> Any:
             if "app-second" in path.parts:
+                orig_mkdir(path.parent, parents=True, exist_ok=True)
                 raise OSError("simulated mkdir failure")
             return orig_mkdir(path, *args, **kwargs)
 
-        with self.assertRaisesRegex(OSError, "simulated mkdir failure"):
+        with mock.patch.object(
+            LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
+        ):
+            with self.assertRaisesRegex(OSError, "simulated mkdir failure"):
+                with self._isolated_layer():
+                    self._enable()
+                    first = self._host_dir("app-first")
+                    second_install_root = self.home / ".gemini" / "app-second"
+                    layer_tmp_dir = self.home.parent
+                    first_server = self.server
+                    with mock.patch.object(
+                        Path, "mkdir", autospec=True, side_effect=_fail_second_host_mkdir
+                    ):
+                        self._host_dir("app-second")
+
+            self.assertEqual(closed_servers, [first_server])
+            self.assertIsNone(self.server)
+            self.assertEqual(self.home, outer_home)
+            self.assertEqual(self.workspace, outer_workspace)
+            self.assertFalse(first.exists())
+            self.assertFalse(second_install_root.exists())
+            self.assertFalse(layer_tmp_dir.exists())
+            self.assertEqual(self._status()["plugin_data"]["source"], "unset")
+
             with self._isolated_layer():
-                self._enable()
-                first = self._host_dir("app-first")
-                layer_tmp_dir = self.home.parent
-                with mock.patch.object(
-                    Path, "mkdir", autospec=True, side_effect=_fail_second_host_mkdir
-                ):
-                    self._host_dir("app-second")
+                second_server = self.server
+                out = self._status()
+                self.assertEqual(out["plugin_data"]["source"], "unset")
+                self.assertEqual(out["plugin_data"].get("candidates", []), [])
 
-        self.assertIsNone(self.server)
-        self.assertEqual(self.home, outer_home)
-        self.assertEqual(self.workspace, outer_workspace)
-        self.assertFalse(first.exists())
-        self.assertFalse(layer_tmp_dir.exists())
-        self.assertEqual(self._status()["plugin_data"]["source"], "unset")
-
-        with self._isolated_layer():
-            out = self._status()
-            self.assertEqual(out["plugin_data"]["source"], "unset")
-            self.assertEqual(out["plugin_data"].get("candidates", []), [])
+            self.assertEqual(closed_servers, [first_server, second_server])
 
     def test_isolated_layer_surfaces_cleanup_errors(self) -> None:
         outer_home = self.home
         outer_workspace = self.workspace
-        orig_rmtree = shutil.rmtree
-        install_root_holder: list[Path] = []
+        orig_cleanup = tempfile.TemporaryDirectory.cleanup
+        orig_close = LoopbackBQServer.close
+        closed_servers: list[LoopbackBQServer] = []
+        target_tmp_holder: list[Path] = []
 
-        def _failing_rmtree(path: Any, *args: Any, **kwargs: Any) -> Any:
-            if install_root_holder and Path(path) == install_root_holder[0]:
-                if kwargs.get("ignore_errors") or (args and args[0]):
-                    return None
+        captured_tds: list[Any] = []
+
+        def _spy_close(srv: LoopbackBQServer) -> None:
+            closed_servers.append(srv)
+            orig_close(srv)
+
+        def _failing_cleanup(td: Any) -> None:
+            if target_tmp_holder and Path(td.name) == target_tmp_holder[0]:
+                captured_tds.append(td)
                 raise OSError("simulated cleanup failure")
-            return orig_rmtree(path, *args, **kwargs)
+            orig_cleanup(td)
 
-        with mock.patch.object(shutil, "rmtree", side_effect=_failing_rmtree):
-            with self.assertRaisesRegex(OSError, "simulated cleanup failure"):
+        try:
+            with mock.patch.object(
+                LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
+            ):
+                with mock.patch.object(
+                    tempfile.TemporaryDirectory,
+                    "cleanup",
+                    autospec=True,
+                    side_effect=_failing_cleanup,
+                ):
+                    with self.assertRaisesRegex(OSError, "simulated cleanup failure"):
+                        with self._isolated_layer():
+                            self._host_dir("app-locked")
+                            target_tmp_holder.append(self.home.parent)
+                            layer_server = self.server
+
+            self.assertEqual(closed_servers, [layer_server])
+            self.assertIsNone(self.server)
+            self.assertEqual(self.home, outer_home)
+            self.assertEqual(self.workspace, outer_workspace)
+        finally:
+            for td in captured_tds:
+                orig_cleanup(td)
+
+        # A failing server.close() must still restore state and clean up layer_tmp.
+        def _failing_close(srv: LoopbackBQServer) -> None:
+            orig_close(srv)
+            raise RuntimeError("simulated server close failure")
+
+        with mock.patch.object(
+            LoopbackBQServer, "close", autospec=True, side_effect=_failing_close
+        ):
+            with self.assertRaisesRegex(RuntimeError, "simulated server close failure"):
                 with self._isolated_layer():
-                    host = self._host_dir("app-locked")
-                    install_root_holder.append(host.parents[1])
-                    layer_tmp_dir = self.home.parent
+                    self._host_dir("app-close-fail")
+                    close_fail_tmp_dir = self.home.parent
 
         self.assertIsNone(self.server)
         self.assertEqual(self.home, outer_home)
         self.assertEqual(self.workspace, outer_workspace)
-        self.assertFalse(layer_tmp_dir.exists())
+        self.assertFalse(close_fail_tmp_dir.exists())
+
+    def test_isolated_layer_preserves_body_exception_when_cleanup_also_fails(self) -> None:
+        outer_home = self.home
+        outer_workspace = self.workspace
+        orig_cleanup = tempfile.TemporaryDirectory.cleanup
+        orig_close = LoopbackBQServer.close
+        closed_servers: list[LoopbackBQServer] = []
+        target_tmp_holder: list[Path] = []
+
+        captured_tds: list[Any] = []
+
+        def _spy_close(srv: LoopbackBQServer) -> None:
+            closed_servers.append(srv)
+            orig_close(srv)
+
+        def _failing_cleanup(td: Any) -> None:
+            if target_tmp_holder and Path(td.name) == target_tmp_holder[0]:
+                captured_tds.append(td)
+                raise OSError("secondary cleanup failure")
+            orig_cleanup(td)
+
+        try:
+            with mock.patch.object(
+                LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
+            ):
+                with mock.patch.object(
+                    tempfile.TemporaryDirectory,
+                    "cleanup",
+                    autospec=True,
+                    side_effect=_failing_cleanup,
+                ):
+                    with self.assertRaisesRegex(AssertionError, "primary test failure"):
+                        with self._isolated_layer():
+                            self._host_dir("app-body-fail")
+                            target_tmp_holder.append(self.home.parent)
+                            layer_server = self.server
+                            raise AssertionError("primary test failure")
+
+            self.assertEqual(closed_servers, [layer_server])
+            self.assertIsNone(self.server)
+            self.assertEqual(self.home, outer_home)
+            self.assertEqual(self.workspace, outer_workspace)
+        finally:
+            for td in captured_tds:
+                orig_cleanup(td)
 
 
 if __name__ == "__main__":
