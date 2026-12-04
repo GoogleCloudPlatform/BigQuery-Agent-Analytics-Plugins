@@ -23,11 +23,47 @@ configurable pricing view in [`sql/model_pricing.sql`](../../sql/model_pricing.s
 2. **BigQuery CLI (`bq`) or BigQuery Studio** with permissions to create views
    and tables in `{PROJECT}.{RAW_DATASET}` and `{PROJECT}.{DATASET}`
    (`roles/bigquery.dataEditor` and `roles/bigquery.jobUser`). For Recipe C
-   (`DATASET != RAW_DATASET`), authorizing the 4 rollup views on
-   `{PROJECT}.{RAW_DATASET}` additionally requires `bigquery.datasets.update` on
-   `{PROJECT}.{RAW_DATASET}` (for example via dataset Owner /
-   `roles/bigquery.dataOwner` or `roles/bigquery.admin` on `{RAW_DATASET}`, or
-   having the `{RAW_DATASET}` dataset owner run the Authorized Views step).
+   (`DATASET != RAW_DATASET`), `CREATE [OR REPLACE] VIEW` **always** validates
+   `bigquery.tables.getData` on referenced views
+   (`{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`) at creation time—even
+   *before* Authorized View registration—so `roles/bigquery.dataEditor` on
+   `{DATASET}` alone is not enough to create or replace the 4 rollup views:
+   - **Delegated `{DATASET}` deployer (`roles/bigquery.dataEditor` on `{DATASET}`
+     + `roles/bigquery.jobUser`, zero `{RAW_DATASET}` access):** Cannot create or
+     replace `v_antigravity_events_dedup` or the 4 rollup views (before or after
+     authorization). **Once** the `{RAW_DATASET}` owner has deployed
+     `v_antigravity_events_dedup` and created + authorized the 4 rollup views on
+     `{RAW_DATASET}`, this delegated deployer *can* create and update
+     `antigravity_model_pricing` and `v_antigravity_daily_estimated_cost` in
+     `{DATASET}` (reading the already-authorized
+     `v_antigravity_daily_usage_by_model`).
+   - **Pre- vs. post-authorization rollup view permissions:** Even a deployer
+     who also holds `roles/bigquery.dataViewer` (`bigquery.tables.getData`) on
+     `{RAW_DATASET}` (enough to `CREATE` the 4 rollup views *before*
+     authorization) still cannot run `CREATE OR REPLACE VIEW` on any of the 4
+     authorized rollup views *after* authorization—even when zero new views are
+     added or re-authorized—without `bigquery.datasets.update` on
+     `{PROJECT}.{RAW_DATASET}`.
+   - **Who runs view upgrades:**
+     - **Full §2 deploy / upgrading both `v_antigravity_events_dedup` and the 4
+       authorized rollup views:** Must be run by the `{RAW_DATASET}` owner—or
+       owner-scoped Terraform/CI automation holding `roles/bigquery.dataOwner`
+       (or `roles/bigquery.dataEditor` + minimal custom
+       `{bigquery.datasets.update}`, since `roles/bigquery.dataEditor` already
+       includes `datasets.get`, `tables.getData`, `tables.create`, and
+       `tables.update`) on `{RAW_DATASET}` **plus** `roles/bigquery.dataEditor`
+       on `{DATASET}` (datasets with fine-grained ACLs or Dataplex management
+       additionally require `bigquery.datasets.setIamPolicy` on `{RAW_DATASET}`,
+       which `roles/bigquery.dataOwner` covers; prefer these roles over broad
+       `roles/bigquery.admin`).
+     - **Authorized View registration or replacing only the 4 authorized rollup
+       views** (when `v_antigravity_events_dedup` is unchanged):
+       `roles/bigquery.dataViewer` + minimal custom `{bigquery.datasets.get,
+       bigquery.datasets.update}` on `{RAW_DATASET}` plus
+       `roles/bigquery.dataEditor` on `{DATASET}` is sufficient. Do not instruct
+       a delegated `{DATASET}` deployer lacking `{RAW_DATASET}` permissions to
+       run `CREATE OR REPLACE VIEW` on the 4 authorized rollup views on their
+       own.
 3. **Looker Studio viewer access**: Dashboard builders and viewers need
    `roles/bigquery.jobUser` on the querying project and
    `roles/bigquery.dataViewer` on the reporting dataset `{DATASET}` (see §2
@@ -112,13 +148,33 @@ PY
 done
 ```
 
-For Recipe C (`DATASET != RAW_DATASET`), authorize the 4 rollup views in
-`${DATASET}` to read `${RAW_DATASET}` via BigQuery Authorized Views before
-granting viewers `roles/bigquery.dataViewer` on `${DATASET}` (requires
-`bigquery.datasets.update` on `${RAW_DATASET}`, e.g. dataset Owner /
-`roles/bigquery.dataOwner` or `roles/bigquery.admin`, or coordination with the
-`${RAW_DATASET}` owner; see [`examples/README.md`](../../examples/README.md)
-Recipe C).
+For Recipe C (`DATASET != RAW_DATASET`), `CREATE [OR REPLACE] VIEW` **always**
+validates `bigquery.tables.getData` on `${RAW_DATASET}.v_antigravity_events_dedup`
+at creation time—even *before* Authorized View registration. A delegated
+`${DATASET}` deployer holding only `roles/bigquery.dataEditor` on `${DATASET}` +
+`roles/bigquery.jobUser` (zero `${RAW_DATASET}` access) cannot create or replace
+`v_antigravity_events_dedup` or the 4 rollup views, but **once** the
+`${RAW_DATASET}` owner deploys `v_antigravity_events_dedup` and creates +
+authorizes the 4 rollup views on `${RAW_DATASET}` (required before granting
+viewers `roles/bigquery.dataViewer` on `${DATASET}`), that delegated deployer
+*can* create and update `antigravity_model_pricing` and
+`v_antigravity_daily_estimated_cost` in `${DATASET}`. Even with
+`roles/bigquery.dataViewer` on `${RAW_DATASET}` (enough to `CREATE` the 4
+rollup views before authorization), `CREATE OR REPLACE VIEW` on any of the 4
+authorized rollup views after authorization checks `bigquery.datasets.update`
+and `bigquery.tables.getData` on `${RAW_DATASET}`. Therefore, re-running the
+full deploy script / upgrading **both `v_antigravity_events_dedup` and the 4
+authorized rollup views** must be run by the `${RAW_DATASET}` owner (or
+automation holding `roles/bigquery.dataOwner`, or `roles/bigquery.dataEditor` +
+minimal custom `{bigquery.datasets.update}`, on `${RAW_DATASET}` plus
+`roles/bigquery.dataEditor` on `${DATASET}`; datasets with fine-grained ACLs or
+Dataplex management also require `bigquery.datasets.setIamPolicy`, which
+`roles/bigquery.dataOwner` covers, preferred over `roles/bigquery.admin`), while
+`roles/bigquery.dataViewer` + `{bigquery.datasets.get, bigquery.datasets.update}`
+on `${RAW_DATASET}` (+ `roles/bigquery.dataEditor` on `${DATASET}`) suffices
+only when registering Authorized Views or replacing only the 4 authorized rollup
+views with `v_antigravity_events_dedup` unchanged (see
+[`examples/README.md`](../../examples/README.md) Recipe C).
 
 ### Verify Model Pricing Coverage Before Sharing
 

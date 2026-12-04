@@ -47,10 +47,12 @@ When `access_token_command` is omitted from `~/.gemini/config/bqaa.json`
 drainer resolves Google Cloud bearer tokens in the following order:
 
 1. **`BQAA_ACCESS_TOKEN`** environment variable (if set).
-2. **`access_token_command`** (argv array in `~/.gemini/config/bqaa.json` or
-   `BQAA_ACCESS_TOKEN_COMMAND`, never executed through a shell) when explicitly
-   configured; defaults to `[]` (unset) in `config.py`. Setting an explicit
-   command replaces steps 3 and 4.
+2. **`access_token_command`** (`access_token_command` is an explicit argv array in
+   `~/.gemini/config/bqaa.json`, whereas the `BQAA_ACCESS_TOKEN_COMMAND`
+   environment variable is a shell-style command string parsed via `shlex.split`
+   — still never executed through a shell) when explicitly configured; defaults
+   to `[]` (unset) in `config.py`. Setting an explicit command replaces steps 3
+   and 4.
 3. **Built-in authorized-user ADC OAuth refresh**: refreshes `authorized_user`
    credentials directly in-process from `GOOGLE_APPLICATION_CREDENTIALS` or
    `~/.config/gcloud/application_default_credentials.json` (on Windows:
@@ -245,6 +247,38 @@ without exposing raw prompt/response payloads in `agent_events`:
      `agent_analytics_reporting`, where `v_antigravity_daily_estimated_cost`
      reads `v_antigravity_daily_usage_by_model` and `antigravity_model_pricing`
      within `agent_analytics_reporting`.
+   - **Upgrades & least-privilege IAM**: In BigQuery, `CREATE [OR REPLACE] VIEW`
+     **always** validates `bigquery.tables.getData` on
+     `agent_analytics_raw.v_antigravity_events_dedup` at creation time—even
+     *before* Authorized View registration. A delegated
+     `agent_analytics_reporting` deployer holding only
+     `roles/bigquery.dataEditor` on `agent_analytics_reporting` +
+     `roles/bigquery.jobUser` (zero `agent_analytics_raw` access) cannot create
+     or replace `v_antigravity_events_dedup` or the 4 rollup views, but
+     **once** the `agent_analytics_raw` owner deploys
+     `v_antigravity_events_dedup` and creates + authorizes the 4 rollup views on
+     `agent_analytics_raw`, that delegated deployer *can* create and update
+     `antigravity_model_pricing` and `v_antigravity_daily_estimated_cost` in
+     `agent_analytics_reporting`. Even with `roles/bigquery.dataViewer` on
+     `agent_analytics_raw` (enough to `CREATE` the 4 rollup views before
+     authorization), `CREATE OR REPLACE VIEW` on any of the 4 authorized rollup
+     views after authorization checks `bigquery.datasets.update` and
+     `bigquery.tables.getData` on `agent_analytics_raw`. Re-running the full
+     deploy / upgrading **both `v_antigravity_events_dedup` and the 4 authorized
+     rollup views** must be run by the `agent_analytics_raw` owner (or
+     automation holding `roles/bigquery.dataOwner`, or
+     `roles/bigquery.dataEditor` + minimal custom `{bigquery.datasets.update}`,
+     on `agent_analytics_raw` plus `roles/bigquery.dataEditor` on
+     `agent_analytics_reporting`; datasets with fine-grained ACLs or Dataplex
+     management also require `bigquery.datasets.setIamPolicy`, which
+     `roles/bigquery.dataOwner` covers, preferred over `roles/bigquery.admin`),
+     while `roles/bigquery.dataViewer` + `{bigquery.datasets.get,
+     bigquery.datasets.update}` on `agent_analytics_raw` (+
+     `roles/bigquery.dataEditor` on `agent_analytics_reporting`) suffices only
+     when registering Authorized Views or replacing only the 4 authorized rollup
+     views with `v_antigravity_events_dedup` unchanged (see
+     [`dashboards/looker_studio/README.md`](../dashboards/looker_studio/README.md)
+     Prerequisite #2 and §2).
 3. Grant dashboard viewers:
    - `roles/bigquery.jobUser` on the querying project, and
    - `roles/bigquery.dataViewer` on `agent_analytics_reporting` only.

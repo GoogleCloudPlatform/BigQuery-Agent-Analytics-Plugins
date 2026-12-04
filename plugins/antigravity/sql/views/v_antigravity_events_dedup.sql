@@ -23,7 +23,7 @@
 -- Deduplication order:
 --   1. Deduplicate retried or re-imported rows by `event_id` (earliest
 --      timestamp, deterministically tie-breaking same-timestamp re-imports in
---      favor of populated model, richer usage_metadata tokens, latency,
+--      favor of richer usage_metadata tokens, populated model, latency,
 --      attributes length, and content).
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
@@ -32,16 +32,21 @@
 --   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` rows
 --      (`attributes.source = 'hook'`, `attributes.step_type IS NULL`, and no
 --      `usage_metadata`), pair them causally (`h.timestamp >= t.timestamp`) and
---      1-to-1 via mutual ordinal rank (`h_cand_rn = t_cand_rn`) within
+--      1-to-1 via mutual ordinal rank (`h_cand_rn = t_cand_rn`, preferring
+--      smallest `time_diff_us` ahead of execution/model affinity) within
 --      `(session_id, invocation_id)` against an authoritative transcript
---      `LLM_RESPONSE` or `LLM_ERROR` row whose model, execution_id, and either
---      a matching per-call correlation ID (`call_index`/`step_index`) or
---      non-metadata-only, non-placeholder text fingerprint match. Without a
---      per-call correlation ID, metadata-only rows (and omitted/redacted
---      placeholder strings) are kept rather than collapsed on equal byte
---      counts alone, so distinct replies of identical byte length stay visible.
+--      `LLM_RESPONSE` or `LLM_ERROR` row ONLY when both share an explicit
+--      per-call correlation ID (`call_index`/`_call_index` or
+--      `step_index`/`_step_index`) and compatible model and execution_id.
+--      Without a shared per-call correlation ID, ambiguous hook fallback rows
+--      are kept rather than collapsed on equal reply text or byte counts so
+--      continuation calls with identical replies stay visible.
 --      Unsuppressed hook-only fallback rows are flagged with
---      `is_hook_fallback = TRUE`.
+--      `is_hook_fallback = TRUE`. Current `v0.1.0` hook writers do not yet
+--      stamp `call_index`/`step_index` on `PostInvocation` fallback rows, so
+--      model-less fallbacks are filtered from `v_antigravity_daily_usage_by_model`
+--      via `is_hook_fallback` today while model-bearing late-flush pairs
+--      collapse once writer-side `call_index` is present.
 --
 -- Legacy token normalization:
 --   Current writer rows populate `usage_metadata.uncached_input_token_count`
@@ -84,11 +89,11 @@ WITH event_id_deduped_cte AS (
          PARTITION BY event_id
          ORDER BY
            timestamp ASC,
-           IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC,
            IF(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') IS NOT NULL, 0, 1) ASC,
-           IF(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NOT NULL, 0, 1) ASC,
            SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.total_token_count') AS INT64) DESC NULLS LAST,
            SAFE_CAST(JSON_VALUE(attributes, '$.usage_metadata.candidates_token_count') AS INT64) DESC NULLS LAST,
+           IF(JSON_VALUE(attributes, '$.usage_metadata.uncached_input_token_count') IS NOT NULL, 0, 1) ASC,
+           IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC,
            IF(latency_ms IS NOT NULL, 0, 1) ASC,
            LENGTH(COALESCE(TO_JSON_STRING(attributes), '')) DESC,
            COALESCE(TO_JSON_STRING(attributes), '') DESC,
@@ -153,6 +158,7 @@ indexed_events_cte AS (
     error_message,
     is_truncated,
     ROW_NUMBER() OVER (
+      PARTITION BY session_id, invocation_id
       ORDER BY
         timestamp ASC,
         IF(SAFE_CAST(JSON_VALUE(attributes, '$.step_index') AS INT64) IS NOT NULL, 0, 1) ASC,
@@ -185,45 +191,38 @@ indexed_events_cte AS (
     NULLIF(JSON_VALUE(attributes, '$.model'), '') AS _model,
     NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') AS _execution_id,
     COALESCE(
-      LOWER(COALESCE(JSON_VALUE(attributes, '$.privacy_mode'), '')) = 'metadata_only'
-      OR LOWER(COALESCE(JSON_VALUE(attributes, '$._metadata_only'), '')) = 'true',
-      FALSE
-    ) AS _is_metadata_only,
-    COALESCE(
       NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
       NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
     ) AS _call_index,
     COALESCE(
       NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
       NULLIF(JSON_VALUE(attributes, '$._step_index'), '')
-    ) AS _step_index,
-    JSON_VALUE(content, '$.content') AS _content_text,
-    SAFE_CAST(JSON_VALUE(content, '$.content_bytes') AS INT64) AS _content_bytes,
-    JSON_VALUE(content, '$.thinking') AS _thinking_text,
-    SAFE_CAST(JSON_VALUE(content, '$.thinking_bytes') AS INT64) AS _thinking_bytes
+    ) AS _step_index
   FROM tool_deduped_cte
 ),
 hook_fallback_ranked_edges_cte AS (
   SELECT
+    h.session_id,
+    h.invocation_id,
     h._row_seq AS hook_row_seq,
     t._row_seq AS transcript_row_seq,
     IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) AS exec_rank,
     IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) AS model_rank,
     COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) AS time_diff_us,
     ROW_NUMBER() OVER (
-      PARTITION BY h._row_seq
+      PARTITION BY h.session_id, h.invocation_id, h._row_seq
       ORDER BY
+        COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) ASC,
         IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) ASC,
         IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) ASC,
-        COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) ASC,
         t._row_seq ASC
     ) AS h_cand_rn,
     ROW_NUMBER() OVER (
-      PARTITION BY t._row_seq
+      PARTITION BY t.session_id, t.invocation_id, t._row_seq
       ORDER BY
+        COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) ASC,
         IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) ASC,
         IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) ASC,
-        COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) ASC,
         h._row_seq ASC
     ) AS t_cand_rn
   FROM indexed_events_cte AS h
@@ -244,73 +243,14 @@ hook_fallback_ranked_edges_cte AS (
     AND (h._call_index IS NULL OR t._call_index IS NULL OR h._call_index = t._call_index)
     AND (h._step_index IS NULL OR t._step_index IS NULL OR h._step_index = t._step_index)
     AND (
-      (
-        (
-          (h._call_index IS NOT NULL AND t._call_index IS NOT NULL AND h._call_index = t._call_index)
-          OR (h._step_index IS NOT NULL AND t._step_index IS NOT NULL AND h._step_index = t._step_index)
-        )
-        AND (
-          h._content_bytes IS NULL
-          OR t._content_bytes IS NULL
-          OR h._content_bytes = t._content_bytes
-        )
-        AND (
-          h._thinking_bytes IS NULL
-          OR t._thinking_bytes IS NULL
-          OR h._thinking_bytes = t._thinking_bytes
-        )
-      )
-      OR (
-        NOT h._is_metadata_only
-        AND NOT t._is_metadata_only
-        AND (
-          (
-            h._content_text IS NOT NULL
-            AND t._content_text IS NOT NULL
-            AND h._content_text != ''
-            AND h._content_text = t._content_text
-            AND NOT h._content_text LIKE '[content omitted (%'
-            AND NOT h._content_text LIKE '%[REDACTED%'
-            AND NOT h._content_text LIKE '%...[TRUNCATED]'
-            AND (
-              h._content_bytes IS NULL
-              OR t._content_bytes IS NULL
-              OR h._content_bytes = t._content_bytes
-            )
-          )
-          OR (
-            COALESCE(h._content_text, '') = ''
-            AND COALESCE(t._content_text, '') = ''
-            AND COALESCE(h._content_bytes, 0) = 0
-            AND COALESCE(t._content_bytes, 0) = 0
-            AND h._thinking_text IS NOT NULL
-            AND t._thinking_text IS NOT NULL
-            AND h._thinking_text != ''
-            AND h._thinking_text = t._thinking_text
-            AND NOT h._thinking_text LIKE '[content omitted (%'
-            AND NOT h._thinking_text LIKE '%[REDACTED%'
-            AND NOT h._thinking_text LIKE '%...[TRUNCATED]'
-          )
-        )
-        AND (
-          h._thinking_text IS NULL
-          OR t._thinking_text IS NULL
-          OR (
-            h._thinking_text = t._thinking_text
-            AND NOT h._thinking_text LIKE '[content omitted (%'
-            AND NOT h._thinking_text LIKE '%[REDACTED%'
-            AND NOT h._thinking_text LIKE '%...[TRUNCATED]'
-          )
-        )
-        AND (
-          h._thinking_bytes IS NULL
-          OR (t._thinking_bytes IS NOT NULL AND h._thinking_bytes = t._thinking_bytes)
-        )
-      )
+      (h._call_index IS NOT NULL AND t._call_index IS NOT NULL AND h._call_index = t._call_index)
+      OR (h._step_index IS NOT NULL AND t._step_index IS NOT NULL AND h._step_index = t._step_index)
     )
 ),
 hook_fallback_pair_candidates_cte AS (
   SELECT
+    session_id,
+    invocation_id,
     hook_row_seq,
     transcript_row_seq,
     exec_rank,
@@ -321,26 +261,28 @@ hook_fallback_pair_candidates_cte AS (
   FROM hook_fallback_ranked_edges_cte
   WHERE h_cand_rn = t_cand_rn
   QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY hook_row_seq
+    PARTITION BY session_id, invocation_id, hook_row_seq
     ORDER BY
       h_cand_rn ASC,
+      time_diff_us ASC,
       exec_rank ASC,
       model_rank ASC,
-      time_diff_us ASC,
       transcript_row_seq ASC
   ) = 1
 ),
 matched_hook_fallbacks_cte AS (
   SELECT
+    session_id,
+    invocation_id,
     hook_row_seq
   FROM hook_fallback_pair_candidates_cte
   QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY transcript_row_seq
+    PARTITION BY session_id, invocation_id, transcript_row_seq
     ORDER BY
       t_cand_rn ASC,
+      time_diff_us ASC,
       exec_rank ASC,
       model_rank ASC,
-      time_diff_us ASC,
       hook_row_seq ASC
   ) = 1
 ),
@@ -366,7 +308,9 @@ canonical_events_cte AS (
     e._is_hook_fallback
   FROM indexed_events_cte AS e
   LEFT JOIN matched_hook_fallbacks_cte AS m
-    ON e._row_seq = m.hook_row_seq
+    ON e.session_id = m.session_id
+    AND e.invocation_id = m.invocation_id
+    AND e._row_seq = m.hook_row_seq
   WHERE m.hook_row_seq IS NULL
 ),
 parsed_usage_cte AS (

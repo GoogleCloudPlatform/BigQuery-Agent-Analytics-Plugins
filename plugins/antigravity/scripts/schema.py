@@ -28,6 +28,7 @@ import hashlib
 import importlib
 import json
 import math
+import re
 from typing import Any, Mapping
 import uuid
 
@@ -174,20 +175,47 @@ MAX_FIELD_CHARS = 32_768
 _ERROR_MESSAGE_MAX_CHARS = 4096
 
 
+_ISO_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})"
+    r"(?:\.(\d+))?"
+    r"(Z|z|[+-]\d{2}:?\d{2})?$"
+)
+
+
+def parse_iso_timestamp(value: str) -> datetime | None:
+  """Parses ISO-8601 / RFC3339 timestamps with arbitrary fractional digits on Py3.9+."""
+  raw = value.strip()
+  if not raw:
+    return None
+  m = _ISO_TS_RE.match(raw)
+  if m is not None:
+    date_part, time_part, frac_part, tz_part = m.groups()
+    frac_norm = f".{(frac_part + '000000')[:6]}" if frac_part else ""
+    tz_raw = tz_part or ""
+    if tz_raw.upper() == "Z":
+      tz_norm = "+00:00"
+    elif len(tz_raw) == 5 and tz_raw[0] in ("+", "-"):
+      tz_norm = f"{tz_raw[:3]}:{tz_raw[3:]}"
+    else:
+      tz_norm = tz_raw
+    normalized = f"{date_part}T{time_part}{frac_norm}{tz_norm}"
+  else:
+    normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+  try:
+    dt = datetime.fromisoformat(normalized)
+  except ValueError:
+    return None
+  if dt.tzinfo is None:
+    return dt.replace(tzinfo=timezone.utc)
+  return dt.astimezone(timezone.utc)
+
+
 def iso_timestamp(value: datetime | str | None = None) -> str:
   """Formats a UTC RFC3339 timestamp with microsecond precision and Z suffix."""
   if isinstance(value, str) and value.strip():
-    raw = value.strip()
-    try:
-      normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-      dt = datetime.fromisoformat(normalized)
-      if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-      else:
-        dt = dt.astimezone(timezone.utc)
-      return dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
-    except ValueError:
-      pass
+    parsed = parse_iso_timestamp(value)
+    if parsed is not None:
+      return parsed.isoformat(timespec="microseconds").replace("+00:00", "Z")
   dt = value if isinstance(value, datetime) else datetime.now(timezone.utc)
   if dt.tzinfo is None:
     dt = dt.replace(tzinfo=timezone.utc)
