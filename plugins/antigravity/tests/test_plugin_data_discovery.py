@@ -474,6 +474,8 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 out = self._status()
                 self.assertEqual(out["plugin_data"]["source"], "discovered_ambiguous")
                 self.assertTrue(out["spool"]["dest_dir"].startswith(str(spool_root)))
+                self.assertTrue(any("commands use that spool" in w for w in out["warnings"]))
+                self.assertFalse(any("will refuse" in w for w in out["warnings"]))
                 pending = out["spool"]["pending_rows"]
                 self.assertGreater(pending, 0)
 

@@ -292,7 +292,8 @@ def _ambiguous_plugin_data_error(command: str, candidates: Sequence[str]) -> str
         f"`{command}` found {len(candidates)} host plugin data directories and will not "
         "guess which spool to use:\n"
         f"{listed}\n"
-        "Pass --plugin-data <dir> or set PLUGIN_DATA to choose one."
+        "Pass --plugin-data <dir> or set PLUGIN_DATA to choose one, or set "
+        "spool_dir in config (or BQAA_SPOOL_DIR) to use a fixed spool."
     )
 
 
@@ -997,11 +998,20 @@ def _cmd_status(args: argparse.Namespace) -> int:
     }
     if len(_PLUGIN_DATA_INFO.get("candidates") or []) > 1:
         payload["plugin_data"]["candidates"] = list(_PLUGIN_DATA_INFO["candidates"])
-        warnings.append(
-            "Multiple host plugin data directories found; showing the most recently "
-            "active one. flush, drain, backfill, and import (without --dry-run) will "
-            "refuse to run until you pass --plugin-data or set PLUGIN_DATA."
-        )
+        discovered_spool = Path(os.path.abspath(
+            str(Path(str(_PLUGIN_DATA_INFO.get("path") or "")) / "spool")))
+        if Path(os.path.abspath(str(cfg.spool_dir))) == discovered_spool:
+            warnings.append(
+                "Multiple host plugin data directories found; showing the most recently "
+                "active one. flush, drain, backfill, and import (without --dry-run) will "
+                "refuse to run until you pass --plugin-data, set PLUGIN_DATA, or set "
+                "spool_dir in config (or BQAA_SPOOL_DIR)."
+            )
+        else:
+            warnings.append(
+                "Multiple host plugin data directories found, but the spool is set by "
+                "spool_dir in config or BQAA_SPOOL_DIR, so commands use that spool."
+            )
     plugin_data_display = _sanitize_terminal_text(
         str(payload["plugin_data"]["path"] or "(unset; temp-dir fallback)")
     )
