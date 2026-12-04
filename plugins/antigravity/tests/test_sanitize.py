@@ -1333,6 +1333,54 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             6_000,
             ["a=1"],
         ),
+        "cli_pwd_nul": (
+            lambda n: "--pwd\x00" * n,
+            4_000,
+            16_000,
+            [],
+        ),
+        "cli_token_ansi": (
+            lambda n: "--token\x1b[0m" * n,
+            4_000,
+            16_000,
+            [],
+        ),
+        "cli_api_key_ansi_values": (
+            lambda n: ("--api-key\x1b[31m" + ("x" * 20)) * n,
+            1_000,
+            4_000,
+            ["x" * 20],
+        ),
+        "ghp_tokens_20k": (
+            lambda n: ("ghp_" + ("A" * 36) + " ") * n,
+            5_000,
+            20_000,
+            ["AAAA" * 4],
+        ),
+        "aiza_truncated_prefix_20k": (
+            lambda n: ("AIza1234\x1b[0m" * n) + ("B" * 35),
+            5_000,
+            20_000,
+            ["BBBB" * 4],
+        ),
+        "cli_quoted_values": (
+            lambda n: ('--api-key "' + ("x" * 20) + '" ') * n,
+            1_000,
+            4_000,
+            ["x" * 20],
+        ),
+        "env_quoted_values": (
+            lambda n: ('token="' + ("x" * 20) + '" ') * n,
+            1_000,
+            4_000,
+            ["x" * 20],
+        ),
+        "cli_nul_quote_prefix": (
+            lambda n: '--api-key\x00"a ' * n,
+            1_000,
+            4_000,
+            [],
+        ),
     }
     for label, (builder, n_small, n_large, forbidden) in payloads.items():
       with self.subTest(payload=label):
@@ -1682,6 +1730,191 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         # Dual-view ANSI path must match the plain fast path verbatim.
         colored_out = sanitize.redact_text(f"\x1b[32m{raw}\x1b[0m")
         self.assertEqual(colored_out, f"\x1b[32m{expected}\x1b[0m")
+
+  def test_boundary_shadowing_quotes_and_multi_redacted_cookie_attributes(
+      self,
+  ) -> None:
+    aiza = "AIza" + "B" * 35
+    akia = "AKIA" + "0" * 16
+    probes = [
+        (
+            "aiza_truncated_prefix_does_not_shadow_interior_token",
+            f"AIza1234\x1b[0mAIza\x1b[31m{'B' * 35}",
+            ["BBBB"],
+            "[REDACTED]",
+        ),
+        (
+            "akia_truncated_prefix_does_not_shadow_interior_token",
+            f"AKIA1234\x1b[0mAKIA\x1b[31m{'0' * 16}",
+            ["0000"],
+            "AKIA1234\x1b[0m[REDACTED:aws-access-key-id]",
+        ),
+        (
+            "single_quote_opener_at_ansi_boundary_closes_before_trailing_safe",
+            "prefix\x1b[32m'X-Api-Key: secret123' trailing_safe",
+            ["secret123"],
+            "prefix\x1b[32m'X-Api-Key: [REDACTED]' trailing_safe",
+        ),
+        (
+            "consecutive_redacted_markers_in_set_cookie_domain_idempotent",
+            f"Set-Cookie: a=1; Domain={aiza}{aiza}",
+            ["BBBB"],
+            "Set-Cookie: a=[REDACTED]; Domain=[REDACTED:google-api-key][REDACTED:google-api-key]",
+        ),
+    ]
+    for label, raw, forbidden, expected in probes:
+      with self.subTest(probe=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        self.assertEqual(sanitize.redact_text(out), out)
+
+  def test_nested_json_trailing_backslash_headers_and_escaped_leads(
+      self,
+  ) -> None:
+    ghp = "ghp_" + "A" * 36
+    aiza = "AIza" + "B" * 35
+    probes = [
+        (
+            "json_l1_trailing_backslash_preserves_closing_quote",
+            '{"raw": "{\\"h\\": \\"X-Api-Key: sec1\\\\\\\\\\", \\"ok\\": 1}"}',
+            ["sec1"],
+            '{"raw": "{\\"h\\": \\"X-Api-Key: [REDACTED]\\", \\"ok\\": 1}"}',
+        ),
+        (
+            "json_l2_trailing_backslash_preserves_outer_json",
+            '"{\\"raw\\": \\"{\\\\\\"h\\\\\\": \\\\\\"X-Api-Key: sec2\\\\\\\\\\\\\\\\\\\\\\", \\\\\\"ok\\\\\\": 1}\\"}"',
+            ["sec2"],
+            '"{\\"raw\\": \\"{\\\\\\"h\\\\\\": \\\\\\"X-Api-Key: [REDACTED]\\\\\\", \\\\\\"ok\\\\\\": 1}\\"}"',
+        ),
+        (
+            "json_l3_nested_header_preserves_outer_json",
+            '"{\\"a\\": \\"{\\\\\\"b\\\\\\": \\\\\\"{\\\\\\\\\\\\\\"h\\\\\\\\\\\\\\": \\\\\\\\\\\\\\"X-Api-Key: sec3\\\\\\\\\\\\\\", \\\\\\\\\\\\\\"ok\\\\\\\\\\\\\\": 1}\\\\\\"}\\"}"',
+            ["sec3"],
+            '"{\\"a\\": \\"{\\\\\\"b\\\\\\": \\\\\\"{\\\\\\\\\\\\\\"h\\\\\\\\\\\\\\": \\\\\\\\\\\\\\"X-Api-Key: [REDACTED]\\\\\\\\\\\\\\", \\\\\\\\\\\\\\"ok\\\\\\\\\\\\\\": 1}\\\\\\"}\\"}"',
+        ),
+        (
+            "escaped_tab_preserves_safe_prompt_tokens",
+            r'{"x": "\tprompt_tokens=100"}',
+            [],
+            r'{"x": "\tprompt_tokens=100"}',
+        ),
+        (
+            "escaped_tab_and_newline_redact_glued_headers_and_env",
+            r'{"a": "foo\tX-Api-Key: hdr_sec", "b": "bar\ntoken=env_sec"}',
+            ["hdr_sec", "env_sec"],
+            r'{"a": "foo\tX-Api-Key: [REDACTED]", "b": "bar\ntoken=[REDACTED]"}',
+        ),
+        (
+            "safe_telemetry_propagates_glued_secrets_and_headers",
+            f"prompt_tokens=100{ghp} prompt_tokens=100Bearer secret999 "
+            "prompt_tokens=100temp:tsec99 prompt_tokens=100Token=esec99 "
+            "--max-tokens 4096Bearer csec99\n"
+            "prompt_tokens=100X-Api-Key: hsec99",
+            [ghp, "secret999", "tsec99", "hsec99", "esec99", "csec99"],
+            "prompt_tokens=100[REDACTED:github-token] prompt_tokens=100Bearer [REDACTED] "
+            "prompt_tokens=100[REDACTED] prompt_tokens=100Token=[REDACTED] "
+            "--max-tokens 4096Bearer [REDACTED]\n"
+            "prompt_tokens=100X-Api-Key: [REDACTED]",
+        ),
+        (
+            "temp_tail_before_bearer_skips_trailing_bracket_corruption",
+            f"temp:abc.{aiza}Bearer secret999",
+            [aiza, "secret999", "]]"],
+            "[REDACTED]Bearer [REDACTED]",
+        ),
+        (
+            "double_backslash_before_token_key_redacted",
+            r'{"p": "foo\\token=supersecret123"}',
+            ["supersecret123"],
+            r'{"p": "foo\\token=[REDACTED]"}',
+        ),
+        (
+            "double_backslash_rnt_suffix_in_env_value_redacted",
+            r'{"a": "api_key=mysecret\\tail123", "b": "api_key=mysecret\\next123", "c": "api_key=mysecret\\rest123"}',
+            ["mysecret", "tail123", "next123", "rest123"],
+            r'{"a": "api_key=[REDACTED]", "b": "api_key=[REDACTED]", "c": "api_key=[REDACTED]"}',
+        ),
+        (
+            "triple_backslash_newline_before_header_redacted",
+            r'{"p": "foo\\\nX-Api-Key: supersecret123"}',
+            ["supersecret123"],
+            r'{"p": "foo\\\nX-Api-Key: [REDACTED]"}',
+        ),
+        (
+            "windows_paths_before_token_key_redacted",
+            r"C:\users\alice\token=secret999 C:\token=secret888",
+            ["secret999", "secret888"],
+            r"C:\users\alice\token=[REDACTED] C:\token=[REDACTED]",
+        ),
+        (
+            "sensitive_env_and_cli_values_with_equals_do_not_split_early",
+            f"API_KEY=base64ValueWithToken== API_KEY=v1MySuperSecretToken=1 --token sec2{ghp}prompt_tokens=100",
+            ["ValueWithToken", "MySuperSecretToken", "sec2", ghp, "AAAA"],
+            "API_KEY=[REDACTED] API_KEY=[REDACTED] --token [REDACTED]",
+        ),
+        (
+            "json_l1_l2_quoted_values_preserve_trailing_escaped_quotes",
+            r'{"a": "token=secret\\\"}", "b": "token=secret\\"}',
+            ["secret"],
+            r'{"a": "token=[REDACTED]\\\"}", "b": "token=[REDACTED]"}',
+        ),
+        (
+            "escaped_newline_after_cli_value_redacts_trailing_aiza_token",
+            rf"--api-key=clisec_9876\n{aiza}",
+            ["clisec_9876", aiza, "BBBB"],
+            r"--api-key=[REDACTED]\n[REDACTED:google-api-key]",
+        ),
+    ]
+    for label, raw, forbidden, expected in probes:
+      with self.subTest(probe=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        self.assertEqual(sanitize.redact_text(out), out)
+        colored_out = sanitize.redact_text(f"\x1b[0m{raw}")
+        self.assertEqual(colored_out, f"\x1b[0m{expected}")
+
+  def test_deep_json_escaped_headers_and_windows_paths_do_not_leak(self) -> None:
+    secret = "SUPERSECRET_KEY_9911"
+    ghp = "ghp_" + "A" * 36
+
+    def wrap_json(text: str, levels: int) -> str:
+      for _ in range(levels):
+        text = json.dumps(text)
+      return text
+
+    for level in (2, 3, 4, 5):
+      for label, raw, forbidden, keep in [
+          ("x_api_key", f"X-Ok: 1\r\nX-Api-Key: {secret}", [secret], ["X-Ok: 1"]),
+          ("cookie", f"X-Ok: 1\r\nCookie: sid={secret}", [secret], ["Cookie: sid="]),
+          ("x_auth_token", f"X-Ok: 1\r\nX-Auth-Token: {secret}", [secret], ["X-Auth-Token:"]),
+          ("after_env", f"api_key=val1\r\nX-Api-Key: {secret}", [secret, "val1"], ["api_key="]),
+          ("telemetry_bearer", f"prompt_tokens=100\nBearer {secret}", [secret], ["prompt_tokens=100"]),
+          ("telemetry_ghp", f"prompt_tokens=100\n{ghp}", [ghp, "AAAA" * 4], ["prompt_tokens=100"]),
+      ]:
+        with self.subTest(level=level, case=label):
+          payload = wrap_json(raw, level)
+          out = sanitize.redact_text(payload)
+          for marker in forbidden:
+            self.assertNotIn(marker, out)
+          for kept in keep:
+            self.assertIn(kept, out)
+          self.assertEqual(sanitize.redact_text(out), out)
+          self.assertEqual(
+              sanitize.redact_text(f"\x1b[0m{payload}"), f"\x1b[0m{out}"
+          )
+
+    for hdr in ("X-Api-Key: ", "Cookie: sid=", "X-Auth-Token: "):
+      with self.subTest(win_hdr=hdr):
+        raw = f"Authorization: Bearer tok1 C:\\n{hdr}{secret}"
+        out = sanitize.redact_text(raw)
+        self.assertNotIn(secret, out)
+        self.assertNotIn("tok1", out)
+        self.assertEqual(sanitize.redact_text(out), out)
+        self.assertEqual(sanitize.redact_text(f"\x1b[0m{raw}"), f"\x1b[0m{out}")
 
 
 if __name__ == "__main__":

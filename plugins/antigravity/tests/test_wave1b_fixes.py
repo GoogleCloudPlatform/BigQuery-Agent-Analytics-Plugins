@@ -674,6 +674,56 @@ class TestSpoolPluginBaseDirHardening(unittest.TestCase):
     self.assertIn(str(custom_dest), str(ctx4.exception))
     self.assertEqual(stat.S_IMODE(os.lstat(custom_dest).st_mode), 0o777)
 
+  def test_doctor_flags_world_writable_uncreated_custom_dry_run_parent(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX permissions check only")
+
+    import argparse  # noqa: PLC0415
+    import io  # noqa: PLC0415
+    import bqaa_agy  # noqa: PLC0415
+
+    ws = self.root / "doctor_ws"
+    ws.mkdir()
+    custom_spool = self.root / "doctor_custom_spool"
+    custom_spool.mkdir()
+    os.chmod(custom_spool, 0o700)
+    dry_run_dir = custom_spool / spool.DRY_RUN_DIRNAME
+    dry_run_dir.mkdir()
+    os.chmod(dry_run_dir, 0o777)
+
+    cfg_path = self.root / "doctor_config.json"
+    cfg_path.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": False,
+                "dry_run": True,
+                "spool_dir": str(custom_spool),
+            }
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(cfg_path, 0o600)
+
+    args = argparse.Namespace(
+        workspace=str(ws),
+        config=str(cfg_path),
+        plugin_root=str(_PLUGIN_DIR),
+        live=False,
+        json=True,
+    )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+      rc = bqaa_agy._cmd_doctor(args)
+    self.assertEqual(rc, 1)
+    report = json.loads(buf.getvalue())
+    spool_check = next(
+        c for c in report["checks"] if c["name"] == "spool_permissions"
+    )
+    self.assertFalse(spool_check["ok"])
+    self.assertIn(str(dry_run_dir), spool_check["detail"])
+
   def test_unrelated_or_nested_bqaa_antigravity_dirs_not_treated_as_plugin_base(
       self,
   ) -> None:

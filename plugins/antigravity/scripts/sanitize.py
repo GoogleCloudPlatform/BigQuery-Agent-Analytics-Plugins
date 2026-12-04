@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 import json
 import re
@@ -210,9 +211,6 @@ _TOKEN_PATTERN_SPECS: tuple[
         False,
     ),
 )
-_TOKEN_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
-    (pat_b, repl) for pat_b, _, _, repl, _ in _TOKEN_PATTERN_SPECS
-)
 
 # Generic sk-... API keys validated in callback to avoid false positives on prose.
 _SK_GENERIC_RE = re.compile(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}")
@@ -247,20 +245,24 @@ _TEMP_TAIL_UNBOUNDED_RE = re.compile(
 _TEMP_PREFIX_RE = re.compile(r"(?i)temp:")
 
 # CLI credential flags: --flag=val or --flag val (checked via is_sensitive_key).
-_CLI_FLAG_RE = re.compile(
-    r"(--[A-Za-z0-9][A-Za-z0-9_-]{1,63})(=|[ \t]+)"
-    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"'`;|&<>()]+)"
-)
 _CLI_FLAG_NAME_RE = re.compile(r"--[A-Za-z0-9][A-Za-z0-9_-]{1,63}")
-_CLI_FLAG_VAL_RE = re.compile(r"\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"'`;|&<>()]+")
+_CLI_STOP_CHARS = frozenset(" \t\r\n\"'`;|&<>()")
+_ENV_STOP_CHARS = frozenset(" \t\r\n\"'`,;)}]")
+_SAFE_GLUE_ANCHOR_RE = re.compile(
+    r"(?:gh[pousr]_|github_pat_|glpat-|npm_|xox[abposr]-|[rs]k_(?:live|test)_"
+    r"|sk-(?:ant-|proj-|svcacct-)?|AIza|AKIA|ASIA|GOCSPX-|ya29\."
+    r"|(?i:AGE-SECRET-KEY-1)|eyJ"
+    r"|(?i:Proxy-Authorization|Authorization|X-Api-Key|X-Auth-Token"
+    r"|X-Goog-Api-Key|Set-Cookie|Cookie)[ \t]*:)"
+)
 
 # Sensitive HTTP header names ("Header: value"). Values can legitimately hold
 # ';', ',', quotes, and brackets (cookie lists, Digest/OAuth/SigV4 parameters),
 # so _redact_sensitive_headers scans each value to the end of its line rather
 # than stopping at the first such character. A header may also follow a
-# literal "\r" / "\n" escape, as in escaped request dumps.
+# literal "\r" / "\n" / "\t" escape, as in escaped request dumps.
 _SENSITIVE_HEADER_RE = re.compile(
-    r"(?i)(?:(?<![A-Za-z0-9_-])|(?<=\\[rn]))"
+    r"(?i)(?:(?<![A-Za-z0-9_-])|(?<=\\(?-i:[rnt])))"
     r"(Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|X-Goog-Api-Key"
     r"|Set-Cookie|Cookie)"
     r"([ \t]*:[ \t]*)"
@@ -279,7 +281,7 @@ _ESCAPED_HTTP_START_RE = re.compile(
 # A value that is already nothing but a redaction marker, optionally behind its
 # Bearer/Basic scheme. Only such values are left as they are.
 _REDACTED_VALUE_RE = re.compile(
-    r"(?i)(?:(?:Bearer|Basic)[ \t]+)?\[REDACTED(?::[^\]\r\n]{0,64})?\]"
+    r"(?i)(?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED(?::[^\]\r\n]{0,64})?\])+"
 )
 _LINE_BREAK_RE = re.compile(r"[\r\n]")
 _COOKIE_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -306,14 +308,7 @@ _SET_COOKIE_ATTR_SHAPES: dict[str, re.Pattern[str]] = {
     "version": re.compile(r"[0-9]{1,4}"),
 }
 
-# KEY=VALUE assignments (checked via is_sensitive_key in callback).
-_ENV_ASSIGN_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])([A-Za-z_][A-Za-z0-9_.-]{1,63})([ \t]*=[ \t]*)"
-    r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"'`,;)}\]]+)"
-)
-_ENV_ASSIGN_VAL_RE = re.compile(
-    r"\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s\"'`,;)}\]]+"
-)
+# Known telemetry keys normalized identically to is_sensitive_key.
 
 # General POSIX (2+ path segments) and Windows absolute path scrubber.
 _ABS_PATH_RE = re.compile(
@@ -393,6 +388,10 @@ class SanitizeStats:
   dropped_chars: int = 0
 
 
+_SENSITIVE_KEY_CACHE: dict[str, bool] = {}
+_SAFE_TELEMETRY_KEY_CACHE: dict[str, bool] = {}
+
+
 def _name_parts(name: str) -> list[str]:
   s = _CAMEL_1_RE.sub(r"\1 \2", name)
   s = _CAMEL_2_RE.sub(r"\1 \2", s).lower()
@@ -401,199 +400,42 @@ def _name_parts(name: str) -> list[str]:
 
 def is_sensitive_key(name: str) -> bool:
   """Returns True if a dict/env/flag key name indicates credential material."""
+  cached = _SENSITIVE_KEY_CACHE.get(name)
+  if cached is not None:
+    return cached
   low = name.strip().lower()
   if not low:
-    return False
-  if low.startswith("temp:"):
-    return True
-  parts = _name_parts(name)
-  if not parts:
-    return False
-  norm = "_".join(parts)
-  if norm in SAFE_TELEMETRY_KEYS:
-    return False
-  if norm in _SENSITIVE_WORDS:
-    return True
-  for ending in _SENSITIVE_ENDINGS:
-    if norm.endswith(ending):
-      return True
-  for sub in _SENSITIVE_SUBSTRINGS:
-    if sub in norm:
-      return True
-  for part in parts:
-    bare = part.rstrip("0123456789")
-    if bare in _SENSITIVE_WORDS:
-      return True
-    if bare.endswith("s") and bare[:-1] in _SENSITIVE_WORDS:
-      return True
-  return False
-
-
-def _redact_private_keys(text: str, stats: SanitizeStats) -> str:
-  current = text
-  if "-----BEGIN " in current:
-    # PEM PRIVATE KEY blocks (closed or unclosed).
-    parts: list[str] = []
-    copied = 0
-    pos = 0
-    while True:
-      m = _PEM_BEGIN_RE.search(current, pos)
-      if m is None:
-        break
-      parts.append(current[copied : m.start()])
-      parts.append("[REDACTED:private-key]")
-      stats.redactions += 1
-      end_m = _PEM_END_RE.search(current, m.end())
-      if end_m is not None:
-        copied = end_m.end()
-        pos = copied
+    res = False
+  elif low.startswith("temp:"):
+    res = True
+  else:
+    parts = _name_parts(name)
+    if not parts:
+      res = False
+    else:
+      norm = "_".join(parts)
+      if norm in SAFE_TELEMETRY_KEYS:
+        res = False
+      elif norm in _SENSITIVE_WORDS:
+        res = True
+      elif any(norm.endswith(ending) for ending in _SENSITIVE_ENDINGS):
+        res = True
+      elif any(sub in norm for sub in _SENSITIVE_SUBSTRINGS):
+        res = True
       else:
-        stats.truncated = True
-        stats.dropped_chars += len(current) - m.end()
-        copied = len(current)
-        break
-    if copied > 0:
-      parts.append(current[copied:])
-      current = "".join(parts)
-
-    # PGP PRIVATE KEY BLOCK (closed or unclosed).
-    if _PGP_BEGIN in current:
-      parts = []
-      copied = 0
-      pos = 0
-      while True:
-        idx = current.find(_PGP_BEGIN, pos)
-        if idx == -1:
-          break
-        parts.append(current[copied:idx])
-        parts.append("[REDACTED:private-key]")
-        stats.redactions += 1
-        after_hdr = idx + len(_PGP_BEGIN)
-        end_idx = current.find(_PGP_END, after_hdr)
-        if end_idx != -1:
-          copied = end_idx + len(_PGP_END)
-          pos = copied
-        else:
-          stats.truncated = True
-          stats.dropped_chars += len(current) - after_hdr
-          copied = len(current)
-          break
-      if copied > 0:
-        parts.append(current[copied:])
-        current = "".join(parts)
-
-  if "PuTTY-User-Key-File-" in current:
-    parts = []
-    copied = 0
-    pos = 0
-    while True:
-      hm = _PUTTY_HDR_RE.search(current, pos)
-      if hm is None:
-        break
-      if hm.start() < copied:
-        pos = copied
-        continue
-      hdr_end = hm.end()
-      window = current[hdr_end : hdr_end + 8256]
-      next_hdr = _PUTTY_NEXT_HDR_RE.search(window)
-      if next_hdr is not None:
-        window = window[: next_hdr.start() + 1]
-      pm = _PUTTY_PRIV_LINES_RE.search(window)
-      if pm is not None and pm.start() <= 8192:
-        line_count = int(pm.group(1))
-        if line_count <= 0:
-          pos = hdr_end
-          continue
-        cursor = hdr_end + pm.end()
-        remaining = line_count
-        while remaining > 0 and cursor < len(current):
-          nl = current.find("\n", cursor)
-          if nl == -1:
-            cursor = len(current)
-            remaining -= 1
+        res = False
+        for part in parts:
+          bare = part.rstrip("0123456789")
+          if bare in _SENSITIVE_WORDS or (
+              bare.endswith("s") and bare[:-1] in _SENSITIVE_WORDS
+          ):
+            res = True
             break
-          cursor = nl + 1
-          remaining -= 1
-        if remaining > 0:
-          parts.append(current[copied : hm.start()])
-          parts.append("[REDACTED:private-key]")
-          stats.redactions += 1
-          stats.truncated = True
-          stats.dropped_chars += len(current) - hdr_end
-          copied = len(current)
-          break
-        mac_m = _PUTTY_MAC_RE.match(current[cursor : cursor + 256])
-        if mac_m is not None:
-          cursor += mac_m.end()
-        parts.append(current[copied : hm.start()])
-        parts.append("[REDACTED:private-key]")
-        stats.redactions += 1
-        copied = cursor
-        pos = cursor
-      elif _PUTTY_TRUNC_SUBHDR_RE.match(current[hdr_end : hdr_end + 256]):
-        parts.append(current[copied : hm.start()])
-        parts.append("[REDACTED:private-key]")
-        stats.redactions += 1
-        stats.truncated = True
-        stats.dropped_chars += len(current) - hdr_end
-        copied = len(current)
-        break
-      else:
-        pos = hdr_end
-    if copied > 0:
-      parts.append(current[copied:])
-      current = "".join(parts)
-
-  return current
-
-
-def _redact_jwts_linear(text: str, stats: SanitizeStats) -> str:
-  """O(n) JWT scanner anchored on '.eyJ' with a monotonic backward floor."""
-  pos = text.find(".eyJ")
-  if pos == -1:
-    return text
-  parts: list[str] = []
-  copied = 0
-  floor = 0
-  n = len(text)
-  while pos != -1:
-    p_end = pos + 4
-    while p_end < n and text[p_end] in _B64URL_CHARS:
-      p_end += 1
-    if p_end - (pos + 1) < 11 or p_end >= n or text[p_end] != ".":
-      floor = max(floor, p_end)
-      pos = text.find(".eyJ", max(pos + 4, floor))
-      continue
-    sig_end = p_end + 1
-    while sig_end < n and text[sig_end] in _B64URL_CHARS:
-      sig_end += 1
-    if sig_end - (p_end + 1) < 8:
-      floor = max(floor, p_end + 1)
-      pos = text.find(".eyJ", floor)
-      continue
-    run_start = pos
-    while run_start > floor and text[run_start - 1] in _B64URL_CHARS:
-      run_start -= 1
-    hdr_start = -1
-    max_start = pos - 11
-    for k in range(run_start, max_start + 1):
-      if text[k : k + 3] == "eyJ" and (k == 0 or text[k - 1] not in _WORD_CHARS):
-        hdr_start = k
-        break
-    if hdr_start == -1:
-      floor = max(floor, pos + 1)
-      pos = text.find(".eyJ", p_end)
-      continue
-    parts.append(text[copied:hdr_start])
-    parts.append("[REDACTED:jwt]")
-    stats.redactions += 1
-    copied = sig_end
-    floor = sig_end
-    pos = text.find(".eyJ", floor)
-  if copied == 0:
-    return text
-  parts.append(text[copied:])
-  return "".join(parts)
+  if len(name) <= 128:
+    if len(_SENSITIVE_KEY_CACHE) >= 4096:
+      _SENSITIVE_KEY_CACHE.clear()
+    _SENSITIVE_KEY_CACHE[name] = res
+  return res
 
 
 def _line_stop(text: str, pos: int) -> int:
@@ -602,9 +444,11 @@ def _line_stop(text: str, pos: int) -> int:
   return len(text) if m is None else m.start()
 
 
-def _is_single_quote_opener(text: str, at: int) -> bool:
+def _is_single_quote_opener(
+    text: str, at: int, boundaries: frozenset[int] = frozenset()
+) -> bool:
   """Returns True when a single quote at `at` opens a quoted string."""
-  if at <= 0:
+  if at <= 0 or at in boundaries:
     return True
   prev = text[at - 1]
   if not prev.isalnum():
@@ -624,8 +468,17 @@ def _is_single_quote_opener(text: str, at: int) -> bool:
   return False
 
 
+def _matches_bs_quote_count(bs_cnt: int, bs_target: int) -> bool:
+  """True when `bs_cnt` backslashes before '\"' represent k literal backslashes + closer."""
+  return bs_cnt >= bs_target and (bs_cnt - bs_target) % ((bs_target + 1) << 1) == 0
+
+
 def _advance_quote_state(
-    text: str, pos: int, target: int, stack: list[str]
+    text: str,
+    pos: int,
+    target: int,
+    stack: list[str],
+    boundaries: frozenset[int] = frozenset(),
 ) -> tuple[int, int]:
   """Advances enclosing-quote state monotonically from `pos` to `target`.
 
@@ -648,29 +501,43 @@ def _advance_quote_state(
     top = stack[-1] if stack else ""
     if not top:
       if ch == "\\":
-        if i + 1 < target and text[i + 1] == '"':
-          stack.append('\\"')
-          i += 2
-        elif i + 1 < target and text[i + 1] not in "\r\n":
-          i += 2
+        j = i
+        while j < target and text[j] == "\\":
+          j += 1
+        bs_cnt = j - i
+        if j < target and text[j] == '"':
+          if bs_cnt == 1:
+            stack.append('\\"')
+          i = j + 1
+        elif (bs_cnt & 1) and j < target and text[j] not in "\r\n":
+          i = j + 1
         else:
-          i += 1
+          i = j
       elif ch == '"' or ch == "`":
         stack.append(ch)
         i += 1
       else:
-        if _is_single_quote_opener(text, i):
+        if _is_single_quote_opener(text, i, boundaries):
           stack.append("'")
         i += 1
     elif top == '"':
       if ch == "\\":
-        if i + 1 < target and text[i + 1] == '"':
-          stack.append('\\"')
-          i += 2
-        elif i + 1 < target and text[i + 1] not in "\r\n":
-          i += 2
+        j = i
+        while j < target and text[j] == "\\":
+          j += 1
+        bs_cnt = j - i
+        if j < target and text[j] == '"':
+          if _matches_bs_quote_count(bs_cnt, 0):
+            stack.pop()
+            if len(stack) < min_depth:
+              min_depth = len(stack)
+          elif bs_cnt == 1:
+            stack.append('\\"')
+          i = j + 1
+        elif (bs_cnt & 1) and j < target and text[j] not in "\r\n":
+          i = j + 1
         else:
-          i += 1
+          i = j
       elif ch == '"':
         stack.pop()
         if len(stack) < min_depth:
@@ -678,25 +545,42 @@ def _advance_quote_state(
         i += 1
       else:
         i += 1
-    elif top == '\\"':
+    elif top.endswith('\\"'):
+      bs_target = len(top) - 1
       if ch == "\\":
-        if text.startswith('\\\\\\"', i, target):
-          i += 4
-        elif text.startswith("\\\\", i, target):
-          i += 2
-        elif text.startswith('\\"', i, target):
-          stack.pop()
-          if len(stack) < min_depth:
-            min_depth = len(stack)
-          i += 2
-        elif i + 1 < target and text[i + 1] not in "\r\n":
-          i += 2
+        j = i
+        while j < target and text[j] == "\\":
+          j += 1
+        bs_cnt = j - i
+        if j < target and text[j] == '"':
+          if _matches_bs_quote_count(bs_cnt, bs_target):
+            stack.pop()
+            if len(stack) < min_depth:
+              min_depth = len(stack)
+          elif bs_cnt == ((bs_target << 1) | 1):
+            stack.append(("\\" * bs_cnt) + '"')
+          else:
+            for s_idx in range(len(stack) - 2, -1, -1):
+              frame = stack[s_idx]
+              if frame == '"' or frame.endswith('\\"'):
+                f_bs = 0 if frame == '"' else len(frame) - 1
+                if _matches_bs_quote_count(bs_cnt, f_bs):
+                  del stack[s_idx:]
+                  if len(stack) < min_depth:
+                    min_depth = len(stack)
+                  break
+          i = j + 1
+        elif (bs_cnt & 1) and j < target and text[j] not in "\r\n":
+          i = j + 1
         else:
-          i += 1
+          i = j
       elif ch == '"':
-        if len(stack) >= 2 and stack[-2] == '"':
-          stack.clear()
-          min_depth = 0
+        for s_idx in range(len(stack) - 2, -1, -1):
+          if stack[s_idx] == '"':
+            del stack[s_idx:]
+            if len(stack) < min_depth:
+              min_depth = len(stack)
+            break
         i += 1
       else:
         i += 1
@@ -777,7 +661,26 @@ def _escaped_break_stops(
         text, after_esc + len(outer_closer), stop, outer_closer
     ):
       return True
-  return _ESCAPED_HEADER_NAME_RE.match(text, after_esc, stop) is not None
+  if _ESCAPED_HEADER_NAME_RE.match(text, after_esc, stop) is not None:
+    return True
+  rm = _REDACTED_VALUE_RE.match(text, after_esc, stop)
+  if rm is not None:
+    after_r = rm.end()
+    if after_r >= stop:
+      return True
+    if closer and text.startswith(closer, after_r, stop):
+      if _is_closing_boundary(text, after_r + len(closer), stop, closer):
+        return True
+    if closer == '"' and text[after_r] == "\\":
+      j = after_r + 1
+      while j < stop and text[j] == "\\":
+        j += 1
+      if j < stop and text[j] == '"' and _is_closing_boundary(text, j + 1, stop, '"'):
+        return True
+    if outer_closer and text.startswith(outer_closer, after_r, stop):
+      if _is_closing_boundary(text, after_r + len(outer_closer), stop, outer_closer):
+        return True
+  return False
 
 
 class _HeaderScanContext:
@@ -795,9 +698,17 @@ class _HeaderScanContext:
       "http_blank_pos",
       "http_block_eol",
       "http_quote_depth",
+      "boundaries",
+      "earlier_starts",
+      "earlier_ends",
   )
 
-  def __init__(self) -> None:
+  def __init__(
+      self,
+      boundaries: frozenset[int] = frozenset(),
+      earlier_starts: list[int] | None = None,
+      earlier_ends: list[int] | None = None,
+  ) -> None:
     self.quote_pos = 0
     self.quote_stack: list[str] = []
     self.line_start = 0
@@ -809,16 +720,58 @@ class _HeaderScanContext:
     self.http_blank_pos = 0
     self.http_block_eol = ""
     self.http_quote_depth = 0
+    self.boundaries = boundaries
+    self.earlier_starts = earlier_starts or []
+    self.earlier_ends = earlier_ends or []
+
+  def _advance_quotes(self, text: str, target: int) -> int:
+    min_depth = len(self.quote_stack)
+    while self.quote_pos < target:
+      if self.earlier_starts:
+        idx = bisect_right(self.earlier_starts, self.quote_pos)
+        if idx > 0 and self.earlier_ends[idx - 1] > self.quote_pos:
+          self.quote_pos = min(target, self.earlier_ends[idx - 1])
+          continue
+        if idx < len(self.earlier_starts) and self.earlier_starts[idx] < target:
+          seg_end = self.earlier_starts[idx]
+          self.quote_pos, seg_min = _advance_quote_state(
+              text, self.quote_pos, seg_end, self.quote_stack, self.boundaries
+          )
+          if seg_min < min_depth:
+            min_depth = seg_min
+          self.quote_pos = min(target, self.earlier_ends[idx])
+          continue
+      self.quote_pos, seg_min = _advance_quote_state(
+          text, self.quote_pos, target, self.quote_stack, self.boundaries
+      )
+      if seg_min < min_depth:
+        min_depth = seg_min
+    return min_depth
 
   def advance_to(self, text: str, match_start: int) -> None:
     """Advances quote and escaped-HTTP-block state monotonically to `match_start`."""
     if match_start > self.line_stop:
       prev_bound = max(0, self.line_stop)
-      prev_nl = text.rfind("\n", prev_bound, match_start)
-      prev_cr = text.rfind("\r", prev_bound, match_start)
-      brk = max(prev_nl, prev_cr)
+      search_hi = match_start
+      while True:
+        prev_nl = text.rfind("\n", prev_bound, search_hi)
+        prev_cr = text.rfind("\r", prev_bound, search_hi)
+        brk = max(prev_nl, prev_cr)
+        if brk == -1 or not self.earlier_starts:
+          break
+        p_s, _ = _covering_interval(self.earlier_starts, self.earlier_ends, brk)
+        if p_s == -1:
+          break
+        search_hi = p_s
       self.line_start = brk + 1 if brk != -1 else prev_bound
       self.line_stop = _line_stop(text, match_start)
+      while self.earlier_starts:
+        _, p_end = _covering_interval(
+            self.earlier_starts, self.earlier_ends, self.line_stop
+        )
+        if p_end <= self.line_stop:
+          break
+        self.line_stop = _line_stop(text, p_end)
       trimmed = self.line_stop
       while trimmed > self.line_start and text[trimmed - 1] in " \t":
         trimmed -= 1
@@ -833,9 +786,7 @@ class _HeaderScanContext:
       self.http_blank_pos = self.line_start
 
     if not self.line_has_http:
-      self.quote_pos, _ = _advance_quote_state(
-          text, self.quote_pos, match_start, self.quote_stack
-      )
+      self._advance_quotes(text, match_start)
       return
 
     while self.http_search_pos < match_start:
@@ -844,23 +795,17 @@ class _HeaderScanContext:
       if self.http_block_eol:
         blank = self.http_block_eol + self.http_block_eol
         blank_at = text.find(blank, self.http_blank_pos, seg_limit)
-        self.quote_pos, min_depth = _advance_quote_state(
-            text, self.quote_pos, seg_limit, self.quote_stack
-        )
+        min_depth = self._advance_quotes(text, seg_limit)
         if blank_at != -1 or min_depth < self.http_quote_depth:
           self.http_block_eol = ""
           self.http_quote_depth = 0
       if hm is None:
         if self.quote_pos < match_start:
-          self.quote_pos, _ = _advance_quote_state(
-              text, self.quote_pos, match_start, self.quote_stack
-          )
+          self._advance_quotes(text, match_start)
         self.http_search_pos = match_start
         self.http_blank_pos = match_start
         break
-      self.quote_pos, _ = _advance_quote_state(
-          text, self.quote_pos, hm.end(), self.quote_stack
-      )
+      self._advance_quotes(text, hm.end())
       eol = "\\r\\n" if hm.group(0).endswith("\\r\\n") else "\\n"
       self.http_block_eol = eol
       self.http_quote_depth = len(self.quote_stack)
@@ -908,48 +853,64 @@ def _header_value_stop(
   '\\''). When `char_cache` is shared across header matches on the same line,
   closer lookups are monotonic and strictly O(n) across the entire line.
   """
-  if closer == '\\"':
+  if closer.endswith('\\"'):
+    bs_target = len(closer) - 1
+    outer_is_dquote = outer_closer == '"' or outer_closer.endswith('\\"')
+    outer_bs = (
+        (0 if outer_closer == '"' else len(outer_closer) - 1)
+        if outer_is_dquote
+        else -1
+    )
     pos = start
     while pos < stop:
       outer_at = -1
-      if outer_closer:
+      if outer_closer and (not outer_is_dquote or outer_closer == '"'):
         outer_at = _find_cached(text, outer_closer, pos, stop, char_cache)
         if outer_at == -1:
           outer_closer = ""
-      slash_at = text.find("\\", pos, outer_at if outer_closer else stop)
+          outer_is_dquote = False
+          outer_bs = -1
+      slash_at = text.find("\\", pos, outer_at if outer_at != -1 else stop)
       if slash_at == -1:
-        if not outer_closer:
+        if outer_at == -1:
           return stop
         if _is_closing_boundary(text, outer_at + 1, stop, outer_closer):
           return outer_at
         pos = outer_at + 1
         continue
-      if text.startswith('\\\\\\"', slash_at, stop):
-        pos = slash_at + 4
+      slash_end = slash_at + 1
+      while slash_end < stop and text[slash_end] == "\\":
+        slash_end += 1
+      bs_cnt = slash_end - slash_at
+      if slash_end < stop and text[slash_end] == '"':
+        if _matches_bs_quote_count(bs_cnt, bs_target):
+          if _is_closing_boundary(text, slash_end + 1, stop, closer):
+            return slash_end - bs_target
+        elif outer_is_dquote and _matches_bs_quote_count(bs_cnt, outer_bs):
+          if _is_closing_boundary(text, slash_end + 1, stop, outer_closer):
+            return slash_end - outer_bs
+        pos = slash_end + 1
         continue
-      if text.startswith("\\\\", slash_at, stop):
-        pos = slash_at + 2
-        continue
-      if text.startswith('\\"', slash_at, stop):
-        if _is_closing_boundary(text, slash_at + 2, stop, closer):
-          return slash_at
-        pos = slash_at + 2
-        continue
-      if text.startswith(("\\r", "\\n"), slash_at, stop):
-        esc_len = 4 if text.startswith("\\r\\n", slash_at, stop) else 2
+      if (bs_cnt & 1) and slash_end < stop and text[slash_end] in ("r", "n"):
+        brk_at = slash_end - 1
+        esc_len = 4 if text.startswith("\\r\\n", brk_at, stop) else 2
         blank_eol = (
             http_block_eol
             if http_block_eol
-            and text.startswith(http_block_eol, slash_at, slash_at + esc_len)
+            and text.startswith(http_block_eol, brk_at, brk_at + esc_len)
             else ""
         )
         if _escaped_break_stops(
-            text, slash_at + esc_len, stop, closer, outer_closer, blank_eol
+            text, brk_at + esc_len, stop, closer, outer_closer, blank_eol
         ):
-          return slash_at
-        pos = slash_at + esc_len
+          return brk_at
+        pos = brk_at + esc_len
         continue
-      pos = slash_at + 2
+      pos = (
+          slash_end + 1
+          if (bs_cnt & 1) and slash_end < stop and text[slash_end] not in "\r\n"
+          else slash_end
+      )
     return stop
 
   pos = start
@@ -1060,141 +1021,52 @@ def _split_set_cookie_ranges(
   return ranges
 
 
-def _split_set_cookie_list(value: str) -> list[str]:
-  """Splits comma-folded Set-Cookie headers in O(n), preserving quotes & Expires dates."""
-  return [
-      value[s:e] for s, e in _split_set_cookie_ranges(value, 0, len(value))
-  ]
-
-
-def _redact_single_cookie_entry(
-    value: str, set_cookie: bool, stats: SanitizeStats
+def _apply_merged_spans(
+    text: str,
+    spans: list[tuple[int, int, str, int, int]],
+    stats: SanitizeStats,
+    trunc: bool = False,
+    dropped: int = 0,
 ) -> str:
-  """Redacts one Cookie list or one Set-Cookie entry (semicolon-separated)."""
-  out: list[str] = []
-  for idx, segment in enumerate(value.split(";")):
-    body = segment.lstrip(" \t")
-    lead = segment[: len(segment) - len(body)]
-    body = body.rstrip(" \t")
-    if not body or _REDACTED_VALUE_RE.fullmatch(body):
-      out.append(segment)
+  """Merges overlapping redaction spans in O(k log k) and splices `text` once."""
+  if trunc:
+    stats.truncated = True
+    stats.dropped_chars += dropped
+  if not spans:
+    return text
+  spans.sort(key=lambda sp: (sp[0], -(sp[1] - sp[0]), sp[4]))
+  merged: list[list[Any]] = []
+  for s_start, s_end, repl, red_count, _prio in spans:
+    if s_start >= s_end:
       continue
-    name, eq, val = body.partition("=")
-    is_attribute = set_cookie and idx > 0
-    if not eq:
-      if is_attribute and name.lower() in _SET_COOKIE_FLAG_ATTRS:
-        out.append(segment)
-        continue
-      out.append(lead + REDACTED)
-      stats.redactions += 1
+    if not merged:
+      merged.append([s_start, s_end, repl, red_count])
       continue
-    name_clean = name.strip(" \t")
-    val_clean = val.strip(" \t")
-    if not name_clean or not _COOKIE_NAME_RE.fullmatch(name_clean):
-      out.append(lead + REDACTED)
-      stats.redactions += 1
+    prev = merged[-1]
+    if s_start >= prev[1]:
+      merged.append([s_start, s_end, repl, red_count])
+    elif s_end <= prev[1]:
       continue
-    if not val_clean or all(ch == "=" for ch in val_clean):
-      out.append(lead + REDACTED)
-      stats.redactions += 1
-      continue
-    if _REDACTED_VALUE_RE.fullmatch(val_clean):
-      out.append(segment)
-      continue
-    if is_attribute:
-      shape = _SET_COOKIE_ATTR_SHAPES.get(name_clean.lower())
-      if shape is not None and shape.fullmatch(val_clean):
-        out.append(segment)
-        continue
-    out.append(f"{lead}{name}={REDACTED}")
-    stats.redactions += 1
-  return ";".join(out)
-
-
-def _redact_cookie_list(value: str, set_cookie: bool, stats: SanitizeStats) -> str:
-  """Redacts every cookie value in a Cookie / Set-Cookie header value.
-
-  Cookie names stay readable only when the left-hand side is a valid RFC 6265
-  cookie-name token and the right-hand side is non-empty and not solely '='
-  padding. In Set-Cookie, comma-folded cookies are split outside quotes and
-  Expires HTTP-date commas, and segments after each cookie's first pair stay
-  readable only when they are known attributes with ordinary values.
-  """
-  if set_cookie and "," in value:
-    entries = _split_set_cookie_list(value)
-    return ",".join(
-        _redact_single_cookie_entry(entry, True, stats) for entry in entries
-    )
-  return _redact_single_cookie_entry(value, set_cookie, stats)
+    else:
+      prev[1] = s_end
+      prev[2] = REDACTED
+      prev[3] = max(prev[3], red_count)
+  if not merged:
+    return text
+  out_parts: list[str] = []
+  copied = 0
+  for m_start, m_end, repl, red_count in merged:
+    out_parts.append(text[copied:m_start])
+    out_parts.append(repl)
+    stats.redactions += red_count
+    copied = m_end
+  out_parts.append(text[copied:])
+  return "".join(out_parts)
 
 
 def _redact_sensitive_headers(text: str, stats: SanitizeStats) -> str:
-  """Redacts sensitive HTTP header values with a monotonic O(n) cursor.
-
-  Cookie and Set-Cookie values are redacted pair by pair. Any other sensitive
-  header value is replaced as a whole unless it already is nothing but a
-  redaction marker (optionally behind Bearer/Basic), so a partial redaction
-  from an earlier pass (an AWS key id inside a SigV4 header, say) never
-  shields the rest of the value.
-  """
-  parts: list[str] = []
-  copied = 0
-  pos = 0
-  ctx = _HeaderScanContext()
-  while True:
-    m = _SENSITIVE_HEADER_RE.search(text, pos)
-    if m is None:
-      break
-    ctx.advance_to(text, m.start())
-    start = m.end()
-    closer = ctx.quote_stack[-1] if ctx.quote_stack else ""
-    outer_closer = (
-        ctx.quote_stack[-2]
-        if len(ctx.quote_stack) >= 2 and closer == '\\"'
-        else ""
-    )
-    end = _header_value_stop(
-        text,
-        start,
-        max(start, ctx.trimmed_line_stop),
-        closer,
-        outer_closer,
-        ctx.char_cache,
-        ctx.http_block_eol,
-    )
-    pos = end
-    ctx.advance_past_value(end)
-    core_end = start + len(text[start:end].rstrip(" \t"))
-    same_quote_open = bool(
-        closer and start < core_end and text.startswith(closer, start, core_end)
-    )
-    if (
-        not same_quote_open
-        and core_end - start >= 2
-        and text[start] in "\"'"
-        and text[core_end - 1] == text[start]
-    ):
-      start += 1
-      core_end -= 1
-    value = text[start:core_end]
-    header = m.group(1).lower()
-    if header in ("cookie", "set-cookie") and not same_quote_open:
-      new_value = _redact_cookie_list(value, header == "set-cookie", stats)
-    elif value.strip(" \t") and not _REDACTED_VALUE_RE.fullmatch(
-        value.strip(" \t")
-    ):
-      new_value = REDACTED
-      stats.redactions += 1
-    else:
-      continue
-    if new_value != value:
-      parts.append(text[copied:start])
-      parts.append(new_value)
-      copied = core_end
-  if not parts:
-    return text
-  parts.append(text[copied:])
-  return "".join(parts)
+  """Redacts sensitive HTTP header values with a monotonic O(n) cursor."""
+  return _apply_merged_spans(text, _collect_sensitive_header_spans(text), stats)
 
 
 def _build_views(
@@ -1262,6 +1134,28 @@ def _is_word_boundary_end(
   return idx == len(text) or text[idx] not in _WORD_CHARS or idx in boundaries
 
 
+def _is_windows_drive_prefix(text: str, bs_start: int) -> bool:
+  return (
+      bs_start >= 2
+      and text[bs_start - 1] == ":"
+      and text[bs_start - 2].isalpha()
+      and (bs_start == 2 or text[bs_start - 3] not in _WORD_CHARS)
+  )
+
+
+_ENV_BEARER_AT_EQ_RE = re.compile(r"(?i)(?:Bearer|Basic)[ \t]+")
+
+
+def _escaped_lead_bs_ok(text: str, bs_end: int) -> bool:
+  """Returns True when an escaped break ending before [rnt] has an odd '\\' run."""
+  bs_start = bs_end
+  while bs_start > 0 and text[bs_start - 1] == "\\":
+    bs_start -= 1
+  if _is_windows_drive_prefix(text, bs_start):
+    return False
+  return ((bs_end - bs_start) & 1) == 1
+
+
 def _header_has_leading_boundary(
     text: str, idx: int, boundaries: frozenset[int]
 ) -> bool:
@@ -1269,7 +1163,7 @@ def _header_has_leading_boundary(
     return True
   if text[idx - 1] not in _HEADER_PRE_CHARS:
     return True
-  return idx >= 2 and text[idx - 2 : idx] in ("\\r", "\\n")
+  return idx >= 2 and text[idx - 2 : idx] in ("\\r", "\\n", "\\t")
 
 
 def _merge_intervals(
@@ -1533,12 +1427,14 @@ def _collect_sensitive_header_spans(
   """Collects O(n) sensitive HTTP header value spans on ``text``."""
   spans: list[tuple[int, int, str, int, int]] = []
   intervals = earlier_intervals or []
+  earlier_starts = [s for s, _ in intervals]
+  earlier_ends = [e for _, e in intervals]
   earlier_cursor = [0]
   # Earlier secret spans become "[REDACTED...]", whose trailing ']' introduces
   # a header leading boundary on the fast path; include their end offsets here
   # so header detection matches the fast path and remains idempotent.
   header_boundaries = (
-      boundaries | frozenset(ee for _, ee in intervals)
+      boundaries | frozenset(earlier_ends)
       if intervals
       else boundaries
   )
@@ -1548,7 +1444,7 @@ def _collect_sensitive_header_spans(
       else _SENSITIVE_HEADER_RE
   )
   pos = 0
-  ctx = _HeaderScanContext()
+  ctx = _HeaderScanContext(boundaries, earlier_starts, earlier_ends)
   while True:
     m = header_re.search(text, pos)
     if m is None:
@@ -1575,7 +1471,7 @@ def _collect_sensitive_header_spans(
     closer = ctx.quote_stack[-1] if ctx.quote_stack else ""
     outer_closer = (
         ctx.quote_stack[-2]
-        if len(ctx.quote_stack) >= 2 and closer == '\\"'
+        if len(ctx.quote_stack) >= 2 and closer.endswith('\\"')
         else ""
     )
     end = _header_value_stop(
@@ -1638,13 +1534,25 @@ def _collect_boundary_token_spans(
     require_digit: bool = False,
 ) -> None:
   """O(n) boundary-aware token collector for stripped ANSI/control views."""
+  is_fixed_token = replacement in (
+      "[REDACTED:aws-access-key-id]",
+      "[REDACTED:google-api-key]",
+  )
+  emitted_end = -1
   for m in pat_no_b.finditer(text):
     s, e = m.start(), m.end()
-    if _is_word_boundary_start(text, s, boundaries) and (
+    emitted_outer = False
+    has_start = _is_word_boundary_start(text, s, boundaries) or (
+        replacement == "[REDACTED:google-api-key]" and s == emitted_end
+    )
+    if has_start and (
         not needs_end_b or _is_word_boundary_end(text, e, boundaries)
     ):
       if not require_digit or any(ch.isdigit() for ch in text[s:e]):
         out_spans.append((s, e, replacement, 1, 0))
+        emitted_end = max(emitted_end, e)
+        emitted_outer = True
+    if emitted_outer and not is_fixed_token:
       continue
     # Pairwise-disjoint finditer matches ensure scanning prefixes inside (s, e)
     # visits each character of `text` at most once.
@@ -1656,11 +1564,277 @@ def _collect_boundary_token_spans(
       if km is None:
         continue
       ke = km.end()
+      if ke <= emitted_end:
+        continue
       if needs_end_b and not _is_word_boundary_end(text, ke, boundaries):
         continue
-      if not require_digit or any(ch.isdigit() for ch in text[ks:ke]):
-        out_spans.append((ks, ke, replacement, 1, 0))
+      if require_digit and not any(ch.isdigit() for ch in text[ks:ke]):
+        break
+      out_spans.append((ks, ke, replacement, 1, 0))
+      emitted_end = ke
+      if not is_fixed_token:
+        break
+
+
+def _is_safe_telemetry_key(name: str) -> bool:
+  """Returns True when `name` normalizes to a SAFE_TELEMETRY_KEYS entry."""
+  if len(name) < 6:
+    return False
+  cached = _SAFE_TELEMETRY_KEY_CACHE.get(name)
+  if cached is not None:
+    return cached
+  parts = _name_parts(name)
+  res = bool(parts) and "_".join(parts) in SAFE_TELEMETRY_KEYS
+  if len(name) <= 128:
+    if len(_SAFE_TELEMETRY_KEY_CACHE) >= 4096:
+      _SAFE_TELEMETRY_KEY_CACHE.clear()
+    _SAFE_TELEMETRY_KEY_CACHE[name] = res
+  return res
+
+
+def _overlaps_any(starts: list[int], ends: list[int], a: int, b: int) -> bool:
+  """Returns True in O(log k) if `[a, b)` overlaps any disjoint `[s, e)`."""
+  if a >= b or not starts:
+    return False
+  idx = bisect_right(starts, a)
+  if idx > 0 and ends[idx - 1] > a:
+    return True
+  return idx < len(starts) and starts[idx] < b
+
+
+def _covering_interval(
+    starts: list[int], ends: list[int], pos: int
+) -> tuple[int, int]:
+  """Returns `(s, e)` covering `pos` (`s <= pos < e`), or `(-1, -1)`."""
+  if not starts:
+    return -1, -1
+  idx = bisect_right(starts, pos)
+  if idx > 0 and ends[idx - 1] > pos:
+    return starts[idx - 1], ends[idx - 1]
+  return -1, -1
+
+
+def _scan_assign_val_end(
+    text: str,
+    val_start: int,
+    stop_chars: frozenset[str],
+    line_cache: list[int] | None = None,
+    no_quote_before: dict[str, int] | None = None,
+) -> int:
+  """Scans quoted or unquoted assignment value end monotonically in O(value_len)."""
+  n = len(text)
+  if val_start >= n:
+    return val_start
+  first = text[val_start]
+  if first in ('"', "'"):
+    if line_cache is not None:
+      if line_cache[0] <= val_start:
+        line_cache[0] = _line_stop(text, val_start + 1)
+      line_end = line_cache[0]
+    else:
+      line_end = _line_stop(text, val_start + 1)
+    if no_quote_before is not None and val_start + 1 <= no_quote_before.get(first, -1):
+      if line_end == no_quote_before[first]:
+        return val_start
+    q_end = text.find(first, val_start + 1, line_end)
+    if q_end == -1:
+      if no_quote_before is not None:
+        no_quote_before[first] = line_end
+      return val_start
+    return q_end + 1
+
+  i = val_start
+  while i < n:
+    ch = text[i]
+    if ch in stop_chars:
       break
+    if ch == "\\":
+      j = i + 1
+      while j < n and text[j] == "\\":
+        j += 1
+      bs_cnt = j - i
+      if (bs_cnt & 1) and j < n and text[j] in ("r", "n", "t") and _escaped_lead_bs_ok(text, j):
+        return i
+      if (bs_cnt & 1) and j < n and text[j] in ('"', "'") and i > val_start:
+        return i
+      i = j + (1 if (bs_cnt & 1) and j < n and text[j] not in "\r\n" else 0)
+      continue
+    if ch == "=" and i > val_start:
+      if i + 1 < n and (
+          _ENV_BEARER_AT_EQ_RE.match(text, i + 1)
+          or _SENSITIVE_HEADER_RE.match(text, i + 1)
+      ):
+        return i + 1
+    i += 1
+  return i
+
+
+def _scan_safe_telemetry_val(
+    text: str,
+    val_start: int,
+    safe_floor: int,
+    out_bounds: set[int],
+) -> int:
+  """Records numeric glue end and interior token/header glue anchors in O(1) amortized."""
+  n = len(text)
+  if val_start >= n or text[val_start] in _ENV_STOP_CHARS:
+    return safe_floor
+  if text[val_start].isdigit():
+    gpos = val_start
+    while gpos < n and text[gpos].isdigit():
+      gpos += 1
+    if gpos < n and text[gpos] not in _ENV_STOP_CHARS and text[gpos] != "\\":
+      out_bounds.add(gpos)
+  scan_limit = val_start
+  while scan_limit < n and text[scan_limit] not in _ENV_STOP_CHARS:
+    if text[scan_limit] == "=" or text[scan_limit] == "\\":
+      break
+    scan_limit += 1
+  scan_from = max(val_start, safe_floor)
+  if scan_limit > scan_from:
+    for m in _SAFE_GLUE_ANCHOR_RE.finditer(text, scan_from, scan_limit):
+      out_bounds.add(m.start())
+    return scan_limit
+  return safe_floor
+
+
+_ESCAPE_SECRET_PREFIXES = (
+    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+    "glpat-", "npm_", "xoxa-", "xoxb-", "xoxp-", "xoxo-", "xoxs-", "xoxr-",
+    "rk_live_", "rk_test_", "sk_live_", "sk_test_", "sk-",
+    "AIza", "AKIA", "ASIA", "GOCSPX-", "ya29.", "eyJ",
+)
+_ESCAPE_SECRET_LOWER_PREFIXES = ("bearer", "basic", "temp:", "age-secret-key-1")
+
+
+def _collect_safe_telemetry_glue_bounds(text: str) -> frozenset[int]:
+  """Pre-scans safe-telemetry values and escaped [rnt] token/Bearer prefixes."""
+  glue: set[int] = set()
+  n = len(text)
+  if "\\" in text:
+    pos = 0
+    while pos < n:
+      bs = text.find("\\", pos)
+      if bs == -1:
+        break
+      j = bs + 1
+      while j < n and text[j] == "\\":
+        j += 1
+      if j < n and text[j] in ("r", "n", "t"):
+        after = j + 1
+        if after < n and (
+            text.startswith(_ESCAPE_SECRET_PREFIXES, after)
+            or text[after : after + 17].lower().startswith(_ESCAPE_SECRET_LOWER_PREFIXES)
+        ):
+          glue.add(after)
+      pos = j + 1
+  if "=" in text:
+    pos = 0
+    safe_floor = 0
+    while pos < n:
+      eq = text.find("=", pos)
+      if eq == -1:
+        break
+      key_end = eq
+      while key_end > 0 and text[key_end - 1] in " \t":
+        key_end -= 1
+      key_start = key_end
+      min_start = max(0, key_end - 64)
+      while key_start > min_start and text[key_start - 1] in _ENV_KEY_CHARS:
+        if (
+            text[key_start - 1] == "-"
+            and key_start >= 2
+            and text[key_start - 2] == "-"
+        ):
+          break
+        key_start -= 1
+      if (
+          key_start >= 1
+          and text[key_start - 1] == "\\"
+          and key_start < key_end
+          and text[key_start] in ("r", "n", "t")
+          and _escaped_lead_bs_ok(text, key_start)
+          and _is_safe_telemetry_key(text[key_start + 1 : key_end])
+      ):
+        key_start += 1
+      if key_end > key_start and _is_safe_telemetry_key(text[key_start:key_end]):
+        val_start = eq + 1
+        while val_start < n and text[val_start] in " \t":
+          val_start += 1
+        safe_floor = _scan_safe_telemetry_val(text, val_start, safe_floor, glue)
+      pos = eq + 1
+  if "--" in text:
+    cli_pos = 0
+    cli_safe_floor = 0
+    while cli_pos < n:
+      fm = _CLI_FLAG_NAME_RE.search(text, cli_pos)
+      if fm is None:
+        break
+      f_start, f_end = fm.start(), fm.end()
+      dd = text.find("--", f_start + 2, f_end)
+      f_end_eff = dd if dd != -1 else f_end
+      if f_end_eff < n and text[f_end_eff] in " \t":
+        if _is_safe_telemetry_key(text[f_start + 2 : f_end_eff]):
+          val_start = f_end_eff + 1
+          while val_start < n and text[val_start] in " \t":
+            val_start += 1
+          cli_safe_floor = _scan_safe_telemetry_val(
+              text, val_start, cli_safe_floor, glue
+          )
+      cli_pos = dd if dd != -1 else f_end
+  return frozenset(glue)
+
+
+def _match_token_or_jwt_at(
+    text: str,
+    g: int,
+    tok_bounds: frozenset[int],
+    spans: list[tuple[int, int, str, int, int]],
+) -> int:
+  """Matches any token or JWT starting right at glued boundary `g`; returns max end."""
+  n = len(text)
+  max_end = -1
+  for _, pat_no_b, _, repl, needs_end_b in _TOKEN_PATTERN_SPECS:
+    km = pat_no_b.match(text, g)
+    if km is not None and (
+        not needs_end_b or _is_word_boundary_end(text, km.end(), tok_bounds)
+    ):
+      spans.append((g, km.end(), repl, 1, 0))
+      if km.end() > max_end:
+        max_end = km.end()
+  km_sk = _SK_GENERIC_UNBOUNDED_RE.match(text, g)
+  if km_sk is not None and any(ch.isdigit() for ch in km_sk.group(0)):
+    spans.append((g, km_sk.end(), "[REDACTED:api-key]", 1, 0))
+    if km_sk.end() > max_end:
+      max_end = km_sk.end()
+  if text.startswith("eyJ", g):
+    p = g + 3
+    while p < n and text[p] in _B64URL_CHARS:
+      p += 1
+    if p - g >= 11 and text.startswith(".eyJ", p):
+      pe = p + 4
+      while pe < n and text[pe] in _B64URL_CHARS:
+        pe += 1
+      if pe - (p + 1) >= 11 and pe < n and text[pe] == ".":
+        se = pe + 1
+        while se < n and text[se] in _B64URL_CHARS:
+          se += 1
+        if se - (pe + 1) >= 8:
+          spans.append((g, se, "[REDACTED:jwt]", 1, 0))
+          if se > max_end:
+            max_end = se
+  return max_end
+
+
+def _trim_temp_escaped_quote(text: str, start: int, end: int) -> int:
+  """Stops a `temp:` tail before an odd backslash-escaped quote (e.g. `\\\"`)."""
+  if end < len(text) and text[end] in ('"', "'"):
+    bs_start = end
+    while bs_start > start + 5 and text[bs_start - 1] == "\\":
+      bs_start -= 1
+    if ((end - bs_start) & 1) == 1:
+      return bs_start
+  return end
 
 
 def _collect_redaction_spans(
@@ -1669,10 +1843,12 @@ def _collect_redaction_spans(
     priority_offset: int = 0,
     boundaries: frozenset[int] = frozenset(),
 ) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
-  """Collects all O(n) redaction spans on ``text`` for dual-view merging."""
+  """Collects all O(n) redaction spans on ``text`` for single-pass splicing."""
+  glue_bounds = _collect_safe_telemetry_glue_bounds(text)
+  tok_bounds = boundaries | glue_bounds if glue_bounds else boundaries
   spans, truncated, dropped = _collect_private_key_spans(text)
 
-  if boundaries:
+  if tok_bounds:
     for _, pat_no_b, prefix_re, replacement, needs_end_b in _TOKEN_PATTERN_SPECS:
       _collect_boundary_token_spans(
           text,
@@ -1680,7 +1856,7 @@ def _collect_redaction_spans(
           prefix_re,
           replacement,
           needs_end_b,
-          boundaries,
+          tok_bounds,
           spans,
       )
     _collect_boundary_token_spans(
@@ -1689,28 +1865,91 @@ def _collect_redaction_spans(
         _SK_GENERIC_PREFIX_RE,
         "[REDACTED:api-key]",
         False,
-        boundaries,
+        tok_bounds,
         spans,
         require_digit=True,
     )
   else:
-    for pattern, replacement in _TOKEN_PATTERNS:
-      for m in pattern.finditer(text):
+    for pat_b, pat_no_b, _, replacement, _ in _TOKEN_PATTERN_SPECS:
+      for m in pat_b.finditer(text):
         spans.append((m.start(), m.end(), replacement, 1, 0))
+        if replacement == "[REDACTED:google-api-key]":
+          cur_end = m.end()
+          while True:
+            km = pat_no_b.match(text, cur_end)
+            if km is None:
+              break
+            spans.append((cur_end, km.end(), replacement, 1, 0))
+            cur_end = km.end()
     for m in _SK_GENERIC_RE.finditer(text):
       if any(ch.isdigit() for ch in m.group(0)):
         spans.append((m.start(), m.end(), "[REDACTED:api-key]", 1, 0))
 
-  spans.extend(_collect_jwt_spans(text, boundaries))
+  spans.extend(_collect_jwt_spans(text, tok_bounds))
 
-  if boundaries:
+  n = len(text)
+  if spans:
+    has_eq_or_dash = "=" in text or "--" in text
+    frontier = sorted({e for _, e, _, _, _ in spans if 0 < e < n})
+    seen_frontier: set[int] = set(frontier)
+    post_floor = 0
+    while frontier:
+      next_frontier: list[int] = []
+      extra_glue: set[int] = set()
+      for p_e in frontier:
+        if p_e >= n:
+          continue
+        end_at = _match_token_or_jwt_at(text, p_e, tok_bounds, spans)
+        if end_at > p_e and end_at not in seen_frontier:
+          seen_frontier.add(end_at)
+          next_frontier.append(end_at)
+        if has_eq_or_dash:
+          k_start = p_e + 2 if text.startswith("--", p_e) else p_e
+          if text[k_start : k_start + 1] in _ENV_KEY_START_CHARS:
+            k_end = k_start
+            k_limit = min(n, k_start + 64)
+            while k_end < k_limit and text[k_end] in _ENV_KEY_CHARS:
+              k_end += 1
+            val_start = k_end
+            while val_start < n and text[val_start] in " \t":
+              val_start += 1
+            is_assign = val_start < n and text[val_start] == "="
+            is_cli_sp = k_start != p_e and val_start > k_end
+            if (is_assign or is_cli_sp) and _is_safe_telemetry_key(
+                text[k_start:k_end]
+            ):
+              rhs = val_start + 1 if is_assign else val_start
+              while rhs < n and text[rhs] in " \t":
+                rhs += 1
+              post_floor = _scan_safe_telemetry_val(
+                  text, rhs, post_floor, extra_glue
+              )
+      extra_new = extra_glue - tok_bounds
+      if extra_new:
+        tok_bounds = tok_bounds | extra_new
+        for g in sorted(extra_new):
+          end_at = _match_token_or_jwt_at(text, g, tok_bounds, spans)
+          if end_at > g and end_at not in seen_frontier:
+            seen_frontier.add(end_at)
+            next_frontier.append(end_at)
+      frontier = next_frontier
+  pre_intervals = _merge_intervals(spans)
+
+  pre_starts = [s for s, _ in pre_intervals]
+  pre_ends = [e for _, e in pre_intervals]
+  all_bounds = tok_bounds | frozenset(pre_ends) if pre_ends else tok_bounds
+  bearer_scheme_starts: set[int] = set()
+
+  if all_bounds:
     pos = 0
-    n = len(text)
     while pos < n:
       sm = _BEARER_BASIC_SCHEME_RE.search(text, pos)
       if sm is None:
         break
-      if not _is_word_boundary_start(text, sm.start(), boundaries):
+      if _overlaps_any(pre_starts, pre_ends, sm.start(), sm.end()):
+        pos = sm.end()
+        continue
+      if not _is_word_boundary_start(text, sm.start(), all_bounds):
         pos = sm.end()
         continue
       cur = sm.end()
@@ -1725,22 +1964,45 @@ def _collect_redaction_spans(
       if vm is None:
         pos = cur
         continue
-      spans.append((vm.start(), vm.end(), REDACTED, 1, 1))
-      pos = vm.end()
+      v_start, v_end = vm.start(), vm.end()
+      c_s, c_e = _covering_interval(pre_starts, pre_ends, v_start)
+      if c_e != -1 and c_e < v_end and _BEARER_BASIC_SCHEME_RE.match(text, c_e):
+        pos = c_e
+        continue
+      idx = bisect_right(pre_starts, v_start)
+      if (
+          idx < len(pre_starts)
+          and pre_starts[idx] < v_end
+          and pre_ends[idx] < v_end
+          and _BEARER_BASIC_SCHEME_RE.match(text, pre_ends[idx])
+      ):
+        if v_start < pre_starts[idx]:
+          spans.append((v_start, pre_starts[idx], REDACTED, 1, 1))
+          bearer_scheme_starts.add(sm.start())
+        pos = pre_ends[idx]
+        continue
+      spans.append((v_start, v_end, REDACTED, 1, 1))
+      bearer_scheme_starts.add(sm.start())
+      pos = v_end
   else:
     for m in _BEARER_BASIC_RE.finditer(text):
       val_start = m.start() + len(m.group(1)) + len(m.group(2))
       spans.append((val_start, m.end(), REDACTED, 1, 1))
+      bearer_scheme_starts.add(m.start())
 
   if "://" in text and "@" in text:
-    if boundaries:
+    if all_bounds:
       for m in _URL_USERINFO_UNBOUNDED_RE.finditer(text):
         scheme_end = m.start() + len(m.group(1)) - 3
+        val_start = m.start() + len(m.group(1))
+        if _overlaps_any(pre_starts, pre_ends, val_start, m.end()):
+          continue
         if any(
-            text[k].isalpha() and _is_word_boundary_start(text, k, boundaries)
+            text[k].isalpha()
+            and _is_word_boundary_start(text, k, all_bounds)
+            and not _overlaps_any(pre_starts, pre_ends, k, scheme_end)
             for k in range(m.start(), scheme_end)
         ):
-          val_start = m.start() + len(m.group(1))
           spans.append((val_start, m.end() - 1, REDACTED, 1, 1))
     else:
       for m in _URL_USERINFO_RE.finditer(text):
@@ -1748,120 +2010,219 @@ def _collect_redaction_spans(
         spans.append((val_start, m.end() - 1, REDACTED, 1, 1))
 
   if ":" in text:
-    if boundaries:
+    if all_bounds:
+      emitted_end = 0
       for m in _TEMP_TAIL_UNBOUNDED_RE.finditer(text):
         s, e = m.start(), m.end()
-        if _is_word_boundary_start(text, s, boundaries):
-          spans.append((s, e, REDACTED, 1, 1))
+        if e <= emitted_end:
           continue
-        for pm in _TEMP_PREFIX_RE.finditer(text, s + 1, e):
-          ks = pm.start()
-          if _is_word_boundary_start(
-              text, ks, boundaries
-          ) and not text.startswith("[REDACTED]", ks + 5):
-            spans.append((ks, e, REDACTED, 1, 1))
+        ks_match = -1
+        if (
+            _is_word_boundary_start(text, s, all_bounds)
+            and not _overlaps_any(pre_starts, pre_ends, s, min(e, s + 5))
+        ):
+          ks_match = s
+        else:
+          for pm in _TEMP_PREFIX_RE.finditer(text, s + 1, e):
+            ks = pm.start()
+            if (
+                _is_word_boundary_start(text, ks, all_bounds)
+                and not _overlaps_any(pre_starts, pre_ends, ks, min(e, ks + 5))
+                and not text.startswith("[REDACTED]", ks + 5)
+            ):
+              ks_match = ks
+              break
+        if ks_match == -1:
+          continue
+        end = e
+        idx = bisect_right(pre_starts, ks_match)
+        while idx < len(pre_starts) and pre_starts[idx] < end:
+          p_e = pre_ends[idx]
+          if p_e < end and (
+              p_e in bearer_scheme_starts or _SENSITIVE_HEADER_RE.match(text, p_e)
+          ):
+            end = p_e
             break
+          idx += 1
+        end = _trim_temp_escaped_quote(text, ks_match, end)
+        if end > ks_match:
+          spans.append((ks_match, end, REDACTED, 1, 1))
+          emitted_end = end
     else:
       for m in _TEMP_TAIL_RE.finditer(text):
-        spans.append((m.start(), m.end(), REDACTED, 1, 1))
+        end = _trim_temp_escaped_quote(text, m.start(), m.end())
+        spans.append((m.start(), end, REDACTED, 1, 1))
 
+  cli_line_cache = [-1]
+  cli_no_quote: dict[str, int] = {}
   if "--" in text:
-    for m in _CLI_FLAG_RE.finditer(text):
-      flag_token = m.group(1)
-      sep = m.group(2)
-      full = m.group(0)
-      val = full[len(flag_token) + len(sep) :]
-      if not is_sensitive_key(flag_token[2:]):
+    cli_pos = 0
+    while cli_pos < n:
+      fm = _CLI_FLAG_NAME_RE.search(text, cli_pos)
+      if fm is None:
+        break
+      f_start, f_end = fm.start(), fm.end()
+      dd = text.find("--", f_start + 2, f_end)
+      f_end_eff = dd if dd != -1 else f_end
+      if f_start > 0 and text[f_start - 1] == "-":
+        cli_pos = dd if dd != -1 else f_end
         continue
-      if val.startswith(REDACTED) or val in ('""', "''"):
-        continue
-      if sep != "=" and val.startswith("--"):
-        continue
-      val_start = m.start() + len(flag_token) + len(sep)
-      spans.append((val_start, m.end(), REDACTED, 1, 1))
-
-    if boundaries:
-      # Catch sensitive CLI flags separated from their value solely by an ANSI
-      # escape or inline control sequence (e.g. "--api-key\x1b[31msec\x1b[0mret").
-      for fm in _CLI_FLAG_NAME_RE.finditer(text):
-        f_start = fm.start()
-        f_end = fm.end()
-        for b in range(f_start + 4, f_end + 1):
+      handled_boundary = False
+      if boundaries:
+        for b in range(f_start + 4, f_end_eff + 1):
           if b not in boundaries:
+            continue
+          if text.startswith("--", b):
+            cli_pos = b
+            handled_boundary = True
+            break
+          if text.startswith(REDACTED, b):
             continue
           if not is_sensitive_key(text[f_start + 2 : b]):
             continue
-          vm = _CLI_FLAG_VAL_RE.match(text, b)
-          if vm is None:
+          val_end = _scan_assign_val_end(
+              text, b, _CLI_STOP_CHARS, cli_line_cache, cli_no_quote
+          )
+          if val_end <= b:
             continue
-          val = vm.group(0)
+          val = text[b:val_end]
           if val.startswith(REDACTED) or val in ('""', "''") or val.startswith("--"):
             continue
-          spans.append((vm.start(), vm.end(), REDACTED, 1, 1))
+          spans.append((b, val_end, REDACTED, 1, 1))
+          cli_pos = max(f_end_eff, val_end)
+          handled_boundary = True
           break
+      if handled_boundary:
+        continue
+      if f_end_eff < n and text[f_end_eff] in ("=", " ", "\t"):
+        sep = text[f_end_eff]
+        val_start = f_end_eff + 1
+        if sep != "=":
+          while val_start < n and text[val_start] in " \t":
+            val_start += 1
+        flag_name = text[f_start + 2 : f_end_eff]
+        if not is_sensitive_key(flag_name):
+          cli_pos = dd if dd != -1 else val_start
+          continue
+        if sep != "=" and text.startswith("--", val_start):
+          cli_pos = val_start
+          continue
+        val_end = _scan_assign_val_end(
+            text, val_start, _CLI_STOP_CHARS, cli_line_cache, cli_no_quote
+        )
+        if val_end <= val_start:
+          cli_pos = dd if dd != -1 else val_start
+          continue
+        val = text[val_start:val_end]
+        if val.startswith(REDACTED) or val in ('""', "''"):
+          cli_pos = val_end
+          continue
+        spans.append((val_start, val_end, REDACTED, 1, 1))
+        cli_pos = val_end
+      else:
+        cli_pos = dd if dd != -1 else f_end
 
   earlier_intervals = _merge_intervals(spans)
   spans.extend(
-      _collect_sensitive_header_spans(text, earlier_intervals, boundaries)
+      _collect_sensitive_header_spans(text, earlier_intervals, all_bounds)
   )
 
   if "=" in text:
-    if boundaries:
-      # Anchor on '=' with str.find() for strictly O(n) scanning with zero
-      # backtracking over long non-assignment runs.
-      n = len(text)
-      pos = 0
-      while pos < n:
-        eq = text.find("=", pos)
-        if eq == -1:
+    prior_intervals = _merge_intervals(spans)
+    prior_starts = [s for s, _ in prior_intervals]
+    prior_ends = [e for _, e in prior_intervals]
+    n_prior = len(prior_starts)
+    p_idx = 0
+    env_line_cache = [-1]
+    env_no_quote: dict[str, int] = {}
+    pos = 0
+    while pos < n:
+      eq = text.find("=", pos)
+      if eq == -1:
+        break
+      while p_idx < n_prior and prior_ends[p_idx] <= eq:
+        p_idx += 1
+      if p_idx < n_prior and prior_starts[p_idx] <= eq:
+        pos = eq + 1
+        continue
+      key_end = eq
+      while key_end > 0 and text[key_end - 1] in " \t":
+        key_end -= 1
+      key_start = key_end
+      min_start = max(0, key_end - 64)
+      while key_start > min_start and text[key_start - 1] in _ENV_KEY_CHARS:
+        if (
+            text[key_start - 1] == "-"
+            and key_start >= 2
+            and text[key_start - 2] == "-"
+        ):
           break
-        key_end = eq
-        while key_end > 0 and text[key_end - 1] in " \t":
-          key_end -= 1
-        key_start = key_end
-        min_start = max(0, key_end - 64)
-        while key_start > min_start and text[key_start - 1] in _ENV_KEY_CHARS:
-          key_start -= 1
-        matched_key = False
-        if key_end - key_start >= 2:
-          for k in range(key_start, key_end - 1):
-            if text[k] not in _ENV_KEY_START_CHARS:
-              continue
-            if (
-                k == 0
-                or text[k - 1] not in _HEADER_PRE_CHARS
-                or k in boundaries
-            ):
-              if is_sensitive_key(text[k:key_end]):
-                matched_key = True
-                break
-        if not matched_key:
+        key_start -= 1
+      # Clamp past any preceding already-redacted span (e.g. ghp_...token=sec).
+      if p_idx > 0 and prior_ends[p_idx - 1] > key_start and prior_ends[p_idx - 1] <= key_end:
+        key_start = max(key_start, prior_ends[p_idx - 1])
+      if key_end - key_start < 2:
+        pos = eq + 1
+        continue
+      # Skip or advance past valid escaped breaks (\r, \n, \t) at key start.
+      if (
+          key_start >= 1
+          and text[key_start - 1] == "\\"
+          and text[key_start] in ("r", "n", "t")
+          and _escaped_lead_bs_ok(text, key_start)
+      ):
+        orig_key = text[key_start:key_end]
+        stripped_key = text[key_start + 1 : key_end]
+        if _is_safe_telemetry_key(stripped_key):
           pos = eq + 1
           continue
-        val_start = eq + 1
-        while val_start < n and text[val_start] in " \t":
-          val_start += 1
-        vm = _ENV_ASSIGN_VAL_RE.match(text, val_start)
-        if vm is None:
-          pos = eq + 1
+        if not is_sensitive_key(orig_key) and is_sensitive_key(stripped_key):
+          key_start += 1
+          if key_end - key_start < 2:
+            pos = eq + 1
+            continue
+      if _is_safe_telemetry_key(text[key_start:key_end]):
+        pos = eq + 1
+        continue
+      matched_key = False
+      for k in range(key_start, key_end - 1):
+        if text[k] not in _ENV_KEY_START_CHARS:
           continue
-        val = vm.group(0)
-        if val in ('""', "''") or val.startswith("[REDACTED"):
-          pos = vm.end()
-          continue
-        spans.append((val_start, vm.end(), REDACTED, 1, 1))
-        pos = vm.end()
-    else:
-      for m in _ENV_ASSIGN_RE.finditer(text):
-        key, sep = m.group(1), m.group(2)
-        full = m.group(0)
-        val = full[len(key) + len(sep) :]
-        if not is_sensitive_key(key):
-          continue
-        if val in ('""', "''") or val.startswith("[REDACTED"):
-          continue
-        val_start = m.start() + len(key) + len(sep)
-        spans.append((val_start, m.end(), REDACTED, 1, 1))
+        if (
+            k == key_start
+            or text[k - 1] not in _HEADER_PRE_CHARS
+            or k in all_bounds
+            or text[k - 1].isdigit()
+            or (text[k].isupper() and text[k - 1].islower())
+        ):
+          cand = text[k:key_end]
+          if k > key_start and (text[k - 1].isdigit() or text[k - 1] not in _HEADER_PRE_CHARS) and _is_safe_telemetry_key(cand):
+            matched_key = False
+            break
+          if is_sensitive_key(cand):
+            matched_key = True
+            break
+      if not matched_key:
+        pos = eq + 1
+        continue
+      val_start = eq + 1
+      while val_start < n and text[val_start] in " \t":
+        val_start += 1
+      val_end = _scan_assign_val_end(
+          text, val_start, _ENV_STOP_CHARS, env_line_cache, env_no_quote
+      )
+      if val_end <= val_start:
+        pos = eq + 1
+        continue
+      val = text[val_start:val_end]
+      if val in ('""', "''") or val.startswith("[REDACTED"):
+        pos = val_end
+        continue
+      if p_idx < n_prior and prior_starts[p_idx] <= val_start and prior_ends[p_idx] >= val_end:
+        pos = val_end
+        continue
+      spans.append((val_start, val_end, REDACTED, 1, 1))
+      pos = val_end
 
   if priority_offset:
     spans = [
@@ -1872,68 +2233,8 @@ def _collect_redaction_spans(
 
 def _redact_text_core(text: str, st: SanitizeStats) -> str:
   """Single-pass linear-time redaction on text free of ANSI/inline controls."""
-  current = _redact_private_keys(text, st)
-
-  for pattern, replacement in _TOKEN_PATTERNS:
-    current, count = pattern.subn(replacement, current)
-    st.redactions += count
-
-  def _replace_sk(match: re.Match[str]) -> str:
-    tok = match.group(0)
-    if any(ch.isdigit() for ch in tok):
-      st.redactions += 1
-      return "[REDACTED:api-key]"
-    return tok
-
-  current = _SK_GENERIC_RE.sub(_replace_sk, current)
-  current = _redact_jwts_linear(current, st)
-
-  def _replace_bearer(match: re.Match[str]) -> str:
-    st.redactions += 1
-    return f"{match.group(1)}{match.group(2)}{REDACTED}"
-
-  current = _BEARER_BASIC_RE.sub(_replace_bearer, current)
-
-  def _replace_userinfo(match: re.Match[str]) -> str:
-    st.redactions += 1
-    return f"{match.group(1)}{REDACTED}@"
-
-  current = _URL_USERINFO_RE.sub(_replace_userinfo, current)
-
-  current, temp_count = _TEMP_TAIL_RE.subn(REDACTED, current)
-  st.redactions += temp_count
-
-  def _replace_cli_flag(match: re.Match[str]) -> str:
-    flag_token = match.group(1)
-    sep = match.group(2)
-    full = match.group(0)
-    val = full[len(flag_token) + len(sep) :]
-    flag_name = flag_token[2:]
-    if not is_sensitive_key(flag_name):
-      return full
-    if val.startswith(REDACTED) or val in ('""', "''"):
-      return full
-    if sep != "=" and val.startswith("--"):
-      return full
-    st.redactions += 1
-    return f"{flag_token}{sep}{REDACTED}"
-
-  current = _CLI_FLAG_RE.sub(_replace_cli_flag, current)
-  current = _redact_sensitive_headers(current, st)
-
-  def _replace_env_assign(match: re.Match[str]) -> str:
-    key, sep = match.group(1), match.group(2)
-    full = match.group(0)
-    val = full[len(key) + len(sep) :]
-    if not is_sensitive_key(key):
-      return full
-    if val in ('""', "''") or val.startswith("[REDACTED"):
-      return full
-    st.redactions += 1
-    return f"{key}{sep}{REDACTED}"
-
-  current = _ENV_ASSIGN_RE.sub(_replace_env_assign, current)
-  return current
+  spans, trunc, dropped = _collect_redaction_spans(text)
+  return _apply_merged_spans(text, spans, st, trunc, dropped)
 
 
 def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
@@ -1983,34 +2284,9 @@ def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
       )
       all_spans.append((o_start, o_end, repl, red_count, prio))
 
-  if not all_spans:
-    return text
-
-  all_spans.sort(key=lambda sp: (sp[0], -(sp[1] - sp[0]), sp[4]))
-  merged: list[list[Any]] = []
-  for s_start, s_end, repl, red_count, _prio in all_spans:
-    if not merged:
-      merged.append([s_start, s_end, repl, red_count])
-      continue
-    prev = merged[-1]
-    if s_start >= prev[1]:
-      merged.append([s_start, s_end, repl, red_count])
-    elif s_end <= prev[1]:
-      continue
-    else:
-      prev[1] = s_end
-      prev[2] = REDACTED
-      prev[3] = max(prev[3], red_count)
-
-  out_parts: list[str] = []
-  copied = 0
-  for m_start, m_end, repl, red_count in merged:
-    out_parts.append(text[copied:m_start])
-    out_parts.append(repl)
-    st.redactions += red_count
-    copied = m_end
-  out_parts.append(text[copied:])
-  return "".join(out_parts)
+  if all_spans:
+    return _apply_merged_spans(text, all_spans, st)
+  return text
 
 
 def sanitize_string(
