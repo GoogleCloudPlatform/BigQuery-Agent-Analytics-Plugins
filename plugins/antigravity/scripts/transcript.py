@@ -326,6 +326,7 @@ def steps_to_rows(
     step_tool_meta: Mapping[str, Mapping[str, Any]] | None = None,
     pending_planner_tool_names: list[str] | None = None,
     planner_call_indices: list[int] | None = None,
+    emitted_planner_meta: list[dict[str, int | None]] | None = None,
     hook_context: Mapping[str, Any] | None = None,
     writer_mode: str = "hook+transcript",
 ) -> list[dict[str, Any]]:
@@ -561,6 +562,11 @@ def steps_to_rows(
         emitted_steps.add(step_idx)
       if has_int_idx and emitted_planner_steps is not None:
         emitted_planner_steps.add(step_idx)
+      if emitted_planner_meta is not None:
+        emitted_planner_meta.append({
+            "step_index": step_idx if has_int_idx else None,
+            "call_index": call_index_val,
+        })
       return row
 
     if stype == "ERROR_MESSAGE":

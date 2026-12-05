@@ -165,10 +165,21 @@ def _is_hex_hash(value: Any) -> bool:
   )
 
 
+_ALLOWED_PRIVACY_MODES = frozenset({"full", "metadata_only"})
+
+
+def _sanitize_privacy_mode(raw: Any) -> str | None:
+  if not isinstance(raw, str):
+    return None
+  cleaned = raw.strip().lower()
+  return cleaned if cleaned in _ALLOWED_PRIVACY_MODES else None
+
+
 def _default_state(conversation_id: str) -> dict[str, Any]:
   return {
       "version": _STATE_VERSION,
       "conversation_id": conversation_id,
+      "privacy_mode": "",
       "updated_at": time.time(),
       "session_started": False,
       "invocation_num": 0,
@@ -588,6 +599,9 @@ def _read_replay_file(
   merged["emitted_planner_step_calls"] = _sanitize_step_call_map(
       parsed.get("emitted_planner_step_calls")
   )
+  replay_pm = _sanitize_privacy_mode(parsed.get("privacy_mode"))
+  if replay_pm is not None:
+    merged["privacy_mode"] = replay_pm
   emitted = parsed.get("emitted_steps")
   if isinstance(emitted, list):
     merged["emitted_steps"] = [
@@ -657,6 +671,7 @@ def _read_state_file(
     return _default_state(conversation_id)
   merged = _default_state(conversation_id)
   merged.update(parsed)
+  merged["privacy_mode"] = _sanitize_privacy_mode(merged.get("privacy_mode")) or ""
   if not isinstance(merged.get("open_tool_spans"), dict):
     merged["open_tool_spans"] = {}
   if not isinstance(merged.get("completed_tool_spans"), dict):
@@ -1022,6 +1037,9 @@ def locked_conversation_state(
     _drop_text_for_privacy_mode(state, privacy_mode)
     yield state
     if write_back:
+      normalized_pm = _sanitize_privacy_mode(privacy_mode)
+      if normalized_pm is not None:
+        state["privacy_mode"] = normalized_pm
       _drop_text_for_privacy_mode(state, privacy_mode)
       _write_state_atomic(state_path, state)
       if os.path.lexists(replay_path) and not os.path.islink(replay_path):
@@ -1179,9 +1197,18 @@ def _build_replay_checkpoint(
   reply_truncated = bool(raw_state.get("last_assistant_text_truncated") is True)
   raw_reply = raw_state.get("last_assistant_text")
   replay_reply_text = ""
+  owner_privacy_mode = _sanitize_privacy_mode(raw_state.get("privacy_mode"))
+  effective_privacy_mode = (
+      owner_privacy_mode
+      if owner_privacy_mode is not None
+      else _sanitize_privacy_mode(privacy_mode)
+  )
   # Only a paused/active turn in full mode keeps redacted reply text for a
   # deferred Stop fallback; metadata_only drops reply text and keeps only bytes.
-  if privacy_mode == "metadata_only":
+  # Always prefer the owning conversation's saved privacy policy over the
+  # sweeping workspace's privacy_mode so another workspace's metadata_only Stop
+  # never wipes a full-mode conversation's saved reply.
+  if effective_privacy_mode == "metadata_only":
     reply_truncated = False
   elif (turn_active or turn_preseeded) and isinstance(raw_reply, str) and raw_reply:
     raw_ver = raw_state.get("version")
@@ -1335,6 +1362,8 @@ def _build_replay_checkpoint(
   }
   if replay_reply_text:
     ckpt["last_assistant_text"] = replay_reply_text
+  if owner_privacy_mode is not None:
+    ckpt["privacy_mode"] = owner_privacy_mode
   return ckpt
 
 

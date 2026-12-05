@@ -51,7 +51,8 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   so your coding session is never blocked. Hook `stdin` payloads are bounded at
   **4 MiB**; oversized hook payloads are skipped fail-open (printing
   `{"decision": "allow"}` for `PreToolUse` or `{}` for other hooks, exiting `0`,
-  and recording a diagnostic line in `<state_dir>/errors.log` when enabled)
+  and recording a diagnostic line in `<state_dir>/errors.log` when a workspace
+  path or `cwd` can be recovered and telemetry is enabled)
   rather than emitting a truncated hook row, while transcript tailing recovers
   steps from `transcript_full.jsonl` (stream-skipping individual lines over
   4 MiB).
