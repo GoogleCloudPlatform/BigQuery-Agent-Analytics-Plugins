@@ -852,21 +852,23 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             outer_server = LoopbackBQServer()
             self.server = outer_server
             try:
-                with (
-                    mock.patch.object(
-                        LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
-                    ),
-                    mock.patch.object(
-                        tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
-                    ),
-                    mock.patch(
-                        f"{__name__}.LoopbackBQServer",
-                        side_effect=OSError("simulated server bind failure"),
-                    ),
+                with mock.patch.object(
+                    LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
                 ):
-                    with self.assertRaisesRegex(OSError, "simulated server bind failure"):
-                        with self._isolated_layer():
-                            self.fail("layer should not yield when server construction fails")
+                    with mock.patch.object(
+                        tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
+                    ):
+                        with mock.patch(
+                            f"{__name__}.LoopbackBQServer",
+                            side_effect=OSError("simulated server bind failure"),
+                        ):
+                            with self.assertRaisesRegex(
+                                OSError, "simulated server bind failure"
+                            ):
+                                with self._isolated_layer():
+                                    self.fail(
+                                        "layer should not yield when server construction fails"
+                                    )
 
                 self.assertEqual(len(owned_tds), 1)
                 pre_yield_tmp_dir = Path(owned_tds[0].name)
@@ -880,42 +882,40 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 self.server = None
 
             # (b) Partial host setup failure inside the yielded body.
-            with (
-                mock.patch.object(
-                    LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
-                ),
-                mock.patch.object(
-                    tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
-                ),
+            with mock.patch.object(
+                LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
             ):
-                with self.assertRaisesRegex(OSError, "simulated mkdir failure"):
+                with mock.patch.object(
+                    tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
+                ):
+                    with self.assertRaisesRegex(OSError, "simulated mkdir failure"):
+                        with self._isolated_layer():
+                            self._enable()
+                            first = self._host_dir("app-first")
+                            second_install_root = self.home / ".gemini" / "app-second"
+                            layer_tmp_dir = self.home.parent
+                            first_server = self.server
+                            with mock.patch.object(
+                                Path, "mkdir", autospec=True, side_effect=_fail_second_host_mkdir
+                            ):
+                                self._host_dir("app-second")
+
+                    self.assertEqual(closed_servers, [first_server])
+                    self.assertIsNone(self.server)
+                    self.assertEqual(self.home, outer_home)
+                    self.assertEqual(self.workspace, outer_workspace)
+                    self.assertFalse(first.exists())
+                    self.assertFalse(second_install_root.exists())
+                    self.assertFalse(layer_tmp_dir.exists())
+                    self.assertEqual(self._status()["plugin_data"]["source"], "unset")
+
                     with self._isolated_layer():
-                        self._enable()
-                        first = self._host_dir("app-first")
-                        second_install_root = self.home / ".gemini" / "app-second"
-                        layer_tmp_dir = self.home.parent
-                        first_server = self.server
-                        with mock.patch.object(
-                            Path, "mkdir", autospec=True, side_effect=_fail_second_host_mkdir
-                        ):
-                            self._host_dir("app-second")
+                        second_server = self.server
+                        out = self._status()
+                        self.assertEqual(out["plugin_data"]["source"], "unset")
+                        self.assertEqual(out["plugin_data"].get("candidates", []), [])
 
-                self.assertEqual(closed_servers, [first_server])
-                self.assertIsNone(self.server)
-                self.assertEqual(self.home, outer_home)
-                self.assertEqual(self.workspace, outer_workspace)
-                self.assertFalse(first.exists())
-                self.assertFalse(second_install_root.exists())
-                self.assertFalse(layer_tmp_dir.exists())
-                self.assertEqual(self._status()["plugin_data"]["source"], "unset")
-
-                with self._isolated_layer():
-                    second_server = self.server
-                    out = self._status()
-                    self.assertEqual(out["plugin_data"]["source"], "unset")
-                    self.assertEqual(out["plugin_data"].get("candidates", []), [])
-
-                self.assertEqual(closed_servers, [first_server, second_server])
+                    self.assertEqual(closed_servers, [first_server, second_server])
         finally:
             for td in owned_tds:
                 td.cleanup()
@@ -970,23 +970,21 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             else (PermissionError, NotADirectoryError)
         )
         try:
-            with (
-                mock.patch.object(
-                    LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
-                ),
-                mock.patch.object(
-                    tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
-                ),
-                mock.patch("os.unlink", side_effect=_deny_locked_unlink),
+            with mock.patch.object(
+                LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
             ):
-                with self.assertRaises(expected_exc) as cm:
-                    with self._isolated_layer():
-                        host = self._host_dir("app-locked")
-                        locked_file = host / "spool" / "locked-cleanup-sentinel.json"
-                        locked_file.write_text("{}", encoding="utf-8")
-                        locked_stat_holder.append(os.lstat(locked_file))
-                        locked_tmp_dir = self.home.parent
-                        layer_server = self.server
+                with mock.patch.object(
+                    tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
+                ):
+                    with mock.patch("os.unlink", side_effect=_deny_locked_unlink):
+                        with self.assertRaises(expected_exc) as cm:
+                            with self._isolated_layer():
+                                host = self._host_dir("app-locked")
+                                locked_file = host / "spool" / "locked-cleanup-sentinel.json"
+                                locked_file.write_text("{}", encoding="utf-8")
+                                locked_stat_holder.append(os.lstat(locked_file))
+                                locked_tmp_dir = self.home.parent
+                                layer_server = self.server
 
             if not isinstance(cm.exception, PermissionError):
                 self.assertIsInstance(cm.exception.__context__, PermissionError)
@@ -1015,20 +1013,18 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             raise RuntimeError("simulated server close failure")
 
         try:
-            with (
-                mock.patch.object(
-                    LoopbackBQServer, "close", autospec=True, side_effect=_failing_close
-                ),
-                mock.patch.object(
+            with mock.patch.object(
+                LoopbackBQServer, "close", autospec=True, side_effect=_failing_close
+            ):
+                with mock.patch.object(
                     tempfile,
                     "TemporaryDirectory",
                     side_effect=_tracking_close_fail_tempdir,
-                ),
-            ):
-                with self.assertRaisesRegex(RuntimeError, "simulated server close failure"):
-                    with self._isolated_layer():
-                        self._host_dir("app-close-fail")
-                        close_fail_tmp_dir = self.home.parent
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "simulated server close failure"):
+                        with self._isolated_layer():
+                            self._host_dir("app-close-fail")
+                            close_fail_tmp_dir = self.home.parent
 
             self.assertEqual([Path(td.name) for td in close_fail_tds], [close_fail_tmp_dir])
             self.assertIsNone(self.server)
@@ -1067,26 +1063,24 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             orig_cleanup(td)
 
         try:
-            with (
-                mock.patch.object(
-                    LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
-                ),
-                mock.patch.object(
-                    tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
-                ),
-                mock.patch.object(
-                    orig_tempdir,
-                    "cleanup",
-                    autospec=True,
-                    side_effect=_failing_cleanup,
-                ),
+            with mock.patch.object(
+                LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
             ):
-                with self.assertRaisesRegex(AssertionError, "primary test failure"):
-                    with self._isolated_layer():
-                        self._host_dir("app-body-fail")
-                        target_tmp_holder.append(self.home.parent)
-                        layer_server = self.server
-                        raise AssertionError("primary test failure")
+                with mock.patch.object(
+                    tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
+                ):
+                    with mock.patch.object(
+                        orig_tempdir,
+                        "cleanup",
+                        autospec=True,
+                        side_effect=_failing_cleanup,
+                    ):
+                        with self.assertRaisesRegex(AssertionError, "primary test failure"):
+                            with self._isolated_layer():
+                                self._host_dir("app-body-fail")
+                                target_tmp_holder.append(self.home.parent)
+                                layer_server = self.server
+                                raise AssertionError("primary test failure")
 
             # Verify cleanup ran for the layer directory exactly once even
             # though the body raised.
