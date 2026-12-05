@@ -1077,13 +1077,20 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertEqual(sanitize.redact_text(out_stream, stats=again), out_stream)
     self.assertEqual(again.redactions, 0)
 
-    # A NUL inside a split secret is still completely scrubbed.
+    # A NUL inside a split secret is still completely scrubbed without
+    # swallowing the following NUL-separated argument ("file2").
     split_sec = "file1\x00" + "ya29" + "\x00.nul_split_secret_1234567890\x00file2"
     out_split = sanitize.redact_text(split_sec)
     self.assertNotIn("nul_split_secret", out_split)
     self.assertNotIn("ya29", out_split)
-    self.assertIn("[REDACTED:google-oauth-token]", out_split)
-    self.assertTrue(out_split.startswith("file1\x00"))
+    self.assertEqual(
+        out_split, "file1\x00[REDACTED:google-oauth-token]\x00file2"
+    )
+    again_split = sanitize.SanitizeStats()
+    self.assertEqual(
+        sanitize.redact_text(out_split, stats=again_split), out_split
+    )
+    self.assertEqual(again_split.redactions, 0)
 
   def test_dual_view_cookie_and_set_cookie_preserve_inner_secret_redactions(
       self,
@@ -1915,6 +1922,181 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertNotIn("tok1", out)
         self.assertEqual(sanitize.redact_text(out), out)
         self.assertEqual(sanitize.redact_text(f"\x1b[0m{raw}"), f"\x1b[0m{out}")
+
+  def test_osc_hyperlinks_stripped_for_bel_and_st_terminators(self) -> None:
+    oauth = "ya29" + ".a0AfH6SMA_osc_secret_12345"
+    cases = [
+        (
+            "bel_hyperlink_label_only",
+            "\x1b]8;;https://example.com?token=secret123\x07report\x1b]8;;\x07",
+            ["secret123", "example.com", "\x1b]"],
+            "report",
+        ),
+        (
+            "st_hyperlink_label_only",
+            "\x1b]8;;https://example.com?token=secret123\x1b\\report\x1b]8;;\x1b\\",
+            ["secret123", "example.com", "\x1b]"],
+            "report",
+        ),
+        (
+            "bel_hyperlink_with_visible_secret",
+            "\x1b]8;;https://user:pass@example.com/a\x07Bearer tok_secret_99\x1b]8;;\x07",
+            ["user:pass", "example.com", "tok_secret_99", "\x1b]"],
+            "Bearer [REDACTED]",
+        ),
+        (
+            "st_osc0_window_title_secret",
+            f"\x1b]0;title {oauth}\x1b\\ok",
+            [oauth, "osc_secret", "\x1b]"],
+            "ok",
+        ),
+        (
+            "osc_inside_split_visible_secret",
+            "ya29\x1b]8;;https://example.com?token=inner\x07.split_oauth_secret_1234567890\x1b]8;;\x07",
+            ["inner", "split_oauth_secret", "example.com", "\x1b]"],
+            "[REDACTED:google-oauth-token]",
+        ),
+    ]
+    for label, raw, forbidden, expected in cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+    # Unterminated OSC falls back to redacting any embedded secret visibly.
+    unterm = "\x1b]8;;https://example.com?token=unterm_secret_99"
+    out_unterm = sanitize.redact_text(unterm)
+    self.assertNotIn("unterm_secret_99", out_unterm)
+    self.assertIn("[REDACTED]", out_unterm)
+
+  def test_nul_separated_argv_preserves_following_flags_and_records(
+      self,
+  ) -> None:
+    oauth = "ya29" + ".a0AfH6SMA_argv_secret_123456"
+    ghp = "ghp_" + "A1b2C3d4E5f6" * 3
+    sk = "sk-" + "abcdefghij0123456789xyz"
+    cases = [
+        (
+            "argv_oauth_followed_by_verbose",
+            f"curl\x00--token\x00{oauth}\x00--verbose\x00https://example.com",
+            f"curl\x00--token\x00[REDACTED:google-oauth-token]\x00--verbose\x00https://example.com",
+        ),
+        (
+            "argv_ghp_followed_by_verbose",
+            f"gh\x00--token\x00{ghp}\x00--verbose",
+            "gh\x00--token\x00[REDACTED:github-token]\x00--verbose",
+        ),
+        (
+            "argv_sk_followed_by_verbose",
+            f"tool\x00{sk}\x00--verbose",
+            "tool\x00[REDACTED:api-key]\x00--verbose",
+        ),
+        (
+            "argv_cli_flag_space_arg_followed_by_verbose",
+            "cmd\x00--api-key\x00mysecret123\x00--verbose",
+            "cmd\x00--api-key\x00[REDACTED]\x00--verbose",
+        ),
+        (
+            "argv_cli_flag_eq_arg_followed_by_verbose",
+            "cmd\x00--api-key=mysecret123\x00--verbose",
+            "cmd\x00--api-key=[REDACTED]\x00--verbose",
+        ),
+        (
+            "env_nul_list_followed_by_path",
+            "API_KEY=mysecret123\x00PATH=/usr/bin",
+            "API_KEY=[REDACTED]\x00PATH=/usr/bin",
+        ),
+        (
+            "argv_header_followed_by_verbose",
+            "curl\x00-H\x00X-Api-Key: mysecret123\x00--verbose",
+            "curl\x00-H\x00X-Api-Key: [REDACTED]\x00--verbose",
+        ),
+        (
+            "argv_bearer_followed_by_verbose",
+            "curl\x00Authorization: Bearer mysecret123\x00--verbose",
+            "curl\x00Authorization: Bearer [REDACTED]\x00--verbose",
+        ),
+        (
+            "argv_temp_followed_by_verbose",
+            "cmd\x00temp:secret99\x00--verbose",
+            "cmd\x00[REDACTED]\x00--verbose",
+        ),
+        (
+            "argv_url_port_and_separate_email_arg_not_fused",
+            "curl\x00https://example.com:8080\x00alice@example.com",
+            "curl\x00https://example.com:8080\x00alice@example.com",
+        ),
+    ]
+    for label, raw, expected in cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_unquoted_literal_backslash_and_key_shaped_url_username_redacted(
+      self,
+  ) -> None:
+    aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+    ghp = "ghp_" + "A1b2C3d4E5f6" * 3
+    cases = [
+        (
+            "domain_runner_backslash_r",
+            r"CREDENTIALS=DOMAIN\runner:SuperSecret123",
+            ["DOMAIN", "runner", "SuperSecret123"],
+            "CREDENTIALS=[REDACTED]",
+        ),
+        (
+            "domain_nathan_backslash_n",
+            r"PASSWORD=CORP\nathan:MyPass456",
+            ["CORP", "nathan", "MyPass456"],
+            "PASSWORD=[REDACTED]",
+        ),
+        (
+            "domain_thomas_backslash_t",
+            r"SECRET=ACME\thomas:TopSecret789",
+            ["ACME", "thomas", "TopSecret789"],
+            "SECRET=[REDACTED]",
+        ),
+        (
+            "json_escaped_newline_after_env_still_stops",
+            r'{"env": "API_KEY=secret123\n", "env2": "API_KEY=secret456\r\n"}',
+            ["secret123", "secret456"],
+            r'{"env": "API_KEY=[REDACTED]\n", "env2": "API_KEY=[REDACTED]\r\n"}',
+        ),
+        (
+            "url_aws_username_with_separate_password",
+            f"https://{aws_key}:wJalrXUtnFEMI@example.com/v1",
+            [aws_key, "wJalrXUtnFEMI"],
+            "https://[REDACTED]@example.com/v1",
+        ),
+        (
+            "url_ghp_username_with_separate_password",
+            f"https://{ghp}:SuperSecretPass99@github.com/org/repo",
+            [ghp, "SuperSecretPass99"],
+            "https://[REDACTED]@github.com/org/repo",
+        ),
+        (
+            "url_plain_username_with_key_shaped_password",
+            f"https://alice:{aws_key}@example.com/v1",
+            ["alice", aws_key],
+            "https://[REDACTED]@example.com/v1",
+        ),
+    ]
+    for label, raw, forbidden, expected in cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
 
 
 if __name__ == "__main__":

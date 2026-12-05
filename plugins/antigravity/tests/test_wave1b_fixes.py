@@ -933,6 +933,8 @@ class TestDrainerWindowsSpawnAndIdleExitRace(unittest.TestCase):
   def test_drain_destination_reacquires_lock_when_file_arrives_at_idle_exit(
       self,
   ) -> None:
+    if drainer.fcntl is None:
+      self.skipTest("requires POSIX fcntl file locking")
     dest = spool.destination_dir(self.cfg)
     spool.ensure_secure_dir(dest, root_boundary=self.spool_root)
 
@@ -1005,6 +1007,8 @@ class TestDrainerWindowsSpawnAndIdleExitRace(unittest.TestCase):
   def test_drain_destination_yields_when_peer_acquires_lock_on_wakeup(
       self,
   ) -> None:
+    if drainer.fcntl is None:
+      self.skipTest("requires POSIX fcntl file locking")
     dest = spool.destination_dir(self.cfg)
     spool.ensure_secure_dir(dest, root_boundary=self.spool_root)
 

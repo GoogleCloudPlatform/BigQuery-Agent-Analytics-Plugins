@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 import json
 import re
@@ -322,6 +322,7 @@ _ABS_PATH_RE = re.compile(
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])"
 )
+_OSC_ESCAPE_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _INLINE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _ANSI_OR_INLINE_CTRL_RE = re.compile(
@@ -1122,6 +1123,26 @@ def _build_views(
   )
 
 
+def _extract_nul_bounds(text: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+  """Returns sorted NUL boundary offsets in collapsed and spaced view coords."""
+  c_nul_bounds: list[int] = []
+  s_nul_bounds: list[int] = []
+  c_pos = 0
+  s_pos = 0
+  pos = 0
+  for m in _ANSI_OR_INLINE_CTRL_RE.finditer(text):
+    seg_len = m.start() - pos
+    if seg_len > 0:
+      c_pos += seg_len
+      s_pos += seg_len
+    if "\x00" in m.group(0):
+      c_nul_bounds.append(c_pos)
+      s_nul_bounds.append(s_pos)
+    s_pos += 1
+    pos = m.end()
+  return tuple(c_nul_bounds), tuple(s_nul_bounds)
+
+
 def _is_word_boundary_start(
     text: str, idx: int, boundaries: frozenset[int]
 ) -> bool:
@@ -1423,6 +1444,7 @@ def _collect_sensitive_header_spans(
     text: str,
     earlier_intervals: list[tuple[int, int]] | None = None,
     boundaries: frozenset[int] = frozenset(),
+    nul_bounds: tuple[int, ...] = (),
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects O(n) sensitive HTTP header value spans on ``text``."""
   spans: list[tuple[int, int, str, int, int]] = []
@@ -1474,10 +1496,15 @@ def _collect_sensitive_header_spans(
         if len(ctx.quote_stack) >= 2 and closer.endswith('\\"')
         else ""
     )
+    hdr_stop = max(start, ctx.trimmed_line_stop)
+    if nul_bounds:
+      nb_idx = bisect_right(nul_bounds, start)
+      if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < hdr_stop:
+        hdr_stop = nul_bounds[nb_idx]
     end = _header_value_stop(
         text,
         start,
-        max(start, ctx.trimmed_line_stop),
+        hdr_stop,
         closer,
         outer_closer,
         ctx.char_cache,
@@ -1614,31 +1641,58 @@ def _covering_interval(
   return -1, -1
 
 
+def _is_escaped_assign_break(
+    text: str, after: int, stop_chars: frozenset[str]
+) -> bool:
+  """Returns True when an escaped \\r/\\n/\\t inside an assignment ends the value."""
+  n = len(text)
+  if after >= n or text[after] in stop_chars:
+    return True
+  if text.startswith(("\\r", "\\n", "\\t", '\\"', "\\'", "--"), after):
+    return True
+  if text.startswith(_ESCAPE_SECRET_PREFIXES, after) or (
+      text[after : after + 17]
+      .lower()
+      .startswith(_ESCAPE_SECRET_LOWER_PREFIXES)
+  ):
+    return True
+  return _SENSITIVE_HEADER_RE.match(text, after) is not None
+
+
 def _scan_assign_val_end(
     text: str,
     val_start: int,
     stop_chars: frozenset[str],
     line_cache: list[int] | None = None,
     no_quote_before: dict[str, int] | None = None,
+    nul_bounds: tuple[int, ...] = (),
 ) -> int:
   """Scans quoted or unquoted assignment value end monotonically in O(value_len)."""
   n = len(text)
   if val_start >= n:
     return val_start
+  if nul_bounds:
+    nb_idx = bisect_right(nul_bounds, val_start)
+    if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < n:
+      n = nul_bounds[nb_idx]
   first = text[val_start]
   if first in ('"', "'"):
     if line_cache is not None:
       if line_cache[0] <= val_start:
         line_cache[0] = _line_stop(text, val_start + 1)
-      line_end = line_cache[0]
+      line_end = min(line_cache[0], n)
     else:
-      line_end = _line_stop(text, val_start + 1)
-    if no_quote_before is not None and val_start + 1 <= no_quote_before.get(first, -1):
+      line_end = min(_line_stop(text, val_start + 1), n)
+    if (
+        not nul_bounds
+        and no_quote_before is not None
+        and val_start + 1 <= no_quote_before.get(first, -1)
+    ):
       if line_end == no_quote_before[first]:
         return val_start
     q_end = text.find(first, val_start + 1, line_end)
     if q_end == -1:
-      if no_quote_before is not None:
+      if not nul_bounds and no_quote_before is not None:
         no_quote_before[first] = line_end
       return val_start
     return q_end + 1
@@ -1653,7 +1707,13 @@ def _scan_assign_val_end(
       while j < n and text[j] == "\\":
         j += 1
       bs_cnt = j - i
-      if (bs_cnt & 1) and j < n and text[j] in ("r", "n", "t") and _escaped_lead_bs_ok(text, j):
+      if (
+          (bs_cnt & 1)
+          and j < n
+          and text[j] in ("r", "n", "t")
+          and _escaped_lead_bs_ok(text, j)
+          and _is_escaped_assign_break(text, j + 1, stop_chars)
+      ):
         return i
       if (bs_cnt & 1) and j < n and text[j] in ('"', "'") and i > val_start:
         return i
@@ -1837,11 +1897,70 @@ def _trim_temp_escaped_quote(text: str, start: int, end: int) -> int:
   return end
 
 
+def _clamp_token_end_to_nul(
+    text: str,
+    start: int,
+    end: int,
+    replacement: str,
+    nul_bounds: tuple[int, ...],
+) -> int:
+  """Clamps a greedy token span to the earliest NUL record boundary once valid."""
+  if not nul_bounds:
+    return end
+  min_end = -1
+  if replacement == "[REDACTED:google-oauth-token]":
+    min_end = start + 25
+  elif replacement == "[REDACTED:google-client-secret]":
+    min_end = start + 27
+  elif replacement == "[REDACTED:github-token]":
+    min_end = start + (33 if text.startswith("github_pat_", start) else 40)
+  elif replacement == "[REDACTED:gitlab-token]":
+    min_end = start + 26
+  elif replacement == "[REDACTED:npm-token]":
+    min_end = start + 40
+  elif replacement == "[REDACTED:slack-token]":
+    min_end = start + 15
+  elif replacement == "[REDACTED:stripe-key]":
+    min_end = start + 24
+  elif replacement == "[REDACTED:private-key]":
+    if text[start : start + 16].lower() == "age-secret-key-1":
+      min_end = start + 74
+  elif replacement == "[REDACTED:api-key]":
+    if text.startswith("sk-ant-", start):
+      min_end = start + 23
+    else:
+      plen = (
+          11
+          if text.startswith("sk-svcacct-", start)
+          else (8 if text.startswith("sk-proj-", start) else 3)
+      )
+      digit_pos = -1
+      for k in range(start + plen, end):
+        if text[k].isdigit():
+          digit_pos = k
+          break
+      if digit_pos != -1:
+        min_end = max(start + plen + 20, digit_pos + 1)
+  elif replacement == "[REDACTED:jwt]":
+    dot1 = text.find(".", start + 3, end)
+    if dot1 != -1:
+      dot2 = text.find(".", dot1 + 1, end)
+      if dot2 != -1:
+        min_end = dot2 + 9
+  if min_end == -1 or min_end >= end:
+    return end
+  idx = bisect_left(nul_bounds, min_end)
+  if idx < len(nul_bounds) and nul_bounds[idx] < end:
+    return nul_bounds[idx]
+  return end
+
+
 def _collect_redaction_spans(
     text: str,
     *,
     priority_offset: int = 0,
     boundaries: frozenset[int] = frozenset(),
+    nul_bounds: tuple[int, ...] = (),
 ) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
   """Collects all O(n) redaction spans on ``text`` for single-pass splicing."""
   glue_bounds = _collect_safe_telemetry_glue_bounds(text)
@@ -1933,6 +2052,11 @@ def _collect_redaction_spans(
             seen_frontier.add(end_at)
             next_frontier.append(end_at)
       frontier = next_frontier
+  if nul_bounds and spans:
+    spans = [
+        (s, _clamp_token_end_to_nul(text, s, e, r, nul_bounds), r, c, p)
+        for s, e, r, c, p in spans
+    ]
   pre_intervals = _merge_intervals(spans)
 
   pre_starts = [s for s, _ in pre_intervals]
@@ -1965,6 +2089,10 @@ def _collect_redaction_spans(
         pos = cur
         continue
       v_start, v_end = vm.start(), vm.end()
+      if nul_bounds:
+        nb_idx = bisect_left(nul_bounds, v_start + 6)
+        if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < v_end:
+          v_end = nul_bounds[nb_idx]
       c_s, c_e = _covering_interval(pre_starts, pre_ends, v_start)
       if c_e != -1 and c_e < v_end and _BEARER_BASIC_SCHEME_RE.match(text, c_e):
         pos = c_e
@@ -1995,8 +2123,10 @@ def _collect_redaction_spans(
       for m in _URL_USERINFO_UNBOUNDED_RE.finditer(text):
         scheme_end = m.start() + len(m.group(1)) - 3
         val_start = m.start() + len(m.group(1))
-        if _overlaps_any(pre_starts, pre_ends, val_start, m.end()):
-          continue
+        if nul_bounds:
+          nb_idx = bisect_right(nul_bounds, val_start)
+          if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < m.end() - 1:
+            continue
         if any(
             text[k].isalpha()
             and _is_word_boundary_start(text, k, all_bounds)
@@ -2035,6 +2165,10 @@ def _collect_redaction_spans(
         if ks_match == -1:
           continue
         end = e
+        if nul_bounds:
+          nb_idx = bisect_right(nul_bounds, ks_match + 5)
+          if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < end:
+            end = nul_bounds[nb_idx]
         idx = bisect_right(pre_starts, ks_match)
         while idx < len(pre_starts) and pre_starts[idx] < end:
           p_e = pre_ends[idx]
@@ -2076,17 +2210,17 @@ def _collect_redaction_spans(
             cli_pos = b
             handled_boundary = True
             break
-          if text.startswith(REDACTED, b):
+          if text.startswith("[REDACTED", b):
             continue
           if not is_sensitive_key(text[f_start + 2 : b]):
             continue
           val_end = _scan_assign_val_end(
-              text, b, _CLI_STOP_CHARS, cli_line_cache, cli_no_quote
+              text, b, _CLI_STOP_CHARS, cli_line_cache, cli_no_quote, nul_bounds
           )
           if val_end <= b:
             continue
           val = text[b:val_end]
-          if val.startswith(REDACTED) or val in ('""', "''") or val.startswith("--"):
+          if val.startswith("[REDACTED") or val in ('""', "''") or val.startswith("--"):
             continue
           spans.append((b, val_end, REDACTED, 1, 1))
           cli_pos = max(f_end_eff, val_end)
@@ -2108,13 +2242,13 @@ def _collect_redaction_spans(
           cli_pos = val_start
           continue
         val_end = _scan_assign_val_end(
-            text, val_start, _CLI_STOP_CHARS, cli_line_cache, cli_no_quote
+            text, val_start, _CLI_STOP_CHARS, cli_line_cache, cli_no_quote, nul_bounds
         )
         if val_end <= val_start:
           cli_pos = dd if dd != -1 else val_start
           continue
         val = text[val_start:val_end]
-        if val.startswith(REDACTED) or val in ('""', "''"):
+        if val.startswith("[REDACTED") or val in ('""', "''"):
           cli_pos = val_end
           continue
         spans.append((val_start, val_end, REDACTED, 1, 1))
@@ -2124,7 +2258,9 @@ def _collect_redaction_spans(
 
   earlier_intervals = _merge_intervals(spans)
   spans.extend(
-      _collect_sensitive_header_spans(text, earlier_intervals, all_bounds)
+      _collect_sensitive_header_spans(
+          text, earlier_intervals, all_bounds, nul_bounds
+      )
   )
 
   if "=" in text:
@@ -2209,7 +2345,7 @@ def _collect_redaction_spans(
       while val_start < n and text[val_start] in " \t":
         val_start += 1
       val_end = _scan_assign_val_end(
-          text, val_start, _ENV_STOP_CHARS, env_line_cache, env_no_quote
+          text, val_start, _ENV_STOP_CHARS, env_line_cache, env_no_quote, nul_bounds
       )
       if val_end <= val_start:
         pos = eq + 1
@@ -2253,10 +2389,18 @@ def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
   # into original `text` coordinates, and splice only masked spans so original
   # separators (e.g. NUL-delimited file lists) survive intact outside secrets.
   collapsed, spaced, c2o, s2c, boundaries = _build_views(text)
-  c_spans, c_trunc, c_drop = _collect_redaction_spans(
-      collapsed, priority_offset=0, boundaries=boundaries
+  c_nul_bounds, s_nul_bounds = (
+      _extract_nul_bounds(text) if "\x00" in text else ((), ())
   )
-  s_spans, s_trunc, s_drop = _collect_redaction_spans(spaced, priority_offset=10)
+  c_spans, c_trunc, c_drop = _collect_redaction_spans(
+      collapsed,
+      priority_offset=0,
+      boundaries=boundaries,
+      nul_bounds=c_nul_bounds,
+  )
+  s_spans, s_trunc, s_drop = _collect_redaction_spans(
+      spaced, priority_offset=10, nul_bounds=s_nul_bounds
+  )
   if c_trunc or s_trunc:
     st.truncated = True
     st.dropped_chars += max(c_drop, s_drop)
@@ -2283,6 +2427,10 @@ def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
           else c2o[p_end - 1] + 1
       )
       all_spans.append((o_start, o_end, repl, red_count, prio))
+
+  if "\x1b]" in text:
+    for om in _OSC_ESCAPE_RE.finditer(text):
+      all_spans.append((om.start(), om.end(), "", 0, 20))
 
   if all_spans:
     return _apply_merged_spans(text, all_spans, st)
