@@ -7,7 +7,7 @@
   "dependencyDashboardAutoclose": true,
   "packageRules": [
     {
-      "description": "Soak GitHub Actions updates for 3 days before opening branches or PRs to reduce supply-chain risk from newly published or compromised releases.",
+      "description": "Soak routine GitHub Actions updates for 3 days before opening branches or PRs to reduce supply-chain risk from newly published or compromised releases; Renovate's built-in vulnerabilityAlerts config clears minimumReleaseAge for security alert PRs.",
       "matchManagers": [
         "github-actions"
       ],
