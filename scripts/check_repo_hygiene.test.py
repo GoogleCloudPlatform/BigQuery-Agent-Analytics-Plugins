@@ -729,6 +729,19 @@ class TestRenovateRuntimePins(unittest.TestCase):
         glob: str, *, path_mode: bool = False
     ) -> re.Pattern[str] | None:
         """Convert a brace-expanded glob into a regex (single ``*`` stays within one segment)."""
+        trailing_slash = False
+        prefix_only = False
+        if path_mode:
+            while glob.startswith("./"):
+                glob = glob[2:]
+            glob = glob.lstrip("/")
+            if glob.endswith("/"):
+                trailing_slash = True
+                glob = glob.rstrip("/")
+            if glob in ("", "."):
+                return re.compile(r"\A.*\Z", re.DOTALL)
+            if not trailing_slash and not any(ch in glob for ch in "*?["):
+                prefix_only = True
         out: list[str] = [r"\A"]
         idx = 0
         length = len(glob)
@@ -768,6 +781,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 continue
             out.append(re.escape(ch))
             idx += 1
+        if trailing_slash:
+            out.append("/.*")
+        elif prefix_only:
+            out.append("(?:/.*)?")
         out.append(r"\Z")
         flags = re.DOTALL | (0 if path_mode else re.IGNORECASE)
         try:
@@ -1376,6 +1393,16 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 return rule
         self.fail("Could not find unrestricted runtime-pin suppression rule in packageRules")
 
+    @staticmethod
+    def _effective_rule_enabled(rule: dict) -> bool | None:
+        """Return effective boolean ``enabled`` on *rule* (``force.enabled`` wins)."""
+        force_block = rule.get("force")
+        if isinstance(force_block, dict) and "enabled" in force_block:
+            forced = force_block["enabled"]
+            return forced if isinstance(forced, bool) else None
+        enabled = rule.get("enabled")
+        return enabled if isinstance(enabled, bool) else None
+
     def _assert_runtime_pins_disabled(self, data: dict) -> None:
         """Assert every pinned (depName, packageName) runtime stays effectively enabled:false
         while ordinary workflow actions remain enabled:true."""
@@ -1472,7 +1499,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                         f"use rule-local extends ({rule.get('extends')!r}); "
                         f"affected records: {affected}"
                     )
-            enabled = rule.get("enabled")
+            enabled = self._effective_rule_enabled(rule)
             if not isinstance(enabled, bool):
                 continue
             if enabled is False:
@@ -1528,45 +1555,89 @@ class TestRenovateRuntimePins(unittest.TestCase):
             pinned_actions,
             f"Expected pinned GitHub Actions under {self._WORKFLOWS_DIR}",
         )
-        action_enabled = {action_pkg: True for action_pkg in pinned_actions}
+        action_enabled = {
+            (action_pkg, ds): True
+            for action_pkg in pinned_actions
+            for ds in ("github-releases", "github-tags")
+        }
+        action_force_disabled = {
+            (action_pkg, ds): False
+            for action_pkg in pinned_actions
+            for ds in ("github-releases", "github-tags")
+        }
         for rule in rules:
-            if not (
-                self._rule_matches_github_actions(rule, fail_closed_match=True)
-                and self._rule_matches_files(
-                    rule, workflow_paths, fail_closed_match=True
-                )
-                and self._rule_matches_dep_types(
-                    rule, self._GITHUB_ACTIONS_DEP_TYPES, fail_closed_match=True
-                )
-            ):
-                continue
-            enabled = rule.get("enabled")
+            enabled = self._effective_rule_enabled(rule)
             if not isinstance(enabled, bool):
                 continue
-            for action_pkg in pinned_actions:
-                if enabled is False:
-                    if self._rule_matches_record(
+            if enabled is False:
+                if not (
+                    self._rule_matches_github_actions(
+                        rule, fail_closed_match=True
+                    )
+                    and self._rule_matches_files(
+                        rule, workflow_paths, fail_closed_match=True
+                    )
+                    and self._rule_matches_dep_types(
                         rule,
-                        action_pkg,
-                        action_pkg,
-                        ("github-tags", "github-releases"),
-                        dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
-                        file_paths=workflow_paths,
+                        self._GITHUB_ACTIONS_DEP_TYPES,
                         fail_closed_match=True,
-                    ):
-                        action_enabled[action_pkg] = False
-                elif self._rule_matches_record(
-                    rule,
-                    action_pkg,
-                    action_pkg,
-                    ("github-tags", "github-releases"),
-                    dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
-                    file_paths=workflow_paths,
-                    fail_closed_match=False,
+                    )
                 ):
-                    action_enabled[action_pkg] = True
+                    continue
+                force_block = rule.get("force")
+                is_force_disabled = (
+                    isinstance(force_block, dict)
+                    and force_block.get("enabled") is False
+                )
+                for action_pkg in pinned_actions:
+                    for ds in ("github-releases", "github-tags"):
+                        if self._rule_matches_record(
+                            rule,
+                            action_pkg,
+                            action_pkg,
+                            (ds,),
+                            dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
+                            file_paths=workflow_paths,
+                            fail_closed_match=True,
+                        ):
+                            action_enabled[(action_pkg, ds)] = False
+                            if is_force_disabled:
+                                action_force_disabled[(action_pkg, ds)] = True
+            else:
+                if not (
+                    self._rule_matches_github_actions(
+                        rule, fail_closed_match=False
+                    )
+                    and self._rule_matches_dep_types(
+                        rule, ("action",), fail_closed_match=False
+                    )
+                    and all(
+                        self._rule_matches_files(
+                            rule, (wf_path,), fail_closed_match=False
+                        )
+                        for wf_path in workflow_paths
+                    )
+                ):
+                    continue
+                for action_pkg in pinned_actions:
+                    for ds in ("github-releases", "github-tags"):
+                        if (
+                            not action_force_disabled[(action_pkg, ds)]
+                            and self._rule_matches_record(
+                                rule,
+                                action_pkg,
+                                action_pkg,
+                                (ds,),
+                                dep_types=("action",),
+                                file_paths=workflow_paths,
+                                fail_closed_match=False,
+                            )
+                        ):
+                            action_enabled[(action_pkg, ds)] = True
         disabled_actions = sorted(
-            pkg for pkg, enabled in action_enabled.items() if enabled is not True
+            f"{pkg} [{ds}]"
+            for (pkg, ds), enabled in action_enabled.items()
+            if enabled is not True
         )
         self.assertEqual(
             disabled_actions,
@@ -1655,7 +1726,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
             if (
                 soak_index is None
                 and self._is_general_github_actions_rule(rule)
-                and rule.get("enabled") is not False
+                and self._effective_rule_enabled(rule) is not False
             ):
                 if "minimumReleaseAge" in rule or "stabilityDays" in rule:
                     age_hours = self._extract_rule_release_age_hours(rule)
@@ -2053,6 +2124,18 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "minimumReleaseAge": "0 days",
             },
             {
+                "matchFileNames": ["./.github/workflows/**"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
                 "matchManagers": ["github-actions"],
                 "force": {"minimumReleaseAge": "0 days"},
             },
@@ -2250,11 +2333,41 @@ class TestRenovateRuntimePins(unittest.TestCase):
 
         for action_disable_rule in (
             {"matchManagers": ["github-actions"], "matchPackageNames": ["actions/checkout"], "enabled": False},
+            {"matchManagers": ["github-actions"], "matchPackageNames": ["actions/checkout"], "force": {"enabled": False}},
             {"matchManagers": ["github-actions"], "matchPackageNames": ["actions/*"], "enabled": False},
         ):
             with self.subTest(action_disable_rule=action_disable_rule):
                 mutated = copy.deepcopy(data)
                 mutated["packageRules"].append(action_disable_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        for narrowed_reenable in (
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "matchDatasources": ["github-tags"],
+                "enabled": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "matchDepTypes": ["action-input"],
+                "enabled": True,
+            },
+        ):
+            with self.subTest(narrowed_reenable=narrowed_reenable):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(
+                    {
+                        "matchManagers": ["github-actions"],
+                        "matchPackageNames": ["actions/checkout"],
+                        "enabled": False,
+                    }
+                )
+                mutated["packageRules"].append(narrowed_reenable)
                 with self.assertRaises(AssertionError):
                     self._assert_runtime_pins_disabled(mutated)
                 with self.assertRaises(AssertionError):
@@ -2615,6 +2728,7 @@ class TestWorkflowRunners(unittest.TestCase):
         quote: str | None = None
         double_buf: list[str] = []
         double_start_line = 1
+        double_result_idx = 0
         block_parent_indent: int | None = None
         block_indent: int | None = None
         flow_depth = 0
@@ -2660,7 +2774,17 @@ class TestWorkflowRunners(unittest.TestCase):
                         decoded = cls._decode_yaml_double_quoted_escapes(
                             "".join(double_buf)
                         )
-                        out_chars.append(f'"{decoded}"')
+                        if lineno == double_start_line:
+                            out_chars.append(f'"{decoded}"')
+                        else:
+                            start_ln, start_text, start_blk = results[
+                                double_result_idx
+                            ]
+                            results[double_result_idx] = (
+                                start_ln,
+                                f'{start_text}"{decoded}"',
+                                start_blk,
+                            )
                         double_buf.clear()
                         quote = None
                         at_node_start = False
@@ -2689,6 +2813,7 @@ class TestWorkflowRunners(unittest.TestCase):
                         quote = '"'
                         double_buf.clear()
                         double_start_line = lineno
+                        double_result_idx = len(results)
                         idx += 1
                         continue
                     if ch == "'" and at_node_start:
@@ -2747,7 +2872,12 @@ class TestWorkflowRunners(unittest.TestCase):
 
         if quote == '"' and double_buf:
             decoded = cls._decode_yaml_double_quoted_escapes("".join(double_buf))
-            results.append((double_start_line, f'"{decoded}"', False))
+            start_ln, start_text, start_blk = results[double_result_idx]
+            results[double_result_idx] = (
+                start_ln,
+                f'{start_text}"{decoded}"',
+                start_blk,
+            )
         return results
 
     @classmethod
@@ -2783,6 +2913,112 @@ class TestWorkflowRunners(unittest.TestCase):
                     actions.add(f"{parts[0]}/{parts[1]}")
         return actions
 
+    @staticmethod
+    def _yaml_flow_delta(code_part: str, *, initial_depth: int = 0) -> int:
+        """Return net ``[``/``{`` minus ``]``/``}`` flow depth outside quotes/plain scalars."""
+        depth = initial_depth
+        quote: str | None = None
+        at_node_start = True
+        idx = 0
+        length = len(code_part)
+        while idx < length:
+            ch = code_part[idx]
+            if quote == '"':
+                if ch == "\\" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                    at_node_start = False
+                idx += 1
+            elif quote == "'":
+                if ch == "'":
+                    if idx + 1 < length and code_part[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    quote = None
+                    at_node_start = False
+                idx += 1
+            else:
+                if ch in (" ", "\t"):
+                    idx += 1
+                    continue
+                if ch in ('"', "'") and at_node_start:
+                    quote = ch
+                elif ch in ("[", "{"):
+                    if at_node_start or depth > 0:
+                        depth += 1
+                        at_node_start = True
+                    else:
+                        at_node_start = False
+                elif ch in ("]", "}"):
+                    if depth > 0:
+                        depth -= 1
+                    at_node_start = False
+                elif ch == ",":
+                    at_node_start = depth > 0
+                elif (
+                    ch == ":"
+                    and (
+                        idx + 1 == length
+                        or code_part[idx + 1] in (" ", "\t")
+                        or depth > 0
+                    )
+                ) or (
+                    ch in ("-", "?")
+                    and at_node_start
+                    and (idx + 1 == length or code_part[idx + 1] in (" ", "\t"))
+                ):
+                    at_node_start = True
+                else:
+                    at_node_start = False
+                idx += 1
+        return depth - initial_depth
+
+    @classmethod
+    def _split_yaml_job_scopes(
+        cls, scanned: list[tuple[int, str, bool]]
+    ) -> list[list[tuple[int, str, bool]]]:
+        """Partition scanned YAML lines into per-job buckets under top-level ``jobs:``."""
+        jobs_header_re = re.compile(r'^["\']?jobs["\']?\s*:\s*$')
+        scopes: list[list[tuple[int, str, bool]]] = [[]]
+        jobs_indent: int | None = None
+        job_key_indent: int | None = None
+        flow_depth = 0
+        for lineno, code_part, in_block in scanned:
+            if in_block or not code_part.strip():
+                scopes[-1].append((lineno, code_part, in_block))
+                continue
+            prev_flow = flow_depth
+            flow_depth = max(
+                0,
+                flow_depth + cls._yaml_flow_delta(code_part, initial_depth=flow_depth),
+            )
+            if prev_flow > 0:
+                scopes[-1].append((lineno, code_part, in_block))
+                continue
+            stripped = code_part.lstrip(" ")
+            indent = len(code_part) - len(stripped)
+            if jobs_indent is not None:
+                is_seq_item = stripped == "-" or stripped.startswith("- ")
+                if indent <= jobs_indent and not is_seq_item:
+                    jobs_indent = None
+                    job_key_indent = None
+                    if scopes[-1]:
+                        scopes.append([])
+                elif job_key_indent is None:
+                    job_key_indent = indent
+                    if scopes[-1]:
+                        scopes.append([])
+                elif indent == job_key_indent and not is_seq_item:
+                    if scopes[-1]:
+                        scopes.append([])
+            scopes[-1].append((lineno, code_part, in_block))
+            if jobs_indent is None and jobs_header_re.match(stripped):
+                jobs_indent = indent
+                job_key_indent = None
+        return scopes
+
     def _assert_no_deprecated_ubuntu_22_04(self, workflows_dir: Path) -> None:
         workflow_files = sorted(
             p
@@ -2801,76 +3037,149 @@ class TestWorkflowRunners(unittest.TestCase):
             r'(?:^|\s|[{,-])["\']?matrix["\']?\s*:\s*(.*)$',
             re.IGNORECASE,
         )
-        matrix_ref_re = re.compile(r"\bmatrix\.([A-Za-z0-9_-]+)\b")
+        matrix_ref_re = re.compile(
+            r"\bmatrix(?:\.([A-Za-z0-9_-]+)|\[\s*(['\"])([A-Za-z0-9_-]+)\2\s*\])",
+            re.IGNORECASE,
+        )
         offenders: list[str] = []
         for wf in workflow_files:
             text = wf.read_text(encoding="utf-8")
             raw_lines = text.splitlines()
             scanned = self._scan_yaml_lines(text)
-            runs_on_texts: list[tuple[int, str]] = []
-            runs_on_indent: int | None = None
-            for lineno, code_part, in_block in scanned:
-                if in_block:
-                    continue
-                stripped = code_part.lstrip(" ")
-                indent = len(code_part) - len(stripped)
-                if runs_on_indent is not None:
-                    if not stripped:
-                        continue
-                    if indent > runs_on_indent:
-                        runs_on_texts.append((lineno, code_part))
-                        continue
-                    runs_on_indent = None
-                match = runs_on_re.search(code_part)
-                if match:
-                    tail = match.group(1).strip()
-                    if tail:
-                        runs_on_texts.append((lineno, tail))
-                    else:
-                        runs_on_indent = indent
-
-            referenced_matrix_keys: set[str] = set()
-            for _ln, val in runs_on_texts:
-                referenced_matrix_keys.update(matrix_ref_re.findall(val))
-
-            matrix_key_re = (
-                re.compile(
-                    r'(?:^|\s|[{,-])["\']?('
-                    + "|".join(re.escape(k) for k in sorted(referenced_matrix_keys))
-                    + r')["\']?\s*:\s*(.*)$'
-                )
-                if referenced_matrix_keys
-                else None
-            )
-
             flagged_lines: set[int] = set()
             for lineno, code_part, _in_block in scanned:
                 if "ubuntu-22.04" in code_part.lower():
                     flagged_lines.add(lineno)
 
-            for lineno, val in runs_on_texts:
-                if "ubuntu-${{" in val.lower():
-                    flagged_lines.add(lineno)
-
-            if matrix_key_re is not None:
-                matrix_indent: int | None = None
-                matrix_key_indent: int | None = None
-                for lineno, code_part, in_block in scanned:
+            for scope in self._split_yaml_job_scopes(scanned):
+                runs_on_texts: list[tuple[int, str]] = []
+                runs_on_indent: int | None = None
+                runs_on_flow = 0
+                for lineno, code_part, in_block in scope:
                     if in_block:
                         continue
                     stripped = code_part.lstrip(" ")
                     indent = len(code_part) - len(stripped)
-                    if matrix_indent is not None:
+                    is_seq_item = stripped == "-" or stripped.startswith("- ")
+                    if runs_on_indent is not None or runs_on_flow > 0:
                         if not stripped:
                             continue
-                        if indent <= matrix_indent:
+                        if runs_on_flow > 0:
+                            runs_on_texts.append((lineno, code_part))
+                            runs_on_flow = max(
+                                0,
+                                runs_on_flow
+                                + self._yaml_flow_delta(
+                                    code_part, initial_depth=runs_on_flow
+                                ),
+                            )
+                            if runs_on_flow == 0:
+                                runs_on_indent = None
+                            continue
+                        if indent > runs_on_indent or (
+                            indent == runs_on_indent and is_seq_item
+                        ):
+                            runs_on_texts.append((lineno, code_part))
+                            runs_on_flow = max(
+                                0, self._yaml_flow_delta(code_part)
+                            )
+                            continue
+                        runs_on_indent = None
+                        runs_on_flow = 0
+                    match = runs_on_re.search(code_part)
+                    if match:
+                        tail = match.group(1).strip()
+                        if tail:
+                            runs_on_texts.append((lineno, tail))
+                            tail_flow = max(0, self._yaml_flow_delta(tail))
+                            if tail_flow > 0:
+                                runs_on_indent = indent
+                                runs_on_flow = tail_flow
+                        else:
+                            runs_on_indent = indent
+                            runs_on_flow = 0
+
+                referenced_matrix_keys: set[str] = set()
+                for lineno, val in runs_on_texts:
+                    if "ubuntu-${{" in val.lower():
+                        flagged_lines.add(lineno)
+                    for dot_key, _q, bracket_key in matrix_ref_re.findall(val):
+                        referenced_matrix_keys.add(
+                            (dot_key or bracket_key).lower()
+                        )
+
+                if not referenced_matrix_keys:
+                    continue
+
+                matrix_key_re = re.compile(
+                    r'(?:^|\s|[{,-])["\']?('
+                    + "|".join(
+                        re.escape(k) for k in sorted(referenced_matrix_keys)
+                    )
+                    + r')["\']?\s*:\s*(.*)$',
+                    re.IGNORECASE,
+                )
+                matrix_indent: int | None = None
+                matrix_flow = 0
+                matrix_key_indent: int | None = None
+                matrix_key_flow = 0
+                for lineno, code_part, in_block in scope:
+                    if in_block:
+                        continue
+                    stripped = code_part.lstrip(" ")
+                    indent = len(code_part) - len(stripped)
+                    is_seq_item = stripped == "-" or stripped.startswith("- ")
+                    if matrix_indent is not None or matrix_flow > 0:
+                        if not stripped:
+                            continue
+                        prev_matrix_flow = matrix_flow
+                        if prev_matrix_flow > 0:
+                            matrix_flow = max(
+                                0,
+                                prev_matrix_flow
+                                + self._yaml_flow_delta(
+                                    code_part, initial_depth=prev_matrix_flow
+                                ),
+                            )
+                        elif indent <= matrix_indent:
                             matrix_indent = None
                             matrix_key_indent = None
-                        else:
-                            if matrix_key_indent is not None:
-                                if indent > matrix_key_indent:
+                            matrix_key_flow = 0
+                        if matrix_indent is not None or prev_matrix_flow > 0:
+                            if (
+                                matrix_key_indent is not None
+                                or matrix_key_flow > 0
+                            ):
+                                if matrix_key_flow > 0:
                                     if "ubuntu-${{" in code_part.lower():
                                         flagged_lines.add(lineno)
+                                    matrix_key_flow = max(
+                                        0,
+                                        matrix_key_flow
+                                        + self._yaml_flow_delta(
+                                            code_part,
+                                            initial_depth=matrix_key_flow,
+                                        ),
+                                    )
+                                    if matrix_key_flow == 0:
+                                        matrix_key_indent = None
+                                    if prev_matrix_flow > 0 and matrix_flow == 0:
+                                        matrix_indent = None
+                                        matrix_key_indent = None
+                                        matrix_key_flow = 0
+                                    continue
+                                if indent > matrix_key_indent or (
+                                    indent == matrix_key_indent and is_seq_item
+                                ):
+                                    if "ubuntu-${{" in code_part.lower():
+                                        flagged_lines.add(lineno)
+                                    kf = max(0, self._yaml_flow_delta(code_part))
+                                    if kf > 0:
+                                        matrix_key_flow = kf
+                                    if prev_matrix_flow > 0 and matrix_flow == 0:
+                                        matrix_indent = None
+                                        matrix_key_indent = None
+                                        matrix_key_flow = 0
                                     continue
                                 matrix_key_indent = None
                             key_match = matrix_key_re.search(code_part)
@@ -2879,18 +3188,47 @@ class TestWorkflowRunners(unittest.TestCase):
                                 if key_tail:
                                     if "ubuntu-${{" in key_tail.lower():
                                         flagged_lines.add(lineno)
+                                    kf = max(0, self._yaml_flow_delta(key_tail))
+                                    if kf > 0:
+                                        matrix_key_indent = indent
+                                        matrix_key_flow = kf
                                 else:
                                     matrix_key_indent = indent
+                                    matrix_key_flow = 0
+                            if prev_matrix_flow > 0 and matrix_flow == 0:
+                                matrix_indent = None
+                                matrix_key_indent = None
+                                matrix_key_flow = 0
                             continue
                     m_match = matrix_block_re.search(code_part)
                     if m_match:
                         m_tail = m_match.group(1).strip()
                         if m_tail:
+                            mf = max(0, self._yaml_flow_delta(m_tail))
                             key_match = matrix_key_re.search(m_tail)
-                            if key_match and "ubuntu-${{" in key_match.group(2).lower():
-                                flagged_lines.add(lineno)
+                            if key_match:
+                                key_tail = key_match.group(2).strip()
+                                if (
+                                    key_tail
+                                    and "ubuntu-${{" in key_tail.lower()
+                                ):
+                                    flagged_lines.add(lineno)
+                                if mf > 0:
+                                    matrix_indent = indent
+                                    matrix_flow = mf
+                                    kf = max(0, self._yaml_flow_delta(key_tail))
+                                    if key_tail and kf > 0:
+                                        matrix_key_indent = indent
+                                        matrix_key_flow = kf
+                                    elif not key_tail:
+                                        matrix_key_indent = indent
+                                        matrix_key_flow = 0
+                            elif mf > 0:
+                                matrix_indent = indent
+                                matrix_flow = mf
                         else:
                             matrix_indent = indent
+                            matrix_flow = 0
 
             for lineno in sorted(flagged_lines):
                 raw_line = (
@@ -2948,7 +3286,17 @@ class TestWorkflowRunners(unittest.TestCase):
                 "      - run: echo ok  # old: ubuntu-22.04\n"
                 "      - uses: actions/cache@ccc\n"
                 "        with:\n"
-                "          key: ubuntu-${{ hashFiles('**/package-lock.json') }}\n",
+                "          key: ubuntu-${{ hashFiles('**/package-lock.json') }}\n"
+                "  job_a:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu-24.04]\n"
+                "    runs-on: ${{ matrix.os }}\n"
+                "  job_b:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu-${{ inputs.ver }}]\n"
+                "    runs-on: ubuntu-24.04\n",
                 encoding="utf-8",
             )
             self._assert_no_deprecated_ubuntu_22_04(wf_dir)
@@ -3002,8 +3350,15 @@ class TestWorkflowRunners(unittest.TestCase):
             '    runs-on: "ubuntu-\\\n      22.04"\n',
             '    runs-on: "\\x75buntu-\\u00322.04"\n',
             "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            '    runs-on: "ubuntu-\\\n      ${{ matrix.ver }}"\n',
             "    runs-on:\n      - ubuntu-${{ matrix.ver }}\n",
+            "    runs-on:\n    - ubuntu-${{ matrix.ver }}\n",
+            "    runs-on: [\n      ubuntu-24.04,\n      ubuntu-${{ matrix.ver }}\n    ]\n",
             "    strategy:\n      matrix:\n        runner: [ubuntu-${{ inputs.ver }}]\n    runs-on: ${{ matrix.runner }}\n",
+            "    strategy:\n      matrix:\n        os:\n          - ubuntu-${{ inputs.ver }}\n    runs-on: ${{ matrix['os'] }}\n",
+            "    strategy:\n      matrix:\n        OS:\n          - ubuntu-${{ inputs.ver }}\n    runs-on: ${{ MATRIX.OS }}\n",
+            "    strategy:\n      matrix:\n        os:\n        - ubuntu-${{ inputs.ver }}\n    runs-on: ${{ matrix.os }}\n",
+            "    strategy:\n      matrix: {\n        os: [\n          ubuntu-${{ inputs.ver }}\n        ]\n      }\n    runs-on: ${{ matrix.os }}\n",
             '    env: {"a": "line 1\n      # still inside quote", "runs-on": "ubuntu-22.04"}\n',
             '    env: {"a":"val #1", "runs-on":"ubuntu-22.04"}\n',
             "    env: {'a':'val #1', 'runs-on':'ubuntu-22.04'}\n",
