@@ -473,6 +473,25 @@ class TestRenovateRuntimePins(unittest.TestCase):
         "matchDepPatterns",
     })
 
+    _EVALUATED_ACTION_MATCHERS = frozenset({
+        "matchManagers",
+        "excludeManagers",
+        "matchDatasources",
+        "excludeDatasources",
+        "matchDepTypes",
+        "excludeDepTypes",
+        "matchFileNames",
+        "excludeFileNames",
+        "matchPackageNames",
+        "excludePackageNames",
+        "matchDepNames",
+        "excludeDepNames",
+        "matchPackagePatterns",
+        "excludePackagePatterns",
+        "matchDepPatterns",
+        "excludeDepPatterns",
+    })
+
     _LEGACY_MATCHER_KEYS = frozenset({
         "managers",
         "datasources",
@@ -732,9 +751,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
         trailing_slash = False
         prefix_only = False
         if path_mode:
-            while glob.startswith("./"):
-                glob = glob[2:]
-            glob = glob.lstrip("/")
+            while glob.startswith("./") or glob.startswith("/"):
+                glob = glob[2:] if glob.startswith("./") else glob[1:]
             if glob.endswith("/"):
                 trailing_slash = True
                 glob = glob.rstrip("/")
@@ -1604,18 +1622,27 @@ class TestRenovateRuntimePins(unittest.TestCase):
                             if is_force_disabled:
                                 action_force_disabled[(action_pkg, ds)] = True
             else:
-                if not (
-                    self._rule_matches_github_actions(
-                        rule, fail_closed_match=False
-                    )
-                    and self._rule_matches_dep_types(
-                        rule, ("action",), fail_closed_match=False
-                    )
-                    and all(
-                        self._rule_matches_files(
-                            rule, (wf_path,), fail_closed_match=False
+                matcher_keys = {
+                    key for key in rule if key.startswith(("match", "exclude"))
+                }
+                if (
+                    "isVulnerabilityAlert" in rule
+                    or self._has_rule_extends(rule)
+                    or any(key in self._LEGACY_MATCHER_KEYS for key in rule)
+                    or not matcher_keys.issubset(self._EVALUATED_ACTION_MATCHERS)
+                    or not (
+                        self._rule_matches_github_actions(
+                            rule, fail_closed_match=False
                         )
-                        for wf_path in workflow_paths
+                        and self._rule_matches_dep_types(
+                            rule, ("action",), fail_closed_match=False
+                        )
+                        and all(
+                            self._rule_matches_files(
+                                rule, (wf_path,), fail_closed_match=False
+                            )
+                            for wf_path in workflow_paths
+                        )
                     )
                 ):
                     continue
@@ -2128,6 +2155,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "minimumReleaseAge": "0 days",
             },
             {
+                "matchFileNames": ["/./.github/workflows/**"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
                 "matchFileNames": [".github/workflows"],
                 "minimumReleaseAge": "0 days",
             },
@@ -2355,6 +2386,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchManagers": ["github-actions"],
                 "matchPackageNames": ["actions/checkout"],
                 "matchDepTypes": ["action-input"],
+                "enabled": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "matchUpdateTypes": ["patch"],
                 "enabled": True,
             },
         ):
@@ -2774,15 +2811,18 @@ class TestWorkflowRunners(unittest.TestCase):
                         decoded = cls._decode_yaml_double_quoted_escapes(
                             "".join(double_buf)
                         )
+                        safe_decoded = decoded.replace("\\", "\\\\").replace(
+                            '"', '\\"'
+                        )
                         if lineno == double_start_line:
-                            out_chars.append(f'"{decoded}"')
+                            out_chars.append(f'"{safe_decoded}"')
                         else:
                             start_ln, start_text, start_blk = results[
                                 double_result_idx
                             ]
                             results[double_result_idx] = (
                                 start_ln,
-                                f'{start_text}"{decoded}"',
+                                f'{start_text}"{safe_decoded}"',
                                 start_blk,
                             )
                         double_buf.clear()
@@ -2872,10 +2912,11 @@ class TestWorkflowRunners(unittest.TestCase):
 
         if quote == '"' and double_buf:
             decoded = cls._decode_yaml_double_quoted_escapes("".join(double_buf))
+            safe_decoded = decoded.replace("\\", "\\\\").replace('"', '\\"')
             start_ln, start_text, start_blk = results[double_result_idx]
             results[double_result_idx] = (
                 start_ln,
-                f'{start_text}"{decoded}"',
+                f'{start_text}"{safe_decoded}"',
                 start_blk,
             )
         return results
@@ -3038,7 +3079,7 @@ class TestWorkflowRunners(unittest.TestCase):
             re.IGNORECASE,
         )
         matrix_ref_re = re.compile(
-            r"\bmatrix(?:\.([A-Za-z0-9_-]+)|\[\s*(['\"])([A-Za-z0-9_-]+)\2\s*\])",
+            r"\bmatrix(?:\.([A-Za-z0-9_-]+)|\[\s*(''|\\\"|['\"])([A-Za-z0-9_-]+)\2\s*\])",
             re.IGNORECASE,
         )
         offenders: list[str] = []
@@ -3296,7 +3337,13 @@ class TestWorkflowRunners(unittest.TestCase):
                 "    strategy:\n"
                 "      matrix:\n"
                 "        os: [ubuntu-${{ inputs.ver }}]\n"
-                "    runs-on: ubuntu-24.04\n",
+                "    runs-on: ubuntu-24.04\n"
+                "  self_hosted:\n"
+                '    runs-on: ["self-hosted\\\\"]\n'
+                "    steps:\n"
+                "      - uses: actions/cache@ccc\n"
+                "        with:\n"
+                "          key: ubuntu-${{ hashFiles('**/package-lock.json') }}\n",
                 encoding="utf-8",
             )
             self._assert_no_deprecated_ubuntu_22_04(wf_dir)
@@ -3354,8 +3401,10 @@ class TestWorkflowRunners(unittest.TestCase):
             "    runs-on:\n      - ubuntu-${{ matrix.ver }}\n",
             "    runs-on:\n    - ubuntu-${{ matrix.ver }}\n",
             "    runs-on: [\n      ubuntu-24.04,\n      ubuntu-${{ matrix.ver }}\n    ]\n",
+            '    runs-on: [\n      "label \\" ]",\n      "ubuntu-${{ matrix.ver }}"\n    ]\n',
             "    strategy:\n      matrix:\n        runner: [ubuntu-${{ inputs.ver }}]\n    runs-on: ${{ matrix.runner }}\n",
             "    strategy:\n      matrix:\n        os:\n          - ubuntu-${{ inputs.ver }}\n    runs-on: ${{ matrix['os'] }}\n",
+            "    strategy:\n      matrix:\n        os:\n          - ubuntu-${{ inputs.ver }}\n    runs-on: '${{ matrix[''os''] }}'\n",
             "    strategy:\n      matrix:\n        OS:\n          - ubuntu-${{ inputs.ver }}\n    runs-on: ${{ MATRIX.OS }}\n",
             "    strategy:\n      matrix:\n        os:\n        - ubuntu-${{ inputs.ver }}\n    runs-on: ${{ matrix.os }}\n",
             "    strategy:\n      matrix: {\n        os: [\n          ubuntu-${{ inputs.ver }}\n        ]\n      }\n    runs-on: ${{ matrix.os }}\n",
