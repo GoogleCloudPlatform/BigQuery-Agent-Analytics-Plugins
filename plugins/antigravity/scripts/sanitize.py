@@ -1395,7 +1395,9 @@ def _collect_private_key_spans(
 
 
 def _collect_jwt_spans(
-    text: str, boundaries: frozenset[int] = frozenset()
+    text: str,
+    boundaries: frozenset[int] = frozenset(),
+    nul_bounds: tuple[int, ...] = (),
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects O(n) JWT redaction spans anchored on '.eyJ'."""
   pos = text.find(".eyJ")
@@ -1419,6 +1421,10 @@ def _collect_jwt_spans(
       floor = max(floor, p_end + 1)
       pos = text.find(".eyJ", floor)
       continue
+    if nul_bounds:
+      nb_idx = bisect_left(nul_bounds, p_end + 9)
+      if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < sig_end:
+        sig_end = nul_bounds[nb_idx]
     run_start = pos
     while run_start > floor and text[run_start - 1] in _B64URL_CHARS:
       run_start -= 1
@@ -1490,6 +1496,8 @@ def _collect_sensitive_header_spans(
         continue
     ctx.advance_to(text, match_start)
     start = m.end()
+    colon_idx = text.find(":", m.start() + len(m.group(1)), start)
+    after_colon = colon_idx + 1 if colon_idx != -1 else start
     closer = ctx.quote_stack[-1] if ctx.quote_stack else ""
     outer_closer = (
         ctx.quote_stack[-2]
@@ -1498,9 +1506,13 @@ def _collect_sensitive_header_spans(
     )
     hdr_stop = max(start, ctx.trimmed_line_stop)
     if nul_bounds:
-      nb_idx = bisect_right(nul_bounds, start)
+      nb_idx = bisect_left(nul_bounds, after_colon)
       if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < hdr_stop:
         hdr_stop = nul_bounds[nb_idx]
+    if hdr_stop <= start:
+      pos = max(hdr_stop, after_colon)
+      ctx.advance_past_value(pos)
+      continue
     end = _header_value_stop(
         text,
         start,
@@ -1559,6 +1571,7 @@ def _collect_boundary_token_spans(
     out_spans: list[tuple[int, int, str, int, int]],
     *,
     require_digit: bool = False,
+    nul_bounds: tuple[int, ...] = (),
 ) -> None:
   """O(n) boundary-aware token collector for stripped ANSI/control views."""
   is_fixed_token = replacement in (
@@ -1567,7 +1580,17 @@ def _collect_boundary_token_spans(
   )
   emitted_end = -1
   for m in pat_no_b.finditer(text):
-    s, e = m.start(), m.end()
+    s, orig_e = m.start(), m.end()
+    digit_cursor = s
+    first_digit = -1
+    if require_digit:
+      while digit_cursor < orig_e and not text[digit_cursor].isdigit():
+        digit_cursor += 1
+      if digit_cursor < orig_e:
+        first_digit = digit_cursor
+    e = _clamp_token_end_to_nul(
+        text, s, orig_e, replacement, nul_bounds, first_digit=first_digit
+    )
     emitted_outer = False
     has_start = _is_word_boundary_start(text, s, boundaries) or (
         replacement == "[REDACTED:google-api-key]" and s == emitted_end
@@ -1575,19 +1598,37 @@ def _collect_boundary_token_spans(
     if has_start and (
         not needs_end_b or _is_word_boundary_end(text, e, boundaries)
     ):
-      if not require_digit or any(ch.isdigit() for ch in text[s:e]):
+      if not require_digit or (first_digit != -1 and first_digit < e):
         out_spans.append((s, e, replacement, 1, 0))
         emitted_end = max(emitted_end, e)
         emitted_outer = True
-    if emitted_outer and not is_fixed_token:
+    if emitted_outer and not is_fixed_token and e == orig_e:
       continue
-    # Pairwise-disjoint finditer matches ensure scanning prefixes inside (s, e)
-    # visits each character of `text` at most once.
-    for pm in prefix_re.finditer(text, s + 1, e):
+    scan_from = e if emitted_outer and not is_fixed_token else s + 1
+    # Pairwise-disjoint finditer matches ensure scanning prefixes inside
+    # [scan_from, orig_e) visits each character of `text` at most once.
+    for pm in prefix_re.finditer(text, scan_from, orig_e):
       ks = pm.start()
+      if not is_fixed_token and ks < emitted_end:
+        continue
       if not _is_word_boundary_start(text, ks, boundaries):
         continue
-      km = pat_no_b.match(text, ks)
+      ks_digit = -1
+      if require_digit:
+        if digit_cursor < ks:
+          digit_cursor = ks
+        while digit_cursor < orig_e and not text[digit_cursor].isdigit():
+          digit_cursor += 1
+        if digit_cursor >= orig_e:
+          break
+        ks_digit = digit_cursor
+      if is_fixed_token:
+        km = pat_no_b.match(text, ks)
+      else:
+        end_limit = _clamp_token_end_to_nul(
+            text, ks, orig_e, replacement, nul_bounds, first_digit=ks_digit
+        )
+        km = pat_no_b.match(text, ks, end_limit)
       if km is None:
         continue
       ke = km.end()
@@ -1595,11 +1636,11 @@ def _collect_boundary_token_spans(
         continue
       if needs_end_b and not _is_word_boundary_end(text, ke, boundaries):
         continue
-      if require_digit and not any(ch.isdigit() for ch in text[ks:ke]):
-        break
+      if require_digit and (ks_digit == -1 or ks_digit >= ke):
+        continue
       out_spans.append((ks, ke, replacement, 1, 0))
       emitted_end = ke
-      if not is_fixed_token:
+      if not is_fixed_token and ke == orig_e:
         break
 
 
@@ -1666,15 +1707,23 @@ def _scan_assign_val_end(
     line_cache: list[int] | None = None,
     no_quote_before: dict[str, int] | None = None,
     nul_bounds: tuple[int, ...] = (),
+    *,
+    stop_at_start_nul: bool = False,
 ) -> int:
   """Scans quoted or unquoted assignment value end monotonically in O(value_len)."""
   n = len(text)
   if val_start >= n:
     return val_start
   if nul_bounds:
-    nb_idx = bisect_right(nul_bounds, val_start)
+    nb_idx = (
+        bisect_left(nul_bounds, val_start)
+        if stop_at_start_nul
+        else bisect_right(nul_bounds, val_start)
+    )
     if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < n:
       n = nul_bounds[nb_idx]
+  if val_start >= n:
+    return val_start
   first = text[val_start]
   if first in ('"', "'"):
     if line_cache is not None:
@@ -1850,23 +1899,27 @@ def _match_token_or_jwt_at(
     g: int,
     tok_bounds: frozenset[int],
     spans: list[tuple[int, int, str, int, int]],
+    nul_bounds: tuple[int, ...] = (),
 ) -> int:
   """Matches any token or JWT starting right at glued boundary `g`; returns max end."""
   n = len(text)
   max_end = -1
   for _, pat_no_b, _, repl, needs_end_b in _TOKEN_PATTERN_SPECS:
     km = pat_no_b.match(text, g)
-    if km is not None and (
-        not needs_end_b or _is_word_boundary_end(text, km.end(), tok_bounds)
-    ):
-      spans.append((g, km.end(), repl, 1, 0))
-      if km.end() > max_end:
-        max_end = km.end()
+    if km is not None:
+      ke = _clamp_token_end_to_nul(text, g, km.end(), repl, nul_bounds)
+      if not needs_end_b or _is_word_boundary_end(text, ke, tok_bounds):
+        spans.append((g, ke, repl, 1, 0))
+        if ke > max_end:
+          max_end = ke
   km_sk = _SK_GENERIC_UNBOUNDED_RE.match(text, g)
   if km_sk is not None and any(ch.isdigit() for ch in km_sk.group(0)):
-    spans.append((g, km_sk.end(), "[REDACTED:api-key]", 1, 0))
-    if km_sk.end() > max_end:
-      max_end = km_sk.end()
+    ke_sk = _clamp_token_end_to_nul(
+        text, g, km_sk.end(), "[REDACTED:api-key]", nul_bounds
+    )
+    spans.append((g, ke_sk, "[REDACTED:api-key]", 1, 0))
+    if ke_sk > max_end:
+      max_end = ke_sk
   if text.startswith("eyJ", g):
     p = g + 3
     while p < n and text[p] in _B64URL_CHARS:
@@ -1880,6 +1933,7 @@ def _match_token_or_jwt_at(
         while se < n and text[se] in _B64URL_CHARS:
           se += 1
         if se - (pe + 1) >= 8:
+          se = _clamp_token_end_to_nul(text, g, se, "[REDACTED:jwt]", nul_bounds)
           spans.append((g, se, "[REDACTED:jwt]", 1, 0))
           if se > max_end:
             max_end = se
@@ -1903,6 +1957,8 @@ def _clamp_token_end_to_nul(
     end: int,
     replacement: str,
     nul_bounds: tuple[int, ...],
+    *,
+    first_digit: int = -1,
 ) -> int:
   """Clamps a greedy token span to the earliest NUL record boundary once valid."""
   if not nul_bounds:
@@ -1934,11 +1990,13 @@ def _clamp_token_end_to_nul(
           if text.startswith("sk-svcacct-", start)
           else (8 if text.startswith("sk-proj-", start) else 3)
       )
-      digit_pos = -1
-      for k in range(start + plen, end):
-        if text[k].isdigit():
-          digit_pos = k
-          break
+      digit_pos = first_digit
+      if digit_pos < start + plen:
+        digit_pos = -1
+        for k in range(start + plen, end):
+          if text[k].isdigit():
+            digit_pos = k
+            break
       if digit_pos != -1:
         min_end = max(start + plen + 20, digit_pos + 1)
   elif replacement == "[REDACTED:jwt]":
@@ -1963,6 +2021,7 @@ def _collect_redaction_spans(
     nul_bounds: tuple[int, ...] = (),
 ) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
   """Collects all O(n) redaction spans on ``text`` for single-pass splicing."""
+  nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
   glue_bounds = _collect_safe_telemetry_glue_bounds(text)
   tok_bounds = boundaries | glue_bounds if glue_bounds else boundaries
   spans, truncated, dropped = _collect_private_key_spans(text)
@@ -1977,6 +2036,7 @@ def _collect_redaction_spans(
           needs_end_b,
           tok_bounds,
           spans,
+          nul_bounds=nul_bounds,
       )
     _collect_boundary_token_spans(
         text,
@@ -1987,6 +2047,7 @@ def _collect_redaction_spans(
         tok_bounds,
         spans,
         require_digit=True,
+        nul_bounds=nul_bounds,
     )
   else:
     for pat_b, pat_no_b, _, replacement, _ in _TOKEN_PATTERN_SPECS:
@@ -2004,7 +2065,7 @@ def _collect_redaction_spans(
       if any(ch.isdigit() for ch in m.group(0)):
         spans.append((m.start(), m.end(), "[REDACTED:api-key]", 1, 0))
 
-  spans.extend(_collect_jwt_spans(text, tok_bounds))
+  spans.extend(_collect_jwt_spans(text, tok_bounds, nul_bounds))
 
   n = len(text)
   if spans:
@@ -2018,7 +2079,9 @@ def _collect_redaction_spans(
       for p_e in frontier:
         if p_e >= n:
           continue
-        end_at = _match_token_or_jwt_at(text, p_e, tok_bounds, spans)
+        end_at = _match_token_or_jwt_at(
+            text, p_e, tok_bounds, spans, nul_bounds
+        )
         if end_at > p_e and end_at not in seen_frontier:
           seen_frontier.add(end_at)
           next_frontier.append(end_at)
@@ -2047,16 +2110,13 @@ def _collect_redaction_spans(
       if extra_new:
         tok_bounds = tok_bounds | extra_new
         for g in sorted(extra_new):
-          end_at = _match_token_or_jwt_at(text, g, tok_bounds, spans)
+          end_at = _match_token_or_jwt_at(
+              text, g, tok_bounds, spans, nul_bounds
+          )
           if end_at > g and end_at not in seen_frontier:
             seen_frontier.add(end_at)
             next_frontier.append(end_at)
       frontier = next_frontier
-  if nul_bounds and spans:
-    spans = [
-        (s, _clamp_token_end_to_nul(text, s, e, r, nul_bounds), r, c, p)
-        for s, e, r, c, p in spans
-    ]
   pre_intervals = _merge_intervals(spans)
 
   pre_starts = [s for s, _ in pre_intervals]
@@ -2124,8 +2184,8 @@ def _collect_redaction_spans(
         scheme_end = m.start() + len(m.group(1)) - 3
         val_start = m.start() + len(m.group(1))
         if nul_bounds:
-          nb_idx = bisect_right(nul_bounds, val_start)
-          if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < m.end() - 1:
+          nb_idx = bisect_left(nul_bounds, val_start)
+          if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] <= m.end() - 1:
             continue
         if any(
             text[k].isalpha()
@@ -2166,7 +2226,7 @@ def _collect_redaction_spans(
           continue
         end = e
         if nul_bounds:
-          nb_idx = bisect_right(nul_bounds, ks_match + 5)
+          nb_idx = bisect_left(nul_bounds, ks_match + 5)
           if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < end:
             end = nul_bounds[nb_idx]
         idx = bisect_right(pre_starts, ks_match)
@@ -2179,7 +2239,7 @@ def _collect_redaction_spans(
             break
           idx += 1
         end = _trim_temp_escaped_quote(text, ks_match, end)
-        if end > ks_match:
+        if end > ks_match + 5:
           spans.append((ks_match, end, REDACTED, 1, 1))
           emitted_end = end
     else:
@@ -2232,7 +2292,11 @@ def _collect_redaction_spans(
         sep = text[f_end_eff]
         val_start = f_end_eff + 1
         if sep != "=":
-          while val_start < n and text[val_start] in " \t":
+          while (
+              val_start < n
+              and text[val_start] in " \t"
+              and val_start not in nul_bounds_set
+          ):
             val_start += 1
         flag_name = text[f_start + 2 : f_end_eff]
         if not is_sensitive_key(flag_name):
@@ -2242,7 +2306,13 @@ def _collect_redaction_spans(
           cli_pos = val_start
           continue
         val_end = _scan_assign_val_end(
-            text, val_start, _CLI_STOP_CHARS, cli_line_cache, cli_no_quote, nul_bounds
+            text,
+            val_start,
+            _CLI_STOP_CHARS,
+            cli_line_cache,
+            cli_no_quote,
+            nul_bounds,
+            stop_at_start_nul=True,
         )
         if val_end <= val_start:
           cli_pos = dd if dd != -1 else val_start
@@ -2342,10 +2412,20 @@ def _collect_redaction_spans(
         pos = eq + 1
         continue
       val_start = eq + 1
-      while val_start < n and text[val_start] in " \t":
+      while (
+          val_start < n
+          and text[val_start] in " \t"
+          and val_start not in nul_bounds_set
+      ):
         val_start += 1
       val_end = _scan_assign_val_end(
-          text, val_start, _ENV_STOP_CHARS, env_line_cache, env_no_quote, nul_bounds
+          text,
+          val_start,
+          _ENV_STOP_CHARS,
+          env_line_cache,
+          env_no_quote,
+          nul_bounds,
+          stop_at_start_nul=True,
       )
       if val_end <= val_start:
         pos = eq + 1

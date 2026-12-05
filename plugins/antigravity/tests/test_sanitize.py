@@ -2030,6 +2030,61 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "curl\x00https://example.com:8080\x00alice@example.com",
             "curl\x00https://example.com:8080\x00alice@example.com",
         ),
+        (
+            "argv_url_port_and_at_prefixed_arg_not_fused",
+            "curl\x00https://example.com:8080\x00@example.com",
+            "curl\x00https://example.com:8080\x00@example.com",
+        ),
+        (
+            "nul_separated_second_ansi_split_oauth_token_redacted",
+            f"{oauth}\x00ya29\x1b[0m.{oauth[5:]}",
+            "[REDACTED:google-oauth-token]\x00[REDACTED:google-oauth-token]",
+        ),
+        (
+            "nul_separated_second_nul_split_oauth_token_redacted",
+            f"{oauth}\x00ya29\x00.{oauth[5:]}",
+            "[REDACTED:google-oauth-token]\x00[REDACTED:google-oauth-token]",
+        ),
+        (
+            "nul_separated_filler_then_split_oauth_token_redacted",
+            f"{oauth}\x00foo\x00ya29\x00.{oauth[5:]}",
+            "[REDACTED:google-oauth-token]\x00foo\x00[REDACTED:google-oauth-token]",
+        ),
+        (
+            "nul_separated_filler_then_ansi_split_oauth_token_redacted",
+            f"{oauth}\x00foo\x00ya29\x1b[0m.{oauth[5:]}",
+            "[REDACTED:google-oauth-token]\x00foo\x00[REDACTED:google-oauth-token]",
+        ),
+        (
+            "three_consecutive_nul_separated_split_oauth_tokens_before_verbose",
+            f"{oauth}\x00ya29\x00.{oauth[5:]}\x00ya29\x1b[0m.{oauth[5:]}\x00--verbose",
+            "[REDACTED:google-oauth-token]\x00[REDACTED:google-oauth-token]\x00[REDACTED:google-oauth-token]\x00--verbose",
+        ),
+        (
+            "empty_env_var_before_nul_preserves_next_record",
+            "API_KEY=\x00PATH=/usr/bin",
+            "API_KEY=\x00PATH=/usr/bin",
+        ),
+        (
+            "empty_cli_eq_flag_before_nul_preserves_next_flag",
+            "cmd\x00--api-key=\x00--verbose",
+            "cmd\x00--api-key=\x00--verbose",
+        ),
+        (
+            "empty_header_before_nul_preserves_next_arg",
+            "X-Api-Key:\x00--verbose",
+            "X-Api-Key:\x00--verbose",
+        ),
+        (
+            "empty_header_with_space_before_nul_preserves_next_arg",
+            "X-Api-Key: \x00--verbose",
+            "X-Api-Key: \x00--verbose",
+        ),
+        (
+            "empty_temp_prefix_before_nul_preserves_next_flag",
+            "cmd\x00temp:\x00--verbose",
+            "cmd\x00temp:\x00--verbose",
+        ),
     ]
     for label, raw, expected in cases:
       with self.subTest(case=label):
