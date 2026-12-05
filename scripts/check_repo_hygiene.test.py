@@ -426,6 +426,14 @@ class TestRenovateRuntimePins(unittest.TestCase):
         "github-runners",
         "python-version",
         "node-version",
+        "pypi",
+        "github-digest",
+    )
+
+    _GITHUB_ACTIONS_DEP_TYPES: tuple[str, ...] = (
+        "action",
+        "action-input",
+        "github-runner",
     )
 
     _ALLOWED_TOP_LEVEL_EXTENDS = frozenset({
@@ -449,6 +457,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
         "vulnerabilityAlerts",
         "osvVulnerabilityAlerts",
     )
+
+    _PACKAGE_OR_DEP_SELECTORS = frozenset({
+        "matchPackageNames",
+        "matchPackagePatterns",
+        "matchDepNames",
+        "matchDepPatterns",
+    })
 
     _ALLOWED_SUPPRESSION_MATCHERS = frozenset({
         "matchManagers",
@@ -507,7 +522,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         "years": 365.0 * 24.0,
     }
     _DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-z]+)")
-    _DURATION_SEP_RE = re.compile(r"[\s,]+(?:and[\s,]+)?")
+    _DURATION_SEP_RE = re.compile(r"\s+")
     _EXTGLOB_RE = re.compile(r"[!@+*?]\(")
 
     @classmethod
@@ -515,7 +530,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
         """Parse a Renovate minimumReleaseAge duration string into hours.
 
         Supports standard (``'3 days'``), compact (``'72h'``, ``'3d'``), and
-        composite durations (``'3 days 1 hour'``, ``'2d 24h'``).
+        space-separated composite durations (``'3 days 1 hour'``, ``'2d 24h'``),
+        matching Renovate's parser (rejecting commas and ``and``).
         """
         if not isinstance(age, str):
             return None
@@ -539,10 +555,11 @@ class TestRenovateRuntimePins(unittest.TestCase):
             pos = match.end()
             if pos < length:
                 sep = cls._DURATION_SEP_RE.match(text, pos)
-                if sep is not None:
-                    pos = sep.end()
-                    if pos >= length:
-                        return None
+                if sep is None:
+                    return None
+                pos = sep.end()
+                if pos >= length:
+                    return None
         return total
 
     @staticmethod
@@ -666,30 +683,17 @@ class TestRenovateRuntimePins(unittest.TestCase):
 
     @staticmethod
     def _compile_regex_literal(entry: str) -> tuple[bool, re.Pattern[str] | None]:
-        """Parse a Renovate ``/pattern/flags`` literal.
+        """Parse a Renovate ``/pattern/`` or ``/pattern/i`` literal.
 
-        Returns ``(is_regex_literal, compiled_pattern_or_None)``. When
-        ``is_regex_literal`` is True and the second element is None, the regex
-        literal was malformed or used unsupported flags (caller fails closed).
+        Renovate only treats ``/.../`` and ``/.../i`` as regexes; other flags
+        (e.g. ``/gi``) are not regexes in Renovate and fail closed here.
         """
         if not entry.startswith("/"):
             return False, None
-        match = re.fullmatch(r"/(.*)/([A-Za-z]*)", entry, re.DOTALL)
+        match = re.fullmatch(r"/(.*)/(i?)", entry, re.DOTALL)
         if not match:
             return True, None
-        flag_map = {
-            "i": re.IGNORECASE,
-            "m": re.MULTILINE,
-            "s": re.DOTALL,
-            "x": re.VERBOSE,
-            "u": 0,
-            "g": 0,
-        }
-        flags = 0
-        for flag_char in match.group(2):
-            if flag_char not in flag_map:
-                return True, None
-            flags |= flag_map[flag_char]
+        flags = re.IGNORECASE if match.group(2) == "i" else 0
         try:
             return True, re.compile(match.group(1), flags)
         except re.error:
@@ -721,8 +725,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
         return False
 
     @staticmethod
-    def _glob_to_regex(glob: str) -> re.Pattern[str] | None:
-        """Convert a brace-expanded glob into a case-insensitive regex (single ``*`` stays within one segment)."""
+    def _glob_to_regex(
+        glob: str, *, path_mode: bool = False
+    ) -> re.Pattern[str] | None:
+        """Convert a brace-expanded glob into a regex (single ``*`` stays within one segment)."""
         out: list[str] = [r"\A"]
         idx = 0
         length = len(glob)
@@ -734,7 +740,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     out.append("(?:.*/)?")
                     idx += 3
                     continue
-                if is_double or glob == "*":
+                if is_double or (not path_mode and glob == "*"):
                     out.append(".*")
                     idx += 2 if is_double else 1
                     continue
@@ -763,14 +769,17 @@ class TestRenovateRuntimePins(unittest.TestCase):
             out.append(re.escape(ch))
             idx += 1
         out.append(r"\Z")
+        flags = re.DOTALL | (0 if path_mode else re.IGNORECASE)
         try:
-            return re.compile("".join(out), re.DOTALL | re.IGNORECASE)
+            return re.compile("".join(out), flags)
         except re.error:
             return None
 
     @classmethod
-    def _name_entry_matches(cls, entry: object, target: str) -> bool | None:
-        """Match one Renovate matcher entry (case-insensitive glob/brace or /regex/flags).
+    def _name_entry_matches(
+        cls, entry: object, target: str, *, path_mode: bool = False
+    ) -> bool | None:
+        """Match one Renovate matcher entry (glob/brace or /regex/[i]).
 
         Returns None when the pattern cannot be parsed safely (fail closed).
         """
@@ -787,7 +796,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         for expanded in expanded_list:
             if cls._has_unsafe_glob_syntax(expanded):
                 return None
-            glob_re = cls._glob_to_regex(expanded)
+            glob_re = cls._glob_to_regex(expanded, path_mode=path_mode)
             if glob_re is None:
                 return None
             if glob_re.match(target) is not None:
@@ -796,7 +805,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
 
     @classmethod
     def _name_list_matches(
-        cls, entries: object, target: str, *, default_on_unknown: bool
+        cls,
+        entries: object,
+        target: str,
+        *,
+        default_on_unknown: bool,
+        path_mode: bool = False,
     ) -> bool:
         """Evaluate a Renovate matcher list with ``!`` negation, globs, braces, and regex."""
         if not isinstance(entries, list) or not entries:
@@ -817,14 +831,18 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 if entry.startswith("!!"):
                     neg_match = None
                 else:
-                    neg_match = cls._name_entry_matches(entry[1:], target)
+                    neg_match = cls._name_entry_matches(
+                        entry[1:], target, path_mode=path_mode
+                    )
                 if neg_match is True:
                     matched = False
                     saw_neg_match = True
                 elif neg_match is None:
                     saw_unknown = True
             else:
-                pos_match = cls._name_entry_matches(entry, target)
+                pos_match = cls._name_entry_matches(
+                    entry, target, path_mode=path_mode
+                )
                 if pos_match is True:
                     matched = True
                     if saw_neg_match:
@@ -903,6 +921,66 @@ class TestRenovateRuntimePins(unittest.TestCase):
         return False
 
     @classmethod
+    def _workflow_paths(cls) -> tuple[str, ...]:
+        """Return repo-relative workflow paths under ``.github/workflows``."""
+        paths = tuple(
+            f".github/workflows/{p.name}"
+            for p in sorted(cls._WORKFLOWS_DIR.iterdir())
+            if p.is_file() and p.suffix in (".yml", ".yaml")
+        )
+        return paths or (".github/workflows/ci.yml",)
+
+    @classmethod
+    def _rule_matches_files(
+        cls,
+        rule: dict,
+        file_paths: tuple[str, ...],
+        *,
+        fail_closed_match: bool = True,
+    ) -> bool:
+        """Return True when *rule* applies to at least one path in *file_paths*."""
+        excluded = rule.get("excludeFileNames")
+        matched = rule.get("matchFileNames")
+        for fp in file_paths:
+            if excluded is not None and cls._name_list_matches(
+                excluded,
+                fp,
+                default_on_unknown=not fail_closed_match,
+                path_mode=True,
+            ):
+                continue
+            if matched is None or cls._name_list_matches(
+                matched,
+                fp,
+                default_on_unknown=fail_closed_match,
+                path_mode=True,
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _rule_matches_dep_types(
+        cls,
+        rule: dict,
+        dep_types: tuple[str, ...],
+        *,
+        fail_closed_match: bool = True,
+    ) -> bool:
+        """Return True when *rule* applies to at least one depType in *dep_types*."""
+        excluded = rule.get("excludeDepTypes")
+        matched = rule.get("matchDepTypes")
+        for dt in dep_types:
+            if excluded is not None and cls._name_list_matches(
+                excluded, dt, default_on_unknown=not fail_closed_match
+            ):
+                continue
+            if matched is None or cls._name_list_matches(
+                matched, dt, default_on_unknown=fail_closed_match
+            ):
+                return True
+        return False
+
+    @classmethod
     def _rule_matches_record(
         cls,
         rule: dict,
@@ -910,11 +988,21 @@ class TestRenovateRuntimePins(unittest.TestCase):
         pkg_name: str,
         datasources: tuple[str, ...],
         *,
+        dep_types: tuple[str, ...] | None = None,
+        file_paths: tuple[str, ...] | None = None,
         fail_closed_match: bool = True,
     ) -> bool:
-        """Return True when *rule* covers ``(dep_name, pkg_name, datasources)``."""
+        """Return True when *rule* covers ``(dep_name, pkg_name, datasources, dep_types, file_paths)``."""
         if not cls._rule_matches_datasources(
             rule, datasources, fail_closed_match=fail_closed_match
+        ):
+            return False
+        if dep_types is not None and not cls._rule_matches_dep_types(
+            rule, dep_types, fail_closed_match=fail_closed_match
+        ):
+            return False
+        if file_paths is not None and not cls._rule_matches_files(
+            rule, file_paths, fail_closed_match=fail_closed_match
         ):
             return False
         excl_dep_names = rule.get("excludeDepNames")
@@ -972,7 +1060,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
 
     @classmethod
     def _is_unrestricted_suppression_rule(cls, rule: dict) -> bool:
-        """Return True when an enabled:false rule has no extra or empty narrowing matchers."""
+        """Return True when an enabled:false rule has a package/dep selector and no extra narrowing."""
         if (
             "isVulnerabilityAlert" in rule
             or cls._has_rule_extends(rule)
@@ -983,6 +1071,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
             key for key in rule if key.startswith(("match", "exclude"))
         }
         if not matcher_keys.issubset(cls._ALLOWED_SUPPRESSION_MATCHERS):
+            return False
+        if not (matcher_keys & cls._PACKAGE_OR_DEP_SELECTORS):
             return False
         for key in matcher_keys:
             val = rule.get(key)
@@ -1287,11 +1377,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self.fail("Could not find unrestricted runtime-pin suppression rule in packageRules")
 
     def _assert_runtime_pins_disabled(self, data: dict) -> None:
-        """Assert every pinned (depName, packageName) runtime stays effectively enabled:false."""
+        """Assert every pinned (depName, packageName) runtime stays effectively enabled:false
+        while ordinary workflow actions remain enabled:true."""
         self._assert_top_level_presets_safe(data)
         rules = data.get("packageRules", [])
         self.assertIsInstance(rules, list, "packageRules must be a list")
         self.assertTrue(rules, "renovate.json must define packageRules")
+        workflow_paths = self._workflow_paths()
 
         found_rule = False
         for rule in rules:
@@ -1302,7 +1394,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 and self._rule_matches_github_actions(rule, fail_closed_match=False)
                 and all(
                     self._rule_matches_record(
-                        rule, dep, pkg, dss, fail_closed_match=False
+                        rule,
+                        dep,
+                        pkg,
+                        dss,
+                        dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
+                        file_paths=workflow_paths,
+                        fail_closed_match=False,
                     )
                     for dep, pkg, dss in self._PINNED_RUNTIME_RECORDS
                 )
@@ -1332,7 +1430,15 @@ class TestRenovateRuntimePins(unittest.TestCase):
             (dep, pkg): True for dep, pkg, _ in self._PINNED_RUNTIME_RECORDS
         }
         for rule in rules:
-            if not self._rule_matches_github_actions(rule, fail_closed_match=True):
+            if not (
+                self._rule_matches_github_actions(rule, fail_closed_match=True)
+                and self._rule_matches_files(
+                    rule, workflow_paths, fail_closed_match=True
+                )
+                and self._rule_matches_dep_types(
+                    rule, self._GITHUB_ACTIONS_DEP_TYPES, fail_closed_match=True
+                )
+            ):
                 continue
             if self._rule_matches_datasources(
                 rule, self._GITHUB_ACTIONS_DATASOURCES, fail_closed_match=True
@@ -1351,7 +1457,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     (dep, pkg)
                     for dep, pkg, dss in self._PINNED_RUNTIME_RECORDS
                     if self._rule_matches_record(
-                        rule, dep, pkg, dss, fail_closed_match=True
+                        rule,
+                        dep,
+                        pkg,
+                        dss,
+                        dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
+                        file_paths=workflow_paths,
+                        fail_closed_match=True,
                     )
                 ]
                 if affected:
@@ -1373,13 +1485,25 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     continue
                 for dep, pkg, dss in self._PINNED_RUNTIME_RECORDS:
                     if self._rule_matches_record(
-                        rule, dep, pkg, dss, fail_closed_match=False
+                        rule,
+                        dep,
+                        pkg,
+                        dss,
+                        dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
+                        file_paths=workflow_paths,
+                        fail_closed_match=False,
                     ):
                         effective_enabled[(dep, pkg)] = False
             else:
                 for dep, pkg, dss in self._PINNED_RUNTIME_RECORDS:
                     if self._rule_matches_record(
-                        rule, dep, pkg, dss, fail_closed_match=True
+                        rule,
+                        dep,
+                        pkg,
+                        dss,
+                        dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
+                        file_paths=workflow_paths,
+                        fail_closed_match=True,
                     ):
                         effective_enabled[(dep, pkg)] = True
 
@@ -1393,6 +1517,62 @@ class TestRenovateRuntimePins(unittest.TestCase):
             [],
             "Pinned runtime/package records under github-actions must remain "
             f"effectively enabled:false, but these stayed enabled: {still_enabled}",
+        )
+
+        # Also verify ordinary workflow GitHub Actions remain enabled:true so
+        # the suppression rule cannot be widened to disable action updates.
+        pinned_actions = TestWorkflowRunners._collect_workflow_pinned_actions(
+            self._WORKFLOWS_DIR
+        )
+        self.assertTrue(
+            pinned_actions,
+            f"Expected pinned GitHub Actions under {self._WORKFLOWS_DIR}",
+        )
+        action_enabled = {action_pkg: True for action_pkg in pinned_actions}
+        for rule in rules:
+            if not (
+                self._rule_matches_github_actions(rule, fail_closed_match=True)
+                and self._rule_matches_files(
+                    rule, workflow_paths, fail_closed_match=True
+                )
+                and self._rule_matches_dep_types(
+                    rule, self._GITHUB_ACTIONS_DEP_TYPES, fail_closed_match=True
+                )
+            ):
+                continue
+            enabled = rule.get("enabled")
+            if not isinstance(enabled, bool):
+                continue
+            for action_pkg in pinned_actions:
+                if enabled is False:
+                    if self._rule_matches_record(
+                        rule,
+                        action_pkg,
+                        action_pkg,
+                        ("github-tags", "github-releases"),
+                        dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
+                        file_paths=workflow_paths,
+                        fail_closed_match=True,
+                    ):
+                        action_enabled[action_pkg] = False
+                elif self._rule_matches_record(
+                    rule,
+                    action_pkg,
+                    action_pkg,
+                    ("github-tags", "github-releases"),
+                    dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
+                    file_paths=workflow_paths,
+                    fail_closed_match=False,
+                ):
+                    action_enabled[action_pkg] = True
+        disabled_actions = sorted(
+            pkg for pkg, enabled in action_enabled.items() if enabled is not True
+        )
+        self.assertEqual(
+            disabled_actions,
+            [],
+            "Ordinary workflow GitHub Actions must stay enabled:true after all "
+            f"packageRules apply, but these were disabled: {disabled_actions}",
         )
 
     def _assert_github_actions_soak_and_order(self, data: dict) -> None:
@@ -1415,6 +1595,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         soak_index = None
         runtime_pin_index = None
         effective_behaviour_at_soak = top_behaviour
+        workflow_paths = self._workflow_paths()
 
         # Fail closed on any github-actions rule using rule-local extends or
         # weakening nested update-type blocks.
@@ -1422,6 +1603,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
             self.assertIsInstance(rule, dict, "Each packageRule must be an object")
             if (
                 self._rule_matches_github_actions(rule, fail_closed_match=True)
+                and self._rule_matches_files(
+                    rule, workflow_paths, fail_closed_match=True
+                )
+                and self._rule_matches_dep_types(
+                    rule, self._GITHUB_ACTIONS_DEP_TYPES, fail_closed_match=True
+                )
                 and self._rule_matches_datasources(
                     rule,
                     self._GITHUB_ACTIONS_DATASOURCES,
@@ -1453,6 +1640,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
         for idx, rule in enumerate(rules):
             rule_matches_ga_broad = (
                 self._rule_matches_github_actions(rule, fail_closed_match=True)
+                and self._rule_matches_files(
+                    rule, workflow_paths, fail_closed_match=True
+                )
+                and self._rule_matches_dep_types(
+                    rule, self._GITHUB_ACTIONS_DEP_TYPES, fail_closed_match=True
+                )
                 and self._rule_matches_datasources(
                     rule,
                     self._GITHUB_ACTIONS_DATASOURCES,
@@ -1515,7 +1708,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 and self._rule_matches_github_actions(rule, fail_closed_match=False)
                 and all(
                     self._rule_matches_record(
-                        rule, dep, pkg, dss, fail_closed_match=False
+                        rule,
+                        dep,
+                        pkg,
+                        dss,
+                        dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
+                        file_paths=workflow_paths,
+                        fail_closed_match=False,
                     )
                     for dep, pkg, dss in self._PINNED_RUNTIME_RECORDS
                 )
@@ -1545,6 +1744,16 @@ class TestRenovateRuntimePins(unittest.TestCase):
         for later_rule in rules[soak_index + 1 :]:
             if not self._rule_matches_github_actions(
                 later_rule, fail_closed_match=True
+            ):
+                continue
+            if not self._rule_matches_files(
+                later_rule, workflow_paths, fail_closed_match=True
+            ):
+                continue
+            if not self._rule_matches_dep_types(
+                later_rule,
+                self._GITHUB_ACTIONS_DEP_TYPES,
+                fail_closed_match=True,
             ):
                 continue
             if not self._rule_matches_datasources(
@@ -1616,6 +1825,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
                             action_pkg,
                             action_pkg,
                             (ds,),
+                            dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
+                            file_paths=workflow_paths,
                             fail_closed_match=True,
                         )
                     ):
@@ -1665,11 +1876,20 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self.assertEqual(self._parse_release_age_hours("72h"), 72.0)
         self.assertEqual(self._parse_release_age_hours("3 days 1 hour"), 73.0)
         self.assertEqual(self._parse_release_age_hours("2d 24h"), 72.0)
-        self.assertEqual(self._parse_release_age_hours("2 days, 24 hours"), 72.0)
-        self.assertEqual(self._parse_release_age_hours("2 days and 23 hours"), 71.0)
         self.assertEqual(self._parse_release_age_hours("1 week"), 168.0)
         self.assertEqual(self._parse_release_age_hours("0 days"), 0.0)
-        for bad in ("", "invalid", "3 days foo", "3 days and", "-3 days", None, 72):
+        for bad in (
+            "",
+            "invalid",
+            "3 days foo",
+            "3 days and",
+            "2 days, 24 hours",
+            "2 days and 24 hours",
+            "2 days and 23 hours",
+            "-3 days",
+            None,
+            72,
+        ):
             with self.subTest(bad=bad):
                 self.assertIsNone(self._parse_release_age_hours(bad))
 
@@ -1686,7 +1906,15 @@ class TestRenovateRuntimePins(unittest.TestCase):
         """Shortening minimumReleaseAge below 3 days (including composite/compact
         forms and migrated stabilityDays) must fail, while >= 3 days passes."""
         data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
-        for bad_age in ("1 hour", "71h", "2d", "2 days 23 hours", "0 days"):
+        for bad_age in (
+            "1 hour",
+            "71h",
+            "2d",
+            "2 days 23 hours",
+            "2 days, 24 hours",
+            "2 days and 24 hours",
+            "0 days",
+        ):
             with self.subTest(bad_age=bad_age):
                 mutated = copy.deepcopy(data)
                 self._find_soak_rule(mutated)["minimumReleaseAge"] = bad_age
@@ -1832,6 +2060,22 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchManagers": ["github-actions"],
                 "vulnerabilityAlerts": {"extends": [":enableRenovate"]},
             },
+            {
+                "matchDatasources": ["pypi"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchDatasources": ["github-digest"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchDepTypes": ["action"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**"],
+                "minimumReleaseAge": "0 days",
+            },
         ):
             with self.subTest(extra_rule=extra_rule):
                 mutated = copy.deepcopy(data)
@@ -1907,18 +2151,28 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 self._assert_github_actions_soak_and_order(vuln_top)
                 self._assert_runtime_pins_disabled(vuln_top)
 
-        # Unrelated manager or datasource rules with shorter soak must pass.
+        # Unrelated manager, datasource, devDependencies, or package.json rules with shorter soak must pass.
         for unrelated_rule in (
             {"matchManagers": ["npm"], "minimumReleaseAge": "1 day"},
             {"matchManagers": ["!github-actions"], "minimumReleaseAge": "1 day"},
             {"excludeManagers": ["github-actions"], "minimumReleaseAge": "1 day"},
-            {"matchDatasources": ["pypi"], "minimumReleaseAge": "1 day"},
+            {"matchDatasources": ["npm"], "minimumReleaseAge": "1 day"},
+            {"matchManagers": ["pip_requirements"], "matchDatasources": ["pypi"], "minimumReleaseAge": "1 day"},
             {"excludeDatasources": ["!npm"], "minimumReleaseAge": "1 day"},
+            {"matchDepTypes": ["devDependencies"], "minimumReleaseAge": "0 days", "enabled": True},
+            {"matchFileNames": ["**/package.json"], "minimumReleaseAge": "0 days", "enabled": True},
+            {
+                "matchDepTypes": ["devDependencies"],
+                "matchFileNames": ["**/package.json"],
+                "extends": [":enableRenovate"],
+                "stabilityDays": 1,
+            },
         ):
             with self.subTest(unrelated_rule=unrelated_rule):
                 ok_mutated = copy.deepcopy(data)
                 ok_mutated["packageRules"].append(unrelated_rule)
                 self._assert_github_actions_soak_and_order(ok_mutated)
+                self._assert_runtime_pins_disabled(ok_mutated)
 
     def test_runner_reenable_guard_rejects_package_dep_glob_brace_case_and_extends_rules(self):
         """Later package/dep/glob/brace/case-insensitive/negation/extends enable
@@ -1984,9 +2238,39 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._assert_github_actions_soak_and_order(mutated)
 
-        # Empty/null matchers on enabled:false and mixed !negation+positive
-        # suppression rules must not suppress or re-disable pins.
+        # Empty/null matchers on enabled:false, mixed !negation+positive,
+        # missing package/dep selector, /gi regex flags, and widening to
+        # ordinary workflow actions must fail validation.
+        no_selector_mutated = copy.deepcopy(data)
+        del self._find_runtime_pin_rule(no_selector_mutated)["matchPackageNames"]
+        with self.assertRaises(AssertionError):
+            self._assert_runtime_pins_disabled(no_selector_mutated)
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(no_selector_mutated)
+
+        for action_disable_rule in (
+            {"matchManagers": ["github-actions"], "matchPackageNames": ["actions/checkout"], "enabled": False},
+            {"matchManagers": ["github-actions"], "matchPackageNames": ["actions/*"], "enabled": False},
+        ):
+            with self.subTest(action_disable_rule=action_disable_rule):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(action_disable_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
         for bad_suppression_rule in (
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    r"/^actions\/(python|node)-versions$/gi",
+                ],
+                "enabled": False,
+            },
             {
                 "matchManagers": ["!github-actions", "github-actions"],
                 "matchPackageNames": [
@@ -2509,19 +2793,112 @@ class TestWorkflowRunners(unittest.TestCase):
             workflow_files,
             f"Expected workflow files under {workflows_dir}",
         )
+        runs_on_re = re.compile(
+            r'(?:^|\s|[{,-])["\']?runs-on["\']?\s*:\s*(.*)$',
+            re.IGNORECASE,
+        )
+        matrix_block_re = re.compile(
+            r'(?:^|\s|[{,-])["\']?matrix["\']?\s*:\s*(.*)$',
+            re.IGNORECASE,
+        )
+        matrix_ref_re = re.compile(r"\bmatrix\.([A-Za-z0-9_-]+)\b")
         offenders: list[str] = []
         for wf in workflow_files:
             text = wf.read_text(encoding="utf-8")
             raw_lines = text.splitlines()
-            for lineno, code_part, _in_block in self._scan_yaml_lines(text):
-                lowered = code_part.lower()
-                if "ubuntu-22.04" in lowered or "ubuntu-${{" in lowered:
-                    raw_line = (
-                        raw_lines[lineno - 1].strip()
-                        if 1 <= lineno <= len(raw_lines)
-                        else code_part.strip()
-                    )
-                    offenders.append(f"{wf.name}:{lineno}: {raw_line}")
+            scanned = self._scan_yaml_lines(text)
+            runs_on_texts: list[tuple[int, str]] = []
+            runs_on_indent: int | None = None
+            for lineno, code_part, in_block in scanned:
+                if in_block:
+                    continue
+                stripped = code_part.lstrip(" ")
+                indent = len(code_part) - len(stripped)
+                if runs_on_indent is not None:
+                    if not stripped:
+                        continue
+                    if indent > runs_on_indent:
+                        runs_on_texts.append((lineno, code_part))
+                        continue
+                    runs_on_indent = None
+                match = runs_on_re.search(code_part)
+                if match:
+                    tail = match.group(1).strip()
+                    if tail:
+                        runs_on_texts.append((lineno, tail))
+                    else:
+                        runs_on_indent = indent
+
+            referenced_matrix_keys: set[str] = set()
+            for _ln, val in runs_on_texts:
+                referenced_matrix_keys.update(matrix_ref_re.findall(val))
+
+            matrix_key_re = (
+                re.compile(
+                    r'(?:^|\s|[{,-])["\']?('
+                    + "|".join(re.escape(k) for k in sorted(referenced_matrix_keys))
+                    + r')["\']?\s*:\s*(.*)$'
+                )
+                if referenced_matrix_keys
+                else None
+            )
+
+            flagged_lines: set[int] = set()
+            for lineno, code_part, _in_block in scanned:
+                if "ubuntu-22.04" in code_part.lower():
+                    flagged_lines.add(lineno)
+
+            for lineno, val in runs_on_texts:
+                if "ubuntu-${{" in val.lower():
+                    flagged_lines.add(lineno)
+
+            if matrix_key_re is not None:
+                matrix_indent: int | None = None
+                matrix_key_indent: int | None = None
+                for lineno, code_part, in_block in scanned:
+                    if in_block:
+                        continue
+                    stripped = code_part.lstrip(" ")
+                    indent = len(code_part) - len(stripped)
+                    if matrix_indent is not None:
+                        if not stripped:
+                            continue
+                        if indent <= matrix_indent:
+                            matrix_indent = None
+                            matrix_key_indent = None
+                        else:
+                            if matrix_key_indent is not None:
+                                if indent > matrix_key_indent:
+                                    if "ubuntu-${{" in code_part.lower():
+                                        flagged_lines.add(lineno)
+                                    continue
+                                matrix_key_indent = None
+                            key_match = matrix_key_re.search(code_part)
+                            if key_match:
+                                key_tail = key_match.group(2).strip()
+                                if key_tail:
+                                    if "ubuntu-${{" in key_tail.lower():
+                                        flagged_lines.add(lineno)
+                                else:
+                                    matrix_key_indent = indent
+                            continue
+                    m_match = matrix_block_re.search(code_part)
+                    if m_match:
+                        m_tail = m_match.group(1).strip()
+                        if m_tail:
+                            key_match = matrix_key_re.search(m_tail)
+                            if key_match and "ubuntu-${{" in key_match.group(2).lower():
+                                flagged_lines.add(lineno)
+                        else:
+                            matrix_indent = indent
+
+            for lineno in sorted(flagged_lines):
+                raw_line = (
+                    raw_lines[lineno - 1].strip()
+                    if 1 <= lineno <= len(raw_lines)
+                    else ""
+                )
+                offenders.append(f"{wf.name}:{lineno}: {raw_line}")
         self.assertEqual(
             offenders,
             [],
@@ -2568,7 +2945,10 @@ class TestWorkflowRunners(unittest.TestCase):
                 "        run: |\n"
                 "          echo \"don't break\n"
                 "          still bash\"\n"
-                "      - run: echo ok  # old: ubuntu-22.04\n",
+                "      - run: echo ok  # old: ubuntu-22.04\n"
+                "      - uses: actions/cache@ccc\n"
+                "        with:\n"
+                "          key: ubuntu-${{ hashFiles('**/package-lock.json') }}\n",
                 encoding="utf-8",
             )
             self._assert_no_deprecated_ubuntu_22_04(wf_dir)
@@ -2622,6 +3002,8 @@ class TestWorkflowRunners(unittest.TestCase):
             '    runs-on: "ubuntu-\\\n      22.04"\n',
             '    runs-on: "\\x75buntu-\\u00322.04"\n',
             "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            "    runs-on:\n      - ubuntu-${{ matrix.ver }}\n",
+            "    strategy:\n      matrix:\n        runner: [ubuntu-${{ inputs.ver }}]\n    runs-on: ${{ matrix.runner }}\n",
             '    env: {"a": "line 1\n      # still inside quote", "runs-on": "ubuntu-22.04"}\n',
             '    env: {"a":"val #1", "runs-on":"ubuntu-22.04"}\n',
             "    env: {'a':'val #1', 'runs-on':'ubuntu-22.04'}\n",
