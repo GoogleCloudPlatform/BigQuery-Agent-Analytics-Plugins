@@ -194,12 +194,14 @@ verify that an edit does not accidentally rely on optional hook stdin fields:
    > use the step's `created_at`, so events in the same second can sort out of
    > logical order with `ORDER BY timestamp` alone (for example a
    > `TOOL_COMPLETED` ahead of its `TOOL_STARTING`). For a logical timeline,
-   > group by `session_id` and `invocation_id`, put `INVOCATION_STARTING` first
-   > and `INVOCATION_COMPLETED` last (these rows have no step index), and order
-   > the rows in between by
+   > group by `session_id` and `invocation_id`, put `INVOCATION_STARTING` first,
+   > then order the indexed steps by
    > `SAFE_CAST(JSON_VALUE(attributes, '$.step_index') AS INT64)` (`JSON_VALUE`
    > returns a string, so sorting it directly puts step 10 before step 2), with
-   > each `*_STARTING` row before its matching completion.
+   > each `*_STARTING` row before its matching completion, and put
+   > `AGENT_RESPONSE` followed by `INVOCATION_COMPLETED` last (`INVOCATION_*`
+   > and `AGENT_RESPONSE` have no `step_index`, so an ascending sort would
+   > otherwise place `AGENT_RESPONSE` ahead of `USER_MESSAGE_RECEIVED`).
 
    > **Note on `attributes.model`**: When the host runs with automatic model
    > selection and does not report a resolved per-call model, rows carry
