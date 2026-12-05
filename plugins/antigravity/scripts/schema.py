@@ -23,11 +23,12 @@ never double-encoded as bare JSON strings.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib
 import json
 import math
+import re
 from typing import Any, Mapping
 import uuid
 
@@ -172,6 +173,42 @@ AGENT_EVENTS_TABLE_SCHEMA: dict[str, Any] = {
 # in local state for a later row uses the same cap.
 MAX_FIELD_CHARS = 32_768
 _ERROR_MESSAGE_MAX_CHARS = 4096
+_ISO_DATE_OR_DATETIME_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})"
+    r"(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?"
+    r"([Zz]|([+-])(\d{2}):?(\d{2})(?::(\d{2}))?)?)?$"
+)
+
+
+def _parse_iso_datetime(raw: str) -> datetime | None:
+  """Parses supported ISO-8601 strings without interpreter fromisoformat quirks."""
+  match = _ISO_DATE_OR_DATETIME_RE.match(raw)
+  if match is None:
+    return None
+  year = int(match.group(1))
+  month = int(match.group(2))
+  day = int(match.group(3))
+  hour = int(match.group(4) or 0)
+  minute = int(match.group(5) or 0)
+  second = int(match.group(6) or 0)
+  frac = match.group(7)
+  microsecond = int(frac[:6].ljust(6, "0")) if frac else 0
+  tz_full = match.group(8)
+  if tz_full is None or tz_full in ("Z", "z"):
+    tzinfo = timezone.utc
+  else:
+    sign = -1 if match.group(9) == "-" else 1
+    tz_h = int(match.group(10))
+    tz_m = int(match.group(11))
+    tz_s = int(match.group(12) or 0)
+    if tz_h > 23 or tz_m > 59 or tz_s > 59:
+      raise ValueError(f"Invalid timezone offset in timestamp: {raw!r}")
+    delta = timedelta(hours=tz_h, minutes=tz_m, seconds=tz_s)
+    if sign < 0:
+      delta = -delta
+    tzinfo = timezone(delta)
+  dt = datetime(year, month, day, hour, minute, second, microsecond, tzinfo=tzinfo)
+  return dt.astimezone(timezone.utc)
 
 
 def iso_timestamp(value: datetime | str | None = None) -> str:
@@ -179,20 +216,19 @@ def iso_timestamp(value: datetime | str | None = None) -> str:
   if isinstance(value, str) and value.strip():
     raw = value.strip()
     try:
-      normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-      dt = datetime.fromisoformat(normalized)
-      if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-      else:
-        dt = dt.astimezone(timezone.utc)
-      return dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
-    except ValueError:
+      parsed = _parse_iso_datetime(raw)
+      if parsed is not None:
+        return parsed.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    except (ValueError, OverflowError):
       pass
   dt = value if isinstance(value, datetime) else datetime.now(timezone.utc)
-  if dt.tzinfo is None:
-    dt = dt.replace(tzinfo=timezone.utc)
-  else:
-    dt = dt.astimezone(timezone.utc)
+  try:
+    if dt.tzinfo is None:
+      dt = dt.replace(tzinfo=timezone.utc)
+    else:
+      dt = dt.astimezone(timezone.utc)
+  except OverflowError:
+    dt = datetime.now(timezone.utc)
   return dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
