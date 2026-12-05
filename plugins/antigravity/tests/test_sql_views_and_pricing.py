@@ -505,7 +505,7 @@ def _transpile_bq_query_to_sqlite(cleaned_query: str) -> str:
   query = _replace_sql_call(
       query,
       "TIMESTAMP_DIFF",
-      lambda args: f"bq_timestamp_diff_us({args[0]}, {args[1]})",
+      _transpile_timestamp_diff,
   )
   query = _replace_sql_call(
       query,
@@ -581,14 +581,42 @@ def _bq_safe_cast_int64(val: object) -> int | None:
     return None
 
 
-def _bq_timestamp_diff_us(a: object, b: object) -> int | None:
-  if not isinstance(a, str) or not isinstance(b, str):
+_TIMESTAMP_DIFF_DIVISORS_US: dict[str, int] = {
+    "MICROSECOND": 1,
+    "MILLISECOND": 1_000,
+    "SECOND": 1_000_000,
+    "MINUTE": 60 * 1_000_000,
+    "HOUR": 3600 * 1_000_000,
+    "DAY": 86_400 * 1_000_000,
+}
+
+
+def _transpile_timestamp_diff(args: list[str]) -> str:
+  if len(args) != 3:
+    raise AssertionError(f"TIMESTAMP_DIFF expects 3 arguments, got {args!r}")
+  unit = args[2].strip().upper()
+  if unit not in _TIMESTAMP_DIFF_DIVISORS_US:
+    raise AssertionError(f"Unsupported TIMESTAMP_DIFF unit: {args[2]!r}")
+  return f"bq_timestamp_diff({args[0]}, {args[1]}, '{unit}')"
+
+
+def _bq_timestamp_diff(
+    a: object, b: object, unit: object = "MICROSECOND"
+) -> int | None:
+  if not isinstance(a, str) or not isinstance(b, str) or not isinstance(unit, str):
     return None
+  divisor = _TIMESTAMP_DIFF_DIVISORS_US.get(unit.strip().upper())
+  if divisor is None:
+    raise ValueError(f"Unsupported TIMESTAMP_DIFF unit: {unit!r}")
   dt_a = schema.parse_iso_timestamp(a)
   dt_b = schema.parse_iso_timestamp(b)
   if dt_a is None or dt_b is None:
     return None
-  return int(round((dt_a - dt_b).total_seconds() * 1_000_000))
+  delta = dt_a - dt_b
+  total_us = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+  if total_us < 0:
+    return -(abs(total_us) // divisor)
+  return total_us // divisor
 
 
 def _bq_safe_divide(num: object, den: object) -> float | None:
@@ -635,7 +663,7 @@ def _open_sqlite_with_agent_events(rows: list[dict[str, object]]) -> sqlite3.Con
       lambda v: v if isinstance(v, str) else (json.dumps(v) if v is not None else None),
   )
   conn.create_function("bq_safe_cast_int64", 1, _bq_safe_cast_int64)
-  conn.create_function("bq_timestamp_diff_us", 2, _bq_timestamp_diff_us)
+  conn.create_function("bq_timestamp_diff", 3, _bq_timestamp_diff)
   conn.create_function("bq_safe_divide", 2, _bq_safe_divide)
   conn.create_function(
       "GREATEST",
@@ -1801,9 +1829,42 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     ):
       self.assertEqual(schema.iso_timestamp(raw), expected)
     self.assertEqual(
-        _bq_timestamp_diff_us("2026-12-03T10:00:00.5Z", "2026-12-03T10:00:00.1Z"),
+        _bq_timestamp_diff(
+            "2026-12-03T10:00:00.5Z", "2026-12-03T10:00:00.1Z", "MICROSECOND"
+        ),
         400_000,
     )
+
+  def test_sqlite_translator_honors_timestamp_diff_unit(self) -> None:
+    start = "2026-12-03T10:00:00.000000Z"
+    end = "2026-12-04T12:03:04.567890Z"
+    expected_by_unit = {
+        "MICROSECOND": 93_784_567_890,
+        "MILLISECOND": 93_784_567,
+        "SECOND": 93_784,
+        "MINUTE": 1_563,
+        "HOUR": 26,
+        "DAY": 1,
+    }
+    conn = _open_sqlite_with_agent_events([])
+    try:
+      for unit, expected in expected_by_unit.items():
+        sql = _transpile_bq_query_to_sqlite(
+            f"SELECT TIMESTAMP_DIFF('{end}', '{start}', {unit}) AS diff_val"
+        )
+        self.assertEqual(conn.execute(sql).fetchone()["diff_val"], expected)
+      # BigQuery TIMESTAMP_DIFF truncates negative differences toward zero.
+      neg_sql = _transpile_bq_query_to_sqlite(
+          "SELECT TIMESTAMP_DIFF('2026-12-03T10:00:00.1Z', "
+          "'2026-12-03T10:00:00.9Z', SECOND) AS diff_val"
+      )
+      self.assertEqual(conn.execute(neg_sql).fetchone()["diff_val"], 0)
+    finally:
+      conn.close()
+    with self.assertRaises(AssertionError):
+      _transpile_bq_query_to_sqlite(
+          f"SELECT TIMESTAMP_DIFF('{end}', '{start}', NANOSECOND)"
+      )
 
 
 class TestExamplesAndLookerStudioDocs(unittest.TestCase):
@@ -2033,6 +2094,28 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     with self.assertRaises(AssertionError):
       _assert_auth_order(swapped_auth)
 
+    # Impersonation JSON snippet must be valid JSON nested under "defaults" so
+    # config.resolve_config actually loads access_token_command.
+    auth_json_blocks = re.findall(r"```json\n([\s\S]*?)```", auth_section)
+    self.assertEqual(len(auth_json_blocks), 1, "Expected one JSON snippet in auth section")
+    snippet_cfg = json.loads(auth_json_blocks[0])
+    self.assertIsInstance(snippet_cfg, dict)
+    self.assertIn("defaults", snippet_cfg)
+    self.assertIn("access_token_command", snippet_cfg["defaults"])
+    self.assertNotIn("access_token_command", snippet_cfg)
+    snippet_ws = self.root / "ws_impersonate_snippet"
+    snippet_ws.mkdir()
+    snippet_path = config.save_global_config(snippet_cfg, env=self.base_env)
+    resolved_snippet = config.resolve_config(
+        workspace_paths=[str(snippet_ws)],
+        env=self.base_env,
+        config_path=str(snippet_path),
+    )
+    self.assertEqual(
+        resolved_snippet.access_token_command,
+        snippet_cfg["defaults"]["access_token_command"],
+    )
+
     # Workspace security boundary must list all forbidden keys and truthfully
     # describe auto_create_table as allowed (non-tighten-only) in config.py.
     ws_section = _extract_markdown_section(
@@ -2107,11 +2190,24 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"`bigquery\.datasets\.setiampolicy` instead of `bigquery\.datasets\.update`",
+        r"one-time authorized view registration on `agent_analytics_raw`.*"
+        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on `agent_analytics_raw`",
     )
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"fine-grained dataset acls[^.]*\*\*both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views require \*\*`bigquery\.datasets\.setiampolicy`\*\*",
+        r"later `create or replace view` updates of the 4 already-authorized rollup views.*"
+        r"on \*\*`agent_analytics_reporting`\*\*(?:(?!\.\s).)*`bigquery\.datasets\.update`\*\* on `agent_analytics_reporting`.*"
+        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
+    )
+    self.assertRegex(
+        recipe_c_norm.lower(),
+        r"on \*\*`agent_analytics_raw`\*\*(?:(?!\.\s).)*requires only `roles/bigquery\.dataviewer` \(`bigquery\.tables\.getdata`\)"
+        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `agent_analytics_raw`",
+    )
+    self.assertNotRegex(
+        recipe_c_norm.lower(),
+        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
     )
     self.assertNotIn(
         "fine-grained dataset acls**: initial registration uses bigquery.datasets.get + bigquery.datasets.update",
@@ -2123,8 +2219,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("before* Authorized View registration", recipe_c_norm)
     self.assertIn("cannot create or replace", recipe_c_norm)
     self.assertIn("4 authorized rollup views", recipe_c_norm)
-    self.assertIn("with `v_antigravity_events_dedup` unchanged", recipe_c_norm)
     self.assertIn("agent_analytics_raw", recipe_c_norm)
+    self.assertIn("agent_analytics_reporting", recipe_c_norm)
     self.assertIn("Do **not** use", recipe_a)
     self.assertIn("datasets.setIamPolicy", recipe_a)
     self.assertIn("bq show --format=prettyjson", recipe_a)
@@ -4209,11 +4305,24 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertNotRegex(" ".join(text.split()).lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertRegex(
         prereq_norm.lower(),
-        r"`bigquery\.datasets\.setiampolicy` instead of `bigquery\.datasets\.update`",
+        r"one-time authorized view registration on `\{raw_dataset\}`.*"
+        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on `\{project\}\.\{raw_dataset\}`",
     )
     self.assertRegex(
         prereq_norm.lower(),
-        r"fine-grained dataset acls[^.]*\*\*both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views require \*\*`bigquery\.datasets\.setiampolicy`\*\*",
+        r"later `create or replace view` updates of the 4 already-authorized rollup views in `\{dataset\}`.*"
+        r"on \*\*`\{dataset\}`\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.update`\*\* on `\{dataset\}`.*"
+        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
+    )
+    self.assertRegex(
+        prereq_norm.lower(),
+        r"on \*\*`\{raw_dataset\}`\*\*(?:(?!\.\s).)*requires only `bigquery\.tables\.getdata` \(`roles/bigquery\.dataviewer`\)"
+        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\{raw_dataset\}`",
+    )
+    self.assertNotRegex(
+        prereq_norm.lower(),
+        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
     )
     self.assertNotIn(
         "initial authorized view registration still uses `bigquery.datasets.get` + `bigquery.datasets.update`",
@@ -4227,22 +4336,62 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq update --update_mode=UPDATE_ACL", deploy_norm)
     self.assertRegex(
         deploy_norm.lower(),
-        r"`bigquery\.datasets\.setiampolicy` instead of `bigquery\.datasets\.update`",
+        r"one-time authorized view registration on `\$\{raw_dataset\}`.*"
+        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on `\$\{raw_dataset\}`",
     )
     self.assertRegex(
         deploy_norm.lower(),
-        r"under \*\*fine-grained dataset acls\*\*[^.]*\*\*both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades require `bigquery\.datasets\.setiampolicy`",
+        r"later `create or replace view` updates of the 4 already-authorized rollup views.*"
+        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*.*"
+        r"`roles/bigquery\.dataeditor` alone does \*\*not\*\* include `bigquery\.datasets\.update`",
+    )
+    self.assertRegex(
+        deploy_norm.lower(),
+        r"updating an already-authorized view's sql does \*\*not\*\* require "
+        r"`bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\$\{raw_dataset\}`",
+    )
+    self.assertNotRegex(
+        deploy_norm.lower(),
+        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
     )
     self.assertNotIn(
         "suffices for initial authorized view registration and—under **default dataset acls**",
         deploy_norm.lower(),
     )
-    self.assertIn("v_antigravity_events_dedup` is unchanged", deploy_norm)
     self.assertIn("agent_analytics_raw", deploy_section)
     self.assertIn("agent_analytics_reporting", deploy_section)
     self.assertIn("set -euo pipefail", deploy_section)
     self.assertIn('<<<"${rendered_sql}"', deploy_section)
     self.assertNotIn("| bq ", deploy_section)
+
+    # Audience table and Page 3 isolation note must require every retained raw
+    # row to be sanitized (not just current metadata_only ingestion) and call
+    # out privacy-mode migrations and shared tables.
+    audience_section = _extract_markdown_section(
+        text, "First: Choose Your Audience & Dataset Isolation"
+    )
+    audience_norm = " ".join(audience_section.split()).lower()
+    self.assertIn("every retained raw row", audience_norm)
+    self.assertNotIn("or ingestion enforces `metadata_only`", audience_norm)
+    self.assertIn("from `full` to `metadata_only`", audience_norm)
+    self.assertIn("only sanitizes newly written rows", audience_norm)
+    self.assertIn("other writers", audience_norm)
+
+    page1_section = _extract_markdown_section(
+        text, "Page 1: Executive Adoption & Estimated Cost Overview"
+    )
+    page2_section = _extract_markdown_section(
+        text, "Page 2: Tool Reliability, Exit Codes & Latency"
+    )
+    page3_section = _extract_markdown_section(
+        text, "Page 3: Trace Health, Privacy & Governance"
+    )
+    page3_norm = " ".join(
+        re.sub(r"^>\s*", "", page3_section, flags=re.MULTILINE).split()
+    ).lower()
+    self.assertIn("every retained raw row", page3_norm)
+    self.assertNotIn("or enforce `metadata_only` ingestion on the source table", page3_norm)
 
     normalized_text = " ".join(
         re.sub(r"^>\s*", "", text, flags=re.MULTILINE).replace("**", "").split()
@@ -4253,12 +4402,16 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("Before building charts", normalized_text)
     self.assertNotIn("Manage added data sources > Edit > Field ID", normalized_text)
     self.assertIn("agent_analytics_reporting", normalized_text)
-    self.assertIn(
-        "IF(SUM(timed_calls) > 0, SUM(total_latency_ms) / SUM(timed_calls), NULL)",
-        text,
+    self.assertRegex(
+        page2_section,
+        r"`Weighted Avg Latency \(ms\)`\s*=\s*"
+        r"`IF\(SUM\(timed_calls\) > 0, SUM\(total_latency_ms\) / SUM\(timed_calls\), NULL\)`",
     )
     self.assertNotIn("avg_latency_ms * calls", text)
-    self.assertIn("COUNT_DISTINCT(IF(user_id != '(unknown)', user_id, NULL))", text)
+    self.assertIn(
+        "COUNT_DISTINCT(IF(user_id != '(unknown)', user_id, NULL))",
+        page1_section,
+    )
     self.assertNotIn("COUNT_DISTINCT(user_id)", text)
     self.assertIn("does not carry `user_id`", normalized_text)
 

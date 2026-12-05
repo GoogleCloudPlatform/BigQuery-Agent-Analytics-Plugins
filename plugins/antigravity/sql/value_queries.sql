@@ -173,7 +173,9 @@ ORDER BY failures DESC, nonzero_exit_codes DESC, calls DESC;
 --    (p50 / p95) by agy_project.
 --    Reads a 1-day lookback before @start before aggregating per turn and
 --    filters on `turn_end_timestamp >= @start AND turn_end_timestamp < @end`
---    so turns starting before UTC midnight retain their earlier steps.
+--    so turns starting up to 1 day before @start (e.g. crossing UTC midnight)
+--    retain their earlier steps. Turns that began more than 1 day before @start
+--    lose steps earlier than `TIMESTAMP_SUB(@start, INTERVAL 1 DAY)`.
 WITH turn_summary_cte AS (
   SELECT
     agy_project,
