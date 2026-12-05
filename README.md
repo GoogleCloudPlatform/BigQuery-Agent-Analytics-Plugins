@@ -22,8 +22,17 @@ their sources, their tests, and the built copies the marketplace serves.
 | `bigquery-agent-analytics-tracing` | Claude Code hook traces. Hook scripts (bash) call a vendored copy of the SDK's Python tracing package, which spools each event and writes it to BigQuery. | [`plugins/claude_code`](plugins/claude_code/): [README](plugins/claude_code/README.md) |
 | `bigquery-agent-analytics-antigravity` | Antigravity plugin (IDE, CLI, and Hub). Zero-dependency Python 3.9+ native hooks paired with incremental `transcript_full.jsonl` tailing, per-project routing, linear-time secret redaction, and a `0700` spool + detached BigQuery REST drainer. | [`plugins/antigravity`](plugins/antigravity/): [README](plugins/antigravity/README.md), [Testing](plugins/antigravity/TESTING.md) |
 
-Run one tracer per table. The two plugins write the same events, so with both
-on, every event is written twice.
+For Claude Code, run only one tracer per table: `bigquery-agent-analytics-mod`
+and `bigquery-agent-analytics-tracing` write the same Claude Code events, so
+with both on, every Claude Code event is written twice.
+`bigquery-agent-analytics-antigravity` traces Antigravity sessions separately
+and writes the 17-column `agent_events` v2 schema (with `event_id`). Keep
+Antigravity on a separate BigQuery table from `bigquery-agent-analytics-tracing`
+(whose 16-column v1 schema lacks `event_id`—with `ignoreUnknownValues`, sharing
+an un-migrated 16-column table silently drops `event_id`); it may share a
+17-column `agent_events` v2 table with `bigquery-agent-analytics-mod` or ADK
+after ensuring `event_id` exists (see
+[`plugins/antigravity/sql/agent_events_ddl.sql`](plugins/antigravity/sql/agent_events_ddl.sql)).
 
 ## Install
 
