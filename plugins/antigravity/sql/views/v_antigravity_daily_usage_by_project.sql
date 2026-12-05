@@ -16,8 +16,9 @@
 -- latency, truncation, and privacy modes rolled up by (event_date, agy_project).
 --
 -- Deploy `v_antigravity_events_dedup.sql` before deploying this view.
--- Replace {PROJECT} and {DATASET} before running with
--- `bq query --use_legacy_sql=false`.
+-- Replace {PROJECT}, {RAW_DATASET} (same as {DATASET} for single-dataset
+-- setups, or your raw dataset for separate Authorized Views isolation), and
+-- {DATASET} before running with `bq query --use_legacy_sql=false`.
 
 CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_daily_usage_by_project`
 OPTIONS (
@@ -42,12 +43,18 @@ WITH dedup_events_cte AS (
     total_latency_ms,
     is_truncated,
     COALESCE(NULLIF(privacy_mode, ''), 'unknown') AS effective_privacy_mode
-  FROM `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
+  FROM `{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`
 )
 SELECT
   event_date,
   agy_project,
-  COUNT(DISTINCT user_id) AS active_users,
+  COUNT(
+    DISTINCT IF(
+      user_id IS NOT NULL AND user_id != '' AND user_id != '(unknown)',
+      user_id,
+      NULL
+    )
+  ) AS active_users,
   COUNT(DISTINCT session_id) AS sessions,
   COUNTIF(event_type = 'INVOCATION_COMPLETED') AS turns,
   COUNTIF(event_type = 'LLM_RESPONSE') AS llm_calls,

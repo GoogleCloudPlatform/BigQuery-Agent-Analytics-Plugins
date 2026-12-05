@@ -211,16 +211,23 @@ def _parse_iso_datetime(raw: str) -> datetime | None:
   return dt.astimezone(timezone.utc)
 
 
+def parse_iso_timestamp(value: str) -> datetime | None:
+  """Parses ISO-8601 / RFC3339 timestamps to UTC datetime on Python 3.9+."""
+  raw = value.strip()
+  if not raw:
+    return None
+  try:
+    return _parse_iso_datetime(raw)
+  except (ValueError, OverflowError):
+    return None
+
+
 def iso_timestamp(value: datetime | str | None = None) -> str:
   """Formats a UTC RFC3339 timestamp with microsecond precision and Z suffix."""
   if isinstance(value, str) and value.strip():
-    raw = value.strip()
-    try:
-      parsed = _parse_iso_datetime(raw)
-      if parsed is not None:
-        return parsed.isoformat(timespec="microseconds").replace("+00:00", "Z")
-    except (ValueError, OverflowError):
-      pass
+    parsed = parse_iso_timestamp(value)
+    if parsed is not None:
+      return parsed.isoformat(timespec="microseconds").replace("+00:00", "Z")
   dt = value if isinstance(value, datetime) else datetime.now(timezone.utc)
   try:
     if dt.tzinfo is None:
