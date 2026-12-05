@@ -2153,6 +2153,220 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertEqual(sanitize.redact_text(out, stats=again), out)
         self.assertEqual(again.redactions, 0)
 
+  def test_straddling_underscore_prefix_tokens_redacted_across_nul_and_ansi(
+      self,
+  ) -> None:
+    ghp_body = "A1b2C3d4E5f6" * 3
+    ghp = "ghp_" + ghp_body
+    gho = "gho_" + ghp_body
+    npm_body = "Z9y8X7w6V5u4" * 3
+    npm = "npm_" + npm_body
+    rk_body = "K1l2M3n4O5p6Q7r8"
+    rk_live = "rk_live_" + rk_body
+    sk_live = "sk_live_" + rk_body
+
+    nul_cases = [
+        (
+            "ghp_nul_filler_split",
+            f"{ghp}\x00foo\x00ghp_\x00{ghp_body}\x00--verbose",
+            "[REDACTED:github-token]\x00foo\x00[REDACTED:github-token]\x00--verbose",
+        ),
+        (
+            "gho_nul_filler_split",
+            f"{gho}\x00foo\x00gho_\x00{ghp_body}\x00--verbose",
+            "[REDACTED:github-token]\x00foo\x00[REDACTED:github-token]\x00--verbose",
+        ),
+        (
+            "npm_nul_filler_split",
+            f"{npm}\x00foo\x00npm_\x00{npm_body}\x00--verbose",
+            "[REDACTED:npm-token]\x00foo\x00[REDACTED:npm-token]\x00--verbose",
+        ),
+        (
+            "rk_live_nul_filler_split",
+            f"{rk_live}\x00foo\x00rk_live_\x00{rk_body}\x00--verbose",
+            "[REDACTED:stripe-key]\x00foo\x00[REDACTED:stripe-key]\x00--verbose",
+        ),
+        (
+            "sk_live_nul_filler_split",
+            f"{sk_live}\x00foo\x00sk_live_\x00{rk_body}\x00--verbose",
+            "[REDACTED:stripe-key]\x00foo\x00[REDACTED:stripe-key]\x00--verbose",
+        ),
+    ]
+    for label, raw, expected in nul_cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+    ansi_cases = [
+        (
+            "ghp_ansi_filler_split",
+            f"{ghp}\x1b[0mfoo\x1b[0mghp_\x1b[0m{ghp_body}\x1b[0m--verbose",
+            [ghp_body, "ghp_"],
+            "[REDACTED:github-token]",
+        ),
+        (
+            "ghp_ansi_three_token_chain",
+            (
+                f"{ghp}\x1b[0mfoo\x1b[0mghp_\x1b[0m{ghp_body}"
+                f"\x1b[0mbar\x1b[0mghp_\x1b[0m{ghp_body}\x1b[0m--verbose"
+            ),
+            [ghp_body, "ghp_"],
+            "[REDACTED:github-token]",
+        ),
+        (
+            "npm_ansi_filler_split",
+            f"{npm}\x1b[0mfoo\x1b[0mnpm_\x1b[0m{npm_body}\x1b[0m--verbose",
+            [npm_body, "npm_"],
+            "[REDACTED:npm-token]",
+        ),
+        (
+            "rk_live_ansi_filler_split",
+            f"{rk_live}\x1b[0mfoo\x1b[0mrk_live_\x1b[0m{rk_body}\x1b[0m--verbose",
+            [rk_body, "rk_live_"],
+            "[REDACTED:stripe-key]",
+        ),
+    ]
+    for label, raw, forbidden, marker in ansi_cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertIn(marker, out)
+        self.assertTrue(out.endswith("\x1b[0m--verbose"))
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_temp_tail_clamped_at_nul_rescans_subsequent_split_temp_secrets(
+      self,
+  ) -> None:
+    cases = [
+        (
+            "temp_sec1_then_ansi_split_temp_sec2",
+            "cmd\x00temp:sec1\x00te\x1b[0mmp:sec2\x00--verbose",
+            "cmd\x00[REDACTED]\x00[REDACTED]\x00--verbose",
+        ),
+        (
+            "empty_temp_then_ansi_split_temp_sec2",
+            "cmd\x00temp:\x00te\x1b[0mmp:sec2\x00--verbose",
+            "cmd\x00temp:\x00[REDACTED]\x00--verbose",
+        ),
+        (
+            "temp_sec1_then_nul_split_colon_temp_sec2",
+            "cmd\x00temp:sec1\x00temp\x00:sec2\x00--verbose",
+            "cmd\x00[REDACTED]\x00[REDACTED]\x00--verbose",
+        ),
+    ]
+    for label, raw, expected in cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_empty_bearer_and_basic_before_nul_preserve_following_args(
+      self,
+  ) -> None:
+    cases = [
+        (
+            "auth_header_empty_bearer_before_nul",
+            "Authorization: Bearer \x00--verbose",
+            "Authorization: Bearer \x00--verbose",
+        ),
+        (
+            "auth_header_empty_basic_before_nul",
+            "Authorization: Basic \x00--verbose",
+            "Authorization: Basic \x00--verbose",
+        ),
+        (
+            "bare_empty_bearer_before_nul",
+            "Bearer \x00--verbose",
+            "Bearer \x00--verbose",
+        ),
+        (
+            "bare_empty_basic_before_nul",
+            "Basic \x00--verbose",
+            "Basic \x00--verbose",
+        ),
+        (
+            "nul_separated_bearer_secret_still_redacted",
+            "Bearer\x00mysecret123",
+            "Bearer\x00[REDACTED]",
+        ),
+        (
+            "nul_separated_basic_secret_still_redacted",
+            "Basic\x00dXNlcjpwYXNzMTIz",
+            "Basic\x00[REDACTED]",
+        ),
+        (
+            "auth_header_bearer_secret_before_nul_still_redacted",
+            "Authorization: Bearer mysecret123\x00--verbose",
+            "Authorization: Bearer [REDACTED]\x00--verbose",
+        ),
+    ]
+    for label, raw, expected in cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_ansi_split_jwt_after_earlier_jwt_and_filler_redacted_linearly(
+      self,
+  ) -> None:
+    jwt1 = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+        + ".eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNlY3JldCJ9"
+        + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    raw = (
+        f"{jwt1}\x1b[0mfoo\x1b[0meyJhbGciOiJIUzI1NiJ9"
+        + ".\x1b[0meyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456\x1b[0m--verbose"
+    )
+    out = sanitize.redact_text(raw)
+    self.assertNotIn("SflKxwRJSMeKKF2QT4", out)
+    self.assertNotIn("eyJzdWIiOiIxMjM0NTY3ODkwIn0", out)
+    self.assertNotIn("abc123def456", out)
+    self.assertIn("[REDACTED:jwt]", out)
+    again = sanitize.SanitizeStats()
+    self.assertEqual(sanitize.redact_text(out, stats=again), out)
+    self.assertEqual(again.redactions, 0)
+
+    # NUL-separated second ANSI-split JWT keeps trailing --verbose intact.
+    raw_nul = (
+        f"{jwt1}\x00foo\x00eyJhbGciOiJIUzI1NiJ9"
+        + ".\x1b[0meyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456\x00--verbose"
+    )
+    out_nul = sanitize.redact_text(raw_nul)
+    self.assertEqual(
+        out_nul, "[REDACTED:jwt]\x00foo\x00[REDACTED:jwt]\x00--verbose"
+    )
+    again_nul = sanitize.SanitizeStats()
+    self.assertEqual(sanitize.redact_text(out_nul, stats=again_nul), out_nul)
+    self.assertEqual(again_nul.redactions, 0)
+
+    # Scaling sanity: repeated straddling prefixes, temp: clamps, and ANSI-split
+    # JWTs stay strictly linear (4x input completes well under 1s).
+    ghp = "ghp_" + "A1b2C3d4E5f6" * 3
+    rk_live = "rk_live_" + "K1l2M3n4O5p6Q7r8"
+    for name, payload in (
+        ("straddle_ghp_500", f"{ghp}\x1b[0mfoo\x1b[0m" * 500),
+        ("straddle_rk_500", f"{rk_live}\x1b[0mfoo\x1b[0m" * 500),
+        ("temp_nul_1000", "temp:sec1\x00te\x1b[0mmp:sec2\x00" * 1000),
+        ("jwt_ansi_500", (f"{jwt1}\x1b[0mfoo\x1b[0m" * 500)),
+    ):
+      with self.subTest(scaling=name):
+        t0 = time.monotonic()
+        res = sanitize.redact_text(payload)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0, f"{name} took {elapsed:.3f}s")
+        self.assertEqual(sanitize.redact_text(res), res)
+
 
 if __name__ == "__main__":
   unittest.main()

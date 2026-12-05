@@ -1403,6 +1403,7 @@ def _collect_jwt_spans(
   pos = text.find(".eyJ")
   if pos == -1:
     return []
+  sorted_bounds = tuple(sorted(boundaries)) if boundaries else ()
   spans: list[tuple[int, int, str, int, int]] = []
   floor = 0
   n = len(text)
@@ -1425,6 +1426,20 @@ def _collect_jwt_spans(
       nb_idx = bisect_left(nul_bounds, p_end + 9)
       if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < sig_end:
         sig_end = nul_bounds[nb_idx]
+    if sorted_bounds and text.startswith(".eyJ", sig_end):
+      # If this signature greedily absorbed a boundary-anchored "eyJ..." header
+      # of an immediately following JWT, stop before that header so the next
+      # iteration matches the second JWT cleanly.
+      b_lo = p_end + 9
+      b_hi = sig_end - 11
+      if b_lo <= b_hi:
+        bi = bisect_left(sorted_bounds, b_lo)
+        while bi < len(sorted_bounds) and sorted_bounds[bi] <= b_hi:
+          cand_b = sorted_bounds[bi]
+          if text.startswith("eyJ", cand_b):
+            sig_end = cand_b
+            break
+          bi += 1
     run_start = pos
     while run_start > floor and text[run_start - 1] in _B64URL_CHARS:
       run_start -= 1
@@ -1551,10 +1566,12 @@ def _collect_sensitive_header_spans(
         value.strip(" \t")
     ):
       # Keep "Bearer " / "Basic " scheme prefixes intact when the entire header
-      # value is a single Bearer/Basic token (already covered by _BEARER_BASIC_RE).
-      if (
-          header in ("authorization", "proxy-authorization")
-          and _BEARER_BASIC_RE.fullmatch(value.strip(" \t"))
+      # value is a single Bearer/Basic token (already covered by _BEARER_BASIC_RE)
+      # or a bare scheme keyword with no credential after it.
+      val_stripped = value.strip(" \t")
+      if header in ("authorization", "proxy-authorization") and (
+          _BEARER_BASIC_RE.fullmatch(val_stripped)
+          or _BEARER_BASIC_SCHEME_RE.fullmatch(val_stripped)
       ):
         continue
       spans.append((start, core_end, REDACTED, 1, 2))
@@ -1578,70 +1595,73 @@ def _collect_boundary_token_spans(
       "[REDACTED:aws-access-key-id]",
       "[REDACTED:google-api-key]",
   )
+  n = len(text)
   emitted_end = -1
-  for m in pat_no_b.finditer(text):
-    s, orig_e = m.start(), m.end()
-    digit_cursor = s
-    first_digit = -1
-    if require_digit:
-      while digit_cursor < orig_e and not text[digit_cursor].isdigit():
-        digit_cursor += 1
-      if digit_cursor < orig_e:
-        first_digit = digit_cursor
-    e = _clamp_token_end_to_nul(
-        text, s, orig_e, replacement, nul_bounds, first_digit=first_digit
+  digit_cursor = 0
+  pos = 0
+  while pos < n:
+    pm = prefix_re.search(text, pos)
+    if pm is None:
+      break
+    ks = pm.start()
+    has_start = _is_word_boundary_start(text, ks, boundaries) or (
+        replacement == "[REDACTED:google-api-key]" and ks == emitted_end
     )
-    emitted_outer = False
-    has_start = _is_word_boundary_start(text, s, boundaries) or (
-        replacement == "[REDACTED:google-api-key]" and s == emitted_end
-    )
-    if has_start and (
-        not needs_end_b or _is_word_boundary_end(text, e, boundaries)
-    ):
-      if not require_digit or (first_digit != -1 and first_digit < e):
-        out_spans.append((s, e, replacement, 1, 0))
-        emitted_end = max(emitted_end, e)
-        emitted_outer = True
-    if emitted_outer and not is_fixed_token and e == orig_e:
+    if not has_start:
+      pos = ks + 1
       continue
-    scan_from = e if emitted_outer and not is_fixed_token else s + 1
-    # Pairwise-disjoint finditer matches ensure scanning prefixes inside
-    # [scan_from, orig_e) visits each character of `text` at most once.
-    for pm in prefix_re.finditer(text, scan_from, orig_e):
-      ks = pm.start()
-      if not is_fixed_token and ks < emitted_end:
-        continue
-      if not _is_word_boundary_start(text, ks, boundaries):
-        continue
-      ks_digit = -1
-      if require_digit:
-        if digit_cursor < ks:
-          digit_cursor = ks
-        while digit_cursor < orig_e and not text[digit_cursor].isdigit():
-          digit_cursor += 1
-        if digit_cursor >= orig_e:
-          break
-        ks_digit = digit_cursor
-      if is_fixed_token:
-        km = pat_no_b.match(text, ks)
-      else:
-        end_limit = _clamp_token_end_to_nul(
-            text, ks, orig_e, replacement, nul_bounds, first_digit=ks_digit
-        )
-        km = pat_no_b.match(text, ks, end_limit)
-      if km is None:
-        continue
-      ke = km.end()
-      if ke <= emitted_end:
-        continue
-      if needs_end_b and not _is_word_boundary_end(text, ke, boundaries):
-        continue
-      if require_digit and (ks_digit == -1 or ks_digit >= ke):
-        continue
-      out_spans.append((ks, ke, replacement, 1, 0))
-      emitted_end = ke
-      if not is_fixed_token and ke == orig_e:
+    ks_digit = -1
+    if require_digit:
+      if digit_cursor < ks:
+        digit_cursor = ks
+      while digit_cursor < n and not text[digit_cursor].isdigit():
+        digit_cursor += 1
+      if digit_cursor >= n:
         break
+      ks_digit = digit_cursor
+    if is_fixed_token:
+      km = pat_no_b.match(text, ks)
+    else:
+      end_limit = _clamp_token_end_to_nul(
+          text, ks, n, replacement, nul_bounds, first_digit=ks_digit
+      )
+      km = pat_no_b.match(text, ks, end_limit)
+    if km is None:
+      pos = ks + 1
+      continue
+    ke = km.end()
+    if require_digit and (ks_digit == -1 or ks_digit >= ke):
+      pos = ke if not is_fixed_token else ks + 1
+      continue
+    if ke <= emitted_end or (
+        needs_end_b and not _is_word_boundary_end(text, ke, boundaries)
+    ):
+      pos = ke if not is_fixed_token else ks + 1
+      continue
+    next_pos = ks + 1 if is_fixed_token else ke
+    if not is_fixed_token and ke < n and text[ke] in "_-.":
+      # A greedy token body that excludes '_', '-', or '.' can swallow the
+      # leading characters of a boundary-anchored prefix straddling `ke`
+      # (e.g. "ghp_...fooghp" right before "_..."). Backtrack to that prefix
+      # in O(1) bounded lookback and trim this span if it stays valid.
+      back_start = max(ks + 1, ke - 15)
+      look_end = min(n, ke + 15)
+      for sm in prefix_re.finditer(text, back_start, look_end):
+        ps, pe = sm.start(), sm.end()
+        if ps < ke < pe and _is_word_boundary_start(text, ps, boundaries):
+          trimmed = pat_no_b.match(text, ks, ps)
+          if (
+              trimmed is not None
+              and trimmed.end() == ps
+              and (not needs_end_b or _is_word_boundary_end(text, ps, boundaries))
+              and (not require_digit or (ks_digit != -1 and ks_digit < ps))
+          ):
+            ke = ps
+          next_pos = ps
+          break
+    out_spans.append((ks, ke, replacement, 1, 0))
+    emitted_end = max(emitted_end, ke)
+    pos = next_pos
 
 
 def _is_safe_telemetry_key(name: str) -> bool:
@@ -2124,7 +2144,7 @@ def _collect_redaction_spans(
   all_bounds = tok_bounds | frozenset(pre_ends) if pre_ends else tok_bounds
   bearer_scheme_starts: set[int] = set()
 
-  if all_bounds:
+  if all_bounds or nul_bounds:
     pos = 0
     while pos < n:
       sm = _BEARER_BASIC_SCHEME_RE.search(text, pos)
@@ -2138,9 +2158,22 @@ def _collect_redaction_spans(
         continue
       cur = sm.end()
       has_sep = cur in boundaries
+      hit_empty_nul = False
       while cur < n and text[cur] in " \t":
+        if cur in nul_bounds_set:
+          if cur > sm.end():
+            hit_empty_nul = True
+            break
+          # A NUL directly after Bearer/Basic (e.g. "Bearer\x00secret") acts as
+          # separator on `spaced` without crossing any subsequent NUL.
+          has_sep = True
+          cur += 1
+          break
         has_sep = True
         cur += 1
+      if hit_empty_nul or (cur > sm.end() and cur in nul_bounds_set):
+        pos = cur
+        continue
       if not has_sep:
         pos = sm.end()
         continue
@@ -2206,42 +2239,49 @@ def _collect_redaction_spans(
         s, e = m.start(), m.end()
         if e <= emitted_end:
           continue
-        ks_match = -1
-        if (
-            _is_word_boundary_start(text, s, all_bounds)
-            and not _overlaps_any(pre_starts, pre_ends, s, min(e, s + 5))
-        ):
-          ks_match = s
-        else:
-          for pm in _TEMP_PREFIX_RE.finditer(text, s + 1, e):
-            ks = pm.start()
-            if (
-                _is_word_boundary_start(text, ks, all_bounds)
-                and not _overlaps_any(pre_starts, pre_ends, ks, min(e, ks + 5))
-                and not text.startswith("[REDACTED]", ks + 5)
-            ):
-              ks_match = ks
-              break
-        if ks_match == -1:
-          continue
-        end = e
-        if nul_bounds:
-          nb_idx = bisect_left(nul_bounds, ks_match + 5)
-          if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < end:
-            end = nul_bounds[nb_idx]
-        idx = bisect_right(pre_starts, ks_match)
-        while idx < len(pre_starts) and pre_starts[idx] < end:
-          p_e = pre_ends[idx]
-          if p_e < end and (
-              p_e in bearer_scheme_starts or _SENSITIVE_HEADER_RE.match(text, p_e)
+        cur = max(s, emitted_end)
+        while cur < e:
+          ks_match = -1
+          if (
+              cur == s
+              and _is_word_boundary_start(text, s, all_bounds)
+              and not _overlaps_any(pre_starts, pre_ends, s, min(e, s + 5))
           ):
-            end = p_e
+            ks_match = s
+          else:
+            for pm in _TEMP_PREFIX_RE.finditer(text, cur, e):
+              ks = pm.start()
+              if (
+                  _is_word_boundary_start(text, ks, all_bounds)
+                  and not _overlaps_any(pre_starts, pre_ends, ks, min(e, ks + 5))
+                  and not text.startswith("[REDACTED]", ks + 5)
+              ):
+                ks_match = ks
+                break
+          if ks_match == -1:
             break
-          idx += 1
-        end = _trim_temp_escaped_quote(text, ks_match, end)
-        if end > ks_match + 5:
-          spans.append((ks_match, end, REDACTED, 1, 1))
-          emitted_end = end
+          end = e
+          if nul_bounds:
+            nb_idx = bisect_left(nul_bounds, ks_match + 5)
+            if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < end:
+              end = nul_bounds[nb_idx]
+          idx = bisect_right(pre_starts, ks_match)
+          while idx < len(pre_starts) and pre_starts[idx] < end:
+            p_e = pre_ends[idx]
+            if p_e < end and (
+                p_e in bearer_scheme_starts or _SENSITIVE_HEADER_RE.match(text, p_e)
+            ):
+              end = p_e
+              break
+            idx += 1
+          end = _trim_temp_escaped_quote(text, ks_match, end)
+          if end > ks_match + 5:
+            spans.append((ks_match, end, REDACTED, 1, 1))
+            emitted_end = end
+          next_cur = max(end, ks_match + 5)
+          if next_cur <= cur:
+            break
+          cur = next_cur
     else:
       for m in _TEMP_TAIL_RE.finditer(text):
         end = _trim_temp_escaped_quote(text, m.start(), m.end())
