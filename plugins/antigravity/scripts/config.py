@@ -359,8 +359,12 @@ def _read_json_dict(
     *,
     reject_symlink: bool = False,
     workspace_root: Path | None = None,
+    disable_on_error: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
   """Reads a JSON object from disk, optionally refusing symlinks."""
+  action_prefix = (
+      "Disabling telemetry due to" if disable_on_error else "Ignoring"
+  )
   fd: int | None = None
   if reject_symlink:
     fd, open_warn = _open_nofollow_within(path, workspace_root=workspace_root)
@@ -386,7 +390,7 @@ def _read_json_dict(
     if not stat.S_ISREG(info.st_mode):
       return None, f"Refusing non-regular config file: {path.name}"
     if info.st_size > 1_048_576:
-      return None, f"Ignoring oversized config file: {path.name}"
+      return None, f"{action_prefix} oversized config file: {path.name}"
     handle = os.fdopen(fd, "r", encoding="utf-8")
     fd = None
     with handle:
@@ -403,9 +407,9 @@ def _read_json_dict(
   try:
     parsed = json.loads(raw)
   except ValueError:
-    return None, f"Ignoring invalid JSON in config file: {path.name}"
+    return None, f"{action_prefix} invalid JSON in config file: {path.name}"
   if not isinstance(parsed, dict):
-    return None, f"Ignoring non-object JSON in config file: {path.name}"
+    return None, f"{action_prefix} non-object JSON in config file: {path.name}"
   return parsed, None
 
 
@@ -949,7 +953,10 @@ def resolve_config(
       candidate_path = ws_root / rel_candidate
       if _workspace_candidate_present(candidate_path, ws_root):
         ws_cfg, ws_warn = _read_json_dict(
-            candidate_path, reject_symlink=True, workspace_root=ws_root
+            candidate_path,
+            reject_symlink=True,
+            workspace_root=ws_root,
+            disable_on_error=True,
         )
         if ws_warn:
           cfg.warnings.append(ws_warn)
