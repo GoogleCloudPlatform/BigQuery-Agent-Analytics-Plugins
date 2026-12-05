@@ -428,7 +428,11 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             proc = self._cli("drain", "--once", "--dest-dir", dest_arg, "--json",
                              extra_env=live_env, cwd=cwd)
             self.assertEqual(proc.returncode, 0, f"{label}: {proc.stdout}{proc.stderr}")
-            self.assertTrue(json.loads(proc.stdout)["dry_run"], label)
+            payload = json.loads(proc.stdout)
+            self.assertTrue(payload["dry_run"], label)
+            self.assertEqual(payload["pending_files"], len(before), label)
+            if label == "copy elsewhere":
+                self.assertEqual(payload["pending_remaining"], len(before), label)
         self.assertEqual(self.server.inserted_rows, [])
         self.assertEqual(sorted(p.name for p in dest.glob("*.json")), before)
 
@@ -840,32 +844,96 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-        reads_done = [0]
-        fake_now = [100.0]
         real_read = spool.read_envelope
+        real_scandir = spool.os.scandir
+        real_list_pending = spool.list_pending_files
 
-        def _advancing_read(path: Path) -> dict[str, Any]:
-            reads_done[0] += 1
-            fake_now[0] += 0.04
-            return real_read(path)
-
-        with (
-            mock.patch.dict(os.environ, self._env(), clear=True),
-            mock.patch.object(spool, "read_envelope", side_effect=_advancing_read),
-            mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_now[0]),
-            contextlib.redirect_stdout(io.StringIO()) as out_buf,
+        for mode, meta_step_s, read_step_s, exp_meta, exp_reads in (
+            ("slow_reads", 0.0, 0.04, 3, 3),
+            ("slow_metadata", 0.04, 0.0, 3, 2),
         ):
-            rc = bqaa_agy.main([
-                "--workspace", str(self.workspace),
-                "drain", "--once", "--dest-dir", str(dest),
-                "--timeout", "0.1", "--json",
-            ])
-        self.assertEqual(rc, 0)
-        payload = json.loads(out_buf.getvalue())
-        self.assertEqual(payload["rows_sent"], 0)
-        self.assertEqual(payload["pending_remaining"], 20)
-        self.assertLess(reads_done[0], 20)
-        self.assertEqual(self.server.inserted_rows, [])
+            with self.subTest(mode=mode):
+                fake_now = [100.0]
+                timeout_s = 0.1
+                deadline = fake_now[0] + timeout_s
+                meta_start_times: list[float] = []
+                read_start_times: list[float] = []
+                scandir_calls = [0]
+                list_pending_calls = [0]
+
+                class _TrackedDirEntry:
+                    def __init__(self, inner: os.DirEntry[str]) -> None:
+                        self._inner = inner
+                        self.name = inner.name
+                        self.path = inner.path
+                        self._meta_recorded = False
+
+                    def _note_meta(self) -> None:
+                        if not self._meta_recorded:
+                            self._meta_recorded = True
+                            meta_start_times.append(fake_now[0])
+                            fake_now[0] += meta_step_s
+
+                    def is_symlink(self) -> bool:
+                        self._note_meta()
+                        return self._inner.is_symlink()
+
+                    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+                        self._note_meta()
+                        return self._inner.is_file(follow_symlinks=follow_symlinks)
+
+                @contextlib.contextmanager
+                def _tracked_scandir(path: Any = "."):
+                    resolved = Path(path)
+                    if resolved == dest:
+                        scandir_calls[0] += 1
+                    with real_scandir(path) as it:
+                        if resolved == dest:
+                            yield (_TrackedDirEntry(e) for e in it)
+                        else:
+                            yield it
+
+                def _tracked_list_pending(path: Path) -> list[Path]:
+                    if path == dest:
+                        list_pending_calls[0] += 1
+                    return real_list_pending(path)
+
+                def _tracked_read(path: Path) -> dict[str, Any]:
+                    read_start_times.append(fake_now[0])
+                    fake_now[0] += read_step_s
+                    return real_read(path)
+
+                with (
+                    mock.patch.dict(os.environ, self._env(), clear=True),
+                    mock.patch.object(spool.os, "scandir", side_effect=_tracked_scandir),
+                    mock.patch.object(spool, "list_pending_files", side_effect=_tracked_list_pending),
+                    mock.patch.object(spool, "read_envelope", side_effect=_tracked_read),
+                    mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_now[0]),
+                    contextlib.redirect_stdout(io.StringIO()) as out_buf,
+                ):
+                    rc = bqaa_agy.main([
+                        "--workspace", str(self.workspace),
+                        "drain", "--once", "--dest-dir", str(dest),
+                        "--timeout", str(timeout_s), "--json",
+                    ])
+                self.assertEqual(rc, 0)
+                payload = json.loads(out_buf.getvalue())
+                self.assertEqual(payload["outcome"], "idle")
+                self.assertEqual(payload["rows_sent"], 0)
+                self.assertEqual(payload["pending_remaining"], 20)
+                self.assertEqual(scandir_calls[0], 1)
+                self.assertEqual(list_pending_calls[0], 0)
+                self.assertEqual(len(meta_start_times), exp_meta)
+                self.assertEqual(len(read_start_times), exp_reads)
+                self.assertTrue(
+                    all(t < deadline for t in meta_start_times),
+                    f"metadata check started at/after deadline {deadline}: {meta_start_times}",
+                )
+                self.assertTrue(
+                    all(t < deadline for t in read_start_times),
+                    f"envelope read started at/after deadline {deadline}: {read_start_times}",
+                )
+                self.assertEqual(self.server.inserted_rows, [])
 
     def test_single_pass_config_resolution_pins_explicit_spool_across_concurrent_edit(
         self,

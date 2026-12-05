@@ -1745,6 +1745,7 @@ def _cmd_drain(args: argparse.Namespace) -> int:
         idle_exit_s=float(args.idle_exit),
     )
     if res.get("dry_run"):
+        res.setdefault("pending_files", res["pending_remaining"])
         _emit(
             res,
             as_json=bool(args.json),

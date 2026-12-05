@@ -399,19 +399,41 @@ def enqueue_rows(cfg: Any, rows: Sequence[Mapping[str, Any]]) -> list[Path]:
     return written
 
 
-def list_pending_files(dest_dir: Path) -> list[Path]:
-    """Return sorted pending envelope JSON files directly inside ``dest_dir``."""
+def _is_pending_filename(name: str) -> bool:
+    """Return True if a directory entry name matches a pending envelope file."""
+    return not name.startswith(".") and name.endswith(".json")
+
+
+def _is_regular_non_symlink(entry: Any) -> bool:
+    """Return True iff ``entry`` (DirEntry or Path) is a non-symlink regular file."""
+    try:
+        if isinstance(entry, Path):
+            return not entry.is_symlink() and entry.is_file()
+        return not entry.is_symlink() and entry.is_file(follow_symlinks=False)
+    except OSError:
+        return False
+
+
+def list_pending_entries(dest_dir: Path) -> list[os.DirEntry[str]]:
+    """Return sorted candidate ``.json`` DirEntries without per-file metadata calls."""
     if not dest_dir.is_dir():
         return []
-    files: list[Path] = []
-    for entry in dest_dir.iterdir():
-        name = entry.name
-        if name.startswith(".") or not name.endswith(".json"):
-            continue
-        if entry.is_symlink() or not entry.is_file():
-            continue
-        files.append(entry)
-    return sorted(files, key=lambda p: p.name)
+    try:
+        with os.scandir(dest_dir) as it:
+            entries = [entry for entry in it if _is_pending_filename(entry.name)]
+    except OSError:
+        return []
+    entries.sort(key=lambda entry: entry.name)
+    return entries
+
+
+def list_pending_files(dest_dir: Path) -> list[Path]:
+    """Return sorted pending envelope JSON files directly inside ``dest_dir``."""
+    return [
+        Path(entry.path)
+        for entry in list_pending_entries(dest_dir)
+        if _is_regular_non_symlink(entry)
+    ]
 
 
 def list_dead_letter_files(dest_dir: Path) -> list[Path]:

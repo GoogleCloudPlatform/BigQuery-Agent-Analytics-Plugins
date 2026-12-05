@@ -880,6 +880,7 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(res_init["outcome"], "dry_run")
         self.assertEqual(res_init["rows_sent"], 0)
         self.assertEqual(res_init["pending_remaining"], 2)
+        self.assertEqual(res_init["pending_files"], 2)
         self.assertEqual(self.server.requests, [])
         self.assertEqual(
             [p.name for p in spool.list_pending_files(dest_init)],
@@ -953,6 +954,8 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertTrue(res_late.get("dry_run"))
         self.assertEqual(res_late["outcome"], "dry_run")
         self.assertEqual(res_late["rows_sent"], 1)
+        self.assertEqual(res_late["pending_remaining"], 2)
+        self.assertEqual(res_late["pending_files"], 2)
         self.assertEqual(len(self.server.requests), 1)
         self.assertEqual(
             [p.name for p in spool.list_pending_files(dest_late)],
@@ -1051,6 +1054,21 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
     ) -> None:
         dest = self.spool_root / "dest-unreadable-backoff"
         dest.mkdir(parents=True, mode=0o700)
+        # Healthy sibling sorts BEFORE the unreadable file so its slow upload
+        # advances the clock past pass-start before the unreadable file fails.
+        sibling = spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-slow-healthy-first")],
+            },
+            filename="001-slow-healthy.json",
+        )
         unreadable = spool.write_envelope_atomic(
             dest,
             {
@@ -1062,57 +1080,52 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                 },
                 "rows": [make_sample_row("evt-unreadable-exp")],
             },
-            filename="001-unreadable.json",
-        )
-        sibling = spool.write_envelope_atomic(
-            dest,
-            {
-                "version": 1,
-                "destination": {
-                    "project": "test-gcp-proj",
-                    "dataset": "agent_analytics",
-                    "table": "agent_events",
-                },
-                "rows": [make_sample_row("evt-sibling-ok")],
-            },
-            filename="002-sibling.json",
+            filename="002-unreadable.json",
         )
         self.server.queue_insert(200, {})
         self.server.queue_insert(200, {})
 
-        backoff_attempts: list[int] = []
-        unreadable_reads = [0]
-        can_read_unreadable = [False]
-        fake_clock = [1000.0]
+        # Distinct wall and monotonic epochs catch any accidental clock-domain mixup.
+        fake_wall = [1_700_000_000.0]
+        fake_mono = [100.0]
+        unreadable_read_times: list[float] = []
+        uniform_bounds: list[tuple[float, float]] = []
         real_read = spool.read_envelope
-        real_backoff = drainer.compute_backoff_s
+        real_insert = self.client.insert_rows
+        first_upload_done = [False]
+
+        def _slow_first_insert(*args: Any, **kwargs: Any) -> Any:
+            if not first_upload_done[0]:
+                first_upload_done[0] = True
+                # Simulate a 2.5s upload for 001-slow-healthy.json before
+                # 002-unreadable.json is attempted in the same pass.
+                fake_mono[0] += 2.5
+                fake_wall[0] += 2.5
+            return real_insert(*args, **kwargs)
 
         def _controlled_read(path: Path) -> dict[str, Any]:
             if path == unreadable:
-                unreadable_reads[0] += 1
-                if not can_read_unreadable[0]:
+                unreadable_read_times.append(fake_mono[0])
+                # Fail initial dry-run scan (read #1) + first 3 drain attempts
+                # (reads #2..#4), then succeed on drain attempt #4 (read #5).
+                if len(unreadable_read_times) <= 4:
                     raise spool.SpoolSecurityError("Permission denied")
             return real_read(path)
 
-        def _controlled_backoff(attempts: int) -> float:
-            backoff_attempts.append(attempts)
-            # Deterministic exponential schedule: 1s, 2s, 4s...
-            return float(1 << (attempts - 1))
+        def _upper_bound_uniform(lo: float, hi: float) -> float:
+            uniform_bounds.append((lo, hi))
+            return hi
 
         def _advancing_sleep(seconds: float) -> None:
-            fake_clock[0] += seconds
-            # After the 2nd backoff window passes, restore readability.
-            if len(backoff_attempts) >= 2:
-                can_read_unreadable[0] = True
+            fake_mono[0] += seconds
+            fake_wall[0] += seconds
 
-        # During pass 1, sibling succeeds (did_work=True), so loop immediately
-        # re-enters with fake_clock unchanged: unreadable MUST be skipped while
-        # next_at > now (zero extra read_envelope calls or files_retried bumps).
         with (
+            mock.patch.object(self.client, "insert_rows", side_effect=_slow_first_insert),
             mock.patch.object(spool, "read_envelope", side_effect=_controlled_read),
-            mock.patch.object(drainer, "compute_backoff_s", side_effect=_controlled_backoff),
-            mock.patch.object(drainer.time, "time", side_effect=lambda: fake_clock[0]),
-            mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_clock[0]),
+            mock.patch.object(drainer.random, "uniform", side_effect=_upper_bound_uniform),
+            mock.patch.object(drainer.time, "time", side_effect=lambda: fake_wall[0]),
+            mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_mono[0]),
             mock.patch.object(drainer.time, "sleep", side_effect=_advancing_sleep),
         ):
             res = drainer.drain_destination(
@@ -1120,21 +1133,26 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                 self.cfg,
                 once=False,
                 idle_exit_s=0.1,
-                deadline_s=20.0,
+                deadline_s=30.0,
                 client=self.client,
             )
 
-        # Pass 0 initial scan read it once (1), then attempt 1 (2), skipped on
-        # immediate sibling re-loop, attempt 2 after +1s (3), then readable
-        # after +2s (4) and drained!
-        self.assertEqual(backoff_attempts, [1, 2])
-        self.assertEqual(res["files_retried"], 2)
+        # Read #1 happens during pass-0 dry-run scan at t=100.0.
+        # Drain attempts happen after the 2.5s healthy upload at t=102.5,
+        # then after exponential delays 1.0s (103.5), 2.0s (105.5), 4.0s (109.5).
+        self.assertEqual(unreadable_read_times[0], 100.0)
+        drain_read_times = unreadable_read_times[1:]
+        self.assertEqual(drain_read_times, [102.5, 103.5, 105.5, 109.5])
+        actual_delays = [
+            b - a for a, b in zip(drain_read_times, drain_read_times[1:])
+        ]
+        self.assertEqual(actual_delays, [1.0, 2.0, 4.0])
+        self.assertEqual(uniform_bounds, [(0.5, 1.0), (1.0, 2.0), (2.0, 4.0)])
+        self.assertEqual(res["files_retried"], 3)
         self.assertEqual(res["rows_sent"], 2)
         self.assertEqual(res["pending_remaining"], 0)
         self.assertFalse(unreadable.exists())
         self.assertFalse(sibling.exists())
-        self.assertEqual(unreadable_reads[0], 4)
-        del real_backoff
 
 
 class RedactDiagnosticTests(unittest.TestCase):
