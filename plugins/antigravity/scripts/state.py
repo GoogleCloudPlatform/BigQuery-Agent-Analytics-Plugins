@@ -49,6 +49,7 @@ _MAX_PLANNER_TOOL_NAMES = 64
 _MAX_RECENT_FALLBACKS = 16
 _MAX_COMPLETED_EXEC_CALLS = 32
 _MAX_STOP_RETRY_REPLIES = 8
+_MAX_COMPLETED_TURN_CALLS = 16
 _CALL_TRACKING_SCHEMA_KEYS = (
     "pending_llm_call_indices",
     "llm_call_bounds",
@@ -197,6 +198,8 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "call_tracking_v2": True,
       "conversation_id": conversation_id,
       "privacy_mode": "",
+      "workspace_root": "",
+      "workspace_root_hash": "",
       "updated_at": time.time(),
       "session_started": False,
       "invocation_num": 0,
@@ -221,6 +224,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "emitted_planner_step_calls": {},
       "recent_fallbacks": [],
       "completed_exec_calls": [],
+      "last_turn_completed_calls": [],
       "stop_retry_replies": {},
       "last_assistant_text": "",
       "last_assistant_text_bytes": 0,
@@ -482,6 +486,29 @@ def _sanitize_completed_exec_calls(raw: Any) -> list[str]:
   return out
 
 
+def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:
+  if not isinstance(raw, list):
+    return []
+  out: list[dict[str, Any]] = []
+  for item in raw[-_MAX_COMPLETED_TURN_CALLS:]:
+    if not isinstance(item, dict):
+      continue
+    call_num = item.get("c")
+    full_sig = item.get("f")
+    out_sig = item.get("o")
+    if (
+        isinstance(call_num, int)
+        and not isinstance(call_num, bool)
+        and call_num >= -1
+        and isinstance(full_sig, str)
+        and 0 < len(full_sig) <= 48
+        and isinstance(out_sig, str)
+        and 0 < len(out_sig) <= 48
+    ):
+      out.append({"c": call_num, "f": full_sig, "o": out_sig})
+  return out
+
+
 def _sanitize_stop_retry_replies(
     raw: Any,
     *,
@@ -714,9 +741,15 @@ def _read_replay_file(
   merged["completed_exec_calls"] = _sanitize_completed_exec_calls(
       parsed.get("completed_exec_calls")
   )
+  merged["last_turn_completed_calls"] = _sanitize_completed_turn_calls(
+      parsed.get("last_turn_completed_calls")
+  )
   replay_pm = _sanitize_privacy_mode(parsed.get("privacy_mode"))
   if replay_pm is not None:
     merged["privacy_mode"] = replay_pm
+  replay_ws_hash = parsed.get("workspace_root_hash")
+  if _is_hex_hash(replay_ws_hash):
+    merged["workspace_root_hash"] = str(replay_ws_hash)
   effective_replay_pm = (
       "metadata_only"
       if (privacy_mode == "metadata_only" or replay_pm == "metadata_only")
@@ -804,7 +837,23 @@ def _read_state_file(
   merged["completed_exec_calls"] = _sanitize_completed_exec_calls(
       merged.get("completed_exec_calls")
   )
+  merged["last_turn_completed_calls"] = _sanitize_completed_turn_calls(
+      merged.get("last_turn_completed_calls")
+  )
   merged["privacy_mode"] = _sanitize_privacy_mode(merged.get("privacy_mode")) or ""
+  raw_ws_root = merged.get("workspace_root")
+  merged["workspace_root"] = (
+      raw_ws_root[:1024]
+      if isinstance(raw_ws_root, str) and raw_ws_root.strip()
+      else ""
+  )
+  raw_ws_hash = merged.get("workspace_root_hash")
+  if _is_hex_hash(raw_ws_hash):
+    merged["workspace_root_hash"] = str(raw_ws_hash)
+  elif merged["workspace_root"]:
+    merged["workspace_root_hash"] = path_hash(merged["workspace_root"])
+  else:
+    merged["workspace_root_hash"] = ""
   if not isinstance(merged.get("open_tool_spans"), dict):
     merged["open_tool_spans"] = {}
   if not isinstance(merged.get("completed_tool_spans"), dict):
@@ -1077,6 +1126,10 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
   if isinstance(comp_execs, list) and len(comp_execs) > _MAX_COMPLETED_EXEC_CALLS:
     state["completed_exec_calls"] = comp_execs[-_MAX_COMPLETED_EXEC_CALLS:]
 
+  comp_turn = state.get("last_turn_completed_calls")
+  if isinstance(comp_turn, list) and len(comp_turn) > _MAX_COMPLETED_TURN_CALLS:
+    state["last_turn_completed_calls"] = comp_turn[-_MAX_COMPLETED_TURN_CALLS:]
+
   stop_retries = state.get("stop_retry_replies")
   if isinstance(stop_retries, dict) and len(stop_retries) > _MAX_STOP_RETRY_REPLIES:
     keys = list(stop_retries.keys())[-_MAX_STOP_RETRY_REPLIES:]
@@ -1283,6 +1336,7 @@ def _build_replay_checkpoint(
     raw_state: dict[str, Any],
     *,
     privacy_mode: str | None = None,
+    owner_workspace_hash: str | None = None,
 ) -> dict[str, Any] | None:
   """Extracts a replay checkpoint before expiring stale state."""
   offset_raw = raw_state.get("transcript_offset")
@@ -1369,11 +1423,31 @@ def _build_replay_checkpoint(
   raw_reply = raw_state.get("last_assistant_text")
   replay_reply_text = ""
   owner_privacy_mode = _sanitize_privacy_mode(raw_state.get("privacy_mode"))
-  effective_privacy_mode = (
-      owner_privacy_mode
-      if owner_privacy_mode is not None
-      else _sanitize_privacy_mode(privacy_mode)
+  sweeper_pm = _sanitize_privacy_mode(privacy_mode)
+  raw_owner_hash = raw_state.get("workspace_root_hash")
+  raw_owner_root = raw_state.get("workspace_root")
+  if _is_hex_hash(raw_owner_hash):
+    saved_owner_hash = str(raw_owner_hash)
+  elif isinstance(raw_owner_root, str) and raw_owner_root.strip():
+    saved_owner_hash = path_hash(raw_owner_root.strip())
+  else:
+    saved_owner_hash = ""
+  sweeper_owner_hash = (
+      str(owner_workspace_hash) if _is_hex_hash(owner_workspace_hash) else ""
   )
+  if owner_privacy_mode == "metadata_only":
+    effective_privacy_mode: str | None = "metadata_only"
+  elif (
+      saved_owner_hash
+      and sweeper_owner_hash
+      and saved_owner_hash == sweeper_owner_hash
+      and sweeper_pm == "metadata_only"
+  ):
+    effective_privacy_mode = "metadata_only"
+  elif owner_privacy_mode is not None:
+    effective_privacy_mode = owner_privacy_mode
+  else:
+    effective_privacy_mode = sweeper_pm
   raw_ver = raw_state.get("version")
   is_legacy_src = (
       not isinstance(raw_ver, int)
@@ -1430,6 +1504,9 @@ def _build_replay_checkpoint(
   )
   completed_exec_calls = _sanitize_completed_exec_calls(
       raw_state.get("completed_exec_calls")
+  )
+  completed_turn_calls = _sanitize_completed_turn_calls(
+      raw_state.get("last_turn_completed_calls")
   )
   stop_retry_replies = _sanitize_stop_retry_replies(
       raw_state.get("stop_retry_replies"),
@@ -1497,6 +1574,7 @@ def _build_replay_checkpoint(
       and not emitted_planner_step_calls
       and not recent_fallbacks
       and not completed_exec_calls
+      and not completed_turn_calls
       and not stop_retry_replies
       and not emitted_steps
       and not emitted_planner_steps
@@ -1538,6 +1616,7 @@ def _build_replay_checkpoint(
       "call_tracking_v2": call_tracking_v2,
       "recent_fallbacks": recent_fallbacks,
       "completed_exec_calls": completed_exec_calls,
+      "last_turn_completed_calls": completed_turn_calls,
       "stop_retry_replies": stop_retry_replies,
       "emitted_steps": emitted_steps,
       "emitted_planner_steps": emitted_planner_steps,
@@ -1552,8 +1631,15 @@ def _build_replay_checkpoint(
   }
   if replay_reply_text:
     ckpt["last_assistant_text"] = replay_reply_text
-  if owner_privacy_mode is not None:
-    ckpt["privacy_mode"] = owner_privacy_mode
+  ckpt_pm = (
+      "metadata_only"
+      if effective_privacy_mode == "metadata_only"
+      else owner_privacy_mode
+  )
+  if ckpt_pm is not None:
+    ckpt["privacy_mode"] = ckpt_pm
+  if saved_owner_hash:
+    ckpt["workspace_root_hash"] = saved_owner_hash
   return ckpt
 
 
@@ -1563,6 +1649,7 @@ def _preserve_replay_checkpoint(
     json_path: Path,
     *,
     privacy_mode: str | None = None,
+    owner_workspace_hash: str | None = None,
 ) -> bool:
   """Persists a replay checkpoint; returns False so callers keep source on failure."""
   if not digest:
@@ -1575,7 +1662,11 @@ def _preserve_replay_checkpoint(
     return False
   if parsed is None:
     return False
-  ckpt = _build_replay_checkpoint(parsed, privacy_mode=privacy_mode)
+  ckpt = _build_replay_checkpoint(
+      parsed,
+      privacy_mode=privacy_mode,
+      owner_workspace_hash=owner_workspace_hash,
+  )
   if ckpt is None:
     return True
   try:
@@ -1608,6 +1699,7 @@ def cleanup_stale_states(
     replay_ttl_s: int = _DEFAULT_REPLAY_TTL_S,
     *,
     privacy_mode: str | None = None,
+    owner_workspace_hash: str | None = None,
 ) -> int:
   """Expires stale conversation state/lock pairs into replay checkpoints."""
   removed = 0
@@ -1724,13 +1816,18 @@ def cleanup_stale_states(
           except FileNotFoundError:
             has_json = False
           if has_json:
-            preserved = (
-                _preserve_replay_checkpoint(
-                    directory, digest, json_path, privacy_mode=privacy_mode
-                )
-                if privacy_mode is not None
-                else _preserve_replay_checkpoint(directory, digest, json_path)
-            )
+            if privacy_mode is not None or owner_workspace_hash is not None:
+              preserved = _preserve_replay_checkpoint(
+                  directory,
+                  digest,
+                  json_path,
+                  privacy_mode=privacy_mode,
+                  owner_workspace_hash=owner_workspace_hash,
+              )
+            else:
+              preserved = _preserve_replay_checkpoint(
+                  directory, digest, json_path
+              )
             if not preserved:
               if created_lock:
                 _unlink_lock_if_same_inode(lock_path, info)
@@ -1766,13 +1863,18 @@ def cleanup_stale_states(
             st = os.lstat(fpath)
             if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
               if fpath == json_path:
-                preserved = (
-                    _preserve_replay_checkpoint(
-                        directory, digest, json_path, privacy_mode=privacy_mode
-                    )
-                    if privacy_mode is not None
-                    else _preserve_replay_checkpoint(directory, digest, json_path)
-                )
+                if privacy_mode is not None or owner_workspace_hash is not None:
+                  preserved = _preserve_replay_checkpoint(
+                      directory,
+                      digest,
+                      json_path,
+                      privacy_mode=privacy_mode,
+                      owner_workspace_hash=owner_workspace_hash,
+                  )
+                else:
+                  preserved = _preserve_replay_checkpoint(
+                      directory, digest, json_path
+                  )
                 if not preserved:
                   break
               os.unlink(fpath)

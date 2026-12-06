@@ -581,6 +581,16 @@ def steps_to_rows(
       }
       if has_int_idx:
         attrs["step_index"] = step_idx
+      err_call_index: int | None = None
+      if not denied:
+        raw_err_call = step.get("call_index")
+        if (
+            isinstance(raw_err_call, int)
+            and not isinstance(raw_err_call, bool)
+            and raw_err_call >= 0
+        ):
+          err_call_index = raw_err_call
+          attrs["call_index"] = err_call_index
       if denied:
         attrs["denied"] = True
       if step.get("error_code"):
@@ -616,7 +626,7 @@ def steps_to_rows(
         if emitted_planner_meta is not None:
           emitted_planner_meta.append({
               "step_index": step_idx if has_int_idx else None,
-              "call_index": None,
+              "call_index": err_call_index,
               "is_error": 1,
           })
       return row
