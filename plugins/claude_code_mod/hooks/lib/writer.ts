@@ -6070,7 +6070,6 @@ export class Writer {
                           found.journal,
                           c,
                           [...pSlotJournals, ...pDoneRecords],
-                          undefined,
                           liveEntries,
                         )
                       }
@@ -8312,11 +8311,6 @@ export class Writer {
             return supV1 !== undefined && corroboratingV1.every(v1Rec => matchesSupersededV1(v1Rec, supV1))
           })
         if (!v2ProvesLaterAttempt && v2MatchingDigest.length > 0 && corroboratingV1.length > 0) {
-          // Corroborated digest-less 0.1.3 retirement vs exact-digest v2 lacking
-          // independent causal proof that it superseded the 0.1.3 attempt: fail
-          // closed as 'conflict' so 'auto' neither resends rows after a completed
-          // 0.1.3 replay nor truncates an equal-size Gen 2 file unsent, while
-          // preserving both superseded descriptors for `/bqaa-backfill force`.
           const v2Slot = await this.readJournalSlot(
             { ...source, fnv1a: liveDigest, strictFnv1a: true },
             source.v2RecordKey,
@@ -8324,6 +8318,42 @@ export class Writer {
             true,
             ignoreSuperseded,
           )
+          const allLandedNothingPending = (j: Partial<Journal> | undefined): j is Partial<Journal> =>
+            j !== undefined &&
+            typeof j.fates === 'string' &&
+            j.fates.length > 0 &&
+            [...j.fates].every(ch => ch === 'L') &&
+            j.waits !== true &&
+            (!Array.isArray(j.files) || j.files.length === 0) &&
+            normalizeReconciled(j.reconciled).length === 0 &&
+            normalizeReconciled(j.pendingReconcile, true).length === 0 &&
+            normalizeStagedRefs(j.stagedFiles).length === 0 &&
+            normalizeBackups(j.backupFiles).length === 0 &&
+            normalizeStagedRefs(j.deliverableRefs).length === 0 &&
+            (!Array.isArray(j.adopted) || j.adopted.length === 0) &&
+            (!Array.isArray(j.unverifiedAdopted) || j.unverifiedAdopted.length === 0) &&
+            (!Array.isArray(j.uncertainLines) || j.uncertainLines.length === 0) &&
+            (!Array.isArray(j.refusals) || j.refusals.length === 0)
+          if (
+            !v2Slot.torn &&
+            v2Slot.found !== undefined &&
+            v2Slot.found.journal.legacyResumed !== true &&
+            allLandedNothingPending(foundRec.journal) &&
+            allLandedNothingPending(v2Slot.found.journal) &&
+            v2Slot.found.journal.fates === foundRec.journal.fates
+          ) {
+            return {
+              found: v2Slot.found,
+              liveDigest,
+              strict: true,
+              staleHeld: held !== undefined && held.sourceFnv1a !== undefined && held.sourceFnv1a !== liveDigest,
+            }
+          }
+          // Corroborated digest-less 0.1.3 retirement vs exact-digest v2 lacking
+          // independent causal proof that it superseded the 0.1.3 attempt: fail
+          // closed as 'conflict' so 'auto' neither resends rows after a completed
+          // 0.1.3 replay nor truncates an equal-size Gen 2 file unsent, while
+          // preserving both superseded descriptors for `/bqaa-backfill force`.
           let v2Con = v2Slot.found?.journal
           if (v2Con === undefined) {
             v2Con = v2MatchingDigest[0]!
@@ -9052,35 +9082,31 @@ export class Writer {
     retiredJournal: Partial<Journal>,
     c: Config,
     parentJournals?: readonly (Partial<Journal> | 'torn' | undefined)[],
-    extraParentRef?: { size: number; fnv1a: string },
     dirEntries?: readonly { name: string; kind?: string; size: number }[],
   ): Promise<boolean> {
-    if (extraParentRef !== undefined && extraParentRef.fnv1a !== '' && extraParentRef.fnv1a !== actualDigest) {
-      return true
-    }
+    // Only treat a parent's saved child digest as generation-change evidence
+    // when that parent record ALREADY observed this child's legacy retirement
+    // (`unverifiedAdopted`) at or after `retiredJournal.retiredAt`; pre-retirement
+    // digests (`pendingReconcile`, `reconciled`, `stagedFiles`, `backupFiles`)
+    // cannot prove `0.1.3` did not deliver `actualDigest` afterward.
     for (const pj of parentJournals ?? []) {
       if (pj === undefined || pj === 'torn') continue
-      for (const rec of [
-        ...normalizeReconciled(pj.reconciled),
-        ...normalizeReconciled(pj.pendingReconcile, true),
-      ]) {
-        if (rec.name === childName && rec.fnv1a !== '' && rec.fnv1a !== actualDigest) return true
+      const pjObservedLegacyChild =
+        Array.isArray(pj.unverifiedAdopted) &&
+        pj.unverifiedAdopted.some(u => typeof u === 'string' && baseOf(u) === childName)
+      if (!pjObservedLegacyChild) continue
+      if (
+        typeof retiredJournal.retiredAt === 'number' &&
+        typeof pj.retiredAt === 'number' &&
+        retiredJournal.retiredAt > pj.retiredAt
+      ) {
+        continue
       }
-      for (const sRef of [...normalizeStagedRefs(pj.deliverableRefs), ...normalizeStagedRefs(pj.stagedFiles)]) {
+      for (const sRef of normalizeStagedRefs(pj.deliverableRefs)) {
         if (
-          (sRef.name === childName || (sRef.replaces === childName && sRef.name === childName)) &&
+          sRef.name === childName &&
           sRef.fnv1a !== '' &&
           sRef.fnv1a !== actualDigest
-        ) {
-          return true
-        }
-      }
-      for (const bRef of normalizeBackups(pj.backupFiles)) {
-        if (
-          bRef.replaces === childName &&
-          bRef.replacesFnv1a !== undefined &&
-          bRef.replacesFnv1a !== '' &&
-          bRef.replacesFnv1a !== actualDigest
         ) {
           return true
         }
@@ -9313,6 +9339,25 @@ export class Writer {
     )
   }
 
+  private static planMatchesJournal(rewrite: Rewrite, journal: Partial<Journal>): boolean {
+    if (
+      rewrite.files.some(f => f.text !== null) &&
+      rewrite.files.length > 1 &&
+      ((journal.stampedIds === true && rewrite.stampedIds !== true) ||
+        (journal.stampedIds === false && rewrite.stampedIds === true))
+    ) {
+      return false
+    }
+    const allPaths = [...rewrite.files.map(f => f.path), ...(rewrite.adoptedFiles ?? [])]
+    const foundFiles = Array.isArray(journal.files) ? journal.files : []
+    const retiredPrefix =
+      journal.retired === true &&
+      journal.size === rewrite.size &&
+      journal.fates === rewrite.fates &&
+      allPaths.every((p, i) => typeof foundFiles[i] === 'string' && baseOf(foundFiles[i] as string) === baseOf(p))
+    return sameNames(allPaths, foundFiles) || retiredPrefix
+  }
+
   // What `rewrite` holds, brought up to its record: a file of what is left
   // that the record has as written counts as written, and never goes back to
   // unwritten (another writer may since have replayed and emptied it). False
@@ -9321,22 +9366,7 @@ export class Writer {
     const rewriteDigest = rewrite.sourceFnv1a ?? rewrite.liveDigest
     const foundDigest = typeof found.journal.sourceFnv1a === 'string' && found.journal.sourceFnv1a !== '' ? found.journal.sourceFnv1a : undefined
     if (rewriteDigest !== undefined && foundDigest !== undefined && rewriteDigest !== foundDigest) return false
-    if (
-      rewrite.files.some(f => f.text !== null) &&
-      rewrite.files.length > 1 &&
-      ((found.journal.stampedIds === true && rewrite.stampedIds !== true) ||
-        (found.journal.stampedIds === false && rewrite.stampedIds === true))
-    ) {
-      return false
-    }
-    const allPaths = [...rewrite.files.map(f => f.path), ...(rewrite.adoptedFiles ?? [])]
-    const foundFiles = Array.isArray(found.journal.files) ? found.journal.files : []
-    const retiredPrefix =
-      found.journal.retired === true &&
-      found.journal.size === rewrite.size &&
-      found.journal.fates === rewrite.fates &&
-      allPaths.every((p, i) => typeof foundFiles[i] === 'string' && baseOf(foundFiles[i] as string) === baseOf(p))
-    if (!sameNames(allPaths, foundFiles) && !retiredPrefix) return false
+    if (!Writer.planMatchesJournal(rewrite, found.journal)) return false
     const written = writtenOf(found.journal)
     const absorbedUnwritten = rewrite.files.some((file, i) => file.text !== null && written[i] === true)
     const foundCoversRewriteWritten = rewrite.files.every((file, i) => file.text !== null || written[i] === true)
@@ -10283,7 +10313,14 @@ export class Writer {
             ? rewrite.liveDigest
             : undefined
       const d = typeof done.sourceFnv1a === 'string' ? done.sourceFnv1a : undefined
-      if (expectedDigest !== undefined && d === expectedDigest && (done.legacyResumed !== true || done.legacyPartsVerified === true)) {
+      if (
+        expectedDigest !== undefined &&
+        d === expectedDigest &&
+        (done.legacyResumed !== true || done.legacyPartsVerified === true) &&
+        seqOf(done) > rewrite.seq &&
+        done.fates === rewrite.fates &&
+        Writer.planMatchesJournal(rewrite, done)
+      ) {
         return true
       }
       if (expectedDigest !== undefined && !(rewrite.legacyResumed === true && rewrite.legacyPartsVerified === true)) {
@@ -10814,7 +10851,6 @@ export class Writer {
             childFound.journal,
             c,
             [rewriteRefSnapshot, ...priorParentJournals],
-            fallbackRef,
           )
           if (hasCoveredRow || forceStandalone) {
             return {
