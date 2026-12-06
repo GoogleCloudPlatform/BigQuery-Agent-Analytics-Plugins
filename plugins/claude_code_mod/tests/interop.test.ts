@@ -14155,13 +14155,29 @@ test('interop: rolling-restart shortcut holds when an earlier parent generation 
       put(`outcome2-${p}`, { ...exact2, seq: 1 })
     }
 
-    // Subsequent `0.1.4` `auto` scans MUST keep `'conflict'` on `p` (both alone and with `c` on disk)
-    // and NEVER emit duplicate `LANDED` or `EXTRA`.
-    h.files.delete(childPath)
-    const rAlone = await h.newCurrent(`cur-${tag}-alone`).backfill(['spill'], 'auto')
+    // Isolate the older generation's v2 checkpoint on its own (no child, backup,
+    // `stagedFor` guard, or prior sending marker on disk) so this assertion proves
+    // `v2OtherGenClean` alone holds `p` in `'conflict'`.
+    const hAlone = makeInteropHarness()
+    const putAlone = (name: string, value: unknown) =>
+      hAlone.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+    hAlone.files.set(parentPath, gen2P)
+    hAlone.store.set(v1Key, leg2)
+    putAlone(`outcome-done-013-${p}`, { ...leg2, seq: 2, retired: true, retiredAt: hAlone.io.now() })
+    if (genCase === 'equal-size-diff-digest-companion2') {
+      putAlone(`outcome2-b-${p}`, gen1V2)
+      hAlone.store.set(v2Key, { ...exact2, seq: 1 })
+    } else {
+      hAlone.store.set(v2Key, gen1V2)
+      putAlone(`outcome2-${p}`, { ...exact2, seq: 1 })
+    }
+    const rAlone = await hAlone.newCurrent(`cur-${tag}-alone`).backfill(['spill'], 'auto')
     expect(rAlone.skippedFiles).toBe(1)
-    expect(h.files.get(parentPath)).toBe(gen2P)
-    h.files.set(childPath, cT)
+    expect(rAlone.held ?? '').toContain('conflict')
+    expect(hAlone.files.get(parentPath)).toBe(gen2P)
+
+    // Subsequent `0.1.4` `auto` scans with `cT` on disk MUST also keep `'conflict'` on `p`
+    // and NEVER emit duplicate `LANDED` or `EXTRA`.
     const r1 = await h.newCurrent(`cur-${tag}-auto1`).backfill(['spill'], 'auto')
     const r2 = await h.newCurrent(`cur-${tag}-auto2`).backfill(['spill', 'retry'], 'auto')
     expect(r1.skippedFiles).toBe(1)
@@ -15408,6 +15424,373 @@ test('interop: writeOut fails closed on readParentInfo empty in adopted-to-stand
       expect((res.found as { v2?: boolean }).v2).toBe(true)
     } else {
       expect(res.found).toBe('conflict')
+    }
+  }
+})
+
+test('interop: rolling-restart shortcut keeps conflict when a reloaded older writer holds a standing sending marker for an HTTP 503 retry row', async () => {
+  for (const genMode of ['diff-size', 'equal-size', 'equal-size-parent-truncated'] as const) {
+    const h = makeInteropHarness()
+    const tag = `rr-reloaded-503-${genMode}`
+    const sid = `sess-${tag}`
+    const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const gen1P =
+      genMode === 'diff-size'
+        ? packFiles([
+            dlLine('spill', null, `OLD1_OK_${tag}`, `${p}#0`),
+            dlLine('retry', null, `OLD1_503_${tag}`, `${p}#1`),
+          ])[0]!
+        : packFiles([
+            dlLine('spill', `ev-old1-0-${tag}`, `OLD1_OK_${tag}`),
+            dlLine('retry', `ev-old1-1-${tag}`, `OLD1_503_${tag}`),
+          ])[0]!
+    const gen2P =
+      genMode === 'diff-size'
+        ? packFiles([dlLine('spill', null, `NEW2_OK_${tag}`, `${p}#0`)])[0]!
+        : packFiles([
+            dlLine('spill', `ev-new2-0-${tag}`, `NEW2_OK_${tag}`),
+            dlLine('retry', `ev-new2-1-${tag}`, `NEW2_200_${tag}`),
+          ])[0]!
+    if (genMode === 'diff-size') expect(utf8Length(gen2P)).not.toBe(utf8Length(gen1P))
+    else expect(utf8Length(gen2P)).toBe(utf8Length(gen1P))
+    expect(fnv1a(gen2P)).not.toBe(fnv1a(gen1P))
+
+    h.files.set(parentPath, gen1P)
+    let failOld503 = true
+    h.setFetch(async tags => {
+      if (failOld503 && tags.includes(`OLD1_503_${tag}`)) {
+        return { status: 503, text: '{"error":{"message":"backend unavailable"}}' }
+      }
+      return null
+    })
+
+    let childPath = ''
+    let childText = ''
+    let markChildWriteStarted!: () => void
+    const childWriteStarted = new Promise<void>(resolve => {
+      markChildWriteStarted = resolve
+    })
+    let releaseChildWrite!: () => void
+    const childWriteGate = new Promise<void>(resolve => {
+      releaseChildWrite = resolve
+    })
+    let blockOld1AfterChild = false
+    let blockOld2Truncate = false
+    h.setWrite(async (path, text) => {
+      if (path.startsWith(`${PART_DIR}/retry-`) && text !== '' && childPath === '') {
+        childPath = path
+        childText = text
+        markChildWriteStarted()
+        await childWriteGate
+        return
+      }
+      if (blockOld1AfterChild) {
+        throw new Error('reloaded older writer stopped after child write')
+      }
+      if (blockOld2Truncate && path === parentPath && text === '') {
+        throw new Error('EIO before 0.1.3 parent truncate')
+      }
+    })
+    h.setStoreSet(async key => {
+      if (blockOld1AfterChild && key === `replayed:${TABLE}/${p}`) {
+        throw new Error('reloaded older writer stopped after child write')
+      }
+    })
+
+    // 1. Older 0.1.3 writer acquires lease for `sid`, writes its sending marker on `p`,
+    // lands row 0, gets HTTP 503 on row 1, and pauses mid-flight while writing the retry child.
+    const old1Done = h.newDist(sid, { maxBatchRows: 1 }).backfill(['spill', 'retry'], 'auto')
+    await childWriteStarted
+    expect(h.count(`OLD1_OK_${tag}`)).toBe(1)
+    expect(h.count(`OLD1_503_${tag}`)).toBe(0)
+    expect(h.files.has(childPath)).toBe(false)
+    expect(
+      [...h.files.entries()].some(
+        ([k, v]) => k.startsWith(`${PART_DIR}/outcome-done-`) && k.endsWith(`-${p}`) && v.includes('"sending":true'),
+      ),
+    ).toBe(true)
+
+    // 2. Gen 2 replaces `p`; a reloaded older writer in the same session reuses `sid`'s lease,
+    // lands Gen 2, and writes v1 + retired done mark. In `equal-size-parent-truncated`, `old2`
+    // truncates `p` to 0 bytes normally; in the other arms `old2` fails before truncating `p`
+    // and a matching all-landed v2 journal sits alongside it.
+    failOld503 = false
+    h.files.set(parentPath, gen2P)
+    if (genMode !== 'diff-size') {
+      // Simulate `old2` starting before `old1`'s equal-size v1 journal was visible.
+      h.store.delete(`replayed:${TABLE}/${p}`)
+    }
+    blockOld2Truncate = genMode !== 'equal-size-parent-truncated'
+    await h.newDist(sid).backfill(['spill', 'retry'], genMode === 'diff-size' ? 'auto' : 'force')
+    blockOld2Truncate = false
+    if (genMode === 'equal-size-parent-truncated') {
+      expect(h.files.get(parentPath)).toBe('')
+    } else {
+      const gen2Fates = genMode === 'diff-size' ? 'L' : 'LL'
+      h.store.set(`replayed:v2:${TABLE}/${p}`, {
+        size: utf8Length(gen2P),
+        sourceFnv1a: fnv1a(gen2P),
+        fates: gen2Fates,
+        reasons: [],
+        refusals: [],
+        waits: false,
+        seq: 1,
+        files: [],
+        written: [],
+      })
+      expect(h.files.get(parentPath)).toBe(gen2P)
+    }
+    expect(h.files.has(childPath)).toBe(false)
+
+    // 3. When `p` is still live, current `auto` before the retry child appears MUST keep `'conflict'`
+    // on `p` because `old1`'s standing sending marker on `p` is visible and unaccounted for.
+    if (genMode !== 'equal-size-parent-truncated') {
+      const rBeforeChild = await h.newCurrent(`cur-${tag}-before`).backfill(['spill'], 'auto')
+      expect(rBeforeChild.skippedFiles).toBe(1)
+      expect(rBeforeChild.held ?? '').toContain('conflict')
+      expect(h.files.get(parentPath)).toBe(gen2P)
+    }
+
+    // 4. `old1`'s in-flight write of the retry child completes and `old1` stops before retiring.
+    blockOld1AfterChild = true
+    releaseChildWrite()
+    await old1Done
+    h.setWrite(null)
+    h.setStoreSet(null)
+    expect(h.files.get(childPath)).toBe(childText)
+    expect(childText).toContain(`OLD1_503_${tag}`)
+
+    // 5. Subsequent current `auto` MUST preserve the retry child untouched (never drop as an
+    // unlisted late copy — even when `p` was already emptied after equal-size Gen 2), and
+    // `force` MUST deliver the unsent HTTP 503 row once.
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['spill', 'retry'], 'auto')
+    expect(rAuto.skippedFiles > 0).toBe(true)
+    expect(h.files.get(parentPath)).toBe(genMode === 'equal-size-parent-truncated' ? '' : gen2P)
+    expect(h.files.get(childPath)).toBe(childText)
+    expect(h.count(`OLD1_503_${tag}`)).toBe(0)
+
+    const rForce = await h.newCurrent(`cur-${tag}-force`).backfill(['spill', 'retry'], 'force')
+    expect(rForce.error).toBeNull()
+    expect(h.count(`OLD1_503_${tag}`)).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+})
+
+test('interop: rolling-restart shortcut checks parent sending, completion, torn, zero-byte, and stash markers across generations, and parentFate preserves unlisted child beside standing, fresh zero-byte, and malformed parent markers', async () => {
+  for (const variant of [
+    'diff-size-nonlanded-done',
+    'same-size-lower-seq-nonlanded-done',
+    'same-size-fates-mismatch-done',
+    'torn-parent-done',
+    'malformed-null-parent-mark',
+    'legacy-outcome-sending',
+    'fresh-zero-byte-parent-mark',
+    'stale-zero-byte-parent-mark',
+    'clean-diff-size-all-landed-done',
+    'live-v1skip-stash',
+  ] as const) {
+    const h = makeInteropHarness()
+    const tag = `rr-parent-markers-${variant}`
+    const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+    const c = `retry-20200101T000000002Z-${tag}-child.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const pT = packFiles([dlLine('spill', null, `PM_P_${tag}`, `${p}#0`)])[0]!
+    const pSize = utf8Length(pT)
+    h.files.set(parentPath, pT)
+    const put = (name: string, value: unknown) =>
+      h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+    const leg = { size: pSize, fates: 'L', reasons: [], refusals: [], waits: false, seq: 1, files: [], written: [] }
+    h.store.set(`replayed:${TABLE}/${p}`, leg)
+    put(`outcome-done-013-${p}`, { ...leg, seq: 2, retired: true, retiredAt: h.io.now() })
+    h.store.set(`replayed:v2:${TABLE}/${p}`, { ...leg, sourceFnv1a: fnv1a(pT), seq: 1 })
+
+    if (variant === 'diff-size-nonlanded-done') {
+      put(`outcome-done-old1-${p}`, {
+        size: pSize + 19,
+        fates: 'LW',
+        reasons: [],
+        refusals: [],
+        waits: true,
+        seq: 2,
+        files: [c],
+        written: [true],
+        retired: true,
+        retiredAt: h.io.now(),
+      })
+    } else if (variant === 'same-size-lower-seq-nonlanded-done') {
+      put(`outcome-done-old1-${p}`, {
+        size: pSize,
+        fates: 'LW',
+        reasons: [],
+        refusals: [],
+        waits: true,
+        seq: 1,
+        files: [c],
+        written: [true],
+        retired: true,
+        retiredAt: h.io.now(),
+      })
+    } else if (variant === 'same-size-fates-mismatch-done') {
+      put(`outcome-done-old1-${p}`, {
+        size: pSize,
+        fates: 'LL',
+        reasons: [],
+        refusals: [],
+        waits: false,
+        seq: 1,
+        files: [],
+        written: [],
+        retired: true,
+        retiredAt: h.io.now(),
+      })
+    } else if (variant === 'torn-parent-done') {
+      h.files.set(`${PART_DIR}/outcome-done-old1-${p}`, '{"size":123,"retired":tr')
+    } else if (variant === 'malformed-null-parent-mark') {
+      h.files.set(`${PART_DIR}/outcome-done-old1-${p}`, sealFile('null\n'))
+    } else if (variant === 'legacy-outcome-sending') {
+      put(`outcome-sending-old1-${p}`, { size: pSize, sending: true, by: 'old1' })
+    } else if (variant === 'fresh-zero-byte-parent-mark') {
+      h.files.set(`${PART_DIR}/outcome-done-old1-${p}`, '')
+    } else if (variant === 'stale-zero-byte-parent-mark') {
+      h.files.set(`${PART_DIR}/outcome-done-old1-${p}`, '')
+      h.mtimes.set(`${PART_DIR}/outcome-done-old1-${p}`, h.io.now() - 20 * 60_000)
+    } else if (variant === 'clean-diff-size-all-landed-done') {
+      put(`outcome-done-old1-${p}`, {
+        size: pSize + 19,
+        fates: 'LL',
+        reasons: [],
+        refusals: [],
+        waits: false,
+        seq: 2,
+        files: [],
+        written: [],
+        retired: true,
+        retiredAt: h.io.now(),
+      })
+    } else {
+      h.files.set(`${PART_DIR}/v1skip-abc123-${p}`, sealFile('{"v1SkippedStash":true}\n'))
+    }
+
+    const reader = h.newCurrent(`cur-${tag}`) as unknown as {
+      readLiveJournal: (
+        path: string,
+        source: {
+          dir: string
+          name: string
+          kind: 'spill' | 'retry' | 'rejected'
+          size: number
+          recordKey: string
+          recordFiles: readonly string[]
+          v2RecordKey: string
+          v2RecordFiles: readonly string[]
+          live: boolean
+        },
+      ) => Promise<{ found?: { v2?: boolean } | 'conflict' }>
+    }
+    const res = await reader.readLiveJournal(parentPath, {
+      dir: PART_DIR,
+      name: p,
+      kind: 'spill',
+      size: pSize,
+      recordKey: `replayed:${TABLE}/${p}`,
+      recordFiles: [`${PART_DIR}/outcome-${p}`, `${PART_DIR}/outcome-b-${p}`],
+      v2RecordKey: `replayed:v2:${TABLE}/${p}`,
+      v2RecordFiles: [`${PART_DIR}/outcome2-${p}`, `${PART_DIR}/outcome2-b-${p}`],
+      live: true,
+    })
+    if (variant === 'stale-zero-byte-parent-mark' || variant === 'clean-diff-size-all-landed-done') {
+      expect(typeof res.found === 'object' && res.found !== null).toBe(true)
+      expect((res.found as { v2?: boolean }).v2).toBe(true)
+    } else {
+      expect(res.found).toBe('conflict')
+    }
+  }
+
+  // Defense-in-depth in parentFate: preserve unlisted retry child as `'ambiguous'` (never `'drop'`)
+  // beside any standing sending marker (different-size or equal-size), fresh 0-byte marker on a live
+  // parent or legacy `outcome-sending-*` file, or malformed non-object marker; allow stale 0-byte
+  // markers to release cleanly.
+  for (const pfCase of [
+    'diffsize-sending',
+    'equalsize-sending',
+    'fresh-zero-live-parent',
+    'stale-zero-live-parent',
+    'fresh-zero-legacy-sending',
+    'stale-zero-legacy-sending',
+    'malformed-null-legacy',
+    'malformed-primitive-legacy',
+    'malformed-array-legacy',
+    'malformed-nonstring-legacy',
+  ] as const) {
+    const h = makeInteropHarness()
+    const tag = `pf-${pfCase}`
+    const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+    const c = `retry-20200101T000000002Z-${tag}-child.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const childPath = `${PART_DIR}/${c}`
+    const pT = packFiles([dlLine('spill', null, `PF_P_${tag}`, `${p}#0`)])[0]!
+    const liveParentCase = pfCase === 'fresh-zero-live-parent' || pfCase === 'stale-zero-live-parent'
+    const doneSize = liveParentCase ? utf8Length(pT) : 400
+    const rowTag = pfCase === 'equalsize-sending' ? `PF_EQ_UNSENT_${tag}` : `PF_UNSENT_${tag}`
+    const cT = packFiles([dlLine('retry', null, rowTag, `${p}#1`)], p)[0]!
+    const put = (name: string, value: unknown) =>
+      h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+    h.files.set(parentPath, liveParentCase ? pT : '')
+    h.files.set(childPath, cT)
+    put(`outcome-done-013-${p}`, {
+      size: doneSize,
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 2,
+      files: [],
+      written: [],
+      retired: true,
+      retiredAt: h.io.now(),
+    })
+    if (pfCase === 'diffsize-sending') {
+      put(`outcome-done-old1-${p}`, { size: 750, sending: true, by: 'old1' })
+    } else if (pfCase === 'equalsize-sending') {
+      put(`outcome-done-old1-${p}`, { size: 400, sending: true, by: 'old1' })
+    } else if (pfCase === 'fresh-zero-live-parent') {
+      h.files.set(`${PART_DIR}/outcome-done-old1-${p}`, '')
+    } else if (pfCase === 'stale-zero-live-parent') {
+      h.files.set(`${PART_DIR}/outcome-done-old1-${p}`, '')
+      h.mtimes.set(`${PART_DIR}/outcome-done-old1-${p}`, h.io.now() - 20 * 60_000)
+    } else if (pfCase === 'fresh-zero-legacy-sending') {
+      h.files.set(`${PART_DIR}/outcome-sending-old1-${p}`, '')
+    } else if (pfCase === 'stale-zero-legacy-sending') {
+      h.files.set(`${PART_DIR}/outcome-sending-old1-${p}`, '')
+      h.mtimes.set(`${PART_DIR}/outcome-sending-old1-${p}`, h.io.now() - 20 * 60_000)
+    } else if (pfCase === 'malformed-null-legacy') {
+      h.files.set(`${PART_DIR}/outcome-sending-old1-${p}`, sealFile('null\n'))
+    } else if (pfCase === 'malformed-primitive-legacy') {
+      h.files.set(`${PART_DIR}/outcome-sending-old1-${p}`, sealFile('123\n'))
+    } else if (pfCase === 'malformed-array-legacy') {
+      h.files.set(`${PART_DIR}/outcome-sending-old1-${p}`, sealFile('[]\n'))
+    } else {
+      const legacyPath = `${PART_DIR}/outcome-sending-old1-${p}`
+      h.files.set(legacyPath, sealFile('{"size":400,"sending":true,"by":"old1"}\n'))
+      h.setRead(async path => (path === legacyPath ? (null as unknown as string) : undefined))
+    }
+
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['retry'], 'auto')
+    if (pfCase === 'stale-zero-live-parent' || pfCase === 'stale-zero-legacy-sending') {
+      expect(rAuto.skippedFiles).toBe(0)
+      expect(h.files.get(childPath)).toBe('')
+      expect(h.count(rowTag)).toBe(0)
+    } else {
+      expect(rAuto.skippedFiles).toBe(1)
+      expect(rAuto.held ?? '').toContain('conflicting replay records')
+      expect(h.files.get(childPath)).toBe(cT)
+      expect(h.count(rowTag)).toBe(0)
+
+      const rForce = await h.newCurrent(`cur-${tag}-force`).backfill(['retry'], 'force')
+      expect(rForce.error).toBeNull()
+      expect(h.count(rowTag)).toBe(1)
+      expect(h.files.get(childPath)).toBe('')
     }
   }
 })

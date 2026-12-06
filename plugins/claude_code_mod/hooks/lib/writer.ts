@@ -1399,7 +1399,8 @@ const journalOf = (text: unknown): Partial<Journal> | 'torn' | undefined => {
   const only = parsed.lines.length === 0 && parsed.unreadable.length === 1 ? parsed.unreadable[0] : undefined
   if (!parsed.complete || only === undefined) return 'torn'
   try {
-    return JSON.parse(only) as Partial<Journal>
+    const val = JSON.parse(only) as unknown
+    return val !== null && typeof val === 'object' && !Array.isArray(val) ? (val as Partial<Journal>) : 'torn'
   } catch {
     return 'torn'
   }
@@ -8361,6 +8362,7 @@ export class Writer {
     held?: Rewrite,
     prefetched?: Found | Pending | 'torn' | 'conflict',
     ignoreSuperseded?: Partial<Journal> | readonly Partial<Journal>[],
+    ignoreOwnSendingMark = false,
   ): Promise<{
     found: Found | Pending | 'torn' | 'conflict' | undefined
     liveDigest?: string
@@ -8569,11 +8571,7 @@ export class Writer {
               digestOfRec(r) === undefined &&
               (ignoreSuperseded === undefined || !Writer.matchesAnySuperseded(r, ignoreSuperseded)),
           )
-          const allLandedNothingPending = (j: Partial<Journal> | undefined): j is Partial<Journal> =>
-            j !== undefined &&
-            typeof j.fates === 'string' &&
-            j.fates.length > 0 &&
-            [...j.fates].every(ch => ch === 'L') &&
+          const hasNoPendingMetadata = (j: Partial<Journal>): boolean =>
             j.waits !== true &&
             (!Array.isArray(j.files) || j.files.length === 0) &&
             (!Array.isArray(j.written) || j.written.length === 0) &&
@@ -8601,6 +8599,12 @@ export class Writer {
             (!Array.isArray(j.landedRowKeys) || j.landedRowKeys.length === 0) &&
             j.emitRetiredAccountedKeys !== true &&
             j.supersedesV1 === undefined
+          const allLandedNothingPending = (j: Partial<Journal> | undefined): j is Partial<Journal> =>
+            j !== undefined &&
+            typeof j.fates === 'string' &&
+            j.fates.length > 0 &&
+            [...j.fates].every(ch => ch === 'L') &&
+            hasNoPendingMetadata(j)
           const v2OtherGenClean = v2Records.every(
             r =>
               r === undefined ||
@@ -8627,6 +8631,7 @@ export class Writer {
             v2SlotAll.tornSizes.length === 0 &&
             verifiedV2Found !== undefined &&
             unsupersededV2.length > 0 &&
+            foundRec.journal.legacyResumed !== true &&
             allLandedNothingPending(foundRec.journal) &&
             verifiedV2Found.journal.legacyResumed !== true &&
             allLandedNothingPending(verifiedV2Found.journal) &&
@@ -8634,7 +8639,14 @@ export class Writer {
             unsupersededV2.every(
               r => r.legacyResumed !== true && allLandedNothingPending(r) && r.fates === foundRec.journal.fates,
             ) &&
-            !(await this.hasLiveChildReferencingParent(source.dir, source.name))
+            !(await this.hasLiveChildReferencingParent(source.dir, source.name, {
+              size: source.size,
+              liveDigest,
+              chosenDone: foundRec.journal,
+              allLandedNothingPending,
+              hasNoPendingMetadata,
+              ignoreOwnSendingMark,
+            }))
           ) {
             return {
               found: verifiedV2Found,
@@ -8714,7 +8726,18 @@ export class Writer {
     }
   }
 
-  private async hasLiveChildReferencingParent(dir: string, parentName: string): Promise<boolean> {
+  private async hasLiveChildReferencingParent(
+    dir: string,
+    parentName: string,
+    parentCtx: {
+      size: number
+      liveDigest: string
+      chosenDone: Partial<Journal>
+      allLandedNothingPending: (j: Partial<Journal> | undefined) => j is Partial<Journal>
+      hasNoPendingMetadata: (j: Partial<Journal>) => boolean
+      ignoreOwnSendingMark: boolean
+    },
+  ): Promise<boolean> {
     try {
       const entries = await this.io.listDir(dir)
       const companionsBySource = groupCompanions(entries)
@@ -8737,16 +8760,24 @@ export class Writer {
       for (const entry of entries) {
         if (entry.kind !== undefined && entry.kind !== 'file') continue
         liveFiles.set(entry.name, entry.size)
+        if (v1SkipStashOf(entry.name) === parentName) {
+          if (entry.size > 0) return true
+          if (this.io.now() - this.writtenSince(joinPath(dir, entry.name), entry.mtimeMs) < WRITE_PENDING_MS) {
+            return true
+          }
+          continue
+        }
         if (entry.size <= 0) {
           const compOf = recordOf(entry.name)
-          if (
-            compOf !== null &&
-            compOf !== parentName &&
-            kindOf(compOf) !== null &&
-            markerOf(entry.name, compOf) !== null &&
-            this.io.now() - this.writtenSince(joinPath(dir, entry.name), entry.mtimeMs) < WRITE_PENDING_MS
-          ) {
-            return true
+          if (compOf !== null && kindOf(compOf) !== null) {
+            const markBy = markerOf(entry.name, compOf)
+            if (
+              markBy !== null &&
+              !(compOf === parentName && markBy === this.mark) &&
+              this.io.now() - this.writtenSince(joinPath(dir, entry.name), entry.mtimeMs) < WRITE_PENDING_MS
+            ) {
+              return true
+            }
           }
         }
         if (entry.name === parentName || kindOf(entry.name) === null) continue
@@ -8763,6 +8794,81 @@ export class Writer {
         for (const comp of companionsBySource.get(entry.name) ?? []) {
           if (markerOf(comp.name, entry.name) === null || comp.size <= 0) continue
           if (await referencesParentInComp(comp.name)) return true
+        }
+      }
+      // Inspect the parent's own sending and completion markers across all
+      // generations so an in-flight older/reloaded writer's standing sending
+      // marker or an unresolved/torn completion marker blocks shortcut retirement.
+      const parentPath = joinPath(dir, parentName)
+      for (const comp of companionsBySource.get(parentName) ?? []) {
+        const markBy = markerOf(comp.name, parentName)
+        if (markBy === null || comp.size <= 0) continue
+        const rawMark = await this.io.readFile(joinPath(dir, comp.name))
+        if (rawMark === '') return true
+        const parsedMark = journalOf(rawMark) as
+          | (Partial<Journal> & {
+              sending?: unknown
+              by?: unknown
+              stagedFor?: unknown
+              replaces?: unknown
+              backup?: unknown
+              childGuard?: unknown
+            })
+          | 'torn'
+          | undefined
+        if (
+          parsedMark === 'torn' ||
+          parsedMark === undefined ||
+          parsedMark === null ||
+          typeof parsedMark !== 'object' ||
+          Array.isArray(parsedMark)
+        ) {
+          return true
+        }
+        const markUncertainFlag = (parsedMark as { uncertain?: unknown }).uncertain === true
+        const isDoneFile = doneMarkerOf(comp.name, parentName) !== null
+        if (isDoneFile && parsedMark.retired === true) {
+          if (parsedMark.sending === true || markUncertainFlag) return true
+          if (isEmptiedSentinel(parsedMark)) {
+            if (!parentCtx.hasNoPendingMetadata(parsedMark)) return true
+            continue
+          }
+          if (typeof parsedMark.size !== 'number' || !Number.isFinite(parsedMark.size) || parsedMark.size <= 0) return true
+          if (
+            parsedMark.sourceFnv1a !== undefined &&
+            (typeof parsedMark.sourceFnv1a !== 'string' || parsedMark.sourceFnv1a === '')
+          ) {
+            return true
+          }
+          if (!parentCtx.allLandedNothingPending(parsedMark)) return true
+          if (parsedMark.legacyResumed === true && (parsedMark.size === parentCtx.size || parsedMark.legacyPartsVerified !== true)) {
+            return true
+          }
+          const recDigest =
+            typeof parsedMark.sourceFnv1a === 'string' && parsedMark.sourceFnv1a !== '' ? parsedMark.sourceFnv1a : undefined
+          if (
+            parsedMark.size === parentCtx.size &&
+            (recDigest === undefined || recDigest === parentCtx.liveDigest) &&
+            parsedMark.fates !== parentCtx.chosenDone.fates
+          ) {
+            return true
+          }
+        } else {
+          const ownPreSendMark =
+            parentCtx.ignoreOwnSendingMark &&
+            isDoneFile &&
+            markBy === this.mark &&
+            parsedMark.sending === true &&
+            parsedMark.retired !== true &&
+            !markUncertainFlag &&
+            parsedMark.size === parentCtx.size &&
+            (parsedMark.by === undefined || parsedMark.by === this.mark) &&
+            (typeof parsedMark.stagedFor !== 'string' || parsedMark.stagedFor === '') &&
+            parsedMark.childGuard !== true &&
+            parsedMark.backup !== true &&
+            (typeof parsedMark.replaces !== 'string' || parsedMark.replaces === '') &&
+            this.uncertainSources.get(parentPath) !== parentCtx.size
+          if (!ownPreSendMark) return true
         }
       }
       for (const [ofName, compList] of companionsBySource) {
@@ -8889,11 +8995,12 @@ export class Writer {
       // that owns `path` is not overlooked.
     }
     const source = { ...sourceFor(dir, parentName, -1, c), live: false }
+    let entries: readonly DirEntry[]
     let doneAll: { records: Partial<Journal>[]; torn: boolean }
     let v1: { stored: Partial<Journal> | undefined; filed: Partial<Journal>[]; tornSizes: (number | null)[] }
     let v2: { stored: Partial<Journal> | undefined; filed: Partial<Journal>[]; tornSizes: (number | null)[] }
     try {
-      const entries = await this.io.listDir(dir)
+      entries = await this.io.listDir(dir)
       doneAll = await this.doneMarksAll(source, entries)
       ;[v1, v2] = await Promise.all([
         this.readJournalSlotAll(source.recordKey, source.recordFiles),
@@ -9232,6 +9339,50 @@ export class Writer {
       }
       if (namesTarget(only.journal)) return 'go'
       if (doneAll.torn || unexplainedTorn || !only.canAuthorizeDrop) return 'ambiguous'
+      // Do not drop an unlisted child while any non-retired, torn, malformed,
+      // legacy sending, or fresh 0-byte marker stands beside the parent (sending
+      // markers carry no content digest, so even an equal-size standing sending
+      // marker may belong to an earlier equal-size generation whose retry child
+      // just arrived).
+      try {
+        for (const entry of entries) {
+          if (entry.kind !== undefined && entry.kind !== 'file') continue
+          const markBy = markerOf(entry.name, parentName)
+          if (markBy === null) continue
+          if (entry.size <= 0) {
+            // An emptied `outcome-done-<by>-<parent>` beside an already-emptied
+            // parent (`size === 0`) is the normal state left by `unmark()` after
+            // retirement (`v2` or `safeWithoutDoneMark`); keep fresh 0-byte
+            // protection for live parents (`size > 0`) and legacy `outcome-sending-`
+            // files (`unmark()` never writes `outcome-sending-`).
+            if (
+              markBy !== this.mark &&
+              (size > 0 || doneMarkerOf(entry.name, parentName) === null) &&
+              this.io.now() - this.writtenSince(joinPath(dir, entry.name), entry.mtimeMs) < WRITE_PENDING_MS
+            ) {
+              return 'ambiguous'
+            }
+            continue
+          }
+          const rawMark = await this.io.readFile(joinPath(dir, entry.name))
+          if (rawMark === '') return 'ambiguous'
+          const parsedMark = journalOf(rawMark) as { size?: unknown; sending?: unknown; retired?: unknown } | 'torn' | undefined
+          if (
+            parsedMark === 'torn' ||
+            parsedMark === undefined ||
+            parsedMark === null ||
+            typeof parsedMark !== 'object' ||
+            Array.isArray(parsedMark)
+          ) {
+            return 'ambiguous'
+          }
+          if (parsedMark.retired !== true || doneMarkerOf(entry.name, parentName) === null) {
+            return 'ambiguous'
+          }
+        }
+      } catch {
+        return 'wait'
+      }
       // Not named: a late copy of another session's outcome, where the record
       // is the mark the parent was done, or a whole one of an emptied parent
       // with every file it names written (its done mark lost, or never written:
@@ -14565,6 +14716,7 @@ export class Writer {
       const ignoreSupersededDone = supersededUnaccounted?.retired === true ? supersededUnaccounted : undefined
       const rawRead = await this.readJournal(source, undefined, undefined, undefined, ignoreSupersededDone)
       let read = rawRead
+      const ignoreOwnPreSend = !ownUncertain && this.exitReplay === null
       if (
         rawRead === 'conflict' ||
         (rawRead !== undefined &&
@@ -14573,7 +14725,7 @@ export class Writer {
           ((typeof rawRead.journal.sourceFnv1a === 'string' && rawRead.journal.sourceFnv1a !== '') ||
             (rawRead.filed === true && rawRead.journal.retired === true)))
       ) {
-        read = (await this.readLiveJournal(path, source, undefined, rawRead, ignoreSupersededDone)).found
+        read = (await this.readLiveJournal(path, source, undefined, rawRead, ignoreSupersededDone, ignoreOwnPreSend)).found
       }
       let found = Writer.recorded(read)
       if (
@@ -14601,7 +14753,7 @@ export class Writer {
           const last = await this.doneMarks(source, await this.io.listDir(source.dir), ignoreSupersededDone)
           if (last.done !== undefined) {
             const candidate: Found = { journal: last.done, filed: true }
-            const checked = (await this.readLiveJournal(path, source, undefined, candidate, ignoreSupersededDone)).found
+            const checked = (await this.readLiveJournal(path, source, undefined, candidate, ignoreSupersededDone, ignoreOwnPreSend)).found
             if (checked !== undefined) found = Writer.recorded(checked)
           }
         }
