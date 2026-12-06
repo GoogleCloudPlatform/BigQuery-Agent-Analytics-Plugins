@@ -21,6 +21,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import http.server
+import io
 import json
 import os
 import shutil
@@ -30,6 +31,7 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 _TESTS_DIR = Path(__file__).resolve().parent
 _PLUGIN_ROOT = _TESTS_DIR.parent
@@ -1314,6 +1316,36 @@ class CliAndE2ETests(unittest.TestCase):
                 ("dXNlcjpwYXNz", "--project", "secret2"),
             ),
             (
+                "list_form_nonstandard_long_flag_colon_secret",
+                ["my-helper", "--api-key:raw_opaque_secret"],
+                ["my-helper", "[REDACTED]"],
+                ("raw_opaque_secret",),
+            ),
+            (
+                "string_form_quoted_long_flag_with_embedded_space_secret",
+                'my-helper "--foo raw_opaque_secret"',
+                ["my-helper", "[REDACTED]"],
+                ("raw_opaque_secret",),
+            ),
+            (
+                "list_form_nonstandard_long_flag_space_before_eq",
+                ["my-helper", "--foo bar_secret=val"],
+                ["my-helper", "[REDACTED]"],
+                ("bar_secret", "val"),
+            ),
+            (
+                "list_form_nonstandard_long_flag_colon_before_eq",
+                ["my-helper", "--foo:bar_secret=val"],
+                ["my-helper", "[REDACTED]"],
+                ("bar_secret", "val"),
+            ),
+            (
+                "list_form_triple_dash_and_bare_eq_long_flags",
+                ["my-helper", "---raw_secret", "--=eq_secret", "--project", "my-proj"],
+                ["my-helper", "[REDACTED]", "[REDACTED]", "--project", "my-proj"],
+                ("raw_secret", "eq_secret"),
+            ),
+            (
                 "list_form_short_switch_before_token_and_safe_subcommand_value",
                 ["token-helper", "-v", "-token", "auth"],
                 ["token-helper", "-v", "-t[REDACTED]", "[REDACTED]"],
@@ -1403,6 +1435,47 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertEqual(bqaa_agy._redacted_command(raw_cmd), expected_cmd)
         finally:
             bqaa_agy._sanitize = orig_sanitize
+
+        # Malformed unclosed-quote command strings must never parse as runnable
+        # argv in _command_parts or make doctor report cmd=True, while
+        # _redacted_command still masks them safely.
+        malformed_cmd = f'{sys.executable} -t "unclosed_secret_99'
+        self.assertEqual(bqaa_agy._command_parts(malformed_cmd), [])
+        self.assertEqual(
+            bqaa_agy._redacted_command(malformed_cmd),
+            [sys.executable, "-t", "[REDACTED]"],
+        )
+        fake_cfg = bqaa_agy._resolve_config(
+            self.workspace, config_path=self.config_path
+        )
+        fake_cfg.access_token_command = malformed_cmd  # type: ignore[assignment]
+        doc_args = bqaa_agy.build_parser().parse_args([
+            "doctor", "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ])
+        doc_args._resolved_cfg = fake_cfg
+        buf_out = io.StringIO()
+        clean_env = {k: v for k, v in os.environ.items() if k not in (
+            "BQAA_ACCESS_TOKEN",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        )}
+        clean_env["PATH"] = str(self.root / "empty_bin_for_malformed_cmd")
+        clean_env["HOME"] = str(self.root / "empty_home_for_malformed_cmd")
+        clean_env.pop("CLOUDSDK_CONFIG", None)
+        clean_env.pop("XDG_CONFIG_HOME", None)
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with mock.patch.object(sys, "stdout", buf_out):
+                rc_mal = bqaa_agy._cmd_doctor(doc_args)
+        self.assertEqual(rc_mal, 1)
+        doc_payload = json.loads(buf_out.getvalue())
+        cred_check = next(
+            c for c in doc_payload["checks"] if c["name"] == "credentials_detected"
+        )
+        self.assertFalse(cred_check["ok"], cred_check)
+        self.assertIn("cmd=False", cred_check["detail"])
+        self.assertIn("invalid shell quoting", cred_check["detail"])
+        self.assertNotIn("unclosed_secret_99", buf_out.getvalue())
 
         # End-to-end projects CLI with malformed quoted string in global config.
         cfg_data = json.loads(self.config_path.read_text(encoding="utf-8"))

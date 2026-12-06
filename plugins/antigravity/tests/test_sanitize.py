@@ -3034,6 +3034,32 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         sanitize.redact_text('warn: \'unmatched; {"X-Api-Key": "don\'t-leak-secret"}'),
         'warn: \'unmatched; {"X-Api-Key": "[REDACTED]"}',
     )
+    for stray_label, stray_raw, stray_expected in (
+        (
+            "prose_unmatched_sq_with_space_after_inner_sq",
+            'err: unmatched \' in input; headers={"X-Api-Key": "foo\' bar_secret_999"}',
+            'err: unmatched \' in input; headers={"X-Api-Key": "[REDACTED]"}',
+        ),
+        (
+            "prose_unmatched_sq_with_comma_after_inner_sq",
+            'err: unmatched \' in input; headers={"X-Api-Key": "foo\', bar_secret_999"}',
+            'err: unmatched \' in input; headers={"X-Api-Key": "[REDACTED]"}',
+        ),
+        (
+            "prose_unmatched_dq_with_comma_after_inner_dq",
+            'err: unmatched " in input; headers={\'X-Api-Key\': \'foo", bar_secret_999\'}',
+            'err: unmatched " in input; headers={\'X-Api-Key\': \'[REDACTED]\'}',
+        ),
+        (
+            "colon_stray_sq_with_space_after_inner_sq",
+            'err: \'note; headers={"X-Api-Key": "foo\' bar_secret_999"}',
+            'err: \'note; headers={"X-Api-Key": "[REDACTED]"}',
+        ),
+    ):
+      with self.subTest(stray_quote_case=stray_label):
+        stray_out = sanitize.redact_text(stray_raw)
+        self.assertNotIn("bar_secret_999", stray_out)
+        self.assertEqual(stray_out, stray_expected)
     nested_escaped = json.dumps({
         "preview": json.dumps({"X-Api-Key": 'val"with"quotes'}),
         "status": 200,
@@ -3095,6 +3121,72 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "--api-key=sample_secret\x00--verbose\nstatus=401 request_id=req-17",
             "--api-key=[REDACTED]--verbose status=401 request_id=req-17",
             ("sample_secret", "\x00"),
+        ),
+        (
+            "wrapped_lf_api_key_header",
+            "X-Api-Key:\nmy_opaque_secret_12345",
+            "X-Api-Key: [REDACTED]",
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_lf_cookie_header",
+            "Cookie:\nsid=my_opaque_secret_12345",
+            "Cookie: sid=[REDACTED]",
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_crlf_auth_token_header",
+            "X-Auth-Token:\r\nmy_opaque_secret_12345",
+            "X-Auth-Token: [REDACTED]",
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_lf_custom_scheme_authorization",
+            "Authorization:\nCustomScheme my_opaque_secret_12345",
+            "Authorization: [REDACTED]",
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_u2028_api_key_header",
+            "X-Api-Key:\u2028my_opaque_secret_12345",
+            "X-Api-Key: [REDACTED]",
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_u2029_api_key_header",
+            "X-Api-Key:\u2029my_opaque_secret_12345",
+            "X-Api-Key: [REDACTED]",
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_double_newline_json_mapping_header",
+            '{"X-Api-Key":\n\n"my_opaque_secret_12345"}',
+            '{"X-Api-Key": "[REDACTED]"}',
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_header_preserves_third_line_status",
+            "X-Api-Key:\nmy_opaque_secret_12345\nstatus=401 request_id=req-17",
+            "X-Api-Key: [REDACTED] status=401 request_id=req-17",
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_double_newline_clipped_mapping_preserves_status",
+            '{"X-Api-Key":\n\n"sample-xxxx\nstatus=401 request_id=req-17',
+            '{"X-Api-Key": "[REDACTED] status=401 request_id=req-17',
+            ("sample-xxxx",),
+        ),
+        (
+            "wrapped_authorization_bearer_multiline_preserves_status",
+            "Authorization:\nBearer\nmy_opaque_secret_12345\nstatus=401",
+            "Authorization: Bearer [REDACTED] status=401",
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "utf16le_wrapped_api_key_header_preserves_status",
+            "".join(f"{ch}\x00" for ch in "X-Api-Key:\nmy_opaque_secret_12345\nstatus=401"),
+            "X-Api-Key: [REDACTED] status=401",
+            ("my_opaque_secret_12345", "\x00"),
         ),
     ]
     for label, raw, expected, forbidden in diag_cases:

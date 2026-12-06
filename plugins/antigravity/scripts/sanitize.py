@@ -403,7 +403,6 @@ _ANSI_OR_INLINE_CTRL_RE = re.compile(
 # while preserving line breaks (\r, \n, U+2028, U+2029) so line-bounded
 # redactors never swallow following diagnostic lines.
 _DIAGNOSTIC_HWS_RE = re.compile(r"\t|[^\S\x00-\x1f\x7f-\x9f \u2028\u2029]")
-_DIAGNOSTIC_NL_RE = re.compile(r"[\r\n\u2028\u2029]")
 # Matches a contiguous run of >=4 NUL-interleaved characters (e.g. UTF-16LE/BE ASCII).
 _NUL_INTERLEAVED_RUN_RE = re.compile(r"(?:[^\x00]\x00){4,}")
 
@@ -582,11 +581,14 @@ def _advance_quote_state(
     target: int,
     stack: list[str],
     boundaries: frozenset[int] = frozenset(),
+    open_positions: list[int] | None = None,
 ) -> tuple[int, int]:
   """Advances enclosing-quote state monotonically from `pos` to `target`.
 
   Returns ``(new_pos, min_depth)`` where ``min_depth`` is the minimum depth of
   ``stack`` observed across ``[pos, target)`` (including resets on CR/LF).
+  When ``open_positions`` is provided, keeps the opening index of each frame
+  on ``stack`` in lockstep.
   """
   min_depth = len(stack)
   i = pos
@@ -598,6 +600,8 @@ def _advance_quote_state(
     ch = text[i]
     if ch == "\r" or ch == "\n":
       stack.clear()
+      if open_positions is not None:
+        open_positions.clear()
       min_depth = 0
       i += 1
       continue
@@ -611,6 +615,8 @@ def _advance_quote_state(
         if j < target and text[j] == '"':
           if bs_cnt == 1:
             stack.append('\\"')
+            if open_positions is not None:
+              open_positions.append(i)
           i = j + 1
         elif (bs_cnt & 1) and j < target and text[j] not in "\r\n":
           i = j + 1
@@ -618,10 +624,14 @@ def _advance_quote_state(
           i = j
       elif ch == '"' or ch == "`":
         stack.append(ch)
+        if open_positions is not None:
+          open_positions.append(i)
         i += 1
       else:
         if _is_single_quote_opener(text, i, boundaries):
           stack.append("'")
+          if open_positions is not None:
+            open_positions.append(i)
         i += 1
     elif top == '"':
       if ch == "\\":
@@ -632,10 +642,14 @@ def _advance_quote_state(
         if j < target and text[j] == '"':
           if _matches_bs_quote_count(bs_cnt, 0):
             stack.pop()
+            if open_positions is not None:
+              open_positions.pop()
             if len(stack) < min_depth:
               min_depth = len(stack)
           elif bs_cnt == 1:
             stack.append('\\"')
+            if open_positions is not None:
+              open_positions.append(i)
           i = j + 1
         elif (bs_cnt & 1) and j < target and text[j] not in "\r\n":
           i = j + 1
@@ -643,6 +657,8 @@ def _advance_quote_state(
           i = j
       elif ch == '"':
         stack.pop()
+        if open_positions is not None:
+          open_positions.pop()
         if len(stack) < min_depth:
           min_depth = len(stack)
         i += 1
@@ -658,10 +674,14 @@ def _advance_quote_state(
         if j < target and text[j] == '"':
           if _matches_bs_quote_count(bs_cnt, bs_target):
             stack.pop()
+            if open_positions is not None:
+              open_positions.pop()
             if len(stack) < min_depth:
               min_depth = len(stack)
           elif bs_cnt == ((bs_target << 1) | 1):
             stack.append(("\\" * bs_cnt) + '"')
+            if open_positions is not None:
+              open_positions.append(i)
           else:
             for s_idx in range(len(stack) - 2, -1, -1):
               frame = stack[s_idx]
@@ -669,6 +689,8 @@ def _advance_quote_state(
                 f_bs = 0 if frame == '"' else len(frame) - 1
                 if _matches_bs_quote_count(bs_cnt, f_bs):
                   del stack[s_idx:]
+                  if open_positions is not None:
+                    del open_positions[s_idx:]
                   if len(stack) < min_depth:
                     min_depth = len(stack)
                   break
@@ -681,6 +703,8 @@ def _advance_quote_state(
         for s_idx in range(len(stack) - 2, -1, -1):
           if stack[s_idx] == '"':
             del stack[s_idx:]
+            if open_positions is not None:
+              del open_positions[s_idx:]
             if len(stack) < min_depth:
               min_depth = len(stack)
             break
@@ -694,6 +718,8 @@ def _advance_quote_state(
           i += skip
         else:
           stack.pop()
+          if open_positions is not None:
+            open_positions.pop()
           if len(stack) < min_depth:
             min_depth = len(stack)
           i += 1
@@ -715,6 +741,8 @@ def _advance_quote_state(
           i += 1
       elif ch == "`":
         stack.pop()
+        if open_positions is not None:
+          open_positions.pop()
         if len(stack) < min_depth:
           min_depth = len(stack)
         i += 1
@@ -1576,6 +1604,8 @@ def _collect_sensitive_header_spans(
     earlier_intervals: list[tuple[int, int]] | None = None,
     boundaries: frozenset[int] = frozenset(),
     nul_bounds: tuple[int, ...] = (),
+    *,
+    allow_wrapped_value: bool = False,
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects O(n) sensitive HTTP header value spans on ``text``."""
   spans: list[tuple[int, int, str, int, int]] = []
@@ -1630,14 +1660,47 @@ def _collect_sensitive_header_spans(
         else ""
     )
     hdr_stop = max(start, ctx.trimmed_line_stop)
+    clamped_by_nul = False
+    next_nul = len(text)
     if nul_bounds:
       nb_idx = bisect_left(nul_bounds, after_colon)
-      if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < hdr_stop:
-        hdr_stop = nul_bounds[nb_idx]
+      if nb_idx < len(nul_bounds):
+        next_nul = nul_bounds[nb_idx]
+        if next_nul < hdr_stop:
+          hdr_stop = next_nul
+          clamped_by_nul = True
     if hdr_stop <= start:
-      pos = max(hdr_stop, after_colon)
-      ctx.advance_past_value(pos)
-      continue
+      if allow_wrapped_value and not clamped_by_nul:
+        # In redact_diagnostic, a header whose value wrapped onto the next line
+        # (e.g. "X-Api-Key:\n<secret>" or "Cookie:\nsid=<secret>") has an empty
+        # first line; consume ONLY the next non-empty line so following status
+        # lines stay intact.
+        wrap_limit = next_nul
+        wrap_start = start
+        crossed_nl = False
+        while wrap_start < wrap_limit:
+          ch = text[wrap_start]
+          if ch in "\r\n":
+            crossed_nl = True
+            wrap_start += 1
+          elif _is_horiz_ws(ch):
+            wrap_start += 1
+          else:
+            break
+        if crossed_nl and wrap_start < wrap_limit:
+          ctx.advance_to(text, wrap_start)
+          start = wrap_start
+          closer = ctx.quote_stack[-1] if ctx.quote_stack else ""
+          outer_closer = (
+              ctx.quote_stack[-2]
+              if len(ctx.quote_stack) >= 2 and closer.endswith('\\"')
+              else ""
+          )
+          hdr_stop = min(max(start, ctx.trimmed_line_stop), wrap_limit)
+      if hdr_stop <= start:
+        pos = max(hdr_stop, after_colon)
+        ctx.advance_past_value(pos)
+        continue
     end = _header_value_stop(
         text,
         start,
@@ -1694,10 +1757,45 @@ def _leading_backslashes(text: str, pos: int) -> int:
   return pos - k
 
 
+_MAPPING_OUTER_CLOSER_CHARS = frozenset(",}]);")
+_MAPPING_OUTER_OPENER_PREV_CHARS = frozenset(":=,([{\r\n")
+
+
+def _is_mapping_outer_opener(text: str, open_pos: int) -> bool:
+  """True when the quote at ``open_pos`` plausibly opens an enclosing string literal.
+
+  Rejects stray unmatched quotes inside free prose (e.g. ``err: unmatched ' in
+  input; headers={...}``) while accepting JSON/Python/repr/logfmt string
+  literals (preceded by ``:``, ``=``, ``,``, ``(``, ``[``, ``{``, BOL, or a
+  Python string prefix, or immediately wrapping ``{`` / ``[``).
+  """
+  n = len(text)
+  if open_pos + 1 < n and text[open_pos + 1] in "{[":
+    return True
+  p = open_pos - 1
+  if p >= 0 and text[p].lower() in "bruf":
+    if (
+        p >= 1
+        and text[p - 1 : p + 1].lower() in ("rb", "br", "rf", "fr")
+        and (p == 1 or not text[p - 2].isalnum())
+    ):
+      p -= 2
+    elif p == 0 or not text[p - 1].isalnum():
+      p -= 1
+  while p >= 0 and _is_horiz_ws(text[p]):
+    p -= 1
+  return p < 0 or text[p] in _MAPPING_OUTER_OPENER_PREV_CHARS
+
+
 def _is_mapping_outer_closer(
     text: str, q: int, stop: int, outer_quote: str
 ) -> bool:
-  """True when an unescaped ``outer_quote`` at ``q`` closes an enclosing string."""
+  """True when an unescaped ``outer_quote`` at ``q`` closes an enclosing string.
+
+  Requires a structural outer delimiter (``,``, ``}``, ``]``, ``)``, ``;``, or
+  EOL, optionally after horizontal whitespace) so stray quotes inside a secret
+  followed by plain text (e.g. ``"foo' bar_secret"``) never terminate early.
+  """
   if outer_quote == "'" and _shell_apostrophe_len(text, q, stop):
     return False
   after = q + 1
@@ -1705,7 +1803,11 @@ def _is_mapping_outer_closer(
     return True
   if text[after] == outer_quote:
     return False
-  return text[after] in _CLOSER_BOUNDARY_CHARS or text[after] == ";"
+  while after < stop and _is_horiz_ws(text[after]):
+    after += 1
+  if after >= stop:
+    return True
+  return text[after] in _MAPPING_OUTER_CLOSER_CHARS
 
 
 def _scan_mapping_quoted_value(
@@ -1948,6 +2050,7 @@ def _collect_mapping_header_spans(
   nul_idx = 0
   quote_pos = 0
   quote_stack: list[str] = []
+  quote_open_pos: list[int] = []
   q_int_idx = 0
   n = len(text)
   pos = 0
@@ -1990,6 +2093,7 @@ def _collect_mapping_header_spans(
       if brk != -1:
         quote_pos = brk + 1
         quote_stack.clear()
+        quote_open_pos.clear()
     while quote_pos < match_start:
       while q_int_idx < n_intervals and intervals[q_int_idx][1] <= quote_pos:
         q_int_idx += 1
@@ -1997,79 +2101,59 @@ def _collect_mapping_header_spans(
         iv_s, iv_e = intervals[q_int_idx]
         if quote_pos < iv_s:
           quote_pos, _ = _advance_quote_state(
-              text, quote_pos, iv_s, quote_stack, boundaries
+              text, quote_pos, iv_s, quote_stack, boundaries, quote_open_pos
           )
         quote_pos = min(match_start, iv_e)
         continue
       quote_pos, _ = _advance_quote_state(
-          text, quote_pos, match_start, quote_stack, boundaries
+          text, quote_pos, match_start, quote_stack, boundaries, quote_open_pos
       )
     outer_quote = ""
     if quote_stack:
       top = quote_stack[-1]
       if top in ('"', "'", "`"):
-        if escaped_bs == 1 or top != key_quote:
+        if escaped_bs == 1 or (
+            top != key_quote
+            and quote_open_pos
+            and _is_mapping_outer_opener(text, quote_open_pos[-1])
+        ):
           outer_quote = top
       elif top.endswith('\\"') and escaped_bs == 1:
         outer_quote = '"'
 
     val_open = m.end()
-    # Allow horizontal whitespace (raw or escaped \t / \\t) plus at most a
-    # single newline (raw or escaped) and following indentation between ':' and
-    # value in pretty-printed (or nested-encoded) JSON.
-    while val_open < n:
-      if text[val_open] in " \t":
+    ws_limit = n
+    if n_nul:
+      while nul_idx < n_nul and nul_bounds[nul_idx] < m.end():
+        nul_idx += 1
+      if nul_idx < n_nul:
+        ws_limit = nul_bounds[nul_idx]
+    # Allow horizontal whitespace (raw or escaped \t / \\t) plus any line
+    # breaks (raw CR/LF or escaped \r/\n) between ':' and the quoted/list value
+    # in pretty-printed or wrapped JSON/Python mappings.
+    while val_open < ws_limit:
+      ch_ws = text[val_open]
+      if ch_ws in "\r\n" or _is_horiz_ws(ch_ws):
         val_open += 1
-      elif text[val_open : val_open + 2] == "\\t":
-        val_open += 2
-      elif text[val_open : val_open + 3] == "\\\\t":
-        val_open += 3
-      else:
-        break
-    if val_open < n:
-      if text[val_open] == "\r":
-        val_open += (
-            2 if (val_open + 1 < n and text[val_open + 1] == "\n") else 1
-        )
-      elif text[val_open] == "\n":
-        val_open += 1
-      elif text[val_open] == "\\":
-        if val_open + 1 < n and text[val_open + 1] == "r":
-          val_open += 4 if text[val_open + 2 : val_open + 4] == "\\n" else 2
-        elif val_open + 1 < n and text[val_open + 1] == "n":
+      elif ch_ws == "\\":
+        if val_open + 1 < ws_limit and text[val_open + 1] in "rnt":
           val_open += 2
         elif (
-            val_open + 2 < n
+            val_open + 2 < ws_limit
             and text[val_open + 1] == "\\"
-            and text[val_open + 2] == "r"
+            and text[val_open + 2] in "rnt"
         ):
-          val_open += 6 if text[val_open + 3 : val_open + 6] == "\\\\n" else 3
-        elif (
-            val_open + 2 < n
-            and text[val_open + 1] == "\\"
-            and text[val_open + 2] == "n"
-        ):
-          val_open += 3
-      while val_open < n:
-        if text[val_open] in " \t":
-          val_open += 1
-        elif text[val_open : val_open + 2] == "\\t":
-          val_open += 2
-        elif text[val_open : val_open + 3] == "\\\\t":
           val_open += 3
         else:
           break
+      else:
+        break
     if val_open >= n:
       break
 
     if val_open >= cached_line_stop:
       cached_line_stop = _line_stop(text, val_open)
-    hdr_stop = cached_line_stop
-    if n_nul:
-      while nul_idx < n_nul and nul_bounds[nul_idx] < m.end():
-        nul_idx += 1
-      if nul_idx < n_nul and nul_bounds[nul_idx] < hdr_stop:
-        hdr_stop = nul_bounds[nul_idx]
+    hdr_stop = min(cached_line_stop, ws_limit)
     if val_open >= hdr_stop:
       pos = max(m.end(), val_open)
       continue
@@ -2748,6 +2832,7 @@ def _collect_redaction_spans(
     boundaries: frozenset[int] = frozenset(),
     nul_bounds: tuple[int, ...] = (),
     include_headers: bool = True,
+    allow_wrapped_header_value: bool = False,
 ) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
   """Collects all O(n) redaction spans on ``text`` for single-pass splicing."""
   nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
@@ -3149,7 +3234,11 @@ def _collect_redaction_spans(
     earlier_intervals = _merge_intervals(spans)
     spans.extend(
         _collect_sensitive_header_spans(
-            text, earlier_intervals, all_bounds, nul_bounds
+            text,
+            earlier_intervals,
+            all_bounds,
+            nul_bounds,
+            allow_wrapped_value=allow_wrapped_header_value,
         )
     )
     spans.extend(
@@ -3283,22 +3372,34 @@ def _collect_redaction_spans(
 
 
 def _redact_text_core(
-    text: str, st: SanitizeStats, *, include_headers: bool = True
+    text: str,
+    st: SanitizeStats,
+    *,
+    include_headers: bool = True,
+    allow_wrapped_header_value: bool = False,
 ) -> str:
   """Single-pass linear-time redaction on text free of ANSI/inline controls."""
   spans, trunc, dropped = _collect_redaction_spans(
-      text, include_headers=include_headers
+      text,
+      include_headers=include_headers,
+      allow_wrapped_header_value=allow_wrapped_header_value,
   )
   return _apply_merged_spans(text, spans, st, trunc, dropped)
 
 
 def _collect_dual_view_spans(
-    text: str, st: SanitizeStats, *, include_headers: bool = True
+    text: str,
+    st: SanitizeStats,
+    *,
+    include_headers: bool = True,
+    allow_wrapped_header_value: bool = False,
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects redaction spans across collapsed/spaced views in original coordinates."""
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
     spans, trunc, dropped = _collect_redaction_spans(
-        text, include_headers=include_headers
+        text,
+        include_headers=include_headers,
+        allow_wrapped_header_value=allow_wrapped_header_value,
     )
     if trunc:
       st.truncated = True
@@ -3315,12 +3416,14 @@ def _collect_dual_view_spans(
       boundaries=boundaries,
       nul_bounds=c_nul_bounds,
       include_headers=include_headers,
+      allow_wrapped_header_value=allow_wrapped_header_value,
   )
   s_spans, s_trunc, s_drop = _collect_redaction_spans(
       spaced,
       priority_offset=10,
       nul_bounds=s_nul_bounds,
       include_headers=include_headers,
+      allow_wrapped_header_value=allow_wrapped_header_value,
   )
   if c_trunc or s_trunc:
     st.truncated = True
@@ -3467,20 +3570,34 @@ def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
   return _redact_text_impl(text, stats, include_headers=True)
 
 
-def _redact_diagnostic_pass(text: str, *, include_headers: bool) -> str:
+def _redact_diagnostic_pass(
+    text: str,
+    *,
+    include_headers: bool,
+    allow_wrapped_header_value: bool = False,
+) -> str:
   """Runs one diagnostic redaction pass merging dual-view + control-stripped spans."""
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
     return _redact_text_core(
-        text, SanitizeStats(), include_headers=include_headers
+        text,
+        SanitizeStats(),
+        include_headers=include_headers,
+        allow_wrapped_header_value=allow_wrapped_header_value,
     )
   st_diag = SanitizeStats()
   spans = _collect_dual_view_spans(
-      text, st_diag, include_headers=include_headers
+      text,
+      st_diag,
+      include_headers=include_headers,
+      allow_wrapped_header_value=allow_wrapped_header_value,
   )
   raw_stripped, raw_s2o = _strip_diagnostic_controls_with_map(text)
   if raw_stripped != text:
     raw_spans, _, _ = _collect_redaction_spans(
-        raw_stripped, priority_offset=5, include_headers=include_headers
+        raw_stripped,
+        priority_offset=5,
+        include_headers=include_headers,
+        allow_wrapped_header_value=allow_wrapped_header_value,
     )
     for rs, re_, repl, red_count, prio in raw_spans:
       if rs >= re_:
@@ -3563,7 +3680,9 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
   if "\x00" in cleaned:
     cleaned = _collapse_nul_interleaved(cleaned)
   had_line_break = bool(_LINE_BREAK_RE.search(cleaned))
-  cleaned = _redact_diagnostic_pass(cleaned, include_headers=True)
+  cleaned = _redact_diagnostic_pass(
+      cleaned, include_headers=True, allow_wrapped_header_value=True
+  )
   # Pass 2: Collapse line breaks to spaces (keeping ANSI/inline controls intact
   # for dual-view + control-stripped matching) and re-scan without
   # line-swallowing header redactors so credentials wrapped across a line break

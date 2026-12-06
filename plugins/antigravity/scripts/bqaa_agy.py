@@ -535,7 +535,10 @@ def _resolve_config(
             env_layer[attr] = flag
     cmd_env = active_env.get("BQAA_ACCESS_TOKEN_COMMAND", "").strip()
     if cmd_env:
-        env_layer["access_token_command"] = shlex.split(cmd_env)
+        try:
+            env_layer["access_token_command"] = shlex.split(cmd_env)
+        except ValueError:
+            env_layer["access_token_command"] = cmd_env
     if env_layer:
         _apply_layer(env_layer, "env")
 
@@ -901,10 +904,10 @@ def _split_command_parts(cmd: Any) -> tuple[list[str], bool]:
 
 
 def _command_parts(cmd: Any) -> list[str]:
-    """Returns an access_token_command as argv parts (list or shell-style string)."""
+    """Returns an access_token_command as argv parts, or [] if malformed."""
     parts, malformed = _split_command_parts(cmd)
-    if malformed and isinstance(cmd, str):
-        return cmd.split() if cmd.strip() else []
+    if malformed:
+        return []
     return parts
 
 
@@ -971,6 +974,7 @@ def _ends_with_unescaped_backslash(val: str) -> bool:
 
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+_LONG_FLAG_NAME_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]*$")
 _LONG_FLAG_TOKEN_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]*(?:=.*)?$")
 _SINGLE_DASH_OPTION_RE = re.compile(r"^-[A-Za-z][A-Za-z0-9_-]*(?:=.*)?$")
 _SENSITIVE_SHORT_FLAGS = frozenset({"-H"})
@@ -1138,12 +1142,12 @@ def _redacted_command(cmd: Any) -> list[str]:
                 continue
         if part.startswith("--"):
             flag_name, eq, val = part.partition("=")
-            if '"' in flag_name or "'" in flag_name:
+            if not _LONG_FLAG_NAME_RE.match(flag_name):
                 out.append("[REDACTED]")
                 if from_sequence and _has_unclosed_quote(part):
                     after_double_dash = True
                 continue
-            clean_flag = _sanitize_terminal_text(flag_name)
+            clean_flag = flag_name
             if eq:
                 if (
                     clean_flag in _SAFE_VALUE_FLAGS
@@ -1157,9 +1161,7 @@ def _redacted_command(cmd: Any) -> list[str]:
                     if from_sequence and _has_unclosed_quote(part):
                         after_double_dash = True
                 continue
-            clean_part = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
-            if clean_part:
-                out.append(clean_part)
+            out.append(clean_flag)
             if clean_flag in _SAFE_VALUE_FLAGS and not _is_sensitive_cli_flag(clean_flag):
                 allow_next_value = True
             elif _is_sensitive_cli_flag(clean_flag):
@@ -1568,7 +1570,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             _record("live_bigquery", live_ok, detail)
     else:
         has_token_env = bool(os.environ.get("BQAA_ACCESS_TOKEN", "").strip())
-        token_cmd = _command_parts(getattr(cfg, "access_token_command", None))
+        raw_token_cmd = getattr(cfg, "access_token_command", None)
+        token_cmd, token_cmd_malformed = _split_command_parts(raw_token_cmd)
+        if token_cmd_malformed:
+            token_cmd = []
         # shutil.which also accepts a path to an executable file.
         has_cmd = bool(token_cmd) and shutil.which(token_cmd[0]) is not None
         adc_path = _bq_rest._find_adc_path(os.environ)
@@ -1579,6 +1584,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         # only counts when its executable resolves.
         if has_token_env:
             cred_ok = True
+        elif token_cmd_malformed:
+            cred_ok = False
         elif token_cmd:
             cred_ok = has_cmd
         else:
@@ -1586,7 +1593,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         cred_detail = (
             f"env_token={has_token_env} cmd={has_cmd} adc={has_adc} gcloud={has_gcloud}"
         )
-        if token_cmd and not has_cmd:
+        if token_cmd_malformed:
+            cred_detail += " (access_token_command has invalid shell quoting)"
+        elif token_cmd and not has_cmd:
             cred_detail += " (access_token_command executable not found)"
         elif not has_token_env and not token_cmd and adc_note:
             cred_detail += f" ({adc_note})"
