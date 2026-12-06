@@ -196,9 +196,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
 
   def test_linear_time_scaling_on_adversarial_inputs(self) -> None:
     def run_timed(payload: str) -> float:
-      t0 = time.perf_counter()
+      # Warm up once, then take the minimum of 3 runs to filter runner jitter.
       sanitize.redact_text(payload)
-      return time.perf_counter() - t0
+      best = float("inf")
+      for _ in range(3):
+        t0 = time.perf_counter()
+        sanitize.redact_text(payload)
+        best = min(best, time.perf_counter() - t0)
+      return best
 
     # Adversarial payloads: repeated Bearer quotes, flag prefixes, .eyJ noise.
     adv_5k = ("x=' Bearer 'a" * 400) + ("--a-b-c-d " * 100) + (".eyJabc" * 100)
@@ -208,7 +213,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     t_20k = run_timed(adv_20k)
     self.assertLess(t_20k, 0.5, f"20KB adversarial input took {t_20k:.3f}s")
     self.assertLess(
-        t_20k / max(t_5k, 0.001),
+        t_20k / max(t_5k, 0.005),
         10.0,
         f"Non-linear scaling: t5k={t_5k:.4f}s t20k={t_20k:.4f}s",
     )
@@ -217,6 +222,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     # quote of an enclosing string), so header-heavy inputs must stay linear.
     header_payloads = {
         "quoted_cookie_headers": lambda n: '"Cookie: a=1; b=2" ' * n,
+        "quoted_escaped_cookie_headers": lambda n: '"' + ("\\nCookie:" * n) + '"',
         "one_long_cookie_list": lambda n: "Cookie: " + "a=1;" * (n * 4),
         "escaped_quotes": lambda n: '"Authorization: ' + '\\"x' * (n * 2) + '"',
         "names_without_colon": lambda n: "Cookie " * (n * 2),
@@ -234,7 +240,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         t_large = run_timed(build(8_000))
         self.assertLess(t_large, 0.5, f"{label}: large input took {t_large:.3f}s")
         self.assertLess(
-            t_large / max(t_small, 0.001),
+            t_large / max(t_small, 0.005),
             10.0,
             f"{label}: non-linear scaling small={t_small:.4f}s large={t_large:.4f}s",
         )
@@ -249,6 +255,82 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertLess(time.perf_counter() - t0, 0.5)
     self.assertTrue(stats.truncated)
     self.assertIsInstance(res, dict)
+
+  def test_header_closer_cache_prevents_per_match_rescan(self) -> None:
+    # Deterministic O(n) check: repeated escaped headers inside one quoted
+    # string (both '"' and nested '\"' with outer '"') must scan for the
+    # closing quote O(1) times per line, not once per header match (O(N*L)).
+    class _CountingStr(str):
+      def __init__(self, _val: str) -> None:
+        self.closer_finds = 0
+
+      def find(self, sub: str, start: int = 0, end: int | None = None) -> int:
+        if sub in ('"', "'", "`"):
+          self.closer_finds += 1
+        return super().find(sub, start, len(self) if end is None else end)
+
+    n_headers = 500
+    for label, raw in (
+        ("double_quoted", '"' + ("\\nCookie: a=1" * n_headers) + '"'),
+        ("escaped_double_quoted", '"{\\"h\\": \\"' + ("\\nCookie: a=1" * n_headers) + '\\"}"'),
+    ):
+      with self.subTest(case=label, path="fast_path"):
+        tracked = _CountingStr(raw)
+        stats = sanitize.SanitizeStats()
+        out = sanitize._redact_sensitive_headers(tracked, stats)
+        self.assertEqual(stats.redactions, n_headers)
+        self.assertNotIn("a=1", out)
+        # Cached closer lookup scans for the closing delimiter once (<= 2),
+        # never N times (500).
+        self.assertLessEqual(
+            tracked.closer_finds,
+            2,
+            f"{label}: expected O(1) closer finds, got {tracked.closer_finds}",
+        )
+      with self.subTest(case=label, path="span_collector"):
+        tracked_spans = _CountingStr(raw)
+        spans = sanitize._collect_sensitive_header_spans(tracked_spans)
+        self.assertEqual(len(spans), n_headers)
+        self.assertLessEqual(
+            tracked_spans.closer_finds,
+            2,
+            f"{label} (span collector): expected O(1) closer finds, "
+            f"got {tracked_spans.closer_finds}",
+        )
+      with self.subTest(case=label, path="redact_text_ansi"):
+        from unittest import mock  # noqa: PLC0415
+
+        orig_build_views = sanitize._build_views
+        captured: list[tuple[_CountingStr, _CountingStr]] = []
+
+        def _counting_views(
+            s: str,
+        ) -> tuple[str, str, list[int], list[int], frozenset[int]]:
+          c, sp, c2o, s2c, bounds = orig_build_views(s)
+          tc, tsp = _CountingStr(c), _CountingStr(sp)
+          captured.append((tc, tsp))
+          return tc, tsp, c2o, s2c, bounds
+
+        colored = f"\x1b[32m{raw}\x1b[0m"
+        with mock.patch.object(sanitize, "_build_views", side_effect=_counting_views):
+          stats_ansi = sanitize.SanitizeStats()
+          out_ansi = sanitize.redact_text(colored, stats=stats_ansi)
+        self.assertEqual(stats_ansi.redactions, n_headers)
+        self.assertNotIn("a=1", out_ansi)
+        self.assertEqual(len(captured), 1)
+        tc, tsp = captured[0]
+        self.assertLessEqual(
+            tc.closer_finds,
+            2,
+            f"{label} (redact_text ANSI collapsed): expected O(1) closer finds, "
+            f"got {tc.closer_finds}",
+        )
+        self.assertLessEqual(
+            tsp.closer_finds,
+            2,
+            f"{label} (redact_text ANSI spaced): expected O(1) closer finds, "
+            f"got {tsp.closer_finds}",
+        )
 
   def test_privacy_mode_metadata_only_strips_sensitive_content_and_paths(self) -> None:
     row = schema.make_row(
@@ -532,6 +614,51 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       self.assertGreaterEqual(ord(ch), 0x20)
       self.assertNotEqual(ord(ch), 0x7F)
 
+    # Newline-wrapped and printable Unicode-whitespace-separated credentials
+    # (e.g. U+00A0 NBSP copied from formatted docs) must be redacted.
+    tok = "my_secret_" + "token_123456"
+    val = "my_secret_" + "value_123456"
+    for label, raw, secret, expected in (
+        ("bearer_newline", f"Bearer\n{tok}", tok, "Bearer [REDACTED]"),
+        ("cli_flag_newline", f"--api-key\n{val}", val, "--api-key [REDACTED]"),
+        (
+            "auth_bearer_newline",
+            f"Authorization: Bearer\n{tok}",
+            tok,
+            "Authorization: Bearer [REDACTED]",
+        ),
+        ("cli_flag_nbsp", f"--api-key\u00a0{val}", val, "--api-key [REDACTED]"),
+        ("cli_flag_em_space", f"--api-key\u2003{val}", val, "--api-key [REDACTED]"),
+        ("cli_flag_thin_space", f"--api-key\u2009{val}", val, "--api-key [REDACTED]"),
+        ("cli_flag_line_sep", f"--api-key\u2028{val}", val, "--api-key [REDACTED]"),
+        ("cli_flag_para_sep", f"--api-key\u2029{val}", val, "--api-key [REDACTED]"),
+        ("cli_flag_narrow_nbsp", f"--api-key\u202f{val}", val, "--api-key [REDACTED]"),
+        ("cli_flag_ideographic", f"--api-key\u3000{val}", val, "--api-key [REDACTED]"),
+        ("bearer_nbsp", f"Bearer\u00a0{tok}", tok, "Bearer [REDACTED]"),
+        (
+            "auth_bearer_nbsp",
+            f"Authorization:\u00a0Bearer\u00a0{tok}",
+            tok,
+            "Authorization: Bearer [REDACTED]",
+        ),
+    ):
+      with self.subTest(case=label):
+        out = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+
+    # End-to-end errors.log path via state.append_error_log with NBSP flag.
+    import state as state_mod  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory() as tmp:
+      state_mod.append_error_log(
+          tmp, f"command failed: tool --api-key\u00a0{val} --verbose"
+      )
+      err_text = (Path(tmp) / "errors.log").read_text(encoding="utf-8")
+      self.assertNotIn(val, err_text)
+      self.assertIn("--api-key [REDACTED] --verbose", err_text)
+
   def test_cookie_header_redacts_every_pair_value(self) -> None:
     sess = "FAKE_SESS_" + "999999"
     sid = "FAKE_SID_" + "888888"
@@ -628,7 +755,37 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "folded_second_cookie",
             f"Set-Cookie: a={sid}; Path=/, b={other}; Path=/; HttpOnly",
             [sid, other],
-            ["Set-Cookie: a=[REDACTED]; Path=[REDACTED]; Path=/; HttpOnly"],
+            ["Set-Cookie: a=[REDACTED]; Path=/, b=[REDACTED]; Path=/; HttpOnly"],
+        ),
+        (
+            "folded_with_expires_date_commas",
+            (
+                f"Set-Cookie: a={sid}; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/, "
+                f"b={other}; Expires=Thu, 22 Oct 2026 07:28:00 GMT; Secure"
+            ),
+            [sid, other],
+            [
+                "Set-Cookie: a=[REDACTED]; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/, "
+                "b=[REDACTED]; Expires=Thu, 22 Oct 2026 07:28:00 GMT; Secure"
+            ],
+        ),
+        (
+            "folded_after_expires_without_semicolon",
+            (
+                f"Set-Cookie: a={sid}; Expires=Wed, 21 Oct 2026 07:28:00 GMT, "
+                f"b={other}; Path=/"
+            ),
+            [sid, other],
+            [
+                "Set-Cookie: a=[REDACTED]; Expires=Wed, 21 Oct 2026 07:28:00 GMT, "
+                "b=[REDACTED]; Path=/"
+            ],
+        ),
+        (
+            "folded_with_quoted_comma_in_value",
+            f'Set-Cookie: a="part1,{sid}"; Path=/, b={other}; Path=/',
+            ["part1", sid, other],
+            ["Set-Cookie: a=[REDACTED]; Path=/, b=[REDACTED]; Path=/"],
         ),
         (
             "unknown_attribute_value",
@@ -641,13 +798,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             (
                 f"Set-Cookie: SID={sid}; Path=/; Domain=example.com; "
                 "Expires=Wed, 21 Oct 2026 07:28:00 GMT; Max-Age=3600; Secure; "
-                "HttpOnly; SameSite=Lax; Partitioned"
+                "HttpOnly; SameSite=Lax; Priority=High; Version=1; Partitioned"
             ),
             [sid],
             [
                 "Set-Cookie: SID=[REDACTED]; Path=/; Domain=example.com; "
                 "Expires=Wed, 21 Oct 2026 07:28:00 GMT; Max-Age=3600; Secure; "
-                "HttpOnly; SameSite=Lax; Partitioned"
+                "HttpOnly; SameSite=Lax; Priority=High; Version=1; Partitioned"
             ],
         ),
     ]
@@ -658,6 +815,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn(value, out)
         for fragment in expected:
           self.assertIn(fragment, out)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
 
   def test_authorization_header_redacts_value_after_inner_redaction(self) -> None:
     signature = "fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024"
@@ -740,14 +900,510 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertNotIn("A1b2C3d4E5f6", red_gh)
     self.assertIn("[REDACTED:github-token]", red_gh)
 
-    # NUL-split tokens in redact_diagnostic must strip controls FIRST and then
-    # redact so the secret cannot reassemble after redaction.
+    # NUL-split tokens in both redact_text and redact_diagnostic must strip
+    # controls FIRST without inserting spaces so secrets cannot evade redaction.
     nul_split = "err: " + "ya29" + "\x00" + ".nul_split_secret_1234567890"
-    diag = sanitize.redact_diagnostic(nul_split, max_chars=500)
-    self.assertNotIn("\x00", diag)
-    self.assertNotIn("nul_split_secret", diag)
-    self.assertNotIn("ya29" + ".", diag)
-    self.assertIn("[REDACTED:google-oauth-token]", diag)
+    for fn_name, fn in (
+        ("redact_text", sanitize.redact_text),
+        ("redact_diagnostic", lambda s: sanitize.redact_diagnostic(s, max_chars=500)),
+    ):
+      with self.subTest(fn=fn_name, case="nul_split_oauth"):
+        out = fn(nul_split)
+        self.assertNotIn("\x00", out)
+        self.assertNotIn("nul_split_secret", out)
+        self.assertNotIn("ya29" + ".", out)
+        self.assertIn("[REDACTED:google-oauth-token]", out)
+
+    # Mid-token ANSI escape sequences and NUL/control characters inside Bearer,
+    # OAuth, and GitHub tokens must be stripped cleanly without splitting them.
+    bearer_ansi = "Bearer eyJ" + "\x1b[31mABC123\x1b[0m" + "DEF456"
+    bearer_nul = "Bearer eyJ" + "\x00ABC123\x01" + "DEF456"
+    oauth_ansi = "ya29" + ".\x1b[31ma0AfH6SMA_mid\x1b[0m_ansi_secret_99"
+    oauth_dot_nul = "ya29" + ".\x00" + "SECRET_1234567890_NUL_SPLIT"
+    gh_mid_ansi = (
+        "ghp" + "_12345678" + "\x1b[31m90abcdef1234567890abcdef1234\x1b[0m"
+    )
+    for fn_name, fn in (
+        ("redact_text", sanitize.redact_text),
+        ("redact_diagnostic", lambda s: sanitize.redact_diagnostic(s, max_chars=500)),
+    ):
+      with self.subTest(fn=fn_name, case="bearer_mid_ansi"):
+        out = fn(bearer_ansi)
+        self.assertEqual(out, "Bearer [REDACTED]")
+        self.assertNotIn("ABC123", out)
+        self.assertNotIn("DEF456", out)
+      with self.subTest(fn=fn_name, case="bearer_mid_nul"):
+        out = fn(bearer_nul)
+        self.assertEqual(out, "Bearer [REDACTED]")
+        self.assertNotIn("ABC123", out)
+        self.assertNotIn("DEF456", out)
+      with self.subTest(fn=fn_name, case="oauth_mid_ansi"):
+        out = fn(oauth_ansi)
+        self.assertEqual(out, "[REDACTED:google-oauth-token]")
+        self.assertNotIn("a0AfH6SMA_mid", out)
+        self.assertNotIn("ansi_secret_99", out)
+      with self.subTest(fn=fn_name, case="oauth_dot_nul"):
+        out = fn(oauth_dot_nul)
+        self.assertEqual(out, "[REDACTED:google-oauth-token]")
+        self.assertNotIn("SECRET_1234567890", out)
+      with self.subTest(fn=fn_name, case="gh_mid_ansi"):
+        out = fn(gh_mid_ansi)
+        self.assertNotIn("90abcdef", out)
+        self.assertNotIn("ghp" + "_", out)
+        if fn_name == "redact_diagnostic":
+          self.assertEqual(out, "[REDACTED:github-token]")
+        else:
+          self.assertEqual(out, "[REDACTED:github-token]\x1b[0m")
+
+  def test_ansi_and_control_delimited_intact_secrets_not_fused_with_adjacent_words(
+      self,
+  ) -> None:
+    aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+    oauth_tok = "ya29" + ".a0AfH6SMA_secret_1234567890"
+    api_val = "my_super_secret_" + "api_key_value_123"
+    bearer_val = "eyJ" + "abcdef123456"
+    jwt_part = "eyJ" + "hbGciOiJIUzI1NiJ9.secret_payload"
+    nul_oauth = "ya29" + ".\x00" + "NUL_SPLIT_1234567890"
+
+    repros = [
+        (
+            "nul_delimited_aws_key",
+            f"prefix\x00{aws_key}\x00suffix",
+            [aws_key],
+            ["prefix\x00[REDACTED:aws-access-key-id]\x00suffix"],
+            ["prefix", "suffix", "[REDACTED:aws-access-key-id]"],
+        ),
+        (
+            "ansi_delimited_header",
+            f"foo\x1b[32mX-Api-Key: {api_val}\x1b[0m",
+            [api_val],
+            ["X-Api-Key: [REDACTED]"],
+            ["foo X-Api-Key: [REDACTED]"],
+        ),
+        (
+            "ansi_delimited_oauth",
+            f"token\x1b[32m{oauth_tok}\x1b[0m",
+            ["a0AfH6SMA_secret"],
+            ["[REDACTED:google-oauth-token]"],
+            ["token [REDACTED:google-oauth-token]"],
+        ),
+        (
+            "ansi_reset_followed_by_word",
+            f"\x1b[33m{aws_key}\x1b[0mused",
+            [aws_key],
+            ["\x1b[33m[REDACTED:aws-access-key-id]\x1b[0mused"],
+            ["[REDACTED:aws-access-key-id] used"],
+        ),
+        (
+            "ansi_between_bearer_and_token",
+            f"Bearer\x1b[32m{bearer_val}\x1b[0m",
+            [bearer_val],
+            ["Bearer\x1b[32m[REDACTED]\x1b[0m"],
+            ["Bearer [REDACTED]"],
+        ),
+        (
+            "csi_erase_line_before_bearer",
+            f"progress\x1b[2KBearer {jwt_part}",
+            ["secret_payload", jwt_part],
+            ["progress\x1b[2KBearer [REDACTED]"],
+            ["progress Bearer [REDACTED]"],
+        ),
+        (
+            "combined_delimited_and_mid_token_splits",
+            (
+                f"ERR\x1b[31m{aws_key}\x1b[0mDONE and "
+                + "Bearer eyJ\x1b[31mABC123\x1b[0mDEF456 and "
+                + nul_oauth
+            ),
+            [aws_key, "ABC123", "DEF456", "NUL_SPLIT_1234567890"],
+            [
+                "[REDACTED:aws-access-key-id]",
+                "Bearer [REDACTED]",
+                "[REDACTED:google-oauth-token]",
+            ],
+            [
+                "[REDACTED:aws-access-key-id]",
+                "Bearer [REDACTED]",
+                "[REDACTED:google-oauth-token]",
+            ],
+        ),
+    ]
+    for fn_name, fn in (
+        ("redact_text", sanitize.redact_text),
+        ("redact_diagnostic", lambda s: sanitize.redact_diagnostic(s, max_chars=500)),
+    ):
+      for label, raw, forbidden, expected_text, expected_diag in repros:
+        with self.subTest(fn=fn_name, case=label):
+          out = fn(raw)
+          if fn_name == "redact_diagnostic":
+            self.assertNotIn("\x1b", out)
+            self.assertNotIn("\x00", out)
+            expected_fragments = expected_diag
+          else:
+            expected_fragments = expected_text
+          for secret in forbidden:
+            self.assertNotIn(secret, out)
+          for fragment in expected_fragments:
+            self.assertIn(fragment, out)
+          # Idempotency check on redacted output.
+          again = sanitize.SanitizeStats()
+          self.assertEqual(sanitize.redact_text(out, stats=again), out)
+          self.assertEqual(again.redactions, 0)
+
+  def test_nul_separated_file_lists_remain_distinct_and_preserve_separators(
+      self,
+  ) -> None:
+    # Unredacted NUL-delimited output (e.g. git ls-files -z, find -print0)
+    # must keep its NUL separators so distinct lists never collapse together.
+    list_a = "a\x00bc\x00"
+    list_b = "ab\x00c\x00"
+    stats_a = sanitize.SanitizeStats()
+    stats_b = sanitize.SanitizeStats()
+    out_a = sanitize.redact_text(list_a, stats=stats_a)
+    out_b = sanitize.redact_text(list_b, stats=stats_b)
+    self.assertEqual(out_a, list_a)
+    self.assertEqual(out_b, list_b)
+    self.assertNotEqual(out_a, out_b)
+    self.assertEqual(stats_a.redactions, 0)
+    self.assertEqual(stats_b.redactions, 0)
+
+    # When a secret sits inside a NUL-separated stream, mask only the secret
+    # span while keeping surrounding NUL separators intact.
+    aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+    stream = f"src/a.py\x00{aws_key}\x00src/b.py\x00"
+    out_stream = sanitize.redact_text(stream)
+    self.assertEqual(out_stream, "src/a.py\x00[REDACTED:aws-access-key-id]\x00src/b.py\x00")
+    again = sanitize.SanitizeStats()
+    self.assertEqual(sanitize.redact_text(out_stream, stats=again), out_stream)
+    self.assertEqual(again.redactions, 0)
+
+    # A NUL inside a split secret is still completely scrubbed without
+    # swallowing the following NUL-separated argument ("file2").
+    split_sec = "file1\x00" + "ya29" + "\x00.nul_split_secret_1234567890\x00file2"
+    out_split = sanitize.redact_text(split_sec)
+    self.assertNotIn("nul_split_secret", out_split)
+    self.assertNotIn("ya29", out_split)
+    self.assertEqual(
+        out_split, "file1\x00[REDACTED:google-oauth-token]\x00file2"
+    )
+    again_split = sanitize.SanitizeStats()
+    self.assertEqual(
+        sanitize.redact_text(out_split, stats=again_split), out_split
+    )
+    self.assertEqual(again_split.redactions, 0)
+
+  def test_dual_view_cookie_and_set_cookie_preserve_inner_secret_redactions(
+      self,
+  ) -> None:
+    jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+        + ".eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNlY3JldCJ9"
+        + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    oauth = "ya29" + ".a0AfH6SMA_super_secret_oauth_token_12345"
+    aiza = "AIza" + "SyD12345678901234567890123456789012"
+    akia = "AKIA" + "IOSFODNN7EXAMPLE"
+    ghp = "ghp" + "_" + "A1b2C3d4E5f6" * 3
+
+    probes = [
+        (
+            "set_cookie_path_jwt",
+            f"HTTP/1.1 200 OK\nSet-Cookie: seen=1; Path=/share/{jwt}",
+            ["SflKxwRJSMeKKF2QT4", "seen=1"],
+            "Set-Cookie: seen=[REDACTED]; Path=/share/[REDACTED:jwt]",
+        ),
+        (
+            "set_cookie_path_oauth",
+            f"HTTP/1.1 200 OK\nSet-Cookie: sid=123; Path=/oauth/{oauth}; HttpOnly",
+            ["a0AfH6SMA", "sid=123"],
+            "Set-Cookie: sid=[REDACTED]; Path=/oauth/[REDACTED:google-oauth-token]; HttpOnly",
+        ),
+        (
+            "set_cookie_path_temp_tail",
+            "Set-Cookie: sid=123; Path=/a/temp:supersecret99; HttpOnly",
+            ["supersecret99", "sid=123"],
+            "Set-Cookie: sid=[REDACTED]; Path=/a/[REDACTED]; HttpOnly",
+        ),
+        (
+            "cookie_name_google_api_key",
+            f"Cookie: {aiza}=1",
+            ["SyD12345"],
+            "Cookie: [REDACTED]",
+        ),
+        (
+            "cookie_name_aws_key",
+            f"Cookie: {akia}=1; other=secret",
+            [akia, "secret"],
+            "Cookie: [REDACTED]; other=[REDACTED]",
+        ),
+        (
+            "cookie_name_github_token",
+            f"Cookie: {ghp}=1",
+            ["A1b2C3d4E5f6"],
+            "Cookie: [REDACTED]",
+        ),
+        (
+            "cookie_name_jwt",
+            f"Cookie: {jwt}=1",
+            ["SflKxwRJSMeKKF2QT4"],
+            "Cookie: [REDACTED]",
+        ),
+        (
+            "set_cookie_domain_partial_aws_key",
+            f"Set-Cookie: sid=123; Domain=foo.{akia}.com; HttpOnly",
+            [akia, "sid=123"],
+            "Set-Cookie: sid=[REDACTED]; Domain=[REDACTED]; HttpOnly",
+        ),
+        (
+            "set_cookie_domain_full_jwt",
+            f"Set-Cookie: sid=123; Domain={jwt}; HttpOnly",
+            ["SflKxwRJSMeKKF2QT4", "sid=123"],
+            "Set-Cookie: sid=[REDACTED]; Domain=[REDACTED:jwt]; HttpOnly",
+        ),
+        (
+            "folded_set_cookie_with_inner_jwt",
+            (
+                "Set-Cookie: a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/, "
+                f"b=2; Path=/share/{jwt}; Secure"
+            ),
+            ["SflKxwRJSMeKKF2QT4", "a=1", "b=2"],
+            (
+                "Set-Cookie: a=[REDACTED]; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/, "
+                "b=[REDACTED]; Path=/share/[REDACTED:jwt]; Secure"
+            ),
+        ),
+    ]
+    for label, plain_raw, forbidden, expected_fragment in probes:
+      with self.subTest(probe=label):
+        plain_out = sanitize.redact_text(plain_raw)
+        colored_raw = f"\x1b[32m{plain_raw}\x1b[0m"
+        colored_out = sanitize.redact_text(colored_raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, plain_out)
+          self.assertNotIn(secret, colored_out)
+        self.assertIn(expected_fragment, plain_out)
+        # Dual-view ANSI path must match the plain fast path verbatim.
+        self.assertEqual(colored_out, f"\x1b[32m{plain_out}\x1b[0m")
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(colored_out, stats=again), colored_out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_ecma48_csi_params_and_combined_prefix_mid_token_splits(self) -> None:
+    aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+    aiza = "AIza" + "SyD12345678901234567890123456789012"
+    ghp = "ghp" + "_" + "A1b2C3d4E5f6" * 3
+    jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+        + ".eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNlY3JldCJ9"
+        + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    probes = [
+        (
+            "truecolor_sgr_colon_aws",
+            f"\x1b[38:2:255:0:0m{aws_key}\x1b[0m",
+            [aws_key],
+            "[REDACTED:aws-access-key-id]",
+        ),
+        (
+            "truecolor_sgr_colon_mid_oauth",
+            "ya29" + ".\x1b[38:2:255:0:0mSECRET_1234567890_LEAK\x1b[0m",
+            ["SECRET_1234567890_LEAK", "ya29" + "."],
+            "[REDACTED:google-oauth-token]",
+        ),
+        (
+            "curly_underline_sgr_colon_aiza",
+            f"\x1b[4:3m{aiza}\x1b[0m",
+            ["SyD12345"],
+            "[REDACTED:google-api-key]",
+        ),
+        (
+            "private_csi_gt_ghp",
+            f"\x1b[>4;2m{ghp}\x1b[0m",
+            ["A1b2C3d4E5f6"],
+            "[REDACTED:github-token]",
+        ),
+        (
+            "csi_erase_plus_mid_sgr_bearer",
+            "progress\x1b[2KBearer eyJ\x1b[31mABC123\x1b[0mDEF456",
+            ["ABC123", "DEF456", "eyJ"],
+            "Bearer [REDACTED]",
+        ),
+        (
+            "prefix_sgr_plus_mid_sgr_aws",
+            "prefix\x1b[32mAKIA\x1b[31mIOSFODNN7EXAMPLE\x1b[0m",
+            ["AKIA", "IOSFODNN7EXAMPLE"],
+            "[REDACTED:aws-access-key-id]",
+        ),
+        (
+            "prefix_sgr_plus_mid_sgr_aws_suffix",
+            "prefix\x1b[32mAKIA\x1b[31mIOSFODNN7EXAMPLE\x1b[0msuffix",
+            ["AKIA", "IOSFODNN7EXAMPLE"],
+            "[REDACTED:aws-access-key-id]",
+        ),
+        (
+            "prefix_nul_plus_mid_nul_aws_suffix",
+            "prefix\x00AKIA\x00IOSFODNN7EXAMPLE\x00suffix",
+            ["AKIA", "IOSFODNN7EXAMPLE"],
+            "[REDACTED:aws-access-key-id]",
+        ),
+        (
+            "prefix_sgr_plus_sgr_sep_plus_mid_sgr_bearer",
+            "prefix\x1b[32mBearer\x1b[33meyJ\x1b[31mABC123\x1b[0mDEF456",
+            ["ABC123", "DEF456", "eyJ"],
+            "[REDACTED]",
+        ),
+        (
+            "cli_flag_sgr_sep_and_mid_split",
+            "cmd --api-key\x1b[31msec\x1b[0mret123",
+            ["sec", "ret123"],
+            "[REDACTED]",
+        ),
+        (
+            "prefix_sgr_plus_mid_sgr_jwt",
+            f"prefix\x1b[32meyJ\x1b[31m{jwt[3:]}\x1b[0m",
+            ["SflKxwRJSMeKKF2QT4", "eyJ"],
+            "[REDACTED:jwt]",
+        ),
+        (
+            "prefix_sgr_header_and_mid_sgr_val",
+            "foo\x1b[32mX-Api-Key: sec\x1b[31mret123\x1b[0m",
+            ["sec", "ret123"],
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "prefix_sgr_temp_tail_and_mid_split",
+            "prefix\x1b[32mtemp:sec\x1b[31mret99\x1b[0m",
+            ["sec", "ret99"],
+            "[REDACTED]",
+        ),
+        (
+            "prefix_sgr_url_userinfo_and_mid_split",
+            "prefix\x1b[32mhttps://alice:s3c\x1b[31mr3t@example.com\x1b[0m",
+            ["alice", "s3c", "r3t"],
+            "https://[REDACTED]@example.com",
+        ),
+        (
+            "prefix_sgr_env_assign_and_mid_split",
+            "prefix\x1b[32mAPI_KEY=sec\x1b[31mret123\x1b[0m",
+            ["sec", "ret123"],
+            "API_KEY=[REDACTED]",
+        ),
+    ]
+    for label, raw, forbidden, expected_marker in probes:
+      with self.subTest(probe=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertIn(expected_marker, out)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+        diag = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertNotIn("\x1b", diag)
+        self.assertNotIn("\x00", diag)
+        for secret in forbidden:
+          self.assertNotIn(secret, diag)
+        self.assertIn(expected_marker, diag)
+
+  def test_dual_view_ansi_control_path_scales_linearly(self) -> None:
+    aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+
+    def run_timed(payload: str) -> tuple[float, str]:
+      out = sanitize.redact_text(payload)
+      best = float("inf")
+      for _ in range(3):
+        t0 = time.perf_counter()
+        out = sanitize.redact_text(payload)
+        best = min(best, time.perf_counter() - t0)
+      return best, out
+
+    payloads = {
+        "mixed_ansi_tokens": (
+            lambda n: f"ERR\x1b[31m{aws_key}\x1b[0mDONE " * n
+            + "Bearer eyJ\x1b[31mABC123\x1b[0mDEF456 " * n,
+            250,
+            1_000,
+            [aws_key, "ABC123"],
+        ),
+        "colored_quoted_escaped_headers": (
+            lambda n: "\x1b[32m\"" + ("\\nCookie: a=1" * n) + "\"\x1b[0m",
+            1_500,
+            6_000,
+            ["a=1"],
+        ),
+        "colored_escaped_dquote_headers": (
+            lambda n: "\x1b[32m\"{\\\"h\\\": \\\""
+            + ("\\nCookie: a=1" * n)
+            + "\\\"}\"\x1b[0m",
+            1_500,
+            6_000,
+            ["a=1"],
+        ),
+        "cli_pwd_nul": (
+            lambda n: "--pwd\x00" * n,
+            4_000,
+            16_000,
+            [],
+        ),
+        "cli_token_ansi": (
+            lambda n: "--token\x1b[0m" * n,
+            4_000,
+            16_000,
+            [],
+        ),
+        "cli_api_key_ansi_values": (
+            lambda n: ("--api-key\x1b[31m" + ("x" * 20)) * n,
+            1_000,
+            4_000,
+            ["x" * 20],
+        ),
+        "ghp_tokens_20k": (
+            lambda n: ("ghp_" + ("A" * 36) + " ") * n,
+            5_000,
+            20_000,
+            ["AAAA" * 4],
+        ),
+        "aiza_truncated_prefix_20k": (
+            lambda n: ("AIza1234\x1b[0m" * n) + ("B" * 35),
+            5_000,
+            20_000,
+            ["BBBB" * 4],
+        ),
+        "cli_quoted_values": (
+            lambda n: ('--api-key "' + ("x" * 20) + '" ') * n,
+            1_000,
+            4_000,
+            ["x" * 20],
+        ),
+        "env_quoted_values": (
+            lambda n: ('token="' + ("x" * 20) + '" ') * n,
+            1_000,
+            4_000,
+            ["x" * 20],
+        ),
+        "cli_nul_quote_prefix": (
+            lambda n: '--api-key\x00"a ' * n,
+            1_000,
+            4_000,
+            [],
+        ),
+    }
+    for label, (builder, n_small, n_large, forbidden) in payloads.items():
+      with self.subTest(payload=label):
+        t_small, out_small = run_timed(builder(n_small))
+        t_large, out_large = run_timed(builder(n_large))
+        for secret in forbidden:
+          self.assertNotIn(secret, out_small)
+          self.assertNotIn(secret, out_large)
+        self.assertLess(
+            t_large, 2.0, f"{label}: dual-view ANSI payload took {t_large:.3f}s"
+        )
+        self.assertLess(
+            t_large / max(t_small, 0.005),
+            10.0,
+            f"{label}: non-linear ANSI scaling small={t_small:.4f}s large={t_large:.4f}s",
+        )
 
   def test_nameless_and_padded_cookie_headers_redacted(self) -> None:
     b64_tok = "WlFTRUtSRVRB" + "QUExMTE"
@@ -955,10 +1611,100 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "X-Auth-Token: [REDACTED]",
         ),
         (
+            "raw_literal_crlf_does_not_leak_tail",
+            f"X-Auth-Token: abc\\r\\n{tail_sec}",
+            [tail_sec],
+            "X-Auth-Token: [REDACTED]",
+        ),
+        (
+            "raw_literal_double_lf_does_not_leak_tail",
+            f"X-Auth-Token: abc\\n\\n{tail_sec}",
+            [tail_sec],
+            "X-Auth-Token: [REDACTED]",
+        ),
+        (
+            "raw_literal_double_crlf_does_not_leak_tail",
+            f"X-Auth-Token: abc\\r\\n\\r\\n{tail_sec}",
+            [tail_sec],
+            "X-Auth-Token: [REDACTED]",
+        ),
+        (
+            "non_closing_quote_after_escaped_crlf_does_not_leak_tail",
+            f'"X-Auth-Token: secret1\\r\\n"{tail_sec}"',
+            ["secret1", tail_sec],
+            '"X-Auth-Token: [REDACTED]"',
+        ),
+        (
+            "escaped_non_closing_quote_after_crlf_does_not_leak_tail",
+            f'{{"raw": "{{\\"h\\": \\"X-Auth-Token: secret1\\r\\n\\"{tail_sec}\\", \\"ok\\": true}}"}}',
+            ["secret1", tail_sec],
+            '{"raw": "{\\"h\\": \\"X-Auth-Token: [REDACTED]\\", \\"ok\\": true}"}',
+        ),
+        (
+            "http_post_bytes_dump_preserves_json_body",
+            f"b'POST /api HTTP/1.1\\r\\nHost: example.com\\r\\nX-Api-Key: {tail_sec}\\r\\n\\r\\n{{\"count\":1}}'",
+            [tail_sec],
+            "b'POST /api HTTP/1.1\\r\\nHost: example.com\\r\\nX-Api-Key: [REDACTED]\\r\\n\\r\\n{\"count\":1}'",
+        ),
+        (
+            "http_post_bytes_dump_obs_fold_then_preserves_body",
+            f"b'POST /api HTTP/1.1\\r\\nX-Api-Key: sec1\\r\\n {tail_sec}\\r\\n\\r\\n{{\"count\":1}}'",
+            ["sec1", tail_sec],
+            "b'POST /api HTTP/1.1\\r\\nX-Api-Key: [REDACTED]\\r\\n\\r\\n{\"count\":1}'",
+        ),
+        (
+            "http_response_bytes_dump_preserves_json_body",
+            f"b'HTTP/1.1 200 OK\\r\\nSet-Cookie: sid={tail_sec}; HttpOnly\\r\\n\\r\\n{{\"ok\":true}}'",
+            [tail_sec],
+            "b'HTTP/1.1 200 OK\\r\\nSet-Cookie: sid=[REDACTED]; HttpOnly\\r\\n\\r\\n{\"ok\":true}'",
+        ),
+        (
+            "http_post_lf_dump_preserves_json_body",
+            f"b'POST /api HTTP/1.1\\nHost: example.com\\nX-Api-Key: {tail_sec}\\n\\n{{\"count\":1}}'",
+            [tail_sec],
+            "b'POST /api HTTP/1.1\\nHost: example.com\\nX-Api-Key: [REDACTED]\\n\\n{\"count\":1}'",
+        ),
+        (
+            "http_post_two_sensitive_headers_preserves_body",
+            f"b'POST /api HTTP/1.1\\r\\nCookie: a=1; b={sec_j5}\\r\\nX-Api-Key: {tail_sec}\\r\\n\\r\\n{{\"count\":1}}'",
+            [sec_j5, tail_sec],
+            "b'POST /api HTTP/1.1\\r\\nCookie: a=[REDACTED]; b=[REDACTED]\\r\\nX-Api-Key: [REDACTED]\\r\\n\\r\\n{\"count\":1}'",
+        ),
+        (
+            "http_post_json_encoded_dump_preserves_body",
+            f'{{"dump": "POST /api HTTP/1.1\\r\\nHost: example.com\\r\\nX-Api-Key: {tail_sec}\\r\\n\\r\\n{{\\"count\\":1}}"}}',
+            [tail_sec],
+            '{"dump": "POST /api HTTP/1.1\\r\\nHost: example.com\\r\\nX-Api-Key: [REDACTED]\\r\\n\\r\\n{\\"count\\":1}"}',
+        ),
+        (
+            "http_dump_quote_close_resets_before_bare_header",
+            f"b'POST /1 HTTP/1.1\\r\\nX-Api-Key: {sec_j5}' X-Auth-Token: abc\\r\\n\\r\\n{tail_sec}",
+            [sec_j5, tail_sec],
+            "b'POST /1 HTTP/1.1\\r\\nX-Api-Key: [REDACTED]' X-Auth-Token: [REDACTED]",
+        ),
+        (
+            "raw_literal_obs_fold_space_does_not_leak_tail",
+            f"X-Auth-Token: abc\\r\\n {tail_sec}",
+            [tail_sec],
+            "X-Auth-Token: [REDACTED]",
+        ),
+        (
+            "raw_literal_obs_fold_tab_does_not_leak_tail",
+            f"X-Auth-Token: abc\\r\\n\\tHost: {tail_sec}",
+            [tail_sec],
+            "X-Auth-Token: [REDACTED]",
+        ),
+        (
             "crlf_before_next_header_stops_cleanly",
             f"GET / HTTP/1.1\\r\\nCookie: a=1; b={sec_j5}\\r\\nHost: example.com",
             [sec_j5],
             "GET / HTTP/1.1\\r\\nCookie: a=[REDACTED]; b=[REDACTED]\\r\\nHost: example.com",
+        ),
+        (
+            "crlf_before_closer_stops_cleanly",
+            f'{{"h": "X-Auth-Token: {tail_sec}\\r\\n", "ok": true}}',
+            [tail_sec],
+            '{"h": "X-Auth-Token: [REDACTED]\\r\\n", "ok": true}',
         ),
         (
             "lf_before_next_header_stops_cleanly",
@@ -988,6 +1734,638 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         again = sanitize.SanitizeStats()
         self.assertEqual(sanitize.redact_text(out, stats=again), out)
         self.assertEqual(again.redactions, 0)
+        # Dual-view ANSI path must match the plain fast path verbatim.
+        colored_out = sanitize.redact_text(f"\x1b[32m{raw}\x1b[0m")
+        self.assertEqual(colored_out, f"\x1b[32m{expected}\x1b[0m")
+
+  def test_boundary_shadowing_quotes_and_multi_redacted_cookie_attributes(
+      self,
+  ) -> None:
+    aiza = "AIza" + "B" * 35
+    akia = "AKIA" + "0" * 16
+    probes = [
+        (
+            "aiza_truncated_prefix_does_not_shadow_interior_token",
+            f"AIza1234\x1b[0mAIza\x1b[31m{'B' * 35}",
+            ["BBBB"],
+            "[REDACTED]",
+        ),
+        (
+            "akia_truncated_prefix_does_not_shadow_interior_token",
+            f"AKIA1234\x1b[0mAKIA\x1b[31m{'0' * 16}",
+            ["0000"],
+            "AKIA1234\x1b[0m[REDACTED:aws-access-key-id]",
+        ),
+        (
+            "single_quote_opener_at_ansi_boundary_closes_before_trailing_safe",
+            "prefix\x1b[32m'X-Api-Key: secret123' trailing_safe",
+            ["secret123"],
+            "prefix\x1b[32m'X-Api-Key: [REDACTED]' trailing_safe",
+        ),
+        (
+            "consecutive_redacted_markers_in_set_cookie_domain_idempotent",
+            f"Set-Cookie: a=1; Domain={aiza}{aiza}",
+            ["BBBB"],
+            "Set-Cookie: a=[REDACTED]; Domain=[REDACTED:google-api-key][REDACTED:google-api-key]",
+        ),
+    ]
+    for label, raw, forbidden, expected in probes:
+      with self.subTest(probe=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        self.assertEqual(sanitize.redact_text(out), out)
+
+  def test_nested_json_trailing_backslash_headers_and_escaped_leads(
+      self,
+  ) -> None:
+    ghp = "ghp_" + "A" * 36
+    aiza = "AIza" + "B" * 35
+    probes = [
+        (
+            "json_l1_trailing_backslash_preserves_closing_quote",
+            '{"raw": "{\\"h\\": \\"X-Api-Key: sec1\\\\\\\\\\", \\"ok\\": 1}"}',
+            ["sec1"],
+            '{"raw": "{\\"h\\": \\"X-Api-Key: [REDACTED]\\", \\"ok\\": 1}"}',
+        ),
+        (
+            "json_l2_trailing_backslash_preserves_outer_json",
+            '"{\\"raw\\": \\"{\\\\\\"h\\\\\\": \\\\\\"X-Api-Key: sec2\\\\\\\\\\\\\\\\\\\\\\", \\\\\\"ok\\\\\\": 1}\\"}"',
+            ["sec2"],
+            '"{\\"raw\\": \\"{\\\\\\"h\\\\\\": \\\\\\"X-Api-Key: [REDACTED]\\\\\\", \\\\\\"ok\\\\\\": 1}\\"}"',
+        ),
+        (
+            "json_l3_nested_header_preserves_outer_json",
+            '"{\\"a\\": \\"{\\\\\\"b\\\\\\": \\\\\\"{\\\\\\\\\\\\\\"h\\\\\\\\\\\\\\": \\\\\\\\\\\\\\"X-Api-Key: sec3\\\\\\\\\\\\\\", \\\\\\\\\\\\\\"ok\\\\\\\\\\\\\\": 1}\\\\\\"}\\"}"',
+            ["sec3"],
+            '"{\\"a\\": \\"{\\\\\\"b\\\\\\": \\\\\\"{\\\\\\\\\\\\\\"h\\\\\\\\\\\\\\": \\\\\\\\\\\\\\"X-Api-Key: [REDACTED]\\\\\\\\\\\\\\", \\\\\\\\\\\\\\"ok\\\\\\\\\\\\\\": 1}\\\\\\"}\\"}"',
+        ),
+        (
+            "escaped_tab_preserves_safe_prompt_tokens",
+            r'{"x": "\tprompt_tokens=100"}',
+            [],
+            r'{"x": "\tprompt_tokens=100"}',
+        ),
+        (
+            "escaped_tab_and_newline_redact_glued_headers_and_env",
+            r'{"a": "foo\tX-Api-Key: hdr_sec", "b": "bar\ntoken=env_sec"}',
+            ["hdr_sec", "env_sec"],
+            r'{"a": "foo\tX-Api-Key: [REDACTED]", "b": "bar\ntoken=[REDACTED]"}',
+        ),
+        (
+            "safe_telemetry_propagates_glued_secrets_and_headers",
+            f"prompt_tokens=100{ghp} prompt_tokens=100Bearer secret999 "
+            "prompt_tokens=100temp:tsec99 prompt_tokens=100Token=esec99 "
+            "--max-tokens 4096Bearer csec99\n"
+            "prompt_tokens=100X-Api-Key: hsec99",
+            [ghp, "secret999", "tsec99", "hsec99", "esec99", "csec99"],
+            "prompt_tokens=100[REDACTED:github-token] prompt_tokens=100Bearer [REDACTED] "
+            "prompt_tokens=100[REDACTED] prompt_tokens=100Token=[REDACTED] "
+            "--max-tokens 4096Bearer [REDACTED]\n"
+            "prompt_tokens=100X-Api-Key: [REDACTED]",
+        ),
+        (
+            "temp_tail_before_bearer_skips_trailing_bracket_corruption",
+            f"temp:abc.{aiza}Bearer secret999",
+            [aiza, "secret999", "]]"],
+            "[REDACTED]Bearer [REDACTED]",
+        ),
+        (
+            "double_backslash_before_token_key_redacted",
+            r'{"p": "foo\\token=supersecret123"}',
+            ["supersecret123"],
+            r'{"p": "foo\\token=[REDACTED]"}',
+        ),
+        (
+            "double_backslash_rnt_suffix_in_env_value_redacted",
+            r'{"a": "api_key=mysecret\\tail123", "b": "api_key=mysecret\\next123", "c": "api_key=mysecret\\rest123"}',
+            ["mysecret", "tail123", "next123", "rest123"],
+            r'{"a": "api_key=[REDACTED]", "b": "api_key=[REDACTED]", "c": "api_key=[REDACTED]"}',
+        ),
+        (
+            "triple_backslash_newline_before_header_redacted",
+            r'{"p": "foo\\\nX-Api-Key: supersecret123"}',
+            ["supersecret123"],
+            r'{"p": "foo\\\nX-Api-Key: [REDACTED]"}',
+        ),
+        (
+            "windows_paths_before_token_key_redacted",
+            r"C:\users\alice\token=secret999 C:\token=secret888",
+            ["secret999", "secret888"],
+            r"C:\users\alice\token=[REDACTED] C:\token=[REDACTED]",
+        ),
+        (
+            "sensitive_env_and_cli_values_with_equals_do_not_split_early",
+            f"API_KEY=base64ValueWithToken== API_KEY=v1MySuperSecretToken=1 --token sec2{ghp}prompt_tokens=100",
+            ["ValueWithToken", "MySuperSecretToken", "sec2", ghp, "AAAA"],
+            "API_KEY=[REDACTED] API_KEY=[REDACTED] --token [REDACTED]",
+        ),
+        (
+            "json_l1_l2_quoted_values_preserve_trailing_escaped_quotes",
+            r'{"a": "token=secret\\\"}", "b": "token=secret\\"}',
+            ["secret"],
+            r'{"a": "token=[REDACTED]\\\"}", "b": "token=[REDACTED]"}',
+        ),
+        (
+            "escaped_newline_after_cli_value_redacts_trailing_aiza_token",
+            rf"--api-key=clisec_9876\n{aiza}",
+            ["clisec_9876", aiza, "BBBB"],
+            r"--api-key=[REDACTED]\n[REDACTED:google-api-key]",
+        ),
+    ]
+    for label, raw, forbidden, expected in probes:
+      with self.subTest(probe=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        self.assertEqual(sanitize.redact_text(out), out)
+        colored_out = sanitize.redact_text(f"\x1b[0m{raw}")
+        self.assertEqual(colored_out, f"\x1b[0m{expected}")
+
+  def test_deep_json_escaped_headers_and_windows_paths_do_not_leak(self) -> None:
+    secret = "SUPERSECRET_KEY_9911"
+    ghp = "ghp_" + "A" * 36
+
+    def wrap_json(text: str, levels: int) -> str:
+      for _ in range(levels):
+        text = json.dumps(text)
+      return text
+
+    for level in (2, 3, 4, 5):
+      for label, raw, forbidden, keep in [
+          ("x_api_key", f"X-Ok: 1\r\nX-Api-Key: {secret}", [secret], ["X-Ok: 1"]),
+          ("cookie", f"X-Ok: 1\r\nCookie: sid={secret}", [secret], ["Cookie: sid="]),
+          ("x_auth_token", f"X-Ok: 1\r\nX-Auth-Token: {secret}", [secret], ["X-Auth-Token:"]),
+          ("after_env", f"api_key=val1\r\nX-Api-Key: {secret}", [secret, "val1"], ["api_key="]),
+          ("telemetry_bearer", f"prompt_tokens=100\nBearer {secret}", [secret], ["prompt_tokens=100"]),
+          ("telemetry_ghp", f"prompt_tokens=100\n{ghp}", [ghp, "AAAA" * 4], ["prompt_tokens=100"]),
+      ]:
+        with self.subTest(level=level, case=label):
+          payload = wrap_json(raw, level)
+          out = sanitize.redact_text(payload)
+          for marker in forbidden:
+            self.assertNotIn(marker, out)
+          for kept in keep:
+            self.assertIn(kept, out)
+          self.assertEqual(sanitize.redact_text(out), out)
+          self.assertEqual(
+              sanitize.redact_text(f"\x1b[0m{payload}"), f"\x1b[0m{out}"
+          )
+
+    for hdr in ("X-Api-Key: ", "Cookie: sid=", "X-Auth-Token: "):
+      with self.subTest(win_hdr=hdr):
+        raw = f"Authorization: Bearer tok1 C:\\n{hdr}{secret}"
+        out = sanitize.redact_text(raw)
+        self.assertNotIn(secret, out)
+        self.assertNotIn("tok1", out)
+        self.assertEqual(sanitize.redact_text(out), out)
+        self.assertEqual(sanitize.redact_text(f"\x1b[0m{raw}"), f"\x1b[0m{out}")
+
+  def test_osc_hyperlinks_stripped_for_bel_and_st_terminators(self) -> None:
+    oauth = "ya29" + ".a0AfH6SMA_osc_secret_12345"
+    cases = [
+        (
+            "bel_hyperlink_label_only",
+            "\x1b]8;;https://example.com?token=secret123\x07report\x1b]8;;\x07",
+            ["secret123", "example.com", "\x1b]"],
+            "report",
+        ),
+        (
+            "st_hyperlink_label_only",
+            "\x1b]8;;https://example.com?token=secret123\x1b\\report\x1b]8;;\x1b\\",
+            ["secret123", "example.com", "\x1b]"],
+            "report",
+        ),
+        (
+            "bel_hyperlink_with_visible_secret",
+            "\x1b]8;;https://user:pass@example.com/a\x07Bearer tok_secret_99\x1b]8;;\x07",
+            ["user:pass", "example.com", "tok_secret_99", "\x1b]"],
+            "Bearer [REDACTED]",
+        ),
+        (
+            "st_osc0_window_title_secret",
+            f"\x1b]0;title {oauth}\x1b\\ok",
+            [oauth, "osc_secret", "\x1b]"],
+            "ok",
+        ),
+        (
+            "osc_inside_split_visible_secret",
+            "ya29\x1b]8;;https://example.com?token=inner\x07.split_oauth_secret_1234567890\x1b]8;;\x07",
+            ["inner", "split_oauth_secret", "example.com", "\x1b]"],
+            "[REDACTED:google-oauth-token]",
+        ),
+    ]
+    for label, raw, forbidden, expected in cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+    # Unterminated OSC falls back to redacting any embedded secret visibly.
+    unterm = "\x1b]8;;https://example.com?token=unterm_secret_99"
+    out_unterm = sanitize.redact_text(unterm)
+    self.assertNotIn("unterm_secret_99", out_unterm)
+    self.assertIn("[REDACTED]", out_unterm)
+
+  def test_nul_separated_argv_preserves_following_flags_and_records(
+      self,
+  ) -> None:
+    oauth = "ya29" + ".a0AfH6SMA_argv_secret_123456"
+    ghp = "ghp_" + "A1b2C3d4E5f6" * 3
+    sk = "sk-" + "abcdefghij0123456789xyz"
+    cases = [
+        (
+            "argv_oauth_followed_by_verbose",
+            f"curl\x00--token\x00{oauth}\x00--verbose\x00https://example.com",
+            f"curl\x00--token\x00[REDACTED:google-oauth-token]\x00--verbose\x00https://example.com",
+        ),
+        (
+            "argv_ghp_followed_by_verbose",
+            f"gh\x00--token\x00{ghp}\x00--verbose",
+            "gh\x00--token\x00[REDACTED:github-token]\x00--verbose",
+        ),
+        (
+            "argv_sk_followed_by_verbose",
+            f"tool\x00{sk}\x00--verbose",
+            "tool\x00[REDACTED:api-key]\x00--verbose",
+        ),
+        (
+            "argv_cli_flag_space_arg_followed_by_verbose",
+            "cmd\x00--api-key\x00mysecret123\x00--verbose",
+            "cmd\x00--api-key\x00[REDACTED]\x00--verbose",
+        ),
+        (
+            "argv_cli_flag_eq_arg_followed_by_verbose",
+            "cmd\x00--api-key=mysecret123\x00--verbose",
+            "cmd\x00--api-key=[REDACTED]\x00--verbose",
+        ),
+        (
+            "env_nul_list_followed_by_path",
+            "API_KEY=mysecret123\x00PATH=/usr/bin",
+            "API_KEY=[REDACTED]\x00PATH=/usr/bin",
+        ),
+        (
+            "argv_header_followed_by_verbose",
+            "curl\x00-H\x00X-Api-Key: mysecret123\x00--verbose",
+            "curl\x00-H\x00X-Api-Key: [REDACTED]\x00--verbose",
+        ),
+        (
+            "argv_bearer_followed_by_verbose",
+            "curl\x00Authorization: Bearer mysecret123\x00--verbose",
+            "curl\x00Authorization: Bearer [REDACTED]\x00--verbose",
+        ),
+        (
+            "argv_temp_followed_by_verbose",
+            "cmd\x00temp:secret99\x00--verbose",
+            "cmd\x00[REDACTED]\x00--verbose",
+        ),
+        (
+            "argv_url_port_and_separate_email_arg_not_fused",
+            "curl\x00https://example.com:8080\x00alice@example.com",
+            "curl\x00https://example.com:8080\x00alice@example.com",
+        ),
+        (
+            "argv_url_port_and_at_prefixed_arg_not_fused",
+            "curl\x00https://example.com:8080\x00@example.com",
+            "curl\x00https://example.com:8080\x00@example.com",
+        ),
+        (
+            "nul_separated_second_ansi_split_oauth_token_redacted",
+            f"{oauth}\x00ya29\x1b[0m.{oauth[5:]}",
+            "[REDACTED:google-oauth-token]\x00[REDACTED:google-oauth-token]",
+        ),
+        (
+            "nul_separated_second_nul_split_oauth_token_redacted",
+            f"{oauth}\x00ya29\x00.{oauth[5:]}",
+            "[REDACTED:google-oauth-token]\x00[REDACTED:google-oauth-token]",
+        ),
+        (
+            "nul_separated_filler_then_split_oauth_token_redacted",
+            f"{oauth}\x00foo\x00ya29\x00.{oauth[5:]}",
+            "[REDACTED:google-oauth-token]\x00foo\x00[REDACTED:google-oauth-token]",
+        ),
+        (
+            "nul_separated_filler_then_ansi_split_oauth_token_redacted",
+            f"{oauth}\x00foo\x00ya29\x1b[0m.{oauth[5:]}",
+            "[REDACTED:google-oauth-token]\x00foo\x00[REDACTED:google-oauth-token]",
+        ),
+        (
+            "three_consecutive_nul_separated_split_oauth_tokens_before_verbose",
+            f"{oauth}\x00ya29\x00.{oauth[5:]}\x00ya29\x1b[0m.{oauth[5:]}\x00--verbose",
+            "[REDACTED:google-oauth-token]\x00[REDACTED:google-oauth-token]\x00[REDACTED:google-oauth-token]\x00--verbose",
+        ),
+        (
+            "empty_env_var_before_nul_preserves_next_record",
+            "API_KEY=\x00PATH=/usr/bin",
+            "API_KEY=\x00PATH=/usr/bin",
+        ),
+        (
+            "empty_cli_eq_flag_before_nul_preserves_next_flag",
+            "cmd\x00--api-key=\x00--verbose",
+            "cmd\x00--api-key=\x00--verbose",
+        ),
+        (
+            "empty_header_before_nul_preserves_next_arg",
+            "X-Api-Key:\x00--verbose",
+            "X-Api-Key:\x00--verbose",
+        ),
+        (
+            "empty_header_with_space_before_nul_preserves_next_arg",
+            "X-Api-Key: \x00--verbose",
+            "X-Api-Key: \x00--verbose",
+        ),
+        (
+            "empty_temp_prefix_before_nul_preserves_next_flag",
+            "cmd\x00temp:\x00--verbose",
+            "cmd\x00temp:\x00--verbose",
+        ),
+    ]
+    for label, raw, expected in cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_unquoted_literal_backslash_and_key_shaped_url_username_redacted(
+      self,
+  ) -> None:
+    aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
+    ghp = "ghp_" + "A1b2C3d4E5f6" * 3
+    cases = [
+        (
+            "domain_runner_backslash_r",
+            r"CREDENTIALS=DOMAIN\runner:SuperSecret123",
+            ["DOMAIN", "runner", "SuperSecret123"],
+            "CREDENTIALS=[REDACTED]",
+        ),
+        (
+            "domain_nathan_backslash_n",
+            r"PASSWORD=CORP\nathan:MyPass456",
+            ["CORP", "nathan", "MyPass456"],
+            "PASSWORD=[REDACTED]",
+        ),
+        (
+            "domain_thomas_backslash_t",
+            r"SECRET=ACME\thomas:TopSecret789",
+            ["ACME", "thomas", "TopSecret789"],
+            "SECRET=[REDACTED]",
+        ),
+        (
+            "json_escaped_newline_after_env_still_stops",
+            r'{"env": "API_KEY=secret123\n", "env2": "API_KEY=secret456\r\n"}',
+            ["secret123", "secret456"],
+            r'{"env": "API_KEY=[REDACTED]\n", "env2": "API_KEY=[REDACTED]\r\n"}',
+        ),
+        (
+            "url_aws_username_with_separate_password",
+            f"https://{aws_key}:wJalrXUtnFEMI@example.com/v1",
+            [aws_key, "wJalrXUtnFEMI"],
+            "https://[REDACTED]@example.com/v1",
+        ),
+        (
+            "url_ghp_username_with_separate_password",
+            f"https://{ghp}:SuperSecretPass99@github.com/org/repo",
+            [ghp, "SuperSecretPass99"],
+            "https://[REDACTED]@github.com/org/repo",
+        ),
+        (
+            "url_plain_username_with_key_shaped_password",
+            f"https://alice:{aws_key}@example.com/v1",
+            ["alice", aws_key],
+            "https://[REDACTED]@example.com/v1",
+        ),
+    ]
+    for label, raw, forbidden, expected in cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_straddling_underscore_prefix_tokens_redacted_across_nul_and_ansi(
+      self,
+  ) -> None:
+    ghp_body = "A1b2C3d4E5f6" * 3
+    ghp = "ghp_" + ghp_body
+    gho = "gho_" + ghp_body
+    npm_body = "Z9y8X7w6V5u4" * 3
+    npm = "npm_" + npm_body
+    rk_body = "K1l2M3n4O5p6Q7r8"
+    rk_live = "rk_live_" + rk_body
+    sk_live = "sk_live_" + rk_body
+
+    nul_cases = [
+        (
+            "ghp_nul_filler_split",
+            f"{ghp}\x00foo\x00ghp_\x00{ghp_body}\x00--verbose",
+            "[REDACTED:github-token]\x00foo\x00[REDACTED:github-token]\x00--verbose",
+        ),
+        (
+            "gho_nul_filler_split",
+            f"{gho}\x00foo\x00gho_\x00{ghp_body}\x00--verbose",
+            "[REDACTED:github-token]\x00foo\x00[REDACTED:github-token]\x00--verbose",
+        ),
+        (
+            "npm_nul_filler_split",
+            f"{npm}\x00foo\x00npm_\x00{npm_body}\x00--verbose",
+            "[REDACTED:npm-token]\x00foo\x00[REDACTED:npm-token]\x00--verbose",
+        ),
+        (
+            "rk_live_nul_filler_split",
+            f"{rk_live}\x00foo\x00rk_live_\x00{rk_body}\x00--verbose",
+            "[REDACTED:stripe-key]\x00foo\x00[REDACTED:stripe-key]\x00--verbose",
+        ),
+        (
+            "sk_live_nul_filler_split",
+            f"{sk_live}\x00foo\x00sk_live_\x00{rk_body}\x00--verbose",
+            "[REDACTED:stripe-key]\x00foo\x00[REDACTED:stripe-key]\x00--verbose",
+        ),
+    ]
+    for label, raw, expected in nul_cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+    ansi_cases = [
+        (
+            "ghp_ansi_filler_split",
+            f"{ghp}\x1b[0mfoo\x1b[0mghp_\x1b[0m{ghp_body}\x1b[0m--verbose",
+            [ghp_body, "ghp_"],
+            "[REDACTED:github-token]",
+        ),
+        (
+            "ghp_ansi_three_token_chain",
+            (
+                f"{ghp}\x1b[0mfoo\x1b[0mghp_\x1b[0m{ghp_body}"
+                f"\x1b[0mbar\x1b[0mghp_\x1b[0m{ghp_body}\x1b[0m--verbose"
+            ),
+            [ghp_body, "ghp_"],
+            "[REDACTED:github-token]",
+        ),
+        (
+            "npm_ansi_filler_split",
+            f"{npm}\x1b[0mfoo\x1b[0mnpm_\x1b[0m{npm_body}\x1b[0m--verbose",
+            [npm_body, "npm_"],
+            "[REDACTED:npm-token]",
+        ),
+        (
+            "rk_live_ansi_filler_split",
+            f"{rk_live}\x1b[0mfoo\x1b[0mrk_live_\x1b[0m{rk_body}\x1b[0m--verbose",
+            [rk_body, "rk_live_"],
+            "[REDACTED:stripe-key]",
+        ),
+    ]
+    for label, raw, forbidden, marker in ansi_cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertIn(marker, out)
+        self.assertTrue(out.endswith("\x1b[0m--verbose"))
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_temp_tail_clamped_at_nul_rescans_subsequent_split_temp_secrets(
+      self,
+  ) -> None:
+    cases = [
+        (
+            "temp_sec1_then_ansi_split_temp_sec2",
+            "cmd\x00temp:sec1\x00te\x1b[0mmp:sec2\x00--verbose",
+            "cmd\x00[REDACTED]\x00[REDACTED]\x00--verbose",
+        ),
+        (
+            "empty_temp_then_ansi_split_temp_sec2",
+            "cmd\x00temp:\x00te\x1b[0mmp:sec2\x00--verbose",
+            "cmd\x00temp:\x00[REDACTED]\x00--verbose",
+        ),
+        (
+            "temp_sec1_then_nul_split_colon_temp_sec2",
+            "cmd\x00temp:sec1\x00temp\x00:sec2\x00--verbose",
+            "cmd\x00[REDACTED]\x00[REDACTED]\x00--verbose",
+        ),
+    ]
+    for label, raw, expected in cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_empty_bearer_and_basic_before_nul_preserve_following_args(
+      self,
+  ) -> None:
+    cases = [
+        (
+            "auth_header_empty_bearer_before_nul",
+            "Authorization: Bearer \x00--verbose",
+            "Authorization: Bearer \x00--verbose",
+        ),
+        (
+            "auth_header_empty_basic_before_nul",
+            "Authorization: Basic \x00--verbose",
+            "Authorization: Basic \x00--verbose",
+        ),
+        (
+            "bare_empty_bearer_before_nul",
+            "Bearer \x00--verbose",
+            "Bearer \x00--verbose",
+        ),
+        (
+            "bare_empty_basic_before_nul",
+            "Basic \x00--verbose",
+            "Basic \x00--verbose",
+        ),
+        (
+            "nul_separated_bearer_secret_still_redacted",
+            "Bearer\x00mysecret123",
+            "Bearer\x00[REDACTED]",
+        ),
+        (
+            "nul_separated_basic_secret_still_redacted",
+            "Basic\x00dXNlcjpwYXNzMTIz",
+            "Basic\x00[REDACTED]",
+        ),
+        (
+            "auth_header_bearer_secret_before_nul_still_redacted",
+            "Authorization: Bearer mysecret123\x00--verbose",
+            "Authorization: Bearer [REDACTED]\x00--verbose",
+        ),
+    ]
+    for label, raw, expected in cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        self.assertEqual(out, expected)
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+
+  def test_ansi_split_jwt_after_earlier_jwt_and_filler_redacted_linearly(
+      self,
+  ) -> None:
+    jwt1 = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+        + ".eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlNlY3JldCJ9"
+        + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    raw = (
+        f"{jwt1}\x1b[0mfoo\x1b[0meyJhbGciOiJIUzI1NiJ9"
+        + ".\x1b[0meyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456\x1b[0m--verbose"
+    )
+    out = sanitize.redact_text(raw)
+    self.assertNotIn("SflKxwRJSMeKKF2QT4", out)
+    self.assertNotIn("eyJzdWIiOiIxMjM0NTY3ODkwIn0", out)
+    self.assertNotIn("abc123def456", out)
+    self.assertIn("[REDACTED:jwt]", out)
+    again = sanitize.SanitizeStats()
+    self.assertEqual(sanitize.redact_text(out, stats=again), out)
+    self.assertEqual(again.redactions, 0)
+
+    # NUL-separated second ANSI-split JWT keeps trailing --verbose intact.
+    raw_nul = (
+        f"{jwt1}\x00foo\x00eyJhbGciOiJIUzI1NiJ9"
+        + ".\x1b[0meyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456\x00--verbose"
+    )
+    out_nul = sanitize.redact_text(raw_nul)
+    self.assertEqual(
+        out_nul, "[REDACTED:jwt]\x00foo\x00[REDACTED:jwt]\x00--verbose"
+    )
+    again_nul = sanitize.SanitizeStats()
+    self.assertEqual(sanitize.redact_text(out_nul, stats=again_nul), out_nul)
+    self.assertEqual(again_nul.redactions, 0)
+
+    # Scaling sanity: repeated straddling prefixes, temp: clamps, and ANSI-split
+    # JWTs stay strictly linear (4x input completes well under 1s).
+    ghp = "ghp_" + "A1b2C3d4E5f6" * 3
+    rk_live = "rk_live_" + "K1l2M3n4O5p6Q7r8"
+    for name, payload in (
+        ("straddle_ghp_500", f"{ghp}\x1b[0mfoo\x1b[0m" * 500),
+        ("straddle_rk_500", f"{rk_live}\x1b[0mfoo\x1b[0m" * 500),
+        ("temp_nul_1000", "temp:sec1\x00te\x1b[0mmp:sec2\x00" * 1000),
+        ("jwt_ansi_500", (f"{jwt1}\x1b[0mfoo\x1b[0m" * 500)),
+    ):
+      with self.subTest(scaling=name):
+        t0 = time.monotonic()
+        res = sanitize.redact_text(payload)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0, f"{name} took {elapsed:.3f}s")
+        self.assertEqual(sanitize.redact_text(res), res)
 
 
 if __name__ == "__main__":
