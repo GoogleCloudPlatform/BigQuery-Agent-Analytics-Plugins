@@ -27,9 +27,11 @@ import sys
 sys.dont_write_bytecode = True
 
 import contextlib
+import errno
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -526,40 +528,65 @@ class PluginDataDiscoveryTest(unittest.TestCase):
     def test_empty_or_whitespace_dest_dir_fails_fast(self) -> None:
         import spool  # noqa: PLC0415
 
+        def _pending_snapshot(directory: Path) -> dict[str, bytes]:
+            return {p.name: p.read_bytes() for p in spool.list_pending_files(directory)}
+
         self.server = LoopbackBQServer()
         self._enable()
         host = self._host_dir("app-data")
         pending = self._spool_rows_into(host)
         default_dest = Path(self._status()["spool"]["dest_dir"])
-        default_files = sorted(p.name for p in default_dest.glob("*.json"))
-        self.assertTrue(default_files)
+        default_before = _pending_snapshot(default_dest)
+        self.assertTrue(default_before)
 
-        # Also seed a live envelope in a relative directory named "   " so a
-        # regression that passes whitespace straight to drainer would drain it.
-        spaces_dir = self.workspace / "   "
-        spaces_dir.mkdir(mode=0o700)
-        os.chmod(spaces_dir, 0o700)
-        for src in default_dest.glob("*.json"):
-            dst = spaces_dir / src.name
-            dst.write_bytes(src.read_bytes())
-            os.chmod(dst, 0o600)
-        spaces_files = sorted(p.name for p in spaces_dir.glob("*.json"))
-        self.assertEqual(spaces_files, default_files)
+        # Also seed a live envelope in a relative directory named "   " when the
+        # filesystem preserves trailing spaces as a distinct child directory, so
+        # a regression that passes whitespace straight to drainer would drain it.
+        spaces_dir: Path | None = None
+        spaces_before: dict[str, bytes] | None = None
+        candidate_spaces_dir = self.workspace / "   "
+        try:
+            candidate_spaces_dir.mkdir(mode=0o700)
+            with os.scandir(self.workspace) as entries:
+                has_literal_spaces_entry = any(entry.name == "   " for entry in entries)
+            if (
+                candidate_spaces_dir.is_dir()
+                and not os.path.samefile(candidate_spaces_dir, self.workspace)
+                and has_literal_spaces_entry
+            ):
+                os.chmod(candidate_spaces_dir, 0o700)
+                spaces_dir = candidate_spaces_dir
+        except OSError:
+            spaces_dir = None
+
+        if spaces_dir is not None:
+            for src in spool.list_pending_files(default_dest):
+                dst = spaces_dir / src.name
+                dst.write_bytes(src.read_bytes())
+                os.chmod(dst, 0o600)
+            spaces_before = _pending_snapshot(spaces_dir)
+            self.assertEqual(spaces_before, default_before)
 
         for value in ("", "   "):
             proc = self._cli("drain", "--once", "--dest-dir", value, "--json")
             self.assertEqual(proc.returncode, 1, proc.stdout)
             self.assertIn("--dest-dir must not be empty", json.loads(proc.stdout)["error"])
+            self.assertEqual(self.server.inserted_rows, [], f"dest-dir={value!r}")
+            self.assertEqual(
+                _pending_snapshot(default_dest), default_before, f"dest-dir={value!r}"
+            )
+            if spaces_dir is not None:
+                self.assertEqual(
+                    _pending_snapshot(spaces_dir), spaces_before, f"dest-dir={value!r}"
+                )
 
-        self.assertEqual(self.server.inserted_rows, [])
         self.assertEqual(self._status()["spool"]["pending_rows"], pending)
-        self.assertEqual(sorted(p.name for p in default_dest.glob("*.json")), default_files)
-        self.assertEqual(sorted(p.name for p in spaces_dir.glob("*.json")), spaces_files)
-        spaces_rows = sum(
-            len(spool.read_envelope(p).get("rows", []))
-            for p in spool.list_pending_files(spaces_dir)
-        )
-        self.assertEqual(spaces_rows, pending)
+        if spaces_dir is not None:
+            spaces_rows = sum(
+                len(spool.read_envelope(p).get("rows", []))
+                for p in spool.list_pending_files(spaces_dir)
+            )
+            self.assertEqual(spaces_rows, pending)
 
     def test_dest_dir_surrounding_whitespace_is_ignored(self) -> None:
         import argparse  # noqa: PLC0415
@@ -1114,125 +1141,232 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         outer_workspace = self.workspace
         orig_mkdir = Path.mkdir
         orig_close = LoopbackBQServer.close
+        orig_tempdir = tempfile.TemporaryDirectory
         closed_servers: list[LoopbackBQServer] = []
+        owned_tds: list[Any] = []
 
         def _spy_close(srv: LoopbackBQServer) -> None:
             closed_servers.append(srv)
             orig_close(srv)
 
+        def _tracking_tempdir(*args: Any, **kwargs: Any) -> Any:
+            td = orig_tempdir(*args, **kwargs)
+            owned_tds.append(td)
+            return td
+
         def _fail_second_host_mkdir(path: Path, *args: Any, **kwargs: Any) -> Any:
             if "app-second" in path.parts:
-                orig_mkdir(path.parent, parents=True, exist_ok=True)
+                os.makedirs(path.parent, exist_ok=True)
+                self.assertTrue((self.home / ".gemini" / "app-second").exists())
                 raise OSError("simulated mkdir failure")
             return orig_mkdir(path, *args, **kwargs)
 
-        with mock.patch.object(
-            LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
-        ):
-            with self.assertRaisesRegex(OSError, "simulated mkdir failure"):
-                with self._isolated_layer():
-                    self._enable()
-                    first = self._host_dir("app-first")
-                    second_install_root = self.home / ".gemini" / "app-second"
-                    layer_tmp_dir = self.home.parent
-                    first_server = self.server
+        try:
+            # (a) Pre-yield server construction failure while an outer server is
+            # live: outer state must be restored, the outer server must remain
+            # open, and layer_tmp must be explicitly cleaned up (checked while
+            # owned_tds holds a strong reference so GC cannot remove it).
+            outer_server = LoopbackBQServer()
+            self.server = outer_server
+            try:
+                with mock.patch.object(
+                    LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
+                ):
                     with mock.patch.object(
-                        Path, "mkdir", autospec=True, side_effect=_fail_second_host_mkdir
+                        tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
                     ):
-                        self._host_dir("app-second")
+                        with mock.patch(
+                            f"{__name__}.LoopbackBQServer",
+                            side_effect=OSError("simulated server bind failure"),
+                        ):
+                            with self.assertRaisesRegex(
+                                OSError, "simulated server bind failure"
+                            ):
+                                with self._isolated_layer():
+                                    self.fail(
+                                        "layer should not yield when server construction fails"
+                                    )
 
-            self.assertEqual(closed_servers, [first_server])
-            self.assertIsNone(self.server)
-            self.assertEqual(self.home, outer_home)
-            self.assertEqual(self.workspace, outer_workspace)
-            self.assertFalse(first.exists())
-            self.assertFalse(second_install_root.exists())
-            self.assertFalse(layer_tmp_dir.exists())
-            self.assertEqual(self._status()["plugin_data"]["source"], "unset")
+                self.assertEqual(len(owned_tds), 1)
+                pre_yield_tmp_dir = Path(owned_tds[0].name)
+                self.assertIs(self.server, outer_server)
+                self.assertEqual(closed_servers, [])
+                self.assertEqual(self.home, outer_home)
+                self.assertEqual(self.workspace, outer_workspace)
+                self.assertFalse(pre_yield_tmp_dir.exists())
+            finally:
+                outer_server.close()
+                self.server = None
 
-            with self._isolated_layer():
-                second_server = self.server
-                out = self._status()
-                self.assertEqual(out["plugin_data"]["source"], "unset")
-                self.assertEqual(out["plugin_data"].get("candidates", []), [])
+            # (b) Partial host setup failure inside the yielded body.
+            with mock.patch.object(
+                LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
+            ):
+                with mock.patch.object(
+                    tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
+                ):
+                    with self.assertRaisesRegex(OSError, "simulated mkdir failure"):
+                        with self._isolated_layer():
+                            self._enable()
+                            first = self._host_dir("app-first")
+                            second_install_root = self.home / ".gemini" / "app-second"
+                            layer_tmp_dir = self.home.parent
+                            first_server = self.server
+                            with mock.patch.object(
+                                Path, "mkdir", autospec=True, side_effect=_fail_second_host_mkdir
+                            ):
+                                self._host_dir("app-second")
 
-            self.assertEqual(closed_servers, [first_server, second_server])
+                    self.assertEqual(closed_servers, [first_server])
+                    self.assertIsNone(self.server)
+                    self.assertEqual(self.home, outer_home)
+                    self.assertEqual(self.workspace, outer_workspace)
+                    self.assertFalse(first.exists())
+                    self.assertFalse(second_install_root.exists())
+                    self.assertFalse(layer_tmp_dir.exists())
+                    self.assertEqual(self._status()["plugin_data"]["source"], "unset")
+
+                    with self._isolated_layer():
+                        second_server = self.server
+                        out = self._status()
+                        self.assertEqual(out["plugin_data"]["source"], "unset")
+                        self.assertEqual(out["plugin_data"].get("candidates", []), [])
+
+                    self.assertEqual(closed_servers, [first_server, second_server])
+        finally:
+            for td in owned_tds:
+                td.cleanup()
+                shutil.rmtree(td.name, ignore_errors=True)
 
     def test_isolated_layer_surfaces_cleanup_errors(self) -> None:
         outer_home = self.home
         outer_workspace = self.workspace
-        orig_cleanup = tempfile.TemporaryDirectory.cleanup
+        orig_unlink = os.unlink
         orig_close = LoopbackBQServer.close
+        orig_tempdir = tempfile.TemporaryDirectory
         closed_servers: list[LoopbackBQServer] = []
-        target_tmp_holder: list[Path] = []
-
-        captured_tds: list[Any] = []
+        locked_stat_holder: list[os.stat_result] = []
+        owned_tds: list[Any] = []
 
         def _spy_close(srv: LoopbackBQServer) -> None:
             closed_servers.append(srv)
             orig_close(srv)
 
-        def _failing_cleanup(td: Any) -> None:
-            if target_tmp_holder and Path(td.name) == target_tmp_holder[0]:
-                captured_tds.append(td)
-                raise OSError("simulated cleanup failure")
-            orig_cleanup(td)
+        def _tracking_tempdir(*args: Any, **kwargs: Any) -> Any:
+            td = orig_tempdir(*args, **kwargs)
+            owned_tds.append(td)
+            return td
 
+        def _is_locked_target(path: Any, dir_fd: int | None = None) -> bool:
+            if not locked_stat_holder:
+                return False
+            try:
+                st = os.lstat(path) if dir_fd is None else os.lstat(path, dir_fd=dir_fd)
+            except OSError:
+                return False
+            target_st = locked_stat_holder[0]
+            return st.st_ino == target_st.st_ino and st.st_dev == target_st.st_dev
+
+        def _deny_locked_unlink(
+            path: Any, *args: Any, dir_fd: int | None = None, **kwargs: Any
+        ) -> None:
+            if _is_locked_target(path, dir_fd=dir_fd):
+                raise OSError(errno.EIO, "simulated cleanup I/O error", os.fspath(path))
+            if dir_fd is not None:
+                orig_unlink(path, *args, dir_fd=dir_fd, **kwargs)
+            else:
+                orig_unlink(path, *args, **kwargs)
+
+        # (a) Real TemporaryDirectory.cleanup() runs (not replaced): failing
+        # os.unlink with EIO for one file under the host spool avoids the
+        # PermissionError-only retry branch in tempfile._rmtree (which varies
+        # across Python 3.9-3.15) while still failing real cleanup unless
+        # ignore_cleanup_errors=True or OSError is suppressed.
         try:
             with mock.patch.object(
                 LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
             ):
                 with mock.patch.object(
-                    tempfile.TemporaryDirectory,
-                    "cleanup",
-                    autospec=True,
-                    side_effect=_failing_cleanup,
+                    tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
                 ):
-                    with self.assertRaisesRegex(OSError, "simulated cleanup failure"):
-                        with self._isolated_layer():
-                            self._host_dir("app-locked")
-                            target_tmp_holder.append(self.home.parent)
-                            layer_server = self.server
+                    with mock.patch("os.unlink", side_effect=_deny_locked_unlink):
+                        with self.assertRaises(OSError) as cm:
+                            with self._isolated_layer():
+                                host = self._host_dir("app-locked")
+                                locked_file = host / "spool" / "locked-cleanup-sentinel.json"
+                                locked_file.write_text("{}", encoding="utf-8")
+                                locked_stat_holder.append(os.lstat(locked_file))
+                                locked_tmp_dir = self.home.parent
+                                layer_server = self.server
 
+            self.assertEqual(cm.exception.errno, errno.EIO)
+            self.assertTrue(locked_file.exists())
             self.assertEqual(closed_servers, [layer_server])
             self.assertIsNone(self.server)
             self.assertEqual(self.home, outer_home)
             self.assertEqual(self.workspace, outer_workspace)
         finally:
-            for td in captured_tds:
-                orig_cleanup(td)
+            for td in owned_tds:
+                td.cleanup()
+                shutil.rmtree(td.name, ignore_errors=True)
+        self.assertFalse(locked_tmp_dir.exists())
 
-        # A failing server.close() must still restore state and clean up layer_tmp.
+        # (b) A failing server.close() must still restore state and explicitly
+        # clean up layer_tmp (checked while close_fail_tds keeps the owner alive).
+        close_fail_tds: list[Any] = []
+
+        def _tracking_close_fail_tempdir(*args: Any, **kwargs: Any) -> Any:
+            td = orig_tempdir(*args, **kwargs)
+            close_fail_tds.append(td)
+            return td
+
         def _failing_close(srv: LoopbackBQServer) -> None:
             orig_close(srv)
             raise RuntimeError("simulated server close failure")
 
-        with mock.patch.object(
-            LoopbackBQServer, "close", autospec=True, side_effect=_failing_close
-        ):
-            with self.assertRaisesRegex(RuntimeError, "simulated server close failure"):
-                with self._isolated_layer():
-                    self._host_dir("app-close-fail")
-                    close_fail_tmp_dir = self.home.parent
+        try:
+            with mock.patch.object(
+                LoopbackBQServer, "close", autospec=True, side_effect=_failing_close
+            ):
+                with mock.patch.object(
+                    tempfile,
+                    "TemporaryDirectory",
+                    side_effect=_tracking_close_fail_tempdir,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "simulated server close failure"):
+                        with self._isolated_layer():
+                            self._host_dir("app-close-fail")
+                            close_fail_tmp_dir = self.home.parent
 
-        self.assertIsNone(self.server)
-        self.assertEqual(self.home, outer_home)
-        self.assertEqual(self.workspace, outer_workspace)
-        self.assertFalse(close_fail_tmp_dir.exists())
+            self.assertEqual([Path(td.name) for td in close_fail_tds], [close_fail_tmp_dir])
+            self.assertIsNone(self.server)
+            self.assertEqual(self.home, outer_home)
+            self.assertEqual(self.workspace, outer_workspace)
+            self.assertFalse(close_fail_tmp_dir.exists())
+        finally:
+            for td in close_fail_tds:
+                td.cleanup()
+                shutil.rmtree(td.name, ignore_errors=True)
 
     def test_isolated_layer_preserves_body_exception_when_cleanup_also_fails(self) -> None:
         outer_home = self.home
         outer_workspace = self.workspace
         orig_cleanup = tempfile.TemporaryDirectory.cleanup
         orig_close = LoopbackBQServer.close
+        orig_tempdir = tempfile.TemporaryDirectory
         closed_servers: list[LoopbackBQServer] = []
         target_tmp_holder: list[Path] = []
-
         captured_tds: list[Any] = []
+        owned_tds: list[Any] = []
 
         def _spy_close(srv: LoopbackBQServer) -> None:
             closed_servers.append(srv)
             orig_close(srv)
+
+        def _tracking_tempdir(*args: Any, **kwargs: Any) -> Any:
+            td = orig_tempdir(*args, **kwargs)
+            owned_tds.append(td)
+            return td
 
         def _failing_cleanup(td: Any) -> None:
             if target_tmp_holder and Path(td.name) == target_tmp_holder[0]:
@@ -1245,25 +1379,33 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
             ):
                 with mock.patch.object(
-                    tempfile.TemporaryDirectory,
-                    "cleanup",
-                    autospec=True,
-                    side_effect=_failing_cleanup,
+                    tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
                 ):
-                    with self.assertRaisesRegex(AssertionError, "primary test failure"):
-                        with self._isolated_layer():
-                            self._host_dir("app-body-fail")
-                            target_tmp_holder.append(self.home.parent)
-                            layer_server = self.server
-                            raise AssertionError("primary test failure")
+                    with mock.patch.object(
+                        orig_tempdir,
+                        "cleanup",
+                        autospec=True,
+                        side_effect=_failing_cleanup,
+                    ):
+                        with self.assertRaisesRegex(AssertionError, "primary test failure"):
+                            with self._isolated_layer():
+                                self._host_dir("app-body-fail")
+                                target_tmp_holder.append(self.home.parent)
+                                layer_server = self.server
+                                raise AssertionError("primary test failure")
 
+            # Verify cleanup ran for the layer directory exactly once even
+            # though the body raised.
+            self.assertEqual([Path(td.name) for td in captured_tds], target_tmp_holder)
             self.assertEqual(closed_servers, [layer_server])
             self.assertIsNone(self.server)
             self.assertEqual(self.home, outer_home)
             self.assertEqual(self.workspace, outer_workspace)
         finally:
-            for td in captured_tds:
+            for td in owned_tds:
                 orig_cleanup(td)
+                shutil.rmtree(td.name, ignore_errors=True)
+        self.assertFalse(target_tmp_holder[0].exists())
 
 
 if __name__ == "__main__":
