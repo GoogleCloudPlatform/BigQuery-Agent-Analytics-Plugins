@@ -1105,6 +1105,11 @@ def _redacted_command(cmd: Any) -> list[str]:
                 continue
         if part.startswith("--"):
             flag_name, eq, val = part.partition("=")
+            if '"' in flag_name or "'" in flag_name:
+                out.append("[REDACTED]")
+                if from_sequence and _has_unclosed_quote(part):
+                    after_double_dash = True
+                continue
             clean_flag = _sanitize_terminal_text(flag_name)
             if eq:
                 if (
@@ -1119,10 +1124,6 @@ def _redacted_command(cmd: Any) -> list[str]:
                     if from_sequence and _has_unclosed_quote(part):
                         after_double_dash = True
                 continue
-            if from_sequence and _has_unclosed_quote(part):
-                out.append("[REDACTED]")
-                after_double_dash = True
-                continue
             clean_part = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
             if clean_part:
                 out.append(clean_part)
@@ -1132,6 +1133,11 @@ def _redacted_command(cmd: Any) -> list[str]:
                 redact_next = True
             continue
         if part.startswith("-") and len(part) >= 2:
+            if part[1] in ('"', "'"):
+                out.append("[REDACTED]")
+                if from_sequence and _has_unclosed_quote(part):
+                    after_double_dash = True
+                continue
             if len(part) >= 3 and part[2] == "=":
                 clean_flag = _sanitize_terminal_text(part[:2])
                 out.append(f"{clean_flag}=[REDACTED]" if part[3:] else f"{clean_flag}=")
@@ -1139,10 +1145,6 @@ def _redacted_command(cmd: Any) -> list[str]:
                     after_double_dash = True
                 continue
             if len(part) == 2:
-                if from_sequence and _has_unclosed_quote(part):
-                    out.append("[REDACTED]")
-                    after_double_dash = True
-                    continue
                 out.append(_sanitize_terminal_text(part))
                 redact_next = True
                 continue

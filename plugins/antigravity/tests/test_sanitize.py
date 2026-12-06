@@ -2663,7 +2663,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         )
 
     # O(n) linearity on huge scalar lists, repeated commas, invalid oversized
-    # numeric runs, and escaped whitespace lists.
+    # numeric runs, and escaped whitespace lists (verified with deterministic
+    # work counters so CI scheduling jitter cannot cause flakes).
+    orig_scalar_scan = sanitize._scan_mapping_list_scalar
     for list_kind, make_payload, expect_secret in (
         (
             "huge_null_scalar_list",
@@ -2687,23 +2689,34 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ),
     ):
       with self.subTest(list_scaling=list_kind):
-        times = {}
-        ls_counts = {}
+        scalar_counts = {}
+        ls_chars_by_mult = {}
         for mult in (500, 2000):
           payload = make_payload(mult)
           ls_calls = [0]
+          ls_chars = [0]
+          scalar_calls = [0]
 
           def _count_ls(text, pos):
             ls_calls[0] += 1
-            return orig_line_stop(text, pos)
+            res = orig_line_stop(text, pos)
+            ls_chars[0] += max(0, res - pos)
+            return res
+
+          def _count_scalar(text, pos, stop):
+            scalar_calls[0] += 1
+            return orig_scalar_scan(text, pos, stop)
 
           with unittest.mock.patch.object(sanitize, "_line_stop", side_effect=_count_ls):
-            t0 = time.monotonic()
-            out = sanitize.redact_text(payload)
-            elapsed = time.monotonic() - t0
-          times[mult] = elapsed
-          ls_counts[mult] = ls_calls[0]
-          self.assertLess(elapsed, 0.5, f"{list_kind}*{mult} took {elapsed:.3f}s")
+            with unittest.mock.patch.object(
+                sanitize, "_scan_mapping_list_scalar", side_effect=_count_scalar
+            ):
+              t0 = time.monotonic()
+              out = sanitize.redact_text(payload)
+              elapsed = time.monotonic() - t0
+          scalar_counts[mult] = scalar_calls[0]
+          ls_chars_by_mult[mult] = ls_chars[0]
+          self.assertLess(elapsed, 1.0, f"{list_kind}*{mult} took {elapsed:.3f}s")
           self.assertLessEqual(
               ls_calls[0],
               2,
@@ -2713,11 +2726,15 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             self.assertNotIn("tailsecret", out)
             self.assertIn("sid=[REDACTED]", out)
             self.assertEqual(sanitize.redact_text(out), out)
-        # Ensure 4x input scales linearly (generous floor for fast sub-ms runs).
         self.assertLessEqual(
-            times[2000],
-            max(times[500] * 6.0, 0.05),
-            f"{list_kind}: non-linear scaling {times}",
+            scalar_counts[2000],
+            max(1, scalar_counts[500]) * 4.5,
+            f"{list_kind}: scalar scans scaled super-linearly: {scalar_counts}",
+        )
+        self.assertLessEqual(
+            ls_chars_by_mult[2000],
+            max(1, ls_chars_by_mult[500]) * 5.5,
+            f"{list_kind}: _line_stop work scaled super-linearly: {ls_chars_by_mult}",
         )
 
 

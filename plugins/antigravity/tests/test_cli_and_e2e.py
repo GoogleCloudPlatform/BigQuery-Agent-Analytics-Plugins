@@ -1087,6 +1087,36 @@ class CliAndE2ETests(unittest.TestCase):
                 ("secret1", "--project", "secret2"),
             ),
             (
+                "list_form_unclosed_quote_in_long_flag_name_before_double_eq",
+                ["my-helper", '--flag"dXNlcj==', "--project", "secret2"],
+                ["my-helper", "[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("dXNlcj", "--project", "secret2"),
+            ),
+            (
+                "list_form_unclosed_quote_in_long_flag_name_before_empty_eq",
+                ["my-helper", '--flag"secret1=', "--project", "secret2"],
+                ["my-helper", "[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("secret1", "--project", "secret2"),
+            ),
+            (
+                "list_form_unclosed_quote_in_long_flag_name_before_eq_val",
+                ["my-helper", '--flag"secret1=val', "--project", "secret2"],
+                ["my-helper", "[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("secret1", "val", "--project", "secret2"),
+            ),
+            (
+                "list_form_balanced_quote_in_long_flag_name_redacts_flag_keeps_project",
+                ["my-helper", '--flag"dXNlcj"=val', "--project", "my-proj"],
+                ["my-helper", "[REDACTED]", "--project", "my-proj"],
+                ("dXNlcj", "val"),
+            ),
+            (
+                "list_form_quote_after_single_dash_redacts_and_latches",
+                ["my-helper", '-"secret1', "--project", "secret2"],
+                ["my-helper", "[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("secret1", "--project", "secret2"),
+            ),
+            (
                 "list_form_even_quotes_in_leading_env_preserves_exec_and_project",
                 ['AUTH="a"b"c"', "/usr/bin/cmd", "--project", "my-proj"],
                 ["AUTH=[REDACTED]", "/usr/bin/cmd", "--project", "my-proj"],
