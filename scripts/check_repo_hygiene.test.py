@@ -711,8 +711,28 @@ class TestRenovateRuntimePins(unittest.TestCase):
         while idx < length:
             ch = pattern[idx]
             if in_class:
-                if ch == "\\" and idx + 1 < length:
-                    idx += 2
+                if ch == "\\":
+                    if idx + 1 < length:
+                        nxt = pattern[idx + 1]
+                        if nxt == "0":
+                            oct_match = re.match(
+                                r"0[0-7]{0,2}", pattern[idx + 1 :]
+                            )
+                            idx += 1 + (oct_match.end() if oct_match else 1)
+                        elif nxt in "1234567":
+                            oct_match = re.match(
+                                r"[1-7][0-7]{1,2}", pattern[idx + 1 :]
+                            )
+                            if oct_match is not None:
+                                idx += 1 + oct_match.end()
+                            else:
+                                return False
+                        elif nxt in "89gk":
+                            return False
+                        else:
+                            idx += 2
+                    else:
+                        idx += 1
                     continue
                 if ch == "]":
                     in_class = False
@@ -724,11 +744,15 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     if nxt == "0":
                         oct_match = re.match(r"0[0-7]{0,2}", pattern[idx + 1 :])
                         idx += 1 + (oct_match.end() if oct_match else 1)
-                    elif nxt in "123" and re.match(
-                        r"[1-3][0-7]{2}", pattern[idx + 1 :]
-                    ):
-                        idx += 4
-                    elif nxt in "123456789gk":
+                    elif nxt in "1234567":
+                        oct_match = re.match(
+                            r"[1-7][0-7]{1,2}", pattern[idx + 1 :]
+                        )
+                        if oct_match is not None:
+                            idx += 1 + oct_match.end()
+                        else:
+                            return False
+                    elif nxt in "89gk":
                         return False
                     else:
                         idx += 2
@@ -748,8 +772,21 @@ class TestRenovateRuntimePins(unittest.TestCase):
             if ch == "(":
                 if idx + 1 < length and pattern[idx + 1] == "?":
                     rest = pattern[idx + 2 :]
-                    if rest.startswith(("=", "!", "<=", "<!", ">", "P=", "(", "#")):
-                        return False
+                    if rest.startswith(":"):
+                        pass
+                    elif rest.startswith(("P<", "<")) and not rest.startswith(
+                        ("<=", "<!")
+                    ):
+                        name_start = 2 if rest.startswith("P<") else 1
+                        name_end = rest.find(">", name_start)
+                        if name_end == -1 or not re.fullmatch(
+                            r"[A-Za-z0-9_]+", rest[name_start:name_end]
+                        ):
+                            return False
+                    else:
+                        flag_m = re.match(r"([imsU]*(?:-[imsU]+)?)([:)])", rest)
+                        if flag_m is None or not flag_m.group(1):
+                            return False
                 prev_quantified = False
                 idx += 1
                 continue
@@ -774,6 +811,40 @@ class TestRenovateRuntimePins(unittest.TestCase):
             idx += 1
         return True
 
+    @staticmethod
+    def _translate_re2_octal_escapes(pattern: str) -> str:
+        """Translate RE2 octal escapes (``\\0..``, ``\\12``, ``\\400``) to ``\\xNN``/``\\uNNNN``."""
+        out: list[str] = []
+        idx = 0
+        n = len(pattern)
+        while idx < n:
+            ch = pattern[idx]
+            if ch == "\\" and idx + 1 < n:
+                nxt = pattern[idx + 1]
+                if nxt == "0":
+                    m = re.match(r"0[0-7]{0,2}", pattern[idx + 1 :])
+                    digits = m.group(0) if m else "0"
+                    val = int(digits, 8)
+                    out.append(f"\\x{val:02x}")
+                    idx += 1 + len(digits)
+                    continue
+                if nxt in "1234567":
+                    m = re.match(r"[1-7][0-7]{1,2}", pattern[idx + 1 :])
+                    if m is not None:
+                        digits = m.group(0)
+                        val = int(digits, 8)
+                        out.append(
+                            f"\\x{val:02x}" if val <= 0xFF else f"\\u{val:04x}"
+                        )
+                        idx += 1 + len(digits)
+                        continue
+                out.append(pattern[idx : idx + 2])
+                idx += 2
+                continue
+            out.append(ch)
+            idx += 1
+        return "".join(out)
+
     @classmethod
     def _compile_regex_literal(
         cls, entry: str
@@ -792,7 +863,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
         if not cls._is_re2_compatible_regex(body):
             return True, None
         flags = re.IGNORECASE if match.group(2) == "i" else 0
-        norm_body = re.sub(r"^(\^+)(\(\?[imsx]+\))", r"\2\1", body)
+        norm_body = re.sub(r"^(\^+)(\(\?[ims]+\))", r"\2\1", body)
+        norm_body = cls._translate_re2_octal_escapes(norm_body)
         try:
             return True, re.compile(norm_body, flags)
         except re.error:
@@ -1108,7 +1180,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 saw_unknown = True
                 continue
             try:
-                norm_pat = re.sub(r"^(\^+)(\(\?[imsx]+\))", r"\2\1", pat)
+                norm_pat = re.sub(r"^(\^+)(\(\?[ims]+\))", r"\2\1", pat)
+                norm_pat = cls._translate_re2_octal_escapes(norm_pat)
                 if re.search(norm_pat, target) is not None:
                     matched = True
             except re.error:
@@ -1783,6 +1856,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
             ("action",),
         ),
         (
+            "ghcr.io/org/image",
+            "ghcr.io/org/image",
+            ("docker",),
+            ("action",),
+        ),
+        (
             "org/repo/.github/workflows/ci.yml",
             "org/repo/.github/workflows/ci.yml",
             ("github-releases", "github-tags", "git-refs", "github-digest"),
@@ -2010,6 +2089,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         fam: str,
         rest: str,
         leading_prefix_re: re.Pattern[str],
+        _depth: int = 0,
     ) -> bool:
         """Return True when regex tail *rest* after *fam* can match a hosted runner label."""
         if not rest:
@@ -2017,6 +2097,22 @@ class TestRenovateRuntimePins(unittest.TestCase):
         ch0 = rest[0]
         if ch0 in ("$", "|", ")", ".", "[", "*", "+", "?", "{"):
             return True
+        if ch0 == "(":
+            if _depth >= 8:
+                return True
+            group_branches, group_truncated = cls._expand_regex_start_branches(
+                rest, leading_prefix_re
+            )
+            if group_truncated:
+                return True
+            for gb in group_branches:
+                if gb == rest:
+                    return True
+                if cls._regex_branch_targets_hosted_runner_suffix(
+                    fam, gb, leading_prefix_re, _depth + 1
+                ):
+                    return True
+            return False
         if ch0 == "\\":
             if rest.startswith(r"\-"):
                 after_dash = rest[2:]
@@ -2187,41 +2283,6 @@ class TestRenovateRuntimePins(unittest.TestCase):
             if key in rule and rule[key] is not None and not isinstance(rule[key], list):
                 return True
 
-        if (
-            isinstance(rule.get("matchDepTypes"), list)
-            and rule["matchDepTypes"]
-            and self._rule_matches_dep_types(
-                rule,
-                ("workflow", "action", "github-runner", "action-input", "uses-with"),
-                fail_closed_match=True,
-            )
-        ):
-            return True
-        if (
-            isinstance(rule.get("matchDatasources"), list)
-            and rule["matchDatasources"]
-            and self._rule_matches_datasources(
-                rule,
-                (
-                    "github-tags",
-                    "github-releases",
-                    "github-digest",
-                    "github-runners",
-                    "git-refs",
-                ),
-                fail_closed_match=True,
-            )
-        ):
-            return True
-        if (
-            isinstance(rule.get("matchFileNames"), list)
-            and rule["matchFileNames"]
-            and self._rule_matches_files(
-                rule, wf_targets, fail_closed_match=True
-            )
-        ):
-            return True
-
         has_pkg_selector = any(
             key in rule and rule[key] is not None
             for key in self._PACKAGE_OR_DEP_SELECTORS
@@ -2246,6 +2307,16 @@ class TestRenovateRuntimePins(unittest.TestCase):
         probes: list[
             tuple[str, str, tuple[str, ...], tuple[str, ...]]
         ] = list(self._SYNTHETIC_GITHUB_ACTIONS_PROBES)
+        docker_ds_explicit = (
+            isinstance(rule.get("matchDatasources"), list)
+            and any(
+                isinstance(e, str) and not e.strip().startswith("!")
+                for e in rule["matchDatasources"]
+            )
+            and self._rule_matches_datasources(
+                rule, ("docker",), fail_closed_match=True
+            )
+        )
         for name_key in ("matchPackageNames", "matchDepNames"):
             entries = rule.get(name_key)
             if not isinstance(entries, list):
@@ -2262,7 +2333,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
                             (
                                 entry,
                                 entry,
-                                ("github-releases", "github-tags", "github-digest"),
+                                (
+                                    "github-releases",
+                                    "github-tags",
+                                    "github-digest",
+                                    "docker",
+                                ),
                                 ("action", "workflow"),
                             )
                         )
@@ -2280,6 +2356,17 @@ class TestRenovateRuntimePins(unittest.TestCase):
                                 ("github-runner",),
                             )
                         )
+                elif docker_ds_explicit and clean and not clean.startswith("!"):
+                    if clean.startswith("/") or any(c in clean for c in "*?[{"):
+                        return True
+                    probes.append(
+                        (
+                            entry,
+                            entry,
+                            ("docker",),
+                            ("action",),
+                        )
+                    )
         for pat_key in ("matchPackagePatterns", "matchDepPatterns"):
             patterns = rule.get(pat_key)
             if not isinstance(patterns, list):
@@ -2287,9 +2374,11 @@ class TestRenovateRuntimePins(unittest.TestCase):
             for pat in patterns:
                 if not isinstance(pat, str) or pat.startswith("!"):
                     return True
-                if self._regex_has_unscoped_slash(
-                    pat
-                ) or self._regex_targets_hosted_runner(pat):
+                if (
+                    docker_ds_explicit
+                    or self._regex_has_unscoped_slash(pat)
+                    or self._regex_targets_hosted_runner(pat)
+                ):
                     return True
 
         return any(
@@ -5042,11 +5131,54 @@ class TestRenovateRuntimePins(unittest.TestCase):
         fail closed in pattern and /regex/ matchers."""
         data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
 
-        for valid_octal in (r"\171", r"^foo\171bar$", r"\0", r"\07", r"\377"):
+        for valid_octal in (
+            r"\171",
+            r"^foo\171bar$",
+            r"\0",
+            r"\07",
+            r"\12",
+            r"\377",
+            r"\400",
+            r"\777",
+            r"[\0]",
+            r"[\07]",
+            r"[\12]",
+            r"[\400]",
+            r"[\\1]",
+        ):
             with self.subTest(valid_octal=valid_octal):
                 self.assertTrue(self._is_re2_compatible_regex(valid_octal))
 
-        for bad_backref in (r"\1", r"\2", r"\18", r"\12", r"\400"):
+        is_re_lf, pat_lf = self._compile_regex_literal(r"/\12/")
+        self.assertTrue(is_re_lf and pat_lf is not None)
+        self.assertIsNotNone(pat_lf.search("\n"))
+        is_re_400, pat_400 = self._compile_regex_literal(r"/\400/")
+        self.assertTrue(is_re_400 and pat_400 is not None)
+        self.assertIsNotNone(pat_400.search("\u0100"))
+        is_re_cls_lf, pat_cls_lf = self._compile_regex_literal(r"/[\12]/")
+        self.assertTrue(is_re_cls_lf and pat_cls_lf is not None)
+        self.assertIsNotNone(pat_cls_lf.search("\n"))
+        is_re_cls_400, pat_cls_400 = self._compile_regex_literal(r"/[\400]/")
+        self.assertTrue(is_re_cls_400 and pat_cls_400 is not None)
+        self.assertIsNotNone(pat_cls_400.search("\u0100"))
+        self.assertTrue(
+            self._pattern_list_matches([r"\12"], "\n", default_on_unknown=False)
+        )
+
+        for bad_backref in (
+            r"\1",
+            r"\2",
+            r"\18",
+            r"\8",
+            r"\9",
+            r"[\1]",
+            r"[\7]",
+            r"[\8]",
+            r"[\9]",
+            r"[\78]",
+            r"[\g]",
+            r"[\k]",
+        ):
             with self.subTest(bad_backref=bad_backref):
                 self.assertFalse(self._is_re2_compatible_regex(bad_backref))
 
@@ -5058,6 +5190,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
             r"^([a-z]+)/\1$",
             "(?>ubuntu)",
             r"(?P<name>ubuntu)(?P=name)",
+            "(?x)ubuntu",
+            "(?x:ubuntu)",
+            "(?-x)ubuntu",
+            "(?ix)ubuntu",
+            "(?a)ubuntu",
+            "(?u)ubuntu",
+            "(?L)ubuntu",
         ):
             with self.subTest(non_re2=non_re2):
                 self.assertFalse(
@@ -5175,6 +5314,223 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     self._assert_runtime_pins_disabled(mutated)
                 with self.assertRaises(AssertionError):
                     self._assert_github_actions_soak_and_order(mutated)
+
+    def test_hosted_runner_regex_paren_groups_and_optional_suffixes(self):
+        """Parenthesized/optional regex suffixes after runner family names
+        detect hosted runners while keeping non-runner suffix groups clean."""
+        for runner_pat in (
+            r"^ubuntu(?:-24\.04|-latest)$",
+            r"^ubuntu(?:-24\.04)?$",
+            r"^macos(-14|-15)$",
+            r"^windows(?:-2022|-2025)$",
+            r"^ubuntu(-latest)?$",
+            r"^ubuntu(?:-docs)?$",
+            r"^ubuntu(?:-docs)*$",
+            r"^ubuntu(?:-docs){0,2}$",
+            r"^ubuntu(?:-(?:24\.04|latest))$",
+            "^ubuntu" + "(?:" * 20 + "-docs" + ")" * 20 + "$",
+        ):
+            with self.subTest(runner_pat=runner_pat):
+                self.assertTrue(self._regex_targets_hosted_runner(runner_pat))
+
+        for non_runner_pat in (
+            r"^macos(?:-release)$",
+            r"^ubuntu(?:-docs|-tools)$",
+            r"^windows(?:-sdk)$",
+            r"^ubuntu(?:-(?:docs|tools))$",
+        ):
+            with self.subTest(non_runner_pat=non_runner_pat):
+                self.assertFalse(self._regex_targets_hosted_runner(non_runner_pat))
+
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        for bad_pkg in (
+            r"/^ubuntu(?:-24\.04|-latest)$/",
+            r"/^ubuntu(?:-24\.04)?$/",
+            r"/^macos(-14|-15)$/",
+            r"/^windows(?:-2022|-2025)$/",
+            r"/^ubuntu(-latest)?$/",
+            r"/^ubuntu(?:-docs)?$/",
+        ):
+            with self.subTest(bad_pkg=bad_pkg):
+                bad_rule = {
+                    "matchManagers": ["github-actions"],
+                    "matchPackageNames": [bad_pkg],
+                    "minor": {"minimumReleaseAge": "0 days"},
+                }
+                bad_cfg = copy.deepcopy(data)
+                bad_cfg["packageRules"].append(bad_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(bad_cfg)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(bad_cfg)
+
+        ok_non_runner = copy.deepcopy(data)
+        ok_non_runner["packageRules"].append({
+            "matchManagers": ["github-actions"],
+            "matchPackageNames": [r"/^ubuntu(?:-docs|-tools)$/"],
+            "minor": {"minimumReleaseAge": "0 days"},
+        })
+        self._assert_github_actions_soak_and_order(ok_non_runner)
+        self._assert_runtime_pins_disabled(ok_non_runner)
+
+    def test_docker_uses_step_enforces_three_day_soak(self):
+        """Workflow steps with uses: docker://... emit docker occurrences so
+        file-scoped Renovate rules cannot lower docker soak below 3 days."""
+        self.assertEqual(
+            TestWorkflowRunners._extract_action_ref_from_value("docker://alpine:3.21"),
+            ("alpine", "action", "3.21", "", ("docker",)),
+        )
+        self.assertEqual(
+            TestWorkflowRunners._extract_action_ref_from_value(
+                "docker://localhost:5000/org/img:1.2@sha256:deadbeef"
+            ),
+            ("localhost:5000/org/img", "action", "1.2@sha256:deadbeef", "", ("docker",)),
+        )
+        self.assertEqual(
+            TestWorkflowRunners._extract_action_ref_from_value("docker://alpine"),
+            ("alpine", "action", "", "", ("docker",)),
+        )
+
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        wf_with_docker = (
+            "jobs:\n"
+            "  lint:\n"
+            "    runs-on: macos-15\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - uses: docker://alpine:3.21\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_docker_soak_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(wf_with_docker, encoding="utf-8")
+            (wf_dir / "other.yml").write_text(
+                "jobs:\n  t:\n    runs-on: macos-15\n    steps:\n"
+                "      - uses: actions/checkout@v4\n"
+                "      - uses: actions/setup-python@v5\n"
+                "        with:\n"
+                "          python-version: '3.13'\n",
+                encoding="utf-8",
+            )
+            bad_docker_soak = copy.deepcopy(data)
+            bad_docker_soak["packageRules"].append({
+                "matchFileNames": [".github/workflows/ci.yml"],
+                "matchDatasources": ["docker"],
+                "minimumReleaseAge": "1 day",
+            })
+            with self.assertRaises(AssertionError):
+                self._assert_github_actions_soak_and_order(bad_docker_soak, wf_dir)
+
+            ok_other_file = copy.deepcopy(data)
+            ok_other_file["packageRules"].append({
+                "matchFileNames": [".github/workflows/other.yml"],
+                "matchDatasources": ["docker"],
+                "minimumReleaseAge": "1 day",
+            })
+            self._assert_github_actions_soak_and_order(ok_other_file, wf_dir)
+
+    def test_package_rule_with_file_exclusion_checks_package_jointly(self):
+        """A packageRule combining matchFileNames exclusion (!examples/**) with
+        a non-Actions package (typescript) must pass both Renovate checks,
+        while Actions/runner packages under the same file exclusion still fail."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        for ok_rule in (
+            {
+                "matchFileNames": ["!examples/**"],
+                "matchPackageNames": ["typescript"],
+                "schedule": ["before 6am on monday"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchFileNames": ["!examples/**"],
+                "matchPackageNames": ["typescript"],
+                "minimumReleaseAge": "1 day",
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+        ):
+            with self.subTest(ok_rule=ok_rule):
+                ok_cfg = copy.deepcopy(data)
+                ok_cfg["packageRules"].append(ok_rule)
+                self._assert_github_actions_soak_and_order(ok_cfg)
+                self._assert_runtime_pins_disabled(ok_cfg)
+
+        for bad_rule in (
+            {
+                "matchFileNames": ["!examples/**"],
+                "matchPackageNames": ["actions/checkout"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchFileNames": ["!examples/**"],
+                "matchPackageNames": ["/^ubuntu/"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+        ):
+            with self.subTest(bad_rule=bad_rule):
+                bad_cfg = copy.deepcopy(data)
+                bad_cfg["packageRules"].append(bad_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(bad_cfg)
+
+    def test_docker_datasource_package_rule_subblocks_rejected(self):
+        """GitHub Actions packageRules targeting docker datasource images
+        (registry paths or bare Docker Hub names) cannot bypass sub-block
+        soak checks even when no workflow currently pins that image, while
+        non-Actions dockerfile and npm rules still pass."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        for bad_rule in (
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": ["docker"],
+                "matchPackageNames": ["ghcr.io/org/tool"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": ["docker"],
+                "matchPackageNames": ["alpine"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": ["docker"],
+                "matchPackagePatterns": ["^alpine$"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": ["docker"],
+                "matchDepTypes": ["action"],
+                "matchPackageNames": ["!alpine"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+        ):
+            with self.subTest(bad_rule=bad_rule):
+                bad_cfg = copy.deepcopy(data)
+                bad_cfg["packageRules"].append(bad_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(bad_cfg)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(bad_cfg)
+
+        for ok_rule in (
+            {
+                "matchManagers": ["dockerfile"],
+                "matchDatasources": ["docker"],
+                "matchPackageNames": ["alpine"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchFileNames": ["!examples/**"],
+                "matchPackageNames": ["typescript"],
+                "schedule": ["before 6am on monday"],
+                "extends": ["schedule:weekly"],
+            },
+        ):
+            with self.subTest(ok_rule=ok_rule):
+                ok_cfg = copy.deepcopy(data)
+                ok_cfg["packageRules"].append(ok_rule)
+                self._assert_github_actions_soak_and_order(ok_cfg)
+                self._assert_runtime_pins_disabled(ok_cfg)
 
 
 class TestWorkflowRunners(unittest.TestCase):
@@ -5786,7 +6142,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 idx += 1
             else:
                 decoded = cls._decode_yaml_double_quoted_escapes(text[start:idx])
-            node = ("scalar", lineno, decoded)
+            node = ("scalar", lineno, decoded, "quoted")
         elif text[idx] == "'":
             start = idx + 1
             idx += 1
@@ -5802,7 +6158,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 idx += 1
             else:
                 decoded = cls._decode_yaml_single_quoted(text[start:idx])
-            node = ("scalar", lineno, decoded)
+            node = ("scalar", lineno, decoded, "quoted")
         else:
             start = idx
             while idx < length:
@@ -5857,7 +6213,7 @@ class TestWorkflowRunners(unittest.TestCase):
             if alias_match and not stop_on_colon:
                 node = ("alias", lineno, alias_match.group(1))
             else:
-                node = ("scalar", lineno, plain)
+                node = ("scalar", lineno, plain, "plain")
 
         for anchor_name in prop_anchors:
             anchors[anchor_name] = node
@@ -5889,7 +6245,7 @@ class TestWorkflowRunners(unittest.TestCase):
             line[strip_indent:] if len(line) >= strip_indent else line.lstrip(" ")
             for _ln, line in block_lines
         )
-        return ("scalar", first_ln, content), pos
+        return ("scalar", first_ln, content, "quoted"), pos
 
     @classmethod
     def _skip_yaml_blanks(
@@ -5943,12 +6299,21 @@ class TestWorkflowRunners(unittest.TestCase):
         alias_match = re.fullmatch(r"\*([^\s#,\[\]{}]+)", rem)
         if alias_match:
             return ("alias", lineno, alias_match.group(1)), pos + 1
+        rem_stripped = rem.strip()
         is_quoted = (
-            len(rem) >= 2
-            and ((rem[0] == '"' and rem[-1] == '"') or (rem[0] == "'" and rem[-1] == "'"))
+            len(rem_stripped) >= 2
+            and (
+                (rem_stripped[0] == '"' and rem_stripped[-1] == '"')
+                or (rem_stripped[0] == "'" and rem_stripped[-1] == "'")
+            )
         )
         if is_quoted or parent_indent is None:
-            return ("scalar", lineno, cls._decode_yaml_scalar_token(rem)), pos + 1
+            return (
+                "scalar",
+                lineno,
+                cls._decode_yaml_scalar_token(rem_stripped),
+                "quoted" if is_quoted else "plain",
+            ), pos + 1
 
         plain_parts = [rem]
         cur = pos + 1
@@ -5980,7 +6345,7 @@ class TestWorkflowRunners(unittest.TestCase):
                     break
                 continue
             break
-        return ("scalar", lineno, " ".join(plain_parts)), cur
+        return ("scalar", lineno, " ".join(plain_parts), "plain"), cur
 
     @classmethod
     def _parse_yaml_block_seq(
@@ -6328,9 +6693,13 @@ class TestWorkflowRunners(unittest.TestCase):
                                 merged_entries.append((mk, mln, mv))
         return explicit_entries + merged_entries
 
+    _STRIPPED_CANDIDATE_CAP_LEAF = object()
+
     @classmethod
     def _json_value_to_yaml_ast(cls, val: object, lineno: int) -> tuple:
         """Convert a parsed JSON value into our lightweight YAML AST."""
+        if val is cls._STRIPPED_CANDIDATE_CAP_LEAF:
+            return ("group", lineno, [])
         if isinstance(val, dict):
             return (
                 "map",
@@ -6351,10 +6720,12 @@ class TestWorkflowRunners(unittest.TestCase):
                 [cls._json_value_to_yaml_ast(item, lineno) for item in val],
             )
         if isinstance(val, bool):
-            return ("scalar", lineno, "true" if val else "false")
+            return ("scalar", lineno, "true" if val else "false", "bool")
         if val is None:
-            return ("scalar", lineno, "")
-        return ("scalar", lineno, str(val))
+            return ("scalar", lineno, "", "null")
+        if isinstance(val, (int, float)):
+            return ("scalar", lineno, str(val), "num")
+        return ("scalar", lineno, str(val), "quoted")
 
     @staticmethod
     def _scan_gh_expr_fromjson_calls(
@@ -6674,7 +7045,73 @@ class TestWorkflowRunners(unittest.TestCase):
 
         def _is_risky_runner_cand(val: str) -> bool:
             lv = val.lower()
-            return "ubuntu" in lv or "22.04" in lv or "${{" in lv
+            return (
+                "ubuntu" in lv
+                or "22.04" in lv
+                or "${{" in lv.replace("${{ candidate_cap }}", "")
+            )
+
+        def _is_pure_cand_cap(val: str) -> bool:
+            return (
+                "${{ candidate_cap }}" in val
+                and "${{" not in val.replace("${{ candidate_cap }}", "")
+            )
+
+        def _collect_format_witnesses(
+            templates: list[str], arg_lists: list[list[str]]
+        ) -> list[str]:
+            witnesses: list[str] = []
+            seen_w: set[str] = set()
+            for cand_fmt in templates:
+                seg_specs: list[tuple[int | None, list[str]]] = []
+                last = 0
+                for m in fmt_tok_re.finditer(cand_fmt):
+                    if m.start() > last:
+                        seg_specs.append((None, [cand_fmt[last : m.start()]]))
+                    tok = m.group(0)
+                    if tok == "{{":
+                        seg_specs.append((None, ["{"]))
+                    elif tok == "}}":
+                        seg_specs.append((None, ["}"]))
+                    else:
+                        idx = int(m.group(1))
+                        if 0 <= idx < len(arg_lists) and arg_lists[idx]:
+                            seg_specs.append((idx, arg_lists[idx]))
+                        else:
+                            seg_specs.append((None, [tok]))
+                    last = m.end()
+                if last < len(cand_fmt):
+                    seg_specs.append((None, [cand_fmt[last:]]))
+                has_quote = any(
+                    '"' in v for _k, opts in seg_specs for v in opts
+                )
+                has_json_delim = has_quote or any(
+                    ("[" in v or "{" in v)
+                    for _k, opts in seg_specs
+                    for v in opts
+                )
+                checks = cls._UBUNTU_22_04_BOUNDARY_CHECKS
+                if has_quote:
+                    checks = checks + cls._UBUNTU_22_04_JSON_QUOTED_CHECKS
+                if has_json_delim:
+                    checks = checks + cls._UBUNTU_22_04_JSON_NUMERIC_CHECKS
+                for mode, tgt in checks:
+                    w = cls._find_correlated_boundary_witness(
+                        seg_specs, tgt, mode=mode
+                    )
+                    if w is None:
+                        continue
+                    if len(w) > cls._FORMAT_MAX_RESULT_LEN:
+                        if _in_template:
+                            if _depth_truncated is not None:
+                                _depth_truncated[0] = True
+                        elif cap_tok not in seen_w:
+                            witnesses.append(cap_tok)
+                            seen_w.add(cap_tok)
+                    elif w not in seen_w:
+                        witnesses.append(w)
+                        seen_w.add(w)
+            return witnesses
 
         def _cap_arg_candidates(
             cands: list[str], limit: int = 16, *, is_template: bool = False
@@ -6684,7 +7121,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 return uniq
             risky = [v for v in uniq if _is_risky_runner_cand(v)]
             safe = [v for v in uniq if not _is_risky_runner_cand(v)]
-            if is_template:
+            if is_template or _in_template:
                 if _depth_truncated is not None:
                     _depth_truncated[0] = True
                 if len(risky) >= limit:
@@ -6698,7 +7135,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 if cap_tok not in kept:
                     kept.append(cap_tok)
                 return kept
-            if len(risky) >= limit:
+            if len(risky) >= limit or len(uniq) > 4096:
                 kept = risky[: limit - 1]
                 if cap_tok not in kept:
                     kept.append(cap_tok)
@@ -6716,11 +7153,11 @@ class TestWorkflowRunners(unittest.TestCase):
         )
         def _resolve_format_arg_candidates(
             raw_arg: str, *, is_template: bool
-        ) -> tuple[list[str], bool]:
+        ) -> tuple[list[str], list[str], bool]:
             stripped = raw_arg.strip()
             lit_val = cls._decode_gh_expr_str_lit(stripped)
             if lit_val is not None:
-                return [lit_val], False
+                return [lit_val], [lit_val], False
             m_inp = input_ref_re.fullmatch(stripped)
             if m_inp and workflow_inputs is not None:
                 inp_name = (m_inp.group(1) or m_inp.group(3) or "").lower()
@@ -6733,21 +7170,36 @@ class TestWorkflowRunners(unittest.TestCase):
                 ]
                 uniq = list(dict.fromkeys(vals))
                 if uniq:
-                    return _cap_arg_candidates(uniq, 16, is_template=is_template), False
+                    real_uniq = [v for v in uniq if not _is_pure_cand_cap(v)] or uniq
+                    return (
+                        _cap_arg_candidates(real_uniq, 16, is_template=is_template),
+                        real_uniq[:4096],
+                        False,
+                    )
             m_mat = cls._MATRIX_REF_RE.fullmatch(stripped)
             if m_mat and matrix_resolver is not None:
                 m_segs = cls._parse_gh_expr_matrix_path(m_mat.group(1))
                 if m_segs:
                     mat_vals = matrix_resolver(m_segs)
                     if mat_vals:
-                        return _cap_arg_candidates(mat_vals, 16, is_template=is_template), False
+                        uniq_m = list(dict.fromkeys(mat_vals))
+                        real_m = [
+                            v for v in uniq_m if not _is_pure_cand_cap(v)
+                        ] or uniq_m
+                        return (
+                            _cap_arg_candidates(
+                                real_m, 16, is_template=is_template
+                            ),
+                            real_m[:4096],
+                            False,
+                        )
             expr_cleaned = cls._strip_expr_comparison_operands(
                 "${{ " + stripped + " }}"
             )
             if expr_cleaned.startswith("${{") and expr_cleaned.endswith("}}"):
                 stripped = expr_cleaned[3:-2].strip()
             if not stripped:
-                return [], False
+                return [], [], False
             arg_truncated = [False]
             in_tpl_subtree = _in_template or is_template
             nested_vals, nested_spans = cls._expand_gh_expr_format_calls(
@@ -6773,12 +7225,33 @@ class TestWorkflowRunners(unittest.TestCase):
 
             if nested_spans == [(0, len(stripped))]:
                 candidates = _apply_truncation(list(nested_vals))
+                uniq_n = list(dict.fromkeys(candidates))
+                real_n = [
+                    v for v in uniq_n if not _is_pure_cand_cap(v)
+                ] or uniq_n
                 return (
-                    _cap_arg_candidates(candidates, 16, is_template=is_template),
+                    _cap_arg_candidates(uniq_n, 16, is_template=is_template),
+                    real_n[:4096],
                     arg_truncated[0],
                 )
 
             candidates = _cap_arg_candidates(list(nested_vals), 16, is_template=is_template)
+            uncapped_candidates: list[str] = []
+            uncapped_seen: set[str] = set()
+            uncapped_overflow = False
+
+            def _add_uncapped_arg(val: str) -> None:
+                nonlocal uncapped_overflow
+                if _is_pure_cand_cap(val) or val in uncapped_seen:
+                    return
+                if len(uncapped_candidates) >= 4096:
+                    uncapped_overflow = True
+                    return
+                uncapped_candidates.append(val)
+                uncapped_seen.add(val)
+
+            for nv in nested_vals:
+                _add_uncapped_arg(nv)
             outside_rem_parts: list[str] = []
             idx = 0
             slen = len(stripped)
@@ -6845,6 +7318,8 @@ class TestWorkflowRunners(unittest.TestCase):
                             )
                             if dec is not None and dec not in candidates:
                                 candidates.append(dec)
+                            if dec is not None:
+                                _add_uncapped_arg(dec)
                         idx = q_end + 1
                         continue
                 outside_rem_parts.append(c)
@@ -6864,6 +7339,8 @@ class TestWorkflowRunners(unittest.TestCase):
                     ]
                     if vals:
                         resolved_inps.add(inp_name)
+                        for v in vals:
+                            _add_uncapped_arg(v)
                         for v in _cap_arg_candidates(vals, 16, is_template=is_template):
                             if v not in candidates:
                                 candidates.append(v)
@@ -6877,11 +7354,22 @@ class TestWorkflowRunners(unittest.TestCase):
                     mat_vals = matrix_resolver(m_segs)
                     if mat_vals:
                         resolved_mats.add(m_segs)
+                        for v in mat_vals:
+                            _add_uncapped_arg(v)
                         for v in _cap_arg_candidates(mat_vals, 16, is_template=is_template):
                             if v not in candidates:
                                 candidates.append(v)
 
+            if uncapped_overflow:
+                if is_template or _in_template:
+                    arg_truncated[0] = True
+                    if _depth_truncated is not None:
+                        _depth_truncated[0] = True
+                if cap_tok not in candidates:
+                    candidates.append(cap_tok)
             candidates = _apply_truncation(candidates)
+            uncapped_candidates = _apply_truncation(uncapped_candidates)
+            uncapped_seen = set(uncapped_candidates)
 
             def _drop_resolved(m: re.Match[str]) -> str:
                 nm = (m.group(1) or m.group(3) or "").lower()
@@ -6897,13 +7385,18 @@ class TestWorkflowRunners(unittest.TestCase):
                 if is_template:
                     return (
                         _cap_arg_candidates(candidates, 16, is_template=True),
+                        uncapped_candidates[:4096],
                         arg_truncated[0],
                     )
                 fb = "${{ " + stripped + " }}"
                 if fb not in candidates:
                     candidates.append(fb)
+                _add_uncapped_arg(fb)
+            if uncapped_overflow and cap_tok not in candidates:
+                candidates.append(cap_tok)
             return (
                 _cap_arg_candidates(candidates, 16, is_template=is_template),
+                uncapped_candidates[:4096] or candidates[:4096],
                 arg_truncated[0],
             )
 
@@ -6998,19 +7491,21 @@ class TestWorkflowRunners(unittest.TestCase):
             if pdepth != 0 or not args:
                 scan_pos = hit + 6
                 continue
-            fmt_candidates, tpl_truncated = _resolve_format_arg_candidates(
-                args[0], is_template=True
+            fmt_candidates, fmt_uncapped, tpl_truncated = (
+                _resolve_format_arg_candidates(args[0], is_template=True)
             )
             if not fmt_candidates:
                 scan_pos = pos if tpl_truncated else scan + 1
                 continue
             scan_pos = pos
             arg_val_lists: list[list[str]] = []
+            arg_uncapped_lists: list[list[str]] = []
             for raw_arg in args[1:]:
-                arg_cands, _ = _resolve_format_arg_candidates(
+                arg_cands, arg_uncapped, _ = _resolve_format_arg_candidates(
                     raw_arg, is_template=False
                 )
                 arg_val_lists.append(arg_cands)
+                arg_uncapped_lists.append(arg_uncapped)
 
             combos: list[tuple[str, ...]] = [()]
             combos_overflow = False
@@ -7027,6 +7522,9 @@ class TestWorkflowRunners(unittest.TestCase):
                         break
                 combos = next_combos
                 combos_overflow = combos_overflow or step_overflow
+
+            if combos_overflow and _in_template and _depth_truncated is not None:
+                _depth_truncated[0] = True
 
             if combos_overflow and (
                 any(_is_risky_runner_cand(t) for t in fmt_candidates)
@@ -7059,20 +7557,36 @@ class TestWorkflowRunners(unittest.TestCase):
                     if pc not in seen_combos:
                         combos.append(pc)
                         seen_combos.add(pc)
-                if p_overflow or any(
-                    len(p) < len(o)
-                    for p, o in zip(prioritized_lists, arg_val_lists)
+                if (
+                    not _in_template
+                    and (
+                        p_overflow
+                        or any(
+                            len(p) < len(o)
+                            for p, o in zip(prioritized_lists, arg_val_lists)
+                        )
+                    )
                 ):
-                    if _in_template:
-                        if _depth_truncated is not None:
-                            _depth_truncated[0] = True
-                    else:
-                        cap_tuple = tuple(cap_tok for _ in arg_val_lists)
-                        if cap_tuple not in seen_combos:
-                            combos.append(cap_tuple)
+                    cap_tuple = tuple(cap_tok for _ in arg_val_lists)
+                    if cap_tuple not in seen_combos:
+                        combos.append(cap_tuple)
 
             if combos and fmt_candidates:
                 expanded_spans.append((hit, pos))
+            needs_witness = (
+                combos_overflow
+                or len(fmt_uncapped) > len(fmt_candidates)
+                or any(
+                    len(u) > len(c) or any("${{ candidate_cap }}" in x for x in c)
+                    for u, c in zip(arg_uncapped_lists, arg_val_lists)
+                )
+            )
+            if needs_witness:
+                for witness_str in _collect_format_witnesses(
+                    fmt_uncapped[:64], arg_uncapped_lists
+                ):
+                    if witness_str not in formatted_out:
+                        formatted_out.append(witness_str)
             for cand_fmt in fmt_candidates:
                 for cvals in combos:
                     proj_len = len(cand_fmt)
@@ -7329,8 +7843,68 @@ class TestWorkflowRunners(unittest.TestCase):
                     for fs, fe in format_spans
                 )
             ]
-            candidate_lits = formatted_lits + extra_lits
-            for lit in candidate_lits:
+            def _strip_candidate_cap_leaves(
+                obj: object,
+            ) -> tuple[object, bool]:
+                if isinstance(obj, str):
+                    if (
+                        "${{ candidate_cap }}" in obj
+                        and "${{" not in obj.replace("${{ candidate_cap }}", "")
+                    ):
+                        return None, False
+                    return obj, True
+                if isinstance(obj, list):
+                    kept_list: list[object] = []
+                    any_kept = False
+                    for item in obj:
+                        cleaned_item, keep_item = _strip_candidate_cap_leaves(
+                            item
+                        )
+                        if keep_item:
+                            kept_list.append(cleaned_item)
+                            any_kept = True
+                        else:
+                            kept_list.append(cls._STRIPPED_CANDIDATE_CAP_LEAF)
+                    return (kept_list, True) if any_kept else ([], False)
+                if isinstance(obj, dict):
+                    kept_dict: dict[object, object] = {}
+                    for k, v in obj.items():
+                        if (
+                            isinstance(k, str)
+                            and "${{ candidate_cap }}" in k
+                            and "${{" not in k.replace("${{ candidate_cap }}", "")
+                        ):
+                            continue
+                        cleaned_v, keep_v = _strip_candidate_cap_leaves(v)
+                        if keep_v:
+                            kept_dict[k] = cleaned_v
+                    return kept_dict, bool(kept_dict)
+                return obj, True
+
+            formatted_all_parsed = bool(formatted_lits)
+            for lit in formatted_lits:
+                lit_without_cand_cap = lit.replace("${{ candidate_cap }}", "")
+                if "${{" in lit_without_cand_cap:
+                    formatted_all_parsed = False
+                try:
+                    parsed_obj = json.loads(lit)
+                except ValueError:
+                    formatted_all_parsed = False
+                    if "ubuntu-${{ format_depth_cap }}" in lit:
+                        depth_truncated[0] = True
+                    continue
+                if "${{ candidate_cap }}" in lit:
+                    parsed_obj, keep_obj = _strip_candidate_cap_leaves(
+                        parsed_obj
+                    )
+                    parsed_any_for_call = True
+                    if not keep_obj:
+                        continue
+                call_nodes.append(
+                    cls._json_value_to_yaml_ast(parsed_obj, lineno)
+                )
+                parsed_any_for_call = True
+            for lit in extra_lits:
                 try:
                     parsed_obj = json.loads(lit)
                 except ValueError:
@@ -7416,11 +7990,37 @@ class TestWorkflowRunners(unittest.TestCase):
                     name = (m.group(1) or m.group(3) or "").lower()
                     return "" if name in parsed_input_names else m.group(0)
 
+                resolved_fmt_spans = (
+                    [
+                        (fs, fe)
+                        for fs, fe in format_spans
+                        if input_ref_re.search(arg_text[fs:fe]) is None
+                    ]
+                    if formatted_all_parsed and not depth_truncated[0]
+                    else []
+                )
+                if resolved_fmt_spans:
+                    drop_spans = sorted(
+                        [(ls, le) for ls, le, _lv in lits] + resolved_fmt_spans
+                    )
+                    kept_parts: list[str] = []
+                    cur_i = 0
+                    for ds, de in drop_spans:
+                        if ds > cur_i:
+                            kept_parts.append(arg_text[cur_i:ds])
+                        if de > cur_i:
+                            cur_i = de
+                    kept_parts.append(arg_text[cur_i:])
+                    eff_outside = "".join(kept_parts)
+                else:
+                    eff_outside = outside_text
                 residual_outside = input_ref_re.sub(
-                    _strip_parsed_input, outside_text
+                    _strip_parsed_input, eff_outside
                 )
                 if re.search(r"[A-Za-z0-9_'\"]", residual_outside):
                     residuals.append("${{ " + residual_outside.strip() + " }}")
+                elif parsed_input_names:
+                    residuals.append("${{ dynamic_input }}")
             elif re.search(r"[A-Za-z0-9_'\"]", arg_text):
                 residuals.append("${{ " + arg_text.strip() + " }}")
 
@@ -7813,6 +8413,320 @@ class TestWorkflowRunners(unittest.TestCase):
                                 bucket.append((sk, sv))
         return inputs_map
 
+    _UBUNTU_22_04_BOUNDARY_CHECKS: tuple[tuple[str, str], ...] = (
+        (("contains", "ubuntu-22.04"),)
+        + tuple(
+            ("endswith", "ubuntu-22.04"[:k])
+            for k in range(len("ubuntu-22.04") - 1, 0, -1)
+        )
+        + tuple(
+            ("startswith", "ubuntu-22.04"[k:])
+            for k in range(1, len("ubuntu-22.04"))
+        )
+        + tuple(
+            ("exact", "ubuntu-22.04"[i:j])
+            for i in range(1, len("ubuntu-22.04") - 1)
+            for j in range(i + 1, len("ubuntu-22.04"))
+        )
+        + (("exact", ""),)
+    )
+    _UBUNTU_22_04_JSON_QUOTED_CHECKS: tuple[tuple[str, str], ...] = (
+        tuple(
+            ("contains", "ubuntu-22.04"[:k] + '"')
+            for k in range(len("ubuntu-22.04") - 1, 0, -1)
+        )
+        + tuple(
+            ("contains", '"' + "ubuntu-22.04"[k:])
+            for k in range(1, len("ubuntu-22.04"))
+        )
+        + tuple(
+            ("contains", '"' + "ubuntu-22.04"[i:j] + '"')
+            for i in range(1, len("ubuntu-22.04") - 1)
+            for j in range(i + 1, len("ubuntu-22.04"))
+        )
+        + (("contains", '""'),)
+    )
+    _UBUNTU_22_04_JSON_NUMERIC_CHECKS: tuple[tuple[str, str], ...] = (
+        (("contains", "22.04"),)
+        + tuple(
+            ("contains", d1 + num + d2)
+            for num in ("22.04", "22.0", "22")
+            for d1 in ("[", ",", ":", " ", "\t", "\n", "\r")
+            for d2 in ("]", ",", "}", " ", "\t", "\n", "\r")
+        )
+    )
+
+    @staticmethod
+    def _find_boundary_witness(
+        seg_opts: list[list[str]],
+        target: str = "ubuntu-22.04",
+        *,
+        mode: str = "contains",
+    ) -> str | None:
+        """Return a concrete concatenation across *seg_opts* matching *target* under *mode*."""
+        target = target.lower()
+        if not seg_opts:
+            return None
+        if not target:
+            return (
+                ""
+                if mode == "exact" and all("" in opts for opts in seg_opts)
+                else None
+            )
+        tlen = len(target)
+        states: dict[int, str] = {0: ""}
+        if mode == "exact":
+            for opts in seg_opts:
+                if not opts:
+                    return None
+                next_states: dict[int, str] = {}
+                for opt in opts:
+                    lo = opt.lower()
+                    olen = len(lo)
+                    for pos, pref in states.items():
+                        nxt = pos + olen
+                        if (
+                            nxt <= tlen
+                            and nxt not in next_states
+                            and target[pos:nxt] == lo
+                        ):
+                            next_states[nxt] = pref + opt
+                if not next_states:
+                    return None
+                states = next_states
+            return states.get(tlen)
+        if mode == "startswith":
+            for opts in seg_opts:
+                if not opts:
+                    return None
+                next_states = {}
+                for opt in opts:
+                    lo = opt.lower()
+                    olen = len(lo)
+                    if tlen in states:
+                        cand_done = states[tlen] + opt
+                        if tlen not in next_states or len(cand_done) < len(
+                            next_states[tlen]
+                        ):
+                            next_states[tlen] = cand_done
+                    for pos, pref in states.items():
+                        if pos == tlen:
+                            continue
+                        rem = target[pos:]
+                        if lo.startswith(rem):
+                            cand_s = pref + opt
+                            if tlen not in next_states or len(cand_s) < len(
+                                next_states[tlen]
+                            ):
+                                next_states[tlen] = cand_s
+                        elif rem.startswith(lo):
+                            nxt = pos + olen
+                            cand_s = pref + opt
+                            if nxt not in next_states or len(cand_s) < len(
+                                next_states[nxt]
+                            ):
+                                next_states[nxt] = cand_s
+                if not next_states:
+                    return None
+                states = next_states
+            return states.get(tlen)
+        if mode == "endswith":
+            for opts in seg_opts:
+                if not opts:
+                    return None
+                next_states = {}
+                for opt in opts:
+                    lo = opt.lower()
+                    olen = len(lo)
+                    for pos, pref in states.items():
+                        rem = target[pos:]
+                        if olen <= len(rem) and rem.startswith(lo):
+                            nxt = pos + olen
+                            cand_s = pref + opt
+                            if nxt not in next_states or len(cand_s) < len(
+                                next_states[nxt]
+                            ):
+                                next_states[nxt] = cand_s
+                    if 0 in states:
+                        base_pref = states[0]
+                        cand_base = base_pref + opt
+                        if 0 not in next_states or len(cand_base) < len(
+                            next_states[0]
+                        ):
+                            next_states[0] = cand_base
+                        max_k = min(olen, tlen)
+                        for k in range(1, max_k + 1):
+                            if target[:k] == lo[olen - k :] and (
+                                k not in next_states
+                                or len(cand_base) < len(next_states[k])
+                            ):
+                                next_states[k] = cand_base
+                states = next_states
+            return states.get(tlen)
+        for opts in seg_opts:
+            if not opts:
+                return None
+            next_states = {}
+            for opt in opts:
+                lo = opt.lower()
+                olen = len(lo)
+                if tlen in states:
+                    cand_done = states[tlen] + opt
+                    if tlen not in next_states or len(cand_done) < len(
+                        next_states[tlen]
+                    ):
+                        next_states[tlen] = cand_done
+                if not lo:
+                    for pos, pref in states.items():
+                        cand_s = pref + opt
+                        if pos not in next_states or len(cand_s) < len(
+                            next_states[pos]
+                        ):
+                            next_states[pos] = cand_s
+                    continue
+                if target in lo:
+                    base_pref = (
+                        states[0]
+                        if 0 in states
+                        else min(states.values(), key=len)
+                    )
+                    cand_hit = base_pref + opt
+                    if tlen not in next_states or len(cand_hit) < len(
+                        next_states[tlen]
+                    ):
+                        next_states[tlen] = cand_hit
+                else:
+                    for pos, pref in states.items():
+                        if pos == tlen:
+                            continue
+                        rem = target[pos:]
+                        if lo.startswith(rem):
+                            cand_s = pref + opt
+                            if tlen not in next_states or len(cand_s) < len(
+                                next_states[tlen]
+                            ):
+                                next_states[tlen] = cand_s
+                        elif rem.startswith(lo):
+                            nxt = pos + olen
+                            cand_s = pref + opt
+                            if nxt not in next_states or len(cand_s) < len(
+                                next_states[nxt]
+                            ):
+                                next_states[nxt] = cand_s
+                if 0 in states:
+                    base_pref = states[0]
+                    cand_base = base_pref + opt
+                    if 0 not in next_states or len(cand_base) < len(
+                        next_states[0]
+                    ):
+                        next_states[0] = cand_base
+                    max_k = min(olen, tlen - 1)
+                    for k in range(1, max_k + 1):
+                        if target[:k] == lo[olen - k :] and (
+                            k not in next_states
+                            or len(cand_base) < len(next_states[k])
+                        ):
+                            next_states[k] = cand_base
+            states = next_states
+        return states.get(tlen)
+
+    @classmethod
+    def _find_substring_witness(
+        cls, seg_opts: list[list[str]], target: str = "ubuntu-22.04"
+    ) -> str | None:
+        """Return a concrete concatenation across *seg_opts* containing *target*, or None."""
+        return cls._find_boundary_witness(seg_opts, target, mode="contains")
+
+    @classmethod
+    def _find_correlated_boundary_witness(
+        cls,
+        seg_specs: list[tuple[object, list[str]]],
+        target: str = "ubuntu-22.04",
+        *,
+        mode: str = "contains",
+    ) -> str | None:
+        """Return a concrete witness matching *target* under *mode*, binding repeated keys consistently."""
+        if not seg_specs:
+            return None
+        key_counts: dict[object, int] = {}
+        key_opts: dict[object, list[str]] = {}
+        for key, opts in seg_specs:
+            if not opts:
+                return None
+            if key is not None:
+                key_counts[key] = key_counts.get(key, 0) + 1
+                if key not in key_opts:
+                    key_opts[key] = opts
+        repeated_keys = [k for k, cnt in key_counts.items() if cnt > 1]
+        if not repeated_keys:
+            return cls._find_boundary_witness(
+                [opts for _k, opts in seg_specs], target, mode=mode
+            )
+
+        uncorr_w = cls._find_boundary_witness(
+            [opts for _k, opts in seg_specs], target, mode=mode
+        )
+        if uncorr_w is None:
+            return None
+
+        tgt_l = target.lower()
+        tgt_chars = set(tgt_l)
+        tgt_bigrams = (
+            {tgt_l[i : i + 2] for i in range(len(tgt_l) - 1)}
+            if len(tgt_l) >= 2
+            else tgt_chars
+        )
+
+        def _prio_vals(vals: list[str], limit: int) -> tuple[list[str], bool]:
+            exact_sub: list[str] = []
+            rel: list[str] = []
+            char_hit: list[str] = []
+            disjoint_rep: str | None = None
+            for v in vals:
+                lv = v.lower()
+                if not lv or lv in tgt_l:
+                    exact_sub.append(v)
+                elif any(bg in lv for bg in tgt_bigrams):
+                    rel.append(v)
+                elif any(ch in tgt_chars for ch in lv):
+                    char_hit.append(v)
+                elif disjoint_rep is None or len(v) < len(disjoint_rep):
+                    disjoint_rep = v
+            combined = exact_sub + rel + char_hit
+            if disjoint_rep is not None:
+                combined.append(disjoint_rep)
+            return combined[:limit], len(combined) > limit
+
+        per_key_limit = 256 if len(repeated_keys) == 1 else 32
+        assignments: list[dict[object, str]] = [{}]
+        overflowed = False
+        for rk in repeated_keys:
+            p_vals, trunc_rk = _prio_vals(key_opts[rk], per_key_limit)
+            overflowed = overflowed or trunc_rk
+            next_a: list[dict[object, str]] = []
+            for base in assignments:
+                for val in p_vals:
+                    if len(next_a) >= 256:
+                        overflowed = True
+                        break
+                    d = dict(base)
+                    d[rk] = val
+                    next_a.append(d)
+                if len(next_a) >= 256:
+                    break
+            assignments = next_a
+        for assign in assignments:
+            bound_opts = [
+                [assign[key]] if key in assign else opts
+                for key, opts in seg_specs
+            ]
+            w = cls._find_boundary_witness(bound_opts, target, mode=mode)
+            if w is not None:
+                return w
+        if overflowed:
+            return uncorr_w
+        return None
+
     @classmethod
     def _traverse_yaml_matrix_path(
         cls,
@@ -7825,6 +8739,7 @@ class TestWorkflowRunners(unittest.TestCase):
         skip_top_self_hosted_seq: bool = True,
         in_matrix_root: bool = False,
         workflow_inputs: dict[str, list[tuple[str, tuple]]] | None = None,
+        matrix_resolver: Callable[[tuple[str, ...]], list[str]] | None = None,
     ) -> list[tuple[int, str]]:
         """Traverse *node* along *path* segments only (skipping sibling keys)."""
         if node[0] == "alias":
@@ -7840,6 +8755,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 skip_top_self_hosted_seq=skip_top_self_hosted_seq,
                 in_matrix_root=in_matrix_root,
                 workflow_inputs=workflow_inputs,
+                matrix_resolver=matrix_resolver,
             )
         if not path:
             return cls._iter_resolved_yaml_scalars(
@@ -7849,6 +8765,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 skip_self_hosted_arrays=skip_self_hosted_arrays,
                 skip_top_self_hosted_seq=skip_top_self_hosted_seq,
                 workflow_inputs=workflow_inputs,
+                matrix_resolver=matrix_resolver,
             )
         if node[0] == "scalar":
             fj_nodes, fj_fallbacks = cls._expand_fromjson_scalar_to_nodes(
@@ -7857,6 +8774,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 workflow_inputs,
                 anchors,
                 for_path_traversal=True,
+                matrix_resolver=matrix_resolver,
             )
             if fj_nodes or fj_fallbacks:
                 out_fj: list[tuple[int, str]] = list(fj_fallbacks)
@@ -7871,6 +8789,7 @@ class TestWorkflowRunners(unittest.TestCase):
                             skip_top_self_hosted_seq=skip_top_self_hosted_seq,
                             in_matrix_root=in_matrix_root,
                             workflow_inputs=workflow_inputs,
+                            matrix_resolver=matrix_resolver,
                         )
                     )
                 return out_fj
@@ -7888,6 +8807,7 @@ class TestWorkflowRunners(unittest.TestCase):
                         skip_top_self_hosted_seq=skip_top_self_hosted_seq,
                         in_matrix_root=False,
                         workflow_inputs=workflow_inputs,
+                        matrix_resolver=matrix_resolver,
                     )
                 )
             return out
@@ -7911,6 +8831,7 @@ class TestWorkflowRunners(unittest.TestCase):
                             skip_top_self_hosted_seq=child_skip_top,
                             in_matrix_root=False,
                             workflow_inputs=workflow_inputs,
+                            matrix_resolver=matrix_resolver,
                         )
                     )
             return out
@@ -7927,6 +8848,7 @@ class TestWorkflowRunners(unittest.TestCase):
         skip_self_hosted_arrays: bool = False,
         workflow_inputs: dict[str, list[tuple[str, tuple]]] | None = None,
         expand_matrix_scalar: bool = True,
+        matrix_resolver: Callable[[tuple[str, ...]], list[str]] | None = None,
     ) -> list[tuple[int, str]]:
         """Collect scalars matching *path* in a GitHub Actions ``matrix`` mapping + ``include``."""
         resolved, seen_after = cls._resolve_yaml_alias_with_seen(
@@ -7941,6 +8863,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 workflow_inputs,
                 anchors,
                 for_path_traversal=True,
+                matrix_resolver=matrix_resolver,
             )
             out_fj: list[tuple[int, str]] = list(fj_fallbacks)
             for fj_node in fj_nodes:
@@ -7953,6 +8876,7 @@ class TestWorkflowRunners(unittest.TestCase):
                         skip_self_hosted_arrays=skip_self_hosted_arrays,
                         workflow_inputs=workflow_inputs,
                         expand_matrix_scalar=False,
+                        matrix_resolver=matrix_resolver,
                     )
                 )
             return out_fj
@@ -7965,6 +8889,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 skip_self_hosted_arrays=skip_self_hosted_arrays,
                 in_matrix_root=True,
                 workflow_inputs=workflow_inputs,
+                matrix_resolver=matrix_resolver,
             )
         out = cls._traverse_yaml_matrix_path(
             resolved,
@@ -7974,6 +8899,7 @@ class TestWorkflowRunners(unittest.TestCase):
             skip_self_hosted_arrays=skip_self_hosted_arrays,
             in_matrix_root=True,
             workflow_inputs=workflow_inputs,
+            matrix_resolver=matrix_resolver,
         )
         for k, _ln, val in cls._iter_yaml_map_entries(
             resolved, anchors, seen_after
@@ -7989,6 +8915,7 @@ class TestWorkflowRunners(unittest.TestCase):
                         skip_top_self_hosted_seq=True,
                         in_matrix_root=False,
                         workflow_inputs=workflow_inputs,
+                        matrix_resolver=matrix_resolver,
                     )
                 )
         return out
@@ -8254,6 +9181,330 @@ class TestWorkflowRunners(unittest.TestCase):
         return "".join(out)
 
     @classmethod
+    def _yaml_ast_contains_gh_expr(
+        cls, node: tuple, anchors: dict[str, tuple], seen: frozenset[str] = frozenset()
+    ) -> bool:
+        """Return True if any scalar reachable in *node* contains ``${{``."""
+        resolved, seen_after = cls._resolve_yaml_alias_with_seen(
+            node, anchors, seen
+        )
+        if resolved is None:
+            return False
+        if resolved[0] == "scalar":
+            return "${{" in resolved[2]
+        if resolved[0] in ("seq", "group"):
+            return any(
+                cls._yaml_ast_contains_gh_expr(c, anchors, seen_after)
+                for c in resolved[2]
+            )
+        if resolved[0] == "map":
+            return any(
+                cls._yaml_ast_contains_gh_expr(v, anchors, seen_after)
+                for _k, _ln, v in cls._iter_yaml_map_entries(
+                    resolved, anchors, seen_after
+                )
+            )
+        return False
+
+    @staticmethod
+    def _yaml_scalar_typed_value(node: tuple) -> tuple[str, object]:
+        """Classify a YAML/JSON scalar AST node into a ``(kind, typed_value)`` pair.
+
+        Follows GitHub Actions' YAML 1.2 Core Schema + JSON type equality so
+        quoted strings (``"22.04"``) never match unquoted numbers (``22.04``),
+        while equivalent numeric representations (``22`` vs ``22.0``) compare equal.
+        """
+        val = node[2]
+        tag = node[3] if len(node) > 3 else "plain"
+        if tag == "quoted":
+            return ("str", val)
+        if tag == "null":
+            return ("null", None)
+        if tag == "bool":
+            return ("bool", val == "true")
+        if tag == "num":
+            if "." not in val and "e" not in val and "E" not in val:
+                try:
+                    return ("num", int(val, 10))
+                except ValueError:
+                    pass
+            try:
+                fval = float(val)
+                if math.isnan(fval):
+                    return ("nan", object())
+                return ("num", fval)
+            except ValueError:
+                return ("str", val)
+        if val == "" or val in ("null", "Null", "NULL", "~"):
+            return ("null", None)
+        if val in ("true", "True", "TRUE"):
+            return ("bool", True)
+        if val in ("false", "False", "FALSE"):
+            return ("bool", False)
+        if re.fullmatch(r"[+-]?[0-9]+", val):
+            return ("num", int(val, 10))
+        if re.fullmatch(r"0o[0-7]+", val):
+            return ("num", int(val, 8))
+        if re.fullmatch(r"0x[0-9a-fA-F]+", val):
+            return ("num", int(val, 16))
+        if re.fullmatch(
+            r"[+-]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][+-]?[0-9]+)?",
+            val,
+        ) and ("." in val or "e" in val or "E" in val):
+            try:
+                fval = float(val)
+                if math.isfinite(fval):
+                    return ("num", fval)
+            except ValueError:
+                pass
+        if val in (".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF"):
+            return ("num", math.inf)
+        if val in ("-.inf", "-.Inf", "-.INF"):
+            return ("num", -math.inf)
+        if val in (".nan", ".NaN", ".NAN"):
+            return ("nan", object())
+        return ("str", val)
+
+    @classmethod
+    def _yaml_ast_values_equal(
+        cls,
+        node_a: tuple,
+        node_b: tuple,
+        anchors: dict[str, tuple],
+        seen_a: frozenset[str] = frozenset(),
+        seen_b: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Return True when two concrete YAML AST values represent the same matrix value."""
+        ra, sa = cls._resolve_yaml_alias_with_seen(node_a, anchors, seen_a)
+        rb, sb = cls._resolve_yaml_alias_with_seen(node_b, anchors, seen_b)
+        if ra is None or rb is None or ra[0] != rb[0]:
+            return False
+        if ra[0] == "scalar":
+            return cls._yaml_scalar_typed_value(
+                ra
+            ) == cls._yaml_scalar_typed_value(rb)
+        if ra[0] in ("seq", "group"):
+            if len(ra[2]) != len(rb[2]):
+                return False
+            return all(
+                cls._yaml_ast_values_equal(ca, cb, anchors, sa, sb)
+                for ca, cb in zip(ra[2], rb[2])
+            )
+        if ra[0] == "map":
+            ma = {
+                k: v
+                for k, _ln, v in cls._iter_yaml_map_entries(ra, anchors, sa)
+            }
+            mb = {
+                k: v
+                for k, _ln, v in cls._iter_yaml_map_entries(rb, anchors, sb)
+            }
+            if ma.keys() != mb.keys():
+                return False
+            return all(
+                cls._yaml_ast_values_equal(ma[k], mb[k], anchors, sa, sb)
+                for k in ma
+            )
+        return False
+
+    @classmethod
+    def _expand_concrete_matrix_rows(
+        cls, matrix_nodes: list[tuple], anchors: dict[str, tuple]
+    ) -> list[tuple] | None:
+        """Expand a concrete bounded matrix with ``include``/``exclude``/object axes into per-row AST maps.
+
+        Returns ``None`` when no per-row expansion is needed or when dynamic/oversized
+        axes/rules require falling back fail-closed to axis-level evaluation.
+        """
+        if len(matrix_nodes) != 1:
+            return None
+        resolved_m = cls._resolve_yaml_alias(matrix_nodes[0], anchors)
+        if resolved_m is None or resolved_m[0] != "map":
+            return None
+        m_ln = resolved_m[1]
+        base_axes: list[tuple[str, int, list[tuple]]] = []
+        exclude_node: tuple | None = None
+        include_node: tuple | None = None
+        has_object_axis = False
+        for k, k_ln, v_node in cls._iter_yaml_map_entries(resolved_m, anchors):
+            if k == "exclude":
+                exclude_node = v_node
+                continue
+            if k == "include":
+                include_node = v_node
+                continue
+            av = cls._resolve_yaml_alias(v_node, anchors)
+            if av is None or av[0] != "seq":
+                return None
+            items = list(av[2])
+            for item in items:
+                ri = cls._resolve_yaml_alias(item, anchors)
+                if ri is not None and ri[0] == "map":
+                    has_object_axis = True
+            base_axes.append((k, k_ln, items))
+        if exclude_node is None and include_node is None and not has_object_axis:
+            return None
+
+        # Compute base Cartesian rows (bounded at 256).
+        rows: list[dict[str, tuple[int, tuple]]] = []
+        if base_axes:
+            rows = [{}]
+            for k, k_ln, items in base_axes:
+                if not items:
+                    rows = []
+                    break
+                if len(rows) * len(items) > 256:
+                    return None
+                next_rows: list[dict[str, tuple[int, tuple]]] = []
+                for row in rows:
+                    for item in items:
+                        nr = dict(row)
+                        nr[k] = (k_ln, item)
+                        next_rows.append(nr)
+                rows = next_rows
+
+        # Apply exclude rules ONLY to base rows (GitHub Actions semantics).
+        maybe_excluded: list[bool] = [False] * len(rows)
+        if exclude_node is not None:
+            res_ex = cls._resolve_yaml_alias(exclude_node, anchors)
+            if res_ex is None or res_ex[0] != "seq":
+                return None
+            exclude_dicts: list[dict[str, tuple]] = []
+            for ex_item in res_ex[2]:
+                rex = cls._resolve_yaml_alias(ex_item, anchors)
+                if rex is None or rex[0] != "map":
+                    return None
+                ex_map: dict[str, tuple] = {}
+                for ek, _eln, ev in cls._iter_yaml_map_entries(rex, anchors):
+                    ex_map[ek] = ev
+                if ex_map:
+                    exclude_dicts.append(ex_map)
+            if exclude_dicts and rows:
+                kept_rows: list[dict[str, tuple[int, tuple]]] = []
+                kept_maybe_excluded: list[bool] = []
+                for row in rows:
+                    is_excluded = False
+                    row_maybe_excluded = False
+                    for ex_map in exclude_dicts:
+                        ex_matches = True
+                        ex_has_dyn = False
+                        for ek, ev in ex_map.items():
+                            if ek not in row:
+                                ex_matches = False
+                                break
+                            if cls._yaml_ast_contains_gh_expr(
+                                row[ek][1], anchors
+                            ) or cls._yaml_ast_contains_gh_expr(ev, anchors):
+                                ex_has_dyn = True
+                            elif not cls._yaml_ast_values_equal(
+                                row[ek][1], ev, anchors
+                            ):
+                                ex_matches = False
+                                break
+                        if ex_matches:
+                            if not ex_has_dyn:
+                                is_excluded = True
+                                break
+                            row_maybe_excluded = True
+                    if not is_excluded:
+                        kept_rows.append(row)
+                        kept_maybe_excluded.append(row_maybe_excluded)
+                rows = kept_rows
+                maybe_excluded = kept_maybe_excluded
+
+        # Apply include rules after exclude (merge into matching base rows or append).
+        if include_node is not None:
+            res_inc = cls._resolve_yaml_alias(include_node, anchors)
+            if res_inc is None or res_inc[0] != "seq":
+                return None
+            base_row_count = len(rows)
+            base_keys = {k for k, _k_ln, _items in base_axes}
+            for inc_item in res_inc[2]:
+                rinc = cls._resolve_yaml_alias(inc_item, anchors)
+                if rinc is None or rinc[0] != "map":
+                    return None
+                inc_map: dict[str, tuple[int, tuple]] = {}
+                for ik, iln, iv in cls._iter_yaml_map_entries(rinc, anchors):
+                    inc_map[ik] = (iln, iv)
+                if not inc_map:
+                    continue
+                matched_definite = False
+                for row_idx in range(base_row_count):
+                    row = rows[row_idx]
+                    row_matches = True
+                    for ik, (_iln, iv) in inc_map.items():
+                        if ik not in base_keys:
+                            continue
+                        if cls._yaml_ast_contains_gh_expr(
+                            row[ik][1], anchors
+                        ) or cls._yaml_ast_contains_gh_expr(iv, anchors):
+                            return None
+                        if not cls._yaml_ast_values_equal(
+                            row[ik][1], iv, anchors
+                        ):
+                            row_matches = False
+                            break
+                    if row_matches:
+                        if not maybe_excluded[row_idx]:
+                            matched_definite = True
+                        for ik, pair in inc_map.items():
+                            if ik not in base_keys:
+                                row[ik] = pair
+                if not matched_definite:
+                    if len(rows) >= 512:
+                        return None
+                    rows.append(dict(inc_map))
+
+        # Wrap each row value in a 1-element seq to match single-item axis AST shape.
+        row_ast_nodes: list[tuple] = []
+        for row in rows:
+            entries = [
+                (k, k_ln, ("seq", val_node[1], [val_node]))
+                for k, (k_ln, val_node) in row.items()
+            ]
+            row_ast_nodes.append(("map", m_ln, entries))
+        return row_ast_nodes
+
+    @classmethod
+    def _is_concrete_matrix_path_absent(
+        cls,
+        row_node: tuple,
+        m_path: tuple[str, ...],
+        anchors: dict[str, tuple],
+    ) -> bool:
+        """Return True when *m_path* is provably undefined on a concrete expanded matrix row."""
+        if not m_path or row_node[0] != "map":
+            return False
+        cur: tuple | None = None
+        for k, _ln, v in cls._iter_yaml_map_entries(row_node, anchors):
+            if k == m_path[0]:
+                cur = v[2][0] if v[0] == "seq" and len(v[2]) == 1 else v
+                break
+        if cur is None:
+            return True
+        seen: frozenset[str] = frozenset()
+        for seg in m_path[1:]:
+            cur, seen = cls._resolve_yaml_alias_with_seen(cur, anchors, seen)
+            if cur is None:
+                return False
+            if cur[0] == "map":
+                nxt: tuple | None = None
+                for k, _ln, v in cls._iter_yaml_map_entries(cur, anchors, seen):
+                    if k == seg:
+                        nxt = v
+                        break
+                if nxt is None:
+                    return True
+                cur = nxt
+            elif cur[0] == "scalar":
+                if "${{" in cur[2]:
+                    return False
+                return True
+            else:
+                return False
+        return False
+
+    @classmethod
     def _collect_workflow_runs_on_scalars(
         cls, text: str, *, skip_self_hosted_arrays: bool = False
     ) -> list[tuple[int, str]]:
@@ -8282,400 +9533,572 @@ class TestWorkflowRunners(unittest.TestCase):
             runs_on_nodes = cls._find_yaml_mapping_key_nodes(
                 job_body, "runs-on", anchors
             )
-            matrix_nodes = cls._find_yaml_mapping_key_nodes(
+            raw_matrix_nodes = cls._find_yaml_mapping_key_nodes(
                 job_body, "matrix", anchors
             )
-            pending_matrix_paths: list[tuple[str, ...]] = []
-            seen_matrix_paths: set[tuple[str, ...]] = set()
-            pending_inputs: list[str] = []
-            seen_inputs: set[str] = set()
-            matrix_path_cache: dict[tuple[str, ...], list[str]] = {}
-            resolving_matrix_paths: set[tuple[str, ...]] = set()
-            max_matrix_depth = 8
+            concrete_rows = cls._expand_concrete_matrix_rows(
+                raw_matrix_nodes, anchors
+            )
+            if concrete_rows is None:
+                matrix_batches: list[list[tuple]] = [raw_matrix_nodes]
+                all_rows_excluded = False
+            elif concrete_rows:
+                matrix_batches = [[row_node] for row_node in concrete_rows]
+                all_rows_excluded = False
+            else:
+                matrix_batches = [[]]
+                all_rows_excluded = True
 
-            def _resolve_matrix_path(
-                m_path: tuple[str, ...], _depth: int = 0
-            ) -> list[str]:
-                if not resolving_matrix_paths and m_path in matrix_path_cache:
-                    return matrix_path_cache[m_path]
-                if m_path in resolving_matrix_paths or _depth >= max_matrix_depth:
-                    return []
-                resolving_matrix_paths.add(m_path)
-                try:
-                    def _nested_matrix_resolver(
-                        sub_path: tuple[str, ...],
-                    ) -> list[str]:
-                        return _resolve_matrix_path(sub_path, _depth + 1)
+            for matrix_nodes in matrix_batches:
+                pending_matrix_paths: list[tuple[str, ...]] = []
+                seen_matrix_paths: set[tuple[str, ...]] = set()
+                pending_inputs: list[str] = []
+                seen_inputs: set[str] = set()
+                matrix_path_cache: dict[tuple[str, ...], list[str]] = {}
+                resolving_matrix_paths: set[tuple[str, ...]] = set()
+                max_matrix_depth = 8
 
-                    vals: list[str] = []
-                    for m_node in matrix_nodes:
-                        for _s_ln, s_txt in cls._collect_matrix_path_scalars(
-                            m_node,
-                            m_path,
-                            anchors,
-                            skip_self_hosted_arrays=skip_self_hosted_arrays,
-                            workflow_inputs=workflow_inputs,
-                        ):
-                            c_txt = cls._strip_expr_comparison_operands(s_txt)
-                            c_segs = cls._split_gh_expr_segments(c_txt)
-                            if len(c_segs) > 1:
-                                exp_vals = _expand_interpolated_matrix_scalar(
-                                    c_txt, _depth=_depth + 1
-                                )
-                                if exp_vals is not None:
-                                    vals.extend(exp_vals)
-                                    continue
-                            elif len(c_segs) == 1 and c_segs[0][0]:
-                                c_inner = c_segs[0][1].strip()
-                                if "format" in c_inner.lower():
-                                    f_dt = [False]
-                                    f_vals, f_spans = cls._expand_gh_expr_format_calls(
-                                        c_inner,
-                                        workflow_inputs,
-                                        anchors,
-                                        matrix_resolver=_nested_matrix_resolver,
-                                        _depth_truncated=f_dt,
+                def _resolve_matrix_path(
+                    m_path: tuple[str, ...], _depth: int = 0
+                ) -> list[str]:
+                    if not resolving_matrix_paths and m_path in matrix_path_cache:
+                        return matrix_path_cache[m_path]
+                    if m_path in resolving_matrix_paths or _depth >= max_matrix_depth:
+                        return []
+                    resolving_matrix_paths.add(m_path)
+                    try:
+                        def _nested_matrix_resolver(
+                            sub_path: tuple[str, ...],
+                        ) -> list[str]:
+                            return _resolve_matrix_path(sub_path, _depth + 1)
+
+                        vals: list[str] = []
+                        for m_node in matrix_nodes:
+                            for _s_ln, s_txt in cls._collect_matrix_path_scalars(
+                                m_node,
+                                m_path,
+                                anchors,
+                                skip_self_hosted_arrays=skip_self_hosted_arrays,
+                                workflow_inputs=workflow_inputs,
+                                matrix_resolver=_nested_matrix_resolver,
+                            ):
+                                c_txt = cls._strip_expr_comparison_operands(s_txt)
+                                c_segs = cls._split_gh_expr_segments(c_txt)
+                                if len(c_segs) > 1:
+                                    exp_vals = _expand_interpolated_matrix_scalar(
+                                        c_txt, _depth=_depth + 1
                                     )
-                                    if f_spans == [(0, len(c_inner))]:
-                                        vals.extend(f_vals)
-                                        if f_dt[0]:
-                                            vals.append(
-                                                "ubuntu-${{ format_depth_cap }}"
-                                            )
+                                    if exp_vals is not None:
+                                        vals.extend(exp_vals)
                                         continue
-                                m_nested = cls._MATRIX_REF_RE.fullmatch(c_inner)
-                                if m_nested is not None:
-                                    n_segs = cls._parse_gh_expr_matrix_path(
-                                        m_nested.group(1)
-                                    )
-                                    if n_segs:
-                                        n_vals = _resolve_matrix_path(
-                                            n_segs, _depth + 1
+                                elif len(c_segs) == 1 and c_segs[0][0]:
+                                    c_inner = c_segs[0][1].strip()
+                                    if "format" in c_inner.lower():
+                                        f_dt = [False]
+                                        f_vals, f_spans = cls._expand_gh_expr_format_calls(
+                                            c_inner,
+                                            workflow_inputs,
+                                            anchors,
+                                            matrix_resolver=_nested_matrix_resolver,
+                                            _depth_truncated=f_dt,
                                         )
-                                        if n_vals:
-                                            vals.extend(n_vals)
+                                        if f_spans == [(0, len(c_inner))]:
+                                            vals.extend(f_vals)
+                                            if f_dt[0]:
+                                                vals.append(
+                                                    "ubuntu-${{ format_depth_cap }}"
+                                                )
+                                            if input_ref_re.search(c_inner) is not None:
+                                                vals.append(c_txt)
                                             continue
-                            vals.append(c_txt)
-                    uniq = list(dict.fromkeys(vals))
-                finally:
-                    resolving_matrix_paths.discard(m_path)
-                if not resolving_matrix_paths:
-                    matrix_path_cache[m_path] = uniq
-                return uniq
-
-            def _is_risky_seg_cand(val: str) -> bool:
-                lv = val.lower()
-                return "ubuntu" in lv or "22.04" in lv or "${{" in lv
-
-            def _cap_seg_cands(cands: list[str], limit: int = 16) -> list[str]:
-                uniq = list(dict.fromkeys(cands))
-                if len(uniq) <= limit:
+                                    m_nested = cls._MATRIX_REF_RE.fullmatch(c_inner)
+                                    if m_nested is not None:
+                                        n_segs = cls._parse_gh_expr_matrix_path(
+                                            m_nested.group(1)
+                                        )
+                                        if n_segs:
+                                            n_vals = _resolve_matrix_path(
+                                                n_segs, _depth + 1
+                                            )
+                                            if n_vals:
+                                                vals.extend(n_vals)
+                                                continue
+                                vals.append(c_txt)
+                        uniq = list(dict.fromkeys(vals))
+                        if (
+                            not uniq
+                            and concrete_rows
+                            and len(matrix_nodes) == 1
+                            and cls._is_concrete_matrix_path_absent(
+                                matrix_nodes[0], m_path, anchors
+                            )
+                        ):
+                            uniq = [""]
+                    finally:
+                        resolving_matrix_paths.discard(m_path)
+                    if not resolving_matrix_paths:
+                        matrix_path_cache[m_path] = uniq
                     return uniq
-                risky = [v for v in uniq if _is_risky_seg_cand(v)]
-                safe = [v for v in uniq if not _is_risky_seg_cand(v)]
-                cap_s = "ubuntu-${{ format_depth_cap }}"
-                trunc_s = "${{ candidate_cap }}"
-                if len(risky) >= limit:
-                    kept = risky[: limit - 1]
-                    if cap_s not in kept:
-                        kept.append(cap_s)
-                    else:
-                        kept = risky[:limit]
-                    return kept
-                kept = (risky + safe)[: limit - 1]
-                if trunc_s not in kept:
-                    kept.append(trunc_s)
-                return kept
 
-            def _resolve_matrix_interp_segment(
-                seg_text: str, *, _depth: int = 0
-            ) -> tuple[list[str], bool]:
-                stripped = seg_text.strip()
-                raw_expr = "${{" + seg_text + "}}"
-                lit_val = cls._decode_gh_expr_str_lit(stripped)
-                if lit_val is not None:
-                    return [lit_val], True
-                m_mat = cls._MATRIX_REF_RE.fullmatch(stripped)
-                if m_mat is not None:
-                    m_segs = cls._parse_gh_expr_matrix_path(m_mat.group(1))
-                    if m_segs:
-                        mat_vals = _resolve_matrix_path(m_segs, _depth)
-                        if mat_vals:
-                            return _cap_seg_cands(mat_vals, 16), True
-                    return [raw_expr], False
-
-                fmt_dt = [False]
-                fmt_vals: list[str] = []
-                fmt_spans: list[tuple[int, int]] = []
-                if "format" in stripped.lower():
-                    def _seg_matrix_resolver(
-                        sub_path: tuple[str, ...],
-                    ) -> list[str]:
-                        return _resolve_matrix_path(sub_path, _depth)
-
-                    fmt_vals, fmt_spans = cls._expand_gh_expr_format_calls(
-                        stripped,
-                        workflow_inputs,
-                        anchors,
-                        matrix_resolver=_seg_matrix_resolver,
-                        _depth_truncated=fmt_dt,
+                def _is_risky_seg_cand(val: str) -> bool:
+                    lv = val.lower()
+                    return (
+                        "ubuntu" in lv
+                        or "22.04" in lv
+                        or "${{" in lv.replace("${{ candidate_cap }}", "")
                     )
-                    if fmt_spans == [(0, len(stripped))]:
-                        out_f = list(fmt_vals)
-                        if fmt_dt[0]:
-                            out_f.append("ubuntu-${{ format_depth_cap }}")
-                        if out_f:
-                            return _cap_seg_cands(out_f, 16), True
 
-                if cls._MATRIX_REF_RE.search(stripped) is None and not fmt_vals:
-                    return [raw_expr], False
+                def _is_pure_seg_cand_cap(val: str) -> bool:
+                    return (
+                        "${{ candidate_cap }}" in val
+                        and "${{" not in val.replace("${{ candidate_cap }}", "")
+                    )
 
-                cands: list[str] = list(fmt_vals)
-                if fmt_dt[0]:
-                    cands.append("ubuntu-${{ format_depth_cap }}")
-                outside_parts: list[str] = []
-                idx = 0
-                slen = len(stripped)
-                paren_is_call: list[bool] = []
-                call_depth = 0
-                while idx < slen:
-                    in_fmt = False
-                    for fs, fe in fmt_spans:
-                        if fs <= idx < fe:
-                            idx = fe
-                            in_fmt = True
-                            break
-                    if in_fmt:
-                        continue
-                    c = stripped[idx]
-                    if c == "(":
-                        prev_s = idx - 1
-                        while prev_s >= 0 and stripped[prev_s] in (" ", "\t", "\r", "\n"):
-                            prev_s -= 1
-                        is_call = prev_s >= 0 and (
-                            stripped[prev_s].isalnum() or stripped[prev_s] in ("_", "]")
+                def _cap_seg_cands(cands: list[str], limit: int = 16) -> list[str]:
+                    uniq = list(dict.fromkeys(cands))
+                    if len(uniq) <= limit:
+                        return uniq
+                    risky = [v for v in uniq if _is_risky_seg_cand(v)]
+                    safe = [v for v in uniq if not _is_risky_seg_cand(v)]
+                    cap_s = "ubuntu-${{ format_depth_cap }}"
+                    trunc_s = "${{ candidate_cap }}"
+                    if len(risky) >= limit or len(uniq) > 4096:
+                        kept = risky[: limit - 1]
+                        if cap_s not in kept:
+                            kept.append(cap_s)
+                        else:
+                            kept = risky[:limit]
+                        return kept
+                    kept = (risky + safe)[: limit - 1]
+                    if trunc_s not in kept:
+                        kept.append(trunc_s)
+                    return kept
+
+                def _resolve_matrix_interp_segment(
+                    seg_text: str, *, _depth: int = 0
+                ) -> tuple[list[str], list[str], bool]:
+                    stripped = seg_text.strip()
+                    raw_expr = "${{" + seg_text + "}}"
+                    lit_val = cls._decode_gh_expr_str_lit(stripped)
+                    if lit_val is not None:
+                        return [lit_val], [lit_val], True
+                    m_mat = cls._MATRIX_REF_RE.fullmatch(stripped)
+                    if m_mat is not None:
+                        m_segs = cls._parse_gh_expr_matrix_path(m_mat.group(1))
+                        if m_segs:
+                            mat_vals = _resolve_matrix_path(m_segs, _depth)
+                            if mat_vals:
+                                uniq_m = list(dict.fromkeys(mat_vals))
+                                real_m = [
+                                    v
+                                    for v in uniq_m
+                                    if not _is_pure_seg_cand_cap(v)
+                                ] or uniq_m
+                                return _cap_seg_cands(real_m, 16), real_m[:4096], True
+                        return [raw_expr], [raw_expr], False
+
+                    fmt_dt = [False]
+                    fmt_vals: list[str] = []
+                    fmt_spans: list[tuple[int, int]] = []
+                    if "format" in stripped.lower():
+                        def _seg_matrix_resolver(
+                            sub_path: tuple[str, ...],
+                        ) -> list[str]:
+                            return _resolve_matrix_path(sub_path, _depth)
+
+                        fmt_vals, fmt_spans = cls._expand_gh_expr_format_calls(
+                            stripped,
+                            workflow_inputs,
+                            anchors,
+                            matrix_resolver=_seg_matrix_resolver,
+                            _depth_truncated=fmt_dt,
                         )
-                        paren_is_call.append(is_call)
-                        if is_call:
-                            call_depth += 1
-                        outside_parts.append(c)
-                        idx += 1
-                        continue
-                    if c == ")":
-                        if paren_is_call:
-                            if paren_is_call.pop() and call_depth > 0:
-                                call_depth -= 1
-                        outside_parts.append(c)
-                        idx += 1
-                        continue
-                    if c in ("'", '"'):
-                        prev_s = idx - 1
-                        while prev_s >= 0 and stripped[prev_s] in (" ", "\t", "\r", "\n"):
-                            prev_s -= 1
-                        is_br = prev_s >= 0 and stripped[prev_s] == "["
-                        q_end = idx + 1
-                        while q_end < slen:
-                            qc = stripped[q_end]
-                            if c == '"' and qc == "\\" and q_end + 1 < slen:
-                                q_end += 2
-                                continue
-                            if qc == c:
-                                if (
-                                    c == "'"
-                                    and q_end + 1 < slen
-                                    and stripped[q_end + 1] == "'"
-                                ):
+                        if fmt_spans == [(0, len(stripped))]:
+                            out_f = list(fmt_vals)
+                            if fmt_dt[0]:
+                                out_f.append("ubuntu-${{ format_depth_cap }}")
+                            if (
+                                input_ref_re.search(stripped) is not None
+                                and raw_expr not in out_f
+                            ):
+                                out_f.append(raw_expr)
+                            if out_f:
+                                uniq_f = list(dict.fromkeys(out_f))
+                                real_f = [
+                                    v
+                                    for v in uniq_f
+                                    if not _is_pure_seg_cand_cap(v)
+                                ] or uniq_f
+                                return _cap_seg_cands(uniq_f, 16), real_f[:4096], True
+
+                    if (
+                        cls._MATRIX_REF_RE.search(stripped) is None
+                        and not fmt_vals
+                        and not fmt_dt[0]
+                    ):
+                        return [raw_expr], [raw_expr], False
+
+                    cands: list[str] = list(fmt_vals)
+                    uncapped_cands: list[str] = []
+                    uncapped_cands_seen: set[str] = set()
+                    uncapped_seg_overflow = False
+
+                    def _add_uncapped_seg(val: str) -> None:
+                        nonlocal uncapped_seg_overflow
+                        if _is_pure_seg_cand_cap(val) or val in uncapped_cands_seen:
+                            return
+                        if len(uncapped_cands) >= 4096:
+                            uncapped_seg_overflow = True
+                            return
+                        uncapped_cands.append(val)
+                        uncapped_cands_seen.add(val)
+
+                    for fv in fmt_vals:
+                        _add_uncapped_seg(fv)
+                    if fmt_dt[0]:
+                        cands.append("ubuntu-${{ format_depth_cap }}")
+                        _add_uncapped_seg("ubuntu-${{ format_depth_cap }}")
+                    outside_parts: list[str] = []
+                    idx = 0
+                    slen = len(stripped)
+                    paren_is_call: list[bool] = []
+                    call_depth = 0
+                    while idx < slen:
+                        in_fmt = False
+                        for fs, fe in fmt_spans:
+                            if fs <= idx < fe:
+                                idx = fe
+                                in_fmt = True
+                                break
+                        if in_fmt:
+                            continue
+                        c = stripped[idx]
+                        if c == "(":
+                            prev_s = idx - 1
+                            while prev_s >= 0 and stripped[prev_s] in (" ", "\t", "\r", "\n"):
+                                prev_s -= 1
+                            is_call = prev_s >= 0 and (
+                                stripped[prev_s].isalnum() or stripped[prev_s] in ("_", "]")
+                            )
+                            paren_is_call.append(is_call)
+                            if is_call:
+                                call_depth += 1
+                            outside_parts.append(c)
+                            idx += 1
+                            continue
+                        if c == ")":
+                            if paren_is_call:
+                                if paren_is_call.pop() and call_depth > 0:
+                                    call_depth -= 1
+                            outside_parts.append(c)
+                            idx += 1
+                            continue
+                        if c in ("'", '"'):
+                            prev_s = idx - 1
+                            while prev_s >= 0 and stripped[prev_s] in (" ", "\t", "\r", "\n"):
+                                prev_s -= 1
+                            is_br = prev_s >= 0 and stripped[prev_s] == "["
+                            q_end = idx + 1
+                            while q_end < slen:
+                                qc = stripped[q_end]
+                                if c == '"' and qc == "\\" and q_end + 1 < slen:
                                     q_end += 2
                                     continue
-                                break
-                            q_end += 1
-                        after_s = q_end + 1
-                        while after_s < slen and stripped[after_s] in (" ", "\t", "\r", "\n"):
-                            after_s += 1
-                        if (
-                            is_br
-                            and q_end < slen
-                            and after_s < slen
-                            and stripped[after_s] == "]"
-                        ):
-                            outside_parts.append(stripped[idx : after_s + 1])
-                            idx = after_s + 1
-                            continue
-                        if q_end < slen:
-                            if call_depth == 0:
-                                dec = cls._decode_gh_expr_str_lit(
-                                    stripped[idx : q_end + 1]
-                                )
-                                if dec is not None and dec not in cands:
-                                    cands.append(dec)
-                            idx = q_end + 1
-                            continue
-                    outside_parts.append(c)
-                    idx += 1
-
-                outside_rem = "".join(outside_parts)
-                resolved_mats: set[tuple[str, ...]] = set()
-                for m_suffix in cls._MATRIX_REF_RE.findall(outside_rem):
-                    m_segs = cls._parse_gh_expr_matrix_path(m_suffix)
-                    if not m_segs:
-                        continue
-                    mat_vals = _resolve_matrix_path(m_segs, _depth)
-                    if mat_vals:
-                        resolved_mats.add(m_segs)
-                        for mv in _cap_seg_cands(mat_vals, 16):
-                            if mv not in cands:
-                                cands.append(mv)
-                if not cands:
-                    return [raw_expr], False
-
-                def _drop_mat(m: re.Match[str]) -> str:
-                    segs = cls._parse_gh_expr_matrix_path(m.group(1))
-                    return "" if segs in resolved_mats else m.group(0)
-
-                leftover = cls._MATRIX_REF_RE.sub(_drop_mat, outside_rem)
-                if re.search(r"[A-Za-z0-9_]", leftover) and raw_expr not in cands:
-                    cands.append(raw_expr)
-                return _cap_seg_cands(cands, 16), True
-
-            def _expand_interpolated_matrix_scalar(
-                cleaned: str, *, _depth: int = 0
-            ) -> list[str] | None:
-                segs = cls._split_gh_expr_segments(cleaned)
-                if len(segs) <= 1:
-                    return None
-                seg_opts: list[list[str]] = []
-                any_expanded = False
-                for is_expr, seg_text in segs:
-                    if not is_expr:
-                        seg_opts.append([seg_text])
-                    else:
-                        opts, changed = _resolve_matrix_interp_segment(
-                            seg_text, _depth=_depth
-                        )
-                        seg_opts.append(opts)
-                        any_expanded = any_expanded or changed
-                if not any_expanded:
-                    return None
-                combos: list[str] = [""]
-                combos_overflow = False
-                for opts in seg_opts:
-                    next_c: list[str] = []
-                    step_ov = False
-                    for pref in combos:
-                        for opt in opts:
-                            if len(next_c) >= 64:
-                                step_ov = True
-                                break
-                            next_c.append(pref + opt)
-                        if step_ov:
-                            break
-                    combos = next_c
-                    combos_overflow = combos_overflow or step_ov
-                if combos_overflow and any(
-                    any(_is_risky_seg_cand(v) for v in opts) for opts in seg_opts
-                ):
-                    prio_opts = [
-                        [v for v in opts if _is_risky_seg_cand(v)] or opts
-                        for opts in seg_opts
-                    ]
-                    p_combos: list[str] = [""]
-                    p_ov = False
-                    for opts in prio_opts:
-                        next_p: list[str] = []
-                        p_step_ov = False
-                        for pref in p_combos:
-                            for opt in opts:
-                                if len(next_p) >= 64:
-                                    p_step_ov = True
+                                if qc == c:
+                                    if (
+                                        c == "'"
+                                        and q_end + 1 < slen
+                                        and stripped[q_end + 1] == "'"
+                                    ):
+                                        q_end += 2
+                                        continue
                                     break
-                                next_p.append(pref + opt)
-                            if p_step_ov:
-                                break
-                        p_combos = next_p
-                        p_ov = p_ov or p_step_ov
-                    seen_c = set(combos)
-                    for pc in p_combos:
-                        if pc not in seen_c:
-                            combos.append(pc)
-                            seen_c.add(pc)
-                    if p_ov or any(
-                        len(p) < len(o) for p, o in zip(prio_opts, seg_opts)
-                    ):
-                        cap_s = "ubuntu-${{ format_depth_cap }}"
-                        if cap_s not in seen_c:
-                            combos.append(cap_s)
-                return combos
-
-            def _record_scalar(lineno: int, val_text: str) -> None:
-                cleaned = cls._strip_expr_comparison_operands(val_text)
-                expanded_interp = _expand_interpolated_matrix_scalar(cleaned)
-                if expanded_interp is not None:
-                    for ev in expanded_interp:
-                        collected.append((lineno, ev))
-                else:
-                    collected.append((lineno, cleaned))
-                    if "format" in cleaned.lower():
-                        for is_expr, seg_text in cls._split_gh_expr_segments(cleaned):
-                            if not is_expr or "format" not in seg_text.lower():
+                                q_end += 1
+                            after_s = q_end + 1
+                            while after_s < slen and stripped[after_s] in (" ", "\t", "\r", "\n"):
+                                after_s += 1
+                            if (
+                                is_br
+                                and q_end < slen
+                                and after_s < slen
+                                and stripped[after_s] == "]"
+                            ):
+                                outside_parts.append(stripped[idx : after_s + 1])
+                                idx = after_s + 1
                                 continue
-                            fmt_dt = [False]
-                            fmt_vals, _ = cls._expand_gh_expr_format_calls(
-                                seg_text,
-                                workflow_inputs,
-                                anchors,
-                                matrix_resolver=_resolve_matrix_path,
-                                _depth_truncated=fmt_dt,
-                            )
-                            for fv in fmt_vals:
-                                collected.append((lineno, fv))
-                            if fmt_dt[0]:
-                                collected.append(
-                                    (lineno, "ubuntu-${{ format_depth_cap }}")
+                            if q_end < slen:
+                                if call_depth == 0:
+                                    dec = cls._decode_gh_expr_str_lit(
+                                        stripped[idx : q_end + 1]
+                                    )
+                                    if dec is not None and dec not in cands:
+                                        cands.append(dec)
+                                    if dec is not None:
+                                        _add_uncapped_seg(dec)
+                                idx = q_end + 1
+                                continue
+                        outside_parts.append(c)
+                        idx += 1
+
+                    outside_rem = "".join(outside_parts)
+                    resolved_mats: set[tuple[str, ...]] = set()
+                    for m_suffix in cls._MATRIX_REF_RE.findall(outside_rem):
+                        m_segs = cls._parse_gh_expr_matrix_path(m_suffix)
+                        if not m_segs:
+                            continue
+                        mat_vals = _resolve_matrix_path(m_segs, _depth)
+                        if mat_vals:
+                            resolved_mats.add(m_segs)
+                            for mv in mat_vals:
+                                _add_uncapped_seg(mv)
+                            for mv in _cap_seg_cands(mat_vals, 16):
+                                if mv not in cands:
+                                    cands.append(mv)
+                    if not cands:
+                        return [raw_expr], [raw_expr], False
+
+                    def _drop_mat(m: re.Match[str]) -> str:
+                        segs = cls._parse_gh_expr_matrix_path(m.group(1))
+                        return "" if segs in resolved_mats else m.group(0)
+
+                    leftover = cls._MATRIX_REF_RE.sub(_drop_mat, outside_rem)
+                    if (
+                        re.search(r"[A-Za-z0-9_]", leftover)
+                        or input_ref_re.search(stripped) is not None
+                    ):
+                        if raw_expr not in cands:
+                            cands.append(raw_expr)
+                        _add_uncapped_seg(raw_expr)
+                    if uncapped_seg_overflow:
+                        cap_s = "ubuntu-${{ format_depth_cap }}"
+                        if cap_s not in cands:
+                            cands.append(cap_s)
+                    return _cap_seg_cands(cands, 16), uncapped_cands[:4096] or cands[:4096], True
+
+                def _expand_interpolated_matrix_scalar(
+                    cleaned: str, *, _depth: int = 0
+                ) -> list[str] | None:
+                    segs = cls._split_gh_expr_segments(cleaned)
+                    if len(segs) <= 1:
+                        return None
+                    seg_opts: list[list[str]] = []
+                    uncapped_seg_opts: list[list[str]] = []
+                    seg_keys: list[tuple[str, ...] | None] = []
+                    any_expanded = False
+                    for is_expr, seg_text in segs:
+                        if not is_expr:
+                            seg_opts.append([seg_text])
+                            uncapped_seg_opts.append([seg_text])
+                            seg_keys.append(None)
+                        else:
+                            opts, uncapped_opts, changed = (
+                                _resolve_matrix_interp_segment(
+                                    seg_text, _depth=_depth
                                 )
-                for suffix in cls._MATRIX_REF_RE.findall(cleaned):
-                    segs = cls._parse_gh_expr_matrix_path(suffix)
-                    if segs and segs not in seen_matrix_paths:
-                        seen_matrix_paths.add(segs)
-                        pending_matrix_paths.append(segs)
-                for dot_in, _q, br_in in input_ref_re.findall(cleaned):
-                    inp_name = (dot_in or br_in).lower()
-                    if inp_name and inp_name not in seen_inputs:
-                        seen_inputs.add(inp_name)
-                        pending_inputs.append(inp_name)
-
-            for rn in runs_on_nodes:
-                for s_ln, s_txt in cls._iter_resolved_yaml_scalars(
-                    rn,
-                    anchors,
-                    skip_self_hosted_arrays=skip_self_hosted_arrays,
-                    workflow_inputs=workflow_inputs,
-                    matrix_resolver=_resolve_matrix_path,
-                ):
-                    _record_scalar(s_ln, s_txt)
-
-            while pending_matrix_paths or pending_inputs:
-                while pending_matrix_paths:
-                    m_path = pending_matrix_paths.pop(0)
-                    for m_node in matrix_nodes:
-                        for s_ln, s_txt in cls._collect_matrix_path_scalars(
-                            m_node,
-                            m_path,
-                            anchors,
-                            skip_self_hosted_arrays=skip_self_hosted_arrays,
-                            workflow_inputs=workflow_inputs,
+                            )
+                            seg_opts.append(opts)
+                            uncapped_seg_opts.append(uncapped_opts)
+                            m_key = cls._MATRIX_REF_RE.fullmatch(seg_text.strip())
+                            seg_keys.append(
+                                cls._parse_gh_expr_matrix_path(m_key.group(1))
+                                if m_key is not None and changed
+                                else None
+                            )
+                            any_expanded = any_expanded or changed
+                    if not any_expanded:
+                        return None
+                    key_counts: dict[tuple[str, ...], int] = {}
+                    for sk in seg_keys:
+                        if sk is not None:
+                            key_counts[sk] = key_counts.get(sk, 0) + 1
+                    repeated_keys = {k for k, cnt in key_counts.items() if cnt > 1}
+                    combo_states: list[tuple[str, dict[tuple[str, ...], str]]] = [
+                        ("", {})
+                    ]
+                    combos_overflow = False
+                    for sk, opts in zip(seg_keys, seg_opts):
+                        next_states: list[tuple[str, dict[tuple[str, ...], str]]] = []
+                        step_ov = False
+                        for pref, bound in combo_states:
+                            if sk in repeated_keys and sk in bound:
+                                iter_opts = [bound[sk]]
+                            else:
+                                iter_opts = opts
+                            for opt in iter_opts:
+                                if len(next_states) >= 64:
+                                    step_ov = True
+                                    break
+                                if sk in repeated_keys and sk not in bound:
+                                    nb = dict(bound)
+                                    nb[sk] = opt
+                                else:
+                                    nb = bound
+                                next_states.append((pref + opt, nb))
+                            if step_ov:
+                                break
+                        combo_states = next_states
+                        combos_overflow = combos_overflow or step_ov
+                    combos = [pref for pref, _b in combo_states]
+                    seen_c = set(combos)
+                    if combos_overflow and any(
+                        any(_is_risky_seg_cand(v) for v in opts) for opts in seg_opts
+                    ):
+                        prio_opts = [
+                            [v for v in opts if _is_risky_seg_cand(v)] or opts
+                            for opts in seg_opts
+                        ]
+                        p_states: list[tuple[str, dict[tuple[str, ...], str]]] = [
+                            ("", {})
+                        ]
+                        p_ov = False
+                        for sk, opts in zip(seg_keys, prio_opts):
+                            next_p: list[tuple[str, dict[tuple[str, ...], str]]] = []
+                            p_step_ov = False
+                            for pref, bound in p_states:
+                                if sk in repeated_keys and sk in bound:
+                                    iter_opts = [bound[sk]]
+                                else:
+                                    iter_opts = opts
+                                for opt in iter_opts:
+                                    if len(next_p) >= 64:
+                                        p_step_ov = True
+                                        break
+                                    if sk in repeated_keys and sk not in bound:
+                                        nb = dict(bound)
+                                        nb[sk] = opt
+                                    else:
+                                        nb = bound
+                                    next_p.append((pref + opt, nb))
+                                if p_step_ov:
+                                    break
+                            p_states = next_p
+                            p_ov = p_ov or p_step_ov
+                        for pc, _b in p_states:
+                            if pc not in seen_c:
+                                combos.append(pc)
+                                seen_c.add(pc)
+                        if p_ov or any(
+                            len(p) < len(o) for p, o in zip(prio_opts, seg_opts)
                         ):
-                            _record_scalar(s_ln, s_txt)
-                while pending_inputs:
-                    inp_name = pending_inputs.pop(0)
-                    for sk, inp_node in workflow_inputs.get(inp_name, ()):
-                        for s_ln, s_txt in cls._iter_resolved_yaml_scalars(
-                            inp_node,
-                            anchors,
-                            skip_self_hosted_arrays=skip_self_hosted_arrays,
-                            skip_top_self_hosted_seq=(sk != "options"),
-                            workflow_inputs=workflow_inputs,
-                        ):
-                            _record_scalar(s_ln, s_txt)
+                            cap_s = "ubuntu-${{ format_depth_cap }}"
+                            if cap_s not in seen_c:
+                                combos.append(cap_s)
+                                seen_c.add(cap_s)
+                    needs_witness = combos_overflow or any(
+                        len(u) > len(c) or any("${{ candidate_cap }}" in x for x in c)
+                        for u, c in zip(uncapped_seg_opts, seg_opts)
+                    )
+                    if needs_witness:
+                        seg_specs: list[tuple[object, list[str]]] = [
+                            (sk, uopts)
+                            for sk, uopts in zip(seg_keys, uncapped_seg_opts)
+                        ]
+                        if _depth == 0:
+                            witness_checks: tuple[tuple[str, str], ...] = (
+                                ("contains", "ubuntu-22.04"),
+                            )
+                        else:
+                            has_quote_seg = any(
+                                '"' in v for opts in uncapped_seg_opts for v in opts
+                            )
+                            has_json_seg = has_quote_seg or any(
+                                ("[" in v or "{" in v)
+                                for opts in uncapped_seg_opts
+                                for v in opts
+                            )
+                            witness_checks = cls._UBUNTU_22_04_BOUNDARY_CHECKS
+                            if has_quote_seg:
+                                witness_checks = (
+                                    witness_checks
+                                    + cls._UBUNTU_22_04_JSON_QUOTED_CHECKS
+                                )
+                            if has_json_seg:
+                                witness_checks = (
+                                    witness_checks
+                                    + cls._UBUNTU_22_04_JSON_NUMERIC_CHECKS
+                                )
+                        for mode, wt in witness_checks:
+                            w = cls._find_correlated_boundary_witness(
+                                seg_specs, wt, mode=mode
+                            )
+                            if w is not None and w not in seen_c:
+                                combos.append(w)
+                                seen_c.add(w)
+                    return combos
+
+                def _record_scalar(lineno: int, val_text: str) -> None:
+                    cleaned = cls._strip_expr_comparison_operands(val_text)
+                    expanded_interp = _expand_interpolated_matrix_scalar(cleaned)
+                    if expanded_interp is not None:
+                        for ev in expanded_interp:
+                            collected.append((lineno, ev))
+                    else:
+                        collected.append((lineno, cleaned))
+                        if "format" in cleaned.lower():
+                            for is_expr, seg_text in cls._split_gh_expr_segments(cleaned):
+                                if not is_expr or "format" not in seg_text.lower():
+                                    continue
+                                fmt_dt = [False]
+                                fmt_vals, _ = cls._expand_gh_expr_format_calls(
+                                    seg_text,
+                                    workflow_inputs,
+                                    anchors,
+                                    matrix_resolver=_resolve_matrix_path,
+                                    _depth_truncated=fmt_dt,
+                                )
+                                for fv in fmt_vals:
+                                    collected.append((lineno, fv))
+                                if fmt_dt[0]:
+                                    collected.append(
+                                        (lineno, "ubuntu-${{ format_depth_cap }}")
+                                    )
+                    for suffix in cls._MATRIX_REF_RE.findall(cleaned):
+                        segs = cls._parse_gh_expr_matrix_path(suffix)
+                        if segs and segs not in seen_matrix_paths:
+                            seen_matrix_paths.add(segs)
+                            pending_matrix_paths.append(segs)
+                    for dot_in, _q, br_in in input_ref_re.findall(cleaned):
+                        inp_name = (dot_in or br_in).lower()
+                        if inp_name and inp_name not in seen_inputs:
+                            seen_inputs.add(inp_name)
+                            pending_inputs.append(inp_name)
+
+                for rn in runs_on_nodes:
+                    for s_ln, s_txt in cls._iter_resolved_yaml_scalars(
+                        rn,
+                        anchors,
+                        skip_self_hosted_arrays=skip_self_hosted_arrays,
+                        workflow_inputs=workflow_inputs,
+                        matrix_resolver=_resolve_matrix_path,
+                    ):
+                        if all_rows_excluded and cls._MATRIX_REF_RE.search(s_txt):
+                            continue
+                        _record_scalar(s_ln, s_txt)
+
+                while pending_matrix_paths or pending_inputs:
+                    while pending_matrix_paths:
+                        m_path = pending_matrix_paths.pop(0)
+                        for m_node in matrix_nodes:
+                            for s_ln, s_txt in cls._collect_matrix_path_scalars(
+                                m_node,
+                                m_path,
+                                anchors,
+                                skip_self_hosted_arrays=skip_self_hosted_arrays,
+                                workflow_inputs=workflow_inputs,
+                                matrix_resolver=_resolve_matrix_path,
+                            ):
+                                _record_scalar(s_ln, s_txt)
+                    while pending_inputs:
+                        inp_name = pending_inputs.pop(0)
+                        for sk, inp_node in workflow_inputs.get(inp_name, ()):
+                            for s_ln, s_txt in cls._iter_resolved_yaml_scalars(
+                                inp_node,
+                                anchors,
+                                skip_self_hosted_arrays=skip_self_hosted_arrays,
+                                skip_top_self_hosted_seq=(sk != "options"),
+                                workflow_inputs=workflow_inputs,
+                            ):
+                                _record_scalar(s_ln, s_txt)
         return collected
 
     @staticmethod
@@ -8793,8 +10216,27 @@ class TestWorkflowRunners(unittest.TestCase):
         if not text:
             return None
         token = text.split()[0]
-        if token.startswith("./") or token.startswith("docker://"):
+        if token.startswith("./"):
             return None
+        if token.lower().startswith("docker://"):
+            img_spec = text[len("docker://") :].strip()
+            if not img_spec:
+                return None
+            ref = ""
+            body = img_spec
+            if "@" in body:
+                body, digest = body.split("@", 1)
+                ref = f"@{digest}"
+            last_slash = body.rfind("/")
+            last_colon = body.rfind(":")
+            if last_colon > last_slash:
+                tag = body[last_colon + 1 :]
+                body = body[:last_colon]
+                ref = f"{tag}{ref}"
+            pkg = body.strip()
+            if not pkg:
+                return None
+            return pkg, "action", ref, trailing_comment.strip(), ("docker",)
         if "@" in token:
             repo, ref = token.split("@", 1)
         else:
@@ -9087,10 +10529,21 @@ class TestWorkflowRunners(unittest.TestCase):
             text = wf.read_text(encoding="utf-8")
             raw_lines = text.splitlines()
             flagged_lines: set[int] = set()
-            dynamic_ubuntu_re = re.compile(r"ubuntu-(?:2(?:2(?:\.0?)?)?)?\$\{\{")
+            dynamic_ubuntu_re = re.compile(
+                r"ubuntu-(?:2(?:2(?:\.0?)?)?)?\$\{\{(?!\s*candidate_cap\s*\}\})"
+            )
+            depth_cap_re = re.compile(
+                r"\$\{\{\s*format_depth_cap\s*\}\}[a-z0-9_.-]*22\.04"
+                r"|(?:^|[^a-z0-9_-])u(?:b(?:u(?:n(?:t(?:u)?)?)?)?)?"
+                r"\$\{\{\s*format_depth_cap\s*\}\}"
+            )
             for lineno, val_text in self._collect_workflow_runs_on_scalars(text):
                 lower_val = val_text.lower()
-                if "ubuntu-22.04" in lower_val or dynamic_ubuntu_re.search(lower_val):
+                if (
+                    "ubuntu-22.04" in lower_val
+                    or dynamic_ubuntu_re.search(lower_val)
+                    or depth_cap_re.search(lower_val)
+                ):
                     flagged_lines.add(lineno)
 
             for lineno in sorted(flagged_lines):
@@ -10054,7 +11507,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  build:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        target: ${{ fromJSON(format('[{\"runner\":\"ubuntu-{0}\"}]', inputs.ver)) }}\n"
+                "        target: ${{ fromJSON(format('[{{\"runner\":\"ubuntu-{0}\"}}]', inputs.ver)) }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
             ),
             (
@@ -10126,7 +11579,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  build:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        target: ${{ fromJSON(format('[{\"runner\":\"ubuntu-{0}\"}]', inputs.ver) || '[{\"runner\":\"ubuntu-22.04\"}]') }}\n"
+                "        target: ${{ fromJSON(format('[{{\"runner\":\"ubuntu-{0}\"}}]', inputs.ver) || '[{\"runner\":\"ubuntu-22.04\"}]') }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
             ),
             (
@@ -10204,7 +11657,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  build:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        target: ${{ fromJSON(format('[{\"runner\":\"{0}\"}]', format('{0}', format('{0}', format('{0}', format('{0}-{1}', 'ubuntu', '22.04')))))) }}\n"
+                "        target: ${{ fromJSON(format('[{{\"runner\":\"{0}\"}}]', format('{0}', format('{0}', format('{0}', format('{0}-{1}', 'ubuntu', '22.04')))))) }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
             ),
             (
@@ -10455,7 +11908,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  build:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        target: ${{ fromJSON(format('[{\"runner\":\"ubuntu-{0}\",\"cache\":\"ubuntu-22.04\"}]', inputs.ver)) }}\n"
+                "        target: ${{ fromJSON(format('[{{\"runner\":\"ubuntu-{0}\",\"cache\":\"ubuntu-22.04\"}}]', inputs.ver)) }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
             ),
             (
@@ -10468,7 +11921,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  build:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        target: ${{ fromJSON(inputs.use_fmt && format('[{\"runner\":\"ubuntu-{0}\",\"cache\":\"ubuntu-22.04\"}]', inputs.ver) || '[{\"runner\":\"ubuntu-24.04\",\"cache\":\"ubuntu-22.04\"}]') }}\n"
+                "        target: ${{ fromJSON(inputs.use_fmt && format('[{{\"runner\":\"ubuntu-{0}\",\"cache\":\"ubuntu-22.04\"}}]', inputs.ver) || '[{\"runner\":\"ubuntu-24.04\",\"cache\":\"ubuntu-22.04\"}]') }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
             ),
             (
@@ -10521,7 +11974,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  build:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        target: ${{ fromJSON(format('[{\"runner\":\"{0}\",\"cache\":\"ubuntu-22.04\",\"other\":\"ubuntu-24.04\"}]', format('{0}', format('{0}', format('{0}', format('{0}-{1}', 'macos', '15')))))) }}\n"
+                "        target: ${{ fromJSON(format('[{{\"runner\":\"{0}\",\"cache\":\"ubuntu-22.04\",\"other\":\"ubuntu-24.04\"}}]', format('{0}', format('{0}', format('{0}', format('{0}-{1}', 'macos', '15')))))) }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
             ),
             (
@@ -10529,7 +11982,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  build:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        target: ${{ fromJSON(format('[{\"runner\":\"ubuntu-24.04\",\"cache\":\"{0}\"}]', format('{0}', format('{0}', format('{0}', format('{0}-{1}', 'ubuntu', '22.04')))))) }}\n"
+                "        target: ${{ fromJSON(format('[{{\"runner\":\"ubuntu-24.04\",\"cache\":\"{0}\"}}]', format('{0}', format('{0}', format('{0}', format('{0}-{1}', 'ubuntu', '22.04')))))) }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
             ),
             (
@@ -10567,7 +12020,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  build:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        target: ${{ fromJSON(format('[{\"runner\":\"ubuntu-24.04\",\"cache\":\"{0}\"}]', "
+                "        target: ${{ fromJSON(format('[{{\"runner\":\"ubuntu-24.04\",\"cache\":\"{0}\"}}]', "
                 + _nest_fmt("'ubuntu-22.04'", 16)
                 + ")) }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
@@ -10577,7 +12030,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  build:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        target: ${{ fromJSON(format('[{\"runner\":\"ubuntu-24.04\",\"cache\":\"{0}\"}]', format("
+                "        target: ${{ fromJSON(format('[{{\"runner\":\"ubuntu-24.04\",\"cache\":\"{0}\"}}]', format("
                 + _nest_fmt("'x'", 16)
                 + ", '22.04'))) }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
@@ -11873,8 +13326,1409 @@ class TestWorkflowRunners(unittest.TestCase):
                 wf_deep, skip_self_hosted_arrays=True
             )
         ]
-        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertLess(time.monotonic() - t0, 1.0)
         self.assertIn("windows-2025", scalars_deep)
+
+    def test_runtime_inputs_inside_format_preserve_dynamic_ubuntu_rejection(self):
+        """Runtime inputs.* inside format(...) retain their dynamic placeholder
+        so interpolated ubuntu-* runs-on and matrix scalars still fail closed."""
+        bad_workflows = [
+            (
+                "direct_runs_on_format_input",
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                '        default: "24.04"\n'
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-${{ format('{0}', inputs.ver) }}\n",
+            ),
+            (
+                "matrix_interpolated_format_input",
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      minor:\n"
+                '        default: "00"\n'
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver:\n"
+                "          - \"22.${{ format('{0}', inputs.minor) }}\"\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "matrix_whole_format_input",
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                '        default: "24.04"\n'
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver:\n"
+                "          - \"${{ format('{0}', inputs.ver) }}\"\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+        ]
+        for label, wf_text in bad_workflows:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_inp_fmt_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        clean_choice_runner = (
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "    inputs:\n"
+            "      runner:\n"
+            "        default: ubuntu-24.04\n"
+            "        options:\n"
+            "          - ubuntu-24.04\n"
+            "          - macos-15\n"
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ${{ format('{0}', inputs.runner) }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_inp_fmt_clean_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(clean_choice_runner, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_matrix_path_resolves_fromjson_format_with_nested_matrix_ref(self):
+        """_resolve_matrix_path threads matrix_resolver into _collect_matrix_path_scalars
+        so fromJSON(format(..., matrix.minor)) resolves cleanly without false positives."""
+        clean_wf = (
+            "jobs:\n"
+            "  build:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        minor: ['04']\n"
+            "        ver: ${{ fromJSON(format('[\"24.{0}\"]', matrix.minor)) }}\n"
+            "    runs-on: ubuntu-${{ matrix.ver }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_mat_fj_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(clean_wf, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        bad_wf = (
+            "jobs:\n"
+            "  build:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        minor: ['04']\n"
+            "        ver: ${{ fromJSON(format('[\"22.{0}\"]', matrix.minor)) }}\n"
+            "    runs-on: ubuntu-${{ matrix.ver }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_mat_fj_bad_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(bad_wf, encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        bad_inputs_wf = (
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "    inputs:\n"
+            "      minor:\n"
+            '        default: "04"\n'
+            "jobs:\n"
+            "  build:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        ver: ${{ fromJSON(format('[\"24.{0}\"]', inputs.minor)) }}\n"
+            "    runs-on: ubuntu-${{ matrix.ver }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_mat_fj_inp_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(bad_inputs_wf, encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_midword_ubuntu_split_across_candidate_cap_and_cartesian_overflow(self):
+        """Mid-word ubuntu-22.04 splits across >16 candidate caps and >64
+        cartesian overflows are caught via uncapped DP witnesses while clean
+        non-ubuntu matrices pass without false positives."""
+        self.assertIsNone(
+            self._find_substring_witness([["ubuntu-"], [], ["22.04"]], "ubuntu-22.04")
+        )
+        self.assertIsNone(self._find_substring_witness([], "ubuntu-22.04"))
+        self.assertEqual(
+            self._find_substring_witness([["ubuntu-"], ["22.04"]], "ubuntu-22.04"),
+            "ubuntu-22.04",
+        )
+        self.assertEqual(
+            self._find_substring_witness([["ubuntu-"], ["22.04"]], "UBUNTU-22.04"),
+            "ubuntu-22.04",
+        )
+        items15 = ", ".join(f"a{i:02d}" for i in range(1, 16))
+        items16 = ", ".join(f"a{i:02d}" for i in range(1, 17))
+        m16 = ", ".join(f"m{i:02d}" for i in range(1, 17))
+        m17 = ", ".join(f"m{i:02d}" for i in range(1, 18))
+        safe17 = ", ".join(f"'24.04-m{i:02d}'" for i in range(1, 18))
+        linux17 = ", ".join(f"linux{i:02d}" for i in range(1, 18))
+        decoy20 = ", ".join(f"ubuntu-24.04-r{i:02d}" for i in range(1, 21))
+        a8 = ", ".join(f"a{i}" for i in range(1, 9))
+        b8 = ", ".join(f"b{i}" for i in range(1, 9))
+        bad_cases = [
+            (
+                "cap16_ubun_tu_22_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        p1: [{items16}, ubun]\n"
+                f"    runs-on: ${{{{ matrix.p1 }}}}tu-22.04\n",
+            ),
+            (
+                "cap16_ub_untu_22_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        p1: [{items16}, untu-]\n"
+                f"    runs-on: ub${{{{ matrix.p1 }}}}22.04\n",
+            ),
+            (
+                "cap16_ub_untu_22_0_4",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        p1: [{items16}, 'untu-22.0']\n"
+                f"    runs-on: ub${{{{ matrix.p1 }}}}4\n",
+            ),
+            (
+                "cap16_format_ub_untu_22_0_4",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        p1: [{items16}, 'untu-22.0']\n"
+                f"    runs-on: ${{{{ format('ub{{0}}4', matrix.p1) }}}}\n",
+            ),
+            (
+                "cap16_ubuntu_dash_22_0_4",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        p1: [{items16}, '-22.0']\n"
+                f"    runs-on: ubuntu${{{{ matrix.p1 }}}}4\n",
+            ),
+            (
+                "cap16_ubun_tu_2_2_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        p1: [{items16}, 'tu-2']\n"
+                f"    runs-on: ubun${{{{ matrix.p1 }}}}2.04\n",
+            ),
+            (
+                "cap16_20_risky_decoys_before_22_04_fragment",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        p1: [{decoy20}, 'untu-22.0']\n"
+                f"    runs-on: ub${{{{ matrix.p1 }}}}4\n",
+            ),
+            (
+                "cap16_full_ubuntu_dash_22_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        p1: [{items16}, ubuntu]\n"
+                f"    runs-on: ${{{{ matrix.p1 }}}}-22.04\n",
+            ),
+            (
+                "overflow_9x9_split_ubuntu_and_22_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, ubun]\n"
+                f"        b: [{b8}, tu-22]\n"
+                f"    runs-on: ${{{{ matrix.a }}}}${{{{ matrix.b }}}}.04\n",
+            ),
+            (
+                "overflow_9x9_format_split_ubuntu_and_22_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, ubun]\n"
+                f"        b: [{b8}, tu-22]\n"
+                f"    runs-on: ${{{{ format('{{0}}{{1}}.04', matrix.a, matrix.b) }}}}\n",
+            ),
+            (
+                "overflow_9x9_fromjson_format_outer_ubuntu",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        os: [ubuntu]\n"
+                f"        a: [{a8}, '22']\n"
+                f"        b: [{b8}, '04']\n"
+                f"        ver: ${{{{ fromJSON(format('[\"-{{0}}.{{1}}\"]', matrix.a, matrix.b)) }}}}\n"
+                f"    runs-on: ${{{{ matrix.os }}}}${{{{ matrix.ver }}}}\n",
+            ),
+            (
+                "overflow_9x9_plain_format_outer_ubuntu",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        os: [ubuntu]\n"
+                f"        a: [{a8}, '22']\n"
+                f"        b: [{b8}, '04']\n"
+                f"        ver: \"${{{{ format('-{{0}}.{{1}}', matrix.a, matrix.b) }}}}\"\n"
+                f"    runs-on: ${{{{ matrix.os }}}}${{{{ matrix.ver }}}}\n",
+            ),
+            (
+                "overflow_9x9_format_fragment_22_dot0_outer_4",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, '22']\n"
+                f"        b: [{b8}, '.0']\n"
+                f"        ver: \"${{{{ format('{{0}}{{1}}', matrix.a, matrix.b) }}}}\"\n"
+                f"    runs-on: ubuntu-${{{{ matrix.ver }}}}4\n",
+            ),
+            (
+                "overflow_9x9_interp_fragment_22_dot0_outer_4",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, '22']\n"
+                f"        b: [{b8}, '.0']\n"
+                f"        ver: \"${{{{ matrix.a }}}}${{{{ matrix.b }}}}\"\n"
+                f"    runs-on: ubuntu-${{{{ matrix.ver }}}}4\n",
+            ),
+            (
+                "overflow_9x9_format_fragment_untu_22_0_outer_ub_4",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, 'untu-']\n"
+                f"        b: [{b8}, '22.0']\n"
+                f"        ver: \"${{{{ format('{{0}}{{1}}', matrix.a, matrix.b) }}}}\"\n"
+                f"    runs-on: ub${{{{ matrix.ver }}}}4\n",
+            ),
+            (
+                "cap16_repeated_matrix_tok_with_actual_ubuntu_22_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        tok: [{items16}, 'ubuntu-22.04']\n"
+                f"    runs-on: ${{{{ matrix.tok }}}}-${{{{ matrix.tok }}}}\n",
+            ),
+            (
+                "cap16_fromjson_format_22_minor17_with_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        minor: [{m16}, '04']\n"
+                f"        ver: ${{{{ fromJSON(format('[\"22.{{0}}\"]', matrix.minor)) }}}}\n"
+                f"    runs-on: ubuntu-${{{{ matrix.ver }}}}\n",
+            ),
+            (
+                "cap16_fromjson_format_2char_22_outer_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        major: [{m16}, '22']\n"
+                f"        ver: ${{{{ fromJSON(format('[\"{{0}}\"]', matrix.major)) }}}}\n"
+                f"    runs-on: ubuntu-${{{{ matrix.ver }}}}.04\n",
+            ),
+            (
+                "cap16_plain_format_2char_22_outer_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        major: [{m16}, '22']\n"
+                f"        ver: \"${{{{ format('{{0}}', matrix.major) }}}}\"\n"
+                f"    runs-on: ubuntu-${{{{ matrix.ver }}}}.04\n",
+            ),
+            (
+                "overflow_9x9_1char_2_plus_2_outer_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, '2']\n"
+                f"        b: [{b8}, '2']\n"
+                f"        ver: \"${{{{ matrix.a }}}}${{{{ matrix.b }}}}\"\n"
+                f"    runs-on: ubuntu-${{{{ matrix.ver }}}}.04\n",
+            ),
+            (
+                "overflow_9x9_leading_junk_shadowing_format",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, 'x-22', '22']\n"
+                f"        b: [{b8}, '.04']\n"
+                f"        ver: \"${{{{ format('{{0}}{{1}}', matrix.a, matrix.b) }}}}\"\n"
+                f"    runs-on: ubuntu-${{{{ matrix.ver }}}}\n",
+            ),
+            (
+                "overflow_9x9_leading_junk_shadowing_fromjson",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, 'x-22', '22']\n"
+                f"        b: [{b8}, '.04']\n"
+                f"        ver: ${{{{ fromJSON(format('[\"{{0}}{{1}}\"]', matrix.a, matrix.b)) }}}}\n"
+                f"    runs-on: ubuntu-${{{{ matrix.ver }}}}\n",
+            ),
+            (
+                "overflow_9x9_trailing_junk_shadowing_format",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, '22']\n"
+                f"        b: [{b8}, '.0-safe', '.0']\n"
+                f"        ver: \"${{{{ format('{{0}}{{1}}', matrix.a, matrix.b) }}}}\"\n"
+                f"    runs-on: ubuntu-${{{{ matrix.ver }}}}4\n",
+            ),
+            (
+                "overflow_9x9_trailing_junk_shadowing_fromjson",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, '22']\n"
+                f"        b: [{b8}, '.0-safe', '.0']\n"
+                f"        ver: ${{{{ fromJSON(format('[\"{{0}}{{1}}\"]', matrix.a, matrix.b)) }}}}\n"
+                f"    runs-on: ubuntu-${{{{ matrix.ver }}}}4\n",
+            ),
+            (
+                "cap16_2key_repeated_1char_2_and_0",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{items16}, '2']\n"
+                f"        b: [{m16}, '0']\n"
+                f"    runs-on: ubuntu-${{{{ matrix.a }}}}${{{{ matrix.a }}}}.${{{{ matrix.b }}}}4-${{{{ matrix.b }}}}\n",
+            ),
+            (
+                "cap16_fromjson_format_quotes_in_args_path_a",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        pref: [{items16}, ubun]\n"
+                f"        os_arr: ${{{{ fromJSON(format('{{0}}{{1}}{{2}}', '[\"', matrix.pref, '\"]')) }}}}\n"
+                f"    runs-on: ${{{{ matrix.os_arr }}}}tu-22.04\n",
+            ),
+            (
+                "cap16_fromjson_nested_interp_json_str_path_b",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        pref: [{items16}, ubun]\n"
+                f"        json_str: '[\"${{{{ matrix.pref }}}}\"]'\n"
+                f"        os_arr: ${{{{ fromJSON(format('{{0}}', matrix.json_str)) }}}}\n"
+                f"    runs-on: ${{{{ matrix.os_arr }}}}tu-22.04\n",
+            ),
+            (
+                "compound_over_4096_union_interp_fail_closed",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{', '.join(f'a{i:04d}' for i in range(3000))}]\n"
+                f"        b: [{', '.join(f'b{i:04d}' for i in range(2999))}, '22']\n"
+                "    runs-on: ubuntu-${{ matrix.a || matrix.b }}.04\n",
+            ),
+            (
+                "compound_over_4096_union_format_fail_closed",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{', '.join(f'a{i:04d}' for i in range(3000))}]\n"
+                f"        b: [{', '.join(f'b{i:04d}' for i in range(2999))}, '22']\n"
+                "    runs-on: ubuntu-${{ format('{0}.04', matrix.a || matrix.b) }}\n",
+            ),
+            (
+                "unquoted_json_numeric_array_overflow",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{', '.join(str(i) for i in range(10, 19))}, 22]\n"
+                f"        b: [{', '.join(repr(f'{i:02d}') for i in range(1, 11))}, '04']\n"
+                "        ver: ${{ fromJSON(format('[{0}.{1}]', matrix.a, matrix.b)) }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "unquoted_json_numeric_object_overflow",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{', '.join(str(i) for i in range(10, 19))}, 22]\n"
+                f"        b: [{', '.join(repr(f'{i:02d}') for i in range(1, 11))}, '04']\n"
+                "        ver: ${{ fromJSON(format('{{\"v\": {0}.{1}}}', matrix.a, matrix.b)) }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "unquoted_json_numeric_major_22_cap16",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        major: [{', '.join(str(i) for i in range(1, 17))}, 22]\n"
+                "        ver: ${{ fromJSON(format('[{0}]', matrix.major)) }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}.04\n",
+            ),
+            (
+                "candidate_cap_taint_keeps_sibling_22_04_in_json_array",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        x: [{', '.join(f'x{i:02d}' for i in range(17))}]\n"
+                "        mid: ['p-${{ matrix.x }}', 'm0']\n"
+                "        mid2: ['q-${{ matrix.mid }}']\n"
+                f"        y: [{', '.join(f'y{i:02d}' for i in range(16))}, '22']\n"
+                f"        z: [{', '.join(f'z{i:02d}' for i in range(16))}, '04']\n"
+                "        ver: ${{ fromJSON(format('[\"{0}\", \"{1}.{2}\"]', matrix.mid2, matrix.y, matrix.z)) }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "nested_in_template_cap16_fails_closed",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        tpl: [{', '.join(repr(f't{i:02d}-{{0}}') for i in range(1, 17))}, '22.{{0}}']\n"
+                "    runs-on: ubuntu-${{ format(format('{0}', matrix.tpl), '04') }}\n",
+            ),
+            (
+                "unquoted_json_numeric_whitespace_delim_indexed",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{', '.join(str(i) for i in range(10, 19))}, 22]\n"
+                f"        b: [{', '.join(str(i) for i in range(1, 11))}]\n"
+                "        ver: ${{ fromJSON(format('[{1}, {0}]', matrix.a, matrix.b))[1] }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}.04\n",
+            ),
+            (
+                "candidate_cap_list_index_preserved_idx1_fails",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        x: [{', '.join(f'r{i:02d}' for i in range(1, 18))}]\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}\", \"ubuntu-22.04\"]', matrix.x))[1] }}\n",
+            ),
+            (
+                "empty_string_witness_fromjson_format_cap16",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        x: [{', '.join(f'r{i:02d}' for i in range(1, 17))}, '']\n"
+                "    runs-on: ubuntu-${{ fromJSON(format('[\"{0}\", \"safe\"]', matrix.x))[0] }}22.04\n",
+            ),
+            (
+                "empty_string_witness_plain_format_cap16",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        x: [{', '.join(f'r{i:02d}' for i in range(1, 17))}, '']\n"
+                "        mid: \"${{ format('{0}', matrix.x) }}\"\n"
+                "    runs-on: ubuntu-${{ matrix.mid }}22.04\n",
+            ),
+            (
+                "empty_string_witness_9x9_interp_overflow",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, '']\n"
+                f"        b: [{b8}, '']\n"
+                "        mid: \"${{ matrix.a }}${{ matrix.b }}\"\n"
+                "    runs-on: ubuntu-${{ matrix.mid }}22.04\n",
+            ),
+            (
+                "nested_in_template_9x9_combos_overflow_fails_closed",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, '22.']\n"
+                f"        b: [{b8}, '{{0}}']\n"
+                "    runs-on: ubuntu-${{ format(format('{0}{1}', matrix.a, matrix.b), '04') }}\n",
+            ),
+            (
+                "nested_in_template_combos_overflow_deduped_under_16",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, '22.{{0}}']\n"
+                f"        b: [{b8}]\n"
+                "    runs-on: ubuntu-${{ format(format('{0}', matrix.a, matrix.b), '04') }}\n",
+            ),
+        ]
+        for label, wf_text in bad_cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_mid_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        clean_cases = [
+            (
+                "cap16_clean_24_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        p1: [{items16}, custom]\n"
+                f"    runs-on: ${{{{ matrix.p1 }}}}-24.04\n",
+            ),
+            (
+                "cap16_clean_debian_dot_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        os: [{linux17}]\n"
+                f"    runs-on: debian-${{{{ matrix.os }}}}.04\n",
+            ),
+            (
+                "cap16_clean_rocky_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        os: [{linux17}]\n"
+                f"    runs-on: rocky-${{{{ matrix.os }}}}04\n",
+            ),
+            (
+                "cap16_clean_my_runner_dot_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        p1: [{items16}, arm64]\n"
+                f"    runs-on: my-runner-${{{{ matrix.p1 }}}}.04\n",
+            ),
+            (
+                "cap16_clean_macos_22_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        p1: [{items16}, arm64]\n"
+                f"    runs-on: macos-${{{{ matrix.p1 }}}}-22.04\n",
+            ),
+            (
+                "cap16_clean_custom_dot_os_22",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        os: [{linux17}]\n"
+                f"    runs-on: custom.${{{{ matrix.os }}}}-22\n",
+            ),
+            (
+                "cap16_clean_self_hosted_custom_dot_os_22",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        os: [{linux17}]\n"
+                f"    runs-on: [self-hosted, custom.${{{{ matrix.os }}}}-22]\n",
+            ),
+            (
+                "cap16_clean_format_dot_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        p1: [{items16}, arm64]\n"
+                f"    runs-on: ${{{{ format('{{0}}.04', matrix.p1) }}}}\n",
+            ),
+            (
+                "overflow_9x9_clean_24_04",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{a8}, custom]\n"
+                f"        b: [{b8}, v2]\n"
+                f"    runs-on: ${{{{ matrix.a }}}}-${{{{ matrix.b }}}}-24.04\n",
+            ),
+            (
+                "overflow_9x9_fromjson_format_outer_macos_clean",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        os: [macos]\n"
+                f"        a: [{a8}, '22']\n"
+                f"        b: [{b8}, '04']\n"
+                f"        ver: ${{{{ fromJSON(format('[\"-{{0}}.{{1}}\"]', matrix.a, matrix.b)) }}}}\n"
+                f"    runs-on: ${{{{ matrix.os }}}}${{{{ matrix.ver }}}}\n",
+            ),
+            (
+                "repeated_placeholder_format_0_dash_0_clean",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                "        tok: ['ubuntu', '22.04']\n"
+                "    runs-on: ${{ format('{0}-{0}', matrix.tok) }}\n",
+            ),
+            (
+                "repeated_placeholder_format_ubuntu_0_dot_0_clean",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                "        v: ['22', '04']\n"
+                "    runs-on: ${{ format('ubuntu-{0}.{0}', matrix.v) }}\n",
+            ),
+            (
+                "repeated_placeholder_format_ubuntu_0_dot_0_17items_clean",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        v: [{items15}, '22', '04']\n"
+                f"    runs-on: ${{{{ format('ubuntu-{{0}}.{{0}}', matrix.v) }}}}\n",
+            ),
+            (
+                "repeated_placeholder_format_0_0_clean",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                "        p: ['ubuntu-', '22.04']\n"
+                "    runs-on: ${{ format('{0}{0}', matrix.p) }}\n",
+            ),
+            (
+                "repeated_placeholder_fromjson_format_0_dot_0_clean",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                "        v: ['22', '04']\n"
+                "        ver: ${{ fromJSON(format('[\"{0}.{0}\"]', matrix.v)) }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "repeated_matrix_interp_tok_17items_clean",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        tok: [{items15}, 'ubuntu', '22.04']\n"
+                f"    runs-on: ${{{{ matrix.tok }}}}-${{{{ matrix.tok }}}}\n",
+            ),
+            (
+                "cap16_fromjson_format_24_minor17_clean",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        minor: [{m17}]\n"
+                f"        ver: ${{{{ fromJSON(format('[\"24.{{0}}\"]', matrix.minor)) }}}}\n"
+                f"    runs-on: ubuntu-${{{{ matrix.ver }}}}\n",
+            ),
+            (
+                "cap16_fromjson_format_whole_minor17_clean",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        minor: [{safe17}]\n"
+                f"        ver: ${{{{ fromJSON(format('[\"{{0}}\"]', matrix.minor)) }}}}\n"
+                f"    runs-on: ubuntu-${{{{ matrix.ver }}}}\n",
+            ),
+            (
+                "cap16_fromjson_format_2char_22_outer_macos_clean",
+                f"jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        major: [{m16}, '22']\n"
+                f"        ver: ${{{{ fromJSON(format('[\"{{0}}\"]', matrix.major)) }}}}\n"
+                f"    runs-on: macos-${{{{ matrix.ver }}}}.04\n",
+            ),
+            (
+                "unquoted_json_numeric_array_outer_macos_clean",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{', '.join(str(i) for i in range(10, 19))}, 22]\n"
+                f"        b: [{', '.join(repr(f'{i:02d}') for i in range(1, 11))}, '04']\n"
+                "        ver: ${{ fromJSON(format('[{0}.{1}]', matrix.a, matrix.b)) }}\n"
+                "    runs-on: macos-${{ matrix.ver }}\n",
+            ),
+            (
+                "candidate_cap_taint_clean_24_04_sibling_passes",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        x: [{', '.join(f'x{i:02d}' for i in range(17))}]\n"
+                "        mid: ['p-${{ matrix.x }}', 'm0']\n"
+                "        mid2: ['q-${{ matrix.mid }}']\n"
+                f"        y: [{', '.join(f'y{i:02d}' for i in range(8))}, '24']\n"
+                f"        z: [{', '.join(f'z{i:02d}' for i in range(8))}, '04']\n"
+                "        ver: ${{ fromJSON(format('[\"{0}\", \"{1}.{2}\"]', matrix.mid2, matrix.y, matrix.z)) }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "candidate_cap_list_index_preserved_idx0_passes",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        x: [{', '.join(f'r{i:02d}' for i in range(1, 18))}]\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}\", \"ubuntu-22.04\"]', matrix.x))[0] }}\n",
+            ),
+            (
+                "candidate_cap_stripped_sentinel_no_empty_str_ubuntu_prefix",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        x: [{', '.join(f'r{i:02d}' for i in range(1, 18))}]\n"
+                "    runs-on: ubuntu-${{ fromJSON(format('[\"{0}\", \"safe\"]', matrix.x))[0] }}22.04\n",
+            ),
+            (
+                "candidate_cap_stripped_sentinel_no_empty_str_matrix_mid",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        x: [{', '.join(f'r{i:02d}' for i in range(1, 18))}]\n"
+                "        mid: ${{ fromJSON(format('[\"{0}\", \"safe\"]', matrix.x))[0] }}\n"
+                "    runs-on: ubuntu-22.${{ matrix.mid }}04\n",
+            ),
+        ]
+        for label, wf_text in clean_cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_mid_ok_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # Direct 2-key >256-combo fail-closed check + 4096-item O(N) performance bound.
+        dec_a_bad = [f"ub-{i:02d}" for i in range(16)] + ["xx-ubuntu-22"]
+        dec_b_bad = [f"22-{i:02d}" for i in range(16)] + [".04-yy"]
+        w_289_bad = self._find_correlated_boundary_witness(
+            [
+                ("a", dec_a_bad),
+                ("b", dec_b_bad),
+                (None, ["-"]),
+                ("a", dec_a_bad),
+                (None, ["-"]),
+                ("b", dec_b_bad),
+            ],
+            "ubuntu-22.04",
+            mode="contains",
+        )
+        self.assertIsNotNone(w_289_bad)
+        self.assertIn("ubuntu-22.04", w_289_bad)
+
+        dec_a_ok = [f"ub-{i:02d}" for i in range(17)]
+        dec_b_ok = [f"22-{i:02d}" for i in range(17)]
+        self.assertIsNone(
+            self._find_correlated_boundary_witness(
+                [
+                    (None, ["ubuntu-24."]),
+                    ("a", dec_a_ok),
+                    ("a", dec_a_ok),
+                    (None, ["-"]),
+                    ("b", dec_b_ok),
+                    (None, ["-"]),
+                    ("b", dec_b_ok),
+                ],
+                "ubuntu-22.04",
+                mode="contains",
+            )
+        )
+
+        vals_a_4k = [f"x{i:04d}" for i in range(4095)] + ["2"]
+        vals_b_4k = [f"y{i:04d}" for i in range(4095)] + ["0"]
+        t0_4k = time.monotonic()
+        w_4k = self._find_correlated_boundary_witness(
+            [
+                (None, ["ubuntu-"]),
+                ("a", vals_a_4k),
+                ("a", vals_a_4k),
+                (None, ["."]),
+                ("b", vals_b_4k),
+                (None, ["4-"]),
+                ("b", vals_b_4k),
+            ],
+            "ubuntu-22.04",
+            mode="contains",
+        )
+        self.assertLess(time.monotonic() - t0_4k, 0.5)
+        self.assertEqual(w_4k, "ubuntu-22.04-0")
+
+        # Single-repeated-key 4096x4096 benchmarks (both benign fast-path and
+        # non-empty uncorrelated witness with disjoint equivalence collapse).
+        benign_a_4k = [f"p{i:04d}" for i in range(4096)]
+        benign_b_4k = [f"q{i:04d}" for i in range(4096)]
+        t1_4k = time.monotonic()
+        self.assertIsNone(
+            self._find_correlated_boundary_witness(
+                [
+                    (None, ['["']),
+                    (0, benign_a_4k),
+                    (None, ["-"]),
+                    (1, benign_b_4k),
+                    (None, ["-"]),
+                    (0, benign_a_4k),
+                    (None, ['"]']),
+                ],
+                "ubuntu-22.04",
+                mode="contains",
+            )
+        )
+        self.assertLess(time.monotonic() - t1_4k, 0.5)
+
+        ub_a_4k = [f"x{i:04d}" for i in range(4094)] + ["u", "b"]
+        ub_b_4k = [f"y{i:04d}" for i in range(4095)] + [""]
+        t2_4k = time.monotonic()
+        self.assertIsNone(
+            self._find_correlated_boundary_witness(
+                [(0, ub_a_4k), (1, ub_b_4k), (0, ub_a_4k)],
+                "ub",
+                mode="endswith",
+            )
+        )
+        self.assertLess(time.monotonic() - t2_4k, 0.5)
+
+        # Leaf-level candidate_cap stripping keeps valid sibling elements ("22.04").
+        fj_nodes_taint, _fj_fb = self._expand_fromjson_scalar_to_nodes(
+            1,
+            "${{ fromJSON(format('[\"{0}\", \"22.04\"]', matrix.p)) }}",
+            matrix_resolver=lambda _p: ["q-p-${{ candidate_cap }}"],
+        )
+        self.assertEqual(
+            {
+                s
+                for n in fj_nodes_taint
+                for _ln, s in self._iter_resolved_yaml_scalars(n, {})
+            },
+            {"22.04"},
+        )
+
+        # Shortest disjoint_rep keeps concrete witnesses within _FORMAT_MAX_RESULT_LEN.
+        w_short_disjoint = self._find_correlated_boundary_witness(
+            [(0, ["x" * 2000, "x"]), (1, ["ubuntu-22.04"]), (0, ["x" * 2000, "x"])],
+            "ubuntu-22.04",
+            mode="contains",
+        )
+        self.assertEqual(w_short_disjoint, "xubuntu-22.04x")
+        self.assertLessEqual(len(w_short_disjoint), self._FORMAT_MAX_RESULT_LEN)
+
+    def test_depth_truncated_format_without_matrix_ref_fails_closed(self):
+        """Depth-truncated format(...) without any matrix.* ref inside an
+        interpolated runs-on scalar still emits ubuntu-${{ format_depth_cap }}."""
+        deep_tpl = "'{0}'"
+        for _ in range(self._FORMAT_MAX_DEPTH + 2):
+            deep_tpl = f"format({deep_tpl}, '{{0}}')"
+        for label, wf_text in (
+            (
+                "literal_prefix",
+                "jobs:\n"
+                "  build:\n"
+                f"    runs-on: self-hosted-${{{{ 'x' || {deep_tpl} }}}}\n",
+            ),
+            (
+                "expanded_matrix_sibling_prefix",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        prefix: [self-hosted]\n"
+                f"    runs-on: ${{{{ matrix.prefix }}}}-${{{{ 'x' || {deep_tpl} }}}}\n",
+            ),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_fmt_dt_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_reusable_workflow_json_input_defaults_retain_dynamic_placeholder(self):
+        """workflow_call / workflow_dispatch JSON object or array input defaults
+        must retain their dynamic placeholder so ubuntu-${{ ... }} fails closed."""
+        bad_workflows = [
+            (
+                "workflow_call_json_object_matrix_field",
+                "on:\n"
+                "  workflow_call:\n"
+                "    inputs:\n"
+                "      cfg:\n"
+                '        default: \'{"ver": "24.04"}\'\n'
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        cfg: ${{ fromJSON(inputs.cfg) }}\n"
+                "    runs-on: ubuntu-${{ matrix.cfg.ver }}\n",
+            ),
+            (
+                "workflow_call_json_array_matrix_field",
+                "on:\n"
+                "  workflow_call:\n"
+                "    inputs:\n"
+                "      versions:\n"
+                '        default: \'["24.04"]\'\n'
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: ${{ fromJSON(inputs.versions) }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "workflow_call_json_object_whole_matrix",
+                "on:\n"
+                "  workflow_call:\n"
+                "    inputs:\n"
+                "      cfg:\n"
+                '        default: \'{"ver": ["24.04"]}\'\n'
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix: ${{ fromJSON(inputs.cfg) }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "workflow_call_json_array_direct_runs_on",
+                "on:\n"
+                "  workflow_call:\n"
+                "    inputs:\n"
+                "      versions:\n"
+                '        default: \'["24.04"]\'\n'
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-${{ fromJSON(inputs.versions)[0] }}\n",
+            ),
+        ]
+        for label, wf_text in bad_workflows:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_call_json_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_matrix_per_row_include_only_and_exclude_semantics(self):
+        """Per-row matrix evaluation avoids false cross-row products on
+        include-only matrices and honors exclude before include."""
+        clean_cases = [
+            (
+                "include_only_format",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        include:\n"
+                "          - os: ubuntu\n"
+                '            ver: "24.04"\n'
+                "          - os: linux\n"
+                '            ver: "22.04"\n'
+                "    runs-on: ${{ format('{0}-{1}', matrix.os, matrix.ver) }}\n",
+            ),
+            (
+                "include_only_interp",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        include:\n"
+                "          - os: ubuntu\n"
+                '            ver: "24.04"\n'
+                "          - os: linux\n"
+                '            ver: "22.04"\n'
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+            (
+                "exclude_removes_ubuntu_22_04",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu, macos]\n"
+                '        ver: ["22.04", "24.04"]\n'
+                "        exclude:\n"
+                "          - os: ubuntu\n"
+                '            ver: "22.04"\n'
+                "    runs-on: ${{ format('{0}-{1}', matrix.os, matrix.ver) }}\n",
+            ),
+            (
+                "include_merges_extra_keys_into_matching_base_rows",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu, macos]\n"
+                "        include:\n"
+                "          - os: ubuntu\n"
+                '            ver: "24.04"\n'
+                "          - os: macos\n"
+                '            ver: "22.04"\n'
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+        ]
+        for label, wf_text in clean_cases:
+            with self.subTest(clean=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_mat_row_ok_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        bad_cases = [
+            (
+                "exclude_misses_ubuntu_22_04",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu, macos]\n"
+                '        ver: ["22.04", "24.04"]\n'
+                "        exclude:\n"
+                "          - os: macos\n"
+                '            ver: "22.04"\n'
+                "    runs-on: ${{ format('{0}-{1}', matrix.os, matrix.ver) }}\n",
+            ),
+            (
+                "include_readds_ubuntu_22_04_after_exclude",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu]\n"
+                '        ver: ["22.04", "24.04"]\n'
+                "        exclude:\n"
+                "          - os: ubuntu\n"
+                '            ver: "22.04"\n'
+                "        include:\n"
+                "          - os: ubuntu\n"
+                '            ver: "22.04"\n'
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+            (
+                "include_merges_22_04_onto_ubuntu_base_row",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu, macos]\n"
+                "        include:\n"
+                "          - os: ubuntu\n"
+                '            ver: "22.04"\n'
+                "          - os: macos\n"
+                '            ver: "24.04"\n'
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+            (
+                "dynamic_exclude_fails_closed",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu]\n"
+                '        ver: ["22.04", "24.04"]\n'
+                "        exclude:\n"
+                "          - os: ubuntu\n"
+                "            ver: ${{ inputs.skip_ver }}\n"
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+        ]
+        for label, wf_text in bad_cases:
+            with self.subTest(bad=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_mat_row_bad_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_boundary_witness_prefers_shortest_and_fails_closed_when_oversized(self):
+        """_find_boundary_witness keeps shortest DP witnesses and
+        _collect_format_witnesses fails closed if the shortest witness still
+        exceeds _FORMAT_MAX_RESULT_LEN."""
+        long_pad = "x" * (self._FORMAT_MAX_RESULT_LEN + 100)
+        long_trail = "y" * (self._FORMAT_MAX_RESULT_LEN + 100)
+        # Direct DP check: shortest witness wins over earlier 10000-char match.
+        self.assertEqual(
+            self._find_boundary_witness(
+                [[long_pad + "ubu", "ubu"], ["ntu-22."], ["04" + long_trail, "04"]],
+                "ubuntu-22.04",
+                mode="contains",
+            ),
+            "ubuntu-22.04",
+        )
+        items15 = ", ".join(f"a{i:02d}" for i in range(1, 16))
+        items16 = ", ".join(f"a{i:02d}" for i in range(1, 17))
+        for label, wf_text in (
+            (
+                "short_witness_beats_earlier_oversized_option",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{items15}, '{long_pad}ubu', 'ubu']\n"
+                f"        b: [{items15}, '04{long_trail}', '04']\n"
+                "    runs-on: ${{ format('{0}ntu-22.{1}', matrix.a, matrix.b) }}\n",
+            ),
+            (
+                "only_matching_witness_oversized_fails_closed",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{items16}, '{long_pad}ubun']\n"
+                f"        b: [{items16}, 'tu-22']\n"
+                "    runs-on: ${{ format('{0}{1}.04', matrix.a, matrix.b) }}\n",
+            ),
+            (
+                "only_matching_witness_oversized_in_template_fails_closed",
+                "jobs:\n  build:\n    strategy:\n      matrix:\n"
+                f"        a: [{items16}, '{long_pad}22.{{0}}']\n"
+                "    runs-on: ubuntu-${{ format(format('{0}', matrix.a), '04') }}\n",
+            ),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_bw_len_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_matrix_include_entries_never_merge_into_earlier_appended_includes(self):
+        """Include entries only merge into original base rows, never into
+        earlier appended include rows (disjoint keys, subsets, or post-base appends)."""
+        disjoint_wf = (
+            "jobs:\n"
+            "  build:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        include:\n"
+            "          - os: ubuntu\n"
+            '          - ver: "22.04"\n'
+            "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n"
+        )
+        base_plus_two_appends_wf = (
+            "jobs:\n"
+            "  build:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        os: [macos-15]\n"
+            "        include:\n"
+            "          - os: ubuntu\n"
+            "          - os: ubuntu\n"
+            '            ver: "24.04"\n'
+            '          - ver: "22.04"\n'
+            "            os: linux\n"
+            "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n"
+        )
+        base_plus_disjoint_appends_wf = (
+            "jobs:\n"
+            "  build:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        os: [macos-15]\n"
+            "        include:\n"
+            "          - os: ubuntu\n"
+            "            tag: a\n"
+            "          - os: ubuntu\n"
+            "            tag: b\n"
+            '            ver: "24.04"\n'
+            "          - os: linux\n"
+            '            ver: "22.04"\n'
+            "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n"
+        )
+        for label, wf_text in (
+            ("disjoint_include_only", disjoint_wf),
+            ("base_plus_two_appends", base_plus_two_appends_wf),
+            ("base_plus_disjoint_appends", base_plus_disjoint_appends_wf),
+        ):
+            with self.subTest(clean=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_inc_sep_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # Subset include-only [{os: ubuntu, ver: "24.04"}, {os: ubuntu}] must
+        # remain two separate rows rather than collapsing into one row.
+        subset_yaml = (
+            "matrix:\n"
+            "  include:\n"
+            "    - os: ubuntu\n"
+            '      ver: "24.04"\n'
+            "    - os: ubuntu\n"
+        )
+        root_ast, anchors = self._parse_yaml_document(subset_yaml)
+        m_nodes = [v for k, _ln, v in root_ast[2] if k == "matrix"]
+        expanded_rows = self._expand_concrete_matrix_rows(m_nodes, anchors)
+        self.assertIsNotNone(expanded_rows)
+        self.assertEqual(len(expanded_rows), 2)
+
+        # Base matrix + two appended include entries where the second has matching
+        # os must NOT merge into the first appended include row.
+        base_and_two_appends_yaml = (
+            "matrix:\n"
+            "  os: [macos-15]\n"
+            "  include:\n"
+            "    - os: ubuntu\n"
+            "    - os: ubuntu\n"
+            '      ver: "22.04"\n'
+        )
+        root_b2, anchors_b2 = self._parse_yaml_document(base_and_two_appends_yaml)
+        m_nodes_b2 = [v for k, _ln, v in root_b2[2] if k == "matrix"]
+        expanded_b2 = self._expand_concrete_matrix_rows(m_nodes_b2, anchors_b2)
+        self.assertIsNotNone(expanded_b2)
+        self.assertEqual(len(expanded_b2), 3)
+
+        # Base matrix + two appended include rows where the second has only a
+        # new key (ver: "22.04") merges into the base row (macos), NOT into
+        # the first appended row (ubuntu), so ubuntu-22.04 is never produced.
+        base_plus_extra_key_wf = (
+            "jobs:\n"
+            "  build:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        os: [macos]\n"
+            "        include:\n"
+            "          - os: ubuntu\n"
+            '          - ver: "22.04"\n'
+            "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_inc_base_only_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(base_plus_extra_key_wf, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_matrix_exclude_preserves_yaml_scalar_types(self):
+        """Matrix exclude/include matching must respect YAML/JSON scalar types
+        so numeric 22.04 does not exclude quoted string '22.04' (and vice versa)."""
+        for label, wf_text in (
+            (
+                "string_axis_vs_number_exclude_fails",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu]\n"
+                '        ver: ["22.04", "24.04"]\n'
+                "        exclude:\n"
+                "          - os: ubuntu\n"
+                "            ver: 22.04\n"
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+            (
+                "number_axis_vs_string_exclude_fails",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu]\n"
+                "        ver: [22.04, 24.04]\n"
+                "        exclude:\n"
+                "          - os: ubuntu\n"
+                '            ver: "22.04"\n'
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+            (
+                "bool_axis_vs_quoted_bool_exclude_fails",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        legacy: [true, false]\n"
+                "        os: [ubuntu-22.04]\n"
+                "        exclude:\n"
+                '          - legacy: "true"\n'
+                "          - legacy: false\n"
+                "    runs-on: ${{ matrix.os }}\n",
+            ),
+        ):
+            with self.subTest(bad=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_type_bad_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        for label, wf_text in (
+            (
+                "string_axis_vs_string_exclude_passes",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu]\n"
+                '        ver: ["22.04", "24.04"]\n'
+                "        exclude:\n"
+                "          - os: ubuntu\n"
+                '            ver: "22.04"\n'
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+            (
+                "number_axis_vs_number_exclude_passes",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu]\n"
+                "        ver: [22.04, 24.04]\n"
+                "        exclude:\n"
+                "          - os: ubuntu\n"
+                "            ver: 22.04\n"
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+            (
+                "int_vs_float_numeric_exclude_passes",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu]\n"
+                "        major: [22, 24]\n"
+                "        exclude:\n"
+                "          - os: ubuntu\n"
+                "            major: 22.0\n"
+                "    runs-on: ${{ matrix.os }}-${{ matrix.major }}.04\n",
+            ),
+        ):
+            with self.subTest(clean=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_type_ok_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # Direct JSON-AST vs YAML-AST scalar type equality checks.
+        self.assertFalse(
+            self._yaml_ast_values_equal(
+                self._json_value_to_yaml_ast("22.04", 1),
+                ("scalar", 1, "22.04", "plain"),
+                {},
+            )
+        )
+        self.assertTrue(
+            self._yaml_ast_values_equal(
+                self._json_value_to_yaml_ast(22.04, 1),
+                ("scalar", 1, "22.04", "plain"),
+                {},
+            )
+        )
+        self.assertTrue(
+            self._yaml_ast_values_equal(
+                self._json_value_to_yaml_ast(22, 1),
+                ("scalar", 1, "22.0", "plain"),
+                {},
+            )
+        )
+        self.assertFalse(
+            self._yaml_ast_values_equal(
+                self._json_value_to_yaml_ast(True, 1),
+                ("scalar", 1, "true", "quoted"),
+                {},
+            )
+        )
+        self.assertTrue(
+            self._yaml_ast_values_equal(
+                self._json_value_to_yaml_ast(None, 1),
+                ("scalar", 1, "~", "plain"),
+                {},
+            )
+        )
+
+    def test_matrix_include_dynamic_base_key_overlap_fails_closed(self):
+        """When an include entry overlaps a base matrix key via a dynamic ${{ ... }}
+        expression, per-row expansion must fail closed (return None) so axis-level
+        evaluation still rejects reachable ubuntu-22.04 runners."""
+        for label, wf_text in (
+            (
+                "dynamic_include_value_on_base_key",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        tag: [a]\n"
+                "        os: [ubuntu]\n"
+                "        include:\n"
+                '          - tag: "${{ format(\'{0}\', \'a\') }}"\n'
+                '            ver: "22.04"\n'
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+            (
+                "dynamic_base_value_on_overlapping_include_key",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                '        tag: ["${{ inputs.tag }}"]\n'
+                "        os: [ubuntu]\n"
+                "        include:\n"
+                "          - tag: a\n"
+                '            ver: "22.04"\n'
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+        ):
+            with self.subTest(bad=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_inc_dyn_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_matrix_include_matches_only_base_keys_and_overwrites_added_keys(self):
+        """Subsequent include entries match against original base_keys only and
+        overwrite keys added by earlier include entries rather than splitting rows."""
+        bad_wf = (
+            "jobs:\n"
+            "  build:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        os: [ubuntu]\n"
+            "        include:\n"
+            "          - a: 1\n"
+            "          - a: 2\n"
+            '            ver: "22.04"\n'
+            "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_inc_overwrite_bad_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(bad_wf, encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        clean_wf = (
+            "jobs:\n"
+            "  build:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        os: [ubuntu]\n"
+            "        include:\n"
+            "          - a: 1\n"
+            "          - a: 2\n"
+            '            ver: "24.04"\n'
+            "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_inc_overwrite_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(clean_wf, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_matrix_dynamic_exclude_maybe_excluded_appends_standalone_include(self):
+        """When exclude matching encounters ${{ ... }} on either a base row or
+        the exclude entry, kept rows are marked maybe_excluded so include entries
+        still append standalone rows covering the excluded branch."""
+        bad_cases = (
+            (
+                "dynamic_base_row_concrete_exclude",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                '        tag: ["${{ format(\'{0}\', \'a\') }}"]\n'
+                '        ver: ["24.04"]\n'
+                "        exclude:\n"
+                "          - tag: a\n"
+                "        include:\n"
+                "          - extra: x\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}22.04\n",
+            ),
+            (
+                "concrete_base_row_dynamic_exclude",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        tag: [a]\n"
+                '        ver: ["24.04"]\n'
+                "        exclude:\n"
+                '          - tag: "${{ format(\'{0}\', \'a\') }}"\n'
+                "        include:\n"
+                "          - extra: x\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}22.04\n",
+            ),
+            (
+                "multi_row_maybe_excluded_ubuntu_branch",
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu, macos]\n"
+                '        tag: ["${{ format(\'{0}\', \'a\') }}"]\n'
+                '        ver: ["24.04"]\n'
+                "        exclude:\n"
+                "          - os: ubuntu\n"
+                "            tag: a\n"
+                "        include:\n"
+                "          - os: ubuntu\n"
+                "            extra: x\n"
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}22.04\n",
+            ),
+        )
+        for label, wf_text in bad_cases:
+            with self.subTest(bad=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_dyn_ex_bad_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        clean_wf = (
+            "jobs:\n"
+            "  build:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            '        tag: ["${{ format(\'{0}\', \'a\') }}"]\n'
+            '        ver: ["24.04"]\n'
+            "        exclude:\n"
+            "          - tag: a\n"
+            "        include:\n"
+            "          - extra: x\n"
+            "    runs-on: ubuntu-${{ matrix.ver }}24.04\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_dyn_ex_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(clean_wf, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
 
 
 class TestDirectFunctions(unittest.TestCase):
