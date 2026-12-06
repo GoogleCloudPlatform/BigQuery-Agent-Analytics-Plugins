@@ -1759,12 +1759,14 @@ class TestRenovateRuntimePins(unittest.TestCase):
         ),
     )
 
-    _RUNNER_OR_RUNTIME_PREFIXES = (
-        "python",
-        "node",
+    _HOSTED_RUNNER_PREFIXES = (
         "ubuntu",
         "macos",
         "windows",
+    )
+    _BARE_RUNTIME_NAMES = (
+        "python",
+        "node",
     )
 
     @staticmethod
@@ -1965,9 +1967,14 @@ class TestRenovateRuntimePins(unittest.TestCase):
         lower = clean.lower()
         if "/" in clean:
             return True
+        if any(
+            lower == rt or lower.startswith(f"{rt}*")
+            for rt in cls._BARE_RUNTIME_NAMES
+        ):
+            return True
         return any(
             lower == pref or lower.startswith((f"{pref}-", f"{pref}@", f"{pref}*"))
-            for pref in cls._RUNNER_OR_RUNTIME_PREFIXES
+            for pref in cls._HOSTED_RUNNER_PREFIXES
         )
 
     def _rule_can_target_github_actions(
@@ -2073,14 +2080,28 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 if self._is_potential_ga_owner_repo_string(entry):
                     if clean.startswith("/") or any(c in clean for c in "*?[{"):
                         return True
-                    probes.append(
-                        (
-                            entry,
-                            entry,
-                            ("github-releases", "github-tags", "github-digest"),
-                            ("action", "workflow"),
+                    if "/" in clean:
+                        probes.append(
+                            (
+                                entry,
+                                entry,
+                                ("github-releases", "github-tags", "github-digest"),
+                                ("action", "workflow"),
+                            )
                         )
-                    )
+                    elif any(
+                        clean.lower() == pref
+                        or clean.lower().startswith(f"{pref}-")
+                        for pref in self._HOSTED_RUNNER_PREFIXES
+                    ):
+                        probes.append(
+                            (
+                                entry,
+                                entry,
+                                ("github-runners",),
+                                ("github-runner",),
+                            )
+                        )
         for pat_key in ("matchPackagePatterns", "matchDepPatterns"):
             patterns = rule.get(pat_key)
             if not isinstance(patterns, list):
@@ -4478,6 +4499,30 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "extends": ["schedule:weekly"],
             },
             {
+                "matchPackageNames": ["node-fetch"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchDepNames": ["node-fetch"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": ["^node-fetch$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": ["python-dateutil"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchDepNames": ["python-dateutil"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": ["^python-dateutil$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
                 "matchManagers": ["github-actions"],
                 "matchPackageNames": ["typescript"],
                 "extends": ["schedule:weekly"],
@@ -6365,6 +6410,13 @@ class TestWorkflowRunners(unittest.TestCase):
                 uniq = list(dict.fromkeys(vals))
                 if uniq:
                     return _cap_arg_candidates(uniq, 16), False
+            expr_cleaned = cls._strip_expr_comparison_operands(
+                "${{ " + stripped + " }}"
+            )
+            if expr_cleaned.startswith("${{") and expr_cleaned.endswith("}}"):
+                stripped = expr_cleaned[3:-2].strip()
+            if not stripped:
+                return [], False
             arg_truncated = [False]
             in_tpl_subtree = _in_template or is_template
             nested_vals, nested_spans = cls._expand_gh_expr_format_calls(
@@ -6712,12 +6764,51 @@ class TestWorkflowRunners(unittest.TestCase):
             r"\b(?:github\.event\.)?inputs(?:\.([A-Za-z0-9_-]+)|\[\s*(['\"])([A-Za-z0-9_-]+)\2\s*\])",
             re.IGNORECASE,
         )
+        def _apply_fromjson_index(
+            nodes: list[tuple], raw_idx: str
+        ) -> list[tuple]:
+            indexed: list[tuple] = []
+            lit_int = re.fullmatch(r"\d+", raw_idx)
+            lit_key: str | None = None
+            if len(raw_idx) >= 2 and raw_idx[0] == raw_idx[-1] and raw_idx[0] in ("'", '"'):
+                inner_k = raw_idx[1:-1]
+                lit_key = (
+                    inner_k.replace("''", "'")
+                    if raw_idx[0] == "'"
+                    else inner_k.replace('\\"', '"').replace("\\\\", "\\")
+                ).lower()
+            for node in nodes:
+                if node[0] == "seq":
+                    elems = node[2]
+                    if lit_int is not None:
+                        pos_i = int(raw_idx)
+                        if 0 <= pos_i < len(elems):
+                            indexed.append(elems[pos_i])
+                    else:
+                        indexed.extend(elems)
+                elif node[0] == "map":
+                    if lit_key is not None:
+                        for k, _ln, val in cls._iter_yaml_map_entries(
+                            node, anchors or {}
+                        ):
+                            if k == lit_key:
+                                indexed.append(val)
+                    else:
+                        for _k, _ln, val in cls._iter_yaml_map_entries(
+                            node, anchors or {}
+                        ):
+                            indexed.append(val)
+                else:
+                    indexed.append(node)
+            return indexed
+
         rem_parts: list[str] = []
         rem_cursor = 0
         for call_start, call_end, arg_text, lits, outside_text in calls:
             rem_parts.append(expr_body[rem_cursor:call_start])
             rem_cursor = call_end
             parsed_any_for_call = False
+            call_nodes: list[tuple] = []
             depth_truncated = [False]
             formatted_lits, format_spans = cls._expand_gh_expr_format_calls(
                 arg_text,
@@ -6741,7 +6832,7 @@ class TestWorkflowRunners(unittest.TestCase):
                     if "ubuntu-${{ format_depth_cap }}" in lit:
                         depth_truncated[0] = True
                     continue
-                parsed_nodes.append(
+                call_nodes.append(
                     cls._json_value_to_yaml_ast(parsed_obj, lineno)
                 )
                 parsed_any_for_call = True
@@ -6773,7 +6864,7 @@ class TestWorkflowRunners(unittest.TestCase):
                                 cls._json_value_to_yaml_ast(parsed_obj, s_ln)
                             )
                             parsed_any_for_call = True
-                    parsed_nodes.extend(inp_parsed)
+                    call_nodes.extend(inp_parsed)
                     if (
                         for_path_traversal
                         and all_entries_parsed
@@ -6781,6 +6872,69 @@ class TestWorkflowRunners(unittest.TestCase):
                         and all(n[0] in ("map", "seq") for n in inp_parsed)
                     ):
                         parsed_input_names.add(inp_name)
+
+            # Attach any trailing `[...]` index or `.prop` property operations
+            # (e.g. `[1]`, `[inputs.idx]`, `.r[1]`, `.a.b`) directly to this
+            # call's decoded array/object so indexing into
+            # `["self-hosted", "windows-2025"]` preserves the hosted element
+            # instead of detaching the suffix.
+            if call_nodes:
+                idx_pos = rem_cursor
+                eb_len = len(expr_body)
+                prop_re = re.compile(r"\.([A-Za-z0-9_-]+)")
+                while idx_pos < eb_len:
+                    ws_end = idx_pos
+                    while ws_end < eb_len and expr_body[ws_end] in (" ", "\t", "\r", "\n"):
+                        ws_end += 1
+                    if ws_end >= eb_len:
+                        break
+                    if expr_body[ws_end] == ".":
+                        m_prop = prop_re.match(expr_body, ws_end)
+                        if m_prop is None:
+                            break
+                        call_nodes = _apply_fromjson_index(
+                            call_nodes, f"'{m_prop.group(1)}'"
+                        )
+                        idx_pos = m_prop.end()
+                        rem_cursor = idx_pos
+                        continue
+                    if expr_body[ws_end] != "[":
+                        break
+                    b_scan = ws_end + 1
+                    b_depth = 1
+                    b_quote: str | None = None
+                    while b_scan < eb_len and b_depth > 0:
+                        bch = expr_body[b_scan]
+                        if b_quote is not None:
+                            if b_quote == '"' and bch == "\\" and b_scan + 1 < eb_len:
+                                b_scan += 2
+                                continue
+                            if bch == b_quote:
+                                if (
+                                    b_quote == "'"
+                                    and b_scan + 1 < eb_len
+                                    and expr_body[b_scan + 1] == "'"
+                                ):
+                                    b_scan += 2
+                                    continue
+                                b_quote = None
+                            b_scan += 1
+                        else:
+                            if bch in ("'", '"'):
+                                b_quote = bch
+                            elif bch == "[":
+                                b_depth += 1
+                            elif bch == "]":
+                                b_depth -= 1
+                            b_scan += 1
+                    if b_depth != 0:
+                        break
+                    raw_idx = expr_body[ws_end + 1 : b_scan - 1].strip()
+                    call_nodes = _apply_fromjson_index(call_nodes, raw_idx)
+                    idx_pos = b_scan
+                    rem_cursor = idx_pos
+
+            parsed_nodes.extend(call_nodes)
             if parsed_any_for_call:
                 def _strip_parsed_input(m: re.Match[str]) -> str:
                     name = (m.group(1) or m.group(3) or "").lower()
@@ -6811,6 +6965,7 @@ class TestWorkflowRunners(unittest.TestCase):
         for_path_traversal: bool = False,
     ) -> tuple[list[tuple], list[tuple[int, str]]]:
         """Parse ``fromJSON(...)`` payloads into AST nodes plus fallback scalars."""
+        val_text = cls._strip_expr_comparison_operands(val_text)
         if "fromjson" not in val_text.lower():
             return [], []
         segments = cls._split_gh_expr_segments(val_text)
@@ -7419,13 +7574,16 @@ class TestWorkflowRunners(unittest.TestCase):
                             break
                         ti += 1
                     tokens.append(("STR", expr[start_s:ti]))
-                elif expr[ti : ti + 2] in ("==", "!="):
+                elif expr[ti : ti + 2] in ("==", "!=", "<=", ">="):
                     tokens.append(("CMP", expr[ti : ti + 2]))
                     ti += 2
-                elif expr[ti : ti + 2] in ("&&", "||", "<=", ">="):
+                elif expr[ti : ti + 2] in ("&&", "||"):
                     tokens.append(("OP", expr[ti : ti + 2]))
                     ti += 2
-                elif tch in ("<", ">", "!", "(", ")", ","):
+                elif tch in ("<", ">"):
+                    tokens.append(("CMP", tch))
+                    ti += 1
+                elif tch in ("!", "(", ")", ","):
                     tokens.append(("OP", tch))
                     ti += 1
                 elif tch.isalnum() or tch in ("_", "-"):
@@ -7474,7 +7632,96 @@ class TestWorkflowRunners(unittest.TestCase):
                     ti += 1
 
             non_ws_indices = [i for i, (kind, _raw) in enumerate(tokens) if kind != "WS"]
+            # Precompute matching `(` <-> `)` and `[` <-> `]` maps in one O(n)
+            # stack pass so unmatched delimiters stay O(1) per lookup.
+            paren_fwd: dict[int, int] = {}
+            paren_bwd: dict[int, int] = {}
+            bracket_fwd: dict[int, int] = {}
+            bracket_bwd: dict[int, int] = {}
+            p_stack: list[int] = []
+            b_stack: list[int] = []
+            for nws_pos, t_i in enumerate(non_ws_indices):
+                tok = tokens[t_i]
+                if tok == ("OP", "("):
+                    p_stack.append(nws_pos)
+                elif tok == ("OP", ")"):
+                    if p_stack:
+                        open_pos = p_stack.pop()
+                        paren_fwd[open_pos] = nws_pos
+                        paren_bwd[nws_pos] = open_pos
+                elif tok == ("OP", "["):
+                    b_stack.append(nws_pos)
+                elif tok == ("OP", "]"):
+                    if b_stack:
+                        open_pos = b_stack.pop()
+                        bracket_fwd[open_pos] = nws_pos
+                        bracket_bwd[nws_pos] = open_pos
+
             stripped_indices: set[int] = set()
+            def _strip_call_forward(start_nws: int) -> None:
+                start_tok = non_ws_indices[start_nws]
+                end_nws = start_nws
+                kind_s, _ = tokens[start_tok]
+                if kind_s == "REF":
+                    if (
+                        start_nws + 1 < len(non_ws_indices)
+                        and tokens[non_ws_indices[start_nws + 1]] == ("OP", "(")
+                    ):
+                        close_p = paren_fwd.get(start_nws + 1)
+                        if close_p is not None:
+                            end_nws = close_p
+                elif tokens[start_tok] == ("OP", "("):
+                    close_p = paren_fwd.get(start_nws)
+                    if close_p is not None:
+                        end_nws = close_p
+                # Also consume any trailing `.prop` or `[...]` chain on the stripped operand.
+                while end_nws + 1 < len(non_ws_indices):
+                    nxt = tokens[non_ws_indices[end_nws + 1]]
+                    if nxt == ("OP", "["):
+                        close_b = bracket_fwd.get(end_nws + 1)
+                        if close_b is None:
+                            break
+                        end_nws = close_b
+                    elif nxt == ("OP", ".") and end_nws + 2 < len(non_ws_indices) and tokens[non_ws_indices[end_nws + 2]][0] == "REF":
+                        end_nws += 2
+                    else:
+                        break
+                stripped_indices.update(
+                    range(start_tok, non_ws_indices[end_nws] + 1)
+                )
+
+            def _strip_operand_backward(end_nws: int) -> None:
+                cur_nws = end_nws
+                while cur_nws >= 0:
+                    cur_tok = tokens[non_ws_indices[cur_nws]]
+                    if cur_tok == ("OP", "]"):
+                        open_b = bracket_bwd.get(cur_nws)
+                        if open_b is None:
+                            break
+                        cur_nws = open_b - 1
+                    elif cur_tok == ("OP", ")"):
+                        open_p = paren_bwd.get(cur_nws)
+                        if open_p is None:
+                            break
+                        cur_nws = open_p
+                        if cur_nws > 0 and tokens[non_ws_indices[cur_nws - 1]][0] == "REF":
+                            cur_nws -= 1
+                        break
+                    elif cur_tok[0] in ("STR", "REF"):
+                        if (
+                            cur_nws >= 2
+                            and tokens[non_ws_indices[cur_nws - 1]] == ("OP", ".")
+                            and tokens[non_ws_indices[cur_nws - 2]] in (("OP", ")"), ("OP", "]"))
+                        ):
+                            cur_nws -= 2
+                            continue
+                        break
+                    else:
+                        break
+                start_tok = non_ws_indices[max(0, cur_nws)]
+                end_tok = non_ws_indices[end_nws]
+                stripped_indices.update(range(start_tok, end_tok + 1))
+
             for pos_in_nws, tok_idx in enumerate(non_ws_indices):
                 kind, raw_tok = tokens[tok_idx]
                 if (
@@ -7483,30 +7730,15 @@ class TestWorkflowRunners(unittest.TestCase):
                     and pos_in_nws + 1 < len(non_ws_indices)
                     and tokens[non_ws_indices[pos_in_nws + 1]] == ("OP", "(")
                 ):
-                    depth = 0
-                    end_tok_idx = tok_idx
-                    for scan_pos in range(pos_in_nws + 1, len(non_ws_indices)):
-                        s_idx = non_ws_indices[scan_pos]
-                        if tokens[s_idx] == ("OP", "("):
-                            depth += 1
-                        elif tokens[s_idx] == ("OP", ")"):
-                            depth -= 1
-                            if depth == 0:
-                                end_tok_idx = s_idx
-                                break
-                    stripped_indices.update(range(tok_idx, end_tok_idx + 1))
+                    _strip_call_forward(pos_in_nws)
                     continue
-                if kind not in ("STR", "REF"):
+                if kind == "CMP":
+                    if pos_in_nws > 0:
+                        _strip_operand_backward(pos_in_nws - 1)
+                    if pos_in_nws + 1 < len(non_ws_indices):
+                        _strip_call_forward(pos_in_nws + 1)
                     continue
-                prev_is_cmp = (
-                    pos_in_nws > 0
-                    and tokens[non_ws_indices[pos_in_nws - 1]][0] == "CMP"
-                )
-                next_is_cmp = (
-                    pos_in_nws + 1 < len(non_ws_indices)
-                    and tokens[non_ws_indices[pos_in_nws + 1]][0] == "CMP"
-                )
-                prev_is_not = (
+                if (
                     kind == "REF"
                     and pos_in_nws > 0
                     and tokens[non_ws_indices[pos_in_nws - 1]] == ("OP", "!")
@@ -7514,8 +7746,7 @@ class TestWorkflowRunners(unittest.TestCase):
                         pos_in_nws + 1 < len(non_ws_indices)
                         and tokens[non_ws_indices[pos_in_nws + 1]] == ("OP", "(")
                     )
-                )
-                if prev_is_cmp or next_is_cmp or prev_is_not:
+                ):
                     stripped_indices.add(tok_idx)
 
             rebuilt = "".join(
@@ -7573,6 +7804,21 @@ class TestWorkflowRunners(unittest.TestCase):
             def _record_scalar(lineno: int, val_text: str) -> None:
                 cleaned = cls._strip_expr_comparison_operands(val_text)
                 collected.append((lineno, cleaned))
+                if "format" in cleaned.lower():
+                    for is_expr, seg_text in cls._split_gh_expr_segments(cleaned):
+                        if not is_expr or "format" not in seg_text.lower():
+                            continue
+                        fmt_dt = [False]
+                        fmt_vals, _ = cls._expand_gh_expr_format_calls(
+                            seg_text,
+                            workflow_inputs,
+                            anchors,
+                            _depth_truncated=fmt_dt,
+                        )
+                        for fv in fmt_vals:
+                            collected.append((lineno, fv))
+                        if fmt_dt[0]:
+                            collected.append((lineno, "ubuntu-${{ format_depth_cap }}"))
                 for suffix in matrix_expr_re.findall(cleaned):
                     segs = tuple(
                         (dot_s or br_s).lower()
@@ -9758,6 +10004,154 @@ class TestWorkflowRunners(unittest.TestCase):
             (wf_dir / "ci.yml").write_text(bad_workflow, encoding="utf-8")
             with self.assertRaises(AssertionError):
                 self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_fromjson_indexed_array_detects_hosted_runner_and_blocks_windows_disable(
+        self,
+    ):
+        """Indexing and chained .prop accessors after fromJSON(...) keep decoded
+        elements attached so hosted runners mixed with self-hosted are counted."""
+        renovate_data = json.loads(
+            TestRenovateRuntimePins._RENOVATE_PATH.read_text(encoding="utf-8")
+        )
+        ren_tester = TestRenovateRuntimePins()
+        disable_win_rule = {
+            "matchManagers": ["github-actions"],
+            "matchPackageNames": ["windows"],
+            "enabled": False,
+        }
+        baseline_steps = (
+            "    steps:\n"
+            "      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd\n"
+            "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n"
+            "        with:\n"
+            "          python-version: '3.13'\n"
+        )
+
+        for label, runner_expr in (
+            ("dynamic_input", "fromJSON('[\"self-hosted\", \"windows-2025\"]')[inputs.idx]"),
+            ("literal_1", "fromJSON('[\"self-hosted\", \"windows-2025\"]')[1]"),
+            ("dot_prop_literal_1", "fromJSON('{\"r\":[\"self-hosted\",\"windows-2025\"]}').r[1]"),
+            ("dot_prop_dynamic", "fromJSON('{\"r\":[\"self-hosted\",\"windows-2025\"]}').r[inputs.idx]"),
+            ("chained_dot_props", "fromJSON('{\"a\":{\"b\":\"windows-2025\"}}').a.b"),
+        ):
+            wf = (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      idx:\n"
+                "        default: '0'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        runner:\n"
+                f"          - ${{{{ {runner_expr} }}}}\n"
+                "    runs-on: ${{ matrix.runner }}\n"
+                + baseline_steps
+            )
+            with self.subTest(index_case=label):
+                scalars = self._collect_workflow_runs_on_scalars(
+                    wf, skip_self_hosted_arrays=True
+                )
+                self.assertIn("windows-2025", [s for _ln, s in scalars])
+                with tempfile.TemporaryDirectory(prefix="wf_fj_idx_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf, encoding="utf-8")
+                    # Non-vacuous baseline: clean renovate_data must pass first.
+                    ren_tester._assert_runtime_pins_disabled(
+                        renovate_data, workflows_dir=wf_dir
+                    )
+                    mutated = copy.deepcopy(renovate_data)
+                    mutated["packageRules"].append(disable_win_rule)
+                    with self.assertRaisesRegex(AssertionError, r"windows"):
+                        ren_tester._assert_runtime_pins_disabled(
+                            mutated, workflows_dir=wf_dir
+                        )
+
+        # Literal index [0] and sibling property `.s` pick ONLY 'self-hosted'
+        # (no windows-2025 counted, and disable_win_rule passes cleanly).
+        for label, self_hosted_expr in (
+            ("literal_0", "fromJSON('[\"self-hosted\", \"windows-2025\"]')[0]"),
+            ("dot_prop_sibling", "fromJSON('{\"r\":\"windows-2025\",\"s\":\"self-hosted\"}').s"),
+        ):
+            wf_sh = (
+                "jobs:\n"
+                "  build:\n"
+                f"    runs-on: ${{{{ {self_hosted_expr} }}}}\n"
+                + baseline_steps
+            )
+            with self.subTest(self_hosted_only=label):
+                scalars_sh = self._collect_workflow_runs_on_scalars(
+                    wf_sh, skip_self_hosted_arrays=True
+                )
+                self.assertNotIn("windows-2025", [s for _ln, s in scalars_sh])
+                with tempfile.TemporaryDirectory(prefix="wf_fj_sh_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_sh, encoding="utf-8")
+                    mutated = copy.deepcopy(renovate_data)
+                    mutated["packageRules"].append(disable_win_rule)
+                    ren_tester._assert_runtime_pins_disabled(
+                        mutated, workflows_dir=wf_dir
+                    )
+
+        # Strict O(n) unmatched-delimiter scan in _strip_expr_comparison_operands.
+        many_unmatched = "${{ " + ("a == (" * 5000) + " }}"
+        t0 = time.monotonic()
+        self._strip_expr_comparison_operands(many_unmatched)
+        self.assertLess(time.monotonic() - t0, 0.1)
+
+    def test_predicate_contains_fromjson_and_comparison_format_not_promoted_as_runners(
+        self,
+    ):
+        """fromJSON(...) inside contains(...) and format(...) used only as
+        comparison operands are not promoted to runner candidates, while
+        value-branch fromJSON/format calls are still enforced."""
+        clean_workflow = (
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "    inputs:\n"
+            "      old:\n"
+            "        default: ubuntu-24.04\n"
+            "      os:\n"
+            "        default: ubuntu-24.04\n"
+            "jobs:\n"
+            "  a:\n"
+            "    runs-on: ${{ contains(fromJSON('[\"ubuntu-22.04\"]'), inputs.old) && 'ubuntu-24.04' || 'macos-15' }}\n"
+            "  b:\n"
+            "    runs-on: ${{ inputs.os == format('ubuntu-{0}', '22.04') && 'ubuntu-24.04' || 'macos-15' }}\n"
+            "  c:\n"
+            "    runs-on: ${{ inputs.os == format('ubuntu-22.04') && 'ubuntu-24.04' || 'macos-15' }}\n"
+            "  d:\n"
+            "    runs-on: ${{ format('ubuntu-{0}', '22.04') == inputs.os && 'ubuntu-24.04' || 'macos-15' }}\n"
+            "  e:\n"
+            "    runs-on: ${{ fromJSON(format('[\"{0}\"]', inputs.os == 'ubuntu-22.04' && 'ubuntu-24.04' || 'macos-15')) }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_pred_fj_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(clean_workflow, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        for label, bad_wf in (
+            (
+                "value_branch_fromjson",
+                "jobs:\n  a:\n    runs-on: ${{ inputs.flag && fromJSON('[\"ubuntu-22.04\"]') || 'ubuntu-24.04' }}\n",
+            ),
+            (
+                "value_branch_format",
+                "jobs:\n  a:\n    runs-on: ${{ inputs.flag && format('ubuntu-{0}', '22.04') || 'macos-15' }}\n",
+            ),
+            (
+                "quoted_cmp_then_fromjson_format",
+                "on:\n  workflow_dispatch:\n    inputs:\n      ver:\n        default: '22.04'\n"
+                "jobs:\n  a:\n    runs-on: ${{ inputs.note == 'bad fromJSON(' && fromJSON(format('[\"ubuntu-{0}\"]', inputs.ver)) }}\n",
+            ),
+        ):
+            with self.subTest(bad_case=label):
+                with tempfile.TemporaryDirectory(prefix="wf_pred_fj_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(bad_wf, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
 
     def test_fromjson_format_unquoted_cap_blowup_and_combo_overflow_guards(self):
         """Unquoted format_depth_cap alongside a fallback fails closed, repeated
