@@ -2101,7 +2101,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     f"in {wf_path} must be 'timestamp-required', got {eff_behaviour!r}"
                 )
 
-        self._assert_runtime_pins_disabled(data)
+        self._assert_runtime_pins_disabled(data, workflows_dir=workflows_dir)
 
     def test_runtime_pins_disabled(self):
         """python, node, and ubuntu must be disabled under github-actions
@@ -3345,6 +3345,11 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     "matchPackageNames": ["windows"],
                     "isVulnerabilityAlert": True,
                     "automerge": True,
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchPackageNames": ["windows"],
+                    "enabled": False,
                 },
             ):
                 with self.subTest(bad_node_win=bad_node_win):
