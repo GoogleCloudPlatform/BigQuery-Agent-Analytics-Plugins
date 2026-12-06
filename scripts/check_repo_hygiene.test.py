@@ -426,6 +426,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         "action",
         "action-input",
         "uses-with",
+        "workflow",
         "github-runner",
     )
 
@@ -525,7 +526,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         "wks": 7.0 * 24.0,
         "week": 7.0 * 24.0,
         "weeks": 7.0 * 24.0,
-        "mo": 30.0 * 24.0,
+        "M": 30.0 * 24.0,
         "month": 30.0 * 24.0,
         "months": 30.0 * 24.0,
         "y": 365.0 * 24.0,
@@ -534,7 +535,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         "year": 365.0 * 24.0,
         "years": 365.0 * 24.0,
     }
-    _DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-z]+)")
+    _DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([A-Za-z]+)")
     _DURATION_SEP_RE = re.compile(r"\s+")
     _EXTGLOB_RE = re.compile(r"[!@+*?]\(")
 
@@ -542,13 +543,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
     def _parse_release_age_hours(cls, age: object) -> float | None:
         """Parse a Renovate minimumReleaseAge duration string into hours.
 
-        Supports standard (``'3 days'``), compact (``'72h'``, ``'3d'``), and
-        space-separated composite durations (``'3 days 1 hour'``, ``'2d 24h'``),
-        matching Renovate's parser (rejecting commas and ``and``).
+        Supports standard (``'3 days'``), compact (``'72h'``, ``'3d'``, ``'1M'``),
+        and space-separated composite durations (``'3 days 1 hour'``, ``'2d 24h'``),
+        matching Renovate's case-sensitive ``M`` (month) vs ``m`` (minute) units.
         """
         if not isinstance(age, str):
             return None
-        text = age.strip().lower()
+        text = age.strip()
         if not text:
             return None
         total = 0.0
@@ -558,7 +559,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
             match = cls._DURATION_TOKEN_RE.match(text, pos)
             if not match:
                 return None
-            unit_hours = cls._DURATION_UNIT_HOURS.get(match.group(2))
+            raw_unit = match.group(2)
+            unit_key = raw_unit if len(raw_unit) == 1 else raw_unit.lower()
+            unit_hours = cls._DURATION_UNIT_HOURS.get(unit_key)
             if unit_hours is None:
                 return None
             value = float(match.group(1))
@@ -745,7 +748,11 @@ class TestRenovateRuntimePins(unittest.TestCase):
 
     @staticmethod
     def _glob_to_regex(
-        glob: str, *, path_mode: bool = False, reject_root: bool = False
+        glob: str,
+        *,
+        path_mode: bool = False,
+        reject_root: bool = False,
+        allow_dir_prefix: bool = True,
     ) -> re.Pattern[str] | None:
         """Convert a brace-expanded glob into a regex (single ``*`` stays within one segment)."""
         trailing_slash = False
@@ -759,10 +766,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 if reject_root:
                     return None
                 return re.compile(r"\A.*\Z", re.DOTALL | re.IGNORECASE)
-            if had_trailing_slash and glob != "**" and not glob.endswith("/**"):
-                trailing_slash = True
-            elif not had_trailing_slash and not any(ch in glob for ch in "*?["):
-                prefix_only = True
+            if allow_dir_prefix:
+                if had_trailing_slash and glob != "**" and not glob.endswith("/**"):
+                    trailing_slash = True
+                elif not had_trailing_slash and not any(ch in glob for ch in "*?["):
+                    prefix_only = True
+            elif had_trailing_slash and glob != "**" and not glob.endswith("/**"):
+                glob = glob + "/"
         elif reject_root and not glob:
             return None
         out: list[str] = [r"\A"]
@@ -830,6 +840,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         *,
         path_mode: bool = False,
         reject_root: bool = False,
+        allow_dir_prefix: bool = True,
     ) -> bool | None:
         """Match one Renovate matcher entry (glob/brace or /regex/[i]).
 
@@ -862,7 +873,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
             if cls._has_unsafe_glob_syntax(expanded):
                 return None
             glob_re = cls._glob_to_regex(
-                expanded, path_mode=path_mode, reject_root=reject_root
+                expanded,
+                path_mode=path_mode,
+                reject_root=reject_root,
+                allow_dir_prefix=allow_dir_prefix,
             )
             if glob_re is None:
                 return None
@@ -917,6 +931,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                         target,
                         path_mode=path_mode,
                         reject_root=True,
+                        allow_dir_prefix=False,
                     )
                 if neg_match is True:
                     saw_neg_match = True
@@ -1110,25 +1125,38 @@ class TestRenovateRuntimePins(unittest.TestCase):
             return False
 
         match_dep_names = rule.get("matchDepNames")
-        if match_dep_names is not None and not cls._name_list_matches(
-            match_dep_names, dep_name, default_on_unknown=fail_closed_match
-        ):
-            return False
-        match_pkg_names = rule.get("matchPackageNames")
-        if match_pkg_names is not None and not cls._name_list_matches(
-            match_pkg_names, pkg_name, default_on_unknown=fail_closed_match
-        ):
-            return False
         match_dep_patterns = rule.get("matchDepPatterns")
-        if match_dep_patterns is not None and not cls._pattern_list_matches(
-            match_dep_patterns, dep_name, default_on_unknown=fail_closed_match
-        ):
-            return False
+        if match_dep_names is not None or match_dep_patterns is not None:
+            dep_matched = (
+                match_dep_names is not None
+                and cls._name_list_matches(
+                    match_dep_names, dep_name, default_on_unknown=fail_closed_match
+                )
+            ) or (
+                match_dep_patterns is not None
+                and cls._pattern_list_matches(
+                    match_dep_patterns, dep_name, default_on_unknown=fail_closed_match
+                )
+            )
+            if not dep_matched:
+                return False
+
+        match_pkg_names = rule.get("matchPackageNames")
         match_pkg_patterns = rule.get("matchPackagePatterns")
-        if match_pkg_patterns is not None and not cls._pattern_list_matches(
-            match_pkg_patterns, pkg_name, default_on_unknown=fail_closed_match
-        ):
-            return False
+        if match_pkg_names is not None or match_pkg_patterns is not None:
+            pkg_matched = (
+                match_pkg_names is not None
+                and cls._name_list_matches(
+                    match_pkg_names, pkg_name, default_on_unknown=fail_closed_match
+                )
+            ) or (
+                match_pkg_patterns is not None
+                and cls._pattern_list_matches(
+                    match_pkg_patterns, pkg_name, default_on_unknown=fail_closed_match
+                )
+            )
+            if not pkg_matched:
+                return False
         return True
 
     @staticmethod
@@ -1157,6 +1185,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
             return False
         if not (matcher_keys & cls._PACKAGE_OR_DEP_SELECTORS):
             return False
+        if rule.get("matchManagers") != ["github-actions"]:
+            return False
         for key in matcher_keys:
             val = rule.get(key)
             if not isinstance(val, list) or len(val) == 0:
@@ -1177,7 +1207,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         }
         if matcher_keys != {"matchManagers"}:
             return False
-        return cls._rule_matches_github_actions(rule, fail_closed_match=False)
+        return rule.get("matchManagers") == ["github-actions"]
 
     @staticmethod
     def _has_non_empty_list_or_invalid(obj: dict, key: str) -> bool:
@@ -1413,7 +1443,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         """Fail closed if top-level presets, ignorePresets, manager blocks, or
         update-type / vulnerabilityAlerts blocks weaken policy."""
         self.assertNotEqual(
-            data.get("enabled"),
+            self._coerce_bool(data.get("enabled")),
             False,
             "renovate.json must not disable Renovate at top level",
         )
@@ -1478,14 +1508,25 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self.fail("Could not find unrestricted runtime-pin suppression rule in packageRules")
 
     @staticmethod
-    def _effective_rule_enabled(rule: dict) -> bool | None:
+    def _coerce_bool(val: object) -> bool | None:
+        """Coerce Renovate booleans including ``'true'``/``'false'`` strings."""
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            lowered = val.strip().lower()
+            if lowered == "true":
+                return True
+            if lowered == "false":
+                return False
+        return None
+
+    @classmethod
+    def _effective_rule_enabled(cls, rule: dict) -> bool | None:
         """Return effective boolean ``enabled`` on *rule* (``force.enabled`` wins)."""
         force_block = rule.get("force")
         if isinstance(force_block, dict) and "enabled" in force_block:
-            forced = force_block["enabled"]
-            return forced if isinstance(forced, bool) else None
-        enabled = rule.get("enabled")
-        return enabled if isinstance(enabled, bool) else None
+            return cls._coerce_bool(force_block["enabled"])
+        return cls._coerce_bool(rule.get("enabled"))
 
     def _assert_runtime_pins_disabled(self, data: dict) -> None:
         """Assert every pinned (depName, packageName) runtime stays effectively enabled:false
@@ -1532,28 +1573,41 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "under github-actions with enabled:false",
         )
 
-        # Evaluate Renovate's last-matching-rule enabled state per (depName,
-        # packageName) record, failing closed on rule-local extends or
-        # unparseable patterns. Narrowed enabled:false rules may not count as
-        # suppression, while any enabled:true rule (even narrowed) can still
-        # re-enable updates.
-        effective_enabled = {
-            (dep, pkg): True for dep, pkg, _ in self._PINNED_RUNTIME_RECORDS
-        }
+        action_occurrences, runtime_occurrences = (
+            TestWorkflowRunners._collect_workflow_dep_occurrences(
+                self._WORKFLOWS_DIR
+            )
+        )
+        self.assertTrue(
+            action_occurrences,
+            f"Expected pinned GitHub Actions under {self._WORKFLOWS_DIR}",
+        )
+        self.assertTrue(
+            runtime_occurrences,
+            f"Expected runtime occurrences under {self._WORKFLOWS_DIR}",
+        )
+
+        # Evaluate Renovate's last-matching-rule enabled state per real
+        # workflow runtime occurrence, failing closed on rule-local extends,
+        # unrecognized non-bool enabled, or unparseable patterns.
+        runtime_enabled = {occ: True for occ in runtime_occurrences}
         for rule in rules:
-            if not (
-                self._rule_matches_github_actions(rule, fail_closed_match=True)
-                and self._rule_matches_files(
-                    rule, workflow_paths, fail_closed_match=True
-                )
-                and self._rule_matches_dep_types(
-                    rule, self._GITHUB_ACTIONS_DEP_TYPES, fail_closed_match=True
-                )
-            ):
+            if not self._rule_matches_github_actions(rule, fail_closed_match=True):
                 continue
-            if self._rule_matches_datasources(
-                rule, self._GITHUB_ACTIONS_DATASOURCES, fail_closed_match=True
-            ):
+            matching_runtimes = [
+                occ
+                for occ in runtime_occurrences
+                if self._rule_matches_record(
+                    rule,
+                    occ[1],
+                    occ[2],
+                    occ[3],
+                    dep_types=occ[4],
+                    file_paths=(occ[0],),
+                    fail_closed_match=True,
+                )
+            ]
+            if matching_runtimes:
                 self._assert_update_type_blocks_safe(
                     rule, context="packageRule"
                 )
@@ -1563,25 +1617,17 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 self._assert_force_block_safe(
                     rule, context="packageRule"
                 )
-            if self._has_rule_extends(rule):
-                affected = [
-                    (dep, pkg)
-                    for dep, pkg, dss in self._PINNED_RUNTIME_RECORDS
-                    if self._rule_matches_record(
-                        rule,
-                        dep,
-                        pkg,
-                        dss,
-                        dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
-                        file_paths=workflow_paths,
-                        fail_closed_match=True,
-                    )
-                ]
-                if affected:
+                if self._has_rule_extends(rule):
+                    affected = sorted({(occ[1], occ[2]) for occ in matching_runtimes})
                     self.fail(
                         "Rule matching pinned github-actions runtimes must not "
                         f"use rule-local extends ({rule.get('extends')!r}); "
                         f"affected records: {affected}"
+                    )
+                if "enabled" in rule and self._coerce_bool(rule["enabled"]) is None:
+                    self.fail(
+                        f"Invalid non-boolean enabled={rule['enabled']!r} on "
+                        "rule matching pinned github-actions runtimes"
                     )
             enabled = self._effective_rule_enabled(rule)
             if not isinstance(enabled, bool):
@@ -1594,35 +1640,28 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     )
                 ):
                     continue
-                for dep, pkg, dss in self._PINNED_RUNTIME_RECORDS:
+                for occ in runtime_occurrences:
                     if self._rule_matches_record(
                         rule,
-                        dep,
-                        pkg,
-                        dss,
-                        dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
-                        file_paths=workflow_paths,
+                        occ[1],
+                        occ[2],
+                        occ[3],
+                        dep_types=occ[4],
+                        file_paths=(occ[0],),
                         fail_closed_match=False,
                     ):
-                        effective_enabled[(dep, pkg)] = False
+                        runtime_enabled[occ] = False
             else:
-                for dep, pkg, dss in self._PINNED_RUNTIME_RECORDS:
-                    if self._rule_matches_record(
-                        rule,
-                        dep,
-                        pkg,
-                        dss,
-                        dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
-                        file_paths=workflow_paths,
-                        fail_closed_match=True,
-                    ):
-                        effective_enabled[(dep, pkg)] = True
+                for occ in matching_runtimes:
+                    runtime_enabled[occ] = True
 
-        still_enabled = sorted(
-            f"{dep} ({pkg})" if dep != pkg else pkg
-            for (dep, pkg), enabled in effective_enabled.items()
+        still_enabled = sorted({
+            f"{occ[1]} ({occ[2]}) [{occ[0]}]"
+            if occ[1] != occ[2]
+            else f"{occ[2]} [{occ[0]}]"
+            for occ, enabled in runtime_enabled.items()
             if enabled is not False
-        )
+        })
         self.assertEqual(
             still_enabled,
             [],
@@ -1630,63 +1669,59 @@ class TestRenovateRuntimePins(unittest.TestCase):
             f"effectively enabled:false, but these stayed enabled: {still_enabled}",
         )
 
-        # Also verify ordinary workflow GitHub Actions remain enabled:true so
-        # the suppression rule cannot be widened to disable action updates.
-        pinned_actions = TestWorkflowRunners._collect_workflow_pinned_actions(
-            self._WORKFLOWS_DIR
-        )
-        self.assertTrue(
-            pinned_actions,
-            f"Expected pinned GitHub Actions under {self._WORKFLOWS_DIR}",
-        )
-        action_enabled = {
-            (action_pkg, ds): True
-            for action_pkg in pinned_actions
-            for ds in ("github-releases", "github-tags")
-        }
-        action_force_disabled = {
-            (action_pkg, ds): False
-            for action_pkg in pinned_actions
-            for ds in ("github-releases", "github-tags")
-        }
+        # Also verify ordinary workflow GitHub Actions/workflows remain
+        # enabled:true per real occurrence.
+        action_enabled = {occ: True for occ in action_occurrences}
+        action_force_disabled = {occ: False for occ in action_occurrences}
         for rule in rules:
+            if (
+                "enabled" in rule
+                and self._coerce_bool(rule["enabled"]) is None
+                and self._rule_matches_github_actions(rule, fail_closed_match=True)
+                and any(
+                    self._rule_matches_record(
+                        rule,
+                        occ[1],
+                        occ[1],
+                        (occ[3],),
+                        dep_types=(occ[2],),
+                        file_paths=(occ[0],),
+                        fail_closed_match=True,
+                    )
+                    for occ in action_occurrences
+                )
+            ):
+                self.fail(
+                    f"Invalid non-boolean enabled={rule['enabled']!r} on "
+                    "rule matching workflow GitHub Actions"
+                )
             enabled = self._effective_rule_enabled(rule)
             if not isinstance(enabled, bool):
                 continue
             if enabled is False:
-                if not (
-                    self._rule_matches_github_actions(
-                        rule, fail_closed_match=True
-                    )
-                    and self._rule_matches_files(
-                        rule, workflow_paths, fail_closed_match=True
-                    )
-                    and self._rule_matches_dep_types(
-                        rule,
-                        self._GITHUB_ACTIONS_DEP_TYPES,
-                        fail_closed_match=True,
-                    )
+                if not self._rule_matches_github_actions(
+                    rule, fail_closed_match=True
                 ):
                     continue
                 force_block = rule.get("force")
                 is_force_disabled = (
                     isinstance(force_block, dict)
-                    and force_block.get("enabled") is False
+                    and self._coerce_bool(force_block.get("enabled")) is False
                 )
-                for action_pkg in pinned_actions:
-                    for ds in ("github-releases", "github-tags"):
-                        if self._rule_matches_record(
-                            rule,
-                            action_pkg,
-                            action_pkg,
-                            (ds,),
-                            dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
-                            file_paths=workflow_paths,
-                            fail_closed_match=True,
-                        ):
-                            action_enabled[(action_pkg, ds)] = False
-                            if is_force_disabled:
-                                action_force_disabled[(action_pkg, ds)] = True
+                for occ in action_occurrences:
+                    wf_path, pkg, dep_type, ds = occ
+                    if self._rule_matches_record(
+                        rule,
+                        pkg,
+                        pkg,
+                        (ds,),
+                        dep_types=(dep_type,),
+                        file_paths=(wf_path,),
+                        fail_closed_match=True,
+                    ):
+                        action_enabled[occ] = False
+                        if is_force_disabled:
+                            action_force_disabled[occ] = True
             else:
                 matcher_keys = {
                     key for key in rule if key.startswith(("match", "exclude"))
@@ -1696,40 +1731,29 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     or self._has_rule_extends(rule)
                     or any(key in self._LEGACY_MATCHER_KEYS for key in rule)
                     or not matcher_keys.issubset(self._EVALUATED_ACTION_MATCHERS)
-                    or not (
-                        self._rule_matches_github_actions(
-                            rule, fail_closed_match=False
-                        )
-                        and self._rule_matches_dep_types(
-                            rule, ("action",), fail_closed_match=False
-                        )
-                        and all(
-                            self._rule_matches_files(
-                                rule, (wf_path,), fail_closed_match=False
-                            )
-                            for wf_path in workflow_paths
-                        )
+                    or not self._rule_matches_github_actions(
+                        rule, fail_closed_match=False
                     )
                 ):
                     continue
-                for action_pkg in pinned_actions:
-                    for ds in ("github-releases", "github-tags"):
-                        if (
-                            not action_force_disabled[(action_pkg, ds)]
-                            and self._rule_matches_record(
-                                rule,
-                                action_pkg,
-                                action_pkg,
-                                (ds,),
-                                dep_types=("action",),
-                                file_paths=workflow_paths,
-                                fail_closed_match=False,
-                            )
-                        ):
-                            action_enabled[(action_pkg, ds)] = True
+                for occ in action_occurrences:
+                    wf_path, pkg, dep_type, ds = occ
+                    if (
+                        not action_force_disabled[occ]
+                        and self._rule_matches_record(
+                            rule,
+                            pkg,
+                            pkg,
+                            (ds,),
+                            dep_types=(dep_type,),
+                            file_paths=(wf_path,),
+                            fail_closed_match=False,
+                        )
+                    ):
+                        action_enabled[occ] = True
         disabled_actions = sorted(
-            f"{pkg} [{ds}]"
-            for (pkg, ds), enabled in action_enabled.items()
+            f"{occ[1]} [{occ[2]}:{occ[3]}] ({occ[0]})"
+            for occ, enabled in action_enabled.items()
             if enabled is not True
         )
         self.assertEqual(
@@ -1761,24 +1785,66 @@ class TestRenovateRuntimePins(unittest.TestCase):
         effective_behaviour_at_soak = top_behaviour
         workflow_paths = self._workflow_paths()
 
-        # Fail closed on any github-actions rule using rule-local extends or
-        # weakening nested update-type blocks.
-        for rule in rules:
-            self.assertIsInstance(rule, dict, "Each packageRule must be an object")
-            if (
-                self._rule_matches_github_actions(rule, fail_closed_match=True)
-                and self._rule_matches_files(
-                    rule, workflow_paths, fail_closed_match=True
-                )
-                and self._rule_matches_dep_types(
-                    rule, self._GITHUB_ACTIONS_DEP_TYPES, fail_closed_match=True
-                )
-                and self._rule_matches_datasources(
-                    rule,
+        action_occurrences, runtime_occurrences = (
+            TestWorkflowRunners._collect_workflow_dep_occurrences(
+                self._WORKFLOWS_DIR
+            )
+        )
+        self.assertTrue(
+            action_occurrences,
+            f"Expected pinned GitHub Actions under {self._WORKFLOWS_DIR}",
+        )
+        self.assertTrue(
+            runtime_occurrences,
+            f"Expected runtime occurrences under {self._WORKFLOWS_DIR}",
+        )
+        all_occ_specs = [
+            (occ[0], occ[1], occ[1], (occ[3],), (occ[2],))
+            for occ in action_occurrences
+        ] + [
+            (occ[0], occ[1], occ[2], occ[3], occ[4])
+            for occ in runtime_occurrences
+        ]
+
+        def _rule_hits_workflow_scope(rule_obj: dict) -> bool:
+            if not self._rule_matches_github_actions(
+                rule_obj, fail_closed_match=True
+            ):
+                return False
+            if any(
+                self._rule_matches_record(
+                    rule_obj,
+                    dep,
+                    pkg,
                     self._GITHUB_ACTIONS_DATASOURCES,
+                    dep_types=dts,
+                    file_paths=(wf_path,),
                     fail_closed_match=True,
                 )
+                for wf_path, dep, pkg, _dss, dts in all_occ_specs
             ):
+                return True
+            return self._rule_matches_record(
+                rule_obj,
+                "GoogleCloudPlatform/reusable-workflow",
+                "GoogleCloudPlatform/reusable-workflow",
+                self._GITHUB_ACTIONS_DATASOURCES,
+                dep_types=("workflow",),
+                file_paths=workflow_paths,
+                fail_closed_match=True,
+            )
+
+        # Fail closed on any github-actions rule using rule-local extends,
+        # invalid isVulnerabilityAlert, or weakening nested update-type blocks.
+        for rule in rules:
+            self.assertIsInstance(rule, dict, "Each packageRule must be an object")
+            if _rule_hits_workflow_scope(rule):
+                if "isVulnerabilityAlert" in rule:
+                    self.fail(
+                        "No packageRule matching github-actions may set "
+                        f"isVulnerabilityAlert ({rule.get('isVulnerabilityAlert')!r}); "
+                        "use top-level vulnerabilityAlerts instead"
+                    )
                 if self._has_rule_extends(rule):
                     self.fail(
                         "No packageRule matching github-actions may use rule-local "
@@ -1905,40 +1971,15 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "precedence keeps runtime pins disabled",
         )
 
-        pinned_actions = TestWorkflowRunners._collect_workflow_pinned_actions(
-            self._WORKFLOWS_DIR
-        )
-        self.assertTrue(
-            pinned_actions,
-            f"Expected pinned GitHub Actions under {self._WORKFLOWS_DIR}",
-        )
-        workflow_records = [
-            (action_pkg, action_pkg)
-            for action_pkg in sorted(pinned_actions)
-        ] + [(dep, pkg) for dep, pkg, _ in self._PINNED_RUNTIME_RECORDS]
-
         for later_rule in rules[soak_index + 1 :]:
-            if not self._rule_matches_github_actions(
-                later_rule, fail_closed_match=True
-            ):
+            if not _rule_hits_workflow_scope(later_rule):
                 continue
-            if not any(
-                self._rule_matches_record(
-                    later_rule,
-                    dep,
-                    pkg,
-                    self._GITHUB_ACTIONS_DATASOURCES,
-                    dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
-                    file_paths=workflow_paths,
-                    fail_closed_match=True,
+            if "isVulnerabilityAlert" in later_rule:
+                self.fail(
+                    "No packageRule matching github-actions may set "
+                    f"isVulnerabilityAlert ({later_rule.get('isVulnerabilityAlert')!r}); "
+                    "use top-level vulnerabilityAlerts instead"
                 )
-                for dep, pkg in workflow_records
-            ):
-                continue
-            # Do NOT exempt isVulnerabilityAlert inside packageRules: it is not
-            # a valid Renovate packageRule matcher and would drop the soak for
-            # routine updates; security alerts are scoped via top-level
-            # vulnerabilityAlerts instead.
             if "minimumReleaseAge" in later_rule:
                 later_age = self._parse_release_age_hours(
                     later_rule["minimumReleaseAge"]
@@ -1974,50 +2015,49 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     "matchManagers) may weaken minimumReleaseAgeBehaviour"
                 )
 
-        # Also verify every workflow-pinned GitHub Action stays soaked across
-        # both github-tags and github-releases in rule order.
-        for action_pkg in sorted(pinned_actions):
-            for ds in ("github-tags", "github-releases"):
-                eff_age = top_age
-                eff_filter = top_filter
-                eff_behaviour = top_behaviour
-                for rule in rules:
-                    if not (
-                        self._rule_matches_github_actions(
-                            rule, fail_closed_match=True
-                        )
-                        and self._rule_matches_record(
-                            rule,
-                            action_pkg,
-                            action_pkg,
-                            (ds,),
-                            dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
-                            file_paths=workflow_paths,
-                            fail_closed_match=True,
-                        )
-                    ):
-                        continue
-                    if "minimumReleaseAge" in rule or "stabilityDays" in rule:
-                        eff_age = self._extract_rule_release_age_hours(rule)
-                    if "internalChecksFilter" in rule:
-                        eff_filter = rule["internalChecksFilter"]
-                    if "minimumReleaseAgeBehaviour" in rule:
-                        eff_behaviour = rule["minimumReleaseAgeBehaviour"]
-                if eff_age is None or eff_age < 72.0:
-                    self.fail(
-                        f"Effective minimumReleaseAge for {action_pkg!r} on {ds} "
-                        f"must be >= 3 days, got {eff_age!r}"
+        # Also verify every workflow-pinned GitHub Action/workflow occurrence
+        # stays soaked across its datasources in rule order.
+        for wf_path, action_pkg, dep_type, ds in action_occurrences:
+            eff_age = top_age
+            eff_filter = top_filter
+            eff_behaviour = top_behaviour
+            for rule in rules:
+                if not (
+                    self._rule_matches_github_actions(
+                        rule, fail_closed_match=True
                     )
-                if eff_filter != "strict":
-                    self.fail(
-                        f"Effective internalChecksFilter for {action_pkg!r} on {ds} "
-                        f"must be 'strict', got {eff_filter!r}"
+                    and self._rule_matches_record(
+                        rule,
+                        action_pkg,
+                        action_pkg,
+                        (ds,),
+                        dep_types=(dep_type,),
+                        file_paths=(wf_path,),
+                        fail_closed_match=True,
                     )
-                if eff_behaviour != "timestamp-required":
-                    self.fail(
-                        f"Effective minimumReleaseAgeBehaviour for {action_pkg!r} "
-                        f"on {ds} must be 'timestamp-required', got {eff_behaviour!r}"
-                    )
+                ):
+                    continue
+                if "minimumReleaseAge" in rule or "stabilityDays" in rule:
+                    eff_age = self._extract_rule_release_age_hours(rule)
+                if "internalChecksFilter" in rule:
+                    eff_filter = rule["internalChecksFilter"]
+                if "minimumReleaseAgeBehaviour" in rule:
+                    eff_behaviour = rule["minimumReleaseAgeBehaviour"]
+            if eff_age is None or eff_age < 72.0:
+                self.fail(
+                    f"Effective minimumReleaseAge for {action_pkg!r} [{dep_type}:{ds}] "
+                    f"in {wf_path} must be >= 3 days, got {eff_age!r}"
+                )
+            if eff_filter != "strict":
+                self.fail(
+                    f"Effective internalChecksFilter for {action_pkg!r} [{dep_type}:{ds}] "
+                    f"in {wf_path} must be 'strict', got {eff_filter!r}"
+                )
+            if eff_behaviour != "timestamp-required":
+                self.fail(
+                    f"Effective minimumReleaseAgeBehaviour for {action_pkg!r} [{dep_type}:{ds}] "
+                    f"in {wf_path} must be 'timestamp-required', got {eff_behaviour!r}"
+                )
 
         self._assert_runtime_pins_disabled(data)
 
@@ -2043,6 +2083,14 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self.assertEqual(self._parse_release_age_hours("3 days 1 hour"), 73.0)
         self.assertEqual(self._parse_release_age_hours("2d 24h"), 72.0)
         self.assertEqual(self._parse_release_age_hours("1 week"), 168.0)
+        self.assertEqual(self._parse_release_age_hours("1M"), 720.0)
+        self.assertEqual(self._parse_release_age_hours("2M"), 1440.0)
+        self.assertAlmostEqual(
+            self._parse_release_age_hours("1m"), 1.0 / 60.0, places=6
+        )
+        self.assertAlmostEqual(
+            self._parse_release_age_hours("1M 1m"), 720.0 + 1.0 / 60.0, places=6
+        )
         self.assertEqual(self._parse_release_age_hours("0 days"), 0.0)
         for bad in (
             "",
@@ -2052,6 +2100,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "2 days, 24 hours",
             "2 days and 24 hours",
             "2 days and 23 hours",
+            "1mo",
+            "1MO",
             "-3 days",
             None,
             72,
@@ -2076,6 +2126,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "1 hour",
             "71h",
             "2d",
+            "1m",
+            "1mo",
+            "71 hours 59 minutes",
             "2 days 23 hours",
             "2 days, 24 hours",
             "2 days and 24 hours",
@@ -2087,7 +2140,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._assert_github_actions_soak_and_order(mutated)
 
-        for ok_age in ("3 days 1 hour", "72h", "3d", "2d 24h"):
+        for ok_age in ("3 days 1 hour", "72h", "3d", "2d 24h", "1M", "2d 1440m"):
             with self.subTest(ok_age=ok_age):
                 mutated = copy.deepcopy(data)
                 self._find_soak_rule(mutated)["minimumReleaseAge"] = ok_age
@@ -2323,8 +2376,27 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "minimumReleaseAge": "0 days",
             },
             {
+                "matchDepTypes": ["workflow"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
                 "matchFileNames": [".github/workflows/**"],
                 "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!.github/workflows"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["nonexistent-pkg"],
+                "matchPackagePatterns": ["^ubuntu$"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "isVulnerabilityAlert": True,
+                "automerge": True,
             },
         ):
             with self.subTest(extra_rule=extra_rule):
@@ -2332,6 +2404,24 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 mutated["packageRules"].append(extra_rule)
                 with self.assertRaises(AssertionError):
                     self._assert_github_actions_soak_and_order(mutated)
+
+        # Baseline soak rule must require exact matchManagers == ["github-actions"].
+        for bad_soak_managers in (None, ["*"], ["github-actions", "npm"], ["!npm"]):
+            with self.subTest(bad_soak_managers=bad_soak_managers):
+                mutated = copy.deepcopy(data)
+                soak_rule = self._find_soak_rule(mutated)
+                if bad_soak_managers is None:
+                    del soak_rule["matchManagers"]
+                else:
+                    soak_rule["matchManagers"] = bad_soak_managers
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        # Soak rule disabled via string "enabled": "false" must fail.
+        str_disabled_soak = copy.deepcopy(data)
+        self._find_soak_rule(str_disabled_soak)["enabled"] = "false"
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(str_disabled_soak)
 
         # Top-level and github-actions manager-level force blocks must fail.
         for force_block in (
@@ -2384,6 +2474,18 @@ class TestRenovateRuntimePins(unittest.TestCase):
         )
         with self.assertRaises(AssertionError):
             self._assert_github_actions_soak_and_order(pre_soak_opt)
+
+        pre_soak_wf = copy.deepcopy(data)
+        pre_soak_wf["packageRules"].insert(
+            0,
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepTypes": ["workflow"],
+                "minimumReleaseAgeBehaviour": "timestamp-optional",
+            },
+        )
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(pre_soak_wf)
 
         # Unknown top-level extends preset must fail closed, while :semanticCommits stays allowed.
         ext_mutated = copy.deepcopy(data)
@@ -2441,6 +2543,16 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchFileNames": ["**/package.json"],
                 "extends": [":enableRenovate"],
                 "stabilityDays": 1,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchFileNames": [".github/workflows/tracing-ci.yml"],
+                "matchPackageNames": ["actions/setup-node"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!.github/workflows/**"],
+                "minimumReleaseAge": "1 day",
             },
         ):
             with self.subTest(unrelated_rule=unrelated_rule):
@@ -2513,6 +2625,40 @@ class TestRenovateRuntimePins(unittest.TestCase):
             {"matchPackageNames": ["{unbalanced"], "enabled": True},
             {"matchPackageNames": ["[unclosed"], "enabled": True},
             {"matchPackagePatterns": ["[unclosed"], "enabled": True},
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "matchPackagePatterns": ["actions/(python|node)-versions"],
+                "enabled": True,
+            },
+            {
+                "matchDepNames": ["nonexistent-dep"],
+                "matchDepPatterns": ["^python$"],
+                "enabled": True,
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!.github/workflows"],
+                "enabled": True,
+            },
+            {
+                "matchFileNames": ["!.github/workflows"],
+                "enabled": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["ubuntu"],
+                "enabled": "true",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["ubuntu"],
+                "enabled": "yes",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "enabled": "false",
+            },
         ):
             with self.subTest(extra_rule=extra_rule):
                 mutated = copy.deepcopy(data)
@@ -2635,6 +2781,38 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchPackageNames": ["!ubuntu", "*"],
                 "enabled": False,
             },
+            {
+                "matchManagers": ["*"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions", "npm"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "enabled": False,
+            },
+            {
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "enabled": False,
+            },
         ):
             with self.subTest(bad_suppression_rule=bad_suppression_rule):
                 mutated = copy.deepcopy(data)
@@ -2669,6 +2847,48 @@ class TestRenovateRuntimePins(unittest.TestCase):
         )
         self._assert_runtime_pins_disabled(unrelated_dep)
         self._assert_github_actions_soak_and_order(unrelated_dep)
+
+        # Top-level string "enabled": "false" must fail closed.
+        top_str_disabled = copy.deepcopy(data)
+        top_str_disabled["enabled"] = "false"
+        with self.assertRaises(AssertionError):
+            self._assert_runtime_pins_disabled(top_str_disabled)
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(top_str_disabled)
+
+        # Occurrence-accurate positive rules: action-only enable, absent dep
+        # in tracing-ci.yml, negated directory glob exclusion, and string "false"
+        # on an already-disabled runtime pin must not fail.
+        for ok_extra in (
+            {"matchManagers": ["github-actions"], "matchDepTypes": ["action"], "enabled": True},
+            {
+                "matchManagers": ["github-actions"],
+                "matchFileNames": [".github/workflows/tracing-ci.yml"],
+                "matchPackageNames": ["node"],
+                "enabled": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchFileNames": [".github/workflows/tracing-ci.yml"],
+                "matchPackageNames": ["actions/setup-node"],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchFileNames": [".github/workflows/**", "!.github/workflows/**"],
+                "enabled": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["ubuntu"],
+                "enabled": "false",
+            },
+        ):
+            with self.subTest(ok_extra=ok_extra):
+                ok_mutated = copy.deepcopy(data)
+                ok_mutated["packageRules"].append(ok_extra)
+                self._assert_runtime_pins_disabled(ok_mutated)
+                self._assert_github_actions_soak_and_order(ok_mutated)
 
     def test_top_level_github_actions_update_type_vulnerability_and_ignorePresets_guards(self):
         """Top-level github-actions manager blocks, update-type blocks
@@ -2950,9 +3170,38 @@ class TestWorkflowRunners(unittest.TestCase):
         return "".join(out)
 
     @staticmethod
-    def _parse_block_scalar_header(rest_of_line: str) -> tuple[bool, int | None]:
+    def _strip_yaml_node_properties(
+        text: str, *, in_flow: bool = False
+    ) -> tuple[list[str], str]:
+        """Strip leading YAML anchors (``&name``) and tags (``!...``), returning ``(anchors, rest)``."""
+        anchors: list[str] = []
+        rest = text.lstrip(" \t\r\n" if in_flow else " \t")
+        boundary = r"(?=[ \t\r\n,\[\]{}]|$)" if in_flow else r"(?=[ \t]|$)"
+        while rest:
+            if rest.startswith("&"):
+                match = re.match(rf"^&([A-Za-z0-9_-]+){boundary}", rest)
+                if not match:
+                    break
+                anchors.append(match.group(1))
+                rest = rest[match.end() :].lstrip(" \t\r\n" if in_flow else " \t")
+            elif rest.startswith("!"):
+                tag_pat = (
+                    r"^!(?:<[^>]+>|[^ \t\r\n#,\[\]{}]+)"
+                    if in_flow
+                    else r"^!(?:<[^>]+>|[^ \t#]+)"
+                )
+                match = re.match(rf"{tag_pat}{boundary}", rest)
+                if not match:
+                    break
+                rest = rest[match.end() :].lstrip(" \t\r\n" if in_flow else " \t")
+            else:
+                break
+        return anchors, rest
+
+    @classmethod
+    def _parse_block_scalar_header(cls, rest_of_line: str) -> tuple[bool, int | None]:
         """Parse a YAML ``|``/``>`` block-scalar header, returning ``(is_header, explicit_indent)``."""
-        stripped = rest_of_line.lstrip(" \t")
+        _, stripped = cls._strip_yaml_node_properties(rest_of_line.lstrip(" \t"))
         if not stripped or stripped[0] not in ("|", ">"):
             return False, None
         match = re.fullmatch(
@@ -3138,6 +3387,16 @@ class TestWorkflowRunners(unittest.TestCase):
                                 line[idx + 1 :]
                             )
                             if is_block:
+                                prop_anchors, _ = cls._strip_yaml_node_properties(
+                                    line[idx + 1 :]
+                                )
+                                if prop_anchors:
+                                    out_chars.append(
+                                        " "
+                                        + " ".join(
+                                            f"&{name}" for name in prop_anchors
+                                        )
+                                    )
                                 parent_col = node_indent
                                 block_parent_indent = parent_col
                                 block_indent = (
@@ -3187,15 +3446,853 @@ class TestWorkflowRunners(unittest.TestCase):
         return scanned[0][1] if scanned else line
 
     @classmethod
-    def _extract_action_repo_from_value(cls, raw_val: str) -> str | None:
-        """Extract ``owner/repo`` from a YAML ``uses:`` scalar value, or None."""
-        text = raw_val.strip()
-        if not text:
+    def _decode_yaml_scalar_token(cls, raw: str) -> str:
+        """Decode a single YAML scalar token (double-quoted, single-quoted, or plain)."""
+        text = raw.strip()
+        if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+            return cls._decode_yaml_double_quoted_escapes(text[1:-1])
+        if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+            return cls._decode_yaml_single_quoted(text[1:-1])
+        return text
+
+    @staticmethod
+    def _split_first_yaml_mapping_kv(stripped: str) -> tuple[str, str] | None:
+        """Split a block-level ``key: tail`` line outside quotes/flow collections."""
+        if (
+            not stripped
+            or stripped[0] in ("[", "{")
+            or stripped == "-"
+            or stripped.startswith("- ")
+            or stripped == "?"
+            or stripped.startswith("? ")
+        ):
             return None
-        if text[0] == '"' and len(text) >= 2 and text.endswith('"'):
-            text = cls._decode_yaml_double_quoted_escapes(text[1:-1]).strip()
-        elif text[0] == "'" and len(text) >= 2 and text.endswith("'"):
-            text = cls._decode_yaml_single_quoted(text[1:-1]).strip()
+        quote: str | None = None
+        idx = 0
+        length = len(stripped)
+        while idx < length:
+            ch = stripped[idx]
+            if quote == '"':
+                if ch == "\\" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                idx += 1
+            elif quote == "'":
+                if ch == "'":
+                    if idx + 1 < length and stripped[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    quote = None
+                idx += 1
+            else:
+                if ch in ('"', "'") and idx == 0:
+                    quote = ch
+                    idx += 1
+                    continue
+                if ch == ":" and (idx + 1 == length or stripped[idx + 1] in (" ", "\t")):
+                    raw_key = stripped[:idx].rstrip(" \t")
+                    if not raw_key:
+                        return None
+                    return raw_key, stripped[idx + 1 :]
+                idx += 1
+        return None
+
+    @classmethod
+    def _parse_yaml_flow_node(
+        cls,
+        text: str,
+        idx: int,
+        lineno: int,
+        anchors: dict[str, tuple],
+        *,
+        stop_on_colon: bool = False,
+    ) -> tuple[tuple, int]:
+        """Parse one YAML flow value/node from *text* starting at *idx*."""
+        length = len(text)
+        while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+            idx += 1
+
+        prop_anchors, rem = cls._strip_yaml_node_properties(
+            text[idx:], in_flow=True
+        )
+        if prop_anchors or len(rem) != len(text[idx:]):
+            idx = length - len(rem)
+            while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+                idx += 1
+
+        if idx >= length or text[idx] in (",", "]", "}"):
+            node: tuple = ("scalar", lineno, "")
+        elif text[idx] == "[":
+            idx += 1
+            items: list[tuple] = []
+            while idx < length:
+                while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx >= length:
+                    break
+                if text[idx] == "]":
+                    idx += 1
+                    break
+                if text[idx] == ",":
+                    idx += 1
+                    continue
+                loop_start = idx
+                item_node, idx = cls._parse_yaml_flow_node(
+                    text, idx, lineno, anchors
+                )
+                items.append(item_node)
+                if idx <= loop_start:
+                    idx = loop_start + 1
+                while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx < length and text[idx] == ",":
+                    idx += 1
+            node = ("seq", lineno, items)
+        elif text[idx] == "{":
+            idx += 1
+            pairs: list[tuple[str, int, tuple]] = []
+            while idx < length:
+                while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx >= length:
+                    break
+                if text[idx] == "}":
+                    idx += 1
+                    break
+                if text[idx] == ",":
+                    idx += 1
+                    continue
+                loop_start = idx
+                key_node, idx = cls._parse_yaml_flow_node(
+                    text, idx, lineno, anchors, stop_on_colon=True
+                )
+                while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx < length and text[idx] == ":":
+                    idx += 1
+                    val_node, idx = cls._parse_yaml_flow_node(
+                        text, idx, lineno, anchors
+                    )
+                else:
+                    val_node = ("scalar", lineno, "")
+                if idx <= loop_start:
+                    idx = loop_start + 1
+                key_text = (
+                    key_node[2]
+                    if key_node[0] == "scalar"
+                    else str(key_node[2])
+                )
+                pairs.append((key_text.lower(), lineno, val_node))
+                while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx < length and text[idx] == ",":
+                    idx += 1
+            node = ("map", lineno, pairs)
+        elif text[idx] == '"':
+            start = idx + 1
+            idx += 1
+            while idx < length:
+                ch = text[idx]
+                if ch == "\\" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if ch == '"':
+                    decoded = cls._decode_yaml_double_quoted_escapes(
+                        text[start:idx]
+                    )
+                    idx += 1
+                    break
+                idx += 1
+            else:
+                decoded = cls._decode_yaml_double_quoted_escapes(text[start:idx])
+            node = ("scalar", lineno, decoded)
+        elif text[idx] == "'":
+            start = idx + 1
+            idx += 1
+            while idx < length:
+                ch = text[idx]
+                if ch == "'":
+                    if idx + 1 < length and text[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    decoded = cls._decode_yaml_single_quoted(text[start:idx])
+                    idx += 1
+                    break
+                idx += 1
+            else:
+                decoded = cls._decode_yaml_single_quoted(text[start:idx])
+            node = ("scalar", lineno, decoded)
+        else:
+            start = idx
+            while idx < length:
+                if text[idx : idx + 3] == "${{":
+                    idx += 3
+                    expr_quote: str | None = None
+                    while idx < length:
+                        ech = text[idx]
+                        if expr_quote is not None:
+                            if (
+                                expr_quote == '"'
+                                and ech == "\\"
+                                and idx + 1 < length
+                            ):
+                                idx += 2
+                                continue
+                            if ech == expr_quote:
+                                if (
+                                    expr_quote == "'"
+                                    and idx + 1 < length
+                                    and text[idx + 1] == "'"
+                                ):
+                                    idx += 2
+                                    continue
+                                expr_quote = None
+                            idx += 1
+                        else:
+                            if ech == "'":
+                                expr_quote = "'"
+                            elif ech == '"':
+                                expr_quote = '"'
+                            elif text[idx : idx + 2] == "}}":
+                                idx += 2
+                                break
+                            idx += 1
+                    continue
+                ch = text[idx]
+                if ch in (",", "]", "}"):
+                    break
+                if (
+                    stop_on_colon
+                    and ch == ":"
+                    and (
+                        idx + 1 == length
+                        or text[idx + 1] in (" ", "\t", "\r", "\n", ",", "]", "}")
+                    )
+                ):
+                    break
+                idx += 1
+            plain = " ".join(text[start:idx].split())
+            alias_match = re.fullmatch(r"\*([A-Za-z0-9_-]+)", plain)
+            if alias_match and not stop_on_colon:
+                node = ("alias", lineno, alias_match.group(1))
+            else:
+                node = ("scalar", lineno, plain)
+
+        for anchor_name in prop_anchors:
+            anchors[anchor_name] = node
+        return node, idx
+
+    @classmethod
+    def _consume_yaml_block_scalar(
+        cls,
+        scanned: list[tuple[int, str, bool]],
+        pos: int,
+        fallback_lineno: int,
+    ) -> tuple[tuple, int]:
+        """Consume contiguous ``in_block=True`` lines into one scalar node."""
+        block_lines: list[tuple[int, str]] = []
+        while pos < len(scanned) and scanned[pos][2]:
+            block_lines.append((scanned[pos][0], scanned[pos][1]))
+            pos += 1
+        non_empty_indents = [
+            len(line) - len(line.lstrip(" "))
+            for _ln, line in block_lines
+            if line.strip()
+        ]
+        strip_indent = min(non_empty_indents) if non_empty_indents else 0
+        first_ln = next(
+            (ln for ln, line in block_lines if line.strip()),
+            fallback_lineno,
+        )
+        content = "\n".join(
+            line[strip_indent:] if len(line) >= strip_indent else line.lstrip(" ")
+            for _ln, line in block_lines
+        )
+        return ("scalar", first_ln, content), pos
+
+    @classmethod
+    def _skip_yaml_blanks(
+        cls, scanned: list[tuple[int, str, bool]], pos: int
+    ) -> int:
+        """Advance *pos* past non-block empty lines."""
+        while pos < len(scanned):
+            _ln, cp, ib = scanned[pos]
+            if ib or cp.strip():
+                break
+            pos += 1
+        return pos
+
+    @classmethod
+    def _parse_yaml_scalar_or_flow_tail(
+        cls,
+        rem: str,
+        raw_tail: str,
+        lineno: int,
+        scanned: list[tuple[int, str, bool]],
+        pos: int,
+        anchors: dict[str, tuple],
+    ) -> tuple[tuple, int]:
+        """Parse a non-empty inline tail (block scalar, multiline flow, alias, or scalar)."""
+        if cls._parse_block_scalar_header(raw_tail)[0]:
+            return cls._consume_yaml_block_scalar(scanned, pos + 1, lineno)
+        if rem.startswith("[") or rem.startswith("{"):
+            flow_parts = [rem]
+            depth = max(0, cls._yaml_flow_delta(rem))
+            cur = pos + 1
+            while depth > 0 and cur < len(scanned):
+                _ln2, cp2, ib2 = scanned[cur]
+                cur += 1
+                if ib2 or not cp2.strip():
+                    continue
+                flow_parts.append(cp2.strip())
+                depth = max(
+                    0, depth + cls._yaml_flow_delta(cp2, initial_depth=depth)
+                )
+            node, _ = cls._parse_yaml_flow_node(
+                " ".join(flow_parts), 0, lineno, anchors
+            )
+            return node, cur
+        alias_match = re.fullmatch(r"\*([A-Za-z0-9_-]+)", rem)
+        if alias_match:
+            return ("alias", lineno, alias_match.group(1)), pos + 1
+        return ("scalar", lineno, cls._decode_yaml_scalar_token(rem)), pos + 1
+
+    @classmethod
+    def _parse_yaml_block_seq(
+        cls,
+        scanned: list[tuple[int, str, bool]],
+        pos: int,
+        seq_indent: int,
+        anchors: dict[str, tuple],
+    ) -> tuple[tuple, int]:
+        """Parse a YAML block sequence starting at *pos* with indent *seq_indent*."""
+        items: list[tuple] = []
+        seq_lineno = scanned[pos][0]
+        while True:
+            pos = cls._skip_yaml_blanks(scanned, pos)
+            if pos >= len(scanned):
+                break
+            lineno, code_part, in_block = scanned[pos]
+            if in_block:
+                break
+            stripped = code_part.lstrip(" ")
+            indent = len(code_part) - len(stripped)
+            if indent != seq_indent or not (
+                stripped == "-" or stripped.startswith("- ")
+            ):
+                break
+            after_dash = stripped[1:]
+            after_stripped = after_dash.lstrip(" \t")
+            item_col = seq_indent + 1 + (len(after_dash) - len(after_stripped))
+            if not after_stripped:
+                pos += 1
+                if pos < len(scanned) and scanned[pos][2]:
+                    item_node, pos = cls._consume_yaml_block_scalar(
+                        scanned, pos, lineno
+                    )
+                else:
+                    next_pos = cls._skip_yaml_blanks(scanned, pos)
+                    if next_pos < len(scanned) and not scanned[next_pos][2]:
+                        next_cp = scanned[next_pos][1]
+                        next_indent = len(next_cp) - len(next_cp.lstrip(" "))
+                        if next_indent > seq_indent:
+                            children, pos = cls._parse_yaml_block_children(
+                                scanned, next_pos, seq_indent + 1, anchors
+                            )
+                            item_node = (
+                                children[0]
+                                if len(children) == 1
+                                else ("group", lineno, children)
+                            )
+                        else:
+                            item_node = ("scalar", lineno, "")
+                    else:
+                        item_node = ("scalar", lineno, "")
+                items.append(item_node)
+                continue
+
+            prop_anchors, rem = cls._strip_yaml_node_properties(after_stripped)
+            if not rem and not cls._parse_block_scalar_header(after_stripped)[0]:
+                pos += 1
+                if pos < len(scanned) and scanned[pos][2]:
+                    item_node, pos = cls._consume_yaml_block_scalar(
+                        scanned, pos, lineno
+                    )
+                else:
+                    next_pos = cls._skip_yaml_blanks(scanned, pos)
+                    if next_pos < len(scanned) and not scanned[next_pos][2]:
+                        next_cp = scanned[next_pos][1]
+                        next_indent = len(next_cp) - len(next_cp.lstrip(" "))
+                        if next_indent > seq_indent:
+                            children, pos = cls._parse_yaml_block_children(
+                                scanned, next_pos, seq_indent + 1, anchors
+                            )
+                            item_node = (
+                                children[0]
+                                if len(children) == 1
+                                else ("group", lineno, children)
+                            )
+                        else:
+                            item_node = ("scalar", lineno, "")
+                    else:
+                        item_node = ("scalar", lineno, "")
+            elif cls._split_first_yaml_mapping_kv(rem) is not None:
+                before_map_pos = pos
+                item_node, pos = cls._parse_yaml_block_map(
+                    scanned,
+                    pos,
+                    item_col,
+                    anchors,
+                    first_line_override=(lineno, " " * item_col + rem, False),
+                )
+                if pos <= before_map_pos:
+                    pos = before_map_pos + 1
+            else:
+                item_node, pos = cls._parse_yaml_scalar_or_flow_tail(
+                    rem, after_stripped, lineno, scanned, pos, anchors
+                )
+            for anchor_name in prop_anchors:
+                anchors[anchor_name] = item_node
+            items.append(item_node)
+        return ("seq", seq_lineno, items), pos
+
+    @classmethod
+    def _parse_yaml_block_map(
+        cls,
+        scanned: list[tuple[int, str, bool]],
+        pos: int,
+        map_indent: int,
+        anchors: dict[str, tuple],
+        *,
+        first_line_override: tuple[int, str, bool] | None = None,
+    ) -> tuple[tuple, int]:
+        """Parse a YAML block mapping at *map_indent* starting from *pos*."""
+        pairs: list[tuple[str, int, tuple]] = []
+        map_lineno = (
+            first_line_override[0] if first_line_override else scanned[pos][0]
+        )
+        first_iter = True
+        while True:
+            if first_iter and first_line_override is not None:
+                lineno, code_part, in_block = first_line_override
+                first_iter = False
+            else:
+                pos = cls._skip_yaml_blanks(scanned, pos)
+                if pos >= len(scanned):
+                    break
+                lineno, code_part, in_block = scanned[pos]
+                first_iter = False
+            if in_block:
+                break
+            stripped = code_part.lstrip(" ")
+            indent = len(code_part) - len(stripped)
+            if indent != map_indent:
+                break
+            kv = cls._split_first_yaml_mapping_kv(stripped)
+            if kv is None:
+                break
+            raw_key, raw_tail = kv
+            key_text = cls._decode_yaml_scalar_token(raw_key).lower()
+            tail = raw_tail.strip()
+            prop_anchors, rem = cls._strip_yaml_node_properties(tail)
+            if cls._parse_block_scalar_header(tail)[0]:
+                val_node, pos = cls._consume_yaml_block_scalar(
+                    scanned, pos + 1, lineno
+                )
+            elif not rem:
+                pos += 1
+                if pos < len(scanned) and scanned[pos][2]:
+                    val_node, pos = cls._consume_yaml_block_scalar(
+                        scanned, pos, lineno
+                    )
+                else:
+                    next_pos = cls._skip_yaml_blanks(scanned, pos)
+                    if next_pos < len(scanned) and not scanned[next_pos][2]:
+                        next_cp = scanned[next_pos][1]
+                        next_stripped = next_cp.lstrip(" ")
+                        next_indent = len(next_cp) - len(next_stripped)
+                        is_same_seq = next_indent == map_indent and (
+                            next_stripped == "-" or next_stripped.startswith("- ")
+                        )
+                        if is_same_seq:
+                            val_node, pos = cls._parse_yaml_block_seq(
+                                scanned, next_pos, map_indent, anchors
+                            )
+                        elif next_indent > map_indent:
+                            children, pos = cls._parse_yaml_block_children(
+                                scanned, next_pos, map_indent + 1, anchors
+                            )
+                            val_node = (
+                                children[0]
+                                if len(children) == 1
+                                else ("group", lineno, children)
+                            )
+                        else:
+                            val_node = ("scalar", lineno, "")
+                    else:
+                        val_node = ("scalar", lineno, "")
+            else:
+                val_node, pos = cls._parse_yaml_scalar_or_flow_tail(
+                    rem, tail, lineno, scanned, pos, anchors
+                )
+            for anchor_name in prop_anchors:
+                anchors[anchor_name] = val_node
+            pairs.append((key_text, lineno, val_node))
+        return ("map", map_lineno, pairs), pos
+
+    @classmethod
+    def _parse_yaml_block_children(
+        cls,
+        scanned: list[tuple[int, str, bool]],
+        pos: int,
+        min_indent: int,
+        anchors: dict[str, tuple],
+    ) -> tuple[list[tuple], int]:
+        """Parse contiguous YAML block/flow nodes with indent >= *min_indent*."""
+        nodes: list[tuple] = []
+        while True:
+            pos = cls._skip_yaml_blanks(scanned, pos)
+            if pos >= len(scanned):
+                break
+            lineno, code_part, in_block = scanned[pos]
+            if in_block:
+                pos += 1
+                continue
+            stripped = code_part.lstrip(" ")
+            indent = len(code_part) - len(stripped)
+            if indent < min_indent:
+                break
+            if stripped == "-" or stripped.startswith("- "):
+                seq_node, pos = cls._parse_yaml_block_seq(
+                    scanned, pos, indent, anchors
+                )
+                nodes.append(seq_node)
+            elif cls._split_first_yaml_mapping_kv(stripped) is not None:
+                map_node, pos = cls._parse_yaml_block_map(
+                    scanned, pos, indent, anchors
+                )
+                nodes.append(map_node)
+            else:
+                prop_anchors, rem = cls._strip_yaml_node_properties(stripped)
+                if not rem and not cls._parse_block_scalar_header(stripped)[0]:
+                    val_node: tuple = ("scalar", lineno, "")
+                    pos += 1
+                else:
+                    val_node, pos = cls._parse_yaml_scalar_or_flow_tail(
+                        rem, stripped, lineno, scanned, pos, anchors
+                    )
+                for anchor_name in prop_anchors:
+                    anchors[anchor_name] = val_node
+                nodes.append(val_node)
+        return nodes, pos
+
+    @classmethod
+    def _parse_yaml_document(
+        cls, text: str
+    ) -> tuple[tuple, dict[str, tuple]]:
+        """Parse *text* into a lightweight YAML AST + anchor registry."""
+        scanned = cls._scan_yaml_lines(text)
+        anchors: dict[str, tuple] = {}
+        nodes, _ = cls._parse_yaml_block_children(scanned, 0, 0, anchors)
+        root: tuple = nodes[0] if len(nodes) == 1 else ("group", 1, nodes)
+        return root, anchors
+
+    @classmethod
+    def _resolve_yaml_alias(
+        cls,
+        node: tuple,
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+    ) -> tuple | None:
+        """Resolve a YAML ``*alias`` chain safely without infinite loops."""
+        cur: tuple | None = node
+        visited = set(seen)
+        while cur is not None and cur[0] == "alias":
+            name = cur[2]
+            if name in visited or name not in anchors:
+                return None
+            visited.add(name)
+            cur = anchors[name]
+        return cur
+
+    @classmethod
+    def _iter_yaml_map_entries(
+        cls,
+        map_node: tuple,
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+    ) -> list[tuple[str, int, tuple]]:
+        """Yield ``(key_lower, lineno, val_node)`` entries including ``<<`` merges."""
+        entries: list[tuple[str, int, tuple]] = []
+        for k, ln, v in map_node[2]:
+            if k == "<<":
+                target = cls._resolve_yaml_alias(v, anchors, seen)
+                if target is not None and target[0] == "map":
+                    entries.extend(
+                        cls._iter_yaml_map_entries(target, anchors, seen)
+                    )
+                elif target is not None and target[0] == "seq":
+                    for item in target[2]:
+                        sub = cls._resolve_yaml_alias(item, anchors, seen)
+                        if sub is not None and sub[0] == "map":
+                            entries.extend(
+                                cls._iter_yaml_map_entries(sub, anchors, seen)
+                            )
+            else:
+                entries.append((k, ln, v))
+        return entries
+
+    @classmethod
+    def _iter_resolved_yaml_scalars(
+        cls,
+        node: tuple,
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+    ) -> list[tuple[int, str]]:
+        """Recursively collect ``(lineno, text)`` scalars under *node*, resolving aliases."""
+        if node[0] == "alias":
+            name = node[2]
+            if name in seen or name not in anchors:
+                return []
+            return cls._iter_resolved_yaml_scalars(
+                anchors[name], anchors, seen | {name}
+            )
+        if node[0] == "scalar":
+            return [(node[1], node[2])]
+        out: list[tuple[int, str]] = []
+        if node[0] in ("seq", "group"):
+            for child in node[2]:
+                out.extend(cls._iter_resolved_yaml_scalars(child, anchors, seen))
+        elif node[0] == "map":
+            for _k, _ln, val in cls._iter_yaml_map_entries(node, anchors, seen):
+                out.extend(cls._iter_resolved_yaml_scalars(val, anchors, seen))
+        return out
+
+    @classmethod
+    def _find_yaml_mapping_key_nodes(
+        cls,
+        node: tuple,
+        target_key_lower: str,
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+    ) -> list[tuple]:
+        """Collect all value nodes mapped under *target_key_lower* inside *node*."""
+        if node[0] == "alias":
+            name = node[2]
+            if name in seen or name not in anchors:
+                return []
+            return cls._find_yaml_mapping_key_nodes(
+                anchors[name], target_key_lower, anchors, seen | {name}
+            )
+        found: list[tuple] = []
+        if node[0] in ("seq", "group"):
+            for child in node[2]:
+                found.extend(
+                    cls._find_yaml_mapping_key_nodes(
+                        child, target_key_lower, anchors, seen
+                    )
+                )
+        elif node[0] == "map":
+            for k, _ln, val in cls._iter_yaml_map_entries(node, anchors, seen):
+                if k == target_key_lower:
+                    found.append(val)
+                found.extend(
+                    cls._find_yaml_mapping_key_nodes(
+                        val, target_key_lower, anchors, seen
+                    )
+                )
+        return found
+
+    @classmethod
+    def _collect_workflow_input_values(
+        cls, root: tuple, anchors: dict[str, tuple]
+    ) -> dict[str, list[tuple]]:
+        """Extract ``{input_name_lower: [default/options nodes]}`` from ``on.workflow_dispatch/call.inputs``."""
+        inputs_map: dict[str, list[tuple]] = {}
+        on_nodes = cls._find_yaml_mapping_key_nodes(root, "on", anchors)
+        for on_node in on_nodes:
+            resolved_on = cls._resolve_yaml_alias(on_node, anchors)
+            if resolved_on is None or resolved_on[0] != "map":
+                continue
+            for ev_key, _ln, ev_val in cls._iter_yaml_map_entries(
+                resolved_on, anchors
+            ):
+                if ev_key not in ("workflow_dispatch", "workflow_call"):
+                    continue
+                resolved_ev = cls._resolve_yaml_alias(ev_val, anchors)
+                if resolved_ev is None or resolved_ev[0] != "map":
+                    continue
+                for k2, _ln2, inp_container in cls._iter_yaml_map_entries(
+                    resolved_ev, anchors
+                ):
+                    if k2 != "inputs":
+                        continue
+                    resolved_inps = cls._resolve_yaml_alias(
+                        inp_container, anchors
+                    )
+                    if resolved_inps is None or resolved_inps[0] != "map":
+                        continue
+                    for inp_name, _ln3, inp_spec in cls._iter_yaml_map_entries(
+                        resolved_inps, anchors
+                    ):
+                        resolved_spec = cls._resolve_yaml_alias(
+                            inp_spec, anchors
+                        )
+                        if resolved_spec is None or resolved_spec[0] != "map":
+                            continue
+                        bucket = inputs_map.setdefault(inp_name, [])
+                        for sk, _ln4, sv in cls._iter_yaml_map_entries(
+                            resolved_spec, anchors
+                        ):
+                            if sk in ("default", "options"):
+                                bucket.append(sv)
+        return inputs_map
+
+    @classmethod
+    def _traverse_yaml_matrix_path(
+        cls,
+        node: tuple,
+        path: tuple[str, ...],
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+    ) -> list[tuple[int, str]]:
+        """Traverse *node* along *path* segments only (skipping sibling keys)."""
+        if node[0] == "alias":
+            name = node[2]
+            if name in seen or name not in anchors:
+                return []
+            return cls._traverse_yaml_matrix_path(
+                anchors[name], path, anchors, seen | {name}
+            )
+        if not path:
+            return cls._iter_resolved_yaml_scalars(node, anchors, seen)
+        if node[0] in ("seq", "group"):
+            out: list[tuple[int, str]] = []
+            for child in node[2]:
+                out.extend(
+                    cls._traverse_yaml_matrix_path(child, path, anchors, seen)
+                )
+            return out
+        if node[0] == "map":
+            head, tail = path[0], path[1:]
+            out = []
+            for k, _ln, val in cls._iter_yaml_map_entries(node, anchors, seen):
+                if k == head:
+                    out.extend(
+                        cls._traverse_yaml_matrix_path(val, tail, anchors, seen)
+                    )
+            return out
+        return []
+
+    @classmethod
+    def _collect_matrix_path_scalars(
+        cls,
+        matrix_node: tuple,
+        path: tuple[str, ...],
+        anchors: dict[str, tuple],
+    ) -> list[tuple[int, str]]:
+        """Collect scalars matching *path* in a GitHub Actions ``matrix`` mapping + ``include``."""
+        resolved = cls._resolve_yaml_alias(matrix_node, anchors)
+        if resolved is None or not path:
+            return []
+        if resolved[0] != "map":
+            return cls._traverse_yaml_matrix_path(resolved, path, anchors)
+        out = cls._traverse_yaml_matrix_path(resolved, path, anchors)
+        for k, _ln, val in cls._iter_yaml_map_entries(resolved, anchors):
+            if k == "include":
+                out.extend(cls._traverse_yaml_matrix_path(val, path, anchors))
+        return out
+
+    @classmethod
+    def _collect_workflow_runs_on_scalars(
+        cls, text: str
+    ) -> list[tuple[int, str]]:
+        """Resolve all effective ``runs-on`` scalars (incl. aliases, inputs, matrix paths) in a workflow."""
+        matrix_expr_re = re.compile(
+            r"\bmatrix((?:\.[A-Za-z0-9_-]+|\[\s*(?:'[^']*'|\"[^\"]*\")\s*\])+)",
+            re.IGNORECASE,
+        )
+        matrix_seg_re = re.compile(
+            r"\.([A-Za-z0-9_-]+)|\[\s*['\"]([^'\"]+)['\"]\s*\]"
+        )
+        input_ref_re = re.compile(
+            r"\b(?:github\.event\.)?inputs(?:\.([A-Za-z0-9_-]+)|\[\s*(['\"])([A-Za-z0-9_-]+)\2\s*\])",
+            re.IGNORECASE,
+        )
+
+        root, anchors = cls._parse_yaml_document(text)
+        workflow_inputs = cls._collect_workflow_input_values(root, anchors)
+        jobs_nodes = cls._find_yaml_mapping_key_nodes(root, "jobs", anchors)
+        job_scopes: list[tuple] = []
+        for jn in jobs_nodes:
+            resolved_jn = cls._resolve_yaml_alias(jn, anchors)
+            if resolved_jn is not None and resolved_jn[0] == "map":
+                for _job_id, _ln, job_body in cls._iter_yaml_map_entries(
+                    resolved_jn, anchors
+                ):
+                    job_scopes.append(job_body)
+        if not job_scopes:
+            job_scopes = [root]
+
+        collected: list[tuple[int, str]] = []
+        for job_body in job_scopes:
+            runs_on_nodes = cls._find_yaml_mapping_key_nodes(
+                job_body, "runs-on", anchors
+            )
+            matrix_nodes = cls._find_yaml_mapping_key_nodes(
+                job_body, "matrix", anchors
+            )
+            pending_matrix_paths: list[tuple[str, ...]] = []
+            seen_matrix_paths: set[tuple[str, ...]] = set()
+            pending_inputs: list[str] = []
+            seen_inputs: set[str] = set()
+
+            def _record_scalar(lineno: int, val_text: str) -> None:
+                collected.append((lineno, val_text))
+                for suffix in matrix_expr_re.findall(val_text):
+                    segs = tuple(
+                        (dot_s or br_s).lower()
+                        for dot_s, br_s in matrix_seg_re.findall(suffix)
+                        if (dot_s or br_s)
+                    )
+                    if segs and segs not in seen_matrix_paths:
+                        seen_matrix_paths.add(segs)
+                        pending_matrix_paths.append(segs)
+                for dot_in, _q, br_in in input_ref_re.findall(val_text):
+                    inp_name = (dot_in or br_in).lower()
+                    if inp_name and inp_name not in seen_inputs:
+                        seen_inputs.add(inp_name)
+                        pending_inputs.append(inp_name)
+
+            for rn in runs_on_nodes:
+                for s_ln, s_txt in cls._iter_resolved_yaml_scalars(rn, anchors):
+                    _record_scalar(s_ln, s_txt)
+
+            while pending_matrix_paths or pending_inputs:
+                while pending_matrix_paths:
+                    m_path = pending_matrix_paths.pop(0)
+                    for m_node in matrix_nodes:
+                        for s_ln, s_txt in cls._collect_matrix_path_scalars(
+                            m_node, m_path, anchors
+                        ):
+                            _record_scalar(s_ln, s_txt)
+                while pending_inputs:
+                    inp_name = pending_inputs.pop(0)
+                    for inp_node in workflow_inputs.get(inp_name, ()):
+                        for s_ln, s_txt in cls._iter_resolved_yaml_scalars(
+                            inp_node, anchors
+                        ):
+                            _record_scalar(s_ln, s_txt)
+        return collected
+
+    @classmethod
+    def _extract_action_ref_from_value(
+        cls, raw_val: str
+    ) -> tuple[str, str] | None:
+        """Extract ``(owner/repo, dep_type)`` from a ``uses:`` scalar, or None."""
+        text = cls._decode_yaml_scalar_token(raw_val).strip()
         if not text:
             return None
         token = text.split()[0]
@@ -3204,74 +4301,133 @@ class TestWorkflowRunners(unittest.TestCase):
         repo = token.split("@", 1)[0]
         parts = repo.split("/")
         if len(parts) >= 2 and parts[0] and parts[1]:
-            return f"{parts[0]}/{parts[1]}"
+            dep_type = (
+                "workflow" if "/.github/workflows/" in repo else "action"
+            )
+            return f"{parts[0]}/{parts[1]}", dep_type
         return None
+
+    @classmethod
+    def _collect_workflow_dep_occurrences(
+        cls, workflows_dir: Path
+    ) -> tuple[
+        list[tuple[str, str, str, str]],
+        list[tuple[str, str, str, tuple[str, ...], tuple[str, ...]]],
+    ]:
+        """Collect per-workflow GitHub Actions/workflow and runtime pin occurrences."""
+        action_occs: set[tuple[str, str, str, str]] = set()
+        runtime_occs: set[
+            tuple[str, str, str, tuple[str, ...], tuple[str, ...]]
+        ] = set()
+        for wf in sorted(workflows_dir.iterdir()):
+            if not (wf.is_file() and wf.suffix in (".yml", ".yaml")):
+                continue
+            wf_path = f".github/workflows/{wf.name}"
+            text = wf.read_text(encoding="utf-8")
+            root, anchors = cls._parse_yaml_document(text)
+
+            uses_repos: set[str] = set()
+            for uses_node in cls._find_yaml_mapping_key_nodes(
+                root, "uses", anchors
+            ):
+                for _ln, val_text in cls._iter_resolved_yaml_scalars(
+                    uses_node, anchors
+                ):
+                    ref = cls._extract_action_ref_from_value(val_text)
+                    if not ref:
+                        continue
+                    pkg, dep_type = ref
+                    uses_repos.add(pkg)
+                    datasources = (
+                        ("github-releases", "github-tags", "git-refs")
+                        if dep_type == "workflow"
+                        else ("github-releases", "github-tags")
+                    )
+                    for ds in datasources:
+                        action_occs.add((wf_path, pkg, dep_type, ds))
+
+            has_python = "actions/setup-python" in uses_repos or bool(
+                cls._find_yaml_mapping_key_nodes(root, "python-version", anchors)
+            )
+            if has_python:
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "python",
+                        "python",
+                        ("python-version",),
+                        ("uses-with", "action-input"),
+                    )
+                )
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "python",
+                        "actions/python-versions",
+                        ("github-releases", "github-tags", "python-version"),
+                        ("uses-with", "action-input"),
+                    )
+                )
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "actions/python-versions",
+                        "actions/python-versions",
+                        ("github-releases", "github-tags"),
+                        ("uses-with", "action-input"),
+                    )
+                )
+
+            has_node = "actions/setup-node" in uses_repos or bool(
+                cls._find_yaml_mapping_key_nodes(root, "node-version", anchors)
+            )
+            if has_node:
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "node",
+                        "node",
+                        ("node-version",),
+                        ("uses-with", "action-input"),
+                    )
+                )
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "node",
+                        "actions/node-versions",
+                        ("github-releases", "github-tags", "node-version"),
+                        ("uses-with", "action-input"),
+                    )
+                )
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "actions/node-versions",
+                        "actions/node-versions",
+                        ("github-releases", "github-tags"),
+                        ("uses-with", "action-input"),
+                    )
+                )
+
+            runs_on_scalars = cls._collect_workflow_runs_on_scalars(text)
+            if any("ubuntu" in txt.lower() for _ln, txt in runs_on_scalars):
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "ubuntu",
+                        "ubuntu",
+                        ("github-runners", "docker"),
+                        ("github-runner",),
+                    )
+                )
+        return sorted(action_occs), sorted(runtime_occs)
 
     @classmethod
     def _collect_workflow_pinned_actions(cls, workflows_dir: Path) -> set[str]:
         """Extract owner/repo GitHub Actions referenced via ``uses:`` outside comments/block scalars."""
-        actions: set[str] = set()
-        for wf in sorted(workflows_dir.iterdir()):
-            if not (wf.is_file() and wf.suffix in (".yml", ".yaml")):
-                continue
-            text = wf.read_text(encoding="utf-8")
-            flow_stack: list[str] = []
-            uses_indent: int | None = None
-            for _lineno, code_part, in_block in cls._scan_yaml_lines(text):
-                if in_block:
-                    if uses_indent is not None and code_part.strip():
-                        b_indent = len(code_part) - len(code_part.lstrip(" "))
-                        if b_indent > uses_indent:
-                            repo = cls._extract_action_repo_from_value(code_part)
-                            if repo:
-                                actions.add(repo)
-                            uses_indent = None
-                    continue
-                stripped = code_part.lstrip(" ")
-                indent = len(code_part) - len(stripped)
-                if not stripped:
-                    continue
-                prev_stack = flow_stack
-                flow_stack = cls._update_yaml_flow_stack(code_part, prev_stack)
-                tail_scan_part = code_part
-                tail_scan_stack = prev_stack
-                if uses_indent is not None:
-                    if indent > uses_indent or prev_stack:
-                        if prev_stack:
-                            val_start = indent
-                            val_part = cls._slice_yaml_flow_value_tail(
-                                code_part, val_start
-                            )
-                            repo = cls._extract_action_repo_from_value(val_part)
-                            if repo:
-                                actions.add(repo)
-                            uses_indent = None
-                            val_end = val_start + len(val_part)
-                            tail_scan_part = code_part[val_end:]
-                            tail_scan_stack = cls._update_yaml_flow_stack(
-                                code_part[:val_end], prev_stack
-                            )
-                        else:
-                            repo = cls._extract_action_repo_from_value(stripped)
-                            if repo:
-                                actions.add(repo)
-                            uses_indent = None
-                            continue
-                    else:
-                        uses_indent = None
-                for _key, raw_tail in cls._extract_yaml_mapping_tails(
-                    tail_scan_part,
-                    frozenset({"uses"}),
-                    flow_stack=tail_scan_stack,
-                ):
-                    tail = raw_tail.strip()
-                    if not tail or cls._parse_block_scalar_header(tail)[0]:
-                        uses_indent = indent
-                    else:
-                        repo = cls._extract_action_repo_from_value(tail)
-                        if repo:
-                            actions.add(repo)
-        return actions
+        action_occs, _ = cls._collect_workflow_dep_occurrences(workflows_dir)
+        return {occ[1] for occ in action_occs}
 
     @staticmethod
     def _yaml_flow_delta(code_part: str, *, initial_depth: int = 0) -> int:
@@ -3302,6 +4458,40 @@ class TestWorkflowRunners(unittest.TestCase):
             else:
                 if ch in (" ", "\t"):
                     idx += 1
+                    continue
+                if code_part[idx : idx + 3] == "${{":
+                    idx += 3
+                    expr_quote: str | None = None
+                    while idx < length:
+                        ech = code_part[idx]
+                        if expr_quote is not None:
+                            if (
+                                expr_quote == '"'
+                                and ech == "\\"
+                                and idx + 1 < length
+                            ):
+                                idx += 2
+                                continue
+                            if ech == expr_quote:
+                                if (
+                                    expr_quote == "'"
+                                    and idx + 1 < length
+                                    and code_part[idx + 1] == "'"
+                                ):
+                                    idx += 2
+                                    continue
+                                expr_quote = None
+                            idx += 1
+                        else:
+                            if ech == "'":
+                                expr_quote = "'"
+                            elif ech == '"':
+                                expr_quote = '"'
+                            elif code_part[idx : idx + 2] == "}}":
+                                idx += 2
+                                break
+                            idx += 1
+                    at_node_start = False
                     continue
                 if ch in ('"', "'") and at_node_start:
                     quote = ch
@@ -3335,328 +4525,6 @@ class TestWorkflowRunners(unittest.TestCase):
                 idx += 1
         return depth - initial_depth
 
-    @classmethod
-    def _split_yaml_job_scopes(
-        cls, scanned: list[tuple[int, str, bool]]
-    ) -> list[list[tuple[int, str, bool]]]:
-        """Partition scanned YAML lines into per-job buckets under top-level ``jobs:``."""
-        jobs_header_re = re.compile(r'^["\']?jobs["\']?\s*:\s*$')
-        scopes: list[list[tuple[int, str, bool]]] = [[]]
-        jobs_indent: int | None = None
-        job_key_indent: int | None = None
-        flow_depth = 0
-        for lineno, code_part, in_block in scanned:
-            if in_block or not code_part.strip():
-                scopes[-1].append((lineno, code_part, in_block))
-                continue
-            prev_flow = flow_depth
-            flow_depth = max(
-                0,
-                flow_depth + cls._yaml_flow_delta(code_part, initial_depth=flow_depth),
-            )
-            if prev_flow > 0:
-                scopes[-1].append((lineno, code_part, in_block))
-                continue
-            stripped = code_part.lstrip(" ")
-            indent = len(code_part) - len(stripped)
-            if jobs_indent is not None:
-                is_seq_item = stripped == "-" or stripped.startswith("- ")
-                if indent <= jobs_indent and not is_seq_item:
-                    jobs_indent = None
-                    job_key_indent = None
-                    if scopes[-1]:
-                        scopes.append([])
-                elif job_key_indent is None:
-                    job_key_indent = indent
-                    if scopes[-1]:
-                        scopes.append([])
-                elif indent == job_key_indent and not is_seq_item:
-                    if scopes[-1]:
-                        scopes.append([])
-            scopes[-1].append((lineno, code_part, in_block))
-            if jobs_indent is None and jobs_header_re.match(stripped):
-                jobs_indent = indent
-                job_key_indent = None
-        return scopes
-
-    @classmethod
-    def _update_yaml_flow_stack(
-        cls, code_part: str, flow_stack: list[str]
-    ) -> list[str]:
-        """Return updated ``[`` / ``{`` stack after scanning *code_part* outside quotes/plain scalars."""
-        stack = list(flow_stack)
-        quote: str | None = None
-        at_node_start = True
-        idx = 0
-        length = len(code_part)
-        while idx < length:
-            ch = code_part[idx]
-            if quote == '"':
-                if ch == "\\" and idx + 1 < length:
-                    idx += 2
-                    continue
-                if ch == '"':
-                    quote = None
-                    at_node_start = False
-                idx += 1
-            elif quote == "'":
-                if ch == "'":
-                    if idx + 1 < length and code_part[idx + 1] == "'":
-                        idx += 2
-                        continue
-                    quote = None
-                    at_node_start = False
-                idx += 1
-            else:
-                if ch in (" ", "\t"):
-                    idx += 1
-                    continue
-                if ch in ('"', "'") and at_node_start:
-                    quote = ch
-                elif ch in ("[", "{"):
-                    if at_node_start or stack:
-                        stack.append(ch)
-                        at_node_start = True
-                    else:
-                        at_node_start = False
-                elif ch in ("]", "}"):
-                    if stack:
-                        stack.pop()
-                    at_node_start = False
-                elif ch == ",":
-                    at_node_start = bool(stack)
-                elif (
-                    ch == ":"
-                    and (
-                        idx + 1 == length
-                        or code_part[idx + 1] in (" ", "\t")
-                        or bool(stack)
-                    )
-                ) or (
-                    ch in ("-", "?")
-                    and at_node_start
-                    and (idx + 1 == length or code_part[idx + 1] in (" ", "\t"))
-                ):
-                    at_node_start = True
-                else:
-                    at_node_start = False
-                idx += 1
-        return stack
-
-    @staticmethod
-    def _slice_yaml_flow_value_tail(code_part: str, start_idx: int) -> str:
-        """Slice one flow-mapping value from *start_idx* up to depth-0 ``,`` or ``}``."""
-        rel_depth = 0
-        quote: str | None = None
-        at_node_start = True
-        idx = start_idx
-        length = len(code_part)
-        while idx < length:
-            ch = code_part[idx]
-            if quote == '"':
-                if ch == "\\" and idx + 1 < length:
-                    idx += 2
-                    continue
-                if ch == '"':
-                    quote = None
-                    at_node_start = False
-                idx += 1
-            elif quote == "'":
-                if ch == "'":
-                    if idx + 1 < length and code_part[idx + 1] == "'":
-                        idx += 2
-                        continue
-                    quote = None
-                    at_node_start = False
-                idx += 1
-            else:
-                if ch in (" ", "\t"):
-                    idx += 1
-                    continue
-                if ch in ('"', "'") and at_node_start:
-                    quote = ch
-                elif ch in ("[", "{"):
-                    if at_node_start or rel_depth > 0:
-                        rel_depth += 1
-                        at_node_start = True
-                    else:
-                        at_node_start = False
-                elif ch in ("]", "}"):
-                    if rel_depth == 0:
-                        if ch == "}":
-                            return code_part[start_idx:idx]
-                        at_node_start = False
-                    else:
-                        rel_depth -= 1
-                        at_node_start = False
-                elif ch == ",":
-                    if rel_depth == 0:
-                        return code_part[start_idx:idx]
-                    at_node_start = True
-                elif ch == ":":
-                    at_node_start = True
-                else:
-                    at_node_start = False
-                idx += 1
-        return code_part[start_idx:]
-
-    @classmethod
-    def _extract_yaml_mapping_tails(
-        cls,
-        code_part: str,
-        key_names: frozenset[str],
-        *,
-        flow_stack: list[str] | None = None,
-    ) -> list[tuple[str, str]]:
-        """Extract ``(key_lower, tail_after_colon)`` for real YAML mapping keys in *code_part*."""
-        stack = list(flow_stack) if flow_stack else []
-        found: list[tuple[str, str]] = []
-        idx = 0
-        length = len(code_part)
-        at_node_start = True
-        can_read_key = not stack or stack[-1] == "{"
-        while idx < length:
-            ch = code_part[idx]
-            if ch in (" ", "\t"):
-                idx += 1
-                continue
-            if can_read_key and at_node_start:
-                if not stack and ch in ("-", "?") and (
-                    idx + 1 == length or code_part[idx + 1] in (" ", "\t")
-                ):
-                    idx += 1
-                    continue
-                if ch in ('"', "'"):
-                    q = ch
-                    start = idx + 1
-                    scan = start
-                    key_chars: list[str] = []
-                    closed = False
-                    while scan < length:
-                        c = code_part[scan]
-                        if q == '"':
-                            if c == "\\" and scan + 1 < length:
-                                nxt = code_part[scan + 1]
-                                key_chars.append(nxt)
-                                scan += 2
-                                continue
-                            if c == '"':
-                                closed = True
-                                scan += 1
-                                break
-                            key_chars.append(c)
-                            scan += 1
-                        else:
-                            if c == "'":
-                                if scan + 1 < length and code_part[scan + 1] == "'":
-                                    key_chars.append("'")
-                                    scan += 2
-                                    continue
-                                closed = True
-                                scan += 1
-                                break
-                            key_chars.append(c)
-                            scan += 1
-                    if closed:
-                        after = scan
-                        while after < length and code_part[after] in (" ", "\t"):
-                            after += 1
-                        if after < length and code_part[after] == ":":
-                            key_lower = "".join(key_chars).lower()
-                            if key_lower in key_names:
-                                tail = (
-                                    cls._slice_yaml_flow_value_tail(
-                                        code_part, after + 1
-                                    )
-                                    if stack
-                                    else code_part[after + 1 :]
-                                )
-                                found.append((key_lower, tail))
-                            idx = after + 1
-                            at_node_start = True
-                            can_read_key = False
-                            continue
-                        idx = scan
-                        at_node_start = False
-                        can_read_key = False
-                        continue
-                elif ch not in ("[", "]", "{", "}", ","):
-                    scan = idx
-                    while scan < length:
-                        c = code_part[scan]
-                        if c in ("[", "]", "{", "}", ","):
-                            break
-                        if c == ":" and (
-                            scan + 1 == length
-                            or code_part[scan + 1] in (" ", "\t")
-                            or bool(stack)
-                        ):
-                            key_lower = code_part[idx:scan].strip().lower()
-                            if key_lower in key_names:
-                                tail = (
-                                    cls._slice_yaml_flow_value_tail(
-                                        code_part, scan + 1
-                                    )
-                                    if stack
-                                    else code_part[scan + 1 :]
-                                )
-                                found.append((key_lower, tail))
-                            idx = scan + 1
-                            at_node_start = True
-                            can_read_key = False
-                            break
-                        scan += 1
-                    else:
-                        break
-                    if code_part[idx - 1 : idx] == ":" and scan < length and code_part[scan] == ":":
-                        continue
-            if ch == '"' and at_node_start:
-                idx += 1
-                while idx < length:
-                    if code_part[idx] == "\\" and idx + 1 < length:
-                        idx += 2
-                        continue
-                    if code_part[idx] == '"':
-                        idx += 1
-                        break
-                    idx += 1
-                at_node_start = False
-                can_read_key = False
-                continue
-            if ch == "'" and at_node_start:
-                idx += 1
-                while idx < length:
-                    if code_part[idx] == "'":
-                        if idx + 1 < length and code_part[idx + 1] == "'":
-                            idx += 2
-                            continue
-                        idx += 1
-                        break
-                    idx += 1
-                at_node_start = False
-                can_read_key = False
-                continue
-            if ch in ("[", "{"):
-                if at_node_start or stack:
-                    stack.append(ch)
-                    at_node_start = True
-                    can_read_key = ch == "{"
-                else:
-                    at_node_start = False
-                    can_read_key = False
-            elif ch in ("]", "}"):
-                if stack:
-                    stack.pop()
-                at_node_start = False
-                can_read_key = False
-            elif ch == ",":
-                at_node_start = bool(stack)
-                can_read_key = bool(stack) and stack[-1] == "{"
-            else:
-                at_node_start = False
-            idx += 1
-        return found
-
     def _assert_no_deprecated_ubuntu_22_04(self, workflows_dir: Path) -> None:
         workflow_files = sorted(
             p
@@ -3667,252 +4535,15 @@ class TestWorkflowRunners(unittest.TestCase):
             workflow_files,
             f"Expected workflow files under {workflows_dir}",
         )
-        matrix_ref_re = re.compile(
-            r"\bmatrix(?:\.([A-Za-z0-9_-]+)|\[\s*(''|\\\"|['\"])([A-Za-z0-9_-]+)\2\s*\])",
-            re.IGNORECASE,
-        )
         offenders: list[str] = []
         for wf in workflow_files:
             text = wf.read_text(encoding="utf-8")
             raw_lines = text.splitlines()
-            scanned = self._scan_yaml_lines(text)
             flagged_lines: set[int] = set()
-
-            for scope in self._split_yaml_job_scopes(scanned):
-                runs_on_texts: list[tuple[int, str]] = []
-                runs_on_indent: int | None = None
-                runs_on_flow = 0
-                scope_flow_stack: list[str] = []
-                for lineno, code_part, in_block in scope:
-                    if in_block:
-                        if runs_on_indent is not None:
-                            if not code_part.strip():
-                                continue
-                            b_indent = len(code_part) - len(code_part.lstrip(" "))
-                            if b_indent > runs_on_indent:
-                                runs_on_texts.append((lineno, code_part))
-                        continue
-                    prev_stack = scope_flow_stack
-                    scope_flow_stack = self._update_yaml_flow_stack(
-                        code_part, prev_stack
-                    )
-                    stripped = code_part.lstrip(" ")
-                    indent = len(code_part) - len(stripped)
-                    is_seq_item = stripped == "-" or stripped.startswith("- ")
-                    if runs_on_indent is not None or runs_on_flow > 0:
-                        if not stripped:
-                            continue
-                        if runs_on_flow > 0:
-                            runs_on_texts.append((lineno, code_part))
-                            runs_on_flow = max(
-                                0,
-                                runs_on_flow
-                                + self._yaml_flow_delta(
-                                    code_part, initial_depth=runs_on_flow
-                                ),
-                            )
-                            if runs_on_flow == 0:
-                                runs_on_indent = None
-                            continue
-                        if indent > runs_on_indent or (
-                            indent == runs_on_indent and is_seq_item
-                        ):
-                            runs_on_texts.append((lineno, code_part))
-                            runs_on_flow = max(
-                                0, self._yaml_flow_delta(code_part)
-                            )
-                            continue
-                        runs_on_indent = None
-                        runs_on_flow = 0
-                    for _key, raw_tail in self._extract_yaml_mapping_tails(
-                        code_part,
-                        frozenset({"runs-on"}),
-                        flow_stack=prev_stack,
-                    ):
-                        tail = raw_tail.strip()
-                        if (
-                            not tail
-                            or self._parse_block_scalar_header(tail)[0]
-                        ):
-                            runs_on_indent = indent
-                            runs_on_flow = 0
-                        else:
-                            runs_on_texts.append((lineno, tail))
-                            tail_flow = max(0, self._yaml_flow_delta(tail))
-                            if tail_flow > 0:
-                                runs_on_indent = indent
-                                runs_on_flow = tail_flow
-
-                referenced_matrix_keys: set[str] = set()
-                for lineno, val in runs_on_texts:
-                    lower_val = val.lower()
-                    if "ubuntu-22.04" in lower_val or "ubuntu-${{" in lower_val:
-                        flagged_lines.add(lineno)
-                    for dot_key, _q, bracket_key in matrix_ref_re.findall(val):
-                        referenced_matrix_keys.add(
-                            (dot_key or bracket_key).lower()
-                        )
-
-                if not referenced_matrix_keys:
-                    continue
-
-                matrix_indent: int | None = None
-                matrix_flow = 0
-                matrix_key_indent: int | None = None
-                matrix_key_flow = 0
-                matrix_flow_stack: list[str] = []
-                for lineno, code_part, in_block in scope:
-                    if in_block:
-                        if matrix_key_indent is not None:
-                            if not code_part.strip():
-                                continue
-                            b_indent = len(code_part) - len(code_part.lstrip(" "))
-                            if b_indent > matrix_key_indent:
-                                lower_line = code_part.lower()
-                                if (
-                                    "ubuntu-22.04" in lower_line
-                                    or "ubuntu-${{" in lower_line
-                                ):
-                                    flagged_lines.add(lineno)
-                        continue
-                    prev_stack = matrix_flow_stack
-                    matrix_flow_stack = self._update_yaml_flow_stack(
-                        code_part, prev_stack
-                    )
-                    stripped = code_part.lstrip(" ")
-                    indent = len(code_part) - len(stripped)
-                    is_seq_item = stripped == "-" or stripped.startswith("- ")
-                    if matrix_indent is not None or matrix_flow > 0:
-                        if not stripped:
-                            continue
-                        prev_matrix_flow = matrix_flow
-                        if prev_matrix_flow > 0:
-                            matrix_flow = max(
-                                0,
-                                prev_matrix_flow
-                                + self._yaml_flow_delta(
-                                    code_part, initial_depth=prev_matrix_flow
-                                ),
-                            )
-                        elif indent <= matrix_indent:
-                            matrix_indent = None
-                            matrix_key_indent = None
-                            matrix_key_flow = 0
-                        if matrix_indent is not None or prev_matrix_flow > 0:
-                            if (
-                                matrix_key_indent is not None
-                                or matrix_key_flow > 0
-                            ):
-                                if matrix_key_flow > 0:
-                                    lower_line = code_part.lower()
-                                    if (
-                                        "ubuntu-22.04" in lower_line
-                                        or "ubuntu-${{" in lower_line
-                                    ):
-                                        flagged_lines.add(lineno)
-                                    matrix_key_flow = max(
-                                        0,
-                                        matrix_key_flow
-                                        + self._yaml_flow_delta(
-                                            code_part,
-                                            initial_depth=matrix_key_flow,
-                                        ),
-                                    )
-                                    if matrix_key_flow == 0:
-                                        matrix_key_indent = None
-                                    if prev_matrix_flow > 0 and matrix_flow == 0:
-                                        matrix_indent = None
-                                        matrix_key_indent = None
-                                        matrix_key_flow = 0
-                                    continue
-                                if indent > matrix_key_indent or (
-                                    indent == matrix_key_indent and is_seq_item
-                                ):
-                                    lower_line = code_part.lower()
-                                    if (
-                                        "ubuntu-22.04" in lower_line
-                                        or "ubuntu-${{" in lower_line
-                                    ):
-                                        flagged_lines.add(lineno)
-                                    kf = max(0, self._yaml_flow_delta(code_part))
-                                    if kf > 0:
-                                        matrix_key_flow = kf
-                                    if prev_matrix_flow > 0 and matrix_flow == 0:
-                                        matrix_indent = None
-                                        matrix_key_indent = None
-                                        matrix_key_flow = 0
-                                    continue
-                                matrix_key_indent = None
-                            key_matches = self._extract_yaml_mapping_tails(
-                                code_part,
-                                frozenset(referenced_matrix_keys),
-                                flow_stack=prev_stack,
-                            )
-                            for _matched_key, raw_key_tail in key_matches:
-                                key_tail = raw_key_tail.strip()
-                                if (
-                                    not key_tail
-                                    or self._parse_block_scalar_header(
-                                        key_tail
-                                    )[0]
-                                ):
-                                    if matrix_key_flow == 0:
-                                        matrix_key_indent = indent
-                                        matrix_key_flow = 0
-                                else:
-                                    lower_kt = key_tail.lower()
-                                    if (
-                                        "ubuntu-22.04" in lower_kt
-                                        or "ubuntu-${{" in lower_kt
-                                    ):
-                                        flagged_lines.add(lineno)
-                                    kf = max(0, self._yaml_flow_delta(key_tail))
-                                    if kf > matrix_key_flow:
-                                        matrix_key_indent = indent
-                                        matrix_key_flow = kf
-                            if prev_matrix_flow > 0 and matrix_flow == 0:
-                                matrix_indent = None
-                                matrix_key_indent = None
-                                matrix_key_flow = 0
-                            continue
-                    m_matches = self._extract_yaml_mapping_tails(
-                        code_part,
-                        frozenset({"matrix"}),
-                        flow_stack=prev_stack,
-                    )
-                    for _m_key, raw_m_tail in m_matches:
-                        m_tail = raw_m_tail.strip()
-                        if m_tail:
-                            mf = max(0, self._yaml_flow_delta(m_tail))
-                            if mf > matrix_flow:
-                                matrix_indent = indent
-                                matrix_flow = mf
-                            inner_matches = self._extract_yaml_mapping_tails(
-                                m_tail,
-                                frozenset(referenced_matrix_keys),
-                                flow_stack=[],
-                            )
-                            for _inner_key, raw_inner_tail in inner_matches:
-                                key_tail = raw_inner_tail.strip()
-                                lower_kt = key_tail.lower()
-                                if key_tail and (
-                                    "ubuntu-22.04" in lower_kt
-                                    or "ubuntu-${{" in lower_kt
-                                ):
-                                    flagged_lines.add(lineno)
-                                if mf > 0:
-                                    kf = max(
-                                        0, self._yaml_flow_delta(key_tail)
-                                    )
-                                    if key_tail and kf > matrix_key_flow:
-                                        matrix_key_indent = indent
-                                        matrix_key_flow = kf
-                                    elif not key_tail and matrix_key_flow == 0:
-                                        matrix_key_indent = indent
-                                        matrix_key_flow = 0
-                        elif matrix_flow == 0:
-                            matrix_indent = indent
-                            matrix_flow = 0
+            for lineno, val_text in self._collect_workflow_runs_on_scalars(text):
+                lower_val = val_text.lower()
+                if "ubuntu-22.04" in lower_val or "ubuntu-${{" in lower_val:
+                    flagged_lines.add(lineno)
 
             for lineno in sorted(flagged_lines):
                 raw_line = (
@@ -4123,6 +4754,211 @@ class TestWorkflowRunners(unittest.TestCase):
                         "jobs:\n  test:\n" + runner_snippet,
                         encoding="utf-8",
                     )
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_workflow_inputs_and_yaml_anchors_runner_detection(self):
+        """inputs/github.event.inputs defaults/options and YAML scalar/block
+        anchors referenced via runs-on fail on ubuntu-22.04 while clean or
+        unreferenced/quoted anchors pass."""
+        bad_workflows = (
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      runner:\n"
+                "        default: ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.runner }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      runner:\n"
+                "        type: choice\n"
+                "        default: ubuntu-24.04\n"
+                "        options:\n"
+                "          - ubuntu-24.04\n"
+                "          - ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ github.event.inputs.runner }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_call:\n"
+                "    inputs:\n"
+                "      os:\n"
+                "        default: ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs['os'] }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        default: ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target:\n"
+                "          - runner: ${{ inputs.ver }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "x-runner: &linux ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *linux\n"
+            ),
+            (
+                'x-runner: &linux "ubuntu-22.04"\n'
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *linux\n"
+            ),
+            (
+                "x-runner: &linux >-\n"
+                "  ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *linux\n"
+            ),
+            (
+                "x-base: &base ubuntu-22.04\n"
+                "x-alias: &alias *base\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: [*alias]\n"
+            ),
+            (
+                "x-runners: &runners\n"
+                "  - ubuntu-24.04\n"
+                "  - ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *runners\n"
+            ),
+        )
+        for wf_text in bad_workflows:
+            with self.subTest(bad_wf=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_anc_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        clean_workflow = (
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "    inputs:\n"
+            "      runner:\n"
+            "        default: ubuntu-24.04\n"
+            "        options:\n"
+            "          - ubuntu-24.04\n"
+            "          - macos-15\n"
+            "      unused_note:\n"
+            "        default: ubuntu-22.04\n"
+            "x-unused: &unused ubuntu-22.04\n"
+            "x-ok: &ok_runner >-\n"
+            "  ubuntu-24.04\n"
+            "jobs:\n"
+            "  a:\n"
+            "    runs-on: ${{ inputs.runner }}\n"
+            "  b:\n"
+            "    runs-on: *ok_runner\n"
+            "  c:\n"
+            "    runs-on: ubuntu-24.04\n"
+            "    env:\n"
+            '      LITERAL_STAR: "*unused"\n'
+            '      LITERAL_AMP: "text &unused ubuntu-22.04"\n'
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_anc_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(clean_workflow, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_matrix_dotted_and_bracket_path_precision(self):
+        """Nested matrix dotted/bracket paths ignore sibling keys (like cache)
+        and exclude entries, while catching deprecated runners on the exact path
+        across object lists and include entries."""
+        clean_workflow = (
+            "jobs:\n"
+            "  test:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        target:\n"
+            "          - runner: ubuntu-24.04\n"
+            "            cache: ubuntu-${{ github.sha }}\n"
+            "            note: ubuntu-22.04\n"
+            "        include:\n"
+            "          - target:\n"
+            "              runner: ubuntu-24.04\n"
+            "              cache: ubuntu-${{ matrix.target.runner }}\n"
+            "            note: ubuntu-22.04\n"
+            "        exclude:\n"
+            "          - target:\n"
+            "              runner: ubuntu-22.04\n"
+            "    runs-on: ${{ matrix.target.runner }}\n"
+            "  deep_bracket:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        cfg:\n"
+            "          os:\n"
+            "            runner: ubuntu-24.04\n"
+            "            legacy_note: ubuntu-22.04\n"
+            "    runs-on: ${{ matrix['cfg'].os['runner'] }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_mat_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(clean_workflow, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        bad_workflows = (
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target:\n"
+                "          - runner: ubuntu-24.04\n"
+                "            cache: ubuntu-${{ github.sha }}\n"
+                "          - runner: ubuntu-22.04\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target:\n"
+                "          runner: ubuntu-22.04\n"
+                "          cache: ubuntu-24.04\n"
+                "    runs-on: ${{ matrix['target'].runner }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target:\n"
+                "          - runner: ubuntu-24.04\n"
+                "        include:\n"
+                "          - target:\n"
+                "              runner: ubuntu-22.04\n"
+                "    runs-on: ${{ MATRIX['target'][\"runner\"] }}\n"
+            ),
+        )
+        for wf_text in bad_workflows:
+            with self.subTest(bad_matrix=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_mat_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
                     with self.assertRaises(AssertionError):
                         self._assert_no_deprecated_ubuntu_22_04(wf_dir)
 
