@@ -23,6 +23,7 @@ from pathlib import Path
 import shlex
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from unittest import mock
@@ -2761,10 +2762,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     # Linear O(n) scaling & bounded work counter on adversarial unclosed quotes
     # and repeated mapping entries.
     orig_scan = sanitize._scan_mapping_quoted_value
-    for adv_label, payload in (
-        ("unclosed_nested_20k", '{"X-Api-Key": \'{"X-Api-Key": \' ' + ("a" * 20000)),
-        ("repeated_unclosed_500", '{"Cookie": "sid=abc' * 500),
-        ("escaped_bs_20k", '{"X-Api-Key": "' + ('\\"' * 5000) + 'secret"}'),
+    for adv_label, payload, max_calls in (
+        ("unclosed_nested_20k", '{"X-Api-Key": \'{"X-Api-Key": \' ' + ("a" * 20000), 1),
+        ("repeated_unclosed_500", '{"Cookie": "sid=abc' * 500, 250),
+        ("escaped_bs_20k", '{"X-Api-Key": "' + ('\\"' * 5000) + 'secret"}', 1),
     ):
       with self.subTest(scaling=adv_label):
         scanned_chars = [0]
@@ -2781,6 +2782,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           out = sanitize.redact_text(payload)
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 0.5, f"{adv_label} took {elapsed:.3f}s")
+        self.assertGreater(calls[0], 0, f"{adv_label} never invoked _scan_mapping_quoted_value")
+        self.assertLessEqual(
+            calls[0],
+            max_calls,
+            f"{adv_label} called _scan_mapping_quoted_value {calls[0]} times (> {max_calls})",
+        )
         self.assertLessEqual(
             scanned_chars[0],
             len(payload) + 16,
@@ -4634,6 +4641,572 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertNotIn("secret_digest_999", out_clip)
     self.assertNotIn("alice", out_clip)
     self.assertIn("'status': 401}", out_clip)
+
+  def test_wrapped_auth_scheme_json_set_cookie_and_sibling_line_guards(
+      self,
+  ) -> None:
+    """Covers wrapped auth schemes, JSON-escaped Set-Cookie quotes, and sibling guards."""
+    tok40 = "A" * 40
+    wrapped_msg = textwrap.fill(
+        "Request failed while sending Authorization: Token " + tok40, width=79
+    )
+    self.assertIn("\n" + tok40, wrapped_msg)
+
+    # 1. Wrapped Authorization / Proxy-Authorization scheme + lone credential on line 2.
+    diag_cases = (
+        (
+            "textwrap_token_40",
+            wrapped_msg,
+            (tok40,),
+            "Request failed while sending Authorization: [REDACTED]",
+        ),
+        (
+            "token_with_trailing_status",
+            f"Authorization: Token\n{tok40} status=401",
+            (tok40,),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "bearer_with_trailing_status",
+            f"Authorization: Bearer\n{tok40} status=401",
+            (tok40,),
+            "Authorization: Bearer [REDACTED] status=401",
+        ),
+        (
+            "basic_padded_b64_with_trailing_status",
+            "Authorization: Basic\ndXNlcjpwYXNz== status=401",
+            ("dXNlcjpwYXNz",),
+            "Authorization: Basic [REDACTED] status=401",
+        ),
+        (
+            "basic_single_eq_before_closer",
+            "curl -H 'Authorization: Basic\ndXNlcjpwYXNz=' status=401",
+            ("dXNlcjpwYXNz",),
+            "curl -H 'Authorization: Basic [REDACTED]' status=401",
+        ),
+        (
+            "basic_single_eq_before_comma",
+            textwrap.fill(
+                "Request failed sending Authorization: Basic dXNlcjpwYXNzMTIzNDU2Nzg5MDEyMzQ1=, status=401",
+                width=45,
+            ),
+            ("dXNlcjpwYXNzMTIzNDU2Nzg5MDEyMzQ1",),
+            "Request failed sending Authorization: Basic [REDACTED], status=401",
+        ),
+        (
+            "basic_single_eq_before_paren",
+            textwrap.fill(
+                "Request failed (Authorization: Basic dXNlcjpwYXNzMTIzNDU2Nzg5MDEyMzQ1=)",
+                width=45,
+            ),
+            ("dXNlcjpwYXNzMTIzNDU2Nzg5MDEyMzQ1",),
+            "Request failed (Authorization: Basic [REDACTED])",
+        ),
+        (
+            "basic_single_eq_before_semicolon",
+            "Authorization: Basic\ndXNlcjpwYXNz=; status=401",
+            ("dXNlcjpwYXNz",),
+            "Authorization: Basic [REDACTED]; status=401",
+        ),
+        (
+            "basic_single_eq_before_period",
+            "Authorization: Basic\ndXNlcjpwYXNz=. status=401",
+            ("dXNlcjpwYXNz",),
+            "Authorization: Basic [REDACTED]. status=401",
+        ),
+        (
+            "basic_single_eq_before_dot_quote",
+            'msg="Authorization: Basic\ndXNlcjpwYXNzMTIzNA=."',
+            ("dXNlcjpwYXNzMTIzNA",),
+            'msg="Authorization: Basic [REDACTED]."',
+        ),
+        (
+            "basic_single_eq_before_quote",
+            'msg="Authorization: Basic\ndXNlcjpwYXNzMTIzNA="',
+            ("dXNlcjpwYXNzMTIzNA",),
+            'msg="Authorization: Basic [REDACTED]"',
+        ),
+        (
+            "basic_single_eq_before_stray_quote",
+            'Authorization: Basic\ndXNlcjpwYXNzMTIzNA=" status=401',
+            ("dXNlcjpwYXNzMTIzNA",),
+            'Authorization: Basic [REDACTED]" status=401',
+        ),
+        (
+            "basic_single_eq_before_dot_paren",
+            "(Authorization: Basic\ndXNlcjpwYXNzMTIzNA=.)",
+            ("dXNlcjpwYXNzMTIzNA",),
+            "(Authorization: Basic [REDACTED].)",
+        ),
+        (
+            "basic_single_eq_before_ellipsis",
+            "Authorization: Basic\ndXNlcjpwYXNzMTIzNA=... status=401",
+            ("dXNlcjpwYXNzMTIzNA",),
+            "Authorization: Basic [REDACTED] status=401",
+        ),
+        (
+            "basic_single_eq_before_bang",
+            "Authorization: Basic\ndXNlcjpwYXNzMTIzNA=! status=401",
+            ("dXNlcjpwYXNzMTIzNA",),
+            "Authorization: Basic [REDACTED]! status=401",
+        ),
+        (
+            "basic_single_eq_before_qmark",
+            "Authorization: Basic\ndXNlcjpwYXNzMTIzNA=? status=401",
+            ("dXNlcjpwYXNzMTIzNA",),
+            "Authorization: Basic [REDACTED]? status=401",
+        ),
+        (
+            "basic_single_eq_before_colon",
+            "Authorization: Basic\ndXNlcjpwYXNzMTIzNA=: status=401",
+            ("dXNlcjpwYXNzMTIzNA",),
+            "Authorization: Basic [REDACTED]: status=401",
+        ),
+        (
+            "basic_single_eq_before_double_bs_quote",
+            'Authorization: Basic\ndXNlcjpwYXNzMTIzNA=\\\\" status=401',
+            ("dXNlcjpwYXNzMTIzNA",),
+            'Authorization: Basic [REDACTED]\\\\" status=401',
+        ),
+        (
+            "basic_single_eq_before_triple_bs_quote",
+            'Authorization: Basic\ndXNlcjpwYXNzMTIzNA=\\\\\\" status=401',
+            ("dXNlcjpwYXNzMTIzNA",),
+            'Authorization: Basic [REDACTED]\\\\\\" status=401',
+        ),
+        (
+            "token_single_eq_before_esc_dquote",
+            '"Authorization: Token\nabcdefghij=\\" status=401"',
+            ("abcdefghij",),
+            '"Authorization: [REDACTED]\\" status=401"',
+        ),
+        (
+            "token_single_eq_before_esc_squote",
+            "'Authorization: Token\nabcdefghij=\\' status=401'",
+            ("abcdefghij",),
+            "'Authorization: [REDACTED]\\' status=401'",
+        ),
+        (
+            "bearer_single_eq_before_esc_dquote",
+            '"Authorization: Bearer\nabcdefghij=\\" status=401"',
+            ("abcdefghij",),
+            '"Authorization: Bearer [REDACTED]\\" status=401"',
+        ),
+        (
+            "token_single_eq_before_angle_bracket",
+            "<Authorization: Token\nabcdefghij=> status=401",
+            ("abcdefghij",),
+            "<Authorization: [REDACTED]> status=401",
+        ),
+        (
+            "bearer_single_eq_before_angle_bracket",
+            "<Authorization: Bearer\n  abcdefghij=> status=401",
+            ("abcdefghij",),
+            "<Authorization: Bearer [REDACTED]> status=401",
+        ),
+        (
+            "proxy_auth_token_wrap",
+            f"Proxy-Authorization: Token\n{tok40} status=407",
+            (tok40,),
+            "Proxy-Authorization: [REDACTED] status=407",
+        ),
+        (
+            "quoted_lone_cred_on_line2",
+            f'Authorization: Token\n"{tok40}" status=401',
+            (tok40,),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "digest_wrapped_after_scheme",
+            'Authorization: Digest\nusername="alice", response="sec_digest_77"\nstatus=401',
+            ("alice", "sec_digest_77"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "digest_wrapped_no_comma_multiline_params",
+            'Authorization: Digest\n  username="alice"\n  response="secret_digest_99"\nstatus=401',
+            ("alice", "secret_digest_99"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "digest_wrapped_trailing_comma_before_status_preserved",
+            'Authorization: Digest\n  username="alice",\n  status=401',
+            ("alice",),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "digest_wrapped_domain_and_response_preserves_indented_status",
+            'Authorization: Digest\n  domain="/secret_admin",\n  response="secret_digest_resp"\n  status=401',
+            ("/secret_admin", "secret_digest_resp"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "digest_wrapped_domain_no_comma_preserves_indented_status",
+            'Authorization: Digest\n  domain="/secret_admin"\n  response="secret_digest_resp"\n  status=401',
+            ("/secret_admin", "secret_digest_resp"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "sigv4_wrapped_after_scheme",
+            "Authorization: AWS4-HMAC-SHA256\n"
+            "Credential=DEMO_KEY_01/20261206/us-east-1/s3/aws4_request, "
+            "SignedHeaders=host, Signature=sig_secret_999\nstatus=403",
+            ("DEMO_KEY_01", "sig_secret_999"),
+            "Authorization: [REDACTED] status=403",
+        ),
+        (
+            "sigv4_wrapped_no_comma_multiline_params",
+            "Authorization: AWS4-HMAC-SHA256\n"
+            "  Credential=DEMO_KEY_02/20261206/us-east-1/s3/aws4_request\n"
+            "  Signature=deadbeef12345678\nstatus=403",
+            ("DEMO_KEY_02", "deadbeef12345678"),
+            "Authorization: [REDACTED] status=403",
+        ),
+        (
+            "oauth_wrapped_no_comma_multiline_params",
+            'Authorization: OAuth\n  oauth_consumer_key="ck_123"\n  oauth_signature="sig_secret_99"\nstatus=401',
+            ("ck_123", "sig_secret_99"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "oauth_wrapped_verifier_and_token_preserves_indented_status",
+            'Authorization: OAuth\n  oauth_verifier="secret_ver_99",\n  oauth_token="secret_otok_88"\n  status=401',
+            ("secret_ver_99", "secret_otok_88"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "mac_wrapped_params_preserves_indented_status",
+            'Authorization: MAC\n  id="secret_mac_id", ts="123", mac="secret_mac_val"\n  status=401',
+            ("secret_mac_id", "secret_mac_val"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "vapid_wrapped_params_preserves_indented_status",
+            'Authorization: vapid\n  t="secret_vapid_jwt", k="secret_vapid_pub"\n  status=401',
+            ("secret_vapid_jwt", "secret_vapid_pub"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "custom_param_scheme_comma_kv_preserves_indented_status",
+            'Authorization: CustomScheme\n  client="secret_c1", sig="secret_s99"\n  status=401',
+            ("secret_c1", "secret_s99"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "unindented_custom_param_scheme_comma_kv_redacts",
+            'Authorization: CustomScheme\nfoo="sec_c5", bar="sec_c6"\nstatus=401',
+            ("sec_c5", "sec_c6"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "token_followed_by_quoted_kv_err_preserved",
+            'Authorization: Token\nerr="bad"',
+            (),
+            'Authorization: [REDACTED] err="bad"',
+        ),
+        (
+            "token_followed_by_quoted_kv_trailing_bs_preserved",
+            'Authorization: Token\nerr="bad\\\\"',
+            (),
+            'Authorization: [REDACTED] err="bad\\\\"',
+        ),
+        (
+            "token_followed_by_json_empty_quoted_err_preserved",
+            '{"err": "Authorization: Token\nerr=\\"\\""}',
+            (),
+            '{"err": "Authorization: [REDACTED] err=\\"\\""}',
+        ),
+        (
+            "token_followed_by_empty_quoted_err_preserved",
+            'Authorization: Token\nerr=""',
+            (),
+            'Authorization: [REDACTED] err=""',
+        ),
+        (
+            "token_followed_by_empty_squoted_msg_preserved",
+            "Authorization: Token\nmsg=''",
+            (),
+            "Authorization: [REDACTED] msg=''",
+        ),
+        (
+            "token_followed_by_decimal_kv_preserved",
+            "Authorization: Token\nratio=.5",
+            (),
+            "Authorization: [REDACTED] ratio=.5",
+        ),
+        (
+            "token_indented_comma_diag_kv_preserved",
+            'Authorization: Token\n  status=401, err="bad"',
+            (),
+            'Authorization: [REDACTED] status=401, err="bad"',
+        ),
+        (
+            "basic_indented_diag_err_preserved",
+            'Authorization: Basic\n  err="bad"',
+            (),
+            'Authorization: [REDACTED] err="bad"',
+        ),
+        (
+            "token_followed_by_log_prefix_preserved",
+            "Authorization: Token\n[INFO] retrying",
+            (),
+            "Authorization: [REDACTED] [INFO] retrying",
+        ),
+        (
+            "token_followed_by_blank_line_preserves_status",
+            "Authorization: Token\n\nstatus=401",
+            (),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "token_followed_by_kv_preserves_status",
+            "Authorization: Token\nstatus=401",
+            (),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "bearer_followed_by_kv_preserves_status",
+            "Authorization: Bearer\nstatus=401",
+            (),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "token_followed_by_compact_header_preserved",
+            "Authorization: Token\nContent-Type:application/json",
+            (),
+            "Authorization: [REDACTED] Content-Type:application/json",
+        ),
+        # 2. Same-indent log prefix after cookie ending in ';' stays intact.
+        (
+            "cookie_semi_followed_by_info_log",
+            "  [ERROR] Cookie: theme=dark;\n  [INFO] retrying status=401",
+            ("dark",),
+            "[ERROR] Cookie: theme=[REDACTED]; [INFO] retrying status=401",
+        ),
+        (
+            "cookie_semi_followed_by_warn_log",
+            "  [ERROR] Cookie: theme=dark;\n  [WARN] backoff=2s",
+            ("dark",),
+            "[ERROR] Cookie: theme=[REDACTED]; [WARN] backoff=2s",
+        ),
+        (
+            "cookie_semi_followed_by_iso_ts",
+            "  [ERROR] Cookie: theme=dark;\n  [2026-12-06T14:36:44.123456Z] retrying status=401",
+            ("dark",),
+            "[ERROR] Cookie: theme=[REDACTED]; [2026-12-06T14:36:44.123456Z] retrying status=401",
+        ),
+        # 3. Compact HTTP headers stop empty sensitive headers, while indented user:pass redacts.
+        (
+            "empty_hdr_compact_content_type",
+            "X-Api-Key:\nContent-Type:application/json",
+            (),
+            "X-Api-Key: Content-Type:application/json",
+        ),
+        (
+            "empty_hdr_compact_accept",
+            "X-Api-Key:\nAccept:*/*",
+            (),
+            "X-Api-Key: Accept:*/*",
+        ),
+        (
+            "indented_empty_hdr_compact_host",
+            "  X-Api-Key:\n  Host:example.com",
+            (),
+            "X-Api-Key: Host:example.com",
+        ),
+        (
+            "empty_hdr_compact_user_agent",
+            "X-Api-Key:\nUser-Agent:curl/8.0",
+            (),
+            "X-Api-Key: User-Agent:curl/8.0",
+        ),
+        (
+            "empty_hdr_indented_user_pass_still_redacts",
+            "X-Api-Key:\n  user:pass123",
+            ("user:pass123",),
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "indented_empty_hdr_more_indented_user_pass_redacts",
+            "  X-Api-Key:\n    user:pass123",
+            ("user:pass123",),
+            "X-Api-Key: [REDACTED]",
+        ),
+        # 4. Complete Authorization / Proxy-Authorization does not indent-fold key=val diagnostics.
+        (
+            "complete_bearer_preserves_indented_kv",
+            "Authorization: Bearer my_secret_token_123456\n  status=401 request_id=req-99",
+            ("my_secret_token_123456",),
+            "Authorization: Bearer [REDACTED] status=401 request_id=req-99",
+        ),
+        (
+            "complete_proxy_basic_b64_preserves_indented_kv",
+            "Proxy-Authorization: Basic dXNlcjpwYXNz==\n  status=407 request_id=req-99",
+            ("dXNlcjpwYXNz",),
+            "Proxy-Authorization: Basic [REDACTED] status=407 request_id=req-99",
+        ),
+        (
+            "complete_token_preserves_indented_kv",
+            "Authorization: Token my_secret_token_123456\n  status=401 request_id=req-99",
+            ("my_secret_token_123456",),
+            "Authorization: [REDACTED] status=401 request_id=req-99",
+        ),
+        (
+            "complete_bearer_still_folds_indented_bare_token_chunk",
+            "Authorization: Bearer eyJhbGciOi\n  eyJzdWIiOiSecretPart2\nstatus=401",
+            ("eyJhbGciOi", "eyJzdWIiOiSecretPart2"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "digest_semicolon_continuation_still_folds",
+            'Authorization: Digest username="alice";\n  response="secret_digest_88"\nstatus=401',
+            ("alice", "secret_digest_88"),
+            "Authorization: [REDACTED] status=401",
+        ),
+    )
+    for label, raw, forbidden, expected in diag_cases:
+      with self.subTest(diag_case=label):
+        out = sanitize.redact_diagnostic(raw, max_chars=500)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+
+    # Wrapped JSON-encoded Basic / Proxy-Authorization Base64 credentials
+    # (single '=' and double '==', with escaped quotes) must redact cleanly
+    # while keeping valid JSON escapes intact.
+    for jlabel, raw_json_obj, width, expected_err in (
+        (
+            "json_wrapped_single_eq",
+            {"err": 'Authorization: Basic dXNlcjpwYXNzMTIzNA="'},
+            35,
+            'Authorization: Basic [REDACTED]"',
+        ),
+        (
+            "json_wrapped_double_eq",
+            {"err": 'Authorization: Basic dXNlcjpwYXNzMTIz=="'},
+            35,
+            'Authorization: Basic [REDACTED]"',
+        ),
+        (
+            "json_wrapped_single_eq_dot",
+            {"err": 'Authorization: Basic dXNlcjpwYXNzMTIzNA=". '},
+            35,
+            'Authorization: Basic [REDACTED]".',
+        ),
+        (
+            "json_wrapped_proxy_single_eq",
+            {"err": 'Proxy-Authorization: Basic dXNlcjpwYXNzMTIzNA="'},
+            40,
+            'Proxy-Authorization: Basic [REDACTED]"',
+        ),
+    ):
+      with self.subTest(wrapped_json=jlabel):
+        wrapped_j = textwrap.fill(json.dumps(raw_json_obj), width=width)
+        self.assertIn("\ndXNlcjpwYXNz", wrapped_j)
+        out_j = sanitize.redact_diagnostic(wrapped_j, max_chars=500)
+        self.assertNotIn("dXNlcjpwYXNz", out_j)
+        parsed_j = json.loads(out_j)
+        self.assertEqual(parsed_j["err"].strip(), expected_err)
+
+    # End-to-end errors.log verification via state.append_error_log.
+    wrapped_basic = textwrap.fill(
+        "Proxy failed sending Proxy-Authorization: Basic dXNlcjpwYXNzMTIzNDU2Nzg5MDEyMzQ1Njc4OTAx==",
+        width=60,
+    )
+    self.assertIn("\ndXNlcjpwYXNz", wrapped_basic)
+    with tempfile.TemporaryDirectory() as td:
+      state.append_error_log(td, wrapped_msg)
+      state.append_error_log(td, wrapped_basic)
+      logged = (Path(td) / "errors.log").read_text(encoding="utf-8")
+      self.assertNotIn(tok40, logged)
+      self.assertNotIn("dXNlcjpwYXNz", logged)
+      self.assertIn("Request failed while sending Authorization: [REDACTED]", logged)
+      self.assertIn("Proxy-Authorization: Basic [REDACTED]", logged)
+
+    # 5. JSON-encoded Set-Cookie escaped quotes match plain Set-Cookie redaction.
+    sc_plain = 'Set-Cookie: tz="America/Los_Angeles"; Path=/, sid=secret_sid_val; HttpOnly'
+    self.assertEqual(
+        sanitize.redact_text(sc_plain),
+        "Set-Cookie: tz=[REDACTED]; Path=/, sid=[REDACTED]; HttpOnly",
+    )
+    sc_cases = (
+        (
+            "json_mapping_set_cookie",
+            json.dumps({
+                "Set-Cookie": 'tz="America/Los_Angeles"; Path=/, sid=secret_sid_val; HttpOnly'
+            }),
+            '{"Set-Cookie": "tz=[REDACTED]; Path=/, sid=[REDACTED]; HttpOnly"}',
+        ),
+        (
+            "json_header_string_set_cookie",
+            json.dumps(sc_plain),
+            '"Set-Cookie: tz=[REDACTED]; Path=/, sid=[REDACTED]; HttpOnly"',
+        ),
+        (
+            "json_mapping_comma_and_escaped_inner_quote",
+            json.dumps({
+                "Set-Cookie": 'tz="a,b\\"c"; Path=/, sid=secret_sid_val; HttpOnly'
+            }),
+            '{"Set-Cookie": "tz=[REDACTED]; Path=/, sid=[REDACTED]; HttpOnly"}',
+        ),
+        (
+            "json_mapping_trailing_backslash_cookie",
+            json.dumps({
+                "Set-Cookie": 'tz="a\\\\"; Path=/, sid=secret_sid_val; HttpOnly'
+            }),
+            '{"Set-Cookie": "tz=[REDACTED]; Path=/, sid=[REDACTED]; HttpOnly"}',
+        ),
+        (
+            "repr_of_json_set_cookie",
+            repr({
+                "body": json.dumps({
+                    "Set-Cookie": 'tz="America/Los_Angeles"; Path=/, sid=secret_sid_val; HttpOnly'
+                })
+            }),
+            "{'body': '{\"Set-Cookie\": \"tz=[REDACTED]; Path=/, sid=[REDACTED]; HttpOnly\"}'}",
+        ),
+        (
+            "json_in_json_set_cookie",
+            json.dumps({
+                "body": json.dumps({
+                    "Set-Cookie": 'tz="America/Los_Angeles"; Path=/, sid=secret_sid_val; HttpOnly'
+                })
+            }),
+            '{"body": "{\\"Set-Cookie\\": \\"tz=[REDACTED]; Path=/, sid=[REDACTED]; HttpOnly\\"}"}',
+        ),
+    )
+    for label, raw_sc, expected_sc in sc_cases:
+      with self.subTest(set_cookie_case=label):
+        out_rt = sanitize.redact_text(raw_sc)
+        self.assertNotIn("secret_sid_val", out_rt)
+        self.assertNotIn("Los_Angeles", out_rt)
+        self.assertEqual(out_rt, expected_sc)
+        self.assertEqual(sanitize.redact_text(out_rt), out_rt)
+        out_rd = sanitize.redact_diagnostic(raw_sc, max_chars=500)
+        self.assertNotIn("secret_sid_val", out_rd)
+        self.assertEqual(out_rd, expected_sc)
+
+    # 6. Adversarial O(n) scaling on unclosed log brackets, long auth lines, and wrapped tokens.
+    adv_unclosed_log = ("Cookie: a=1;\n[INFO " + ("x" * 200) + "\n") * 200
+    t0 = time.monotonic()
+    out_log_adv = sanitize.redact_diagnostic(adv_unclosed_log, max_chars=0)
+    self.assertLess(time.monotonic() - t0, 2.0)
+    self.assertIn("Cookie: a=[REDACTED];", out_log_adv)
+
+    adv_long_auth = (
+        "Authorization: " + ("A" * 20_000) + "\n" + ("  status=401\n" * 2_000)
+    )
+    t0 = time.monotonic()
+    out_auth_adv = sanitize.redact_diagnostic(adv_long_auth, max_chars=0)
+    self.assertLess(time.monotonic() - t0, 2.0)
+    self.assertNotIn("A" * 20, out_auth_adv)
+
+    adv_wrapped_tokens = (f"Authorization: Token\n{tok40} status=401\n") * 2_000
+    t0 = time.monotonic()
+    out_tok_adv = sanitize.redact_diagnostic(adv_wrapped_tokens, max_chars=0)
+    self.assertLess(time.monotonic() - t0, 2.0)
+    self.assertNotIn(tok40, out_tok_adv)
+    self.assertIn("status=401", out_tok_adv)
 
 
 if __name__ == "__main__":
