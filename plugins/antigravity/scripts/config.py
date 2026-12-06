@@ -113,6 +113,7 @@ class ResolvedConfig:
   http_endpoint: str = DEFAULT_HTTP_ENDPOINT
   config_path: str = ""
   warnings: list[str] = field(default_factory=list)
+  spool_dir_source: str = "default"
 
 
 def _get_env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -247,39 +248,158 @@ def default_global_config_path(env: Mapping[str, str] | None = None) -> Path:
   return _home_dir(env_map) / ".gemini" / "config" / "bqaa.json"
 
 
-def _read_json_dict(
-    path: Path, *, reject_symlink: bool = False
-) -> tuple[dict[str, Any] | None, str | None]:
-  """Reads a JSON object from disk, optionally refusing symlinks."""
-  flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-  if reject_symlink:
-    if os.path.islink(path):
-      return None, f"Refusing symlink config file: {path.name}"
-    flags |= getattr(os, "O_NOFOLLOW", 0)
+def _open_nofollow_within(
+    path: Path, *, workspace_root: Path | None = None
+) -> tuple[int | None, str | None]:
+  """Opens `path` read-only, refusing symlink leaf and interior directories."""
+  base_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+  leaf_flags = base_flags | getattr(os, "O_NONBLOCK", 0)
+  nofollow = getattr(os, "O_NOFOLLOW", 0)
+  odir = getattr(os, "O_DIRECTORY", 0)
+
+  interior_dirs: list[Path] = []
+  if workspace_root is not None:
+    try:
+      rel = path.relative_to(workspace_root)
+    except ValueError:
+      rel = None
+    if rel is not None:
+      cur = workspace_root
+      for part in rel.parts[:-1]:
+        cur = cur / part
+        interior_dirs.append(cur)
+  elif path.parent != path:
+    interior_dirs.append(path.parent)
+
+  for dpath in interior_dirs:
+    if os.path.islink(dpath):
+      return None, f"Refusing symlink config directory: {dpath.name}"
+
+  if os.path.islink(path):
+    return None, f"Refusing symlink config file: {path.name}"
+
+  supports_dir_fd = (
+      os.open in getattr(os, "supports_dir_fd", set())
+      and bool(odir)
+      and bool(nofollow)
+      and bool(interior_dirs)
+  )
+  if supports_dir_fd:
+    dir_fd: int | None = None
+    try:
+      if workspace_root is not None:
+        dir_fd = os.open(workspace_root, base_flags | odir)
+        for dpath in interior_dirs:
+          try:
+            next_fd = os.open(
+                dpath.name, base_flags | odir | nofollow, dir_fd=dir_fd
+            )
+          except FileNotFoundError:
+            return None, None
+          except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+              return None, f"Refusing symlink config directory: {dpath.name}"
+            return (
+                None,
+                f"Unable to read config file {path.name}: {exc.strerror or exc}",
+            )
+          os.close(dir_fd)
+          dir_fd = next_fd
+      else:
+        parent = interior_dirs[0]
+        try:
+          dir_fd = os.open(parent, base_flags | odir | nofollow)
+        except FileNotFoundError:
+          return None, None
+        except OSError as exc:
+          if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            return None, f"Refusing symlink config directory: {parent.name}"
+          return (
+              None,
+              f"Unable to read config file {path.name}: {exc.strerror or exc}",
+          )
+      try:
+        fd = os.open(path.name, leaf_flags | nofollow, dir_fd=dir_fd)
+        return fd, None
+      except FileNotFoundError:
+        return None, None
+      except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+          return None, f"Refusing symlink config file: {path.name}"
+        return (
+            None,
+            f"Unable to read config file {path.name}: {exc.strerror or exc}",
+        )
+    except FileNotFoundError:
+      return None, None
+    except OSError as exc:
+      return (
+          None,
+          f"Unable to read config file {path.name}: {exc.strerror or exc}",
+      )
+    finally:
+      if dir_fd is not None:
+        try:
+          os.close(dir_fd)
+        except OSError:
+          pass
+
   try:
-    fd = os.open(path, flags)
+    fd = os.open(path, leaf_flags | nofollow)
+    return fd, None
   except FileNotFoundError:
     return None, None
   except OSError as exc:
     if exc.errno in (errno.ELOOP, errno.EMLINK):
       return None, f"Refusing symlink config file: {path.name}"
     return None, f"Unable to read config file {path.name}: {exc.strerror or exc}"
+
+
+def _read_json_dict(
+    path: Path,
+    *,
+    reject_symlink: bool = False,
+    workspace_root: Path | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+  """Reads a JSON object from disk, optionally refusing symlinks."""
+  fd: int | None = None
+  if reject_symlink:
+    fd, open_warn = _open_nofollow_within(path, workspace_root=workspace_root)
+    if fd is None:
+      return None, open_warn
+  else:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+      fd = os.open(path, flags)
+    except FileNotFoundError:
+      return None, None
+    except OSError as exc:
+      return (
+          None,
+          f"Unable to read config file {path.name}: {exc.strerror or exc}",
+      )
   try:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
-      os.close(fd)
       return None, f"Refusing non-regular config file: {path.name}"
     if info.st_size > 1_048_576:
-      os.close(fd)
       return None, f"Ignoring oversized config file: {path.name}"
-    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+    handle = os.fdopen(fd, "r", encoding="utf-8")
+    fd = None
+    with handle:
       raw = handle.read()
   except Exception as exc:
-    try:
-      os.close(fd)
-    except OSError:
-      pass
     return None, f"Unable to read config file {path.name}: {type(exc).__name__}"
+  finally:
+    if fd is not None:
+      try:
+        os.close(fd)
+      except OSError:
+        pass
 
   try:
     parsed = json.loads(raw)
@@ -329,9 +449,11 @@ def save_global_config(
       | getattr(os, "O_CLOEXEC", 0)
       | getattr(os, "O_NOFOLLOW", 0)
   )
-  fd = os.open(tmp_path, flags, 0o600)
+  fd: int | None = os.open(tmp_path, flags, 0o600)
   try:
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    handle = os.fdopen(fd, "w", encoding="utf-8")
+    fd = None
+    with handle:
       handle.write(payload)
       handle.flush()
       os.fsync(handle.fileno())
@@ -344,6 +466,11 @@ def save_global_config(
       except OSError:
         pass
   except BaseException:
+    if fd is not None:
+      try:
+        os.close(fd)
+      except OSError:
+        pass
     try:
       os.unlink(tmp_path)
     except OSError:
@@ -409,6 +536,8 @@ def _apply_trusted_layer(
     cfg: ResolvedConfig,
     layer: Mapping[str, Any],
     env: Mapping[str, str],
+    *,
+    layer_label: str = "config",
 ) -> bool:
   """Applies a trusted global config layer. Returns True if enabled was set."""
   enabled_set = False
@@ -470,6 +599,7 @@ def _apply_trusted_layer(
 
   if isinstance(layer.get("spool_dir"), str) and layer["spool_dir"].strip():
     cfg.spool_dir = str(_expand_path(layer["spool_dir"].strip(), env))
+    cfg.spool_dir_source = layer_label
 
   if isinstance(layer.get("state_dir"), str) and layer["state_dir"].strip():
     cfg.state_dir = str(_expand_path(layer["state_dir"].strip(), env))
@@ -590,6 +720,27 @@ def _apply_workspace_layer(
   return enabled_opted_out
 
 
+def _workspace_candidate_present(candidate_path: Path, ws_root: Path) -> bool:
+  """Returns True when a workspace policy exists or cannot be probed safely."""
+  try:
+    rel = candidate_path.relative_to(ws_root)
+  except ValueError:
+    rel = None
+  if rel is not None and len(rel.parts) > 1:
+    cur = ws_root
+    for part in rel.parts[:-1]:
+      cur = cur / part
+      if os.path.islink(cur) and not os.path.exists(cur):
+        return True
+  try:
+    os.lstat(candidate_path)
+    return True
+  except (FileNotFoundError, NotADirectoryError):
+    return False
+  except OSError:
+    return True
+
+
 def resolve_config(
     workspace_paths: list[str] | None = None,
     cwd: str | None = None,
@@ -645,6 +796,9 @@ def resolve_config(
       spool_dir=str(base_data / "spool"),
       state_dir=str(base_data / "state"),
       source_chain=["defaults"],
+      spool_dir_source=(
+          "plugin_data" if (env_map.get("PLUGIN_DATA") or "").strip() else "tmpdir"
+      ),
   )
 
   # Load user-global config file.
@@ -670,7 +824,9 @@ def resolve_config(
 
   defaults_section = global_cfg.get("defaults")
   if isinstance(defaults_section, dict):
-    _apply_trusted_layer(cfg, defaults_section, env_map)
+    _apply_trusted_layer(
+        cfg, defaults_section, env_map, layer_label="global:defaults"
+    )
     cfg.source_chain.append(f"global:defaults:{gpath}")
 
   # Layer 4: Environment variables (except emergency kill switch applied at Layer 1).
@@ -746,6 +902,7 @@ def resolve_config(
 
   if (env_map.get("BQAA_SPOOL_DIR") or "").strip():
     cfg.spool_dir = str(_expand_path(env_map["BQAA_SPOOL_DIR"].strip(), env_map))
+    cfg.spool_dir_source = "env"
     env_applied = True
 
   if (env_map.get("BQAA_STATE_DIR") or "").strip():
@@ -786,7 +943,9 @@ def resolve_config(
     matched = _match_project_rule(projects_section, primary_workspace, env_map)
     if matched is not None:
       matched_prefix, proj_cfg = matched
-      if _apply_trusted_layer(cfg, proj_cfg, env_map):
+      if _apply_trusted_layer(
+          cfg, proj_cfg, env_map, layer_label="global:project"
+      ):
         enabled_overridden_by_project = True
       cfg.source_chain.append(f"global:project:{matched_prefix}")
 
@@ -800,8 +959,10 @@ def resolve_config(
     ws_root = _expand_path(primary_workspace, env_map)
     for rel_candidate in WORKSPACE_CONFIG_CANDIDATES:
       candidate_path = ws_root / rel_candidate
-      if os.path.lexists(candidate_path):
-        ws_cfg, ws_warn = _read_json_dict(candidate_path, reject_symlink=True)
+      if _workspace_candidate_present(candidate_path, ws_root):
+        ws_cfg, ws_warn = _read_json_dict(
+            candidate_path, reject_symlink=True, workspace_root=ws_root
+        )
         if ws_warn:
           cfg.warnings.append(ws_warn)
         if ws_cfg is not None:
@@ -812,6 +973,16 @@ def resolve_config(
               enabled_overridden_by_project=enabled_overridden_by_project,
           )
           cfg.source_chain.append(f"workspace:{rel_candidate}")
+        else:
+          # Fail closed when an existing workspace policy cannot be read safely
+          # so an opted-out or restricted workspace never reverts to full capture.
+          cfg.enabled = False
+          cfg.privacy_mode = "metadata_only"
+          cfg.warnings.append(
+              "Disabled telemetry for workspace: unreadable or refused workspace"
+              f" config {rel_candidate}"
+          )
+          cfg.source_chain.append(f"workspace:{rel_candidate}:disabled")
         break
 
   # Layer 1: Emergency kill switch unconditionally disables telemetry.

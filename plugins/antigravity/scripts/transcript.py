@@ -330,6 +330,7 @@ def steps_to_rows(
     transcript_emitted_user_hashes: list[str] | None = None,
     step_tool_meta: Mapping[str, Mapping[str, Any]] | None = None,
     pending_planner_tool_names: list[str] | None = None,
+    planner_call_indices: list[int] | None = None,
     hook_context: Mapping[str, Any] | None = None,
     writer_mode: str = "hook+transcript",
 ) -> list[dict[str, Any]]:
@@ -438,8 +439,34 @@ def steps_to_rows(
       return row
 
     if stype == "PLANNER_RESPONSE":
-      planner_tool_queue.clear()
       t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
+      planner_tool_queue.clear()
+      call_index_val: int | None = None
+      raw_step_call = step.get("call_index")
+      if (
+          isinstance(raw_step_call, int)
+          and not isinstance(raw_step_call, bool)
+          and raw_step_call >= 0
+      ):
+        call_index_val = raw_step_call
+      elif planner_call_indices is not None:
+        if planner_call_indices:
+          cand_call = planner_call_indices.pop(0)
+          if (
+              isinstance(cand_call, int)
+              and not isinstance(cand_call, bool)
+              and cand_call >= 0
+          ):
+            call_index_val = cand_call
+      elif isinstance(hook_context, Mapping):
+        raw_ctx_call = hook_context.get("invocationNum")
+        if (
+            isinstance(raw_ctx_call, int)
+            and not isinstance(raw_ctx_call, bool)
+            and raw_ctx_call >= 0
+        ):
+          call_index_val = raw_ctx_call
+
       err_str = str(step.get("error") or "")
       is_err = sstatus in ("ERROR", "INVALID") or bool(err_str)
       event_type = "LLM_ERROR" if is_err else "LLM_RESPONSE"
@@ -502,6 +529,8 @@ def steps_to_rows(
       }
       if has_int_idx:
         attrs["step_index"] = step_idx
+      if call_index_val is not None:
+        attrs["call_index"] = call_index_val
       model_name = str(step.get("model") or fallback_model or "")
       if model_name:
         attrs["model"] = model_name
