@@ -959,22 +959,40 @@ def _extract_call_telemetry(
 ) -> dict[str, Any]:
   """Extracts non-text operational telemetry fields permitted under metadata_only."""
   meta: dict[str, Any] = {}
-  raw_model = str(obj.get("model") or obj.get("modelName") or fallback_model or "").strip()
-  if raw_model:
-    meta["m"] = raw_model[:64]
+  for raw_m in (obj.get("model"), obj.get("modelName"), fallback_model):
+    if isinstance(raw_m, str) and raw_m.strip():
+      meta["m"] = raw_m.strip()[:64]
+      break
   usage = obj.get("usageMetadata")
   usage_map = usage if isinstance(usage, Mapping) else {}
-  token_sources = (
-      ("in", (obj.get("input_tokens"), obj.get("inputTokens"), usage_map.get("promptTokenCount"))),
+  for dst_key, candidates in (
       ("out", (obj.get("output_tokens"), obj.get("outputTokens"), usage_map.get("candidatesTokenCount"))),
       ("th", (obj.get("thought_tokens"), obj.get("thoughtTokens"), usage_map.get("thoughtsTokenCount"))),
       ("ca", (obj.get("cache_read_tokens"), obj.get("cachedTokens"), usage_map.get("cachedContentTokenCount"))),
-  )
-  for dst_key, candidates in token_sources:
+  ):
     for val in candidates:
       if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
         meta[dst_key] = val
         break
+  uncached_in: int | None = None
+  for val in (obj.get("input_tokens"), obj.get("inputTokens")):
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+      uncached_in = val
+      break
+  if uncached_in is None:
+    raw_prompt_toks = usage_map.get("promptTokenCount")
+    if (
+        isinstance(raw_prompt_toks, int)
+        and not isinstance(raw_prompt_toks, bool)
+        and raw_prompt_toks >= 0
+    ):
+      cached_in = meta.get("ca")
+      if isinstance(cached_in, int) and raw_prompt_toks >= cached_in:
+        uncached_in = raw_prompt_toks - cached_in
+      else:
+        uncached_in = raw_prompt_toks
+  if uncached_in is not None:
+    meta["in"] = uncached_in
   for tc_key in ("tool_calls", "toolCalls"):
     if tc_key in obj and isinstance(obj.get(tc_key), list):
       meta["tc"] = len(obj[tc_key])
@@ -1259,17 +1277,12 @@ def handle_hook(
         )
         if not owner_cfg.enabled:
           cfg = owner_cfg
-          auth_root = matched_anc
-          auth_root_hash = saved_root_hash
         elif not has_workspace_policy:
           cfg = owner_cfg
-          auth_root = matched_anc
-          auth_root_hash = saved_root_hash
-        else:
-          if owner_cfg.privacy_mode == "metadata_only":
-            cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
-          auth_root = cand_ws
-          auth_root_hash = state_mod.path_hash(cand_ws)
+        elif owner_cfg.privacy_mode == "metadata_only":
+          cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
+        auth_root = matched_anc
+        auth_root_hash = saved_root_hash
       else:
         auth_root = cand_ws
         auth_root_hash = state_mod.path_hash(cand_ws)
@@ -2997,8 +3010,12 @@ def handle_hook(
                 privacy_mode=cfg.privacy_mode,
                 sanitize_mod=state_mod.sanitize_mod,
             )
+            raw_payload_model = payload.get("modelName")
             cur_telemetry = _extract_call_telemetry(
-                payload, fallback_model=str(payload.get("modelName") or "")
+                payload,
+                fallback_model=raw_payload_model
+                if isinstance(raw_payload_model, str)
+                else "",
             )
             for comp in last_turn_completed_calls:
               comp_c = comp.get("c")

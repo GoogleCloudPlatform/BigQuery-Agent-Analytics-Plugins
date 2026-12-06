@@ -14811,6 +14811,228 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(len(t2_llms), 1)
     self.assertEqual(t2_llms[0]["invocation_id"], f"{conv_id}:inv-2")
 
+  def test_child_workspace_with_own_policy_preserves_ancestor_owner_root_across_multi_event_turn(
+      self,
+  ) -> None:
+    repo_root = self.root / "ancestor_root_ws"
+    sub_dir = repo_root / "packages" / "sub"
+    sub_dir.mkdir(parents=True)
+    root_pol = repo_root / ".bqaa.json"
+    sub_pol = sub_dir / ".bqaa.json"
+    root_pol.write_text(
+        json.dumps({"privacy_mode": "metadata_only"}), encoding="utf-8"
+    )
+    sub_pol.write_text(
+        json.dumps({"privacy_mode": "full", "tags": {"team": "sub"}}),
+        encoding="utf-8",
+    )
+    env = self._hook_env("child_policy_keeps_ancestor_root")
+    env.pop("BQAA_PRIVACY_MODE", None)
+    conv_id = "conv-child-policy-keeps-anc"
+
+    # Turn 1 establishes ancestor root with metadata_only.
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(repo_root)],
+            "invocationNum": 0,
+            "lastUserInput": "Turn 1",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(repo_root)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    # Turn 2 runs PreInvocation + PostInvocation + Stop all targeting sub_dir
+    # (which has its own .bqaa.json). ALL events MUST remain metadata_only and
+    # keep repo_root as workspace_root while child tags still apply.
+    t2_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(sub_dir)],
+            "invocationNum": 0,
+            "lastUserInput": "Turn 2 secret prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: t2_rows.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(sub_dir)],
+            "invocationNum": 0,
+            "modelOutput": "Turn 2 secret answer",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: t2_rows.extend(r),
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(sub_dir)],
+            "executionNum": 2,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Turn 2 secret final",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: t2_rows.extend(r),
+    )
+    t2_dump = json.dumps(t2_rows)
+    self.assertNotIn("Turn 2 secret", t2_dump)
+    self.assertTrue(
+        any(
+            json.loads(str(r["attributes"])).get("tags", {}).get("team") == "sub"
+            for r in t2_rows
+        )
+    )
+    st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_after["privacy_mode"], "metadata_only")
+    self.assertEqual(
+        st_after["workspace_root"], os.path.realpath(str(repo_root))
+    )
+
+    # Later root opt-out (enabled=false) MUST still disable sub_dir hooks.
+    root_pol.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+    t3_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(sub_dir)],
+            "executionNum": 3,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Must stay disabled",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: t3_rows.extend(r),
+    )
+    self.assertEqual(t3_rows, [])
+
+    # Child tightening from full root -> metadata_only still tightens state
+    # while keeping root as owner.
+    root_pol.write_text(json.dumps({"privacy_mode": "full"}), encoding="utf-8")
+    sub_pol.write_text(
+        json.dumps({"privacy_mode": "metadata_only", "tags": {"team": "sub"}}),
+        encoding="utf-8",
+    )
+    env_t = self._hook_env("child_tightens_full_root")
+    env_t.pop("BQAA_PRIVACY_MODE", None)
+    conv_t = "conv-child-tightens-root"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_t,
+            "workspacePaths": [str(repo_root)],
+            "invocationNum": 0,
+            "lastUserInput": "Root full",
+        },
+        env=env_t,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    tight_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_t,
+            "workspacePaths": [str(sub_dir)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Child metadata_only secret",
+        },
+        env=env_t,
+        enqueue_fn=lambda _c, r: tight_rows.extend(r),
+    )
+    self.assertNotIn("Child metadata_only secret", json.dumps(tight_rows))
+    st_t = json.loads(self._state_file(env_t).read_text(encoding="utf-8"))
+    self.assertEqual(st_t["privacy_mode"], "metadata_only")
+    self.assertEqual(st_t["workspace_root"], os.path.realpath(str(repo_root)))
+
+  def test_usage_metadata_prompt_token_count_normalizes_cached_tokens_for_consumed_replay(
+      self,
+  ) -> None:
+    # Non-string truthy model/modelName MUST be ignored by _extract_call_telemetry.
+    self.assertNotIn(
+        "m",
+        hook_entrypoint._extract_call_telemetry({"model": True, "modelName": 123}),
+    )
+
+    env = self._hook_env("usage_meta_cached_norm", BQAA_PRIVACY_MODE="metadata_only")
+    tfile = self.root / "usage_meta_cached_norm.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-usage-meta-cached-norm"
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **kw,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="T1")
+    tfile.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "T1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Done",
+                "model": "gemini-2.5-pro",
+                "input_tokens": 100,
+                "cache_read_tokens": 400,
+                "output_tokens": 12,
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire("PostInvocation", invocationNum=0, modelName="gemini-2.5-pro", modelOutput="Done")
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Replayed PostInvocation with total promptTokenCount=500 (100 uncached +
+    # 400 cached) MUST match the consumed call and MUST NOT allocate inv-2.
+    replay = fire(
+        "PostInvocation",
+        invocationNum=0,
+        modelName="gemini-2.5-pro",
+        modelOutput="Done",
+        usageMetadata={
+            "promptTokenCount": 500,
+            "cachedContentTokenCount": 400,
+            "candidatesTokenCount": 12,
+        },
+    )
+    self.assertEqual([r for r in replay if r["event_type"] == "LLM_RESPONSE"], [])
+    st = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st["invocation_id"], f"{conv_id}:inv-1")
+
 
 if __name__ == "__main__":
   unittest.main()
