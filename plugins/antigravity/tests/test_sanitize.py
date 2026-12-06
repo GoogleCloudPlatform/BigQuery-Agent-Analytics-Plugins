@@ -2576,6 +2576,47 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         "--api-key\x00=\x00--verbose",
     )
 
+    # NUL-delimited argv diagnostics with consecutive 1-char args MUST NOT
+    # lose NUL boundaries before following secrets (flag, ghp_, Bearer).
+    ghp_tok = "ghp_" + "0123456789abcdef" * 2 + "0123"
+    argv_nul_cases = (
+        ("argv_2_1char_flag", "cmd\x00a\x00b\x00--api-key\x00mysecret", "mysecret"),
+        ("argv_2_1char_ghp", f"cmd\x00a\x00b\x00{ghp_tok}", "0123456789abcdef"),
+        ("argv_2_1char_bearer", "foo\x001\x002\x00Bearer\x00my_secret_token_12345", "my_secret_token_12345"),
+        ("argv_4_1char_ghp", f"cmd\x00a\x00b\x00c\x00d\x00{ghp_tok}", "0123456789abcdef"),
+        ("argv_4_1char_flag", "cmd\x00a\x00b\x00c\x00d\x00--api-key\x00mysecret", "mysecret"),
+        ("argv_4_1char_bearer", "foo\x001\x002\x003\x004\x00Bearer\x00my_secret_token_12345", "my_secret_token_12345"),
+        ("argv_flag_then_4_1char", "--api-key\x00a\x00b\x00c\x00d\x00--verbose", "abcd"),
+        ("ascii_prefix_plus_utf16", "Access token command exited with status 1: " + _utf16le_interleave("X-Api-Key: hdr_sec_99"), "hdr_sec_99"),
+        ("utf16be_hdr", "\x00" + _utf16le_interleave("X-Api-Key: hdr_be_99")[:-1], "hdr_be_99"),
+    )
+    for label, raw_argv, secret_val in argv_nul_cases:
+      with self.subTest(argv_diag=label):
+        out_argv = sanitize.redact_diagnostic(raw_argv, max_chars=500)
+        self.assertNotIn(secret_val, out_argv)
+        self.assertNotIn("\x00", out_argv)
+        self.assertIn("[REDACTED", out_argv)
+
+    # Interior NUL or ANSI boundary inside a hyphenated sensitive CLI sub-flag
+    # before '=' MUST redact the secret in both redact_text and redact_diagnostic.
+    subflag_cases = (
+        ("nul_mid_and_eq", '--api-key\x00-foo\x00="secret_val"', True),
+        ("nul_mid_only", '--api-key\x00-foo="secret_val"', True),
+        ("ansi_mid_only", '--api-key\x1b[31m-foo="secret_val"', True),
+        ("nul_mid_eq_unq", "--api-key\x00-foo\x00=secret_val", True),
+        ("nul_mid_eq_nul_val", '--api-key\x00-foo\x00=\x00"secret_val"', False),
+    )
+    for label, raw_sub, check_redact_text in subflag_cases:
+      with self.subTest(subflag=label):
+        if check_redact_text:
+          out_rt = sanitize.redact_text(raw_sub)
+          self.assertNotIn("secret_val", out_rt)
+          self.assertIn("[REDACTED]", out_rt)
+        out_rd = sanitize.redact_diagnostic(raw_sub, max_chars=500)
+        self.assertNotIn("secret_val", out_rd)
+        self.assertNotIn("\x00", out_rd)
+        self.assertIn("[REDACTED]", out_rd)
+
     # End-to-end: failing access_token_command writing UTF-16LE stderr MUST be
     # redacted in both the raised TokenError and state.append_error_log().
     helper_cmd = [
