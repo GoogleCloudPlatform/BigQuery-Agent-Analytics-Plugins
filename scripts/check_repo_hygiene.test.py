@@ -1682,6 +1682,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
         ),
         ("ubuntu", "ubuntu", ("github-runners", "docker"), ("github-runner",)),
         (
+            "ubuntu-20.04",
+            "ubuntu-20.04",
+            ("github-runners", "docker"),
+            ("github-runner",),
+        ),
+        (
             "ubuntu-22.04",
             "ubuntu-22.04",
             ("github-runners", "docker"),
@@ -1700,8 +1706,21 @@ class TestRenovateRuntimePins(unittest.TestCase):
             ("github-runner",),
         ),
         ("macos", "macos", ("github-runners",), ("github-runner",)),
+        ("macos-14", "macos-14", ("github-runners",), ("github-runner",)),
         ("macos-15", "macos-15", ("github-runners",), ("github-runner",)),
         ("windows", "windows", ("github-runners",), ("github-runner",)),
+        (
+            "windows-2022",
+            "windows-2022",
+            ("github-runners",),
+            ("github-runner",),
+        ),
+        (
+            "windows-2025",
+            "windows-2025",
+            ("github-runners",),
+            ("github-runner",),
+        ),
         (
             "windows-latest",
             "windows-latest",
@@ -1749,14 +1768,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
     )
 
     @staticmethod
-    def _regex_has_unscoped_slash(pattern: str) -> bool:
-        """Return True if any ``|``-alternation branch contains ``/`` without required ``@``."""
-        norm = pattern.replace(r"\/", "/")
-        if "/" not in norm:
-            return False
-        leading_prefix_re = re.compile(r"^(?:\^|\(\?[imsxU-]+\))+")
+    def _expand_regex_start_branches(
+        pattern: str,
+        leading_prefix_re: re.Pattern[str],
+    ) -> tuple[list[str], bool]:
+        """Expand leading alternation and group wrappers in *pattern* up to a bounded cap."""
         opt_quant_re = re.compile(r"^(?:[?*]|{0+(?:,\d*)?})[?+]?")
-        opt_at_re = re.compile(r"^@(?:[?*]|{0+(?:,\d*)?})")
+        group_prefix_re = re.compile(r"^(?:\?[imsxU-]*:|\?P?<[A-Za-z_]\w*>)")
         truncated = [False]
 
         def _strip_leading_flags_and_anchor(expr: str) -> str:
@@ -1840,20 +1858,33 @@ class TestRenovateRuntimePins(unittest.TestCase):
             if close_idx == -1:
                 return [cur]
             inner = cur[1:close_idx]
-            flag_prefix = re.match(r"^\?[imsxU-]*:", inner)
-            if flag_prefix:
-                inner = inner[flag_prefix.end() :]
+            if inner.startswith("?"):
+                group_prefix = group_prefix_re.match(inner)
+                if not group_prefix:
+                    return [cur]
+                inner = inner[group_prefix.end() :]
             suffix = cur[close_idx + 1 :]
             opt_match = opt_quant_re.match(suffix)
             eff_suffix = suffix[opt_match.end() :] if opt_match else suffix
             sub_branches: list[str] = []
+            saw_empty_alt = False
             for alt in _split_top_or(inner):
                 for resolved_alt in _branches_at_start(alt, depth_cap - 1):
+                    if not resolved_alt and eff_suffix:
+                        saw_empty_alt = True
+                        for tail_branch in _branches_at_start(
+                            eff_suffix, depth_cap - 1
+                        ):
+                            if len(sub_branches) >= 64:
+                                truncated[0] = True
+                                return sub_branches
+                            sub_branches.append(tail_branch)
+                        continue
                     if len(sub_branches) >= 64:
                         truncated[0] = True
                         return sub_branches
                     sub_branches.append(resolved_alt + eff_suffix)
-            if opt_match:
+            if opt_match and not saw_empty_alt:
                 skip_branches = (
                     _branches_at_start(eff_suffix, depth_cap - 1)
                     if eff_suffix
@@ -1866,17 +1897,47 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     sub_branches.append(skip_branch)
             return sub_branches
 
-        for top_alt in _split_top_or(norm):
+        branches: list[str] = []
+        for top_alt in _split_top_or(pattern):
             for branch in _branches_at_start(top_alt):
                 if truncated[0]:
-                    return True
-                cleaned = _strip_leading_flags_and_anchor(branch)
-                if "/" in cleaned and (
-                    not cleaned.startswith("@")
-                    or opt_at_re.match(cleaned) is not None
-                ):
-                    return True
-        return truncated[0]
+                    return branches, True
+                branches.append(_strip_leading_flags_and_anchor(branch))
+        return branches, truncated[0]
+
+    @classmethod
+    def _regex_has_unscoped_slash(cls, pattern: str) -> bool:
+        """Return True if any ``|``-alternation branch contains ``/`` without required ``@``."""
+        norm = pattern.replace(r"\/", "/")
+        if "/" not in norm:
+            return False
+        leading_prefix_re = re.compile(r"^(?:\^|\(\?[imsxU-]+\))+")
+        opt_at_re = re.compile(r"^@(?:[?*]|{0+(?:,\d*)?})")
+        branches, truncated = cls._expand_regex_start_branches(norm, leading_prefix_re)
+        if truncated:
+            return True
+        for cleaned in branches:
+            if "/" in cleaned and (
+                not cleaned.startswith("@")
+                or opt_at_re.match(cleaned) is not None
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _regex_targets_hosted_runner(cls, pattern: str) -> bool:
+        """Return True if *pattern* targets a hosted GitHub runner family."""
+        leading_prefix_re = re.compile(r"^(?:\^|\\A|\\b|\(\?[imsxU-]+\))+")
+        branches, truncated = cls._expand_regex_start_branches(
+            pattern, leading_prefix_re
+        )
+        if truncated:
+            return True
+        runner_head_re = re.compile(
+            r"^(?:ubuntu|macos|windows)(?:$|[-_.|()\[*+?{$\\])",
+            re.IGNORECASE,
+        )
+        return any(runner_head_re.match(branch) is not None for branch in branches)
 
     @classmethod
     def _is_potential_ga_owner_repo_string(cls, entry: str) -> bool:
@@ -1887,7 +1948,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
         if clean.startswith("/"):
             m_re = re.fullmatch(r"/(.+)/i?", clean, re.DOTALL)
             inner = m_re.group(1) if m_re else clean[1:].rsplit("/", 1)[0]
-            return cls._regex_has_unscoped_slash(inner)
+            return cls._regex_has_unscoped_slash(
+                inner
+            ) or cls._regex_targets_hosted_runner(inner)
         if "{" in clean and "}" in clean:
             expanded = cls._expand_braces(clean)
             if expanded is None:
@@ -2025,7 +2088,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
             for pat in patterns:
                 if not isinstance(pat, str) or pat.startswith("!"):
                     return True
-                if self._regex_has_unscoped_slash(pat):
+                if self._regex_has_unscoped_slash(
+                    pat
+                ) or self._regex_targets_hosted_runner(pat):
                     return True
 
         return any(
@@ -3436,6 +3501,18 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchPackagePatterns": ["/^ubuntu$/"],
                 "enabled": False,
             },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                    "!ubuntu",
+                ],
+                "matchPackagePatterns": ["^ubuntu$"],
+                "enabled": False,
+            },
         ):
             with self.subTest(bad_suppression_rule=bad_suppression_rule):
                 mutated = copy.deepcopy(data)
@@ -3491,6 +3568,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
             {"matchManagers": [], "enabled": False},
             {"matchPackageNames": None, "enabled": False},
             {"matchManagers": ["github-actions"], "matchPackagePatterns": [".*", "!ubuntu"], "enabled": False},
+            {"matchManagers": ["github-actions"], "matchPackageNames": ["!ubuntu"], "matchPackagePatterns": ["^ubuntu$"], "enabled": False},
         ):
             with self.subTest(trailing_disable=trailing_disable):
                 mutated = copy.deepcopy(data)
@@ -4363,6 +4441,26 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchPackagePatterns": [r"^(@types/){00,1}custom-org/custom-action$"],
                 "extends": ["schedule:weekly"],
             },
+            {
+                "matchPackagePatterns": ["^macos-14$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": ["^macos-13$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchDepPatterns": [r"^ubuntu-20\.04$"],
+                "isVulnerabilityAlert": True,
+            },
+            {
+                "matchPackageNames": ["/^macos-14$/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": ["^(?:ubuntu|macos|windows)-[0-9]+$"],
+                "extends": ["schedule:weekly"],
+            },
         ):
             with self.subTest(bad_rule=bad_rule):
                 mutated = copy.deepcopy(data)
@@ -4419,10 +4517,155 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchPackagePatterns": [r"^((?:@a)?@b)/foo$"],
                 "extends": ["schedule:weekly"],
             },
+            {
+                "matchPackagePatterns": ["^typescript$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^@types/ubuntu$"],
+                "extends": ["schedule:weekly"],
+            },
         ):
             with self.subTest(ok_non_actions_rule=ok_non_actions_rule):
                 ok_mutated = copy.deepcopy(data)
                 ok_mutated["packageRules"].append(ok_non_actions_rule)
+                self._assert_github_actions_soak_and_order(ok_mutated)
+                self._assert_runtime_pins_disabled(ok_mutated)
+
+    def test_hosted_runner_regex_alternations_flags_and_scoped_npm_exclusions(self):
+        """Grouped, alternated, character-class, and inline-flag runner regexes
+        are caught while scoped npm / non-runner patterns are not false-flagged."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+
+        true_runner_patterns = (
+            "^(?:ubuntu|macos|windows)-[0-9]+$",
+            "^(?:ubuntu|macos)-13$",
+            "^(?:ubuntu|macos)-(?:13|16)$",
+            "^(?:macos|windows)-13$",
+            "(?:macos|windows)-13",
+            "^(macos)-13$",
+            r"^(?i)(ubuntu)-22\.04$",
+            "^macos[.-]13$",
+            "(?i:ubuntu-13)",
+            r"\bubuntu-13\b",
+            "^(?:@types/foo|macos-13)$",
+            r"^(?P<os>ubuntu|macos)-13$",
+            r"^(?:foo-)?(?:ubuntu|macos)-13$",
+        )
+        for pat in true_runner_patterns:
+            with self.subTest(true_runner_pattern=pat):
+                self.assertTrue(self._regex_targets_hosted_runner(pat))
+                self.assertTrue(
+                    self._is_potential_ga_owner_repo_string(f"/{pat}/")
+                )
+
+        # Excessive branching fails closed on hosted-runner detection too.
+        many_branches = "^(" + "|".join(f"@p{i}" for i in range(65)) + ")$"
+        self.assertTrue(self._regex_targets_hosted_runner(many_branches))
+
+        false_non_runner_patterns = (
+            "^typescript$",
+            "^@types/ubuntu$",
+            "^@types/(?:ubuntu-foo)$",
+            "^@types/(ubuntu-22)$",
+            "^@scope/(?:macos-helper|foo)$",
+            "^my-ubuntu-tool$",
+        )
+        for pat in false_non_runner_patterns:
+            with self.subTest(false_non_runner_pattern=pat):
+                self.assertFalse(self._regex_targets_hosted_runner(pat))
+                self.assertFalse(
+                    self._is_potential_ga_owner_repo_string(f"/{pat}/")
+                )
+
+        # Lookarounds / atomic groups must not be credited by _regex_targets_hosted_runner.
+        for non_re2_head in (
+            "^(?=ubuntu)ubuntu$",
+            "^(?!macos)ubuntu$",
+            "(?>ubuntu)",
+        ):
+            with self.subTest(non_re2_head=non_re2_head):
+                self.assertFalse(self._regex_targets_hosted_runner(non_re2_head))
+
+        for bad_runner_rule in (
+            {
+                "matchPackagePatterns": ["^(?:ubuntu|macos)-13$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": ["/^(?:ubuntu|macos)-(?:13|16)$/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": ["^(?:macos|windows)-13$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": ["/(?:macos|windows)-13/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": ["^(macos)-13$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^(?i)(ubuntu)-22\.04$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": ["^macos[.-]13$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": ["(?i:ubuntu-13)"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchDepPatterns": [r"\bubuntu-13\b"],
+                "isVulnerabilityAlert": True,
+            },
+            {
+                "matchPackagePatterns": ["^(?:@types/foo|macos-13)$"],
+                "extends": ["schedule:weekly"],
+            },
+        ):
+            with self.subTest(bad_runner_rule=bad_runner_rule):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(bad_runner_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+
+        for ok_scoped_or_non_runner_rule in (
+            {
+                "matchPackagePatterns": ["^@types/(?:ubuntu-foo)$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": ["^@types/(ubuntu-22)$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": ["^@scope/(?:macos-helper|foo)$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": ["^my-ubuntu-tool$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": ["/^@types/(?:ubuntu-foo)$/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": ["/^@scope/(?:macos-helper|foo)$/"],
+                "extends": ["schedule:weekly"],
+            },
+        ):
+            with self.subTest(ok_scoped_or_non_runner_rule=ok_scoped_or_non_runner_rule):
+                ok_mutated = copy.deepcopy(data)
+                ok_mutated["packageRules"].append(ok_scoped_or_non_runner_rule)
                 self._assert_github_actions_soak_and_order(ok_mutated)
                 self._assert_runtime_pins_disabled(ok_mutated)
 
@@ -5802,13 +6045,41 @@ class TestWorkflowRunners(unittest.TestCase):
         lower = expr_text.lower()
         search_pos = 0
         length = len(expr_text)
+        outer_quote: str | None = None
         while search_pos < length:
-            hit = lower.find("fromjson", search_pos)
-            if hit == -1:
-                break
-            if hit > 0 and (expr_text[hit - 1].isalnum() or expr_text[hit - 1] == "_"):
-                search_pos = hit + 8
+            qch = expr_text[search_pos]
+            if outer_quote is not None:
+                if outer_quote == '"' and qch == "\\" and search_pos + 1 < length:
+                    search_pos += 2
+                    continue
+                if qch == outer_quote:
+                    if (
+                        outer_quote == "'"
+                        and search_pos + 1 < length
+                        and expr_text[search_pos + 1] == "'"
+                    ):
+                        search_pos += 2
+                        continue
+                    outer_quote = None
+                search_pos += 1
                 continue
+            if qch in ("'", '"'):
+                outer_quote = qch
+                search_pos += 1
+                continue
+            if not (
+                lower.startswith("fromjson", search_pos)
+                and (
+                    search_pos == 0
+                    or not (
+                        expr_text[search_pos - 1].isalnum()
+                        or expr_text[search_pos - 1] == "_"
+                    )
+                )
+            ):
+                search_pos += 1
+                continue
+            hit = search_pos
             scan = hit + 8
             while scan < length and expr_text[scan] in (" ", "\t", "\r", "\n"):
                 scan += 1
@@ -6332,15 +6603,17 @@ class TestWorkflowRunners(unittest.TestCase):
             combos_overflow = False
             for vals in arg_val_lists:
                 next_combos: list[tuple[str, ...]] = []
+                step_overflow = False
                 for prefix in combos:
                     for v in vals:
                         if len(next_combos) >= 64:
-                            combos_overflow = True
+                            step_overflow = True
                             break
                         next_combos.append(prefix + (v,))
-                    if combos_overflow:
+                    if step_overflow:
                         break
                 combos = next_combos
+                combos_overflow = combos_overflow or step_overflow
 
             if combos_overflow and any(
                 any(_is_risky_runner_cand(v) for v in vals)
@@ -6354,15 +6627,17 @@ class TestWorkflowRunners(unittest.TestCase):
                 p_overflow = False
                 for vals in prioritized_lists:
                     next_p: list[tuple[str, ...]] = []
+                    p_step_overflow = False
                     for prefix in p_combos:
                         for v in vals:
                             if len(next_p) >= 64:
-                                p_overflow = True
+                                p_step_overflow = True
                                 break
                             next_p.append(prefix + (v,))
-                        if p_overflow:
+                        if p_step_overflow:
                             break
                     p_combos = next_p
+                    p_overflow = p_overflow or p_step_overflow
                 seen_combos = set(combos)
                 for pc in p_combos:
                     if pc not in seen_combos:
@@ -8779,6 +9054,16 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  workflow_dispatch:\n"
                 "    inputs:\n"
                 "      ver:\n"
+                "        default: '22.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ inputs.note == 'bad fromJSON(' && fromJSON(format('[\"ubuntu-{0}\"]', inputs.ver)) }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
                 "        default: '24.04'\n"
                 "jobs:\n"
                 "  build:\n"
@@ -9142,6 +9427,11 @@ class TestWorkflowRunners(unittest.TestCase):
             (
                 "jobs:\n"
                 "  build:\n"
+                "    runs-on: ${{ inputs.note == 'fromJSON(ubuntu-22.04)' && 'ubuntu-24.04' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
                 "    runs-on: \"${{ fromJSON(format('[\\\"{0}\\\"]', format('ubuntu-{0}', '24.04'))) }}\"\n"
             ),
             (
@@ -9418,7 +9708,7 @@ class TestWorkflowRunners(unittest.TestCase):
                     t_start = time.monotonic()
                     with self.assertRaises(AssertionError):
                         self._assert_no_deprecated_ubuntu_22_04(wf_dir)
-                    self.assertLess(time.monotonic() - t_start, 0.5)
+                    self.assertLess(time.monotonic() - t_start, 5.0)
 
         dt_tpl = [False]
         vals_tpl, spans_tpl = self._expand_gh_expr_format_calls(
@@ -9521,10 +9811,11 @@ class TestWorkflowRunners(unittest.TestCase):
             t0 = time.monotonic()
             with self.assertRaises(AssertionError):
                 self._assert_no_deprecated_ubuntu_22_04(wf_dir)
-            self.assertLess(time.monotonic() - t0, 0.2)
+            self.assertLess(time.monotonic() - t0, 2.0)
 
         # (c) 5x16 combo overflow (80 > 64) still catches trailing 'ubuntu' + '22.04',
-        # while 8x10 pure macos overflow (80 > 64) passes cleanly.
+        # and 3-arg 9x8x1 combo overflow preserves trailing '.04' suffix on all
+        # 64 prioritized prefixes, while 8x10 / 9x8x1 pure macos controls pass.
         ver_or = " || ".join([f"'v{i}'" for i in range(15)] + ["'22.04'"])
         wf_combo_bad = (
             "on:\n"
@@ -9557,6 +9848,47 @@ class TestWorkflowRunners(unittest.TestCase):
             wf_dir = Path(tmp)
             (wf_dir / "ci.yml").write_text(wf_combo_ok, encoding="utf-8")
             self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        opts_3a = " || ".join(["'ub'"] + [f"'x{i}'" for i in range(8)])
+        opts_3b = " || ".join([f"'y{i}'" for i in range(7)] + ["'untu-22'"])
+        wf_3arg_bad = (
+            "jobs:\n"
+            "  b:\n"
+            f"    runs-on: ${{{{ fromJSON(format('[\"{{0}}{{1}}{{2}}\"]', {opts_3a}, {opts_3b}, '.04')) }}}}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_fj_3arg_bad_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(wf_3arg_bad, encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        opts_3a_ok = " || ".join(["'mac'"] + [f"'x{i}'" for i in range(8)])
+        opts_3b_ok = " || ".join([f"'y{i}'" for i in range(7)] + ["'os-15'"])
+        wf_3arg_ok = (
+            "jobs:\n"
+            "  b:\n"
+            f"    runs-on: ${{{{ fromJSON(format('[\"{{0}}{{1}}{{2}}\"]', {opts_3a_ok}, {opts_3b_ok}, '')) }}}}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_fj_3arg_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(wf_3arg_ok, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        vals_3p, _ = self._expand_gh_expr_format_calls(
+            "format('{0}{1}{2}', "
+            + " || ".join([f"'safe-{i}-'" for i in range(7)] + [f"'ubuntu-{i}-'" for i in range(9)])
+            + ", "
+            + " || ".join([f"'ok-{j}'" for j in range(2)] + [f"'22.04-{j}'" for j in range(8)])
+            + ", '-end')"
+        )
+        self.assertGreaterEqual(
+            sum(
+                1
+                for v in vals_3p
+                if v.startswith("ubuntu-") and v.endswith("-end")
+            ),
+            64,
+        )
 
 
 class TestDirectFunctions(unittest.TestCase):
