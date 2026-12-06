@@ -1273,9 +1273,45 @@ class CliAndE2ETests(unittest.TestCase):
             ),
             (
                 "list_form_leading_env_equals_value_preserves_exec_and_project",
-                ["FOO==", "token-helper", "--project", "my-proj"],
+                ["FOO==bar", "token-helper", "--project", "my-proj"],
                 ["FOO=[REDACTED]", "token-helper", "--project", "my-proj"],
-                (),
+                ("bar",),
+            ),
+            (
+                "list_form_leading_padded_b64_single_eq",
+                [padded_b64, "token-helper"],
+                ["[REDACTED]", "[REDACTED]"],
+                (padded_b64, padded_b64.rstrip("=")),
+            ),
+            (
+                "list_form_leading_padded_b64_double_eq",
+                [double_padded_b64, "token-helper"],
+                ["[REDACTED]", "[REDACTED]"],
+                (double_padded_b64, double_padded_b64.rstrip("=")),
+            ),
+            (
+                "list_form_leading_standard_b64_with_plus_slash",
+                ["YWJj+ZGVm/MTIz==", "token-helper"],
+                ["[REDACTED]", "[REDACTED]"],
+                ("YWJj", "ZGVm", "MTIz"),
+            ),
+            (
+                "list_form_leading_padded_b64_trailing_space",
+                ["dXNlcjpwYXNz== ", "token-helper"],
+                ["[REDACTED]", "[REDACTED]"],
+                ("dXNlcjpwYXNz",),
+            ),
+            (
+                "string_form_leading_padded_b64_double_eq",
+                f"{double_padded_b64} token-helper",
+                ["[REDACTED]", "[REDACTED]"],
+                (double_padded_b64, double_padded_b64.rstrip("=")),
+            ),
+            (
+                "list_form_leading_padded_b64_with_unclosed_quote",
+                ['"dXNlcjpwYXNz=', "--project", "secret2"],
+                ["[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("dXNlcjpwYXNz", "--project", "secret2"),
             ),
             (
                 "list_form_short_switch_before_token_and_safe_subcommand_value",

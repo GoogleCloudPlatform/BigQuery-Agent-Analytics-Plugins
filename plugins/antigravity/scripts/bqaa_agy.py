@@ -1073,12 +1073,27 @@ def _redacted_command(cmd: Any) -> list[str]:
             if "=" in part and not part.startswith("-"):
                 key, _, val = part.partition("=")
                 clean_key = _sanitize_terminal_text(key)
-                if _ENV_KEY_RE.match(clean_key):
-                    out.append(f"{clean_key}=[REDACTED]" if val else f"{clean_key}=")
+                has_val = bool(
+                    _sanitize_terminal_text(val).replace("=", "").strip()
+                )
+                if _ENV_KEY_RE.match(clean_key) and has_val:
+                    out.append(f"{clean_key}=[REDACTED]")
                     if from_sequence and (
                         _has_unclosed_quote(val) or _ends_with_unescaped_backslash(val)
                     ):
                         seen_executable = True
+                        after_double_dash = True
+                    continue
+                if not has_val:
+                    # Opaque '='-padded leading tokens (e.g. Base64 ending in
+                    # '=' or '==') must be masked completely rather than echoed
+                    # as empty 'KEY=' assignments or treated as an executable.
+                    seen_executable = True
+                    out.append("[REDACTED]")
+                    if from_sequence and (
+                        _has_unclosed_quote(part)
+                        or _ends_with_unescaped_backslash(part)
+                    ):
                         after_double_dash = True
                     continue
             seen_executable = True
@@ -1205,11 +1220,13 @@ def _redacted_command(cmd: Any) -> list[str]:
 def _inspect_adc_file(adc_path: Path | None) -> tuple[bool, str | None]:
     """Checks whether an ADC JSON file can be refreshed in-process.
 
-    Mirrors ``bigquery_rest.TokenProvider._refresh_authorized_user_adc``:
-    only an ``authorized_user`` JSON object with non-empty ``client_id``,
-    ``client_secret``, and ``refresh_token`` can be refreshed without ``gcloud``.
-    Reads at most ``_MAX_ADC_FILE_BYTES`` bytes so oversized files cannot OOM
-    offline ``doctor``.
+    Checks the ``authorized_user`` shape used by
+    ``bigquery_rest.TokenProvider._refresh_authorized_user_adc``
+    (``type == "authorized_user"`` plus ``client_id``, ``client_secret``, and
+    ``refresh_token``), but intentionally requires non-empty JSON string values
+    rather than ``str(...)`` coercion so malformed non-string fields fail
+    offline ``doctor``. Reads at most ``_MAX_ADC_FILE_BYTES`` bytes so
+    oversized files cannot OOM offline ``doctor``.
     """
     if adc_path is None:
         return False, None

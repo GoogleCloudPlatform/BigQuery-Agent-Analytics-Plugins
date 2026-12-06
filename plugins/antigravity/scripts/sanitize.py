@@ -343,9 +343,12 @@ _ANSI_OR_INLINE_CTRL_RE = re.compile(
     r"(?:\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])"
     r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f])+"
 )
-# ASCII line breaks/tabs plus all printable Unicode whitespace (e.g. U+00A0
-# NBSP, U+2000-U+200A, U+2028/2029, U+3000) normalized before diagnostic matching.
-_DIAGNOSTIC_WS_RE = re.compile(r"[\r\n\t]|[^\S\x00-\x1f\x7f-\x9f ]")
+# Horizontal tabs plus printable Unicode horizontal whitespace (e.g. U+00A0
+# NBSP, U+2000-U+200A, U+202F, U+3000) normalized before diagnostic matching
+# while preserving line breaks (\r, \n, U+2028, U+2029) so line-bounded
+# redactors never swallow following diagnostic lines.
+_DIAGNOSTIC_HWS_RE = re.compile(r"\t|[^\S\x00-\x1f\x7f-\x9f \u2028\u2029]")
+_DIAGNOSTIC_NL_RE = re.compile(r"[\r\n\u2028\u2029]")
 
 _METADATA_ONLY_DROP_KEYS: frozenset[str] = frozenset({
     "prompt",
@@ -1599,24 +1602,62 @@ def _leading_backslashes(text: str, pos: int) -> int:
   return pos - k
 
 
+def _is_mapping_outer_closer(
+    text: str, q: int, stop: int, outer_quote: str
+) -> bool:
+  """True when an unescaped ``outer_quote`` at ``q`` closes an enclosing string."""
+  if outer_quote == "'" and _shell_apostrophe_len(text, q, stop):
+    return False
+  after = q + 1
+  if after >= stop:
+    return True
+  if text[after] == outer_quote:
+    return False
+  return text[after] in _CLOSER_BOUNDARY_CHARS or text[after] == ";"
+
+
 def _scan_mapping_quoted_value(
     text: str,
     open_pos: int,
     stop: int,
     quote_char: str,
     escaped_bs: int,
+    outer_quote: str = "",
 ) -> tuple[int, int, int, bool]:
   """Scans a quoted mapping value monotonically to its matching close quote.
 
   Returns ``(val_start, val_end, next_pos, closed)``. Never backtracks and
   respects backslash parity via ``_matches_bs_quote_count`` so escaped inner
-  quotes (``\\"`` / ``\\'``) stay inside the value and unclosed values terminate
-  at ``stop`` in strictly O(value_len) time.
+  quotes (``\\"`` / ``\\'``) stay inside the value. When a clipped preview sits
+  inside an enclosing string (``outer_quote`` or unescaped ``quote_char`` around
+  an escaped ``\\"`` / ``\\'`` value), terminates before the outer string's
+  closing quote (with ``closed=False``) so sibling JSON/repr fields survive.
+  Runs in strictly O(next_pos - val_start) time.
   """
   val_start = open_pos + escaped_bs + 1
+  effective_outer = outer_quote or (quote_char if escaped_bs == 1 else "")
+  same_outer = effective_outer == quote_char and escaped_bs == 1
+  diff_outer = bool(effective_outer) and effective_outer != quote_char
   i = val_start
+  next_inner_q = -2
   while i < stop:
-    q = text.find(quote_char, i, stop)
+    if next_inner_q == -2 or (next_inner_q != -1 and next_inner_q < i):
+      next_inner_q = text.find(quote_char, i, stop)
+    q = next_inner_q
+    if diff_outer:
+      outer_limit = q if q != -1 else stop
+      oq = text.find(effective_outer, i, outer_limit)
+      if oq != -1:
+        bs_start = oq
+        while bs_start > val_start and text[bs_start - 1] == "\\":
+          bs_start -= 1
+        bs_cnt = oq - bs_start
+        if (bs_cnt & 1) == 0 and _is_mapping_outer_closer(
+            text, oq, stop, effective_outer
+        ):
+          return val_start, oq, oq + 1, False
+        i = oq + 1
+        continue
     if q == -1:
       return val_start, stop, stop, False
     bs_start = q
@@ -1625,6 +1666,8 @@ def _scan_mapping_quoted_value(
     bs_cnt = q - bs_start
     if _matches_bs_quote_count(bs_cnt, escaped_bs):
       return val_start, q - escaped_bs, q + 1, True
+    if same_outer and _matches_bs_quote_count(bs_cnt, 0):
+      return val_start, q, q + 1, False
     i = q + 1
   return val_start, stop, stop, False
 
@@ -1800,13 +1843,20 @@ def _collect_mapping_header_spans(
     text: str,
     earlier_intervals: list[tuple[int, int]] | None = None,
     nul_bounds: tuple[int, ...] = (),
+    boundaries: frozenset[int] = frozenset(),
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects O(n) redaction spans for quoted-key header mapping entries."""
   if ":" not in text or ('"' not in text and "'" not in text):
     return []
   spans: list[tuple[int, int, str, int, int]] = []
   intervals = earlier_intervals or []
+  n_intervals = len(intervals)
   earlier_cursor = [0]
+  n_nul = len(nul_bounds)
+  nul_idx = 0
+  quote_pos = 0
+  quote_stack: list[str] = []
+  q_int_idx = 0
   n = len(text)
   pos = 0
   cached_line_stop = -1
@@ -1838,6 +1888,38 @@ def _collect_mapping_header_spans(
     if (bs_before & 1) != escaped_bs:
       pos = q_pos + 1
       continue
+
+    match_start = m.start()
+    if match_start > cached_line_stop and not intervals:
+      prev_bound = max(quote_pos, max(0, cached_line_stop))
+      prev_nl = text.rfind("\n", prev_bound, match_start)
+      prev_cr = text.rfind("\r", prev_bound, match_start)
+      brk = max(prev_nl, prev_cr)
+      if brk != -1:
+        quote_pos = brk + 1
+        quote_stack.clear()
+    while quote_pos < match_start:
+      while q_int_idx < n_intervals and intervals[q_int_idx][1] <= quote_pos:
+        q_int_idx += 1
+      if q_int_idx < n_intervals and intervals[q_int_idx][0] < match_start:
+        iv_s, iv_e = intervals[q_int_idx]
+        if quote_pos < iv_s:
+          quote_pos, _ = _advance_quote_state(
+              text, quote_pos, iv_s, quote_stack, boundaries
+          )
+        quote_pos = min(match_start, iv_e)
+        continue
+      quote_pos, _ = _advance_quote_state(
+          text, quote_pos, match_start, quote_stack, boundaries
+      )
+    outer_quote = ""
+    if quote_stack:
+      top = quote_stack[-1]
+      if top in ('"', "'", "`"):
+        if escaped_bs == 1 or top != key_quote:
+          outer_quote = top
+      elif top.endswith('\\"') and escaped_bs == 1:
+        outer_quote = '"'
 
     val_open = m.end()
     # Allow horizontal whitespace (raw or escaped \t / \\t) plus at most a
@@ -1891,12 +1973,20 @@ def _collect_mapping_header_spans(
     if val_open >= cached_line_stop:
       cached_line_stop = _line_stop(text, val_open)
     hdr_stop = cached_line_stop
-    if nul_bounds:
-      nb_idx = bisect_left(nul_bounds, m.end())
-      if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < hdr_stop:
-        hdr_stop = nul_bounds[nb_idx]
+    if n_nul:
+      while nul_idx < n_nul and nul_bounds[nul_idx] < m.end():
+        nul_idx += 1
+      if nul_idx < n_nul and nul_bounds[nul_idx] < hdr_stop:
+        hdr_stop = nul_bounds[nul_idx]
     if val_open >= hdr_stop:
       pos = max(m.end(), val_open)
+      continue
+    if (
+        outer_quote
+        and text[val_open] == outer_quote
+        and _is_mapping_outer_closer(text, val_open, hdr_stop, outer_quote)
+    ):
+      pos = max(val_open + 1, m.end())
       continue
 
     opener = _match_mapping_val_opener(
@@ -1905,7 +1995,7 @@ def _collect_mapping_header_spans(
     if opener is not None:
       quote_char, val_bs, quote_open = opener
       val_start, val_end, next_pos, _ = _scan_mapping_quoted_value(
-          text, quote_open, hdr_stop, quote_char, val_bs
+          text, quote_open, hdr_stop, quote_char, val_bs, outer_quote
       )
       _emit_mapping_header_value_spans(
           text, header, val_start, val_end, intervals, earlier_cursor, spans
@@ -1916,11 +2006,9 @@ def _collect_mapping_header_spans(
     # Support JSON / Python list-valued headers, e.g. {"Set-Cookie": ["a=1", "b=2"]}.
     if text[val_open] == "[":
       cur = val_open + 1
-      list_limit = n
-      if nul_bounds:
-        nb_idx = bisect_left(nul_bounds, val_open)
-        if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < list_limit:
-          list_limit = nul_bounds[nb_idx]
+      # Because val_open < hdr_stop <= nul_bounds[nul_idx], the monotonic cursor
+      # nul_idx already points to the first NUL boundary strictly after val_open.
+      list_limit = nul_bounds[nul_idx] if nul_idx < n_nul else n
       while cur < list_limit:
         cur = _skip_mapping_ws(text, cur, list_limit)
         if cur >= list_limit:
@@ -1931,13 +2019,20 @@ def _collect_mapping_header_spans(
         if cur >= cached_line_stop:
           cached_line_stop = _line_stop(text, cur)
         elem_stop = min(cached_line_stop, list_limit)
+        if (
+            outer_quote
+            and text[cur] == outer_quote
+            and _is_mapping_outer_closer(text, cur, elem_stop, outer_quote)
+        ):
+          cur += 1
+          break
         elem_opener = _match_mapping_val_opener(
             text, cur, elem_stop, escaped_bs, key_quote
         )
         if elem_opener is not None:
           quote_char, val_bs, quote_open = elem_opener
           val_start, val_end, next_pos, closed = _scan_mapping_quoted_value(
-              text, quote_open, elem_stop, quote_char, val_bs
+              text, quote_open, elem_stop, quote_char, val_bs, outer_quote
           )
           _emit_mapping_header_value_spans(
               text, header, val_start, val_end, intervals, earlier_cursor, spans
@@ -2425,6 +2520,7 @@ def _collect_redaction_spans(
     priority_offset: int = 0,
     boundaries: frozenset[int] = frozenset(),
     nul_bounds: tuple[int, ...] = (),
+    include_headers: bool = True,
 ) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
   """Collects all O(n) redaction spans on ``text`` for single-pass splicing."""
   nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
@@ -2752,15 +2848,18 @@ def _collect_redaction_spans(
       else:
         cli_pos = dd if dd != -1 else f_end
 
-  earlier_intervals = _merge_intervals(spans)
-  spans.extend(
-      _collect_sensitive_header_spans(
-          text, earlier_intervals, all_bounds, nul_bounds
-      )
-  )
-  spans.extend(
-      _collect_mapping_header_spans(text, earlier_intervals, nul_bounds)
-  )
+  if include_headers:
+    earlier_intervals = _merge_intervals(spans)
+    spans.extend(
+        _collect_sensitive_header_spans(
+            text, earlier_intervals, all_bounds, nul_bounds
+        )
+    )
+    spans.extend(
+        _collect_mapping_header_spans(
+            text, earlier_intervals, nul_bounds, all_bounds
+        )
+    )
 
   if "=" in text:
     prior_intervals = _merge_intervals(spans)
@@ -2876,21 +2975,30 @@ def _collect_redaction_spans(
   return spans, truncated, dropped
 
 
-def _redact_text_core(text: str, st: SanitizeStats) -> str:
+def _redact_text_core(
+    text: str, st: SanitizeStats, *, include_headers: bool = True
+) -> str:
   """Single-pass linear-time redaction on text free of ANSI/inline controls."""
-  spans, trunc, dropped = _collect_redaction_spans(text)
+  spans, trunc, dropped = _collect_redaction_spans(
+      text, include_headers=include_headers
+  )
   return _apply_merged_spans(text, spans, st, trunc, dropped)
 
 
-def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
-  """Single-pass linear-time redaction of known credentials in free text."""
+def _redact_text_impl(
+    text: str,
+    stats: SanitizeStats | None = None,
+    *,
+    include_headers: bool = True,
+) -> str:
+  """Single-pass linear-time redaction with optional header/mapping passes."""
   if not text:
     return text
   st = stats if stats is not None else SanitizeStats()
 
   # Fast path: zero overhead when no ANSI escape or inline control char exists.
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
-    return _redact_text_core(text, st)
+    return _redact_text_core(text, st, include_headers=include_headers)
 
   # Dual-view O(n) path: collect spans on both the collapsed view (with
   # stripped ANSI/control boundary awareness for mid-token + prefix-adjacent
@@ -2906,9 +3014,13 @@ def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
       priority_offset=0,
       boundaries=boundaries,
       nul_bounds=c_nul_bounds,
+      include_headers=include_headers,
   )
   s_spans, s_trunc, s_drop = _collect_redaction_spans(
-      spaced, priority_offset=10, nul_bounds=s_nul_bounds
+      spaced,
+      priority_offset=10,
+      nul_bounds=s_nul_bounds,
+      include_headers=include_headers,
   )
   if c_trunc or s_trunc:
     st.truncated = True
@@ -2944,6 +3056,11 @@ def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
   if all_spans:
     return _apply_merged_spans(text, all_spans, st)
   return text
+
+
+def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
+  """Single-pass linear-time redaction of known credentials in free text."""
+  return _redact_text_impl(text, stats, include_headers=True)
 
 
 def sanitize_string(
@@ -2993,14 +3110,23 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
   if max_chars > 0 and len(raw) > scan_limit:
     window = raw[:scan_limit]
     pre_cut = True
-  # Normalize line breaks, tabs, and printable Unicode whitespace (e.g. U+00A0
-  # NBSP, U+2000-U+200A, U+2028/2029, U+3000) to ASCII spaces BEFORE redact_text
-  # so wrapped or NBSP-separated credentials (e.g. "Bearer\n<token>",
-  # "--api-key\u00a0<val>") are caught while keeping ANSI/inline control
-  # characters intact for redact_text's dual-view O(n) redactor, then strip any
-  # remaining ANSI escape sequences and control characters.
-  cleaned = _DIAGNOSTIC_WS_RE.sub(" ", window)
+  # Pass 1: Normalize horizontal tabs and printable Unicode spaces while
+  # keeping line boundaries (\r, \n, U+2028/2029 -> \n) intact so line-bounded
+  # redactors (HTTP headers and clipped mapping previews) never swallow a
+  # following diagnostic line. Keep ANSI/inline control characters intact for
+  # redact_text's dual-view O(n) redactor.
+  had_line_break = bool(_DIAGNOSTIC_NL_RE.search(window))
+  cleaned = _DIAGNOSTIC_HWS_RE.sub(" ", window)
+  if "\u2028" in cleaned or "\u2029" in cleaned:
+    cleaned = cleaned.replace("\u2028", "\n").replace("\u2029", "\n")
   cleaned = redact_text(cleaned)
+  # Pass 2: Collapse line breaks to spaces (keeping ANSI/inline controls intact
+  # for dual-view token matching) and re-scan without line-swallowing header
+  # redactors so credentials wrapped across a line break (e.g. "Bearer\n<tok>",
+  # "--api-key\n<val>", "Authorization: Bearer\n<tok>") are still caught.
+  if had_line_break:
+    cleaned = _LINE_BREAK_RE.sub(" ", cleaned)
+    cleaned = _redact_text_impl(cleaned, include_headers=False)
   if "\x1b" in cleaned:
     cleaned = _ANSI_ESCAPE_RE.sub(" ", cleaned)
   cleaned = _CONTROL_CHARS_RE.sub("", cleaned)

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 import shlex
@@ -2601,9 +2602,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         scanned_chars = [0]
         calls = [0]
 
-        def _counting_scan(text, open_pos, stop, quote_char, escaped_bs):
+        def _counting_scan(text, open_pos, stop, quote_char, escaped_bs, outer_quote=""):
           calls[0] += 1
-          res = orig_scan(text, open_pos, stop, quote_char, escaped_bs)
+          res = orig_scan(text, open_pos, stop, quote_char, escaped_bs, outer_quote)
           scanned_chars[0] += max(0, res[2] - open_pos)
           return res
 
@@ -2736,6 +2737,241 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             max(1, ls_chars_by_mult[500]) * 5.5,
             f"{list_kind}: _line_stop work scaled super-linearly: {ls_chars_by_mult}",
         )
+
+  def test_clipped_preview_header_redaction_preserves_enclosing_record_and_diagnostic_lines(
+      self,
+  ) -> None:
+    inner_dq = '{"X-Api-Key": "sample-xxxx-secret-9999999999"}'
+    clipped_dq = inner_dq[:32]
+    inner_sq = "{'X-Api-Key': 'sample-xxxx-secret-9999999999'}"
+    clipped_sq = inner_sq[:32]
+    inner_sq_with_dq = "{'X-Api-Key': 'sample-xxxx\"secret-9999'}"
+    clipped_sq_with_dq = inner_sq_with_dq[:32]
+
+    # Clipped previews embedded inside JSON or Python repr records must never
+    # swallow the enclosing string's closing quote or sibling fields.
+    record_cases = [
+        (
+            "json_in_json",
+            json.dumps({"preview": clipped_dq, "status": 401, "request_id": "req-17"}),
+            json.loads,
+            {"preview": '{"X-Api-Key": "[REDACTED]', "status": 401, "request_id": "req-17"},
+        ),
+        (
+            "repr_double_in_single",
+            repr({"preview": clipped_dq, "status": 401, "request_id": "req-17"}),
+            ast.literal_eval,
+            {"preview": '{"X-Api-Key": "[REDACTED]', "status": 401, "request_id": "req-17"},
+        ),
+        (
+            "repr_single_in_double",
+            repr({"preview": clipped_sq, "status": 401, "request_id": "req-17"}),
+            ast.literal_eval,
+            {"preview": "{'X-Api-Key': '[REDACTED]", "status": 401, "request_id": "req-17"},
+        ),
+        (
+            "repr_single_in_single_escaped",
+            repr({"preview": clipped_sq_with_dq, "status": 401, "request_id": "req-17"}),
+            ast.literal_eval,
+            {"preview": "{'X-Api-Key': '[REDACTED]", "status": 401, "request_id": "req-17"},
+        ),
+        (
+            "json_single_in_double",
+            json.dumps({"preview": clipped_sq, "status": 401, "request_id": "req-17"}),
+            json.loads,
+            {"preview": "{'X-Api-Key': '[REDACTED]", "status": 401, "request_id": "req-17"},
+        ),
+        (
+            "json_clipped_right_after_open_quote",
+            json.dumps({"preview": '{"X-Api-Key": "', "status": 401, "request_id": "req-17"}),
+            json.loads,
+            {"preview": '{"X-Api-Key": "', "status": 401, "request_id": "req-17"},
+        ),
+        (
+            "json_clipped_after_trailing_backslash",
+            json.dumps({"preview": '{"X-Api-Key": "sample-xxxx\\', "status": 401, "request_id": "req-17"}),
+            json.loads,
+            {"preview": '{"X-Api-Key": "[REDACTED]', "status": 401, "request_id": "req-17"},
+        ),
+        (
+            "json_clipped_before_value_quote_sq",
+            json.dumps({"preview": "{'X-Api-Key': ", "status": 401, "request_id": "req-17"}),
+            json.loads,
+            {"preview": "{'X-Api-Key': ", "status": 401, "request_id": "req-17"},
+        ),
+        (
+            "repr_clipped_before_value_quote_dq",
+            repr({"preview": '{"X-Api-Key": ', "status": 401, "request_id": "req-17"}),
+            ast.literal_eval,
+            {"preview": '{"X-Api-Key": ', "status": 401, "request_id": "req-17"},
+        ),
+        (
+            "json_clipped_list_cookie",
+            json.dumps({"preview": '{"Set-Cookie": ["sid=sample-xxxx', "status": 401, "request_id": "req-17"}),
+            json.loads,
+            {"preview": '{"Set-Cookie": ["sid=[REDACTED]', "status": 401, "request_id": "req-17"},
+        ),
+        (
+            "repr_clipped_list_after_comma",
+            repr({"preview": '{"X-Api-Key": ["sample-xxxx", ', "status": 401, "request_id": "req-17"}),
+            ast.literal_eval,
+            {"preview": '{"X-Api-Key": ["[REDACTED]", ', "status": 401, "request_id": "req-17"},
+        ),
+        (
+            "json_two_clipped_previews_same_line",
+            json.dumps({
+                "p1": clipped_dq,
+                "p2": '{"Authorization": "sample-xxxx-raw',
+                "status": 401,
+                "request_id": "req-17",
+            }),
+            json.loads,
+            {
+                "p1": '{"X-Api-Key": "[REDACTED]',
+                "p2": '{"Authorization": "[REDACTED]',
+                "status": 401,
+                "request_id": "req-17",
+            },
+        ),
+        (
+            "repr_two_clipped_previews_same_line",
+            repr({
+                "p1": clipped_dq,
+                "p2": '{"Authorization": "sample-xxxx-raw',
+                "status": 401,
+                "request_id": "req-17",
+            }),
+            ast.literal_eval,
+            {
+                "p1": '{"X-Api-Key": "[REDACTED]',
+                "p2": '{"Authorization": "[REDACTED]',
+                "status": 401,
+                "request_id": "req-17",
+            },
+        ),
+    ]
+    for label, raw, parser, expected in record_cases:
+      with self.subTest(record_case=label):
+        out = sanitize.redact_text(raw)
+        self.assertNotIn("sample-xxxx", out)
+        self.assertEqual(parser(out), expected)
+
+    # Stray unmatched quotes earlier on a line and inner escaped quotes must
+    # still redact full values without leaking tail characters.
+    self.assertEqual(
+        sanitize.redact_text("warn: 'stray; {'X-Api-Key': ' secret-99'}"),
+        "warn: 'stray; {'X-Api-Key': '[REDACTED]'}",
+    )
+    self.assertEqual(
+        sanitize.redact_text('warn: \'unmatched; {"X-Api-Key": "don\'t-leak-secret"}'),
+        'warn: \'unmatched; {"X-Api-Key": "[REDACTED]"}',
+    )
+    nested_escaped = json.dumps({
+        "preview": json.dumps({"X-Api-Key": 'val"with"quotes'}),
+        "status": 200,
+    })
+    self.assertEqual(
+        json.loads(sanitize.redact_text(nested_escaped)),
+        {"preview": '{"X-Api-Key": "[REDACTED]"}', "status": 200},
+    )
+
+    # Diagnostic normalization must keep line boundaries while redacting
+    # clipped previews so trailing status lines survive, while still catching
+    # newline-wrapped credentials such as Bearer\n<tok> and --api-key\n<val>.
+    json_rec = json.dumps({"preview": clipped_dq, "status": 401, "request_id": "req-17"})
+    diag_cases = [
+        (
+            "bare_lf_status_line",
+            '{"X-Api-Key": "sample-xxxx\nstatus=401 request_id=req-17',
+            '{"X-Api-Key": "[REDACTED] status=401 request_id=req-17',
+            ("sample-xxxx",),
+        ),
+        (
+            "bare_crlf_status_line",
+            '{"X-Api-Key": "sample-xxxx\r\nstatus=401 request_id=req-17',
+            '{"X-Api-Key": "[REDACTED] status=401 request_id=req-17',
+            ("sample-xxxx",),
+        ),
+        (
+            "bare_unicode_line_sep_status_line",
+            '{"X-Api-Key": "sample-xxxx\u2028status=401 request_id=req-17',
+            '{"X-Api-Key": "[REDACTED] status=401 request_id=req-17',
+            ("sample-xxxx",),
+        ),
+        (
+            "json_clipped_plus_status_line",
+            json_rec + "\nstatus=401 request_id=req-17",
+            '{"preview": "{\\"X-Api-Key\\": \\"[REDACTED]", "status": 401, "request_id": "req-17"} status=401 request_id=req-17',
+            ("sample-xxxx",),
+        ),
+        (
+            "clipped_preview_and_wrapped_flag_and_status",
+            '{"X-Api-Key": "sample-xxxx\n--api-key\nwrapped_secret_99\nstatus=401 request_id=req-17',
+            '{"X-Api-Key": "[REDACTED] --api-key [REDACTED] status=401 request_id=req-17',
+            ("sample-xxxx", "wrapped_secret_99"),
+        ),
+        (
+            "wrapped_ansi_bearer_token",
+            "Bearer\n\x1b[31msample_ansi_secret\x1b[0m_tail",
+            "Bearer [REDACTED]",
+            ("sample_ansi_secret", "_tail"),
+        ),
+    ]
+    for label, raw, expected, forbidden in diag_cases:
+      with self.subTest(diag_case=label):
+        out = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(out, expected)
+        for tok in forbidden:
+          self.assertNotIn(tok, out)
+
+  def test_mapping_header_collector_uses_monotonic_nul_cursor_without_bisect(
+      self,
+  ) -> None:
+    def _fail_bisect(*_args, **_kwargs):
+      raise AssertionError("bisect_left must not be called in _collect_mapping_header_spans")
+
+    # Single-value and list-valued mapping entries bounded by NUL delimiters
+    # must stop at each NUL boundary without calling bisect_left.
+    raw = (
+        '{"X-Api-Key": "unclosed_sec1\x00'
+        '{"Set-Cookie": ["sid=sec2"\x00'
+        '{"X-Api-Key": "closed_sec3"}\x00'
+        'keep_tail_ok'
+    )
+    c_nul_bounds, _ = sanitize._extract_nul_bounds(raw)
+    collapsed, _, _, _, boundaries = sanitize._build_views(raw)
+    with unittest.mock.patch.object(sanitize, "bisect_left", side_effect=_fail_bisect):
+      spans = sanitize._collect_mapping_header_spans(
+          collapsed, [], c_nul_bounds, boundaries
+      )
+    self.assertEqual(len(spans), 3)
+    out = sanitize.redact_text(raw)
+    self.assertNotIn("unclosed_sec1", out)
+    self.assertNotIn("sec2", out)
+    self.assertNotIn("closed_sec3", out)
+    self.assertIn("keep_tail_ok", out)
+
+    # Linearity on many NUL-delimited entries and many entries inside a single
+    # enclosing outer quote (O(n) without bisect or quadratic outer-quote scans).
+    unit_nul = '{"X-Api-Key": "k1"}\x00{"Set-Cookie": ["sid=s1"]}\x00'
+    big_nul = unit_nul * 1000
+    big_c_nul, _ = sanitize._extract_nul_bounds(big_nul)
+    big_collapsed, _, _, _, big_bounds = sanitize._build_views(big_nul)
+    with unittest.mock.patch.object(sanitize, "bisect_left", side_effect=_fail_bisect):
+      t0 = time.monotonic()
+      big_spans = sanitize._collect_mapping_header_spans(
+          big_collapsed, [], big_c_nul, big_bounds
+      )
+      elapsed_nul = time.monotonic() - t0
+    self.assertEqual(len(big_spans), 2000)
+    self.assertLess(elapsed_nul, 1.0, f"NUL mapping scan took {elapsed_nul:.3f}s")
+
+    enclosed_many = "'" + ('{"X-Api-Key": "v1"}, ' * 3000) + "'"
+    t0 = time.monotonic()
+    enclosed_out = sanitize.redact_text(enclosed_many)
+    elapsed_enc = time.monotonic() - t0
+    self.assertNotIn("v1", enclosed_out)
+    self.assertLess(elapsed_enc, 1.0, f"Enclosed mapping scan took {elapsed_enc:.3f}s")
 
 
 if __name__ == "__main__":
