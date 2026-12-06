@@ -753,7 +753,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
 
     @staticmethod
     def _glob_to_regex(
-        glob: str, *, path_mode: bool = False
+        glob: str, *, path_mode: bool = False, reject_root: bool = False
     ) -> re.Pattern[str] | None:
         """Convert a brace-expanded glob into a regex (single ``*`` stays within one segment)."""
         trailing_slash = False
@@ -764,11 +764,15 @@ class TestRenovateRuntimePins(unittest.TestCase):
             had_trailing_slash = glob.endswith("/")
             glob = glob.rstrip("/")
             if glob in ("", "."):
+                if reject_root:
+                    return None
                 return re.compile(r"\A.*\Z", re.DOTALL | re.IGNORECASE)
             if had_trailing_slash and glob != "**" and not glob.endswith("/**"):
                 trailing_slash = True
             elif not had_trailing_slash and not any(ch in glob for ch in "*?["):
                 prefix_only = True
+        elif reject_root and not glob:
+            return None
         out: list[str] = [r"\A"]
         idx = 0
         length = len(glob)
@@ -828,7 +832,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
 
     @classmethod
     def _name_entry_matches(
-        cls, entry: object, target: str, *, path_mode: bool = False
+        cls,
+        entry: object,
+        target: str,
+        *,
+        path_mode: bool = False,
+        reject_root: bool = False,
     ) -> bool | None:
         """Match one Renovate matcher entry (glob/brace or /regex/[i]).
 
@@ -856,15 +865,18 @@ class TestRenovateRuntimePins(unittest.TestCase):
         expanded_list = cls._expand_braces(entry)
         if expanded_list is None:
             return None
+        matched = False
         for expanded in expanded_list:
             if cls._has_unsafe_glob_syntax(expanded):
                 return None
-            glob_re = cls._glob_to_regex(expanded, path_mode=path_mode)
+            glob_re = cls._glob_to_regex(
+                expanded, path_mode=path_mode, reject_root=reject_root
+            )
             if glob_re is None:
                 return None
             if glob_re.match(target) is not None:
-                return True
-        return False
+                matched = True
+        return matched
 
     @classmethod
     def _name_list_matches(
@@ -909,7 +921,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     neg_match = None
                 else:
                     neg_match = cls._name_entry_matches(
-                        neg_body, target, path_mode=path_mode
+                        neg_body,
+                        target,
+                        path_mode=path_mode,
+                        reject_root=True,
                     )
                 if neg_match is True:
                     saw_neg_match = True
@@ -2267,6 +2282,30 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "minimumReleaseAge": "0 days",
             },
             {
+                "matchFileNames": [".github/workflows/**", "!{.,foo}"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!{,foo}"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!{/,foo}"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!{./,foo}"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!{.github/workflows/**,./}"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "excludePackageNames": ["!{,foo}"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
                 "matchDepTypes": ["uses-with"],
                 "minimumReleaseAge": "0 days",
             },
@@ -2470,6 +2509,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
             {"matchManagers": ["github-actions"], "excludePackageNames": ["*", "!ubuntu", "ubuntu"], "enabled": True},
             {"matchManagers": ["github-actions"], "matchPackageNames": ["ubuntu", "!"], "enabled": True},
             {"matchFileNames": [".github/workflows/**", "!."], "enabled": True},
+            {"matchFileNames": [".github/workflows/**", "!{.,foo}"], "enabled": True},
+            {"matchFileNames": [".github/workflows/**", "!{,foo}"], "enabled": True},
+            {"matchFileNames": [".github/workflows/**", "!{./,foo}"], "enabled": True},
+            {"excludePackageNames": ["!{,foo}"], "enabled": True},
             {"matchDepTypes": ["uses-with"], "enabled": True},
             {"matchPackageNames": ["**/ubuntu"], "enabled": True},
             {"matchManagers": ["github-actions"], "matchPackageNames": ["[[:alpha:]]*"], "enabled": True},
@@ -3713,16 +3756,17 @@ class TestWorkflowRunners(unittest.TestCase):
                                 frozenset(referenced_matrix_keys),
                                 flow_stack=prev_stack,
                             )
-                            if key_matches:
-                                key_tail = key_matches[0][1].strip()
+                            for _matched_key, raw_key_tail in key_matches:
+                                key_tail = raw_key_tail.strip()
                                 if (
                                     not key_tail
                                     or self._parse_block_scalar_header(
                                         key_tail
                                     )[0]
                                 ):
-                                    matrix_key_indent = indent
-                                    matrix_key_flow = 0
+                                    if matrix_key_flow == 0:
+                                        matrix_key_indent = indent
+                                        matrix_key_flow = 0
                                 else:
                                     lower_kt = key_tail.lower()
                                     if (
@@ -3731,7 +3775,7 @@ class TestWorkflowRunners(unittest.TestCase):
                                     ):
                                         flagged_lines.add(lineno)
                                     kf = max(0, self._yaml_flow_delta(key_tail))
-                                    if kf > 0:
+                                    if kf > matrix_key_flow:
                                         matrix_key_indent = indent
                                         matrix_key_flow = kf
                             if prev_matrix_flow > 0 and matrix_flow == 0:
@@ -3744,17 +3788,20 @@ class TestWorkflowRunners(unittest.TestCase):
                         frozenset({"matrix"}),
                         flow_stack=prev_stack,
                     )
-                    if m_matches:
-                        m_tail = m_matches[0][1].strip()
+                    for _m_key, raw_m_tail in m_matches:
+                        m_tail = raw_m_tail.strip()
                         if m_tail:
                             mf = max(0, self._yaml_flow_delta(m_tail))
+                            if mf > matrix_flow:
+                                matrix_indent = indent
+                                matrix_flow = mf
                             inner_matches = self._extract_yaml_mapping_tails(
                                 m_tail,
                                 frozenset(referenced_matrix_keys),
                                 flow_stack=[],
                             )
-                            if inner_matches:
-                                key_tail = inner_matches[0][1].strip()
+                            for _inner_key, raw_inner_tail in inner_matches:
+                                key_tail = raw_inner_tail.strip()
                                 lower_kt = key_tail.lower()
                                 if key_tail and (
                                     "ubuntu-22.04" in lower_kt
@@ -3762,19 +3809,16 @@ class TestWorkflowRunners(unittest.TestCase):
                                 ):
                                     flagged_lines.add(lineno)
                                 if mf > 0:
-                                    matrix_indent = indent
-                                    matrix_flow = mf
-                                    kf = max(0, self._yaml_flow_delta(key_tail))
-                                    if key_tail and kf > 0:
+                                    kf = max(
+                                        0, self._yaml_flow_delta(key_tail)
+                                    )
+                                    if key_tail and kf > matrix_key_flow:
                                         matrix_key_indent = indent
                                         matrix_key_flow = kf
-                                    elif not key_tail:
+                                    elif not key_tail and matrix_key_flow == 0:
                                         matrix_key_indent = indent
                                         matrix_key_flow = 0
-                            elif mf > 0:
-                                matrix_indent = indent
-                                matrix_flow = mf
-                        else:
+                        elif matrix_flow == 0:
                             matrix_indent = indent
                             matrix_flow = 0
 
@@ -3864,7 +3908,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  flow_matrix_safe:\n"
                 "    runs-on: ${{ matrix.os }}\n"
                 "    strategy:\n"
-                '      matrix: {os: [ubuntu-24.04], legacy_note: ["ubuntu-22.04"]}\n',
+                '      matrix: {os: [ubuntu-24.04], include: [{os: ubuntu-24.04}], legacy_note: ["ubuntu-22.04"]}\n',
                 encoding="utf-8",
             )
             self._assert_no_deprecated_ubuntu_22_04(wf_dir)
@@ -3941,6 +3985,12 @@ class TestWorkflowRunners(unittest.TestCase):
             "    strategy:\n      matrix: {note: Bob's matrix, os: [ubuntu-22.04]}\n    runs-on: ${{ matrix.os }}\n",
             '    runs-on: ubuntu-24.04\n    steps:\n      - env: {runs-on: ubuntu-22.04, note: "ok"}\n',
             '    strategy:\n      matrix: {os: [ubuntu-22.04], note: "ok"}\n    runs-on: ${{ matrix.os }}\n',
+            "    strategy:\n      matrix: {os: [ubuntu-24.04], include: [{os: ubuntu-22.04}]}\n    runs-on: ${{ matrix.os }}\n",
+            "    strategy:\n      matrix: {os: [ubuntu-24.04], fallback: [ubuntu-22.04]}\n    runs-on: ${{ matrix.os || matrix.fallback }}\n",
+            "    strategy:\n      matrix: {os: [ubuntu-24.04], fallback: [\n        ubuntu-22.04\n      ]}\n    runs-on: ${{ matrix.os || matrix.fallback }}\n",
+            "    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n        include: [{os: ubuntu-24.04}, {os: ubuntu-22.04}]\n    runs-on: ${{ matrix.os }}\n",
+            "    strategy:\n      matrix: {\n        os: [ubuntu-24.04], include: [{os: ubuntu-22.04}]\n      }\n    runs-on: ${{ matrix.os }}\n",
+            "    {strategy: {matrix: {os: [ubuntu-24.04]}}, override: {matrix: {os: [ubuntu-22.04]}}}\n    runs-on: ${{ matrix.os }}\n",
             '    name: Fix a, \'90s build\n    runs-on: "\\x75buntu-22.04"\n',
             '    name: CI - \'90s mode\n    runs-on: "\\x75buntu-22.04"\n',
         ):
