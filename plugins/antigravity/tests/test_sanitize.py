@@ -5124,6 +5124,65 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             ("dXNlcjpwYXNzMTIzNA",),
             'Authorization: Basic [REDACTED]" status="401"',
         ),
+        (
+            "aws_sigv4_multiline_eol_comma_folds_all_lines",
+            "Authorization: AWS4-HMAC-SHA256\n"
+            "Credential=DEMO_KEY_01/20260101/us-east-1/s3/aws4_request,\n"
+            "SignedHeaders=host,\n"
+            "Signature=deadbeef1234567890abcdef",
+            ("DEMO_KEY_01", "SignedHeaders", "deadbeef1234567890abcdef"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "vapid_multiline_eol_comma_folds_all_lines",
+            "Authorization: vapid\n"
+            "t=eyJhbGciOiJFUzI1NiJ9.payload.sig,\n"
+            "k=public_key_secret_12345",
+            ("payload.sig", "public_key_secret_12345"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "digest_qop_multiline_eol_comma_folds_line3",
+            'Authorization: Digest\nusername="alice", qop=auth,\nresponse="secret_digest_88"',
+            ("alice", "qop=auth", "secret_digest_88"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "standalone_quoted_multiline_eol_comma_folds_line3",
+            'Authorization: CustomScheme\n"secret_part_1",\n"secret_part_2"',
+            ("secret_part_1", "secret_part_2"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "inline_semicolon_custom_auth_params_redact",
+            "Authorization: CustomScheme\nid=user1; sig=SUPERSECRET123",
+            ("user1", "SUPERSECRET123"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "inline_semicolon_sas_auth_params_redact",
+            "Authorization: SharedAccessSignature\nsr=https://myns; sig=SUPERSECRET123",
+            ("myns", "SUPERSECRET123"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "inline_semicolon_sapisidhash_multi_token_redact",
+            "Authorization: SAPISIDHASH\n1700000000_hash1; SAPISID1PHASH 1700000000_hash2",
+            ("1700000000_hash1", "SAPISID1PHASH", "1700000000_hash2"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "quoted_auth_param_leading_space_preserves_status",
+            'Authorization: CustomScheme\ntoken=" secret_with_space" status=401',
+            ("secret_with_space",),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "quoted_auth_param_leading_colon_balanced_preserves_status",
+            'Authorization: CustomScheme\ntoken=":secret_val" status=401',
+            ("secret_val",),
+            "Authorization: [REDACTED] status=401",
+        ),
     )
     for label, raw, forbidden, expected in diag_cases:
       with self.subTest(diag_case=label):
@@ -5197,6 +5256,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             ("secret", "inner", "tok"),
             "Authorization: [REDACTED] status=401",
         ),
+        (
+            "json_esc_quoted_param_leading_space",
+            '{"err": "Authorization: CustomScheme\ntoken=\\" secret\\" status=401"}',
+            ("secret",),
+            "Authorization: [REDACTED] status=401",
+        ),
     ):
       with self.subTest(wrapped_json_esc=jlabel):
         out_j = sanitize.redact_diagnostic(raw_json_str, max_chars=500)
@@ -5204,6 +5269,40 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn(sec, out_j)
         parsed_j = json.loads(out_j)
         self.assertEqual(parsed_j["err"], expected_err)
+
+    # 3x-JSON escaped quoted tokens (open_bs == 7, step_bs == 16) redact
+    # cleanly while preserving trailing status fields and 3-level valid JSON.
+    for j3_label, inner_err, expected_err in (
+        (
+            "json3x_standalone_leading_space",
+            'Authorization: CustomScheme\n" secret_3x" status=401',
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "json3x_standalone_embedded_status",
+            'Authorization: CustomScheme\n"a status=401 secret_3x" status=500',
+            "Authorization: [REDACTED] status=500",
+        ),
+        (
+            "json3x_kv_embedded_status",
+            'Authorization: CustomScheme\ntoken="a status=401 secret_3x" status=500',
+            "Authorization: [REDACTED] status=500",
+        ),
+        (
+            "json3x_kv_inner_15bs_escaped_quote",
+            'Authorization: CustomScheme\ntoken="a \\"inner\\" secret_3x" status=500',
+            "Authorization: [REDACTED] status=500",
+        ),
+    ):
+      with self.subTest(wrapped_json_3x=j3_label):
+        raw_3x = json.dumps(
+            {"a": json.dumps({"b": json.dumps({"err": inner_err})})}
+        ).replace("CustomScheme\\\\\\\\n", "CustomScheme\n", 1)
+        self.assertIn("CustomScheme\n", raw_3x)
+        out_3x = sanitize.redact_diagnostic(raw_3x, max_chars=500)
+        self.assertNotIn("secret_3x", out_3x)
+        parsed_3x = json.loads(json.loads(json.loads(out_3x)["a"])["b"])
+        self.assertEqual(parsed_3x["err"], expected_err)
 
     # End-to-end errors.log verification via state.append_error_log.
     wrapped_basic = textwrap.fill(
@@ -5304,6 +5403,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertLess(time.monotonic() - t0, 2.0)
     self.assertNotIn(tok40, out_tok_adv)
     self.assertIn("status=401", out_tok_adv)
+
+    # Strictly O(n) scaling on decreasing backslash counts (m=400, ~82KB) with max_chars=0.
+    bs = "\\"
+    adv_decreasing_bs = "Authorization: Token\n" + " ".join(
+        f'a={bs * i}"x' for i in range(400, 0, -1)
+    )
+    t0 = time.monotonic()
+    out_bs_adv = sanitize.redact_diagnostic(adv_decreasing_bs, max_chars=0)
+    self.assertLess(time.monotonic() - t0, 0.5)
+    self.assertNotIn('"x', out_bs_adv)
 
 
 if __name__ == "__main__":

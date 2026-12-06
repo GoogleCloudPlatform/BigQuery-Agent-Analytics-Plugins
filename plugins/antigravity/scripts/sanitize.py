@@ -1700,7 +1700,7 @@ _DIAG_STOP_KEYS = frozenset({
 })
 _DIAG_KV_KEY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]{0,63})=")
 _LONE_CRED_TRAIL_PUNCT = ",;)}]>.!?:\"'`\\"
-_LONE_CRED_CLOSING_PUNCT = frozenset(")}]>.\"'!?:;")
+_LONE_CRED_CLOSING_PUNCT = frozenset(")}]>.\"'!?:")
 
 
 def _strip_trailing_cred_punct_end(text: str, start: int, end: int) -> int:
@@ -2073,6 +2073,7 @@ def _collect_sensitive_header_spans(
             open_bs = bs_start - scan
             if (
                 bs_start < next_end
+                and open_bs <= 7
                 and text[bs_start] in "\"'"
                 and not (
                     open_bs == 0
@@ -2084,7 +2085,7 @@ def _collect_sensitive_header_spans(
               step_bs = (
                   2
                   if open_bs == 0
-                  else (4 if open_bs == 1 else (8 if open_bs in (2, 3) else 2))
+                  else (4 if open_bs == 1 else (8 if open_bs <= 3 else 16))
               )
               k = bs_start + 1
               bs_run = 0
@@ -2109,6 +2110,10 @@ def _collect_sensitive_header_spans(
                 last_tok_end = closed_at
                 while scan < next_end and text[scan] in ",;":
                   scan += 1
+                if scan == next_end and scan > closed_at:
+                  # Preserve trailing ',' / ';' at EOL so multi-line quoted
+                  # continuations keep ends_with_delim active for lines 3+.
+                  last_tok_end = scan
                 continue
               last_tok_end = next_end
               scan = next_end
@@ -2146,28 +2151,45 @@ def _collect_sensitive_header_spans(
               eq_pos = k - bs_run - 1
               if (
                   c in "\"'"
+                  and bs_run <= 7
                   and (c, bs_run) not in unclosed_q_on_line
                   and eq_pos > scan
                   and text[eq_pos] == "="
                   and text[eq_pos - 1] != "="
                   and k + 1 < next_end
-                  and not _is_horiz_ws(text[k + 1])
-                  and text[k + 1] not in ",;)}]>.!?:"
               ):
-                in_q = c
-                in_q_bs = bs_run
-                in_q_step = (
-                    2
-                    if bs_run == 0
-                    else (4 if bs_run == 1 else (8 if bs_run in (2, 3) else 2))
-                )
+                # Distinguish a genuine opening quote (including values starting
+                # with whitespace or punctuation like token=" secret" or
+                # token=":val") from a stray closing quote after Base64 '='
+                # immediately before a diagnostic stop token (e.g. '=" status="401"').
+                allow_open_q = True
+                if _is_horiz_ws(text[k + 1]):
+                  ws_end = k + 1
+                  while ws_end < next_end and _is_horiz_ws(text[ws_end]):
+                    ws_end += 1
+                  if (
+                      ws_end >= next_end
+                      or _match_diag_kv_prefix(text, ws_end, next_end, closer)
+                      in _DIAG_STOP_KEYS
+                      or _LOG_PREFIX_LINE_RE.match(text, ws_end, next_end)
+                      is not None
+                  ):
+                    allow_open_q = False
+                if allow_open_q:
+                  in_q = c
+                  in_q_bs = bs_run
+                  in_q_step = (
+                      2
+                      if bs_run == 0
+                      else (4 if bs_run == 1 else (8 if bs_run <= 3 else 16))
+                  )
               bs_run = 0
               k += 1
             if in_q:
               # Opening quote after '=' never closed before EOL (e.g. stray
-              # quote after Base64 '='): cache (in_q, in_q_bs) so O(n) stays
-              # linear across repeated unclosed quotes, and fall back to a
-              # plain whitespace-delimited token.
+              # quote after Base64 '='): cache (in_q, in_q_bs) (bounded to
+              # bs_run <= 7 -> <= 16 entries) so O(n) stays strictly linear, and
+              # fall back to a plain whitespace-delimited token.
               unclosed_q_on_line.add((in_q, in_q_bs))
               k = scan
               while k < next_end and not _is_horiz_ws(text[k]):
@@ -2189,6 +2211,17 @@ def _collect_sensitive_header_spans(
               if last_tok_end == content_start:
                 rejected_scheme_wrap = True
               break
+            if (
+                k == next_end
+                and tok_end < k
+                and all(ch in ",;" for ch in text[tok_end:k])
+            ):
+              # Preserve trailing ',' / ';' at EOL so multi-line parameterized
+              # continuations (e.g. AWS4-HMAC-SHA256, vapid, Digest qop=auth,)
+              # keep ends_with_delim active for lines 3+.
+              last_tok_end = k
+              scan = k
+              continue
             last_tok_end = tok_end
             scan = k
             if tok_end < k and any(
