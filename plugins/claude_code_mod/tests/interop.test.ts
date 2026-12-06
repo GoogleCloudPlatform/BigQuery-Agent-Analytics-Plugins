@@ -8849,8 +8849,9 @@ test('interop: legacyResumed marks never drop pre-dispatch backups, v1skip-* del
         const pN = `retry-20200101T000000001Z-${t2}-p.jsonl`
         const cN = `spill-20200101T000000002Z-${t2}-c.jsonl`
         const pT = packFiles([dlLine('retry', idP, 'PARENT_ROW')])[0]!
-        const cGen1 = packFiles([dlLine('spill', idExtra, 'CHILD_GEN1')], pN)[0]!
+        const cGen1 = packFiles([dlLine('spill', idExtra, 'CHILD_GEN1X')], pN)[0]!
         const cT = packFiles([dlLine('spill', idExtra, 'CHILD_EXTRA')], pN)[0]!
+        expect(utf8Length(cGen1)).toBe(utf8Length(cT))
         h2.files.set(`${PART_DIR}/${pN}`, pT)
         h2.files.set(`${PART_DIR}/${cN}`, cT)
         h2.store.set(`replayed:${TABLE}/${pN}`, {
@@ -8875,7 +8876,18 @@ test('interop: legacyResumed marks never drop pre-dispatch backups, v1skip-* del
           ...(hasGenEvidence
             ? {
                 unverifiedAdopted: [cN],
-                deliverableRefs: [{ name: cN, size: utf8Length(cGen1), fnv1a: fnv1a(cGen1), replaces: cN }],
+                deliverableRefs: [
+                  {
+                    name: cN,
+                    size: utf8Length(cGen1),
+                    fnv1a: fnv1a(cGen1),
+                    replaces: cN,
+                    observedRetiredSeq: 2,
+                    observedRetiredAt: h2.io.now(),
+                    observedRetiredFates: 'L',
+                    observedMarkBy: 'legc1',
+                  },
+                ],
               }
             : {}),
         })
@@ -10256,7 +10268,18 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
       files: [cN],
       written: [true],
       unverifiedAdopted: [cN],
-      deliverableRefs: [{ name: cN, size: utf8Length(cGen1), fnv1a: fnv1a(cGen1), replaces: cN }],
+      deliverableRefs: [
+        {
+          name: cN,
+          size: utf8Length(cGen1),
+          fnv1a: fnv1a(cGen1),
+          replaces: cN,
+          observedRetiredSeq: 2,
+          observedRetiredAt: h.io.now(),
+          observedRetiredFates: 'LL',
+          observedMarkBy: 'legc',
+        },
+      ],
     })
     h.files.set(
       `${PART_DIR}/outcome-done-legc-${cN}`,
@@ -10609,8 +10632,9 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
     const pN = `retry-20200101T000000001Z-${tag}-p.jsonl`
     const cN = `spill-20200101T000000002Z-${tag}-c.jsonl`
     const pT = packFiles([dlLine('retry', null, 'MULTI_P')])[0]!
-    const cGen1 = packFiles([dlLine('spill', null, 'MULTI_OLD')], pN)[0]!
+    const cGen1 = packFiles([dlLine('spill', null, 'MULTI_OLDXX')], pN)[0]!
     const cT = packFiles([dlLine('spill', null, 'MULTI_EXTRA')], pN)[0]!
+    expect(utf8Length(cGen1)).toBe(utf8Length(cT))
     h.files.set(`${PART_DIR}/${pN}`, pT)
     h.files.set(`${PART_DIR}/${cN}`, cT)
     h.store.set(`replayed:${TABLE}/${pN}`, { fates: 'L', reasons: [], refusals: [], size: utf8Length(pT), waits: false, seq: 2, files: [], written: [] })
@@ -10624,7 +10648,18 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
       files: [cN],
       written: [true],
       unverifiedAdopted: [cN],
-      deliverableRefs: [{ name: cN, size: utf8Length(cGen1), fnv1a: fnv1a(cGen1), replaces: cN }],
+      deliverableRefs: [
+        {
+          name: cN,
+          size: utf8Length(cGen1),
+          fnv1a: fnv1a(cGen1),
+          replaces: cN,
+          observedRetiredSeq: 2,
+          observedRetiredAt: h.io.now(),
+          observedRetiredFates: 'L',
+          observedMarkBy: 'bleg',
+        },
+      ],
     })
     if (subMode === 'two-done-marks') {
       h.files.set(
@@ -11045,8 +11080,9 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
     const tag = 'stalepend'
     const pN = `retry-20200101T000000001Z-${tag}-p.jsonl`
     const cN = `spill-20200101T000000002Z-${tag}-c.jsonl`
-    const cGen1 = packFiles([dlLine('spill', null, 'STALE_PEND_OLD')], pN)[0]!
+    const cGen1 = packFiles([dlLine('spill', null, 'STALE_PEND_X')], pN)[0]!
     const cT = packFiles([dlLine('spill', null, 'STALE_PEND_C')], pN)[0]!
+    expect(utf8Length(cGen1)).toBe(utf8Length(cT))
     h.files.set(`${PART_DIR}/${pN}`, '')
     h.files.set(`${PART_DIR}/${cN}`, cT)
     h.store.set(`replayed:v2:${TABLE}/${pN}`, {
@@ -11075,7 +11111,18 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
           written: [true],
           adopted: [cN],
           unverifiedAdopted: [cN],
-          deliverableRefs: [{ name: cN, size: utf8Length(cGen1), fnv1a: fnv1a(cGen1), replaces: cN }],
+          deliverableRefs: [
+            {
+              name: cN,
+              size: utf8Length(cGen1),
+              fnv1a: fnv1a(cGen1),
+              replaces: cN,
+              observedRetiredSeq: 2,
+              observedRetiredAt: h.io.now(),
+              observedRetiredFates: 'L',
+              observedMarkBy: 'legc',
+            },
+          ],
           retired: true,
           retiredAt: h.io.now(),
         })}\n`,
@@ -12306,7 +12353,18 @@ test('interop: R13 hardening (M_leg vs J_v2, empty-v1 conflict, matchesSupersede
           written: [true],
           adopted: [cN],
           unverifiedAdopted: [cN],
-          deliverableRefs: [{ name: cN, size: cSize, fnv1a: fnv1a(cGen1), replaces: cN }],
+          deliverableRefs: [
+            {
+              name: cN,
+              size: cSize,
+              fnv1a: fnv1a(cGen1),
+              replaces: cN,
+              observedRetiredSeq: 2,
+              observedRetiredAt: h.io.now(),
+              observedRetiredFates: 'L',
+              observedMarkBy: 'mleg',
+            },
+          ],
           retired: true,
           retiredAt: h.io.now(),
         })}\n`,
@@ -12536,7 +12594,18 @@ test('interop: disjoint retired 0.1.3 child uncertain-replay guard vs generation
         ? {
             adopted: [cN],
             unverifiedAdopted: [cN],
-            deliverableRefs: [{ name: cN, size: utf8Length(cGen2), fnv1a: fnv1a(cGen1One), replaces: cN }],
+            deliverableRefs: [
+              {
+                name: cN,
+                size: utf8Length(cGen2),
+                fnv1a: fnv1a(cGen1One),
+                replaces: cN,
+                observedRetiredSeq: 2,
+                observedRetiredAt: h.io.now(),
+                observedRetiredFates: 'L',
+                observedMarkBy: '013',
+              },
+            ],
           }
         : {
             pendingReconcile: [{ name: cN, size: utf8Length(cGen2), fnv1a: fnv1a(cGen2) }],
@@ -13090,7 +13159,6 @@ test('interop: parentFate live-conflict wait and v2 resolveSubGroup hold, merged
     const pN = `retry-20200101T000000001Z-${tag}-p.jsonl`
     const cN = `spill-20200101T000000002Z-${tag}-c.jsonl`
     const gcN = `retry-20200101T000000003Z-${tag}-gc.jsonl`
-    const otherGc = `retry-20200101T000000004Z-${tag}-other.jsonl`
     const pT = packFiles([dlLine('retry', null, `SV1_P_${matchSupV1}`)])[0]!
     const cT = packFiles([dlLine('spill', null, `SV1_C_${matchSupV1}`)], pN)[0]!
     const cSize = utf8Length(cT)
@@ -13268,7 +13336,7 @@ test('interop: parentFate live-conflict wait and v2 resolveSubGroup hold, merged
 
 test('interop: interrupted parent reconciliation holds 0.1.3 replacement delivery, rolling-restart all-landed journal retires locally, and stale peer plan never hides slot-read errors', async () => {
   // 1. End-to-end interrupted parent reconciliation (`pendingReconcile` saved before Phase 3
-  // defers) -> equal-size replacement child arrives -> `DistWriter` (0.1.3) inserts replacement
+  // defers) -> different-size replacement child arrives -> `DistWriter` (0.1.3) inserts replacement
   // with empty insertId and fails to truncate -> resumed `CurrentWriter` (0.1.4) force + auto
   // scans MUST hold the replacement behind the uncertain-replay guard instead of resending it.
   {
@@ -13464,5 +13532,118 @@ test('interop: interrupted parent reconciliation holds 0.1.3 replacement deliver
     expect(rOutage.skippedFiles).toBe(1)
     expect(rOutage.held ?? '').toContain('store outage during writeOut slot read')
     expect(h.files.get(pPath)).toBe(pT)
+  }
+})
+
+test('interop: unretired v2 unverifiedAdopted or Phase-1-to-markDone TOCTOU never lets stale child digest invalidate later 0.1.3 delivery', async () => {
+  for (const mode of ['different-size', 'equal-size', 'phase1-to-markdone-toctou'] as const) {
+    const h = makeInteropHarness()
+    const tag = `unv-gen-bind-${mode}`
+    const pN = `retry-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `spill-20200101T000000002Z-${tag}-c.jsonl`
+    const pPath = `${PART_DIR}/${pN}`
+    const cPath = `${PART_DIR}/${cN}`
+    const gen2Tag = `UNV_GEN2_${mode}`
+    const pT = packFiles([dlLine('retry', null, `UNV_P_${mode}`, `${pN}#0`)])[0]!
+    const cGen1 = packFiles([dlLine('spill', null, 'UNV_GEN1_AAAA', `${pN}#1`)], pN)[0]!
+    const cGen2 =
+      mode === 'different-size'
+        ? packFiles([dlLine('spill', null, `${gen2Tag}_EXTRA_BYTES_DIFFERENT_SIZE`, `${pN}#1`)], pN)[0]!
+        : packFiles([dlLine('spill', null, 'UNV_GEN2_BBBB', `${pN}#1`)], pN)[0]!
+    if (mode === 'different-size') {
+      expect(utf8Length(cGen2)).not.toBe(utf8Length(cGen1))
+    } else {
+      expect(utf8Length(cGen2)).toBe(utf8Length(cGen1))
+    }
+
+    h.files.set(pPath, pT)
+    h.files.set(cPath, cGen1)
+    h.store.set(`replayed:${TABLE}/${pN}`, {
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      size: utf8Length(pT),
+      waits: false,
+      seq: 2,
+      files: [],
+      written: [],
+    })
+
+    // Step 1: `dist1` (0.1.3) delivers `cGen1`, writes M1, and fails truncation while `pN` is leased.
+    const dist1 = h.newDist(`dist1-${tag}`)
+    const pLeaseKey = `lease:${TABLE}/${pN}`
+    h.store.set(pLeaseKey, { by: 'other', until: h.io.now() + 60_000 })
+    h.setWrite(async (p, txt) => {
+      if (p === cPath && txt === '') throw new Error('EIO before 0.1.3 gen1 truncation')
+      return undefined
+    })
+    await dist1.backfill(['spill', 'retry', 'rejected'], 'auto')
+    h.store.delete(pLeaseKey)
+    h.setWrite(null)
+    expect(h.files.get(cPath)).toBe(cGen1)
+
+    // Step 2: `cur1` (0.1.4) runs `force` on `pN`, observes M1 in Phase 1 `classifyChild`, and either
+    // pauses right after saving unretired `replayed:v2` (`retiredAt: undefined`) OR races with `cGen2`
+    // + `dist2` delivery in the same ms between Phase 1 and `markDone`.
+    const clearGen1Marks = (): void => {
+      for (const k of h.files.keys()) {
+        if (k.includes('/outcome-done-') && k.endsWith(`-${cN}`)) h.files.set(k, '')
+      }
+      h.store.delete(`replayed:${TABLE}/${cN}`)
+    }
+    const runDist2SameMs = async (): Promise<void> => {
+      if (mode !== 'different-size') clearGen1Marks()
+      h.files.set(cPath, cGen2)
+      h.store.set(pLeaseKey, { by: 'other', until: h.io.now() + 60_000 })
+      h.setWrite(async (p, txt) => {
+        if (p === cPath && txt === '') throw new Error('EIO before 0.1.3 gen2 truncation')
+        return undefined
+      })
+      await (mode === 'different-size' ? dist1 : h.newDist(`dist2-${tag}`)).backfill(['spill', 'retry', 'rejected'], 'auto')
+      h.store.delete(pLeaseKey)
+      h.setWrite(null)
+    }
+
+    if (mode === 'phase1-to-markdone-toctou') {
+      let racedToctou = false
+      h.setWrite(async (p, txt) => {
+        if (!racedToctou && p.includes('/outcome-done-') && p.endsWith(`-${pN}`) && txt.includes('"retired":true')) {
+          racedToctou = true
+          h.setWrite(null)
+          await runDist2SameMs()
+        }
+        return undefined
+      })
+      await h.newCurrent(`cur1-${tag}`).backfill(['retry'], 'force')
+      expect(racedToctou).toBe(true)
+      expect(h.files.get(pPath)).toBe('')
+    } else {
+      h.setWrite(async (p, txt) => {
+        if (p.includes('/outcome-done-') && p.endsWith(`-${pN}`) && txt.includes('"retired":true')) {
+          throw new Error('EIO pausing force before markDone')
+        }
+        return undefined
+      })
+      await h.newCurrent(`cur1-${tag}`).backfill(['retry'], 'force')
+      h.setWrite(null)
+      const savedV2 = h.store.get(`replayed:v2:${TABLE}/${pN}`) as { unverifiedAdopted?: string[]; retired?: boolean } | undefined
+      expect(savedV2?.unverifiedAdopted).toEqual([cN])
+      expect(savedV2?.retired).not.toBe(true)
+      await runDist2SameMs()
+    }
+
+    const expectedGen2Tag = mode === 'different-size' ? `${gen2Tag}_EXTRA_BYTES_DIFFERENT_SIZE` : 'UNV_GEN2_BBBB'
+    expect(h.count(expectedGen2Tag)).toBe(1)
+    expect(h.files.get(cPath)).toBe(cGen2)
+
+    // Step 3: `0.1.4` `auto` scans MUST hold `cGen2` behind the uncertain-replay guard (`count === 1`, NOT `2`).
+    const rAuto1 = await h.newCurrent(`cur2-${tag}-auto1`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    const rAuto2 = await h.newCurrent(`cur2-${tag}-auto2`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    expect(h.count(expectedGen2Tag)).toBe(1)
+    expect(h.sentInsertIds.some(id => id.startsWith(`dl:${pN}#`))).toBe(false)
+    expect(rAuto1.heldFiles).toBe(1)
+    expect(rAuto2.heldFiles).toBe(1)
+    expect(rAuto1.held ?? rAuto2.held ?? '').toMatch(/sent rows and has recorded no outcome/i)
+    expect(h.files.get(cPath)).toBe(cGen2)
   }
 })
