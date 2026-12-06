@@ -905,15 +905,28 @@ def _steps_repeat_prompt_hash(
   return False
 
 
-def _canonical_workspace_path(raw: str) -> str:
+def _canonical_workspace_path(
+    raw: str, env: Mapping[str, str] | None = None
+) -> str:
   cleaned = raw.strip()
   if not cleaned:
     return ""
-  try:
+  if cleaned == "~" or cleaned.startswith("~/") or cleaned.startswith("~\\"):
+    home = (
+        (env.get("HOME") or env.get("USERPROFILE") or "").strip()
+        if env is not None
+        else ""
+    )
+    if home:
+      expanded = str(Path(home) / cleaned[2:]) if len(cleaned) > 2 else home
+    else:
+      expanded = os.path.expanduser(cleaned)
+  else:
     expanded = os.path.expanduser(cleaned)
+  try:
     return os.path.normpath(os.path.realpath(os.path.abspath(expanded)))
   except OSError:
-    return os.path.normpath(os.path.abspath(cleaned))
+    return os.path.normpath(os.path.abspath(expanded))
 
 
 def _find_matching_ancestor(
@@ -1074,15 +1087,20 @@ def _matched_project_prefix(source_chain: list[str]) -> str:
   return ""
 
 
-def _has_more_specific_project_rule(child_cfg: Any, owner_cfg: Any) -> bool:
+def _has_more_specific_project_rule(
+    child_cfg: Any,
+    owner_cfg: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
   child_pref = _matched_project_prefix(child_cfg.source_chain)
   if not child_pref:
     return False
   owner_pref = _matched_project_prefix(owner_cfg.source_chain)
   if not owner_pref:
     return True
-  c_canon = _canonical_workspace_path(child_pref)
-  o_canon = _canonical_workspace_path(owner_pref)
+  c_canon = _canonical_workspace_path(child_pref, env=env)
+  o_canon = _canonical_workspace_path(owner_pref, env=env)
   if c_canon == o_canon:
     return False
   return (
@@ -1096,11 +1114,12 @@ def _merge_child_with_owner_policy(
     owner_cfg: Any,
     *,
     has_workspace_policy: bool,
+    env: Mapping[str, str] | None = None,
 ) -> Any:
   if not owner_cfg.enabled:
     return owner_cfg
   if has_workspace_policy or _has_more_specific_project_rule(
-      child_cfg, owner_cfg
+      child_cfg, owner_cfg, env=env
   ):
     merged = child_cfg
     if (
@@ -1321,7 +1340,7 @@ def handle_hook(
     saved_root_hash = str(st.get("workspace_root_hash") or "")
     stored_pm = state_mod._sanitize_privacy_mode(st.get("privacy_mode"))
     if has_explicit_ws_paths:
-      cand_ws = _canonical_workspace_path(explicit_ws_paths[0])
+      cand_ws = _canonical_workspace_path(explicit_ws_paths[0], env=env_map)
       matched_anc = (
           _find_matching_ancestor(cand_ws, saved_root_hash, state_mod.path_hash)
           if saved_root_hash
@@ -1335,7 +1354,7 @@ def handle_hook(
             config_path=config_path,
         )
         cfg = _merge_child_with_owner_policy(
-            cfg, owner_cfg, has_workspace_policy=has_workspace_policy
+            cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
         )
         auth_root = matched_anc
         auth_root_hash = saved_root_hash
@@ -1347,7 +1366,7 @@ def handle_hook(
       st["privacy_mode"] = cfg.privacy_mode
       sweeper_workspace_hash = auth_root_hash
     elif cwd_clean:
-      cand_cwd = _canonical_workspace_path(cwd_clean)
+      cand_cwd = _canonical_workspace_path(cwd_clean, env=env_map)
       matched_anc = (
           _find_matching_ancestor(cand_cwd, saved_root_hash, state_mod.path_hash)
           if saved_root_hash
@@ -1362,7 +1381,7 @@ def handle_hook(
               config_path=config_path,
           )
           cfg = _merge_child_with_owner_policy(
-              cfg, owner_cfg, has_workspace_policy=has_workspace_policy
+              cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
           )
         st["workspace_root"] = matched_anc
         st["workspace_root_hash"] = saved_root_hash
@@ -2459,6 +2478,7 @@ def handle_hook(
         st["turn_user_hash"] = (
             (uhash or preseed_hash) if is_adopt_backlog_continuation else uhash
         )
+        st["turn_execution_id"] = str(extra_1p.get("execution_id") or "")[:128]
         if not (is_adopt_preseeded or is_adopt_backlog_continuation):
           _clear_reply_text(st)
 
@@ -2474,6 +2494,9 @@ def handle_hook(
           prior_turn_planner_floor = (
               (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0
           )
+        pre_prev_inode = int(st.get("transcript_inode") or 0)
+        pre_prev_path_hash = str(st.get("transcript_path_hash") or "")
+        pre_prev_offset = int(st.get("transcript_offset") or 0)
         new_steps = (
             pretailed_steps
             if pretailed_steps is not None
@@ -2485,6 +2508,19 @@ def handle_hook(
                 transcript_mod=transcript_mod,
             )
         )
+        pre_cur_inode = int(st.get("transcript_inode") or 0)
+        pre_cur_path_hash = str(st.get("transcript_path_hash") or "")
+        pre_rotated = (
+            (pre_prev_inode > 0 and pre_cur_inode > 0 and pre_cur_inode != pre_prev_inode)
+            or (
+                bool(pre_prev_path_hash)
+                and bool(pre_cur_path_hash)
+                and pre_cur_path_hash != pre_prev_path_hash
+            )
+            or (pre_prev_offset > 0 and int(st.get("transcript_offset") or 0) < pre_prev_offset)
+        )
+        if pre_rotated:
+          recent_fallbacks.clear()
         _update_last_assistant_from_steps(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
         )
@@ -3040,7 +3076,21 @@ def handle_hook(
           elif (
               has_turn_discriminator
               and matched_prior_turn_fb is None
-              and (stable_id_match or (not x_conflict and not p_conflict and entry.get("f") == fb_fp))
+              and not x_conflict
+              and not p_conflict
+              and not (
+                  bool(exec_id_str)
+                  and exec_id_str == str(st.get("turn_execution_id") or "")
+              )
+              and (
+                  entry.get("f") == fb_fp
+                  or (
+                      stable_id_match
+                      and cfg.privacy_mode != "metadata_only"
+                      and bool(fb_out_sig)
+                      and entry.get("o") == fb_out_sig
+                  )
+              )
           ):
             matched_prior_turn_fb = entry
 
@@ -3062,13 +3112,7 @@ def handle_hook(
       matched_consumed_transcript_retry = False
       pretailed_post_steps: list[dict[str, Any]] | None = None
       if is_stopped_state:
-        if matched_same_turn_fb is not None and (
-            has_turn_discriminator
-            or (
-                eff_call_idx is not None
-                and eff_call_idx in emitted_planner_call_indices
-            )
-        ):
+        if matched_same_turn_fb is not None and has_turn_discriminator:
           is_stopped_turn_retry = True
           if (
               eff_call_idx is not None
@@ -3854,6 +3898,7 @@ def handle_hook(
       st["turn_preseed_user_step_index"] = None
       st["backlog_post_inv_seen"] = False
       st["turn_user_hash"] = ""
+      st["turn_execution_id"] = ""
       st["invocation_start_ms"] = 0
       st["fallback_seq"] = 0
       st["current_call_index"] = None

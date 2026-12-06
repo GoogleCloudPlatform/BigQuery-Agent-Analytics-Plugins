@@ -215,6 +215,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "turn_preseed_user_step_index": None,
       "backlog_post_inv_seen": False,
       "turn_user_hash": "",
+      "turn_execution_id": "",
       "pre_inv_step_baseline": 0,
       "fallback_seq": 0,
       "current_call_index": None,
@@ -920,6 +921,12 @@ def _read_state_file(
   )
   merged["current_call_index"] = _sanitize_call_index(
       merged.get("current_call_index")
+  )
+  raw_turn_exec = merged.get("turn_execution_id")
+  merged["turn_execution_id"] = (
+      raw_turn_exec[:128]
+      if isinstance(raw_turn_exec, str) and raw_turn_exec
+      else ""
   )
   merged["turn_awaiting_user_input"] = bool(
       merged.get("turn_awaiting_user_input") is True
