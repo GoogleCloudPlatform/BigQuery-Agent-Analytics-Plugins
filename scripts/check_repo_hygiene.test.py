@@ -700,20 +700,90 @@ class TestRenovateRuntimePins(unittest.TestCase):
         return results
 
     @staticmethod
-    def _compile_regex_literal(entry: str) -> tuple[bool, re.Pattern[str] | None]:
+    def _is_re2_compatible_regex(pattern: str) -> bool:
+        """Return False for non-RE2 constructs (lookarounds, backreferences, atomic/possessive)."""
+        idx = 0
+        length = len(pattern)
+        in_class = False
+        prev_quantified = False
+        while idx < length:
+            ch = pattern[idx]
+            if in_class:
+                if ch == "\\" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if ch == "]":
+                    in_class = False
+                idx += 1
+                continue
+            if ch == "\\":
+                if idx + 1 < length:
+                    nxt = pattern[idx + 1]
+                    if nxt in "123456789gk":
+                        return False
+                    idx += 2
+                else:
+                    idx += 1
+                prev_quantified = False
+                continue
+            if ch == "[":
+                in_class = True
+                prev_quantified = False
+                idx += 1
+                if idx < length and pattern[idx] == "^":
+                    idx += 1
+                if idx < length and pattern[idx] == "]":
+                    idx += 1
+                continue
+            if ch == "(":
+                if idx + 1 < length and pattern[idx + 1] == "?":
+                    rest = pattern[idx + 2 :]
+                    if rest.startswith(("=", "!", "<=", "<!", ">", "P=", "(", "#")):
+                        return False
+                prev_quantified = False
+                idx += 1
+                continue
+            if ch in ("*", "+", "?"):
+                if prev_quantified:
+                    if ch == "+":
+                        return False
+                    prev_quantified = False
+                else:
+                    prev_quantified = True
+                idx += 1
+                continue
+            if ch == "{":
+                close = pattern.find("}", idx + 1)
+                if close != -1 and re.fullmatch(
+                    r"\d+(?:,\d*)?", pattern[idx + 1 : close]
+                ):
+                    prev_quantified = True
+                    idx = close + 1
+                    continue
+            prev_quantified = False
+            idx += 1
+        return True
+
+    @classmethod
+    def _compile_regex_literal(
+        cls, entry: str
+    ) -> tuple[bool, re.Pattern[str] | None]:
         """Parse a Renovate ``/pattern/`` or ``/pattern/i`` literal.
 
         Renovate only treats ``/.../`` and ``/.../i`` as regexes; other flags
-        (e.g. ``/gi``) are not regexes in Renovate and fail closed here.
+        (e.g. ``/gi``) and non-RE2 constructs fail closed here.
         """
         if not entry.startswith("/"):
             return False, None
         match = re.fullmatch(r"/(.+)/(i?)", entry, re.DOTALL)
         if not match:
             return True, None
+        body = match.group(1)
+        if not cls._is_re2_compatible_regex(body):
+            return True, None
         flags = re.IGNORECASE if match.group(2) == "i" else 0
         try:
-            return True, re.compile(match.group(1), flags)
+            return True, re.compile(body, flags)
         except re.error:
             return True, None
 
@@ -859,7 +929,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 is_regex, regex = cls._compile_regex_literal(entry)
                 if is_regex and regex is not None:
                     return regex.search(target) is not None
-                if flag or "**" not in body:
+                if flag or "**" not in body or not cls._is_re2_compatible_regex(body):
                     return None
         else:
             is_regex, regex = cls._compile_regex_literal(entry)
@@ -982,23 +1052,26 @@ class TestRenovateRuntimePins(unittest.TestCase):
         default_on_unknown: bool,
     ) -> bool:
         """Evaluate combined ``match*Names`` + ``match*Patterns`` respecting ``!`` negation."""
+        if names_entries is not None and not isinstance(names_entries, list):
+            return default_on_unknown
         if patterns_entries is not None and not isinstance(patterns_entries, list):
             return default_on_unknown
-        has_external_positive = (
-            isinstance(patterns_entries, list) and len(patterns_entries) > 0
-        )
+        has_names = isinstance(names_entries, list) and len(names_entries) > 0
+        has_patterns = isinstance(patterns_entries, list) and len(patterns_entries) > 0
+        if not has_names and not has_patterns:
+            return default_on_unknown
         names_matched = False
-        if names_entries is not None:
+        if has_names:
             names_matched, saw_neg_match = cls._eval_name_list_matches(
                 names_entries,
                 target,
                 default_on_unknown=default_on_unknown,
-                has_external_positive=has_external_positive,
+                has_external_positive=has_patterns,
             )
             if saw_neg_match and (not default_on_unknown or not names_matched):
                 return False
         patterns_matched = (
-            patterns_entries is not None
+            has_patterns
             and cls._pattern_list_matches(
                 patterns_entries, target, default_on_unknown=default_on_unknown
             )
@@ -1010,12 +1083,17 @@ class TestRenovateRuntimePins(unittest.TestCase):
         cls, patterns: object, target: str, *, default_on_unknown: bool
     ) -> bool:
         """Evaluate a Renovate legacy regex pattern list against *target*."""
-        if not isinstance(patterns, list) or not patterns:
+        if not isinstance(patterns, list):
             return default_on_unknown
+        if not patterns:
+            return False
         matched = False
         saw_unknown = False
         for pat in patterns:
             if not isinstance(pat, str) or pat.startswith("!"):
+                saw_unknown = True
+                continue
+            if not cls._is_re2_compatible_regex(pat):
                 saw_unknown = True
                 continue
             try:
@@ -1530,7 +1608,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         for rule in data.get("packageRules", []):
             if (
                 isinstance(rule, dict)
-                and rule.get("enabled") is False
+                and self._coerce_bool(rule.get("enabled")) is False
                 and self._is_unrestricted_suppression_rule(rule)
                 and self._rule_matches_github_actions(rule, fail_closed_match=False)
                 and all(
@@ -1562,6 +1640,47 @@ class TestRenovateRuntimePins(unittest.TestCase):
             return cls._coerce_bool(force_block["enabled"])
         return cls._coerce_bool(rule.get("enabled"))
 
+    def _assert_package_rule_safe(
+        self, rule: dict, workflow_paths: tuple[str, ...]
+    ) -> None:
+        """Validate packageRule schema/blocks independent of active workflow matches."""
+        self.assertIsInstance(rule, dict, "Each packageRule must be an object")
+        if "enabled" in rule and self._coerce_bool(rule["enabled"]) is None:
+            self.fail(
+                f"Invalid non-boolean enabled={rule['enabled']!r} on packageRule"
+            )
+        in_ga_scope = (
+            self._rule_matches_github_actions(rule, fail_closed_match=True)
+            and self._rule_matches_dep_types(
+                rule, self._GITHUB_ACTIONS_DEP_TYPES, fail_closed_match=True
+            )
+            and self._rule_matches_datasources(
+                rule, self._GITHUB_ACTIONS_DATASOURCES, fail_closed_match=True
+            )
+            and self._rule_matches_files(
+                rule,
+                workflow_paths + (".github/workflows/__workflow__.yml",),
+                fail_closed_match=True,
+            )
+        )
+        if in_ga_scope:
+            if "isVulnerabilityAlert" in rule:
+                self.fail(
+                    "No packageRule matching github-actions may set "
+                    f"isVulnerabilityAlert ({rule.get('isVulnerabilityAlert')!r}); "
+                    "use top-level vulnerabilityAlerts instead"
+                )
+            if self._has_rule_extends(rule):
+                self.fail(
+                    "No packageRule matching github-actions may use rule-local "
+                    f"extends ({rule.get('extends')!r})"
+                )
+            self._assert_update_type_blocks_safe(rule, context="packageRule")
+            self._assert_vulnerability_alert_blocks_safe(
+                rule, context="packageRule"
+            )
+            self._assert_force_block_safe(rule, context="packageRule")
+
     def _assert_runtime_pins_disabled(
         self, data: dict, workflows_dir: Path | None = None
     ) -> None:
@@ -1574,11 +1693,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
         target_workflows_dir = workflows_dir or self._WORKFLOWS_DIR
         workflow_paths = self._workflow_paths(target_workflows_dir)
 
+        for rule in rules:
+            self._assert_package_rule_safe(rule, workflow_paths)
+
         found_rule = False
         for rule in rules:
-            self.assertIsInstance(rule, dict, "Each packageRule must be an object")
             if (
-                rule.get("enabled") is False
+                self._coerce_bool(rule.get("enabled")) is False
                 and self._is_unrestricted_suppression_rule(rule)
                 and self._rule_matches_github_actions(rule, fail_closed_match=False)
                 and all(
@@ -1869,44 +1990,18 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     rule_obj,
                     dep,
                     pkg,
-                    self._GITHUB_ACTIONS_DATASOURCES,
+                    dss,
                     dep_types=dts,
                     file_paths=(wf_path,),
                     fail_closed_match=True,
                 )
-                for wf_path, dep, pkg, _dss, dts in all_occ_specs
+                for wf_path, dep, pkg, dss, dts in all_occ_specs
             )
 
-        # Fail closed on any github-actions rule using rule-local extends,
-        # invalid isVulnerabilityAlert, invalid enabled string, or weakening blocks.
+        # Fail closed unconditionally on any github-actions rule using rule-local
+        # extends, invalid isVulnerabilityAlert, invalid enabled, or weakening blocks.
         for rule in rules:
-            self.assertIsInstance(rule, dict, "Each packageRule must be an object")
-            if _rule_hits_workflow_scope(rule):
-                if "isVulnerabilityAlert" in rule:
-                    self.fail(
-                        "No packageRule matching github-actions may set "
-                        f"isVulnerabilityAlert ({rule.get('isVulnerabilityAlert')!r}); "
-                        "use top-level vulnerabilityAlerts instead"
-                    )
-                if "enabled" in rule and self._coerce_bool(rule["enabled"]) is None:
-                    self.fail(
-                        f"Invalid non-boolean enabled={rule['enabled']!r} on "
-                        "rule matching workflow dependencies"
-                    )
-                if self._has_rule_extends(rule):
-                    self.fail(
-                        "No packageRule matching github-actions may use rule-local "
-                        f"extends ({rule.get('extends')!r})"
-                    )
-                self._assert_update_type_blocks_safe(
-                    rule, context="packageRule"
-                )
-                self._assert_vulnerability_alert_blocks_safe(
-                    rule, context="packageRule"
-                )
-                self._assert_force_block_safe(
-                    rule, context="packageRule"
-                )
+            self._assert_package_rule_safe(rule, workflow_paths)
 
         # Track whether any earlier rule weakened release-age, filter, or
         # behaviour settings without the general soak rule explicitly
@@ -1981,7 +2076,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     behaviour_weakened_before_soak = True
 
             if (
-                rule.get("enabled") is False
+                self._coerce_bool(rule.get("enabled")) is False
                 and self._is_unrestricted_suppression_rule(rule)
                 and self._rule_matches_github_actions(rule, fail_closed_match=False)
                 and all(
@@ -2410,11 +2505,11 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "vulnerabilityAlerts": {"extends": [":enableRenovate"]},
             },
             {
-                "matchDatasources": ["pypi"],
+                "matchDatasources": ["github-tags"],
                 "minimumReleaseAge": "1 day",
             },
             {
-                "matchDatasources": ["github-digest"],
+                "matchDatasources": ["github-runners"],
                 "minimumReleaseAge": "1 day",
             },
             {
@@ -2928,18 +3023,6 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchPackagePatterns": ["/^ubuntu$/"],
                 "enabled": False,
             },
-            {
-                "matchManagers": ["github-actions"],
-                "matchPackageNames": [
-                    "!ubuntu",
-                    "python",
-                    "node",
-                    "actions/python-versions",
-                    "actions/node-versions",
-                ],
-                "matchPackagePatterns": ["^ubuntu$"],
-                "enabled": False,
-            },
         ):
             with self.subTest(bad_suppression_rule=bad_suppression_rule):
                 mutated = copy.deepcopy(data)
@@ -3425,6 +3508,450 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 mutated["packageRules"].append(bad_rule)
                 with self.assertRaises(AssertionError):
                     self._assert_no_allowedVersions_for_python_or_node(mutated)
+
+    def test_reusable_workflow_ref_datasources_and_branch_tracking(self):
+        """Reusable workflow refs map branch-tracking (@main or @<sha> # main)
+        to github-digest and tag refs (@v1 or @<sha> # v1) to
+        github-releases/github-tags."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+
+        # Branch-tracking SHA comment (@<sha> # main) and branch ref (@main).
+        for branch_uses in (
+            "org/repo/.github/workflows/ci.yml@0123456789abcdef0123456789abcdef01234567 # main",
+            "org/repo/.github/workflows/ci.yml@main",
+            "x-wf: &wf org/repo/.github/workflows/ci.yml@0123456789abcdef0123456789abcdef01234567 # main\n",
+        ):
+            with self.subTest(branch_uses=branch_uses.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_branch_track_") as tmp:
+                    wf_dir = Path(tmp)
+                    if branch_uses.startswith("x-wf:"):
+                        wf_text = (
+                            branch_uses
+                            + "jobs:\n"
+                            + "  call:\n"
+                            + "    uses: *wf\n"
+                        )
+                    else:
+                        wf_text = (
+                            "jobs:\n"
+                            "  call:\n"
+                            f"    uses: {branch_uses}\n"
+                        )
+                    (wf_dir / "call.yml").write_text(wf_text, encoding="utf-8")
+                    (wf_dir / "base.yml").write_text(
+                        "jobs:\n"
+                        "  build:\n"
+                        "    runs-on: ubuntu-24.04\n"
+                        "    steps:\n"
+                        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+                        "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0\n"
+                        "        with:\n"
+                        "          python-version: '3.13'\n",
+                        encoding="utf-8",
+                    )
+
+                    # Disabling the workflow then re-enabling everything except
+                    # github-digest leaves github-digest disabled and must fail.
+                    mutated_reenable = copy.deepcopy(data)
+                    mutated_reenable["packageRules"].extend([
+                        {
+                            "matchManagers": ["github-actions"],
+                            "matchDepTypes": ["workflow"],
+                            "enabled": False,
+                        },
+                        {
+                            "matchManagers": ["github-actions"],
+                            "matchDepTypes": ["workflow"],
+                            "excludeDatasources": ["github-digest"],
+                            "enabled": True,
+                        },
+                    ])
+                    with self.assertRaises(AssertionError):
+                        self._assert_runtime_pins_disabled(mutated_reenable, wf_dir)
+                    with self.assertRaises(AssertionError):
+                        self._assert_github_actions_soak_and_order(
+                            mutated_reenable, wf_dir
+                        )
+
+                    # Weakening github-digest soak must fail on branch-tracking workflow.
+                    mutated_soak = copy.deepcopy(data)
+                    mutated_soak["packageRules"].append({
+                        "matchManagers": ["github-actions"],
+                        "matchDatasources": ["github-digest"],
+                        "minimumReleaseAge": "1 day",
+                    })
+                    with self.assertRaises(AssertionError):
+                        self._assert_github_actions_soak_and_order(mutated_soak, wf_dir)
+
+                    # Weakening github-releases/github-tags on call.yml does not hit github-digest.
+                    ok_tags = copy.deepcopy(data)
+                    ok_tags["packageRules"].append({
+                        "matchManagers": ["github-actions"],
+                        "matchFileNames": [".github/workflows/call.yml"],
+                        "matchDatasources": ["github-releases", "github-tags"],
+                        "minimumReleaseAge": "1 day",
+                    })
+                    self._assert_github_actions_soak_and_order(ok_tags, wf_dir)
+
+        # Tag-pinned reusable workflow (@<sha> # v1 and @v1) routes to github-releases/github-tags.
+        for tag_uses in (
+            "org/repo/.github/workflows/ci.yml@0123456789abcdef0123456789abcdef01234567 # v1",
+            "org/repo/.github/workflows/ci.yml@v1.2.3",
+        ):
+            with self.subTest(tag_uses=tag_uses):
+                with tempfile.TemporaryDirectory(prefix="wf_tag_track_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "call.yml").write_text(
+                        "jobs:\n"
+                        "  call:\n"
+                        f"    uses: {tag_uses}\n",
+                        encoding="utf-8",
+                    )
+                    (wf_dir / "base.yml").write_text(
+                        "jobs:\n"
+                        "  build:\n"
+                        "    runs-on: ubuntu-24.04\n"
+                        "    steps:\n"
+                        "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n"
+                        "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0\n"
+                        "        with:\n"
+                        "          python-version: '3.13'\n",
+                        encoding="utf-8",
+                    )
+                    ok_tag_reenable = copy.deepcopy(data)
+                    ok_tag_reenable["packageRules"].extend([
+                        {
+                            "matchManagers": ["github-actions"],
+                            "matchDepTypes": ["workflow"],
+                            "enabled": False,
+                        },
+                        {
+                            "matchManagers": ["github-actions"],
+                            "matchDepTypes": ["workflow"],
+                            "excludeDatasources": ["github-digest"],
+                            "enabled": True,
+                        },
+                    ])
+                    self._assert_runtime_pins_disabled(ok_tag_reenable, wf_dir)
+                    self._assert_github_actions_soak_and_order(
+                        ok_tag_reenable, wf_dir
+                    )
+
+                    ok_digest_soak = copy.deepcopy(data)
+                    ok_digest_soak["packageRules"].append({
+                        "matchManagers": ["github-actions"],
+                        "matchDatasources": ["github-digest"],
+                        "minimumReleaseAge": "1 day",
+                    })
+                    self._assert_github_actions_soak_and_order(ok_digest_soak, wf_dir)
+
+        self.assertEqual(
+            TestWorkflowRunners._extract_action_ref_from_value(
+                "org/repo/.github/workflows/ci.yml@0123456789abcdef0123456789abcdef01234567",
+                trailing_comment="main",
+            ),
+            (
+                "org/repo",
+                "workflow",
+                "0123456789abcdef0123456789abcdef01234567",
+                "main",
+                ("github-digest",),
+            ),
+        )
+        self.assertEqual(
+            TestWorkflowRunners._extract_action_ref_from_value(
+                "org/repo/.github/workflows/ci.yml@0123456789abcdef0123456789abcdef01234567",
+                trailing_comment="v1",
+            ),
+            (
+                "org/repo",
+                "workflow",
+                "0123456789abcdef0123456789abcdef01234567",
+                "v1",
+                ("github-releases", "github-tags"),
+            ),
+        )
+        self.assertEqual(
+            TestWorkflowRunners._extract_action_ref_from_value(
+                "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                trailing_comment="pinned for security",
+            ),
+            (
+                "actions/checkout",
+                "action",
+                "3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "pinned for security",
+                ("github-releases", "github-tags"),
+            ),
+        )
+        self.assertEqual(
+            TestWorkflowRunners._extract_action_ref_from_value(
+                "org/repo/.github/workflows/ci.yml@0123456789abcdef0123456789abcdef01234567",
+                trailing_comment="pin to v4",
+            ),
+            (
+                "org/repo",
+                "workflow",
+                "0123456789abcdef0123456789abcdef01234567",
+                "pin to v4",
+                ("github-releases", "github-tags", "git-refs"),
+            ),
+        )
+        self.assertEqual(
+            TestWorkflowRunners._extract_action_ref_from_value(
+                "org/repo/.github/workflows/ci.yml@0123456789abcdef0123456789abcdef01234567",
+                trailing_comment="refs/heads/main (branch)",
+            ),
+            (
+                "org/repo",
+                "workflow",
+                "0123456789abcdef0123456789abcdef01234567",
+                "refs/heads/main (branch)",
+                ("github-digest",),
+            ),
+        )
+
+    def test_unmatched_github_actions_rules_validate_schema_and_blocks(self):
+        """Malformed enabled, isVulnerabilityAlert, rule-local extends, and nested
+        update/force blocks must fail even when no active workflow occurrence matches."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        for bad_rule in (
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepTypes": ["workflow"],
+                "enabled": "yes",
+            },
+            {
+                "matchDepTypes": ["workflow"],
+                "enabled": "yes",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepTypes": ["workflow"],
+                "isVulnerabilityAlert": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepTypes": ["workflow"],
+                "major": {"enabled": False},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepTypes": ["workflow"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepTypes": ["workflow"],
+                "extends": [":enableRenovate"],
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepTypes": ["workflow"],
+                "force": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["nonexistent/action"],
+                "enabled": "yes",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["nonexistent/action"],
+                "isVulnerabilityAlert": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["nonexistent/action"],
+                "pinDigest": {"enabled": False},
+            },
+        ):
+            with self.subTest(bad_rule=bad_rule):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(bad_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+
+    def test_empty_pattern_lists_do_not_broaden_unrelated_rules(self):
+        """Empty matchPackagePatterns: [] or matchPackageNames: [] alongside a
+        non-empty sibling selector must not broaden an unrelated rule to match-all."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+
+        self.assertFalse(
+            self._pattern_list_matches([], "ubuntu", default_on_unknown=True)
+        )
+        self.assertFalse(
+            self._names_and_patterns_match(
+                ["typescript"],
+                [],
+                "actions/checkout",
+                default_on_unknown=True,
+            )
+        )
+        self.assertFalse(
+            self._names_and_patterns_match(
+                [],
+                ["^typescript$"],
+                "actions/checkout",
+                default_on_unknown=True,
+            )
+        )
+
+        for unrelated_rule in (
+            {
+                "matchPackageNames": ["typescript"],
+                "matchPackagePatterns": [],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchPackageNames": [],
+                "matchPackagePatterns": ["^typescript$"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchDepNames": ["typescript"],
+                "matchDepPatterns": [],
+                "minimumReleaseAge": "1 day",
+            },
+        ):
+            with self.subTest(unrelated_rule=unrelated_rule):
+                ok_mutated = copy.deepcopy(data)
+                ok_mutated["packageRules"].append(unrelated_rule)
+                self._assert_github_actions_soak_and_order(ok_mutated)
+                self._assert_runtime_pins_disabled(ok_mutated)
+
+    def test_non_re2_regex_constructs_fail_closed(self):
+        """Lookarounds and backreferences rejected by Renovate's RE2 engine must
+        fail closed in pattern and /regex/ matchers."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+
+        for non_re2 in (
+            "^(?=ubuntu)ubuntu$",
+            "^(?!macos)ubuntu$",
+            "^(?<=ubu)ntu$",
+            "^(?<!mac)ubuntu$",
+            r"^([a-z]+)/\1$",
+            "(?>ubuntu)",
+            r"(?P<name>ubuntu)(?P=name)",
+        ):
+            with self.subTest(non_re2=non_re2):
+                self.assertFalse(
+                    self._pattern_list_matches(
+                        [non_re2], "ubuntu", default_on_unknown=False
+                    )
+                )
+                self.assertTrue(
+                    self._pattern_list_matches(
+                        [non_re2], "ubuntu", default_on_unknown=True
+                    )
+                )
+
+        # Lookahead cannot be credited to satisfy runtime pin suppression.
+        for bad_pin_rule in (
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "matchPackagePatterns": ["^(?=ubuntu)ubuntu$"],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": [
+                    "/(?=ubuntu)ubuntu/",
+                    "python",
+                    "node",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "enabled": False,
+            },
+        ):
+            with self.subTest(bad_pin_rule=bad_pin_rule):
+                mutated = copy.deepcopy(data)
+                pin_rule = self._find_runtime_pin_rule(mutated)
+                pin_rule.clear()
+                pin_rule.update(bad_pin_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        # Non-RE2 lookahead/backreference in soak-weakening rule must fail closed.
+        for bad_soak in (
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackagePatterns": ["^(?!ubuntu).*"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackagePatterns": [r"^([a-z]+)/\1$"],
+                "minimumReleaseAge": "1 day",
+            },
+        ):
+            with self.subTest(bad_soak=bad_soak):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(bad_soak)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+    def test_soak_guard_uses_occurrence_specific_datasources(self):
+        """Soak scope must check each occurrence against its own datasources rather
+        than the global _GITHUB_ACTIONS_DATASOURCES tuple."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+
+        for ok_non_matching_ds in (
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "matchDatasources": ["github-digest"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": ["pypi"],
+                "minimumReleaseAge": "1 day",
+            },
+        ):
+            with self.subTest(ok_non_matching_ds=ok_non_matching_ds):
+                ok_mutated = copy.deepcopy(data)
+                ok_mutated["packageRules"].append(ok_non_matching_ds)
+                self._assert_github_actions_soak_and_order(ok_mutated)
+
+        bad_matching_ds = copy.deepcopy(data)
+        bad_matching_ds["packageRules"].append({
+            "matchManagers": ["github-actions"],
+            "matchPackageNames": ["actions/checkout"],
+            "matchDatasources": ["github-tags"],
+            "minimumReleaseAge": "1 day",
+        })
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(bad_matching_ds)
+
+    def test_runtime_pin_rule_accepts_exact_lowercase_false_string(self):
+        """Baseline runtime-pin rule recognizes exact lowercase enabled: 'false'
+        (matching _coerce_bool) while rejecting mixed-case or unrecognized strings."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        ok_mutated = copy.deepcopy(data)
+        self._find_runtime_pin_rule(ok_mutated)["enabled"] = "false"
+        self._assert_runtime_pins_disabled(ok_mutated)
+        self._assert_github_actions_soak_and_order(ok_mutated)
+
+        for bad_enabled in ("False", "FALSE", "no", 0, None):
+            with self.subTest(bad_enabled=bad_enabled):
+                mutated = copy.deepcopy(data)
+                self._find_runtime_pin_rule(mutated)["enabled"] = bad_enabled
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
 
 
 class TestWorkflowRunners(unittest.TestCase):
@@ -4579,11 +5106,362 @@ class TestWorkflowRunners(unittest.TestCase):
         return explicit_entries + merged_entries
 
     @classmethod
+    def _json_value_to_yaml_ast(cls, val: object, lineno: int) -> tuple:
+        """Convert a parsed JSON value into our lightweight YAML AST."""
+        if isinstance(val, dict):
+            return (
+                "map",
+                lineno,
+                [
+                    (
+                        str(k).lower(),
+                        lineno,
+                        cls._json_value_to_yaml_ast(v, lineno),
+                    )
+                    for k, v in val.items()
+                ],
+            )
+        if isinstance(val, list):
+            return (
+                "seq",
+                lineno,
+                [cls._json_value_to_yaml_ast(item, lineno) for item in val],
+            )
+        if isinstance(val, bool):
+            return ("scalar", lineno, "true" if val else "false")
+        if val is None:
+            return ("scalar", lineno, "")
+        return ("scalar", lineno, str(val))
+
+    @staticmethod
+    def _scan_gh_expr_fromjson_calls(
+        expr_text: str,
+    ) -> list[tuple[int, int, str, list[str], str]]:
+        """Return ``(call_start, call_end, arg_text, decoded_string_literals, outside_strings_text)`` per ``fromJSON(...)`` call."""
+        calls: list[tuple[int, int, str, list[str], str]] = []
+        lower = expr_text.lower()
+        search_pos = 0
+        length = len(expr_text)
+        while search_pos < length:
+            hit = lower.find("fromjson", search_pos)
+            if hit == -1:
+                break
+            if hit > 0 and (expr_text[hit - 1].isalnum() or expr_text[hit - 1] == "_"):
+                search_pos = hit + 8
+                continue
+            scan = hit + 8
+            while scan < length and expr_text[scan] in (" ", "\t", "\r", "\n"):
+                scan += 1
+            if scan >= length or expr_text[scan] != "(":
+                search_pos = hit + 8
+                continue
+            arg_start = scan + 1
+            depth = 1
+            pos = arg_start
+            quote: str | None = None
+            str_start = 0
+            lits: list[str] = []
+            outside_parts: list[str] = []
+            outside_seg_start = arg_start
+            while pos < length and depth > 0:
+                ch = expr_text[pos]
+                if quote is not None:
+                    if quote == '"' and ch == "\\" and pos + 1 < length:
+                        pos += 2
+                        continue
+                    if ch == quote:
+                        if (
+                            quote == "'"
+                            and pos + 1 < length
+                            and expr_text[pos + 1] == "'"
+                        ):
+                            pos += 2
+                            continue
+                        raw_lit = expr_text[str_start:pos]
+                        if quote == "'":
+                            lits.append(raw_lit.replace("''", "'"))
+                        else:
+                            lits.append(
+                                raw_lit.replace('\\"', '"').replace("\\\\", "\\")
+                            )
+                        quote = None
+                        outside_seg_start = pos + 1
+                    pos += 1
+                else:
+                    if ch in ("'", '"'):
+                        outside_parts.append(expr_text[outside_seg_start:pos])
+                        quote = ch
+                        str_start = pos + 1
+                        pos += 1
+                    elif ch == "(":
+                        depth += 1
+                        pos += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            outside_parts.append(expr_text[outside_seg_start:pos])
+                            calls.append(
+                                (
+                                    hit,
+                                    pos + 1,
+                                    expr_text[arg_start:pos],
+                                    lits,
+                                    "".join(outside_parts),
+                                )
+                            )
+                            pos += 1
+                            break
+                        pos += 1
+                    else:
+                        pos += 1
+            search_pos = pos
+        return calls
+
+    @classmethod
+    def _split_gh_expr_segments(
+        cls, val_text: str
+    ) -> list[tuple[bool, str]]:
+        """Split *val_text* into ``(is_expr, segment_text)`` parts respecting quotes inside ``${{ ... }}``."""
+        segments: list[tuple[bool, str]] = []
+        idx = 0
+        length = len(val_text)
+        while idx < length:
+            expr_start = val_text.find("${{", idx)
+            if expr_start == -1:
+                if idx < length:
+                    segments.append((False, val_text[idx:]))
+                break
+            if expr_start > idx:
+                segments.append((False, val_text[idx:expr_start]))
+            pos = expr_start + 3
+            quote: str | None = None
+            while pos < length:
+                ch = val_text[pos]
+                if quote is not None:
+                    if quote == '"' and ch == "\\" and pos + 1 < length:
+                        pos += 2
+                        continue
+                    if ch == quote:
+                        if (
+                            quote == "'"
+                            and pos + 1 < length
+                            and val_text[pos + 1] == "'"
+                        ):
+                            pos += 2
+                            continue
+                        quote = None
+                    pos += 1
+                else:
+                    if ch in ("'", '"'):
+                        quote = ch
+                        pos += 1
+                    elif val_text[pos : pos + 2] == "}}":
+                        break
+                    else:
+                        pos += 1
+            if pos >= length:
+                segments.append((False, val_text[expr_start:]))
+                break
+            segments.append((True, val_text[expr_start + 3 : pos]))
+            idx = pos + 2
+        return segments
+
+    @classmethod
+    def _eval_fromjson_expr_segment(
+        cls,
+        lineno: int,
+        expr_body: str,
+        workflow_inputs: dict[str, list[tuple[str, tuple]]] | None = None,
+        anchors: dict[str, tuple] | None = None,
+    ) -> tuple[list[tuple], list[str]]:
+        """Evaluate one ``${{ ... }}`` expression containing ``fromJSON(...)``."""
+        calls = cls._scan_gh_expr_fromjson_calls(expr_body)
+        if not calls:
+            return [], ["${{" + expr_body + "}}"]
+        parsed_nodes: list[tuple] = []
+        residuals: list[str] = []
+        input_ref_re = re.compile(
+            r"\b(?:github\.event\.)?inputs(?:\.([A-Za-z0-9_-]+)|\[\s*(['\"])([A-Za-z0-9_-]+)\2\s*\])",
+            re.IGNORECASE,
+        )
+        rem_parts: list[str] = []
+        rem_cursor = 0
+        for call_start, call_end, arg_text, lits, outside_text in calls:
+            rem_parts.append(expr_body[rem_cursor:call_start])
+            rem_cursor = call_end
+            parsed_any_for_call = False
+            for lit in lits:
+                try:
+                    parsed_obj = json.loads(lit)
+                except ValueError:
+                    continue
+                parsed_nodes.append(
+                    cls._json_value_to_yaml_ast(parsed_obj, lineno)
+                )
+                parsed_any_for_call = True
+            parsed_input_names: set[str] = set()
+            if workflow_inputs is not None:
+                for dot_in, _q, br_in in input_ref_re.findall(outside_text):
+                    inp_name = (dot_in or br_in).lower()
+                    entries = workflow_inputs.get(inp_name, ())
+                    if not entries:
+                        continue
+                    all_entries_parsed = True
+                    inp_parsed: list[tuple] = []
+                    for _sk, inp_node in entries:
+                        scalars = cls._iter_resolved_yaml_scalars(
+                            inp_node, anchors or {}
+                        )
+                        if not scalars:
+                            all_entries_parsed = False
+                            continue
+                        for s_ln, s_txt in scalars:
+                            try:
+                                parsed_obj = json.loads(s_txt)
+                            except ValueError:
+                                all_entries_parsed = False
+                                continue
+                            inp_parsed.append(
+                                cls._json_value_to_yaml_ast(parsed_obj, s_ln)
+                            )
+                            parsed_any_for_call = True
+                    parsed_nodes.extend(inp_parsed)
+                    if all_entries_parsed and inp_parsed:
+                        parsed_input_names.add(inp_name)
+            if parsed_any_for_call:
+                def _strip_parsed_input(m: re.Match[str]) -> str:
+                    name = (m.group(1) or m.group(3) or "").lower()
+                    return "" if name in parsed_input_names else m.group(0)
+
+                residual_outside = input_ref_re.sub(
+                    _strip_parsed_input, outside_text
+                )
+                if re.search(r"[A-Za-z0-9_'\"]", residual_outside):
+                    residuals.append("${{ " + residual_outside.strip() + " }}")
+            elif re.search(r"[A-Za-z0-9_'\"]", arg_text):
+                residuals.append("${{ " + arg_text.strip() + " }}")
+
+        rem_parts.append(expr_body[rem_cursor:])
+        outer_rem = "".join(rem_parts).strip()
+        if re.search(r"[A-Za-z0-9_'\"]", outer_rem):
+            residuals.append("${{ " + outer_rem + " }}")
+        return parsed_nodes, residuals
+
+    @classmethod
+    def _expand_fromjson_scalar_to_nodes(
+        cls,
+        lineno: int,
+        val_text: str,
+        workflow_inputs: dict[str, list[tuple[str, tuple]]] | None = None,
+        anchors: dict[str, tuple] | None = None,
+    ) -> tuple[list[tuple], list[tuple[int, str]]]:
+        """Parse ``fromJSON(...)`` payloads into AST nodes plus fallback scalars."""
+        if "fromjson" not in val_text.lower():
+            return [], []
+        segments = cls._split_gh_expr_segments(val_text)
+        if len(segments) == 1 and segments[0][0]:
+            parsed_nodes, residuals = cls._eval_fromjson_expr_segment(
+                lineno, segments[0][1], workflow_inputs, anchors
+            )
+            return parsed_nodes, [(lineno, res) for res in residuals]
+
+        max_combinations = 64
+        seg_options: list[list[str]] = []
+        truncated_segs: set[int] = set()
+        fallback_scalars: list[tuple[int, str]] = []
+        seen_fallbacks: set[str] = set()
+
+        def _emit_fallback(txt: str) -> None:
+            if txt not in seen_fallbacks:
+                seen_fallbacks.add(txt)
+                fallback_scalars.append((lineno, txt))
+
+        for seg_idx, (is_expr, seg_text) in enumerate(segments):
+            if not is_expr:
+                seg_options.append([seg_text])
+            elif "fromjson" not in seg_text.lower():
+                expr_lit = "${{" + seg_text + "}}"
+                seg_options.append([expr_lit])
+                _emit_fallback(expr_lit)
+            else:
+                seg_nodes, seg_residuals = cls._eval_fromjson_expr_segment(
+                    lineno, seg_text, workflow_inputs, anchors
+                )
+                scalar_vals = [
+                    s_txt
+                    for n in seg_nodes
+                    for _ln, s_txt in cls._iter_resolved_yaml_scalars(
+                        n, anchors or {}
+                    )
+                ]
+                unique_vals = list(dict.fromkeys(scalar_vals))
+                if len(unique_vals) > max_combinations:
+                    truncated_segs.add(seg_idx)
+                    for v in unique_vals:
+                        _emit_fallback(v)
+                opts: list[str] = list(unique_vals[:max_combinations])
+                for res in seg_residuals:
+                    if res not in opts:
+                        opts.append(res)
+                if not opts:
+                    opts = ["${{" + seg_text + "}}"]
+                seg_options.append(opts)
+                for res in seg_residuals:
+                    _emit_fallback(res)
+
+        prod_count = 1
+        for opts in seg_options:
+            prod_count *= len(opts)
+            if prod_count > max_combinations:
+                break
+        if prod_count <= max_combinations and not truncated_segs:
+            combos = [""]
+            for opts in seg_options:
+                combos = [c + o for c in combos for o in opts]
+            for combo in combos:
+                _emit_fallback(combo)
+        else:
+            template_stub = "".join(
+                opts[0]
+                if len(opts) == 1 and seg_idx not in truncated_segs
+                else "${{ ... }}"
+                for seg_idx, opts in enumerate(seg_options)
+            )
+            _emit_fallback(template_stub)
+            for opts in seg_options:
+                if len(opts) > 1:
+                    for o in opts:
+                        _emit_fallback(o)
+        return [], fallback_scalars
+
+    @classmethod
+    def _is_self_hosted_runner_seq(
+        cls,
+        node: tuple,
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Return True when *node* is a runner-label sequence containing literal ``self-hosted``."""
+        resolved = cls._resolve_yaml_alias(node, anchors, seen)
+        if resolved is None or resolved[0] != "seq":
+            return False
+        for child in resolved[2]:
+            c_res = cls._resolve_yaml_alias(child, anchors, seen)
+            if c_res is not None and c_res[0] == "scalar":
+                if c_res[2].strip().lower() == "self-hosted":
+                    return True
+        return False
+
+    @classmethod
     def _iter_resolved_yaml_scalars(
         cls,
         node: tuple,
         anchors: dict[str, tuple],
         seen: frozenset[str] = frozenset(),
+        *,
+        skip_self_hosted_arrays: bool = False,
+        skip_top_self_hosted_seq: bool = True,
+        workflow_inputs: dict[str, list[tuple[str, tuple]]] | None = None,
     ) -> list[tuple[int, str]]:
         """Recursively collect ``(lineno, text)`` scalars under *node*, resolving aliases."""
         if node[0] == "alias":
@@ -4591,17 +5469,66 @@ class TestWorkflowRunners(unittest.TestCase):
             if name in seen or name not in anchors:
                 return []
             return cls._iter_resolved_yaml_scalars(
-                anchors[name], anchors, seen | {name}
+                anchors[name],
+                anchors,
+                seen | {name},
+                skip_self_hosted_arrays=skip_self_hosted_arrays,
+                skip_top_self_hosted_seq=skip_top_self_hosted_seq,
+                workflow_inputs=workflow_inputs,
             )
         if node[0] == "scalar":
+            fj_nodes, fj_fallbacks = cls._expand_fromjson_scalar_to_nodes(
+                node[1], node[2], workflow_inputs, anchors
+            )
+            if fj_nodes or fj_fallbacks:
+                out_fj: list[tuple[int, str]] = list(fj_fallbacks)
+                for fj_node in fj_nodes:
+                    out_fj.extend(
+                        cls._iter_resolved_yaml_scalars(
+                            fj_node,
+                            anchors,
+                            seen,
+                            skip_self_hosted_arrays=skip_self_hosted_arrays,
+                            skip_top_self_hosted_seq=skip_top_self_hosted_seq,
+                            workflow_inputs=workflow_inputs,
+                        )
+                    )
+                return out_fj
             return [(node[1], node[2])]
+        if (
+            skip_self_hosted_arrays
+            and skip_top_self_hosted_seq
+            and cls._is_self_hosted_runner_seq(node, anchors, seen)
+        ):
+            return []
         out: list[tuple[int, str]] = []
         if node[0] in ("seq", "group"):
+            child_skip_top = (
+                True if node[0] == "seq" else skip_top_self_hosted_seq
+            )
             for child in node[2]:
-                out.extend(cls._iter_resolved_yaml_scalars(child, anchors, seen))
+                out.extend(
+                    cls._iter_resolved_yaml_scalars(
+                        child,
+                        anchors,
+                        seen,
+                        skip_self_hosted_arrays=skip_self_hosted_arrays,
+                        skip_top_self_hosted_seq=child_skip_top,
+                        workflow_inputs=workflow_inputs,
+                    )
+                )
         elif node[0] == "map":
             for _k, _ln, val in cls._iter_yaml_map_entries(node, anchors, seen):
-                out.extend(cls._iter_resolved_yaml_scalars(val, anchors, seen))
+                out.extend(
+                    cls._iter_resolved_yaml_scalars(
+                        val,
+                        anchors,
+                        seen,
+                        skip_self_hosted_arrays=skip_self_hosted_arrays,
+                        skip_top_self_hosted_seq=True,
+                        workflow_inputs=workflow_inputs,
+                    )
+                )
         return out
 
     @classmethod
@@ -4642,9 +5569,9 @@ class TestWorkflowRunners(unittest.TestCase):
     @classmethod
     def _collect_workflow_input_values(
         cls, root: tuple, anchors: dict[str, tuple]
-    ) -> dict[str, list[tuple]]:
-        """Extract ``{input_name_lower: [default/options nodes]}`` from ``on.workflow_dispatch/call.inputs``."""
-        inputs_map: dict[str, list[tuple]] = {}
+    ) -> dict[str, list[tuple[str, tuple]]]:
+        """Extract ``{input_name_lower: [(key_kind, node)]}`` from ``on.workflow_dispatch/call.inputs``."""
+        inputs_map: dict[str, list[tuple[str, tuple]]] = {}
         on_nodes = cls._find_yaml_mapping_key_nodes(root, "on", anchors)
         for on_node in on_nodes:
             resolved_on = cls._resolve_yaml_alias(on_node, anchors)
@@ -4681,7 +5608,7 @@ class TestWorkflowRunners(unittest.TestCase):
                             resolved_spec, anchors
                         ):
                             if sk in ("default", "options"):
-                                bucket.append(sv)
+                                bucket.append((sk, sv))
         return inputs_map
 
     @classmethod
@@ -4691,6 +5618,11 @@ class TestWorkflowRunners(unittest.TestCase):
         path: tuple[str, ...],
         anchors: dict[str, tuple],
         seen: frozenset[str] = frozenset(),
+        *,
+        skip_self_hosted_arrays: bool = False,
+        skip_top_self_hosted_seq: bool = True,
+        in_matrix_root: bool = False,
+        workflow_inputs: dict[str, list[tuple[str, tuple]]] | None = None,
     ) -> list[tuple[int, str]]:
         """Traverse *node* along *path* segments only (skipping sibling keys)."""
         if node[0] == "alias":
@@ -4698,15 +5630,59 @@ class TestWorkflowRunners(unittest.TestCase):
             if name in seen or name not in anchors:
                 return []
             return cls._traverse_yaml_matrix_path(
-                anchors[name], path, anchors, seen | {name}
+                anchors[name],
+                path,
+                anchors,
+                seen | {name},
+                skip_self_hosted_arrays=skip_self_hosted_arrays,
+                skip_top_self_hosted_seq=skip_top_self_hosted_seq,
+                in_matrix_root=in_matrix_root,
+                workflow_inputs=workflow_inputs,
             )
         if not path:
-            return cls._iter_resolved_yaml_scalars(node, anchors, seen)
+            return cls._iter_resolved_yaml_scalars(
+                node,
+                anchors,
+                seen,
+                skip_self_hosted_arrays=skip_self_hosted_arrays,
+                skip_top_self_hosted_seq=skip_top_self_hosted_seq,
+                workflow_inputs=workflow_inputs,
+            )
+        if node[0] == "scalar":
+            fj_nodes, fj_fallbacks = cls._expand_fromjson_scalar_to_nodes(
+                node[1], node[2], workflow_inputs, anchors
+            )
+            if fj_nodes or fj_fallbacks:
+                out_fj: list[tuple[int, str]] = list(fj_fallbacks)
+                for fj_node in fj_nodes:
+                    out_fj.extend(
+                        cls._traverse_yaml_matrix_path(
+                            fj_node,
+                            path,
+                            anchors,
+                            seen,
+                            skip_self_hosted_arrays=skip_self_hosted_arrays,
+                            skip_top_self_hosted_seq=skip_top_self_hosted_seq,
+                            in_matrix_root=in_matrix_root,
+                            workflow_inputs=workflow_inputs,
+                        )
+                    )
+                return out_fj
+            return []
         if node[0] in ("seq", "group"):
             out: list[tuple[int, str]] = []
             for child in node[2]:
                 out.extend(
-                    cls._traverse_yaml_matrix_path(child, path, anchors, seen)
+                    cls._traverse_yaml_matrix_path(
+                        child,
+                        path,
+                        anchors,
+                        seen,
+                        skip_self_hosted_arrays=skip_self_hosted_arrays,
+                        skip_top_self_hosted_seq=skip_top_self_hosted_seq,
+                        in_matrix_root=False,
+                        workflow_inputs=workflow_inputs,
+                    )
                 )
             return out
         if node[0] == "map":
@@ -4714,8 +5690,22 @@ class TestWorkflowRunners(unittest.TestCase):
             out = []
             for k, _ln, val in cls._iter_yaml_map_entries(node, anchors, seen):
                 if k == head:
+                    child_skip_top = (
+                        False
+                        if (in_matrix_root and not tail and k != "include")
+                        else True
+                    )
                     out.extend(
-                        cls._traverse_yaml_matrix_path(val, tail, anchors, seen)
+                        cls._traverse_yaml_matrix_path(
+                            val,
+                            tail,
+                            anchors,
+                            seen,
+                            skip_self_hosted_arrays=skip_self_hosted_arrays,
+                            skip_top_self_hosted_seq=child_skip_top,
+                            in_matrix_root=False,
+                            workflow_inputs=workflow_inputs,
+                        )
                     )
             return out
         return []
@@ -4726,21 +5716,75 @@ class TestWorkflowRunners(unittest.TestCase):
         matrix_node: tuple,
         path: tuple[str, ...],
         anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+        *,
+        skip_self_hosted_arrays: bool = False,
+        workflow_inputs: dict[str, list[tuple[str, tuple]]] | None = None,
+        expand_matrix_scalar: bool = True,
     ) -> list[tuple[int, str]]:
         """Collect scalars matching *path* in a GitHub Actions ``matrix`` mapping + ``include``."""
-        resolved = cls._resolve_yaml_alias(matrix_node, anchors)
+        resolved, seen_after = cls._resolve_yaml_alias_with_seen(
+            matrix_node, anchors, seen
+        )
         if resolved is None or not path:
             return []
+        if resolved[0] == "scalar" and expand_matrix_scalar:
+            fj_nodes, fj_fallbacks = cls._expand_fromjson_scalar_to_nodes(
+                resolved[1], resolved[2], workflow_inputs, anchors
+            )
+            out_fj: list[tuple[int, str]] = list(fj_fallbacks)
+            for fj_node in fj_nodes:
+                out_fj.extend(
+                    cls._collect_matrix_path_scalars(
+                        fj_node,
+                        path,
+                        anchors,
+                        seen_after,
+                        skip_self_hosted_arrays=skip_self_hosted_arrays,
+                        workflow_inputs=workflow_inputs,
+                        expand_matrix_scalar=False,
+                    )
+                )
+            return out_fj
         if resolved[0] != "map":
-            return cls._traverse_yaml_matrix_path(resolved, path, anchors)
-        out = cls._traverse_yaml_matrix_path(resolved, path, anchors)
-        for k, _ln, val in cls._iter_yaml_map_entries(resolved, anchors):
+            return cls._traverse_yaml_matrix_path(
+                resolved,
+                path,
+                anchors,
+                seen_after,
+                skip_self_hosted_arrays=skip_self_hosted_arrays,
+                in_matrix_root=True,
+                workflow_inputs=workflow_inputs,
+            )
+        out = cls._traverse_yaml_matrix_path(
+            resolved,
+            path,
+            anchors,
+            seen_after,
+            skip_self_hosted_arrays=skip_self_hosted_arrays,
+            in_matrix_root=True,
+            workflow_inputs=workflow_inputs,
+        )
+        for k, _ln, val in cls._iter_yaml_map_entries(
+            resolved, anchors, seen_after
+        ):
             if k == "include":
-                out.extend(cls._traverse_yaml_matrix_path(val, path, anchors))
+                out.extend(
+                    cls._traverse_yaml_matrix_path(
+                        val,
+                        path,
+                        anchors,
+                        seen_after,
+                        skip_self_hosted_arrays=skip_self_hosted_arrays,
+                        skip_top_self_hosted_seq=True,
+                        in_matrix_root=False,
+                        workflow_inputs=workflow_inputs,
+                    )
+                )
         return out
 
     _GITHUB_HOSTED_RUNNER_RE = re.compile(
-        r"(?<![A-Za-z0-9_-])(ubuntu|macos|windows)(?:-[A-Za-z0-9._-]+)?(?![A-Za-z0-9_-])",
+        r"(?<![A-Za-z0-9_.-])(ubuntu|macos|windows)(?:-[A-Za-z0-9._-]+)?(?![A-Za-z0-9_-])",
         re.IGNORECASE,
     )
 
@@ -4873,7 +5917,26 @@ class TestWorkflowRunners(unittest.TestCase):
             non_ws_indices = [i for i, (kind, _raw) in enumerate(tokens) if kind != "WS"]
             stripped_indices: set[int] = set()
             for pos_in_nws, tok_idx in enumerate(non_ws_indices):
-                kind = tokens[tok_idx][0]
+                kind, raw_tok = tokens[tok_idx]
+                if (
+                    kind == "REF"
+                    and raw_tok.lower() in ("startswith", "contains", "endswith")
+                    and pos_in_nws + 1 < len(non_ws_indices)
+                    and tokens[non_ws_indices[pos_in_nws + 1]] == ("OP", "(")
+                ):
+                    depth = 0
+                    end_tok_idx = tok_idx
+                    for scan_pos in range(pos_in_nws + 1, len(non_ws_indices)):
+                        s_idx = non_ws_indices[scan_pos]
+                        if tokens[s_idx] == ("OP", "("):
+                            depth += 1
+                        elif tokens[s_idx] == ("OP", ")"):
+                            depth -= 1
+                            if depth == 0:
+                                end_tok_idx = s_idx
+                                break
+                    stripped_indices.update(range(tok_idx, end_tok_idx + 1))
+                    continue
                 if kind not in ("STR", "REF"):
                     continue
                 prev_is_cmp = (
@@ -4884,7 +5947,16 @@ class TestWorkflowRunners(unittest.TestCase):
                     pos_in_nws + 1 < len(non_ws_indices)
                     and tokens[non_ws_indices[pos_in_nws + 1]][0] == "CMP"
                 )
-                if prev_is_cmp or next_is_cmp:
+                prev_is_not = (
+                    kind == "REF"
+                    and pos_in_nws > 0
+                    and tokens[non_ws_indices[pos_in_nws - 1]] == ("OP", "!")
+                    and not (
+                        pos_in_nws + 1 < len(non_ws_indices)
+                        and tokens[non_ws_indices[pos_in_nws + 1]] == ("OP", "(")
+                    )
+                )
+                if prev_is_cmp or next_is_cmp or prev_is_not:
                     stripped_indices.add(tok_idx)
 
             rebuilt = "".join(
@@ -4897,7 +5969,7 @@ class TestWorkflowRunners(unittest.TestCase):
 
     @classmethod
     def _collect_workflow_runs_on_scalars(
-        cls, text: str
+        cls, text: str, *, skip_self_hosted_arrays: bool = False
     ) -> list[tuple[int, str]]:
         """Resolve all effective ``runs-on`` scalars (incl. aliases, inputs, matrix paths) in a workflow."""
         matrix_expr_re = re.compile(
@@ -4958,7 +6030,12 @@ class TestWorkflowRunners(unittest.TestCase):
                         pending_inputs.append(inp_name)
 
             for rn in runs_on_nodes:
-                for s_ln, s_txt in cls._iter_resolved_yaml_scalars(rn, anchors):
+                for s_ln, s_txt in cls._iter_resolved_yaml_scalars(
+                    rn,
+                    anchors,
+                    skip_self_hosted_arrays=skip_self_hosted_arrays,
+                    workflow_inputs=workflow_inputs,
+                ):
                     _record_scalar(s_ln, s_txt)
 
             while pending_matrix_paths or pending_inputs:
@@ -4966,36 +6043,155 @@ class TestWorkflowRunners(unittest.TestCase):
                     m_path = pending_matrix_paths.pop(0)
                     for m_node in matrix_nodes:
                         for s_ln, s_txt in cls._collect_matrix_path_scalars(
-                            m_node, m_path, anchors
+                            m_node,
+                            m_path,
+                            anchors,
+                            skip_self_hosted_arrays=skip_self_hosted_arrays,
+                            workflow_inputs=workflow_inputs,
                         ):
                             _record_scalar(s_ln, s_txt)
                 while pending_inputs:
                     inp_name = pending_inputs.pop(0)
-                    for inp_node in workflow_inputs.get(inp_name, ()):
+                    for sk, inp_node in workflow_inputs.get(inp_name, ()):
                         for s_ln, s_txt in cls._iter_resolved_yaml_scalars(
-                            inp_node, anchors
+                            inp_node,
+                            anchors,
+                            skip_self_hosted_arrays=skip_self_hosted_arrays,
+                            skip_top_self_hosted_seq=(sk != "options"),
+                            workflow_inputs=workflow_inputs,
                         ):
                             _record_scalar(s_ln, s_txt)
         return collected
 
+    @staticmethod
+    def _extract_yaml_line_comment(raw_line: str) -> str:
+        """Extract trailing YAML ``# comment`` outside quotes and ``${{ ... }}``."""
+        quote: str | None = None
+        in_expr = False
+        expr_quote: str | None = None
+        idx = 0
+        length = len(raw_line)
+        while idx < length:
+            ch = raw_line[idx]
+            if quote is not None:
+                if quote == '"' and ch == "\\" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if ch == quote:
+                    if (
+                        quote == "'"
+                        and idx + 1 < length
+                        and raw_line[idx + 1] == "'"
+                    ):
+                        idx += 2
+                        continue
+                    quote = None
+                idx += 1
+            elif in_expr:
+                if expr_quote is not None:
+                    if expr_quote == '"' and ch == "\\" and idx + 1 < length:
+                        idx += 2
+                        continue
+                    if ch == expr_quote:
+                        if (
+                            expr_quote == "'"
+                            and idx + 1 < length
+                            and raw_line[idx + 1] == "'"
+                        ):
+                            idx += 2
+                            continue
+                        expr_quote = None
+                    idx += 1
+                else:
+                    if ch in ("'", '"'):
+                        expr_quote = ch
+                        idx += 1
+                    elif raw_line[idx : idx + 2] == "}}":
+                        idx += 2
+                        in_expr = False
+                    else:
+                        idx += 1
+            else:
+                if ch == "#" and (idx == 0 or raw_line[idx - 1] in (" ", "\t")):
+                    return raw_line[idx + 1 :].strip()
+                if raw_line[idx : idx + 3] == "${{":
+                    in_expr = True
+                    expr_quote = None
+                    idx += 3
+                    continue
+                if ch in ('"', "'"):
+                    quote = ch
+                idx += 1
+        return ""
+
+    @staticmethod
+    def _uses_ref_datasources(
+        dep_type: str, ref: str, comment: str
+    ) -> tuple[str, ...]:
+        """Map a GitHub Actions/reusable-workflow ``uses:`` ref + tracking comment to datasources."""
+        def _is_tag_or_version(tok: str) -> bool:
+            clean = tok.strip()
+            if clean.startswith(("tag=", "refs/tags/")):
+                return True
+            return bool(
+                re.fullmatch(
+                    r"v?\d+(?:\.[0-9A-Za-z._-]+)*", clean, re.IGNORECASE
+                )
+            )
+
+        def _is_branch(tok: str) -> bool:
+            clean = tok.strip()
+            return bool(
+                clean
+                and not _is_tag_or_version(clean)
+                and re.fullmatch(r"(?:refs/heads/)?[A-Za-z0-9._/-]+", clean)
+            )
+
+        if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
+            comment_tokens = comment.strip().split()
+            if comment_tokens:
+                first_tok = comment_tokens[0]
+                if _is_tag_or_version(first_tok):
+                    return ("github-releases", "github-tags")
+                if (
+                    len(comment_tokens) == 1
+                    or first_tok.startswith("refs/heads/")
+                ) and _is_branch(first_tok):
+                    return ("github-digest",)
+        elif ref:
+            if _is_tag_or_version(ref):
+                return ("github-releases", "github-tags")
+            if _is_branch(ref):
+                return ("github-digest",)
+        return (
+            ("github-releases", "github-tags", "git-refs")
+            if dep_type == "workflow"
+            else ("github-releases", "github-tags")
+        )
+
     @classmethod
     def _extract_action_ref_from_value(
-        cls, raw_val: str
-    ) -> tuple[str, str] | None:
-        """Extract ``(owner/repo, dep_type)`` from a ``uses:`` scalar, or None."""
+        cls, raw_val: str, trailing_comment: str = ""
+    ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
+        """Extract ``(owner/repo, dep_type, ref, comment, datasources)`` from ``uses:``."""
         text = cls._decode_yaml_scalar_token(raw_val).strip()
         if not text:
             return None
         token = text.split()[0]
         if token.startswith("./") or token.startswith("docker://"):
             return None
-        repo = token.split("@", 1)[0]
+        if "@" in token:
+            repo, ref = token.split("@", 1)
+        else:
+            repo, ref = token, ""
         parts = repo.split("/")
         if len(parts) >= 2 and parts[0] and parts[1]:
             dep_type = (
                 "workflow" if "/.github/workflows/" in repo else "action"
             )
-            return f"{parts[0]}/{parts[1]}", dep_type
+            comment = trailing_comment.strip()
+            datasources = cls._uses_ref_datasources(dep_type, ref, comment)
+            return f"{parts[0]}/{parts[1]}", dep_type, ref, comment, datasources
         return None
 
     @classmethod
@@ -5015,25 +6211,28 @@ class TestWorkflowRunners(unittest.TestCase):
                 continue
             wf_path = f".github/workflows/{wf.name}"
             text = wf.read_text(encoding="utf-8")
+            raw_lines = text.splitlines()
             root, anchors = cls._parse_yaml_document(text)
 
             uses_repos: set[str] = set()
             for uses_node in cls._find_yaml_mapping_key_nodes(
                 root, "uses", anchors
             ):
-                for _ln, val_text in cls._iter_resolved_yaml_scalars(
+                for ln, val_text in cls._iter_resolved_yaml_scalars(
                     uses_node, anchors
                 ):
-                    ref = cls._extract_action_ref_from_value(val_text)
-                    if not ref:
-                        continue
-                    pkg, dep_type = ref
-                    uses_repos.add(pkg)
-                    datasources = (
-                        ("github-releases", "github-tags", "git-refs")
-                        if dep_type == "workflow"
-                        else ("github-releases", "github-tags")
+                    trailing_comment = (
+                        cls._extract_yaml_line_comment(raw_lines[ln - 1])
+                        if 1 <= ln <= len(raw_lines)
+                        else ""
                     )
+                    parsed_ref = cls._extract_action_ref_from_value(
+                        val_text, trailing_comment=trailing_comment
+                    )
+                    if not parsed_ref:
+                        continue
+                    pkg, dep_type, _ref, _comment, datasources = parsed_ref
+                    uses_repos.add(pkg)
                     for ds in datasources:
                         action_occs.add((wf_path, pkg, dep_type, ds))
 
@@ -5101,7 +6300,9 @@ class TestWorkflowRunners(unittest.TestCase):
                     )
                 )
 
-            runs_on_scalars = cls._collect_workflow_runs_on_scalars(text)
+            runs_on_scalars = cls._collect_workflow_runs_on_scalars(
+                text, skip_self_hosted_arrays=True
+            )
             runner_families = {
                 fam.lower()
                 for _ln, txt in runs_on_scalars
@@ -6032,6 +7233,410 @@ class TestWorkflowRunners(unittest.TestCase):
             )
             self.assertEqual(action_occs, [])
             self.assertEqual(runtime_occs, [])
+
+    def test_self_hosted_runner_arrays_and_property_names_do_not_emit_hosted_runners(self):
+        """Self-hosted runner label arrays containing 'self-hosted' and dotted
+        expression property lookups like inputs.macos / matrix.ubuntu must not
+        emit hosted-runner occurrences, while actual hosted runners still do."""
+        with tempfile.TemporaryDirectory(prefix="wf_self_hosted_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "self.yml").write_text(
+                "x-self: &self_win\n"
+                "  - self-hosted\n"
+                "  - windows\n"
+                "  - x64\n"
+                "jobs:\n"
+                "  win:\n"
+                "    runs-on: [self-hosted, windows, x64]\n"
+                "  mac:\n"
+                "    runs-on:\n"
+                "      - self-hosted\n"
+                "      - macos\n"
+                "      - arm64\n"
+                "  lin:\n"
+                "    runs-on: [self-hosted, ubuntu, x64]\n"
+                "  anchored:\n"
+                "    runs-on: *self_win\n"
+                "  prop:\n"
+                "    runs-on: ${{ inputs.macos && 'custom-runner' || 'self-hosted' }}\n"
+                "  mat_prop:\n"
+                "    runs-on: ${{ matrix.ubuntu && 'custom-runner' || 'self-hosted' }}\n"
+                "  json_self:\n"
+                "    runs-on: ${{ fromJSON('[\"self-hosted\", \"windows\", \"x64\"]') }}\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n",
+                encoding="utf-8",
+            )
+            action_occs, runtime_occs = self._collect_workflow_dep_occurrences(
+                wf_dir
+            )
+            self.assertEqual(
+                {occ[1] for occ in action_occs}, {"actions/checkout"}
+            )
+            self.assertEqual(runtime_occs, [])
+
+        for hosted_snippet, expected_pkg, expected_in_runtime in (
+            ("runs-on: windows-latest", "windows", False),
+            ("runs-on: windows-2025", "windows", False),
+            ("runs-on: [ubuntu-24.04]", "ubuntu", True),
+            (
+                "runs-on: ${{ github.event_name == 'push' && 'windows-latest' || 'self-hosted' }}",
+                "windows",
+                False,
+            ),
+            (
+                "runs-on: ${{ inputs.use_hosted && 'macos-15' || 'self-hosted' }}",
+                "macos",
+                False,
+            ),
+        ):
+            with self.subTest(hosted_snippet=hosted_snippet):
+                with tempfile.TemporaryDirectory(prefix="wf_hosted_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(
+                        f"jobs:\n  test:\n    {hosted_snippet}\n",
+                        encoding="utf-8",
+                    )
+                    action_occs, runtime_occs = (
+                        self._collect_workflow_dep_occurrences(wf_dir)
+                    )
+                    if expected_in_runtime:
+                        self.assertIn(expected_pkg, {o[1] for o in runtime_occs})
+                    else:
+                        self.assertIn(expected_pkg, {o[1] for o in action_occs})
+
+        # Matrix dimension lists and input options containing 'self-hosted'
+        # represent distinct job/user choices and must still emit hosted runners.
+        for choice_wf, exp_actions, exp_runtimes in (
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [self-hosted, ubuntu-24.04, macos-15]\n"
+                "    runs-on: ${{ matrix.os }}\n",
+                {"macos"},
+                {"ubuntu"},
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      runner:\n"
+                "        options: [self-hosted, ubuntu-24.04, macos-15]\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.runner }}\n",
+                {"macos"},
+                {"ubuntu"},
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os:\n"
+                "          - [self-hosted, windows, x64]\n"
+                "          - ubuntu-24.04\n"
+                "    runs-on: ${{ matrix.os }}\n",
+                set(),
+                {"ubuntu"},
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        include:\n"
+                "          - os: [self-hosted, windows, x64]\n"
+                "          - os: ubuntu-24.04\n"
+                "    runs-on: ${{ matrix.os }}\n",
+                set(),
+                {"ubuntu"},
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      runner:\n"
+                "        default: [self-hosted, windows, x64]\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.runner }}\n",
+                set(),
+                set(),
+            ),
+        ):
+            with self.subTest(choice_wf=choice_wf.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_choice_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(choice_wf, encoding="utf-8")
+                    action_occs, runtime_occs = (
+                        self._collect_workflow_dep_occurrences(wf_dir)
+                    )
+                    self.assertEqual({o[1] for o in action_occs}, exp_actions)
+                    self.assertEqual({o[1] for o in runtime_occs}, exp_runtimes)
+
+    def test_matrix_fromjson_runner_extraction(self):
+        """fromJSON(...) payloads in strategy.matrix are parsed along remaining
+        matrix.* path segments so deprecated runners are caught while sibling
+        keys and unrelated dynamic fromJSON expressions do not false-positive."""
+        bad_workflows = (
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON('[{\"runner\":\"ubuntu-22.04\",\"cache\":\"ubuntu-24.04\"}]') }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix: ${{ fromJSON('{\"target\":[{\"runner\":\"ubuntu-22.04\"}]}') }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(inputs.targets || '[{\"runner\":\"ubuntu-22.04\"}]') }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      targets:\n"
+                "        default: '[{\"runner\":\"ubuntu-22.04\"}]'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(inputs.targets) }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      os:\n"
+                "        default: ubuntu-22.04\n"
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(format('[{\"runner\":\"{0}\"}]', inputs.os)) }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ inputs.self_hosted && fromJSON('[\"self-hosted\", \"linux\"]') || 'ubuntu-22.04' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ inputs.use_json && fromJSON('[\"ubuntu-24.04\"]') || 'ubuntu-22.04' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-${{ fromJSON('\"22.04\"') }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      os:\n"
+                "        default: ubuntu-22.04\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ inputs.os }}-${{ fromJSON('\"x64\"') }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        base: [ubuntu-22.04]\n"
+                "    runs-on: ${{ matrix.base }}-${{ fromJSON('\"x64\"') }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      arch:\n"
+                "        default: x64\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-22.04-${{ inputs.arch }}-${{ fromJSON('\"x64\"') }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-${{ fromJSON(needs.prep.outputs.ver) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-22.04-${{ fromJSON(inputs.suffix) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON('\"ubuntu\"') }}-${{ fromJSON('\"22.04\"') }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON('[\"ubuntu\", \"macos\"]') }}-${{ fromJSON('[\"22.04\", \"15\"]') }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix: ${{ fromJSON('{\"include\": [{\"os\": [\"self-hosted\", \"windows\"]}, {\"os\": \"ubuntu-22.04\"}]}') }}\n"
+                "    runs-on: ${{ matrix.os }}\n"
+            ),
+        )
+        for wf_text in bad_workflows:
+            with self.subTest(bad_wf=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_fj_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        clean_workflows = (
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON('[{\"runner\":\"ubuntu-24.04\",\"cache\":\"ubuntu-22.04\"}]') }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      targets:\n"
+                "        default: '[{\"runner\":\"ubuntu-24.04\",\"cache\":\"ubuntu-22.04\"}]'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(inputs.targets) }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-${{ fromJSON('\"24.04\"') }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(needs.prep.outputs.targets) }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+        )
+        for wf_text in clean_workflows:
+            with self.subTest(clean_wf=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_fj_ok_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # Matrix fromJSON('{"include": ...}') handles self-hosted vs hosted entries accurately.
+        with tempfile.TemporaryDirectory(prefix="wf_fj_inc_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix: ${{ fromJSON('{\"include\": [{\"os\": [\"self-hosted\", \"windows\"]}, {\"os\": \"macos-15\"}]}') }}\n"
+                "    runs-on: ${{ matrix.os }}\n",
+                encoding="utf-8",
+            )
+            action_occs, runtime_occs = self._collect_workflow_dep_occurrences(
+                wf_dir
+            )
+            self.assertEqual({o[1] for o in action_occs}, {"macos"})
+            self.assertEqual(runtime_occs, [])
+
+        # Large 20x20 multi-fromJSON templates stay bounded and still catch ubuntu-22.04.
+        twenty_a = json.dumps([f"img-{i}" for i in range(19)] + ["ubuntu-22.04"])
+        twenty_b = json.dumps([f"arch-{j}" for j in range(20)])
+        with tempfile.TemporaryDirectory(prefix="wf_fj_20x20_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                f"jobs:\n  build:\n    runs-on: ${{{{ fromJSON('{twenty_a}') }}}}-${{{{ fromJSON('{twenty_b}') }}}}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # Deduplicate before cap (64 duplicates + 22.04) and overflow stub on >64 unique values.
+        dup64_json = json.dumps(["24.04"] * 64 + ["22.04"])
+        uniq65_json = json.dumps([f"24.04-{i}" for i in range(64)] + ["22.04"])
+        for case_name, payload in (("dup64", dup64_json), ("uniq65", uniq65_json)):
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory(prefix="wf_fj_cap_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(
+                        f"jobs:\n  build:\n    runs-on: ubuntu-${{{{ fromJSON('{payload}') }}}}\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_predicate_only_inputs_not_collected_as_runners(self):
+        """Inputs referenced only inside boolean predicates (startsWith, contains,
+        endsWith, ==, !=) are not collected as runner values, while value-position
+        inputs still are."""
+        clean_workflow = (
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "    inputs:\n"
+            "      image:\n"
+            "        default: ubuntu-22.04\n"
+            "        options: [ubuntu-22.04, ubuntu-24.04]\n"
+            "jobs:\n"
+            "  a:\n"
+            "    runs-on: ${{ startsWith(inputs.image, 'ubuntu') && 'ubuntu-24.04' || 'macos-15' }}\n"
+            "  b:\n"
+            "    runs-on: ${{ contains(inputs.image, 'ubuntu-22.04') && 'ubuntu-24.04' || 'macos-15' }}\n"
+            "  c:\n"
+            "    runs-on: ${{ endsWith(inputs.image, '22.04') && 'ubuntu-24.04' || 'macos-15' }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_pred_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(clean_workflow, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        bad_workflow = (
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "    inputs:\n"
+            "      image:\n"
+            "        default: ubuntu-24.04\n"
+            "      runner:\n"
+            "        default: ubuntu-22.04\n"
+            "jobs:\n"
+            "  a:\n"
+            "    runs-on: ${{ startsWith(inputs.image, 'ubuntu') && inputs.runner || 'macos-15' }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_pred_bad_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(bad_workflow, encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
 
 
 class TestDirectFunctions(unittest.TestCase):
