@@ -20,8 +20,6 @@ import sys
 
 sys.dont_write_bytecode = True
 
-from collections import Counter
-import copy
 import importlib
 import json
 import os
@@ -835,473 +833,34 @@ def _update_last_assistant_from_steps(
     state_mod.remember_reply_text(state, last_text, privacy_mode)
 
 
-def _tx_identity(st: Mapping[str, Any]) -> tuple[Any, Any, Any]:
-  return (
-      st.get("transcript_inode"),
-      st.get("transcript_path_hash"),
-      st.get("transcript_path"),
-  )
-
-
-def _merge_3way_int_set(
-    live_vals: Any,
-    pre_vals: Any,
-    staged_vals: Any,
+def _spawn_drainer(
+    cfg: Any,
+    rows: list[dict[str, Any]],
+    env_map: Mapping[str, str],
     *,
-    cap: int | None = None,
-) -> list[int]:
-  live_set = {
-      int(x)
-      for x in (live_vals or [])
-      if isinstance(x, int) and not isinstance(x, bool)
-  }
-  pre_set = {
-      int(x)
-      for x in (pre_vals or [])
-      if isinstance(x, int) and not isinstance(x, bool)
-  }
-  staged_set = {
-      int(x)
-      for x in (staged_vals or [])
-      if isinstance(x, int) and not isinstance(x, bool)
-  }
-  merged = sorted((live_set | (staged_set - pre_set)) - (pre_set - staged_set))
-  return merged[-cap:] if cap is not None else merged
-
-
-def _merge_3way_str_list(
-    live_vals: Any,
-    pre_vals: Any,
-    staged_vals: Any,
-    *,
-    cap: int | None = None,
-) -> list[str]:
-  live_list = [str(x) for x in (live_vals or []) if isinstance(x, str) and x]
-  pre_set = {str(x) for x in (pre_vals or []) if isinstance(x, str) and x}
-  staged_list = [str(x) for x in (staged_vals or []) if isinstance(x, str) and x]
-  staged_set = set(staged_list)
-  removed = pre_set - staged_set
-  out: list[str] = []
-  seen: set[str] = set()
-  for item in live_list:
-    if item not in removed and item not in seen:
-      out.append(item)
-      seen.add(item)
-  for item in staged_list:
-    if item not in pre_set and item not in seen:
-      out.append(item)
-      seen.add(item)
-  return out[-cap:] if cap is not None else out
-
-
-def _merge_3way_str_multiset(
-    live_vals: Any,
-    pre_vals: Any,
-    staged_vals: Any,
-    *,
-    cap: int | None = None,
-) -> list[str]:
-  """3-way merges an ordered multiset of strings without collapsing duplicates."""
-  live_list = [str(x) for x in (live_vals or []) if isinstance(x, str) and x]
-  pre_list = [str(x) for x in (pre_vals or []) if isinstance(x, str) and x]
-  staged_list = [str(x) for x in (staged_vals or []) if isinstance(x, str) and x]
-  pre_counts = Counter(pre_list)
-  staged_counts = Counter(staged_list)
-  removed = pre_counts - staged_counts
-  added = staged_counts - pre_counts
-  out: list[str] = []
-  for item in live_list:
-    if removed[item] > 0:
-      removed[item] -= 1
-      continue
-    out.append(item)
-  for item in staged_list:
-    if added[item] > 0:
-      added[item] -= 1
-      out.append(item)
-  return out[-cap:] if cap is not None else out
-
-
-def _turn_entry_key(entry: Mapping[str, Any]) -> tuple[Any, Any, Any, Any]:
-  return (entry.get("h"), entry.get("n"), entry.get("t"), entry.get("s"))
-
-
-def _merge_3way_pending_turns(
-    live_vals: Any,
-    pre_vals: Any,
-    staged_vals: Any,
-    *,
-    cap: int = 32,
-) -> list[dict[str, Any]]:
-  live_list = [dict(x) for x in (live_vals or []) if isinstance(x, Mapping)]
-  pre_keys = {
-      _turn_entry_key(x) for x in (pre_vals or []) if isinstance(x, Mapping)
-  }
-  staged_list = [dict(x) for x in (staged_vals or []) if isinstance(x, Mapping)]
-  staged_keys = {_turn_entry_key(x) for x in staged_list}
-  removed = pre_keys - staged_keys
-  out: list[dict[str, Any]] = []
-  seen: set[tuple[Any, Any, Any, Any]] = set()
-  for item in live_list:
-    key = _turn_entry_key(item)
-    if key not in removed and key not in seen:
-      out.append(copy.deepcopy(item))
-      seen.add(key)
-  for item in staged_list:
-    key = _turn_entry_key(item)
-    if key not in pre_keys and key not in seen:
-      out.append(copy.deepcopy(item))
-      seen.add(key)
-  return out[-cap:]
-
-
-def _merge_3way_dict(
-    live_map: Any,
-    pre_map: Any,
-    staged_map: Any,
-    *,
-    skip_add_keys: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-  if not isinstance(staged_map, Mapping):
-    return copy.deepcopy(dict(live_map)) if isinstance(live_map, Mapping) else {}
-  base_pre = pre_map if isinstance(pre_map, Mapping) else {}
-  out_map = copy.deepcopy(dict(live_map)) if isinstance(live_map, Mapping) else {}
-  for mk, mv in staged_map.items():
-    if skip_add_keys is not None and mk in skip_add_keys:
-      continue
-    if mk not in base_pre or base_pre.get(mk) != mv:
-      out_map[mk] = copy.deepcopy(mv)
-  for mk in base_pre:
-    if mk not in staged_map and out_map.get(mk) == base_pre.get(mk):
-      out_map.pop(mk, None)
-  return out_map
-
-
-_PER_TURN_LIFECYCLE_KEYS: tuple[str, ...] = (
-    "invocation_num",
-    "invocation_id",
-    "trace_id",
-    "invocation_span_id",
-    "invocation_start_ms",
-    "turn_active",
-    "turn_awaiting_user_input",
-    "turn_preseeded",
-    "turn_preseed_textless",
-    "turn_preseed_user_step_index",
-    "backlog_post_inv_seen",
-    "turn_user_hash",
-    "pre_inv_step_baseline",
-    "fallback_seq",
-    "current_call_index",
-    "pending_llm_call_indices",
-    "llm_call_bounds",
-    "emitted_planner_call_indices",
-    "emitted_planner_step_calls",
-    "last_assistant_text",
-    "last_assistant_text_bytes",
-    "last_assistant_text_truncated",
-    "pending_planner_tool_names",
-    "awaiting_emitted_steps",
-    "transcript_emitted_user_hashes",
-)
-
-
-def _merge_tool_span_maps(
-    live_st: dict[str, Any],
-    pre_state: Mapping[str, Any],
-    staged_st: Mapping[str, Any],
-    *,
-    include_open: bool,
+    state_mod: Any,
+    drainer_fn: Callable[[Any], Any] | None = None,
 ) -> None:
-  keys = (
-      ("completed_tool_spans", "step_tool_meta", "open_tool_spans")
-      if include_open
-      else ("completed_tool_spans", "step_tool_meta")
-  )
-  for map_key in keys:
-    skip_keys = (
-        live_st.get("completed_tool_spans")
-        if map_key == "open_tool_spans"
-        and isinstance(live_st.get("completed_tool_spans"), Mapping)
-        else None
-    )
-    live_st[map_key] = _merge_3way_dict(
-        live_st.get(map_key),
-        pre_state.get(map_key),
-        staged_st.get(map_key),
-        skip_add_keys=skip_keys,
-    )
-
-
-def _merge_staged_state(
-    live_st: dict[str, Any],
-    pre_state: Mapping[str, Any],
-    staged_st: Mapping[str, Any],
-) -> None:
-  """Commits ``staged_st`` into ``live_st`` without clobbering concurrent hooks."""
-  if live_st.get("updated_at") == pre_state.get("updated_at"):
-    live_st.clear()
-    live_st.update(copy.deepcopy(dict(staged_st)))
+  if not rows:
+    return
+  if not cfg.dry_run and (not cfg.gcp_project or not cfg.dataset):
+    return
+  if cfg.dry_run or (env_map.get("BQAA_NO_SPAWN_DRAINER") or "").strip() == "1":
     return
 
-  # A concurrent hook modified live_st between Phase 1 and Phase 2; perform a
-  # rotation-aware, turn-aware 3-way merge preserving concurrent updates while
-  # advancing our committed file-epoch transcript checkpoint.
-  pre_id = _tx_identity(pre_state)
-  live_id = _tx_identity(live_st)
-  staged_id = _tx_identity(staged_st)
-  pre_offset = int(pre_state.get("transcript_offset") or 0)
-  live_offset = int(live_st.get("transcript_offset") or 0)
-  staged_offset = int(staged_st.get("transcript_offset") or 0)
-  staged_rotated = staged_id != pre_id
-  live_rotated = live_id != pre_id
-  staged_truncated = (
-      staged_id == pre_id and pre_offset > 0 and staged_offset < pre_offset
-  )
-  live_truncated = (
-      live_id == pre_id and pre_offset > 0 and live_offset < pre_offset
-  )
-  staged_reset_tx = (staged_rotated and not live_rotated) or (
-      staged_id == live_id and staged_truncated and not live_truncated
-  )
-  live_reset_tx = (live_rotated and staged_id != live_id) or (
-      staged_id == live_id and live_truncated and not staged_truncated
-  )
-
-  # 1. File-epoch monotonic transcript progress only (never per-turn planner
-  #    call indices, which reset on every Stop/new turn).
-  if staged_reset_tx:
-    live_st["transcript_inode"] = staged_st.get("transcript_inode")
-    live_st["transcript_path_hash"] = staged_st.get("transcript_path_hash")
-    live_st["transcript_path"] = staged_st.get("transcript_path")
-    live_st["transcript_offset"] = staged_st.get("transcript_offset")
-    live_st["emitted_steps"] = copy.deepcopy(
-        list(staged_st.get("emitted_steps") or [])
-    )
-    live_st["emitted_planner_steps"] = copy.deepcopy(
-        list(staged_st.get("emitted_planner_steps") or [])
-    )
-  elif staged_id == live_id and not live_reset_tx:
-    live_st["transcript_offset"] = max(live_offset, staged_offset)
-    for set_key, cap in (
-        ("emitted_steps", None),
-        ("emitted_planner_steps", 64),
-    ):
-      merged_set = sorted(
-          {
-              int(x)
-              for x in list(live_st.get(set_key) or [])
-              + list(staged_st.get(set_key) or [])
-              if isinstance(x, int) and not isinstance(x, bool)
-          }
+  pkg = __package__ or ""
+  if drainer_fn is not None:
+    drainer_fn(cfg)
+  else:
+    try:
+      drainer_mod = importlib.import_module(
+          f"{pkg}.drainer" if pkg else "drainer"
       )
-      live_st[set_key] = merged_set[-cap:] if cap is not None else merged_set
-  # else: live_st already rotated/truncated to a newer transcript epoch; do not
-  # overwrite its new-file identity/offset or poison its step sets.
-
-  live_st["max_invocation_num"] = max(
-      int(live_st.get("max_invocation_num") or 0),
-      int(staged_st.get("max_invocation_num") or 0),
-  )
-  if bool(staged_st.get("session_started")):
-    live_st["session_started"] = True
-
-  pre_inv_num = int(pre_state.get("invocation_num") or 0)
-  live_inv_num = int(live_st.get("invocation_num") or 0)
-  staged_inv_num = int(staged_st.get("invocation_num") or 0)
-  pre_inv_id = pre_state.get("invocation_id")
-  live_inv_id = live_st.get("invocation_id")
-  staged_inv_id = staged_st.get("invocation_id")
-
-  staged_advanced_turn = staged_inv_num > live_inv_num
-  live_advanced_turn = not staged_advanced_turn and (
-      live_inv_num > staged_inv_num
-      or (live_inv_num > pre_inv_num and live_inv_id != staged_inv_id)
-      or (
-          bool(live_inv_id)
-          and live_inv_id != pre_inv_id
-          and live_inv_id != staged_inv_id
+      drainer_mod.ensure_drainer(cfg)
+    except Exception as exc:
+      state_mod.append_error_log(
+          cfg.state_dir, f"Drainer spawn error ({type(exc).__name__}): {exc}"
       )
-  )
-  live_stopped_turn = (
-      not staged_advanced_turn
-      and bool(pre_state.get("turn_active"))
-      and not bool(live_st.get("turn_active"))
-  )
-  staged_stopped_turn = (
-      not staged_advanced_turn
-      and not live_advanced_turn
-      and not live_stopped_turn
-      and staged_inv_num == pre_inv_num
-      and live_inv_num == pre_inv_num
-      and bool(pre_state.get("turn_active"))
-      and not bool(staged_st.get("turn_active"))
-  )
-
-  # 2. Newer turn in staged_st (e.g. Turn 2 PreInvocation committing after
-  #    Turn 1 Stop) takes ownership of per-turn lifecycle fields while keeping
-  #    file-epoch transcript progress and cross-turn tool/pending-hash state.
-  if staged_advanced_turn:
-    _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=True)
-    live_st["pending_hook_user_hashes"] = _merge_3way_str_multiset(
-        live_st.get("pending_hook_user_hashes"),
-        pre_state.get("pending_hook_user_hashes"),
-        staged_st.get("pending_hook_user_hashes"),
-        cap=32,
-    )
-    live_st["pending_hook_turns"] = _merge_3way_pending_turns(
-        live_st.get("pending_hook_turns"),
-        pre_state.get("pending_hook_turns"),
-        staged_st.get("pending_hook_turns"),
-        cap=32,
-    )
-    for k in _PER_TURN_LIFECYCLE_KEYS:
-      if k in staged_st:
-        live_st[k] = copy.deepcopy(staged_st[k])
-    if staged_st.get("last_model"):
-      live_st["last_model"] = staged_st["last_model"]
-    return
-
-  # 3. Newer turn already started in live_st; preserve cross-turn completed
-  #    tool spans/meta and pending hook queues, but never overwrite Turn N+1
-  #    lifecycle or leak Turn N planner call indices.
-  if live_advanced_turn:
-    _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=False)
-    live_st["pending_hook_user_hashes"] = _merge_3way_str_multiset(
-        live_st.get("pending_hook_user_hashes"),
-        pre_state.get("pending_hook_user_hashes"),
-        staged_st.get("pending_hook_user_hashes"),
-        cap=32,
-    )
-    live_st["pending_hook_turns"] = _merge_3way_pending_turns(
-        live_st.get("pending_hook_turns"),
-        pre_state.get("pending_hook_turns"),
-        staged_st.get("pending_hook_turns"),
-        cap=32,
-    )
-    return
-
-  # 4. Concurrent Stop already closed this turn; never resurrect turn_active,
-  #    open_tool_spans, planner call indices, awaiting steps, or user hashes.
-  if live_stopped_turn:
-    _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=False)
-    live_st["pending_hook_user_hashes"] = _merge_3way_str_multiset(
-        live_st.get("pending_hook_user_hashes"),
-        pre_state.get("pending_hook_user_hashes"),
-        staged_st.get("pending_hook_user_hashes"),
-        cap=32,
-    )
-    live_st["pending_hook_turns"] = _merge_3way_pending_turns(
-        live_st.get("pending_hook_turns"),
-        pre_state.get("pending_hook_turns"),
-        staged_st.get("pending_hook_turns"),
-        cap=32,
-    )
-    return
-
-  # 5. Staged Stop closing this same active turn after a concurrent in-turn
-  #    hook committed; preserve tool/pending-hash updates and apply Stop's clear.
-  if staged_stopped_turn:
-    _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=True)
-    live_st["pending_hook_user_hashes"] = _merge_3way_str_multiset(
-        live_st.get("pending_hook_user_hashes"),
-        pre_state.get("pending_hook_user_hashes"),
-        staged_st.get("pending_hook_user_hashes"),
-        cap=32,
-    )
-    live_st["pending_hook_turns"] = _merge_3way_pending_turns(
-        live_st.get("pending_hook_turns"),
-        pre_state.get("pending_hook_turns"),
-        staged_st.get("pending_hook_turns"),
-        cap=32,
-    )
-    for k in _PER_TURN_LIFECYCLE_KEYS:
-      if k in staged_st:
-        live_st[k] = copy.deepcopy(staged_st[k])
-    if staged_st.get("last_model"):
-      live_st["last_model"] = staged_st["last_model"]
-    return
-
-  # 6. Same-turn concurrent merge: 3-way merge per-turn sets/dicts and spans.
-  if staged_reset_tx:
-    live_st["awaiting_emitted_steps"] = copy.deepcopy(
-        list(staged_st.get("awaiting_emitted_steps") or [])
-    )
-    live_st["emitted_planner_call_indices"] = copy.deepcopy(
-        list(staged_st.get("emitted_planner_call_indices") or [])
-    )
-    live_st["emitted_planner_step_calls"] = copy.deepcopy(
-        dict(staged_st.get("emitted_planner_step_calls") or {})
-    )
-  elif staged_id == live_id and not live_reset_tx:
-    live_st["awaiting_emitted_steps"] = _merge_3way_int_set(
-        live_st.get("awaiting_emitted_steps"),
-        pre_state.get("awaiting_emitted_steps"),
-        staged_st.get("awaiting_emitted_steps"),
-        cap=64,
-    )
-    live_st["emitted_planner_call_indices"] = _merge_3way_int_set(
-        live_st.get("emitted_planner_call_indices"),
-        pre_state.get("emitted_planner_call_indices"),
-        staged_st.get("emitted_planner_call_indices"),
-        cap=64,
-    )
-    live_st["emitted_planner_step_calls"] = _merge_3way_dict(
-        live_st.get("emitted_planner_step_calls"),
-        pre_state.get("emitted_planner_step_calls"),
-        staged_st.get("emitted_planner_step_calls"),
-    )
-  live_st["transcript_emitted_user_hashes"] = _merge_3way_str_list(
-      live_st.get("transcript_emitted_user_hashes"),
-      pre_state.get("transcript_emitted_user_hashes"),
-      staged_st.get("transcript_emitted_user_hashes"),
-      cap=32,
-  )
-  live_st["pending_hook_user_hashes"] = _merge_3way_str_multiset(
-      live_st.get("pending_hook_user_hashes"),
-      pre_state.get("pending_hook_user_hashes"),
-      staged_st.get("pending_hook_user_hashes"),
-      cap=32,
-  )
-  live_st["pending_hook_turns"] = _merge_3way_pending_turns(
-      live_st.get("pending_hook_turns"),
-      pre_state.get("pending_hook_turns"),
-      staged_st.get("pending_hook_turns"),
-      cap=32,
-  )
-  _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=True)
-  live_st["llm_call_bounds"] = _merge_3way_dict(
-      live_st.get("llm_call_bounds"),
-      pre_state.get("llm_call_bounds"),
-      staged_st.get("llm_call_bounds"),
-  )
-
-  handled = {
-      "updated_at",
-      "session_started",
-      "max_invocation_num",
-      "transcript_offset",
-      "transcript_inode",
-      "transcript_path_hash",
-      "transcript_path",
-      "emitted_steps",
-      "emitted_planner_steps",
-      "emitted_planner_call_indices",
-      "emitted_planner_step_calls",
-      "awaiting_emitted_steps",
-      "transcript_emitted_user_hashes",
-      "pending_hook_user_hashes",
-      "pending_hook_turns",
-      "open_tool_spans",
-      "completed_tool_spans",
-      "step_tool_meta",
-      "llm_call_bounds",
-  }
-  for k, v in staged_st.items():
-    if k in handled:
-      continue
-    if v != pre_state.get(k) and live_st.get(k) == pre_state.get(k):
-      live_st[k] = copy.deepcopy(v)
 
 
 def _dispatch_to_spool_and_drainer(
@@ -1312,6 +871,7 @@ def _dispatch_to_spool_and_drainer(
     state_mod: Any,
     enqueue_fn: Callable[[Any, list[dict[str, Any]]], Any] | None = None,
     drainer_fn: Callable[[Any], Any] | None = None,
+    spawn_drainer: bool = True,
 ) -> bool:
   if not rows:
     return True
@@ -1331,21 +891,10 @@ def _dispatch_to_spool_and_drainer(
       )
       return False
 
-  if cfg.dry_run or (env_map.get("BQAA_NO_SPAWN_DRAINER") or "").strip() == "1":
-    return True
-
-  if drainer_fn is not None:
-    drainer_fn(cfg)
-  else:
-    try:
-      drainer_mod = importlib.import_module(
-          f"{pkg}.drainer" if pkg else "drainer"
-      )
-      drainer_mod.ensure_drainer(cfg)
-    except Exception as exc:
-      state_mod.append_error_log(
-          cfg.state_dir, f"Drainer spawn error ({type(exc).__name__}): {exc}"
-      )
+  if spawn_drainer:
+    _spawn_drainer(
+        cfg, rows, env_map, state_mod=state_mod, drainer_fn=drainer_fn
+    )
   return True
 
 
@@ -1429,9 +978,7 @@ def handle_hook(
             min(_POST_TOOL_WAIT_POLL_S, max(0.0, wait_deadline - time.monotonic()))
         )
 
-  deferred_state_commit = False
-  pre_state_snapshot: dict[str, Any] = {}
-  staged_state: dict[str, Any] = {}
+  enqueued = True
   with state_mod.locked_conversation_state(
       cfg.state_dir,
       conversation_id,
@@ -1439,7 +986,6 @@ def handle_hook(
       privacy_mode=cfg.privacy_mode,
       write_back=False,
   ) as st:
-    pre_state_snapshot = copy.deepcopy(st)
     emitted_steps: set[int] = {
         int(x) for x in st.get("emitted_steps", []) if isinstance(x, int)
     }
@@ -3105,55 +2651,63 @@ def handle_hook(
     st["emitted_planner_call_indices"] = sorted(emitted_planner_call_indices)[-64:]
     st["emitted_planner_step_calls"] = emitted_planner_step_calls
 
-    needs_enqueue = bool(rows) and (
-        bool(cfg.dry_run) or bool(cfg.gcp_project and cfg.dataset)
-    )
-    if needs_enqueue:
-      # Defer committing all state mutations (checkpoint, turn/span updates,
-      # pending hashes, and replay-<digest>.json removal) until spool enqueue
-      # succeeds outside the lock, so a pre-rename spool failure leaves disk
-      # state completely untouched even when no transcript checkpoint changed.
-      deferred_state_commit = True
-      staged_state = copy.deepcopy(st)
-    else:
+    # PreToolUse never tails the transcript or advances checkpoints, and uses a
+    # 100ms lock timeout so concurrent tool starts must not stall on spool fsync.
+    # Commit its turn identity / open_tool_spans inside the lock first (so
+    # parallel PreToolUse calls share one trace_id and Stop preserves the span),
+    # then enqueue outside the lock. All other hooks serialize spool enqueue +
+    # state commit under the lock so overlapping hooks see fresh state and a
+    # failed enqueue never advances checkpoints.
+    if event_name == "PreToolUse":
       state_mod.commit_locked_state(
           cfg.state_dir,
           conversation_id,
           st,
           privacy_mode=cfg.privacy_mode,
-          unlink_replay=True,
+          unlink_replay=False,
       )
+    else:
+      enqueued = (
+          _dispatch_to_spool_and_drainer(
+              cfg,
+              rows,
+              env_map,
+              state_mod=state_mod,
+              enqueue_fn=enqueue_fn,
+              drainer_fn=drainer_fn,
+              spawn_drainer=False,
+          )
+          is not False
+      )
+      if enqueued:
+        state_mod.commit_locked_state(
+            cfg.state_dir,
+            conversation_id,
+            st,
+            privacy_mode=cfg.privacy_mode,
+            unlink_replay=True,
+        )
 
-  # Keep the conversation state lock short: write/fsync spool batches and spawn
-  # the drainer strictly outside locked_conversation_state so parallel hooks in
-  # the same conversation never time out waiting on disk sync.
-  enqueued = (
-      _dispatch_to_spool_and_drainer(
-          cfg,
-          rows,
-          env_map,
-          state_mod=state_mod,
-          enqueue_fn=enqueue_fn,
-          drainer_fn=drainer_fn,
-      )
-      is not False
-  )
-
-  if enqueued and deferred_state_commit:
-    try:
-      with state_mod.locked_conversation_state(
-          cfg.state_dir,
-          conversation_id,
-          lock_timeout_s=lock_timeout_s,
-          privacy_mode=cfg.privacy_mode,
-          write_back=True,
-      ) as live_st:
-        _merge_staged_state(live_st, pre_state_snapshot, staged_state)
-    except Exception as exc:
-      state_mod.append_error_log(
-          cfg.state_dir,
-          f"State checkpoint commit error ({type(exc).__name__}): {exc}",
-      )
+  if event_name == "PreToolUse":
+    enqueued = (
+        _dispatch_to_spool_and_drainer(
+            cfg,
+            rows,
+            env_map,
+            state_mod=state_mod,
+            enqueue_fn=enqueue_fn,
+            drainer_fn=drainer_fn,
+        )
+        is not False
+    )
+  elif enqueued:
+    _spawn_drainer(
+        cfg,
+        rows,
+        env_map,
+        state_mod=state_mod,
+        drainer_fn=drainer_fn,
+    )
 
   if (
       enqueued

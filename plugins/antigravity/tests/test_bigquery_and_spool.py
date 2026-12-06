@@ -1825,6 +1825,107 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                 rc = drainer.main(["--dest-dir", str(dest)])
         self.assertEqual(rc, 1)
 
+        # Even if an earlier envelope recorded a non-timeout error, hitting the
+        # deadline with pending files remaining must report last_error='drain_timeout'.
+        dest_stale = self.spool_root / "dest-partial-timeout-stale-err"
+        dest_stale.mkdir(parents=True, mode=0o700)
+        for idx in range(2):
+            spool.write_envelope_atomic(
+                dest_stale,
+                {
+                    "version": 1,
+                    "destination": {
+                        "gcp_project": self.cfg.gcp_project,
+                        "dataset": self.cfg.dataset,
+                        "table": self.cfg.table,
+                        "auto_create_table": False,
+                    },
+                    "enqueued_at": time.time(),
+                    "attempts": 0,
+                    "next_attempt_at": 0.0,
+                    "rows": [make_sample_row(f"evt-stale-{idx}")],
+                },
+                filename=f"00{idx}-stale.json",
+            )
+        fake_mono2 = [200.0]
+
+        class _SlowRejectedClient:
+            def insert_rows(self, *args: Any, **kwargs: Any) -> Any:
+                fake_mono2[0] += 0.06
+                return bigquery_rest.InsertOutcome(kind="rejected", message="bad schema")
+
+        with mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_mono2[0]):
+            res_stale = drainer.drain_destination(
+                dest_stale,
+                self.cfg,
+                once=False,
+                deadline_s=0.05,
+                idle_exit_s=0.01,
+                client=_SlowRejectedClient(),
+            )
+        self.assertEqual(res_stale["outcome"], "timeout")
+        self.assertEqual(res_stale["last_error"], "drain_timeout")
+        persisted_stale = spool.read_drain_status(dest_stale)
+        self.assertIsNotNone(persisted_stale)
+        self.assertEqual(persisted_stale["last_error"], "drain_timeout")
+
+    def test_full_disk_partial_accept_aborts_drain_without_resending_accepted_rows(
+        self,
+    ) -> None:
+        dest = self.spool_root / "dest-full-disk-partial"
+        dest.mkdir(parents=True, mode=0o700)
+        spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "project": self.cfg.gcp_project,
+                    "dataset": self.cfg.dataset,
+                    "table": self.cfg.table,
+                    "auto_create_table": False,
+                },
+                "enqueued_at": time.time(),
+                "attempts": 0,
+                "next_attempt_at": 0.0,
+                "rows": [make_sample_row("evt-fd-acc"), make_sample_row("evt-fd-rej")],
+            },
+            filename="001-partial.json",
+        )
+        insert_calls = [0]
+        fake_mono = [300.0]
+
+        class _PartialAcceptClient:
+            def insert_rows(self, *args: Any, **kwargs: Any) -> Any:
+                insert_calls[0] += 1
+                return bigquery_rest.InsertOutcome(
+                    kind="partial",
+                    rejected_rows={1: "invalid: bad"},
+                    retry_rows=[],
+                )
+
+        # Simulate a full disk: both dead-letter write and reduced-envelope rewrite
+        # fail with ENOSPC. Over a 2.5s budget, the drainer must stop immediately
+        # after the rewrite failure instead of resending the accepted row.
+        with mock.patch.object(
+            spool, "_write_bytes_atomic", side_effect=OSError(errno.ENOSPC, "No space left on device")
+        ):
+            with mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_mono[0]):
+                with mock.patch.object(
+                    drainer.time, "sleep", side_effect=lambda s: fake_mono.__setitem__(0, fake_mono[0] + s)
+                ):
+                    res = drainer.drain_destination(
+                        dest,
+                        self.cfg,
+                        once=False,
+                        deadline_s=2.5,
+                        idle_exit_s=0.1,
+                        client=_PartialAcceptClient(),
+                    )
+        self.assertEqual(insert_calls[0], 1)
+        self.assertEqual(res["outcome"], "error")
+        self.assertEqual(res["rows_sent"], 1)
+        self.assertIn("spool_rewrite_error", str(res.get("last_error") or ""))
+
     def test_pending_dead_letters_flush_sets_last_error_for_rejected_outcome(
         self,
     ) -> None:
@@ -2044,31 +2145,95 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             spool.list_pending_files(symlink_queue)
         self.assertTrue(victim.exists())
 
+        # (c) Real dead-letter directory replays cleanly in both dir_fd mode and
+        # path-fallback mode (_SCANDIR_SUPPORTS_FD=False).
+        for use_fd in (True, False):
+            dest_ok = tmp_root / f"dest_replay_ok_{use_fd}"
+            dl_ok = spool.dead_letter_dir(dest_ok)
+            dl_ok.mkdir(parents=True, mode=0o700)
+            (dl_ok / "001-dl.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "destination": {
+                        "project": "proj-sec",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                    },
+                    "rows": [make_sample_row(f"evt-dl-{use_fd}")],
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.object(spool, "_SCANDIR_SUPPORTS_FD", use_fd):
+                rep = spool.replay_dead_letters(dest_ok)
+            self.assertEqual(rep["replayed_files"], 1)
+            self.assertEqual(rep["replayed_rows"], 1)
+            self.assertEqual(spool.list_dead_letter_files(dest_ok), [])
+            self.assertEqual(len(spool.list_pending_files(dest_ok)), 1)
+
+    def test_multibatch_enqueue_enospc_on_second_fsync_publishes_zero_partial_batches(
+        self,
+    ) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX file fsync semantics")
+
+        rows = [make_sample_row(f"evt-mb-{i}") for i in range(201)]
+        dest = spool.destination_dir(self.cfg)
+        real_fsync = spool.os.fsync
+        reg_fsyncs = [0]
+
+        def _enospc_on_second_reg(fd: int) -> None:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                reg_fsyncs[0] += 1
+                if reg_fsyncs[0] == 2:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+            real_fsync(fd)
+
+        with mock.patch.object(spool.os, "fsync", side_effect=_enospc_on_second_reg):
+            with self.assertRaises(OSError):
+                spool.enqueue_rows(self.cfg, rows)
+        self.assertEqual(reg_fsyncs[0], 2)
+        self.assertEqual(spool.list_pending_files(dest), [])
+        self.assertEqual([p for p in dest.iterdir() if p.name.endswith(".tmp")], [])
+
+        written = spool.enqueue_rows(self.cfg, rows)
+        self.assertEqual(len(written), 2)
+        total_rows = sum(len(spool.read_envelope(p)["rows"]) for p in spool.list_pending_files(dest))
+        self.assertEqual(total_rows, 201)
+
     def test_list_pending_entries_metadata_safe_after_dir_fd_closes(self) -> None:
-        dest = Path(self.tmp.name) / "dest_entries_post_close"
-        dest.mkdir(mode=0o700)
-        f = dest / "001-pending.json"
-        f.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+        for use_fd in (True, False):
+            dest = Path(self.tmp.name) / f"dest_entries_post_close_{use_fd}"
+            dest.mkdir(mode=0o700)
+            f = dest / "001-pending.json"
+            f.write_text('{"version":1,"rows":[]}', encoding="utf-8")
 
-        entries = spool.list_pending_entries(dest)
-        self.assertEqual(len(entries), 1)
-        entry = entries[0]
-        self.assertEqual(entry.name, "001-pending.json")
-        self.assertEqual(Path(entry.path), f)
-        # Calling stat/is_file/is_symlink/is_dir/inode after open_dir_entries
-        # has closed dir_fd must fall back cleanly instead of raising EBADF.
-        st = entry.stat(follow_symlinks=False)
-        self.assertTrue(stat.S_ISREG(st.st_mode))
-        self.assertEqual(entry.inode(), st.st_ino)
-        self.assertTrue(entry.is_file(follow_symlinks=False))
-        self.assertFalse(entry.is_symlink())
-        self.assertFalse(entry.is_dir(follow_symlinks=False))
+            with mock.patch.object(
+                spool,
+                "_SCANDIR_SUPPORTS_FD",
+                use_fd and (os.scandir in getattr(os, "supports_fd", ())),
+            ):
+                entries = spool.list_pending_entries(dest)
+            self.assertEqual(len(entries), 1)
+            entry = entries[0]
+            self.assertEqual(entry.name, "001-pending.json")
+            self.assertEqual(Path(entry.path), f)
+            # Calling stat/is_file/is_symlink/is_dir/inode after open_dir_entries
+            # has closed dir_fd must work cleanly instead of raising EBADF.
+            st = entry.stat(follow_symlinks=False)
+            self.assertTrue(stat.S_ISREG(st.st_mode))
+            self.assertEqual(entry.inode(), st.st_ino)
+            self.assertTrue(entry.is_file(follow_symlinks=False))
+            self.assertFalse(entry.is_symlink())
+            self.assertFalse(entry.is_dir(follow_symlinks=False))
 
-        # After unlink, is_file/is_symlink/is_dir return False cleanly (matching DirEntry).
-        f.unlink()
-        self.assertFalse(entry.is_file(follow_symlinks=False))
-        self.assertFalse(entry.is_symlink())
-        self.assertFalse(entry.is_dir(follow_symlinks=False))
+            # Only the fd-backed _ScopedDirEntry wrapper falls back to live
+            # path stat after dir_fd closes; native path-based os.DirEntry
+            # caches d_type on non-fd platforms.
+            if isinstance(entry, spool._ScopedDirEntry):
+                f.unlink()
+                self.assertFalse(entry.is_file(follow_symlinks=False))
+                self.assertFalse(entry.is_symlink())
+                self.assertFalse(entry.is_dir(follow_symlinks=False))
 
 
 class SqlArtifactsTests(unittest.TestCase):

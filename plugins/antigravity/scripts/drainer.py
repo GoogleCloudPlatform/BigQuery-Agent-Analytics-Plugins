@@ -68,6 +68,10 @@ class _DryRunEnvelopeError(Exception):
     """Internal signal raised when a pending envelope carries the dry_run marker."""
 
 
+class _SpoolRewriteError(OSError):
+    """Raised when the drainer cannot persist a shrunk envelope or unlink a drained file."""
+
+
 class _DryRunScanResult(NamedTuple):
     has_dry_run: bool
     timed_out: bool
@@ -596,14 +600,23 @@ def _process_envelope_file(
         try:
             _spool.write_envelope_atomic(dest_dir, updated, filename=env_path.name)
         except OSError as exc:
-            return _defer_unreadable(exc)
+            stats["files_retried"] += 1
+            stats["last_error"] = _bq_rest.redact_diagnostic(
+                f"spool_rewrite_error: {exc}", 1000
+            )
+            raise _SpoolRewriteError(f"spool_rewrite_error: {exc}") from exc
         stats["files_retried"] += 1
         return retry_at_mono
 
     try:
         env_path.unlink()
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError as exc:
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"spool_unlink_error: {exc}", 1000
+        )
+        raise _SpoolRewriteError(f"spool_unlink_error: {exc}") from exc
     stats["files_drained"] += 1
     return None
 
@@ -810,13 +823,16 @@ def drain_destination(
                         stats["last_error"] = "dry_run_envelope_detected"
                         dry_run_aborted = True
                         break
+                    except _SpoolRewriteError:
+                        queue_error = True
+                        break
                     if deferred_until is None:
                         did_work = True
                     else:
                         if earliest_next is None or deferred_until < earliest_next:
                             earliest_next = deferred_until
 
-                if once or dry_run_aborted:
+                if once or dry_run_aborted or queue_error:
                     break
 
                 if not did_work:
@@ -846,7 +862,7 @@ def drain_destination(
                 stats["outcome"] = "error"
             elif deadline_exceeded and stats["pending_remaining"] > 0:
                 stats["outcome"] = "timeout"
-                stats["last_error"] = stats["last_error"] or "drain_timeout"
+                stats["last_error"] = "drain_timeout"
             elif stats["files_retried"] > 0 and stats["rows_sent"] == 0 and stats["rows_dead_lettered"] == 0:
                 stats["outcome"] = "retry"
             elif stats["rows_dead_lettered"] > 0 and stats["rows_sent"] == 0 and stats["files_retried"] == 0:
