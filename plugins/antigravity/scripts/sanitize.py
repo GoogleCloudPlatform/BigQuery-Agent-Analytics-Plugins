@@ -1830,6 +1830,8 @@ def _collect_sensitive_header_spans(
     )
   pos = 0
   ctx = _HeaderScanContext(boundaries, earlier_starts, earlier_ends)
+  cached_indent_line_start = -1
+  cached_base_indent = 0
   while True:
     m = header_re.search(text, pos)
     if m is None:
@@ -1859,13 +1861,19 @@ def _collect_sensitive_header_spans(
         if len(saved_quote_stack) >= 2 and closer.endswith('\\"')
         else ""
     )
-    hdr_line_start = ctx.line_start
-    hdr_indent = 0
-    while hdr_line_start + hdr_indent < match_start and _is_horiz_ws(
-        text[hdr_line_start + hdr_indent]
-    ):
-      hdr_indent += 1
-    base_indent = hdr_indent
+    if allow_wrapped_value:
+      hdr_line_start = ctx.line_start
+      if hdr_line_start != cached_indent_line_start:
+        hdr_indent = 0
+        while hdr_line_start + hdr_indent < match_start and _is_horiz_ws(
+            text[hdr_line_start + hdr_indent]
+        ):
+          hdr_indent += 1
+        cached_indent_line_start = hdr_line_start
+        cached_base_indent = hdr_indent
+      base_indent = cached_base_indent
+    else:
+      base_indent = 0
     start = m.end()
     colon_idx = text.find(":", m.start() + len(m.group(1)), start)
     after_colon = colon_idx + 1 if colon_idx != -1 else start
@@ -2167,14 +2175,28 @@ def _collect_sensitive_header_spans(
                   ws_end = k + 1
                   while ws_end < next_end and _is_horiz_ws(text[ws_end]):
                     ws_end += 1
-                  if (
-                      ws_end >= next_end
-                      or _match_diag_kv_prefix(text, ws_end, next_end, closer)
-                      in _DIAG_STOP_KEYS
-                      or _LOG_PREFIX_LINE_RE.match(text, ws_end, next_end)
-                      is not None
-                  ):
+                  if ws_end >= next_end:
                     allow_open_q = False
+                  else:
+                    ws_kv = _match_diag_kv_prefix(
+                        text, ws_end, next_end, closer
+                    )
+                    if ws_kv in _DIAG_STOP_KEYS:
+                      ws_eq = ws_end + len(ws_kv)
+                      if ws_eq + 1 < next_end and text[ws_eq] == "=":
+                        val_open = ws_eq + 1
+                        bs_v = 0
+                        while (
+                            val_open + bs_v < next_end
+                            and text[val_open + bs_v] == "\\"
+                        ):
+                          bs_v += 1
+                        if (
+                            bs_v == bs_run
+                            and val_open + bs_v < next_end
+                            and text[val_open + bs_v] == c
+                        ):
+                          allow_open_q = False
                 if allow_open_q:
                   in_q = c
                   in_q_bs = bs_run

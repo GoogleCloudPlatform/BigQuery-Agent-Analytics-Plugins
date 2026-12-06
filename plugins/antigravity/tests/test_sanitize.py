@@ -5178,6 +5178,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "Authorization: [REDACTED] status=401",
         ),
         (
+            "quoted_auth_param_leading_space_stop_token_redacts_secret",
+            'Authorization: CustomScheme\ntoken=" status=401 secret_val" status=500',
+            ("secret_val",),
+            "Authorization: [REDACTED] status=500",
+        ),
+        (
             "quoted_auth_param_leading_colon_balanced_preserves_status",
             'Authorization: CustomScheme\ntoken=":secret_val" status=401',
             ("secret_val",),
@@ -5413,6 +5419,17 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     out_bs_adv = sanitize.redact_diagnostic(adv_decreasing_bs, max_chars=0)
     self.assertLess(time.monotonic() - t0, 0.5)
     self.assertNotIn('"x', out_bs_adv)
+
+    # Strictly O(n) indentation caching on heavily indented single line with 3000 headers.
+    adv_indented_hdrs = (" " * 50_000) + ('"X-Api-Key: secret_a" ' * 3_000)
+    t0 = time.monotonic()
+    out_ind_rt = sanitize.redact_text(adv_indented_hdrs)
+    self.assertLess(time.monotonic() - t0, 1.0)
+    self.assertNotIn("secret_a", out_ind_rt)
+    t0 = time.monotonic()
+    out_ind_rd = sanitize.redact_diagnostic(adv_indented_hdrs, max_chars=0)
+    self.assertLess(time.monotonic() - t0, 1.0)
+    self.assertNotIn("secret_a", out_ind_rd)
 
 
 if __name__ == "__main__":
