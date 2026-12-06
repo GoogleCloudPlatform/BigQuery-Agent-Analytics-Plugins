@@ -11915,71 +11915,138 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertIsNone(json.loads(str(ss_llms[0]["attributes"])).get("call_index"))
 
     # (b) Turn 2 missing PreInvocation after Turn 1 Stop: PostInvocation(0)
-    #     MUST emit fallback when Turn 2 planner hasn't flushed, and MUST assign
+    #     MUST emit fallback when Turn 2 planner hasn't flushed, MUST assign
     #     call_index=0 when Turn 2 planner HAS flushed (both when Turn 1 had
-    #     pending=[] and pending=[1] at Stop).
-    for turn2_flushed in (False, True):
-      with self.subTest(turn2_flushed=turn2_flushed):
-        env_b = self._hook_env(f"turn2_missing_preinv_{turn2_flushed}")
-        tf_b = self.root / f"turn2_missing_preinv_{turn2_flushed}.jsonl"
-        tf_b.write_text(
-            "\n".join([
-                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "T1"}),
-                json.dumps({
-                    "step_index": 1,
-                    "type": "PLANNER_RESPONSE",
-                    "status": "DONE",
-                    "content": "T1 ans",
-                }),
-            ])
-            + "\n",
-            encoding="utf-8",
-        )
-        conv_b = f"conv-t2-missing-preinv-{turn2_flushed}"
-
-        def fire_b(ev: str, **kw: object) -> list[dict[str, object]]:
-          out: list[dict[str, object]] = []
-          hook_entrypoint.handle_hook(
-              ev,
-              {
-                  "conversationId": conv_b,
-                  "workspacePaths": [str(self.ws)],
-                  "transcriptPath": str(tf_b),
-                  **kw,
-              },
-              env=env_b,
-              enqueue_fn=lambda _c, r: out.extend(r),
+    #     pending=[] and pending=[1] at Stop), and MUST NOT re-fire the reset
+    #     on Call 0 retries (Trigger A) or Call 1 (Trigger B).
+    for turn1_pending_at_stop in (False, True):
+      for turn2_flushed in (False, True):
+        with self.subTest(
+            turn1_pending_at_stop=turn1_pending_at_stop,
+            turn2_flushed=turn2_flushed,
+        ):
+          env_b = self._hook_env(
+              f"turn2_missing_preinv_{turn1_pending_at_stop}_{turn2_flushed}"
           )
-          return out
+          tf_b = (
+              self.root
+              / f"turn2_missing_preinv_{turn1_pending_at_stop}_{turn2_flushed}.jsonl"
+          )
+          tf_b.write_text(
+              "\n".join([
+                  json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "T1"}),
+                  json.dumps({
+                      "step_index": 1,
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      "content": "T1 ans",
+                  }),
+              ])
+              + "\n",
+              encoding="utf-8",
+          )
+          conv_b = f"conv-t2-mp-{turn1_pending_at_stop}-{turn2_flushed}"
 
-        fire_b("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="T1")
-        fire_b("PostInvocation", invocationNum=0, modelOutput="T1 ans")
-        fire_b("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
-
-        if turn2_flushed:
-          with tf_b.open("a", encoding="utf-8") as fh:
-            fh.write(
-                "\n".join([
-                    json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "T2"}),
-                    json.dumps({
-                        "step_index": 3,
-                        "type": "PLANNER_RESPONSE",
-                        "status": "DONE",
-                        "content": "T2 flushed ans",
-                    }),
-                ])
-                + "\n"
+          def fire_b(ev: str, **kw: object) -> list[dict[str, object]]:
+            out: list[dict[str, object]] = []
+            hook_entrypoint.handle_hook(
+                ev,
+                {
+                    "conversationId": conv_b,
+                    "workspacePaths": [str(self.ws)],
+                    "transcriptPath": str(tf_b),
+                    **kw,
+                },
+                env=env_b,
+                enqueue_fn=lambda _c, r: out.extend(r),
             )
-        post_t2 = fire_b("PostInvocation", invocationNum=0, modelOutput="T2 missing preinv")
-        t2_llms = [r for r in post_t2 if r["event_type"] == "LLM_RESPONSE"]
-        self.assertEqual(len(t2_llms), 1)
-        attrs_t2 = json.loads(str(t2_llms[0]["attributes"]))
-        self.assertEqual(attrs_t2.get("call_index"), 0)
-        if turn2_flushed:
-          self.assertEqual(attrs_t2.get("step_index"), 3)
-          self.assertNotEqual(attrs_t2.get("source"), "hook")
-        else:
-          self.assertEqual(attrs_t2.get("source"), "hook")
+            return out
+
+          fire_b("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="T1")
+          fire_b("PostInvocation", invocationNum=0, modelOutput="T1 ans")
+          if turn1_pending_at_stop:
+            fire_b(
+                "PreInvocation",
+                invocationNum=1,
+                initialNumSteps=2,
+                lastUserInput="T1",
+            )
+            fire_b("PostInvocation", invocationNum=1, modelOutput="T1 call 1 pending")
+          fire_b("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          if turn1_pending_at_stop:
+            st_stop = json.loads(self._state_file(env_b).read_text(encoding="utf-8"))
+            self.assertEqual(st_stop["pending_llm_call_indices"], [1])
+
+          if turn2_flushed:
+            with tf_b.open("a", encoding="utf-8") as fh:
+              fh.write(
+                  "\n".join([
+                      json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "T2"}),
+                      json.dumps({
+                          "step_index": 3,
+                          "type": "PLANNER_RESPONSE",
+                          "status": "DONE",
+                          "content": "T2 flushed ans",
+                      }),
+                  ])
+                  + "\n"
+              )
+          post_t2 = fire_b(
+              "PostInvocation", invocationNum=0, modelOutput="T2 missing preinv"
+          )
+          t2_llms = [r for r in post_t2 if r["event_type"] == "LLM_RESPONSE"]
+          self.assertEqual(len(t2_llms), 1)
+          attrs_t2 = json.loads(str(t2_llms[0]["attributes"]))
+          self.assertEqual(attrs_t2.get("call_index"), 0)
+          if turn2_flushed:
+            self.assertEqual(attrs_t2.get("step_index"), 3)
+            self.assertNotEqual(attrs_t2.get("source"), "hook")
+            # Trigger A: retry of PostInvocation(0) after step 3 already emitted
+            # MUST NOT emit a duplicate fallback.
+            retry_t2 = fire_b(
+                "PostInvocation", invocationNum=0, modelOutput="T2 missing preinv"
+            )
+            self.assertEqual(
+                [r for r in retry_t2 if r["event_type"] == "LLM_RESPONSE"], []
+            )
+          else:
+            self.assertEqual(attrs_t2.get("source"), "hook")
+            # Trigger B: Turn 2 multi-call (Call 1 also missing PreInvocation)
+            # MUST preserve Call 0's pending entry so Stop pairs [0, 1] cleanly.
+            fire_b("PostInvocation", invocationNum=1, modelOutput="T2 call 1")
+            with tf_b.open("a", encoding="utf-8") as fh:
+              fh.write(
+                  "\n".join([
+                      json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "T2"}),
+                      json.dumps({
+                          "step_index": 3,
+                          "type": "PLANNER_RESPONSE",
+                          "status": "DONE",
+                          "content": "T2 call 0",
+                          "tool_calls": [{"name": "bash", "id": "tc-t2-0"}],
+                      }),
+                      json.dumps({"step_index": 4, "type": "RUN_COMMAND", "content": "ok"}),
+                      json.dumps({
+                          "step_index": 5,
+                          "type": "PLANNER_RESPONSE",
+                          "status": "DONE",
+                          "content": "T2 call 1",
+                      }),
+                  ])
+                  + "\n"
+              )
+            stop_t2 = fire_b(
+                "Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True
+            )
+            stop_t2_pairs = [
+                (
+                    json.loads(str(r["attributes"])).get("step_index"),
+                    json.loads(str(r["attributes"])).get("call_index"),
+                )
+                for r in stop_t2
+                if r["event_type"] == "LLM_RESPONSE"
+            ]
+            self.assertEqual(stop_t2_pairs, [(3, 0), (5, 1)])
 
   def test_fresh_tool_hook_session_not_mistaken_for_legacy_state_on_post_invocation(
       self,
@@ -12534,6 +12601,67 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(st_d["last_assistant_text"], "")
     self.assertEqual(st_d["last_assistant_text_bytes"], 0)
 
+    # (e) Multi-execution Stop on the same invocation_id MUST assign distinct
+    #     AGENT_RESPONSE event_ids per executionNum while retries keep the same ID.
+    env_e = self._hook_env("stop_multi_exec_agent_resp_id")
+    conv_e = "conv-stop-multi-exec-ar"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_e,
+            "workspacePaths": [str(self.ws)],
+            "invocationNum": 0,
+            "lastUserInput": "Multi-exec",
+        },
+        env=env_e,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    stop_e1: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_e,
+            "workspacePaths": [str(self.ws)],
+            "executionNum": 1,
+            "continuationActive": True,
+            "finalModelOutput": "Interim execution 1 output",
+        },
+        env=env_e,
+        enqueue_fn=lambda _c, r: stop_e1.extend(r),
+    )
+    stop_e2: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_e,
+            "workspacePaths": [str(self.ws)],
+            "executionNum": 2,
+            "fullyIdle": True,
+            "finalModelOutput": "Final execution 2 output",
+        },
+        env=env_e,
+        enqueue_fn=lambda _c, r: stop_e2.extend(r),
+    )
+    stop_e2_retry: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_e,
+            "workspacePaths": [str(self.ws)],
+            "executionNum": 2,
+            "fullyIdle": True,
+            "finalModelOutput": "Final execution 2 output",
+        },
+        env=env_e,
+        enqueue_fn=lambda _c, r: stop_e2_retry.extend(r),
+    )
+    ar_e1 = [r for r in stop_e1 if r["event_type"] == "AGENT_RESPONSE"][0]
+    ar_e2 = [r for r in stop_e2 if r["event_type"] == "AGENT_RESPONSE"][0]
+    ar_e2_r = [r for r in stop_e2_retry if r["event_type"] == "AGENT_RESPONSE"][0]
+    self.assertEqual(ar_e1["invocation_id"], ar_e2["invocation_id"])
+    self.assertNotEqual(ar_e1["event_id"], ar_e2["event_id"])
+    self.assertEqual(ar_e2["event_id"], ar_e2_r["event_id"])
+
   def test_fallback_id_upgrade_stability_delayed_retry_metadata_only_and_monotonic_bounds(
       self,
   ) -> None:
@@ -12657,6 +12785,80 @@ class TestParityAndTranscript(unittest.TestCase):
       st_m = json.loads(self._state_file(env_m).read_text(encoding="utf-8"))
       fps.append(st_m["recent_fallbacks"][-1]["f"])
     self.assertEqual(fps[0], fps[1])
+
+    # (d) Without executionId/stepIdx, Turn 2 replying with identical text
+    #     (full mode: "Done." -> "Done.") or identical byte length (metadata_only:
+    #     "Done." -> "Sure!") MUST NOT cross-match Turn 1's recent_fallbacks;
+    #     Turn 2 MUST emit its own LLM_RESPONSE and AGENT_RESPONSE on inv-2.
+    for mode, t1_out, t2_out in (
+        ("full", "Done.", "Done."),
+        ("metadata_only", "Done.", "Sure!"),
+    ):
+      with self.subTest(no_disc_mode=mode):
+        env_nd = self._hook_env(f"fb_no_disc_{mode}", BQAA_PRIVACY_MODE=mode)
+        conv_nd = f"conv-fb-no-disc-{mode}"
+
+        def fire_nd(ev: str, **kw: object) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {"conversationId": conv_nd, "workspacePaths": [str(self.ws)], **kw},
+              env=env_nd,
+              enqueue_fn=lambda _c, r: out.extend(r),
+          )
+          return out
+
+        fire_nd("PreInvocation", invocationNum=0, lastUserInput="Turn 1")
+        t1_r = fire_nd("PostInvocation", invocationNum=0, modelOutput=t1_out)
+        t1_llm = [r for r in t1_r if r["event_type"] == "LLM_RESPONSE"][0]
+        fire_nd("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        fire_nd("PreInvocation", invocationNum=0, lastUserInput="Turn 2")
+        t2_r = fire_nd("PostInvocation", invocationNum=0, modelOutput=t2_out)
+        t2_llms = [r for r in t2_r if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(len(t2_llms), 1)
+        self.assertEqual(t2_llms[0]["invocation_id"], f"{conv_nd}:inv-2")
+        self.assertNotEqual(t2_llms[0]["event_id"], t1_llm["event_id"])
+        t2_stop = fire_nd(
+            "Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True
+        )
+        t2_ars = [r for r in t2_stop if r["event_type"] == "AGENT_RESPONSE"]
+        self.assertEqual(len(t2_ars), 1)
+        self.assertEqual(t2_ars[0]["invocation_id"], f"{conv_nd}:inv-2")
+
+    # (e) Delayed Call 0 retry carrying stepIdx (no executionId) STILL routes
+    #     cleanly back to Turn 1's invocation_id and event_id.
+    env_si = self._hook_env("fb_delayed_step_idx")
+    conv_si = "conv-fb-delayed-step-idx"
+
+    def fire_si(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {"conversationId": conv_si, "workspacePaths": [str(self.ws)], **kw},
+          env=env_si,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire_si("PreInvocation", invocationNum=0, lastUserInput="T1")
+    t1_si = [
+        r
+        for r in fire_si(
+            "PostInvocation", invocationNum=0, stepIdx=1, modelOutput="Done."
+        )
+        if r["event_type"] == "LLM_RESPONSE"
+    ][0]
+    fire_si("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    fire_si("PreInvocation", invocationNum=0, lastUserInput="T2")
+    retry_si = [
+        r
+        for r in fire_si(
+            "PostInvocation", invocationNum=0, stepIdx=1, modelOutput="Done."
+        )
+        if r["event_type"] == "LLM_RESPONSE"
+    ][0]
+    self.assertEqual(retry_si["invocation_id"], t1_si["invocation_id"])
+    self.assertEqual(retry_si["event_id"], t1_si["event_id"])
 
 
 if __name__ == "__main__":

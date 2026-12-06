@@ -1265,6 +1265,7 @@ def handle_hook(
               llm_call_bounds.clear()
               emitted_planner_call_indices.clear()
               emitted_planner_step_calls.clear()
+              recent_fallbacks.clear()
               _update_last_assistant_from_steps(
                   st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
               )
@@ -1326,6 +1327,7 @@ def handle_hook(
             llm_call_bounds.clear()
             emitted_planner_call_indices.clear()
             emitted_planner_step_calls.clear()
+            recent_fallbacks.clear()
           first_u = user_indices[0]
           last_u = user_indices[-1]
           had_prefix_rows = False
@@ -2447,6 +2449,7 @@ def handle_hook(
         llm_call_bounds.clear()
         emitted_planner_call_indices.clear()
         emitted_planner_step_calls.clear()
+        st["turn_active"] = True
       if model_call_num is not None:
         st["current_call_index"] = model_call_num
       raw_post_init = payload.get("initialNumSteps")
@@ -2614,6 +2617,9 @@ def handle_hook(
           content_sig = hashlib.sha256(
               f"{red_out}\0{red_think}".encode("utf-8", errors="replace")
           ).hexdigest()[:16]
+        has_turn_discriminator = bool(extra_1p.get("execution_id")) or (
+            isinstance(fb_step_idx, int) and not isinstance(fb_step_idx, bool)
+        )
         fb_fp_parts = (
             str(extra_1p.get("execution_id") or ""),
             (
@@ -2635,7 +2641,11 @@ def handle_hook(
               matched_same_turn_fb = entry
               break
             has_same_turn_other_fb = True
-          elif matched_prior_turn_fb is None and entry.get("f") == fb_fp:
+          elif (
+              has_turn_discriminator
+              and matched_prior_turn_fb is None
+              and entry.get("f") == fb_fp
+          ):
             matched_prior_turn_fb = entry
 
       is_delayed_prior_retry = (
@@ -2797,6 +2807,7 @@ def handle_hook(
         if final_text and final_bytes <= 0:
           final_bytes = len(final_text.encode("utf-8", errors="replace"))
         final_truncated = bool(st.get("last_assistant_text_truncated"))
+      stop_exec_num = int(payload.get("executionNum") or 0)
       if final_text or final_bytes > 0:
         rows.append(
             schema_mod.make_row(
@@ -2810,7 +2821,10 @@ def handle_hook(
                 attributes={**extra_1p},
                 status="OK",
                 event_id=schema_mod.deterministic_event_id(
-                    conversation_id, "AGENT_RESPONSE", inv_id, "stop"
+                    conversation_id,
+                    "AGENT_RESPONSE",
+                    f"{inv_id}:exec-{stop_exec_num}",
+                    "stop",
                 ),
                 is_truncated=final_truncated,
                 cfg=cfg,
@@ -2827,7 +2841,7 @@ def handle_hook(
           {"total_ms": max(0, now_ms - inv_start_ms)} if inv_start_ms > 0 else None
       )
       stop_content = {
-          "execution_num": int(payload.get("executionNum") or 0),
+          "execution_num": stop_exec_num,
           "termination_reason": term_reason,
           "fully_idle": bool(payload.get("fullyIdle", False)),
           "continuation_active": bool(payload.get("continuationActive", False)),
