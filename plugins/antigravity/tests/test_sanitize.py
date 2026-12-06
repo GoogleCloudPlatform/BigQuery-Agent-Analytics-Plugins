@@ -2770,9 +2770,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         scanned_chars = [0]
         calls = [0]
 
-        def _counting_scan(text, open_pos, stop, quote_char, escaped_bs, outer_quote=""):
+        def _counting_scan(text, open_pos, stop, quote_char, escaped_bs, outer_quote="", **kwargs):
           calls[0] += 1
-          res = orig_scan(text, open_pos, stop, quote_char, escaped_bs, outer_quote)
+          res = orig_scan(text, open_pos, stop, quote_char, escaped_bs, outer_quote, **kwargs)
           scanned_chars[0] += max(0, res[2] - open_pos)
           return res
 
@@ -4341,6 +4341,201 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         idem = sanitize.SanitizeStats()
         self.assertEqual(sanitize.redact_text(out, stats=idem), out)
         self.assertEqual(idem.redactions, 0)
+
+  def test_redact_diagnostic_multiline_wrapped_cookie_and_authorization_continuations(
+      self,
+  ) -> None:
+    """Multi-line wrapped Cookie/Authorization headers redact continuations cleanly."""
+    wrapped_cases = (
+        (
+            "cookie_indented_continuation",
+            "Cookie: theme=dark; lang=en;\n  sid=my_opaque_secret_12345\nstatus=401",
+            ("dark", "en", "my_opaque_secret_12345"),
+            "Cookie: theme=[REDACTED]; lang=[REDACTED]; sid=[REDACTED] status=401",
+        ),
+        (
+            "cookie_72col_unindented_after_semicolon",
+            "Cookie: theme=dark;\nsid=my_opaque_secret_12345\nstatus=401",
+            ("dark", "my_opaque_secret_12345"),
+            "Cookie: theme=[REDACTED]; sid=[REDACTED] status=401",
+        ),
+        (
+            "cookie_three_line_continuation",
+            "Cookie: theme=dark;\n  sid=secret_one;\n  csrf=secret_two\nstatus=401",
+            ("dark", "secret_one", "secret_two"),
+            "Cookie: theme=[REDACTED]; sid=[REDACTED]; csrf=[REDACTED] status=401",
+        ),
+        (
+            "set_cookie_indented_safe_attrs_preserved",
+            "Set-Cookie: sid=my_opaque_secret_12345;\n  Path=/; HttpOnly\nstatus=200",
+            ("my_opaque_secret_12345",),
+            "Set-Cookie: sid=[REDACTED]; Path=/; HttpOnly status=200",
+        ),
+        (
+            "auth_digest_indented_continuation",
+            'Authorization: Digest username="alice", realm="api",\n'
+            '  response="my_opaque_secret_12345"\nstatus=401',
+            ("alice", "my_opaque_secret_12345"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "auth_digest_unindented_after_comma",
+            'Authorization: Digest username="alice",\n'
+            'response="my_opaque_secret_12345"\nstatus=401',
+            ("alice", "my_opaque_secret_12345"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "indented_sibling_headers_not_swallowed",
+            "  Cookie: theme=dark\n  Content-Type: application/json\n  status=401",
+            ("dark",),
+            "Cookie: theme=[REDACTED] Content-Type: application/json status=401",
+        ),
+        (
+            "blank_line_stops_continuation",
+            "Cookie: theme=dark;\n\n  note=public_body",
+            ("dark",),
+            "Cookie: theme=[REDACTED]; note=public_body",
+        ),
+    )
+    for label, raw, forbidden, expected in wrapped_cases:
+      with self.subTest(wrapped_hdr=label):
+        out = sanitize.redact_diagnostic(raw, max_chars=500)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+
+    # redact_text remains strictly single-line for headers (does not absorb
+    # following lines into line 1's header span).
+    rt_out = sanitize.redact_text(
+        "Cookie: theme=dark;\n  note=public_line\nstatus=401"
+    )
+    self.assertIn("note=public_line", rt_out)
+    self.assertIn("status=401", rt_out)
+
+    # End-to-end via state.append_error_log -> errors.log.
+    with tempfile.TemporaryDirectory() as td:
+      state.append_error_log(
+          td,
+          "Cookie: theme=dark; lang=en;\n  sid=my_opaque_secret_12345\nstatus=401",
+      )
+      logged = (Path(td) / "errors.log").read_text(encoding="utf-8")
+      self.assertNotIn("my_opaque_secret_12345", logged)
+      self.assertIn("sid=[REDACTED]", logged)
+      self.assertIn("status=401", logged)
+
+    # Strictly O(n) scaling on 50k wrapped Cookie continuation lines.
+    big = "Cookie: a=1;\n" + ("  k=v;\n" * 50_000) + "  sid=tail_secret_999\nstatus=401"
+    t0 = time.monotonic()
+    big_out = sanitize.redact_diagnostic(big, max_chars=0)
+    elapsed = time.monotonic() - t0
+    self.assertLess(elapsed, 5.0, f"Wrapped continuation scan too slow: {elapsed:.3f}s")
+    self.assertNotIn("tail_secret_999", big_out)
+    self.assertTrue(big_out.endswith("sid=[REDACTED] status=401"))
+
+  def test_mapping_dict_repr_json_digest_escaped_quotes_and_trailing_backslash(
+      self,
+  ) -> None:
+    """Python dict repr of JSON Digest headers and trailing-backslash values redact cleanly."""
+    # 1. Python dict repr containing JSON request preview with escaped quotes in Digest Auth.
+    raw_repr = repr({
+        "body": json.dumps({
+            "headers": {
+                "Authorization": 'Digest username="alice", response="secret_digest_999"',
+                "X-Request-Id": "req-1",
+            }
+        })
+    })
+    out_repr = sanitize.redact_text(raw_repr)
+    self.assertNotIn("secret_digest_999", out_repr)
+    self.assertNotIn("alice", out_repr)
+    parsed_repr = ast.literal_eval(out_repr)
+    parsed_inner = json.loads(parsed_repr["body"])
+    self.assertEqual(parsed_inner["headers"]["Authorization"], "[REDACTED]")
+    self.assertEqual(parsed_inner["headers"]["X-Request-Id"], "req-1")
+    self.assertEqual(sanitize.redact_text(out_repr), out_repr)
+
+    # 2. List-valued Digest header inside Python dict repr of JSON.
+    raw_list_repr = repr({
+        "body": json.dumps({
+            "headers": {
+                "Authorization": ['Digest username="alice", response="secret_digest_999"'],
+                "X-Request-Id": "req-2",
+            }
+        })
+    })
+    out_list_repr = sanitize.redact_text(raw_list_repr)
+    self.assertNotIn("secret_digest_999", out_list_repr)
+    parsed_list_inner = json.loads(ast.literal_eval(out_list_repr)["body"])
+    self.assertEqual(parsed_list_inner["headers"]["Authorization"], ["[REDACTED]"])
+    self.assertEqual(parsed_list_inner["headers"]["X-Request-Id"], "req-2")
+
+    # 3. Double-quoted JSON-in-JSON Digest Authorization.
+    raw_json_in_json = json.dumps({
+        "body": json.dumps({
+            "headers": {
+                "Authorization": 'Digest username="alice", response="secret_digest_999"',
+                "X-Request-Id": "req-3",
+            }
+        })
+    })
+    out_jij = sanitize.redact_text(raw_json_in_json)
+    self.assertNotIn("secret_digest_999", out_jij)
+    parsed_jij = json.loads(json.loads(out_jij)["body"])
+    self.assertEqual(parsed_jij["headers"]["Authorization"], "[REDACTED]")
+    self.assertEqual(parsed_jij["headers"]["X-Request-Id"], "req-3")
+
+    # 4. Double-quoted JSON containing Python dict repr with escaped single quotes.
+    raw_py_in_json = json.dumps({
+        "body": repr({
+            "Authorization": "OAuth realm='api', token='secret_digest_999'",
+            "X-Request-Id": "req-4",
+        })
+    })
+    out_pij = sanitize.redact_text(raw_py_in_json)
+    self.assertNotIn("secret_digest_999", out_pij)
+    parsed_pij = ast.literal_eval(json.loads(out_pij)["body"])
+    self.assertEqual(parsed_pij["Authorization"], "[REDACTED]")
+    self.assertEqual(parsed_pij["X-Request-Id"], "req-4")
+
+    # 5. Ordinary escaped-backslash-at-end values close cleanly without eating siblings.
+    for label, raw_bs, expected_bs in (
+        (
+            "plain_json_trailing_bs",
+            '{"X-Api-Key": "secret\\\\", "status": 401}',
+            '{"X-Api-Key": "[REDACTED]", "status": 401}',
+        ),
+        (
+            "shell_single_quoted_json_trailing_bs",
+            'curl -d \'{"X-Api-Key": "secret\\\\", "status": 401}\'',
+            'curl -d \'{"X-Api-Key": "[REDACTED]", "status": 401}\'',
+        ),
+        (
+            "raw_python_str_json_trailing_bs",
+            'r\'{"X-Api-Key": "secret\\\\", "status": 401}\'',
+            'r\'{"X-Api-Key": "[REDACTED]", "status": 401}\'',
+        ),
+        (
+            "repr_json_trailing_bs_4bs",
+            repr({"body": json.dumps({"X-Api-Key": "secret\\", "status": 401})}),
+            "{'body': '{\"X-Api-Key\": \"[REDACTED]\", \"status\": 401}'}",
+        ),
+    ):
+      with self.subTest(trailing_bs=label):
+        out_bs = sanitize.redact_text(raw_bs)
+        self.assertNotIn("secret", out_bs)
+        self.assertEqual(out_bs, expected_bs)
+
+    # 6. Clipped dict-repr Digest preview stops before sibling dict fields.
+    clipped_repr = (
+        '{\'body\': \'{"headers": {"Authorization": '
+        '"Digest username=\\\\"alice\\\\", response=\\\\"secret_digest_999...\', '
+        "'status': 401}"
+    )
+    out_clip = sanitize.redact_text(clipped_repr)
+    self.assertNotIn("secret_digest_999", out_clip)
+    self.assertNotIn("alice", out_clip)
+    self.assertIn("'status': 401}", out_clip)
 
 
 if __name__ == "__main__":

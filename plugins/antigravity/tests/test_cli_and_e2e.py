@@ -1623,6 +1623,67 @@ class CliAndE2ETests(unittest.TestCase):
         caches = list(isolated_plugin.rglob("__pycache__")) + list(isolated_plugin.rglob("*.pyc"))
         self.assertEqual(caches, [], f"Unexpected bytecode artifacts found: {caches}")
 
+    def test_redacted_command_preserves_gcloud_quiet_flag_and_masks_unknown_short_switches(
+        self,
+    ) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        self.assertEqual(
+            bqaa_agy._redacted_command([
+                "gcloud", "-q", "auth", "application-default", "print-access-token"
+            ]),
+            ["gcloud", "-q", "auth", "application-default", "print-access-token"],
+        )
+        self.assertEqual(
+            bqaa_agy._redacted_command([
+                "/usr/bin/gcloud", "-q", "auth", "print-access-token"
+            ]),
+            ["/usr/bin/gcloud", "-q", "auth", "print-access-token"],
+        )
+        self.assertEqual(
+            bqaa_agy._redacted_command(
+                "gcloud -q auth application-default print-access-token"
+            ),
+            ["gcloud", "-q", "auth", "application-default", "print-access-token"],
+        )
+        self.assertEqual(
+            bqaa_agy._redacted_command([
+                "CLOUDSDK_AUTH_ACCESS_TOKEN=dummy_token_value",
+                "gcloud",
+                "-q",
+                "auth",
+                "print-access-token",
+            ]),
+            [
+                "CLOUDSDK_AUTH_ACCESS_TOKEN=[REDACTED]",
+                "gcloud",
+                "-q",
+                "auth",
+                "print-access-token",
+            ],
+        )
+        # Non-subcommand positional after gcloud -q and value-taking switches STILL redact.
+        self.assertEqual(
+            bqaa_agy._redacted_command(["gcloud", "-q", "opaque_secret_arg"]),
+            ["gcloud", "-q", "[REDACTED]"],
+        )
+        self.assertEqual(
+            bqaa_agy._redacted_command(["gcloud", "-H", "Authorization: Bearer secret"]),
+            ["gcloud", "-H", "[REDACTED]"],
+        )
+        # Unknown commands stay fail-closed on -q even if a safe flag value is "gcloud".
+        self.assertEqual(
+            bqaa_agy._redacted_command(["my-helper", "--project", "gcloud", "-q", "auth"]),
+            ["my-helper", "--project", "gcloud", "-q", "[REDACTED]"],
+        )
+        self.assertEqual(
+            bqaa_agy._redacted_command(["my-helper", "-q", "auth"]),
+            ["my-helper", "-q", "[REDACTED]"],
+        )
+        self.assertEqual(
+            bqaa_agy._redacted_command(["my-helper", "-q", "secret_val"]),
+            ["my-helper", "-q", "[REDACTED]"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

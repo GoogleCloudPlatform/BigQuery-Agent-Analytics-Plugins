@@ -1150,7 +1150,7 @@ def _split_set_cookie_ranges(
     if ch == ";":
       seen_semicolon = True
       seg_start = i + 1
-      while seg_start < end and text[seg_start] in " \t":
+      while seg_start < end and text[seg_start] in " \t\r\n":
         seg_start += 1
       i += 1
       continue
@@ -1161,15 +1161,15 @@ def _split_set_cookie_ranges(
         attr_name, eq, attr_prefix = text[seg_start:i].partition("=")
         if (
             eq
-            and attr_name.strip(" \t").lower() == "expires"
-            and _EXPIRES_DAY_RE.fullmatch(attr_prefix.strip(" \t"))
+            and attr_name.strip(" \t\r\n").lower() == "expires"
+            and _EXPIRES_DAY_RE.fullmatch(attr_prefix.strip(" \t\r\n"))
         ):
           i += 1
           continue
       ranges.append((cookie_start, i))
       cookie_start = i + 1
       seg_start = cookie_start
-      while seg_start < end and text[seg_start] in " \t":
+      while seg_start < end and text[seg_start] in " \t\r\n":
         seg_start += 1
       seen_semicolon = False
       i += 1
@@ -1414,10 +1414,10 @@ def _collect_cookie_list_spans(
       semi = text.find(";", seg_start, entry_end)
       seg_end = entry_end if semi == -1 else semi
       body_start = seg_start
-      while body_start < seg_end and text[body_start] in " \t":
+      while body_start < seg_end and text[body_start] in " \t\r\n":
         body_start += 1
       body_end = seg_end
-      while body_end > body_start and text[body_end - 1] in " \t":
+      while body_end > body_start and text[body_end - 1] in " \t\r\n":
         body_end -= 1
       if body_start < body_end:
         body = text[body_start:body_end]
@@ -1428,9 +1428,9 @@ def _collect_cookie_list_spans(
             if not (is_attribute and body.lower() in _SET_COOKIE_FLAG_ATTRS):
               out_spans.append((body_start, seg_end, REDACTED, 1, 2))
           else:
-            name_clean = text[body_start:eq_idx].strip(" \t")
+            name_clean = text[body_start:eq_idx].strip(" \t\r\n")
             val_start = eq_idx + 1
-            while val_start < body_end and text[val_start] in " \t":
+            while val_start < body_end and text[val_start] in " \t\r\n":
               val_start += 1
             val_clean = text[val_start:body_end]
             name_overlaps = _interval_overlap_kind(
@@ -1618,6 +1618,11 @@ def _collect_jwt_spans(
   return spans
 
 
+_HTTP_HEADER_LINE_RE = re.compile(
+    rf"[A-Za-z][A-Za-z0-9-]{{0,63}}:(?:{_HORIZ_WS_RE_CLASS}|\r|\n|$)"
+)
+
+
 def _collect_sensitive_header_spans(
     text: str,
     earlier_intervals: list[tuple[int, int]] | None = None,
@@ -1676,6 +1681,13 @@ def _collect_sensitive_header_spans(
         pos = m.end()
         continue
     ctx.advance_to(text, match_start)
+    hdr_line_start = ctx.line_start
+    hdr_indent = 0
+    while hdr_line_start + hdr_indent < match_start and _is_horiz_ws(
+        text[hdr_line_start + hdr_indent]
+    ):
+      hdr_indent += 1
+    base_indent = hdr_indent if hdr_line_start + hdr_indent == match_start else 0
     start = m.end()
     colon_idx = text.find(":", m.start() + len(m.group(1)), start)
     after_colon = colon_idx + 1 if colon_idx != -1 else start
@@ -1738,6 +1750,75 @@ def _collect_sensitive_header_spans(
         ctx.char_cache,
         ctx.http_block_eol,
     )
+    if allow_wrapped_value and not clamped_by_nul and end == hdr_stop:
+      cont_delims = (
+          ";"
+          if header == "cookie"
+          else ";,"
+          if header == "set-cookie"
+          else ","
+          if header in ("authorization", "proxy-authorization")
+          else ""
+      )
+      cur_line_end = end
+      cur_hdr_stop = hdr_stop
+      while cur_line_end == cur_hdr_stop and cur_line_end < next_nul:
+        brk = cur_line_end
+        while brk < next_nul and _is_horiz_ws(text[brk]):
+          brk += 1
+        if brk >= next_nul or text[brk] not in "\r\n":
+          break
+        # Cross strictly one line break (\r\n, \n, or \r); a blank line ends
+        # the HTTP header section.
+        if text[brk] == "\r" and brk + 1 < next_nul and text[brk + 1] == "\n":
+          line_start = brk + 2
+        else:
+          line_start = brk + 1
+        if line_start >= next_nul or text[line_start] in "\r\n":
+          break
+        content_start = line_start
+        while content_start < next_nul and _is_horiz_ws(text[content_start]):
+          content_start += 1
+        if content_start >= next_nul or text[content_start] in "\r\n":
+          break
+        next_indent = content_start - line_start
+        prev_trim_end = cur_line_end
+        while prev_trim_end > start and _is_horiz_ws(text[prev_trim_end - 1]):
+          prev_trim_end -= 1
+        ends_with_delim = bool(
+            cont_delims
+            and prev_trim_end > start
+            and text[prev_trim_end - 1] in cont_delims
+        )
+        if not (next_indent > base_indent or ends_with_delim):
+          break
+        if (
+            _HTTP_HEADER_LINE_RE.match(text, content_start, next_nul) is not None
+            or header_re.match(text, content_start, next_nul) is not None
+        ):
+          break
+        ctx.advance_to(text, content_start)
+        next_closer = ctx.quote_stack[-1] if ctx.quote_stack else ""
+        next_outer_closer = (
+            ctx.quote_stack[-2]
+            if len(ctx.quote_stack) >= 2 and next_closer.endswith('\\"')
+            else ""
+        )
+        next_hdr_stop = min(max(content_start, ctx.trimmed_line_stop), next_nul)
+        if next_hdr_stop <= content_start:
+          break
+        next_end = _header_value_stop(
+            text,
+            content_start,
+            next_hdr_stop,
+            next_closer,
+            next_outer_closer,
+            ctx.char_cache,
+            ctx.http_block_eol,
+        )
+        end = next_end
+        cur_line_end = next_end
+        cur_hdr_stop = next_hdr_stop
     pos = end
     ctx.advance_past_value(end)
     core_end = start + len(_rstrip_horiz_ws(text[start:end]))
@@ -1838,6 +1919,68 @@ def _is_mapping_outer_closer(
   return text[after] in _MAPPING_OUTER_CLOSER_CHARS
 
 
+def _is_raw_py_string_open(text: str, open_idx: int) -> bool:
+  """True when the quote at ``open_idx`` has a Python raw-string prefix."""
+  if (
+      open_idx >= 1
+      and text[open_idx - 1] in "rR"
+      and (open_idx == 1 or not text[open_idx - 2].isalnum())
+  ):
+    return True
+  if (
+      open_idx >= 2
+      and text[open_idx - 2 : open_idx].lower() in ("rb", "br", "rf", "fr")
+      and (open_idx == 2 or not text[open_idx - 3].isalnum())
+  ):
+    return True
+  return False
+
+
+def _is_repr_escaped_inner_quote(
+    text: str,
+    q: int,
+    stop: int,
+    quote_char: str,
+    outer_quote: str,
+    in_list: bool = False,
+) -> bool:
+  """True when a ``(4k+2)``-backslash quote inside a different-quote string is escaped."""
+  after = q + 1
+  while after < stop and (text[after] in "\r\n" or _is_horiz_ws(text[after])):
+    after += 1
+  if after >= stop:
+    return False
+  nxt = text[after]
+  if nxt == outer_quote:
+    return False
+  if nxt in ("}", "]"):
+    after2 = after + 1
+    while after2 < stop and (
+        text[after2] in "\r\n" or _is_horiz_ws(text[after2])
+    ):
+      after2 += 1
+    if after2 < stop and text[after2] == quote_char:
+      return True
+    return False
+  if nxt == ",":
+    after2 = after + 1
+    while after2 < stop and (
+        text[after2] in "\r\n" or _is_horiz_ws(text[after2])
+    ):
+      after2 += 1
+    if after2 >= stop:
+      return False
+    c2 = text[after2]
+    if c2 == quote_char:
+      return False
+    if in_list and (
+        c2 in ("{", "[") or _scan_mapping_list_scalar(text, after2, stop) != -1
+    ):
+      return False
+    return True
+  return True
+
+
 def _scan_mapping_quoted_value(
     text: str,
     open_pos: int,
@@ -1845,21 +1988,26 @@ def _scan_mapping_quoted_value(
     quote_char: str,
     escaped_bs: int,
     outer_quote: str = "",
+    *,
+    raw_outer: bool = False,
+    in_list: bool = False,
 ) -> tuple[int, int, int, bool]:
   """Scans a quoted mapping value monotonically to its matching close quote.
 
   Returns ``(val_start, val_end, next_pos, closed)``. Never backtracks and
   respects backslash parity via ``_matches_bs_quote_count`` so escaped inner
-  quotes (``\\"`` / ``\\'``) stay inside the value. When a clipped preview sits
-  inside an enclosing string (``outer_quote`` or unescaped ``quote_char`` around
-  an escaped ``\\"`` / ``\\'`` value), terminates before the outer string's
-  closing quote (with ``closed=False``) so sibling JSON/repr fields survive.
+  quotes (``\\"`` / ``\\'`` — including ``\\\\"`` inside ``repr()`` of JSON)
+  stay inside the value. When a clipped preview sits inside an enclosing string
+  (``outer_quote`` or unescaped ``quote_char`` around an escaped ``\\"`` /
+  ``\\'`` value), terminates before the outer string's closing quote (with
+  ``closed=False``) so sibling JSON/repr fields survive.
   Runs in strictly O(next_pos - val_start) time.
   """
   val_start = open_pos + escaped_bs + 1
   effective_outer = outer_quote or (quote_char if escaped_bs == 1 else "")
   same_outer = effective_outer == quote_char and escaped_bs == 1
   diff_outer = bool(effective_outer) and effective_outer != quote_char
+  repr_bs_mode = False
   i = val_start
   next_inner_q = -2
   while i < stop:
@@ -1887,6 +2035,19 @@ def _scan_mapping_quoted_value(
       bs_start -= 1
     bs_cnt = q - bs_start
     if _matches_bs_quote_count(bs_cnt, escaped_bs):
+      if (
+          diff_outer
+          and escaped_bs == 0
+          and not raw_outer
+          and bs_cnt > 0
+          and (bs_cnt & 3) == 2
+      ):
+        if repr_bs_mode or _is_repr_escaped_inner_quote(
+            text, q, stop, quote_char, effective_outer, in_list
+        ):
+          repr_bs_mode = True
+          i = q + 1
+          continue
       return val_start, q - escaped_bs, q + 1, True
     if same_outer and _matches_bs_quote_count(bs_cnt, 0):
       return val_start, q, q + 1, False
@@ -2143,6 +2304,7 @@ def _collect_mapping_header_spans(
           text, quote_pos, match_start, quote_stack, boundaries, quote_open_pos
       )
     outer_quote = ""
+    raw_outer = False
     if quote_stack:
       top = quote_stack[-1]
       if top in ('"', "'", "`"):
@@ -2156,6 +2318,7 @@ def _collect_mapping_header_spans(
             outer_opener_cache[open_idx] = is_opener
           if is_opener:
             outer_quote = top
+            raw_outer = _is_raw_py_string_open(text, open_idx)
       elif top.endswith('\\"') and escaped_bs == 1:
         outer_quote = '"'
 
@@ -2209,7 +2372,13 @@ def _collect_mapping_header_spans(
     if opener is not None:
       quote_char, val_bs, quote_open = opener
       val_start, val_end, next_pos, _ = _scan_mapping_quoted_value(
-          text, quote_open, hdr_stop, quote_char, val_bs, outer_quote
+          text,
+          quote_open,
+          hdr_stop,
+          quote_char,
+          val_bs,
+          outer_quote,
+          raw_outer=raw_outer,
       )
       _emit_mapping_header_value_spans(
           text, header, val_start, val_end, intervals, earlier_cursor, spans
@@ -2246,7 +2415,14 @@ def _collect_mapping_header_spans(
         if elem_opener is not None:
           quote_char, val_bs, quote_open = elem_opener
           val_start, val_end, next_pos, closed = _scan_mapping_quoted_value(
-              text, quote_open, elem_stop, quote_char, val_bs, outer_quote
+              text,
+              quote_open,
+              elem_stop,
+              quote_char,
+              val_bs,
+              outer_quote,
+              raw_outer=raw_outer,
+              in_list=True,
           )
           _emit_mapping_header_value_spans(
               text, header, val_start, val_end, intervals, earlier_cursor, spans

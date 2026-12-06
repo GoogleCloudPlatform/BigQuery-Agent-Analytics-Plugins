@@ -980,6 +980,9 @@ _SAFE_VALUE_FLAGS = frozenset({
     "--lifetime",
     "--audiences",
 })
+_SAFE_BOOL_SHORT_FLAGS_BY_CMD: dict[str, frozenset[str]] = {
+    "gcloud": frozenset({"-q", "-h"}),
+}
 
 
 def _is_sensitive_arg_key(name: str) -> bool:
@@ -1050,6 +1053,7 @@ def _redacted_command(cmd: Any) -> list[str]:
         return []
     out: list[str] = []
     seen_executable = False
+    exec_name = ""
     redact_next = False
     allow_next_value = False
     after_double_dash = False
@@ -1089,6 +1093,13 @@ def _redacted_command(cmd: Any) -> list[str]:
                 else:
                     cleaned = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
                     out.append(cleaned or "[REDACTED]")
+                    if cleaned:
+                        base = cleaned.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+                        for ext in (".exe", ".cmd", ".bat"):
+                            if base.endswith(ext):
+                                base = base[: -len(ext)]
+                                break
+                        exec_name = base
                 continue
         if after_double_dash:
             out.append("[REDACTED]")
@@ -1161,8 +1172,10 @@ def _redacted_command(cmd: Any) -> list[str]:
                     after_double_dash = True
                 continue
             if len(part) == 2:
-                out.append(_sanitize_terminal_text(part))
-                redact_next = True
+                clean_short = _sanitize_terminal_text(part)
+                out.append(clean_short)
+                if clean_short not in _SAFE_BOOL_SHORT_FLAGS_BY_CMD.get(exec_name, ()):
+                    redact_next = True
                 continue
             # Attached short-flag value (e.g. -HAuthorization: Basic dXNlcj==,
             # -tZGVhZGJlZWY=, -HCookie: sid=secret) or single-dash long flag:
