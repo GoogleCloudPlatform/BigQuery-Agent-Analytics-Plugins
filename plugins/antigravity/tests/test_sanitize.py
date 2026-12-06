@@ -5431,6 +5431,1067 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertLess(time.monotonic() - t0, 1.0)
     self.assertNotIn("secret_a", out_ind_rd)
 
+  def test_wrapped_long_credentials_redacted_end_to_end_in_error_log(
+      self,
+  ) -> None:
+    """79-col wrapped multi-line Bearer/API/Basic/Cookie secrets leave zero
+    fragments in errors.log while preserving sibling headers, status fields,
+    Python log lines, tracebacks, and trailing prose."""
+    import tempfile  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    ya29_116 = "ya29" + ".a0AfH6SM" + ("X" * 44) + "_MID_" + ("Y" * 54)
+    tok_116 = "tok_part1_" + ("B" * 47) + "_TAIL_" + ("C" * 53)
+    tok_200 = (
+        "tok_start_" + ("A" * 60) + "_M1_" + ("D" * 60) + "_M2_" + ("E" * 62)
+    )
+    basic_116 = "dXNlcjpwYXNz" + ("Q" * 50) + ("R" * 52) + "=="
+    cookie_116 = "sid_part1_" + ("K" * 50) + "_CTAIL_" + ("M" * 49)
+
+    with tempfile.TemporaryDirectory(prefix="bqaa_errlog_wrap_") as td:
+      for label, msg, probes, expected in (
+          (
+              "ya29_116_79col",
+              textwrap.fill(
+                  "Request failed while sending Authorization: Bearer " + ya29_116,
+                  width=79,
+              ),
+              ("ya29" + ".a0", "XXXXX", "_MID_", "YYYYY"),
+              "Request failed while sending Authorization: [REDACTED]",
+          ),
+          (
+              "bearer_116_79col",
+              textwrap.fill(
+                  "Request failed while sending Authorization: Bearer " + tok_116,
+                  width=79,
+              ),
+              ("tok_part1", "BBBBB", "_TAIL_", "CCCCC"),
+              "Request failed while sending Authorization: [REDACTED]",
+          ),
+          (
+              "bearer_200_3line_79col",
+              textwrap.fill(
+                  "Request failed Authorization: Bearer " + tok_200,
+                  width=79,
+              ),
+              ("tok_start", "AAAAA", "_M1_", "DDDDD", "_M2_", "EEEEE"),
+              "Request failed Authorization: [REDACTED]",
+          ),
+          (
+              "x_api_key_200_79col",
+              textwrap.fill("Request failed X-Api-Key: " + tok_200, width=79),
+              ("tok_start", "_M1_", "_M2_", "EEEEE"),
+              "Request failed X-Api-Key: [REDACTED]",
+          ),
+          (
+              "basic_116_79col",
+              textwrap.fill(
+                  "Request failed Authorization: Basic " + basic_116, width=79
+              ),
+              ("dXNlcjpwYXNz", "QQQQQ", "RRRRR"),
+              "Request failed Authorization: [REDACTED]",
+          ),
+          (
+              "cookie_116_79col",
+              textwrap.fill(
+                  "Request failed Cookie: sid=" + cookie_116, width=79
+              ),
+              ("sid_part1", "KKKKK", "_CTAIL_", "MMMMM"),
+              "Request failed Cookie: sid=[REDACTED]",
+          ),
+      ):
+        with self.subTest(log_case=label):
+          sub_dir = Path(td) / label
+          state_mod.append_error_log(sub_dir, msg)
+          log_text = (sub_dir / "errors.log").read_text(encoding="utf-8")
+          for probe in probes:
+            self.assertNotIn(probe, log_text)
+          self.assertIn(expected, log_text)
+
+    # Trailing prose, blank lines, sibling headers, status fields, log lines,
+    # and tracebacks must remain intact (no over-redaction).
+    wrapped_116 = textwrap.fill(
+        "Request failed while sending Authorization: Bearer " + tok_116,
+        width=79,
+    )
+    for label, raw, must_keep, must_hide in (
+        (
+            "trailing_status_after_wrap",
+            wrapped_116 + " status=401",
+            "status=401",
+            "_TAIL_",
+        ),
+        (
+            "trailing_prose_after_wrap",
+            wrapped_116 + " while calling BigQuery",
+            "while calling BigQuery",
+            "_TAIL_",
+        ),
+        (
+            "blank_line_stop",
+            f"Authorization: Bearer {tok_116[:20]}\n\nsummary_note_safe",
+            "summary_note_safe",
+            tok_116[:12],
+        ),
+        (
+            "prose_line_after_short_bearer",
+            "Authorization: Bearer short_tok_123\nRequest failed with HTTP 401",
+            "Request failed with HTTP 401",
+            "short_tok_123",
+        ),
+        (
+            "sibling_header_stop",
+            "X-Api-Key: secret_key_123\nNext-Header: ok",
+            "Next-Header: ok",
+            "secret_key_123",
+        ),
+        (
+            "diag_field_stop",
+            "Authorization: Bearer short_tok_123\nstatus=401",
+            "status=401",
+            "short_tok_123",
+        ),
+        (
+            "python_log_stop",
+            "Authorization: Bearer short_tok_123\nINFO:root:done",
+            "INFO:root:done",
+            "short_tok_123",
+        ),
+        (
+            "traceback_stop",
+            "Authorization: Bearer short_tok_123\nTraceback (most recent call last):",
+            "Traceback (most recent call last):",
+            "short_tok_123",
+        ),
+        (
+            "json_line_stop",
+            'Authorization: Bearer short_tok\n{"ok": true}',
+            '{"ok": true}',
+            "short_tok",
+        ),
+        (
+            "non_auth_kv_after_short_stop",
+            "Authorization: Bearer short_tok\nuser=alice",
+            "user=alice",
+            "short_tok",
+        ),
+        (
+            "short_word_dot_after_short_stop",
+            "Authorization: Bearer short\nDone.",
+            "Done.",
+            "short",
+        ),
+        (
+            "bare_word_after_indented_short_stop",
+            "  Authorization: Bearer short_tok_123\nDone",
+            "Done",
+            "short_tok_123",
+        ),
+        (
+            "prose_line_after_22char_unwrapped_bearer",
+            "Authorization: Bearer my_secret_token_123456\nRequest failed with HTTP 401",
+            "Request failed with HTTP 401",
+            "my_secret_token_123456",
+        ),
+        (
+            "yaml_underscore_key_stop",
+            "Authorization: Bearer short_tok_123\nnext_key: value",
+            "next_key: value",
+            "short_tok_123",
+        ),
+        (
+            "yaml_nested_mapping_key_stop",
+            "  Authorization: Bearer short_tok_123\nuser_metadata:\n  env: prod",
+            "user_metadata: env: prod",
+            "short_tok_123",
+        ),
+        (
+            "yaml_user_id_key_stop",
+            "Authorization: Bearer short_tok_123\nuser_id: alice",
+            "user_id: alice",
+            "short_tok_123",
+        ),
+        (
+            "yaml_timeout_ms_key_stop",
+            "Authorization: Bearer short_tok_123\ntimeout_ms: 5000",
+            "timeout_ms: 5000",
+            "short_tok_123",
+        ),
+        (
+            "yaml_digit_leading_key_stop",
+            "Authorization: Bearer short_tok_123\n2fa_required: true",
+            "2fa_required: true",
+            "short_tok_123",
+        ),
+        (
+            "yaml_leading_underscore_key_stop",
+            "Authorization: Bearer short_tok_123\n_meta: value",
+            "_meta: value",
+            "short_tok_123",
+        ),
+        (
+            "double_quoted_key_stop",
+            'Authorization: Bearer short_tok_123\n"next_key": "val"',
+            '"next_key": "val"',
+            "short_tok_123",
+        ),
+        (
+            "single_quoted_key_stop",
+            "Authorization: Bearer short_tok_123\n'next_key': 'val'",
+            "'next_key': 'val'",
+            "short_tok_123",
+        ),
+        (
+            "yaml_list_marker_stop",
+            "Authorization: Bearer short_tok_123\n- status_ok",
+            "- status_ok",
+            "short_tok_123",
+        ),
+        (
+            "yaml_doc_separator_stop",
+            "Authorization: Bearer short_tok_123\n---",
+            "---",
+            "short_tok_123",
+        ),
+        (
+            "xml_closing_tag_stop",
+            "Authorization: Bearer short_tok_123\n</headers>",
+            "</headers>",
+            "short_tok_123",
+        ),
+        (
+            "deindented_kv_after_unwrapped_long_tok",
+            "  Authorization: Bearer long_token_12345678901234\nnext_key=value",
+            "next_key=value",
+            "long_token_12345678901234",
+        ),
+        (
+            "bearer_does_not_absorb_response_kv",
+            "  Authorization: Bearer short_tok_123\nresponse=200",
+            "response=200",
+            "short_tok_123",
+        ),
+        (
+            "bearer_does_not_absorb_uri_kv",
+            "Authorization: Bearer short_tok_123\nuri=/v1/query status=200",
+            "uri=/v1/query status=200",
+            "short_tok_123",
+        ),
+        (
+            "bearer_does_not_absorb_username_kv",
+            "  Authorization: Bearer short_tok_123\nusername=alice status=200",
+            "username=alice status=200",
+            "short_tok_123",
+        ),
+        (
+            "wrapped_basic_newline_does_not_absorb_response_kv",
+            "Authorization: Basic\ndXNlcjpwYXNz==\nresponse=200",
+            "response=200",
+            "dXNlcjpwYXNz",
+        ),
+        (
+            "wrapped_basic_newline_does_not_absorb_uri_kv",
+            "Authorization: Basic\ndXNlcjpwYXNz==\nuri=/health",
+            "uri=/health",
+            "dXNlcjpwYXNz",
+        ),
+        (
+            "wrapped_basic_newline_does_not_absorb_username_kv",
+            "Authorization: Basic\ndXNlcjpwYXNz==\nusername=alice",
+            "username=alice",
+            "dXNlcjpwYXNz",
+        ),
+        (
+            "long_bearer_60_does_not_absorb_response_kv",
+            "Authorization: Bearer " + ("a" * 60) + "\nresponse=200",
+            "response=200",
+            "aaaa",
+        ),
+        (
+            "long_bearer_60_does_not_absorb_uri_kv",
+            "Authorization: Bearer " + ("a" * 60) + "\nuri=/health",
+            "uri=/health",
+            "aaaa",
+        ),
+        (
+            "long_bearer_60_does_not_absorb_username_kv",
+            "Authorization: Bearer " + ("a" * 60) + "\nusername=alice",
+            "username=alice",
+            "aaaa",
+        ),
+        (
+            "long_bearer_60_does_not_absorb_generic_kv",
+            "Authorization: Bearer " + ("a" * 60) + "\nnext_key=value",
+            "next_key=value",
+            "aaaa",
+        ),
+        (
+            "unwrapped_cookie_does_not_absorb_user_kv",
+            "  Cookie: sid=short_val_123\nuser=alice",
+            "user=alice",
+            "short_val_123",
+        ),
+        (
+            "http_protocol_line_preserved",
+            "Authorization: Bearer short_tok_123\nHTTP/1.1 401 Unauthorized",
+            "HTTP/1.1 401 Unauthorized",
+            "short_tok_123",
+        ),
+        (
+            "http_status_reason_line_preserved",
+            "Authorization: Bearer short_tok_123\n401 Unauthorized",
+            "401 Unauthorized",
+            "short_tok_123",
+        ),
+        (
+            "http_verb_request_line_preserved",
+            "X-Api-Key: secret_key_1234567890abcdef1234\nGET /v1/datasets HTTP/1.1",
+            "GET /v1/datasets HTTP/1.1",
+            "secret_key_1234567890abcdef1234",
+        ),
+        (
+            "lowercase_prose_after_long_unwrapped_bearer_preserved",
+            "Authorization: Bearer my_very_long_token_1234567890\nfailed to connect to bigquery",
+            "failed to connect to bigquery",
+            "my_very_long_token_1234567890",
+        ),
+        (
+            "title_prose_after_40char_unwrapped_bearer_preserved",
+            "Authorization: Bearer "
+            + ("A" * 40)
+            + "\nRequest failed with HTTP 401",
+            "Request failed with HTTP 401",
+            "AAAA",
+        ),
+        (
+            "negotiate_b64_padding_does_not_absorb_response_kv",
+            "Authorization: Negotiate YIIF"
+            + ("A" * 20)
+            + "dXNlcjpwYXNz==\nresponse=500",
+            "response=500",
+            "dXNlcjpwYXNz",
+        ),
+        (
+            "ntlm_b64_padding_does_not_absorb_uri_kv",
+            "Authorization: NTLM TlRMTVNTUAABAAAAB4IIog==\nuri=/v1/datasets",
+            "uri=/v1/datasets",
+            "TlRMTVNTUAABAAAAB4IIog",
+        ),
+        (
+            "wrapped_cookie_semicolon_preserves_trailing_prose",
+            "Cookie: session="
+            + ("a" * 60)
+            + "\nbbbbbbbbbbbb; while calling BigQuery",
+            "while calling BigQuery",
+            "bbbbbbbbbbbb",
+        ),
+        (
+            "sql_select_after_long_unwrapped_api_key_preserved",
+            "X-Api-Key: my_secret_api_key_1234567890\nSELECT * FROM users WHERE id = 1",
+            "SELECT * FROM users WHERE id = 1",
+            "my_secret_api_key_1234567890",
+        ),
+        (
+            "sql_insert_after_long_unwrapped_api_key_preserved",
+            "X-Api-Key: my_secret_api_key_1234567890\nINSERT INTO audit VALUES (1)",
+            "INSERT INTO audit VALUES (1)",
+            "my_secret_api_key_1234567890",
+        ),
+        (
+            "lowercase_prose_the_after_long_unwrapped_bearer_preserved",
+            "Authorization: Bearer my_secret_bearer_token_12345\nthe upstream server returned 401",
+            "the upstream server returned 401",
+            "my_secret_bearer_token_12345",
+        ),
+        (
+            "java_stack_frame_after_long_unwrapped_bearer_preserved",
+            "Authorization: Bearer my_secret_bearer_token_12345\nat com.example.Client.call(Client.java:42)",
+            "at com.example.Client.call(Client.java:42)",
+            "my_secret_bearer_token_12345",
+        ),
+        (
+            "cli_curl_after_long_unwrapped_bearer_preserved",
+            "Authorization: Bearer my_secret_bearer_token_12345\ncurl -X GET https://example.com",
+            "curl -X GET https://example.com",
+            "my_secret_bearer_token_12345",
+        ),
+        (
+            "negotiate_b64_trailing_dot_preserves_response_kv",
+            "Authorization: Negotiate dXNlcjE=.\nresponse=200",
+            "response=200",
+            "dXNlcjE",
+        ),
+        (
+            "negotiate_b64_trailing_paren_preserves_response_kv",
+            "Authorization: Negotiate dXNlcjE=)\nresponse=200",
+            "response=200",
+            "dXNlcjE",
+        ),
+        (
+            "dot_wrapped_tail_preserves_sentence_dot_before_prose",
+            "Authorization: Bearer my_wrapped_token_part_1\npart_2_tail_xyz.\nRequest failed with 401.",
+            "[REDACTED]. Request failed with 401.",
+            "part_2_tail_xyz",
+        ),
+        (
+            "set_cookie_httponly_preserves_trailing_prose",
+            "Set-Cookie: session="
+            + ("a" * 59)
+            + "\nbbbbbbbb; HttpOnly while calling BigQuery",
+            "HttpOnly while calling BigQuery",
+            "bbbbbbbb",
+        ),
+        (
+            "set_cookie_expires_gmt_preserves_trailing_number_and_expires",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nbbbb; Expires=Wed, 21 Oct 2026 07:28:00 GMT 12 ms",
+            "Expires=Wed, 21 Oct 2026 07:28:00 GMT 12 ms",
+            "bbbb",
+        ),
+        (
+            "cookie_wrapped_param_preserves_undelimited_status",
+            "Cookie: csrf="
+            + ("a" * 68)
+            + "\nbbbb; s_ctx=SUPER_SECRET_COOKIE_12345 status=401",
+            "status=401",
+            "SUPER_SECRET_COOKIE_12345",
+        ),
+        (
+            "cookie_wrapped_param_preserves_undelimited_path_kv",
+            "Cookie: csrf="
+            + ("a" * 68)
+            + "\nbbbb; s_ctx=SUPER_SECRET_COOKIE_12345 path=/tmp/out",
+            "path=/tmp/out",
+            "SUPER_SECRET_COOKIE_12345",
+        ),
+        (
+            "set_cookie_httponly_preserves_undelimited_path_and_status",
+            "Set-Cookie: sid="
+            + ("a" * 60)
+            + "\nbbbb; HttpOnly path=/api/v1/health status=200",
+            "HttpOnly path=/api/v1/health status=200",
+            "bbbb",
+        ),
+        (
+            "set_cookie_expires_gmt_preserves_undelimited_path_and_status",
+            "Set-Cookie: sid="
+            + ("a" * 60)
+            + "\nbbbb; Expires=Wed, 21 Oct 2026 07:28:00 GMT path=/api/v1/health status=200",
+            "Expires=Wed, 21 Oct 2026 07:28:00 GMT path=/api/v1/health status=200",
+            "bbbb",
+        ),
+        (
+            "set_cookie_httponly_preserves_undelimited_env_kv",
+            "Set-Cookie: sid="
+            + ("a" * 60)
+            + "\nbbbb; HttpOnly env=prod",
+            "HttpOnly env=prod",
+            "bbbb",
+        ),
+        (
+            "set_cookie_path_preserves_undelimited_secure_prose",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nbbbb; Path=/ secure connection failed",
+            "Path=/ secure connection failed",
+            "bbbb",
+        ),
+        (
+            "set_cookie_expires_gmt_preserves_undelimited_secure_prose",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nbbbb; Expires=Wed, 21 Oct 2026 07:28:00 GMT secure connection failed",
+            "Expires=Wed, 21 Oct 2026 07:28:00 GMT secure connection failed",
+            "bbbb",
+        ),
+        (
+            "cookie_undelimited_empty_eq_stops_before_status",
+            "Cookie: session="
+            + ("a" * 60)
+            + "\ndef456; Path=/; empty= status=401",
+            "empty= status=401",
+            "def456",
+        ),
+        (
+            "cookie_leading_semicolon_prose_not_swallowed",
+            "Cookie: session=" + ("a" * 68) + "\n; not_a_cookie prose",
+            "; not_a_cookie prose",
+            "aaaa",
+        ),
+        (
+            "cookie_spaced_semicolon_prose_not_swallowed",
+            "Cookie: sid=" + ("a" * 60) + "\ndef456 ; prose words here",
+            "; prose words here",
+            "def456",
+        ),
+        (
+            "cookie_stale_wrapped_mid_token_preserves_line4_prose",
+            "Cookie: sid="
+            + ("a" * 60)
+            + "\n"
+            + ("b" * 76)
+            + "\ncccc; bar=123\npayload data here",
+            "payload data here",
+            "123",
+        ),
+        (
+            "cookie_wrapper_paren_before_semicolon_preserves_outside",
+            "(Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222; b=mysecret); outside_note",
+            "); outside_note",
+            "mysecret",
+        ),
+        (
+            "cookie_spaced_semicolon_eol_preserves_line3_prose",
+            "Cookie: sid=" + ("a" * 60) + "\ndef456 ;\nnormal prose line",
+            "normal prose line",
+            "def456",
+        ),
+        (
+            "cookie_compact_semicolon_eol_preserves_line3_prose",
+            "Cookie: sid=" + ("a" * 60) + "\ndef456;\nnormal prose line",
+            "normal prose line",
+            "def456",
+        ),
+        (
+            "cookie_colon_without_delim_stops_status_header",
+            "Cookie: a=" + ("1" * 66) + "\nStatus: 200",
+            "Status: 200",
+            "1111",
+        ),
+        (
+            "x_api_key_preserves_rollback_sql_line",
+            "X-Api-Key: secret123\nROLLBACK TRANSACTION",
+            "ROLLBACK TRANSACTION",
+            "secret123",
+        ),
+        (
+            "x_api_key_preserves_python3_cli_line",
+            "X-Api-Key: secret123\npython3 app.py",
+            "python3 app.py",
+            "secret123",
+        ),
+        (
+            "x_api_key_preserves_single_token_rollback",
+            "X-Api-Key: secret123\nROLLBACK",
+            "ROLLBACK",
+            "secret123",
+        ),
+        (
+            "x_api_key_preserves_single_token_python3",
+            "X-Api-Key: secret123\npython3",
+            "python3",
+            "secret123",
+        ),
+    ):
+      with self.subTest(stop_case=label):
+        out = sanitize.redact_diagnostic(raw)
+        self.assertIn(must_keep, out)
+        self.assertNotIn(must_hide, out)
+
+  def test_wrapped_lowercase_dotted_and_deindented_credential_tails_redacted(
+      self,
+  ) -> None:
+    """Short lowercase/dotted wrapped tails (including 3-line auth_scheme_only
+    wraps and de-indented continuations) never leak into diagnostics or errors.log."""
+    import tempfile  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    cases = (
+        (
+            "cookie_75_deadbeef_prose",
+            textwrap.fill(
+                "Cookie: sid=" + ("a" * 75) + "deadbeef while calling BigQuery",
+                width=79,
+            ),
+            ("aaaa", "deadbeef"),
+            "while calling BigQuery",
+        ),
+        (
+            "xapikey_69_deadbeef_prose",
+            textwrap.fill(
+                "X-Api-Key:" + ("a" * 69) + "deadbeef while calling BigQuery",
+                width=79,
+            ),
+            ("aaaa", "deadbeef"),
+            "while calling BigQuery",
+        ),
+        (
+            "bearer_28_deadbeef_prose",
+            "Request failed while sending Authorization: Bearer "
+            + ("a" * 28)
+            + "\ndeadbeef while calling BigQuery",
+            ("aaaa", "deadbeef"),
+            "while calling BigQuery",
+        ),
+        (
+            "ya29_50_abcdef_prose",
+            "Authorization: Bearer "
+            + "ya29"
+            + "."
+            + ("A" * 50)
+            + "\nabcdef while calling BigQuery",
+            ("AAAA", "abcdef"),
+            "while calling BigQuery",
+        ),
+        (
+            "auth_scheme_only_3line_deadbeef_prose",
+            "Authorization: Bearer\n"
+            + ("a" * 79)
+            + "\ndeadbeef while calling BigQuery",
+            ("aaaa", "deadbeef"),
+            "while calling BigQuery",
+        ),
+        (
+            "paren_bearer_40_abcd_prose",
+            "(Authorization: Bearer "
+            + ("a" * 40)
+            + "\nabcd) while calling BigQuery",
+            ("aaaa", "abcd"),
+            ") while calling BigQuery",
+        ),
+        (
+            "xapikey_lone_dot_tail",
+            textwrap.fill("X-Api-Key:" + ("A" * 69) + "AbCdEfGh.", width=79),
+            ("AAAA", "AbCdEfGh"),
+            "X-Api-Key:[REDACTED].",
+        ),
+        (
+            "cookie_lone_dot_tail",
+            textwrap.fill("Cookie: sid=" + ("A" * 67) + "AbCdEfGh.", width=79),
+            ("AAAA", "AbCdEfGh"),
+            "Cookie: sid=[REDACTED].",
+        ),
+        (
+            "bearer_28_lone_dot_tail",
+            "Request failed while sending Authorization: Bearer "
+            + ("A" * 28)
+            + "\nAbCdEfGh.",
+            ("AAAA", "AbCdEfGh"),
+            "Authorization: [REDACTED].",
+        ),
+        (
+            "auth_scheme_only_3line_lone_dot_tail",
+            "Authorization: Bearer\n" + ("A" * 79) + "\nAbCdEfGh.",
+            ("AAAA", "AbCdEfGh"),
+            "Authorization: [REDACTED].",
+        ),
+        (
+            "deindented_initial_indent_xapikey",
+            textwrap.fill(
+                "X-Api-Key:" + ("X" * 75) + "SECRET_TAIL_9999",
+                width=79,
+                initial_indent="  ",
+            ),
+            ("XXXX", "SECRET_TAIL_9999"),
+            "X-Api-Key:[REDACTED]",
+        ),
+        (
+            "deindented_digest_response",
+            '  Authorization: Digest username="alice", realm="api"\nresponse="deadbeef1234567890abcdef"',
+            ("alice", "deadbeef1234567890abcdef"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "deindented_4to2_bearer",
+            "    Authorization: Bearer " + ("X" * 40) + "\n  SECRET_TAIL_9999",
+            ("XXXX", "SECRET_TAIL_9999"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "multiline_digest_newline_scheme_response",
+            'Authorization: Digest\nrealm\nresponse="deadbeef12345678"',
+            ("deadbeef12345678",),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "multiline_oauth_newline_scheme_signature",
+            'Authorization: OAuth\nfoo\noauth_signature="sig_secret_99"',
+            ("sig_secret_99",),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "long_basic_60_padded_b64_tail",
+            "Authorization: Basic " + ("A" * 60) + "\ndXNlcjpwYXNz==",
+            ("AAAA", "dXNlcjpwYXNz"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "deindented_wrapped_cookie_kv_tail",
+            "  Cookie: " + ("a" * 65) + "\nsid=secretcookie999",
+            ("aaaa", "secretcookie999"),
+            "Cookie: [REDACTED]",
+        ),
+        (
+            "wrapped_bearer_57_tail_before_prose",
+            "Authorization: Bearer "
+            + ("A" * 57)
+            + "\n"
+            + ("B" * 15)
+            + " failed",
+            ("AAAA", "BBBB"),
+            "failed",
+        ),
+        (
+            "wrapped_digest_mid_value_before_comma_response",
+            'Authorization: Digest username="alice", realm="api", nonce="aaaaaaaaaaaaaaaa\nbbbbbbbbbbbb", response="deadbeef1234567890abcdef"',
+            ("alice", "aaaa", "bbbb", "deadbeef1234567890abcdef"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "wrapped_cookie_mid_value_before_semicolon_same_line_sid",
+            "Cookie: session="
+            + ("a" * 60)
+            + "\nbbbbbbbbbbbb; sid=super_secret_cookie_999",
+            ("aaaa", "bbbb", "super_secret_cookie_999"),
+            "Cookie: session=[REDACTED]; sid=[REDACTED]",
+        ),
+        (
+            "wrapped_cookie_mid_value_before_semicolon_line3_sid",
+            "Cookie: session="
+            + ("a" * 60)
+            + "\nbbbbbbbbbbbb;\nsid=super_secret_cookie_999",
+            ("aaaa", "bbbb", "super_secret_cookie_999"),
+            "Cookie: session=[REDACTED]; sid=[REDACTED]",
+        ),
+        (
+            "custom_parameterized_auth_still_folds_response",
+            "Authorization: CustomScheme foo=bar\nresponse=secret_sig_999",
+            ("foo=bar", "secret_sig_999"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "jwt_3line_dot_wrapped_redacts_signature",
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.\n"
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0.\n"
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            ("eyJhbGci", "eyJzdWIi", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "jwt_3line_scheme_only_dot_wrapped_redacts_signature",
+            "Authorization: Bearer\n"
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.\n"
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            ("eyJhbGci", "eyJzdWIi", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "auth_head_param_at_start_gt_zero_folds_response",
+            'Authorization: username="alice"\nresponse="deadbeef12345678"',
+            ("alice", "deadbeef12345678"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "auth_64char_key_boundary_folds_response",
+            "Authorization: CustomScheme "
+            + ("k" * 64)
+            + '=val1\nresponse="secret_64_key_99"',
+            ("secret_64_key_99",),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "set_cookie_expires_comma_folded_csrf_redacted",
+            "Set-Cookie: session="
+            + ("a" * 59)
+            + "\nbbbbbbbb; Expires=Wed, 21 Oct 2026 07:28:00 GMT, csrf=super_secret_csrf_token_999",
+            ("aaaa", "bbbbbbbb", "super_secret_csrf_token_999"),
+            "csrf=[REDACTED]",
+        ),
+        (
+            "set_cookie_expires_dash_4yr_comma_folded_cookie_redacted",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nbbbb; Expires=Wed, 21-Oct-2026 07:28:00 GMT, s_ctx=SUPER_SECRET_COOKIE_12345",
+            ("aaaa", "bbbb", "SUPER_SECRET_COOKIE_12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "set_cookie_expires_dash_2yr_comma_folded_cookie_redacted",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nbbbb; Expires=Wed, 21-Oct-26 07:28:00 GMT, s_ctx=SUPER_SECRET_COOKIE_12345",
+            ("aaaa", "bbbb", "SUPER_SECRET_COOKIE_12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "set_cookie_expires_1digit_hour_comma_folded_cookie_redacted",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nbbbb; Expires=Wed, 21 Oct 2026 7:28:00 GMT, s_ctx=SUPER_SECRET_COOKIE_12345",
+            ("aaaa", "bbbb", "SUPER_SECRET_COOKIE_12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "set_cookie_path_attr_before_comma_folded_cookie_redacted",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nbbbb; Expires=Wed, 21-Oct-2026 07:28:00 GMT; Path=/; HttpOnly, s_ctx=SUPER_SECRET_COOKIE_12345",
+            ("aaaa", "bbbb", "SUPER_SECRET_COOKIE_12345"),
+            "Path=/; HttpOnly, s_ctx=[REDACTED]",
+        ),
+        (
+            "cookie_session_id_after_semicolon_redacted",
+            "Cookie: csrf="
+            + ("a" * 68)
+            + "\nbbbb; session_id=SUPER_SECRET_SESSION_12345",
+            ("aaaa", "bbbb", "SUPER_SECRET_SESSION_12345"),
+            "session_id=[REDACTED]",
+        ),
+        (
+            "cookie_title_case_delimited_tail_and_next_cookie_redacted",
+            "Cookie: sid="
+            + ("a" * 68)
+            + "\nAbcdef; s_ctx=SUPER_SECRET_COOKIE_12345",
+            ("aaaa", "Abcdef", "SUPER_SECRET_COOKIE_12345"),
+            "Cookie: sid=[REDACTED]; s_ctx=[REDACTED]",
+        ),
+        (
+            "set_cookie_compact_httponly_comma_no_ows_redacted",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nbbbb; HttpOnly,s_ctx=SUPER_SECRET_COOKIE_12345",
+            ("aaaa", "bbbb", "SUPER_SECRET_COOKIE_12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "set_cookie_compact_gmt_comma_no_ows_redacted",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nbbbb; Expires=Wed, 21 Oct 2026 07:28:00 GMT,s_ctx=SUPER_SECRET_COOKIE_12345",
+            ("aaaa", "bbbb", "SUPER_SECRET_COOKIE_12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "set_cookie_compact_path_semi_httponly_comma_no_ows_redacted",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nbbbb; Path=/;HttpOnly,s_ctx=SUPER_SECRET_COOKIE_12345",
+            ("aaaa", "bbbb", "SUPER_SECRET_COOKIE_12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "set_cookie_compact_gmt_semi_no_ows_csrf_redacted",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nbbbb; Expires=Wed, 21 Oct 2026 07:28:00 GMT;csrf=SUPER_SECRET_COOKIE_12345",
+            ("aaaa", "bbbb", "SUPER_SECRET_COOKIE_12345"),
+            "csrf=[REDACTED]",
+        ),
+        (
+            "set_cookie_compact_first_tok_semi_expires_redacted",
+            "Set-Cookie: session="
+            + ("a" * 60)
+            + "\ndef456;Expires=Wed, 21 Oct 2015 07:28:00 GMT, s_ctx=supersecret999999",
+            ("aaaa", "def456", "supersecret999999"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "cookie_compact_first_tok_semi_cookie_preserves_status",
+            "Cookie: session="
+            + ("a" * 60)
+            + "\ndef456;s_ctx=supersecret999999 status=401",
+            ("aaaa", "def456", "supersecret999999"),
+            "s_ctx=[REDACTED] status=401",
+        ),
+        (
+            "set_cookie_empty_cleared_cookie_before_s_ctx_redacted",
+            "Set-Cookie: session="
+            + ("a" * 60)
+            + "\ndef456; Path=/, old_cookie=; Max-Age=0, s_ctx=supersecret999999",
+            ("aaaa", "def456", "supersecret999999"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "cookie_consecutive_semicolons_before_s_ctx_redacted",
+            "Cookie: session="
+            + ("a" * 60)
+            + "\ndef456; Path=/;;s_ctx=supersecret999999",
+            ("aaaa", "def456", "supersecret999999"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "cookie_quoted_first_tok_with_semicolon_redacts_s_ctx",
+            'Cookie: a="'
+            + ("x" * 65)
+            + '\nbar;baz";s_ctx=SUPERSECRET12345',
+            ("xxxx", "bar", "baz", "SUPERSECRET12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "set_cookie_quoted_first_tok_with_comma_redacts_s_ctx",
+            'Set-Cookie: a="'
+            + ("x" * 65)
+            + '\nbar,baz"; s_ctx=SUPERSECRET12345',
+            ("xxxx", "bar", "baz", "SUPERSECRET12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "cookie_inline_quoted_semicolon_first_tok_redacts_csrf",
+            "Cookie: sid="
+            + ("a" * 65)
+            + '\na="foo;bar";csrf=SUPERSECRET12345',
+            ("aaaa", "foo", "bar", "SUPERSECRET12345"),
+            "csrf=[REDACTED]",
+        ),
+        (
+            "set_cookie_line2_starts_with_expires_rfc_redacts_s_ctx",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nExpires=Wed, 21 Oct 2026 07:28:00 GMT, s_ctx=SUPERSECRET12345",
+            ("aaaa", "SUPERSECRET12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "set_cookie_line2_starts_with_expires_dash_redacts_s_ctx",
+            "Set-Cookie: sid="
+            + ("a" * 68)
+            + "\nExpires=Wed, 21-Oct-2026 07:28:00 GMT, s_ctx=SUPERSECRET12345",
+            ("aaaa", "SUPERSECRET12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "cookie_leading_semicolon_line2_redacts_s_ctx",
+            "Cookie: session=" + ("a" * 68) + "\n;s_ctx=SUPERSECRET12345",
+            ("aaaa", "SUPERSECRET12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "set_cookie_leading_comma_line2_redacts_s_ctx",
+            "Set-Cookie: session=" + ("a" * 68) + "\n,s_ctx=SUPERSECRET12345",
+            ("aaaa", "SUPERSECRET12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "cookie_spaced_semicolon_line2_redacts_s_ctx",
+            "Cookie: sid=" + ("a" * 60) + "\ndef456 ; s_ctx=SUPERSECRET12345",
+            ("aaaa", "def456", "SUPERSECRET12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "cookie_octet_bang_before_semicolon_redacts_next_cookie",
+            "Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222; b=mysecret!; c=ANOTHER_SECRET_12345",
+            ("mysecret", "ANOTHER_SECRET_12345"),
+            "c=[REDACTED]",
+        ),
+        (
+            "cookie_octet_dot_before_semicolon_redacts_next_cookie",
+            "Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222; b=mysecret.; c=ANOTHER_SECRET_12345",
+            ("mysecret", "ANOTHER_SECRET_12345"),
+            "c=[REDACTED]",
+        ),
+        (
+            "cookie_octet_qmark_before_semicolon_redacts_next_cookie",
+            "Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222; b=mysecret?; c=ANOTHER_SECRET_12345",
+            ("mysecret", "ANOTHER_SECRET_12345"),
+            "c=[REDACTED]",
+        ),
+        (
+            "cookie_octet_colon_before_semicolon_redacts_next_cookie",
+            "Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222; b=mysecret:; c=ANOTHER_SECRET_12345",
+            ("mysecret", "ANOTHER_SECRET_12345"),
+            "c=[REDACTED]",
+        ),
+        (
+            "cookie_first_tok_colon_before_semicolon_redacts_next_cookie",
+            "Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222:; b=SECRET_VALUE_12345",
+            ("1111", "222222222222", "SECRET_VALUE_12345"),
+            "b=[REDACTED]",
+        ),
+        (
+            "cookie_first_tok_colon_spaced_semicolon_redacts_next_cookie",
+            "Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222: ; b=SECRET_VALUE_12345",
+            ("1111", "222222222222", "SECRET_VALUE_12345"),
+            "b=[REDACTED]",
+        ),
+        (
+            "cookie_first_tok_alpha_colon_spaced_semicolon_redacts_next_cookie",
+            "Cookie: a="
+            + ("1" * 66)
+            + "\nabcdef123456: ; b=SECRET_VALUE_12345",
+            ("1111", "abcdef123456", "SECRET_VALUE_12345"),
+            "b=[REDACTED]",
+        ),
+        (
+            "cookie_spaced_semicolon_eol_folds_line3_secret",
+            "Cookie: sid=" + ("a" * 60) + "\ndef456 ;\ns_ctx=SUPERSECRET12345",
+            ("aaaa", "def456", "SUPERSECRET12345"),
+            "s_ctx=[REDACTED]",
+        ),
+    )
+    with tempfile.TemporaryDirectory(prefix="bqaa_errlog_tails_") as td:
+      for label, raw, must_hide, must_keep in cases:
+        with self.subTest(tail_case=label):
+          out = sanitize.redact_diagnostic(raw)
+          for h in must_hide:
+            self.assertNotIn(h, out)
+          self.assertIn(must_keep, out)
+          sub_dir = Path(td) / label
+          state_mod.append_error_log(sub_dir, raw)
+          log_txt = (sub_dir / "errors.log").read_text(encoding="utf-8")
+          for h in must_hide:
+            self.assertNotIn(h, log_txt)
+          self.assertIn(must_keep, log_txt)
+
+  def test_unindented_digest_response_continuation_redacted(self) -> None:
+    """Unindented Digest response= continuations (with or without prior comma)
+    are folded into Authorization redaction while preserving trailing status."""
+    for label, raw, expected_keep in (
+        (
+            "no_comma",
+            'Authorization: Digest username="alice", realm="api"\nresponse="deadbeef1234567890abcdef"',
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "with_comma",
+            'Authorization: Digest username="alice", realm="api",\nresponse="deadbeef1234567890abcdef"',
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "no_comma_with_trailing_status",
+            'Authorization: Digest username="alice", realm="api"\nresponse="deadbeef1234567890abcdef" status=401',
+            "status=401",
+        ),
+    ):
+      with self.subTest(digest_case=label):
+        out = sanitize.redact_diagnostic(raw)
+        self.assertNotIn("alice", out)
+        self.assertNotIn("deadbeef1234567890abcdef", out)
+        self.assertIn(expected_keep, out)
+
+  def test_python_logging_prefix_stops_cookie_semicolon_continuation(
+      self,
+  ) -> None:
+    """Standard Python logging prefixes after a Cookie header ending in `;`
+    are preserved instead of absorbed into the cookie redaction."""
+    for log_line in (
+        "INFO:root:request finished status=200",
+        "WARNING:bqaa.drainer:retrying batch",
+        "ERROR:root:upstream unavailable",
+        "DEBUG:urllib3.connectionpool:closed socket",
+        "CRITICAL:app:shutting down",
+    ):
+      with self.subTest(log_line=log_line):
+        raw = f"Cookie: sid=super_secret_cookie;\n{log_line}"
+        out = sanitize.redact_diagnostic(raw)
+        self.assertNotIn("super_secret_cookie", out)
+        self.assertIn("Cookie: sid=[REDACTED];", out)
+        self.assertIn(log_line, out)
+
 
 if __name__ == "__main__":
   unittest.main()

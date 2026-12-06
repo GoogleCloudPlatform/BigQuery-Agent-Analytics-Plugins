@@ -1665,12 +1665,218 @@ _HTTP_COMPACT_HEADER_LINE_RE = re.compile(
     r")"
 )
 _LOG_PREFIX_LINE_RE = re.compile(
-    r"(?i)(?:"
-    r"\[(?:INFO|WARN|WARNING|ERROR|ERR|DEBUG|TRACE|FATAL|CRITICAL|NOTICE)\b[^\]\r\n]{0,64}\]"
-    r"|\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?(?=\s|$)"
+    r"(?:"
+    r"(?i:\[(?:INFO|WARN|WARNING|ERROR|ERR|DEBUG|TRACE|FATAL|CRITICAL|NOTICE)\b[^\]\r\n]{0,64}\])"
+    r"|(?i:\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]?(?=\s|$))"
+    r"|(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL|CRITICAL):[A-Za-z_][A-Za-z0-9_.-]{0,63}:"
     r")"
 )
 _AUTH_SCHEME_ONLY_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,31}")
+_AUTH_CONT_PARAM_KEYS = frozenset({
+    "response",
+    "nonce",
+    "cnonce",
+    "opaque",
+    "username",
+    "realm",
+    "uri",
+    "qop",
+    "nc",
+    "algorithm",
+    "userhash",
+    "credential",
+    "signedheaders",
+    "signature",
+    "oauth_consumer_key",
+    "oauth_token",
+    "oauth_signature",
+    "oauth_signature_method",
+    "oauth_timestamp",
+    "oauth_nonce",
+    "oauth_version",
+})
+_WRAPPED_VAL_END_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+=/~.%-"
+)
+_WRAPPED_CRED_SYM_CHARS = frozenset("0123456789_+=/~%")
+_STRUCTURED_KEY_PREFIX_RE = re.compile(
+    r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}:(?=\s|$)"
+)
+_AUTH_PARAM_EQ_HEAD_RE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_-]{0,63}=[^\s=,;)}\]>.!?:]"
+)
+_AUTH_PARAM_EQ_RE = re.compile(
+    r"[\s,;][A-Za-z_][A-Za-z0-9_-]{0,63}=[^\s=,;)}\]>.!?:]"
+)
+_RFC_DATE_TOKEN_RE = re.compile(
+    r"(?i)(?:"
+    r"mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
+    r"|\d{1,2}-(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)-\d{2,4}"
+    r"|\d{1,2}|\d{4}|\d{1,2}:\d{2}:\d{2}|gmt|utc"
+    r")[,;]?"
+)
+_EMPTY_DELIM_COOKIE_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}=[;,]")
+_SQL_AND_CLI_STOP_WORDS = frozenset({
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "CREATE",
+    "DROP",
+    "ALTER",
+    "WITH",
+    "FROM",
+    "WHERE",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "EXPLAIN",
+})
+_SHORT_PROSE_STOP_WORDS = frozenset({
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "into",
+    "that",
+    "this",
+    "when",
+    "then",
+    "else",
+    "curl",
+    "wget",
+    "http",
+    "https",
+    "python",
+    "python3",
+    "node",
+    "bash",
+    "sh",
+    "sudo",
+    "ssh",
+    "git",
+    "at",
+    "in",
+    "on",
+    "to",
+    "of",
+    "by",
+    "as",
+    "or",
+    "if",
+    "is",
+    "no",
+    "not",
+    "all",
+    "see",
+    "run",
+})
+_HTTP_METHOD_WORDS = frozenset({
+    "GET",
+    "POST",
+    "PUT",
+    "PATCH",
+    "DELETE",
+    "HEAD",
+    "OPTIONS",
+    "CONNECT",
+    "TRACE",
+})
+_HTTP_PROTO_PREFIX_RE = re.compile(r"HTTP/\d(?:\.\d+)?(?=\s|$)")
+_HTTP_STATUS_LINE_RE = re.compile(r"[1-5]\d{2}\s+[A-Z][A-Za-z-]{2,}")
+_COMMON_PROSE_LEAD_WORDS = frozenset({
+    "failed",
+    "error",
+    "request",
+    "response",
+    "unable",
+    "cannot",
+    "could",
+    "timeout",
+    "timed",
+    "retrying",
+    "retry",
+    "connecting",
+    "connected",
+    "connection",
+    "received",
+    "sending",
+    "expected",
+    "invalid",
+    "missing",
+    "unknown",
+    "unexpected",
+    "warning",
+    "notice",
+    "starting",
+    "stopped",
+    "finished",
+    "completed",
+    "calling",
+    "during",
+    "after",
+    "before",
+    "while",
+    "please",
+    "check",
+    "verify",
+    "see",
+    "note",
+    "details",
+    "reason",
+    "cause",
+    "server",
+    "client",
+    "upstream",
+    "downstream",
+    "network",
+    "socket",
+})
+
+
+def _extract_auth_scheme(text: str, start: int, end: int) -> str:
+  """Extracts the lowercased leading Authorization scheme token in O(1)."""
+  s = start
+  while s < end and _is_horiz_ws(text[s]):
+    s += 1
+  e = s
+  limit = min(end, s + 32)
+  while e < limit and not _is_horiz_ws(text[e]) and text[e] not in "\r\n":
+    e += 1
+  return text[s:e].lower()
+
+
+def _looks_like_wrapped_cred_fragment(tok: str) -> bool:
+  """True when a leading continuation token looks like a split credential fragment."""
+  n = len(tok)
+  if n >= 20:
+    return True
+  has_upper_after_first = False
+  has_lower = False
+  all_upper_alpha = True
+  has_dot_or_dash = False
+  for i, ch in enumerate(tok):
+    if ch in _WRAPPED_CRED_SYM_CHARS:
+      return True
+    if ch in ".-":
+      has_dot_or_dash = True
+      all_upper_alpha = False
+    elif "a" <= ch <= "z":
+      has_lower = True
+      all_upper_alpha = False
+    elif "A" <= ch <= "Z":
+      if i > 0:
+        has_upper_after_first = True
+    else:
+      all_upper_alpha = False
+  if all_upper_alpha and n >= 8:
+    return True
+  if has_upper_after_first and has_lower:
+    return True
+  if has_dot_or_dash and n >= 12:
+    return True
+  return False
 _DIAG_STOP_KEYS = frozenset({
     "status",
     "code",
@@ -1954,9 +2160,18 @@ def _collect_sensitive_header_spans(
           else ""
       )
       is_auth_hdr = header in ("authorization", "proxy-authorization")
+      is_cookie_hdr = header in ("cookie", "set-cookie")
+      auth_scheme = _extract_auth_scheme(text, start, end) if is_auth_hdr else ""
+      auth_eq_scanned_to = start
+      auth_has_eq = False
+      cur_line_start = ctx.line_start
       cur_line_end = end
       cur_hdr_stop = hdr_stop
       consumed_scheme_cred = False
+      wrapped_mid_token = False
+      wrapped_delim_eol = False
+      cookie_in_dquote = False
+      cookie_q_scanned_to = start
       while cur_line_end == cur_hdr_stop and cur_line_end < next_nul:
         brk = cur_line_end
         while brk < next_nul and _is_horiz_ws(text[brk]):
@@ -1996,11 +2211,97 @@ def _collect_sensitive_header_spans(
             rejected_scheme_wrap = True
           break
         next_indent = content_start - line_start
+        auth_param_cont = False
+        mid_value_wrap = False
+        prev_mid_long_token = False
+        prev_wrapped_col = False
+
+        def _is_param_auth() -> bool:
+          nonlocal auth_eq_scanned_to, auth_has_eq
+          if not is_auth_hdr:
+            return False
+          if auth_scheme in ("bearer", "basic"):
+            return False
+          if auth_scheme in ("digest", "oauth") or auth_scheme.startswith(
+              "aws4-"
+          ):
+            return True
+          if not auth_has_eq and auth_eq_scanned_to < prev_trim_end:
+            if auth_eq_scanned_to == start:
+              head_s = start
+              while head_s < prev_trim_end and _is_horiz_ws(text[head_s]):
+                head_s += 1
+              if (
+                  _AUTH_PARAM_EQ_HEAD_RE.match(text, head_s, prev_trim_end)
+                  is not None
+                  or _AUTH_PARAM_EQ_RE.search(text, head_s, prev_trim_end)
+                  is not None
+              ):
+                auth_has_eq = True
+            else:
+              scan_from = max(start, auth_eq_scanned_to - 66)
+              if (
+                  _AUTH_PARAM_EQ_RE.search(text, scan_from, prev_trim_end)
+                  is not None
+              ):
+                auth_has_eq = True
+            auth_eq_scanned_to = prev_trim_end
+          return auth_has_eq
+
         if not (
             next_indent > base_indent or ends_with_delim or auth_scheme_only
         ):
-          break
-        if _is_sibling_http_header_line(
+          if next_indent <= base_indent:
+            kv_cand = _match_diag_kv_prefix(
+                text, content_start, next_nul, closer
+            )
+            if is_auth_hdr and kv_cand in _AUTH_CONT_PARAM_KEYS:
+              if _is_param_auth():
+                auth_param_cont = True
+            elif (
+                prev_trim_end > start
+                and prev_trim_end == cur_line_end
+                and text[prev_trim_end - 1] in _WRAPPED_VAL_END_CHARS
+            ):
+              mid_value_wrap = True
+              prev_tok_start = prev_trim_end
+              prev_tok_floor = max(start, prev_trim_end - 24)
+              while (
+                  prev_tok_start > prev_tok_floor
+                  and not _is_horiz_ws(text[prev_tok_start - 1])
+                  and text[prev_tok_start - 1] not in "\r\n"
+              ):
+                prev_tok_start -= 1
+              prev_trailing_tok_len = prev_trim_end - prev_tok_start
+              prev_line_len = prev_trim_end - cur_line_start
+              prev_wrapped_col = (
+                  wrapped_mid_token
+                  or (prev_line_len >= 72 and prev_trailing_tok_len >= 12)
+              )
+              prev_mid_long_token = (
+                  prev_wrapped_col or prev_trailing_tok_len >= 20
+              )
+          if not (auth_param_cont or mid_value_wrap):
+            break
+        colon_cookie_delim = False
+        if mid_value_wrap and is_cookie_hdr and cont_delims:
+          m_colon_tok = _STRUCTURED_KEY_PREFIX_RE.match(
+              text, content_start, min(next_nul, content_start + 66)
+          )
+          if m_colon_tok is not None and (
+              header_re.match(text, content_start, next_nul) is None
+          ):
+            ws_after_colon = m_colon_tok.end()
+            while ws_after_colon < next_nul and _is_horiz_ws(
+                text[ws_after_colon]
+            ):
+              ws_after_colon += 1
+            if (
+                ws_after_colon < next_nul
+                and text[ws_after_colon] in cont_delims
+            ):
+              colon_cookie_delim = True
+        if not colon_cookie_delim and _is_sibling_http_header_line(
             text, content_start, next_nul, next_indent, base_indent, header_re
         ):
           if auth_scheme_only:
@@ -2013,6 +2314,7 @@ def _collect_sensitive_header_spans(
           if auth_scheme_only:
             rejected_scheme_wrap = True
           break
+        leading_cookie_delim = False
         if auth_scheme_only:
           if (
               (closer and text.startswith(closer, content_start, next_nul))
@@ -2023,6 +2325,44 @@ def _collect_sensitive_header_spans(
           kv_key = _match_diag_kv_prefix(text, content_start, next_nul, closer)
           if kv_key in _DIAG_STOP_KEYS:
             rejected_scheme_wrap = True
+            break
+        elif mid_value_wrap:
+          leading_cookie_delim = (
+              is_cookie_hdr
+              and bool(cont_delims)
+              and text[content_start] in cont_delims
+          )
+          if (
+              (closer and text.startswith(closer, content_start, next_nul))
+              or (
+                  not leading_cookie_delim
+                  and text[content_start] in ")}],;{[\\\"'`<"
+              )
+          ):
+            break
+          if text[content_start] == "-" and (
+              content_start + 1 >= next_nul
+              or _is_horiz_ws(text[content_start + 1])
+              or text[content_start + 1] in "\r\n"
+          ):
+            break
+          if (
+              not colon_cookie_delim
+              and _STRUCTURED_KEY_PREFIX_RE.match(
+                  text, content_start, min(next_nul, content_start + 66)
+              )
+              is not None
+          ):
+            break
+          kv_key = _match_diag_kv_prefix(text, content_start, next_nul, closer)
+          if kv_key in _DIAG_STOP_KEYS or (
+              kv_key is not None
+              and (not is_cookie_hdr or not prev_wrapped_col)
+          ):
+            break
+          if text.startswith("Traceback ", content_start, next_nul) or (
+              text.startswith('File "', content_start, next_nul)
+          ):
             break
         elif is_auth_hdr:
           # Fail closed for wrapped Authorization / Proxy-Authorization lines:
@@ -2052,21 +2392,303 @@ def _collect_sensitive_header_spans(
             ctx.char_cache,
             ctx.http_block_eol,
         )
-        if auth_scheme_only:
+        continues_param_list = False
+        param_scan_start = content_start
+        param_init_end = content_start
+        init_expires_date_tokens = 0
+        if mid_value_wrap:
+          # Same-indent or de-indented continuation after a mid-token line
+          # break (e.g. a 79-column wrapped bearer/API/cookie token): consume
+          # contiguous wrapped fragments while stopping on trailing prose.
+          can_continue_params = bool(
+              cont_delims and (is_cookie_hdr or _is_param_auth())
+          )
+          if leading_cookie_delim:
+            scan_p = content_start
+            while scan_p < next_end and (
+                text[scan_p] in cont_delims or _is_horiz_ws(text[scan_p])
+            ):
+              scan_p += 1
+            if scan_p >= next_end:
+              break
+            continues_param_list = True
+            param_scan_start = scan_p
+            param_init_end = content_start
+          else:
+            if can_continue_params and is_cookie_hdr:
+              # Track unescaped double-quote parity incrementally across the
+              # cookie header so tok_k never splits inside a quoted value.
+              q_i = cookie_q_scanned_to
+              q_bs = 0
+              while q_i < prev_trim_end:
+                qc = text[q_i]
+                if qc == "\\":
+                  q_bs += 1
+                else:
+                  if qc == '"' and (q_bs % 2 == 0):
+                    cookie_in_dquote = not cookie_in_dquote
+                  q_bs = 0
+                q_i += 1
+              cookie_q_scanned_to = prev_trim_end
+            tok_k = content_start
+            in_dq = (
+                cookie_in_dquote
+                if (can_continue_params and is_cookie_hdr)
+                else False
+            )
+            tok_bs = 0
+            while tok_k < next_end:
+              tc = text[tok_k]
+              if can_continue_params and is_cookie_hdr:
+                if tc == "\\":
+                  tok_bs += 1
+                  tok_k += 1
+                  continue
+                if tc == '"' and (tok_bs % 2 == 0):
+                  in_dq = not in_dq
+                  tok_bs = 0
+                  tok_k += 1
+                  continue
+                tok_bs = 0
+                if _is_horiz_ws(tc):
+                  break
+                if not in_dq and tc in cont_delims:
+                  tok_k += 1
+                  break
+              else:
+                if _is_horiz_ws(tc):
+                  break
+              tok_k += 1
+            tok_end = _strip_trailing_cred_punct_end(text, content_start, tok_k)
+            if tok_end == content_start:
+              break
+            after_ws = tok_k
+            while after_ws < next_end and _is_horiz_ws(text[after_ws]):
+              after_ws += 1
+            has_cont_delim = (
+                can_continue_params
+                and tok_end < tok_k
+                and text[tok_k - 1] in cont_delims
+            )
+            spaced_cont_delim = (
+                can_continue_params
+                and is_cookie_hdr
+                and not has_cont_delim
+                and after_ws < next_end
+                and text[after_ws] in cont_delims
+            )
+            if (
+                tok_end < tok_k
+                and text[tok_end] == ":"
+                and not (
+                    can_continue_params
+                    and is_cookie_hdr
+                    and (has_cont_delim or spaced_cont_delim)
+                )
+            ):
+              break
+            first_tok = text[content_start:tok_end]
+            if not any(ch.isalnum() for ch in first_tok):
+              break
+            is_non_cred_keyword = (
+                first_tok in _SQL_AND_CLI_STOP_WORDS
+                or first_tok.lower() in _SHORT_PROSE_STOP_WORDS
+            )
+            if tok_k == next_end:
+              if (
+                  not prev_mid_long_token
+                  and len(first_tok) <= 12
+                  and (
+                      is_non_cred_keyword
+                      or (
+                          first_tok.isalpha()
+                          and not _looks_like_wrapped_cred_fragment(first_tok)
+                      )
+                  )
+              ):
+                break
+              if (
+                  can_continue_params
+                  and tok_end < tok_k
+                  and text[tok_k - 1] in cont_delims
+              ):
+                # Preserve trailing ';' / ',' at EOL for Cookie and parameterized
+                # Authorization headers so line 3 continues via ends_with_delim.
+                end = tok_k
+                cur_line_start = line_start
+                cur_line_end = tok_k
+                cur_hdr_stop = next_hdr_stop
+                wrapped_mid_token = True
+                wrapped_delim_eol = is_cookie_hdr
+                continue
+              end = tok_end
+              cur_line_start = line_start
+              cur_hdr_stop = next_hdr_stop
+              wrapped_mid_token = True
+              wrapped_delim_eol = False
+              if (
+                  tok_end < tok_k
+                  and text[tok_end:tok_k] == "."
+                  and (
+                      len(first_tok) >= 12
+                      or prev_mid_long_token
+                      or _looks_like_wrapped_cred_fragment(first_tok)
+                  )
+              ):
+                # Keep `end` before the trailing '.' (so a sentence-ending dot
+                # is preserved if line 3 is prose) while advancing cur_line_end
+                # to EOL so a 3-line dot-wrapped JWT/token continues onto line 3.
+                cur_line_end = tok_k
+                continue
+              cur_line_end = tok_end
+              if tok_end < tok_k and any(
+                  ch in _LONE_CRED_CLOSING_PUNCT for ch in text[tok_end:tok_k]
+              ):
+                break
+              continue
+            # Multi-token line: never swallow HTTP protocol/status/method lines
+            # or plain English diagnostic prose after an unwrapped header.
+            if (
+                _HTTP_PROTO_PREFIX_RE.match(text, content_start, next_end)
+                is not None
+                or _HTTP_STATUS_LINE_RE.match(text, content_start, next_end)
+                is not None
+                or first_tok in _HTTP_METHOD_WORDS
+            ):
+              break
+            after_is_stop = after_ws < next_end and (
+                _match_diag_kv_prefix(text, after_ws, next_end, closer)
+                in _DIAG_STOP_KEYS
+                or _LOG_PREFIX_LINE_RE.match(text, after_ws, next_end)
+                is not None
+                or _is_sibling_http_header_line(
+                    text,
+                    after_ws,
+                    next_end,
+                    next_indent,
+                    base_indent,
+                    header_re,
+                )
+            )
+            is_title_prose_word = (
+                len(first_tok) <= 14
+                and first_tok[0].isupper()
+                and first_tok[1:].islower()
+                and first_tok.isalpha()
+            )
+            has_attached_closer = (
+                tok_end < tok_k and text[tok_end] in _LONE_CRED_CLOSING_PUNCT
+            )
+            is_prose_starter = (
+                first_tok.isalpha()
+                and not has_attached_closer
+                and not (
+                    prev_mid_long_token
+                    and (has_cont_delim or spaced_cont_delim)
+                )
+                and (
+                    is_title_prose_word
+                    or first_tok.lower() in _COMMON_PROSE_LEAD_WORDS
+                )
+            )
+            accept_first_tok = (
+                after_is_stop
+                or (
+                    not is_prose_starter
+                    and (
+                        (
+                            not is_non_cred_keyword
+                            and _looks_like_wrapped_cred_fragment(first_tok)
+                        )
+                        or (
+                            prev_mid_long_token
+                            and (
+                                has_attached_closer
+                                or has_cont_delim
+                                or spaced_cont_delim
+                            )
+                        )
+                        or (
+                            prev_wrapped_col
+                            and not is_non_cred_keyword
+                            and (len(first_tok) >= 6 or has_attached_closer)
+                        )
+                    )
+                )
+            )
+            if not accept_first_tok:
+              break
+            if has_cont_delim:
+              # Wrapped Cookie / Digest / OAuth value ended with ';' or ','
+              # before more params on the same line: scan the remaining params.
+              continues_param_list = True
+              param_scan_start = after_ws
+              param_init_end = tok_end
+              if (
+                  header == "set-cookie"
+                  and text[tok_k - 1] == ","
+                  and _match_diag_kv_prefix(
+                      text, content_start, tok_k, closer
+                  )
+                  == "expires"
+              ):
+                init_expires_date_tokens = 5
+            elif spaced_cont_delim:
+              scan_p = after_ws
+              while scan_p < next_end and (
+                  text[scan_p] in cont_delims or _is_horiz_ws(text[scan_p])
+              ):
+                scan_p += 1
+              continues_param_list = True
+              param_scan_start = scan_p
+              param_init_end = next_end if scan_p == next_end else tok_end
+            else:
+              end = tok_end
+              break
+        elif ends_with_delim and wrapped_delim_eol and is_cookie_hdr:
+          continues_param_list = True
+          param_scan_start = content_start
+          param_init_end = content_start
+        if auth_scheme_only or auth_param_cont or continues_param_list:
           # Scan one or more credential/parameter tokens on line 2 until EOL,
           # outer closer (`next_end`), or an inline diagnostic stop token (e.g.
           # `status=401`, `err="bad"`, `[INFO]`, or a sibling HTTP header).
-          scan = content_start
-          last_tok_end = content_start
+          scan = param_scan_start
+          last_tok_end = param_init_end
+          line_trail_dot_end = -1
+          expires_date_tokens = init_expires_date_tokens
           unclosed_q_on_line: set[tuple[str, int]] = set()
           while scan < next_end:
             while scan < next_end and _is_horiz_ws(text[scan]):
               scan += 1
             if scan >= next_end:
               break
-            if last_tok_end > content_start:
+            if (
+                last_tok_end > content_start
+                or leading_cookie_delim
+                or (ends_with_delim and wrapped_delim_eol)
+            ):
               tok_kv = _match_diag_kv_prefix(text, scan, next_end, closer)
-              if tok_kv in _DIAG_STOP_KEYS:
+              prev_ended_with_delim = False
+              if continues_param_list and is_cookie_hdr:
+                prev_raw_end = scan
+                while prev_raw_end > content_start and _is_horiz_ws(
+                    text[prev_raw_end - 1]
+                ):
+                  prev_raw_end -= 1
+                prev_ended_with_delim = bool(
+                    (
+                        ends_with_delim
+                        and wrapped_delim_eol
+                        and prev_raw_end == content_start
+                    )
+                    or (
+                        cont_delims
+                        and prev_raw_end > content_start
+                        and text[prev_raw_end - 1] in cont_delims
+                    )
+                )
+              if tok_kv in _DIAG_STOP_KEYS and not prev_ended_with_delim:
                 break
               if _LOG_PREFIX_LINE_RE.match(text, scan, next_end) is not None:
                 break
@@ -2074,6 +2696,58 @@ def _collect_sensitive_header_spans(
                   text, scan, next_end, next_indent, base_indent, header_re
               ):
                 break
+              if continues_param_list:
+                if tok_kv is not None:
+                  if is_cookie_hdr and not prev_ended_with_delim:
+                    break
+                  if header == "set-cookie" and tok_kv == "expires":
+                    expires_date_tokens = 5
+                  else:
+                    expires_date_tokens = 0
+                else:
+                  if not is_cookie_hdr:
+                    break
+                  if prev_ended_with_delim and text[scan] in cont_delims:
+                    scan += 1
+                    last_tok_end = scan
+                    expires_date_tokens = 0
+                    continue
+                  flag_end = scan
+                  while (
+                      flag_end < next_end
+                      and not _is_horiz_ws(text[flag_end])
+                      and text[flag_end] not in cont_delims
+                  ):
+                    flag_end += 1
+                  if flag_end < next_end and text[flag_end] in cont_delims:
+                    flag_end += 1
+                  raw_flag = text[scan:flag_end]
+                  if (
+                      prev_ended_with_delim
+                      and _EMPTY_DELIM_COOKIE_RE.fullmatch(raw_flag) is not None
+                  ):
+                    scan = flag_end
+                    last_tok_end = flag_end
+                    expires_date_tokens = 0
+                    continue
+                  if header != "set-cookie":
+                    break
+                  if (
+                      expires_date_tokens > 0
+                      and _RFC_DATE_TOKEN_RE.fullmatch(raw_flag) is not None
+                  ):
+                    expires_date_tokens -= 1
+                    if raw_flag.endswith((",", ";")) or (
+                        raw_flag.rstrip(",;").lower() in ("gmt", "utc")
+                    ):
+                      expires_date_tokens = 0
+                  elif (
+                      prev_ended_with_delim
+                      and raw_flag.rstrip(";,").lower() in _SET_COOKIE_FLAG_ATTRS
+                  ):
+                    expires_date_tokens = 0
+                  else:
+                    break
             # Quoted token — plain ("..." / '...') or escaped (\"...\" / \'...\').
             bs_start = scan
             while bs_start < next_end and text[bs_start] == "\\":
@@ -2151,6 +2825,9 @@ def _collect_sensitive_header_spans(
                 k += 1
                 continue
               if _is_horiz_ws(c):
+                break
+              if continues_param_list and is_cookie_hdr and c in cont_delims:
+                k += 1
                 break
               if c == "\\":
                 bs_run += 1
@@ -2230,7 +2907,7 @@ def _collect_sensitive_header_spans(
               continue
             tok_end = _strip_trailing_cred_punct_end(text, scan, k)
             if tok_end == scan:
-              if last_tok_end == content_start:
+              if auth_scheme_only and last_tok_end == content_start:
                 rejected_scheme_wrap = True
               break
             if (
@@ -2244,23 +2921,75 @@ def _collect_sensitive_header_spans(
               last_tok_end = k
               scan = k
               continue
+            tok_start = scan
             last_tok_end = tok_end
             scan = k
-            if tok_end < k and any(
-                ch in _LONE_CRED_CLOSING_PUNCT for ch in text[tok_end:k]
+            if (
+                auth_scheme_only
+                and k == next_end
+                and text[tok_end:k] == "."
+                and (
+                    tok_end - tok_start >= 12
+                    or _looks_like_wrapped_cred_fragment(
+                        text[tok_start:tok_end]
+                    )
+                )
             ):
+              line_trail_dot_end = k
               break
+            if tok_end < k:
+              if (
+                  continues_param_list
+                  and is_cookie_hdr
+                  and text[k - 1] in cont_delims
+              ):
+                # Inside a delimited Cookie/Set-Cookie parameter (e.g.
+                # `b=mysecret!; c=...`), RFC 6265 cookie-octets `!`, `.`, `?`,
+                # `:` before `;` are valid value chars; stop only on wrapper
+                # brackets/quotes.
+                if any(ch in ")}]>\"'" for ch in text[tok_end : k - 1]):
+                  break
+              elif any(
+                  ch in _LONE_CRED_CLOSING_PUNCT for ch in text[tok_end:k]
+              ):
+                break
           if last_tok_end == content_start:
-            rejected_scheme_wrap = True
+            if auth_scheme_only:
+              rejected_scheme_wrap = True
             break
           end = last_tok_end
-          cur_line_end = last_tok_end
+          cur_line_start = line_start
+          cur_line_end = (
+              line_trail_dot_end if line_trail_dot_end != -1 else last_tok_end
+          )
           cur_hdr_stop = next_hdr_stop
           consumed_scheme_cred = True
+          if (
+              auth_scheme_only
+              and cur_line_end == next_hdr_stop
+              and last_tok_end - content_start >= 20
+          ):
+            wrapped_mid_token = True
+          else:
+            wrapped_mid_token = False
+          if continues_param_list and is_cookie_hdr:
+            trim_e = last_tok_end
+            while trim_e > content_start and _is_horiz_ws(text[trim_e - 1]):
+              trim_e -= 1
+            wrapped_delim_eol = bool(
+                cont_delims
+                and trim_e > content_start
+                and text[trim_e - 1] in cont_delims
+            )
+          else:
+            wrapped_delim_eol = False
           continue
         end = next_end
+        cur_line_start = line_start
         cur_line_end = next_end
         cur_hdr_stop = next_hdr_stop
+        wrapped_mid_token = False
+        wrapped_delim_eol = False
     pos = end
     ctx.advance_past_value(end)
     core_end = end
