@@ -33,12 +33,14 @@
 --      with deterministic usage, latency, and `event_id` tie-breakers.
 --   3. For `PostInvocation` hook-only fallback `LLM_RESPONSE` rows
 --      (`attributes.source = 'hook'`, `attributes.step_type IS NULL`, and no
---      `usage_metadata`), pair them causally (`h.timestamp >= t.timestamp`) and
---      1-to-1 in two passes within `(session_id, invocation_id)` against an
---      authoritative transcript `LLM_RESPONSE` or `LLM_ERROR` row ONLY when
---      both share an explicit per-call correlation ID
---      (`call_index`/`_call_index` or `step_index`/`_step_index`) and
---      compatible model and execution_id: Pass 1 locks mutual-best degree-1
+--      `usage_metadata`), pair them causally (`h.timestamp >= t.timestamp`, or
+--      regardless of flush timestamp when a unique hook + transcript pair shares
+--      valid non-negative integer `call_index` AND `step_index`, covering late-
+--      flushed undated transcript steps) and 1-to-1 in two passes within
+--      `(session_id, invocation_id)` against an authoritative transcript
+--      `LLM_RESPONSE` or `LLM_ERROR` row ONLY when both share an explicit
+--      per-call correlation ID (`call_index`/`_call_index` or
+--      `step_index`/`_step_index`) and compatible model and execution_id: Pass 1 locks mutual-best degree-1
 --      leaves and exact-affinity pairs (`h_deg = 1 OR t_deg = 1 OR step_rank = 0
 --      OR exec_rank = 0 OR model_rank = 0`, ordered by leaf priority first, then
 --      `step_rank ASC, exec_rank ASC, model_rank ASC, time_diff_us ASC`), and
@@ -253,8 +255,8 @@ tool_deduped_cte AS (
   FROM event_id_deduped_cte
   QUALIFY event_type IS NULL
     OR event_type != 'TOOL_COMPLETED'
-    OR session_id IS NULL
-    OR JSON_VALUE(attributes, '$.step_index') IS NULL
+    OR NULLIF(session_id, '') IS NULL
+    OR NULLIF(JSON_VALUE(attributes, '$.step_index'), '') IS NULL
     OR ROW_NUMBER() OVER (
          PARTITION BY session_id, event_type, JSON_VALUE(attributes, '$.step_index')
          ORDER BY
@@ -340,6 +342,75 @@ indexed_events_cte AS (
     ) AS _step_index
   FROM tool_deduped_cte
 ),
+indexed_events_counts_cte AS (
+  SELECT
+    timestamp,
+    event_id,
+    event_type,
+    agent,
+    session_id,
+    invocation_id,
+    user_id,
+    trace_id,
+    span_id,
+    parent_span_id,
+    content,
+    content_parts,
+    attributes,
+    latency_ms,
+    status,
+    error_message,
+    is_truncated,
+    raw_prompt_token_count,
+    raw_uncached_input_token_count,
+    raw_cached_content_token_count,
+    raw_cache_creation_input_token_count,
+    raw_candidates_token_count,
+    raw_total_token_count,
+    _norm_prompt_token_count,
+    _norm_uncached_input_token_count,
+    _norm_total_token_count,
+    _row_seq,
+    _is_hook_fallback,
+    _is_transcript_llm,
+    _model,
+    _execution_id,
+    _call_index,
+    _step_index,
+    IF(
+      _is_hook_fallback
+      AND NULLIF(session_id, '') IS NOT NULL
+      AND NULLIF(invocation_id, '') IS NOT NULL
+      AND SAFE_CAST(_call_index AS INT64) >= 0
+      AND SAFE_CAST(_step_index AS INT64) >= 0,
+      COUNT(*) OVER (
+        PARTITION BY
+          session_id,
+          invocation_id,
+          _is_hook_fallback,
+          _call_index,
+          _step_index
+      ),
+      0
+    ) AS _hook_call_step_count,
+    IF(
+      _is_transcript_llm
+      AND NULLIF(session_id, '') IS NOT NULL
+      AND NULLIF(invocation_id, '') IS NOT NULL
+      AND SAFE_CAST(_call_index AS INT64) >= 0
+      AND SAFE_CAST(_step_index AS INT64) >= 0,
+      COUNT(*) OVER (
+        PARTITION BY
+          session_id,
+          invocation_id,
+          _is_transcript_llm,
+          _call_index,
+          _step_index
+      ),
+      0
+    ) AS _transcript_call_step_count
+  FROM indexed_events_cte
+),
 hook_fallback_edges_cte AS (
   SELECT
     h.session_id,
@@ -349,15 +420,15 @@ hook_fallback_edges_cte AS (
     IF(h._step_index IS NOT NULL AND t._step_index IS NOT NULL AND h._step_index = t._step_index, 0, 1) AS step_rank,
     IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) AS exec_rank,
     IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) AS model_rank,
-    COALESCE(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND), 9223372036854775807) AS time_diff_us,
+    COALESCE(ABS(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND)), 9223372036854775807) AS time_diff_us,
     COUNT(*) OVER (
       PARTITION BY h.session_id, h.invocation_id, h._row_seq
     ) AS h_deg,
     COUNT(*) OVER (
       PARTITION BY t.session_id, t.invocation_id, t._row_seq
     ) AS t_deg
-  FROM indexed_events_cte AS h
-  JOIN indexed_events_cte AS t
+  FROM indexed_events_counts_cte AS h
+  JOIN indexed_events_counts_cte AS t
     ON h._is_hook_fallback
     AND t._is_transcript_llm
     AND NULLIF(h.session_id, '') IS NOT NULL
@@ -368,6 +439,16 @@ hook_fallback_edges_cte AS (
       h.timestamp IS NULL
       OR t.timestamp IS NULL
       OR TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND) >= 0
+      OR (
+        h._call_index IS NOT NULL
+        AND t._call_index IS NOT NULL
+        AND h._call_index = t._call_index
+        AND h._step_index IS NOT NULL
+        AND t._step_index IS NOT NULL
+        AND h._step_index = t._step_index
+        AND h._hook_call_step_count = 1
+        AND t._transcript_call_step_count = 1
+      )
     )
     AND (h._model IS NULL OR t._model IS NULL OR h._model = t._model)
     AND (h._execution_id IS NULL OR t._execution_id IS NULL OR h._execution_id = t._execution_id)

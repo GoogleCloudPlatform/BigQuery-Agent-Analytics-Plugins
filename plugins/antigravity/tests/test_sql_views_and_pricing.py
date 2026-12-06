@@ -19,12 +19,14 @@ Looker Studio blueprint, and configuration examples.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -947,7 +949,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     )
     self.assertRegex(
         step2_code,
-        r"OR\s+session_id\s+IS\s+NULL\s+OR\s+JSON_VALUE\(attributes,\s*''\)\s+IS\s+NULL",
+        r"OR\s+NULLIF\(session_id,\s*''\)\s+IS\s+NULL\s+OR\s+NULLIF\(JSON_VALUE\(attributes,\s*''\),\s*''\)\s+IS\s+NULL",
     )
     self.assertRegex(
         step2_sql,
@@ -2205,28 +2207,36 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq show --dataset_view=ACL", recipe_c_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", recipe_c_norm)
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
+    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", recipe_c_norm)
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*.*"
-        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
+        r"first-time authorized view registration on `agent_analytics_raw`.*"
+        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
     )
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
-        r"\*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views "
-        r"require \*\*`bigquery\.datasets\.setiampolicy`\*\*(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
+        r"first-time authorized view registration on `agent_analytics_raw`.*"
+        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
     )
-    self.assertIn(
+    self.assertRegex(
+        recipe_c_norm.lower(),
+        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views.*"
+        r"on `agent_analytics_reporting`\*\*(?:(?!\.\s).)*and `bigquery\.datasets\.update`\*\* on \*\*`agent_analytics_reporting`\*\*.*"
+        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
+    )
+    self.assertRegex(
+        recipe_c_norm.lower(),
+        r"on `agent_analytics_raw`\*\*(?:(?!\.\s).)*requires only `roles/bigquery\.dataviewer` \(`bigquery\.tables\.getdata`\)"
+        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `agent_analytics_raw`",
+    )
+    self.assertNotIn(
         "no `bigquery.datasets.update` grant is needed on `agent_analytics_reporting`",
         recipe_c_norm.lower(),
     )
     self.assertNotRegex(
         recipe_c_norm.lower(),
-        r"requires only `roles/bigquery\.dataviewer`(?:(?!\.\s).)*on `agent_analytics_raw`",
-    )
-    self.assertNotRegex(
-        recipe_c_norm.lower(),
-        r"grant `roles/bigquery\.dataeditor` \+ minimal custom `\{bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `agent_analytics_reporting`",
+        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
     )
     self.assertNotIn(
         "fine-grained dataset acls**: initial registration uses bigquery.datasets.get + bigquery.datasets.update",
@@ -2310,14 +2320,23 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     #   so distinct continuation calls with identical short replies never drop.
     # - With matching call_index or step_index, both LLM_RESPONSE and LLM_ERROR
     #   pairs (including inline [REDACTED] and ...[TRUNCATED]) collapse cleanly to 1.
-    for privacy, hook_extra_attrs, expected_len in (
-        ("full", {}, 2),
-        ("metadata_only", {}, 2),
-        ("full", {"call_index": 1}, 1),
-        ("metadata_only", {"call_index": 1}, 1),
-        ("full", {"step_index": 1}, 1),
+    # - A unique pair with matching valid (call_index, step_index) also collapses
+    #   when the transcript flushes AFTER the hook (undated late-flush step),
+    #   whereas a non-unique duplicate hook or invalid negative index does not.
+    for privacy, hook_extra_attrs, t_ts, h_ts, expected_len in (
+        ("full", {}, "2026-12-03T10:00:01.000000Z", "2026-12-03T10:00:02.000000Z", 2),
+        ("metadata_only", {}, "2026-12-03T10:00:01.000000Z", "2026-12-03T10:00:02.000000Z", 2),
+        ("full", {"call_index": 1}, "2026-12-03T10:00:01.000000Z", "2026-12-03T10:00:02.000000Z", 1),
+        ("metadata_only", {"call_index": 1}, "2026-12-03T10:00:01.000000Z", "2026-12-03T10:00:02.000000Z", 1),
+        ("full", {"step_index": 1}, "2026-12-03T10:00:01.000000Z", "2026-12-03T10:00:02.000000Z", 1),
+        # Late-flushed undated transcript (timestamp AFTER hook) with unique
+        # valid (call_index, step_index) collapses cleanly to 1.
+        ("full", {"call_index": 0, "step_index": 1}, "2026-12-03T10:00:05.000000Z", "2026-12-03T10:00:02.000000Z", 1),
+        ("metadata_only", {"call_index": 0, "step_index": 1}, "2026-12-03T10:00:05.000000Z", "2026-12-03T10:00:02.000000Z", 1),
+        # Invalid negative call_index must NOT bypass the causal time check.
+        ("full", {"call_index": -1, "step_index": 1}, "2026-12-03T10:00:05.000000Z", "2026-12-03T10:00:02.000000Z", 2),
     ):
-      with self.subTest(case="confirmed_pair", privacy=privacy, hook_extra=hook_extra_attrs):
+      with self.subTest(case="confirmed_pair", privacy=privacy, hook_extra=hook_extra_attrs, t_ts=t_ts):
         t_attrs: dict[str, object] = {
             "step_type": "PLANNER_RESPONSE",
             "source": "MODEL",
@@ -2339,7 +2358,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             invocation_id=f"sess-pair-{privacy}-{sorted(hook_extra_attrs.items())}:inv-1",
             user_id="dev@example.com",
             event_id=f"evt-t-{privacy}",
-            timestamp="2026-12-03T10:00:01.000000Z",
+            timestamp=t_ts,
             privacy_mode=privacy,
             content={"content": "Applied fix.", "content_bytes": 12},
             attributes=t_attrs,
@@ -2350,7 +2369,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             invocation_id=f"sess-pair-{privacy}-{sorted(hook_extra_attrs.items())}:inv-1",
             user_id="dev@example.com",
             event_id=f"evt-h-{privacy}",
-            timestamp="2026-12-03T10:00:02.000000Z",
+            timestamp=h_ts,
             privacy_mode=privacy,
             content={"content": "Applied fix.", "content_bytes": 12},
             attributes={
@@ -2361,10 +2380,14 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             },
         )
         res = _eval_views_in_sqlite([transcript_row, hook_row])
+        by_evt = {r["event_id"]: r for r in res["dedup"]}
         self.assertEqual(len(res["dedup"]), expected_len)
-        self.assertEqual(res["dedup"][0]["event_id"], f"evt-t-{privacy}")
-        self.assertEqual(res["dedup"][0]["is_hook_fallback"], 0)
-        self.assertEqual(res["dedup"][0]["total_token_count"], 55)
+        if expected_len == 1:
+          self.assertEqual(set(by_evt), {f"evt-t-{privacy}"})
+          self.assertEqual(by_evt[f"evt-t-{privacy}"]["is_hook_fallback"], 0)
+        else:
+          self.assertEqual(set(by_evt), {f"evt-t-{privacy}", f"evt-h-{privacy}"})
+        self.assertEqual(by_evt[f"evt-t-{privacy}"]["total_token_count"], 55)
         self.assertEqual(len(res["by_model"]), 1)
         self.assertEqual(res["by_model"][0]["llm_calls"], expected_len)
         self.assertEqual(res["by_model"][0]["total_token_count"], 55)
@@ -4291,22 +4314,23 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIsNone(mutant_rank["evt-rank-model"]["model"])
     self.assertEqual(mutant_rank["evt-rank-tokens"]["total_token_count"], 10)
 
+    model_case_block = (
+        "           CASE\n"
+        "             WHEN NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') IS NOT NULL THEN 0\n"
+        "             WHEN NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL THEN 1\n"
+        "             ELSE 2\n"
+        "           END ASC,\n"
+    )
+    self.assertIn(model_case_block, dedup_sql)
     mutant_model_first = dedup_sql.replace(
-        "           IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,\n",
-        "           IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC,\n"
-        "           IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,\n",
-        1,
+        model_case_block, "", 1
     ).replace(
-        "           IF(raw_uncached_input_token_count IS NOT NULL, 0, 1) ASC,\n"
-        "           IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC,",
-        "           IF(raw_uncached_input_token_count IS NOT NULL, 0, 1) ASC,",
+        "           IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,\n",
+        model_case_block + "           IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,\n",
         1,
     )
     self.assertNotEqual(mutant_model_first, dedup_sql)
-    self.assertEqual(
-        mutant_model_first.count("IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC"),
-        1,
-    )
+    self.assertEqual(mutant_model_first.count(model_case_block), 1)
     mvt_mut = _eval_views_in_sqlite(model_vs_tokens_rows, dedup_sql=mutant_model_first)
     self.assertIsNone(mvt_mut["dedup"][0]["total_token_count"])
     self.assertEqual(mvt_mut["by_model"][0]["total_token_count"], 0)
@@ -4812,28 +4836,31 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq show --dataset_view=ACL", prereq_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", prereq_norm)
     self.assertNotRegex(" ".join(text.split()).lower(), r"bq update[^`\"')]*--dataset_view")
+    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", prereq_norm)
     self.assertRegex(
         prereq_norm.lower(),
-        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `\{project\}\.\{raw_dataset\}`.*"
-        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
+        r"first-time authorized view registration on `\{raw_dataset\}`.*"
+        r"on `\{raw_dataset\}`\*\*(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`.*"
+        r"fine-grained dataset acls",
     )
     self.assertRegex(
         prereq_norm.lower(),
-        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
-        r"\*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views "
-        r"require \*\*`bigquery\.datasets\.setiampolicy`\*\*(?:(?!\.\s).)*on `\{project\}\.\{raw_dataset\}`",
+        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views in `\{dataset\}`.*"
+        r"on `\{dataset\}`\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.update`\*\*.*"
+        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
     )
-    self.assertIn(
+    self.assertRegex(
+        prereq_norm.lower(),
+        r"on `\{raw_dataset\}`\*\*(?:(?!\.\s).)*requires only `roles/bigquery\.dataviewer` \(`bigquery\.tables\.getdata`\)"
+        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\{raw_dataset\}`",
+    )
+    self.assertNotIn(
         "no `bigquery.datasets.update` grant is needed on `{dataset}`",
         prereq_norm.lower(),
     )
     self.assertNotRegex(
         prereq_norm.lower(),
-        r"requires only `bigquery\.tables\.getdata`(?:(?!\.\s).)*on `\{raw_dataset\}`",
-    )
-    self.assertNotRegex(
-        prereq_norm.lower(),
-        r"grant `roles/bigquery\.dataeditor` \+ minimal custom `\{bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `\{dataset\}`",
+        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
     )
     self.assertNotIn(
         "initial authorized view registration still uses `bigquery.datasets.get` + `bigquery.datasets.update`",
@@ -4845,28 +4872,30 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("fine-grained dataset acls", deploy_norm.lower())
     self.assertIn("bq show --dataset_view=ACL", deploy_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", deploy_norm)
+    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", deploy_norm)
     self.assertRegex(
         deploy_norm.lower(),
+        r"first-time authorized view registration on `\$\{raw_dataset\}`.*"
         r"under \*\*default dataset acls\*\*(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*.*"
-        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
+        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*",
     )
     self.assertRegex(
         deploy_norm.lower(),
-        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
-        r"\*\*and\*\* later `create or replace view` upgrades require \*\*`bigquery\.datasets\.setiampolicy`\*\*"
-        r"(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*",
+        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views.*"
+        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*.*"
+        r"`roles/bigquery\.dataeditor` alone does \*\*not\*\* include `bigquery\.datasets\.update`",
     )
-    self.assertIn(
+    self.assertRegex(
+        deploy_norm.lower(),
+        r"does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\$\{raw_dataset\}`",
+    )
+    self.assertNotIn(
         "no `bigquery.datasets.update` grant is needed on `${dataset}`",
         deploy_norm.lower(),
     )
     self.assertNotRegex(
         deploy_norm.lower(),
-        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*",
-    )
-    self.assertNotRegex(
-        deploy_norm.lower(),
-        r"does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\$\{raw_dataset\}`",
+        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
     )
     self.assertNotIn(
         "suffices for initial authorized view registration and—under **default dataset acls**",
@@ -4927,6 +4956,282 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     )
     self.assertNotIn("COUNT_DISTINCT(user_id)", text)
     self.assertIn("does not carry `user_id`", normalized_text)
+
+  def test_late_flushed_undated_planner_step_collapses_end_to_end_with_real_writer(
+      self,
+  ) -> None:
+    """Runs real hook_entrypoint + dedup/daily views on a late undated PLANNER_RESPONSE."""
+    ws = self.root / "late_undated_ws"
+    ws.mkdir()
+    plugin_data = self.root / "late_undated_pd"
+    plugin_data.mkdir()
+    gpath = config.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-gcp",
+                "dataset": "agent_analytics",
+                "agy_project": "proj-late-undated",
+                "privacy_mode": "full",
+            }
+        },
+        env=self.base_env,
+    )
+    env = {
+        **self.base_env,
+        "PLUGIN_DATA": str(plugin_data),
+        "BQAA_CONFIG_PATH": str(gpath),
+    }
+    tfile = self.root / "late_undated.jsonl"
+    tfile.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Say ok",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    conv_id = "conv-late-undated"
+    emitted: list[dict[str, object]] = []
+
+    def fire(event: str, **fields: object) -> None:
+      payload = {
+          "conversationId": conv_id,
+          "workspacePaths": [str(ws)],
+          "transcriptPath": str(tfile),
+          **fields,
+      }
+      hook_entrypoint.handle_hook(
+          event,
+          payload,
+          env=env,
+          enqueue_fn=lambda _c, r: emitted.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+
+    fire("SessionStart")
+    fire("PreInvocation", invocationNum=1, lastUserInput="Say ok", modelName="gemini-2.5-pro")
+    # PostInvocation fires BEFORE PLANNER_RESPONSE flushes -> hook fallback row.
+    fire(
+        "PostInvocation",
+        invocationNum=1,
+        stepIdx=1,
+        modelOutput="ok",
+        modelName="gemini-2.5-pro",
+    )
+    time.sleep(0.02)
+    # Undated PLANNER_RESPONSE (no created_at) flushes later at Stop with 9 tokens.
+    with tfile.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "ok",
+              "input_tokens": 6,
+              "output_tokens": 3,
+          }) + "\n"
+      )
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    llm_rows = [r for r in emitted if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_rows), 2, f"Expected hook fallback + late transcript: {llm_rows}")
+    hook_rows = [r for r in llm_rows if json.loads(str(r["attributes"])).get("source") == "hook"]
+    tx_rows = [r for r in llm_rows if json.loads(str(r["attributes"])).get("source") != "hook"]
+    self.assertEqual(len(hook_rows), 1)
+    self.assertEqual(len(tx_rows), 1)
+    # Confirm the late undated step actually got stamped strictly AFTER the hook row.
+    self.assertGreater(str(tx_rows[0]["timestamp"]), str(hook_rows[0]["timestamp"]))
+
+    eval_res = _eval_views_in_sqlite(emitted)
+    dedup_llms = [r for r in eval_res["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(dedup_llms), 1)
+    self.assertEqual(dedup_llms[0]["is_hook_fallback"], 0)
+    self.assertEqual(dedup_llms[0]["total_token_count"], 9)
+    self.assertEqual(dedup_llms[0]["model"], "gemini-2.5-pro")
+    self.assertEqual(
+        [
+            (r["model"], r["llm_calls"], r["total_token_count"])
+            for r in eval_res["by_model"]
+        ],
+        [("gemini-2.5-pro", 1, 9)],
+    )
+
+  def test_readme_bash_recipes_execute_cleanly_with_recording_stubs(self) -> None:
+    """Executes fenced Bash blocks from examples & Looker READMEs with stub CLIs."""
+    repo_root = _PLUGIN_ROOT.parent.parent
+    stub_dir = self.root / "bin_stubs"
+    stub_dir.mkdir()
+    log_file = self.root / "cli_calls.jsonl"
+
+    # Recording stub script shared by bq and gcloud (logs argv + stdin).
+    stub_body = (
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "tool = pathlib.Path(sys.argv[0]).name\n"
+        "args = sys.argv[1:]\n"
+        "stdin_data = '' if sys.stdin.isatty() else sys.stdin.read()\n"
+        "rec = {'tool': tool, 'args': args, 'stdin': stdin_data}\n"
+        "with open(os.environ['STUB_LOG'], 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(rec) + '\\n')\n"
+        "if tool == 'bq' and 'show' in args:\n"
+        "    sys.exit(int(os.environ.get('STUB_BQ_SHOW_RC', '0')))\n"
+        "if tool == 'gcloud' and args[:3] == ['iam', 'roles', 'describe']:\n"
+        "    sys.exit(int(os.environ.get('STUB_GCLOUD_DESCRIBE_RC', '0')))\n"
+        "sys.exit(0)\n"
+    )
+    for name in ("bq", "gcloud"):
+      p = stub_dir / name
+      p.write_text(stub_body, encoding="utf-8")
+      p.chmod(0o755)
+
+    def _run_bash(script: str, *, extra_env: dict[str, str], prepend_bin: Path = stub_dir) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
+      if log_file.exists():
+        log_file.unlink()
+      run_env = dict(os.environ)
+      run_env["PATH"] = f"{prepend_bin}{os.pathsep}{stub_dir}{os.pathsep}{run_env.get('PATH', '')}"
+      run_env["STUB_LOG"] = str(log_file)
+      run_env["PYTHONDONTWRITEBYTECODE"] = "1"
+      run_env.update(extra_env)
+      script_file = self.root / "run_recipe.sh"
+      script_file.write_text(script, encoding="utf-8")
+      proc = subprocess.run(
+          ["bash", str(script_file)],
+          stdin=subprocess.DEVNULL,
+          cwd=str(repo_root),
+          env=run_env,
+          text=True,
+          capture_output=True,
+          check=False,
+      )
+      calls: list[dict[str, object]] = []
+      if log_file.exists():
+        for line in log_file.read_text(encoding="utf-8").splitlines():
+          if line.strip():
+            calls.append(json.loads(line))
+      return proc, calls
+
+    # 1. examples/README.md Recipe A: test BOTH create and update branches.
+    examples_text = (_EXAMPLES_DIR / "README.md").read_text(encoding="utf-8")
+    recipe_a = _extract_markdown_section(
+        examples_text,
+        "Recipe A: Strict Write-Only Ingestion (Pre-Created Table, Recommended for Teams)",
+    )
+    recipe_a_fences = re.findall(r"```bash\n([\s\S]*?)```", recipe_a)
+    self.assertEqual(len(recipe_a_fences), 1)
+    recipe_a_script = recipe_a_fences[0]
+
+    for mode, desc_rc, show_rc, expected_verb in (
+        ("create", "1", "1", "create"),
+        ("update", "0", "0", "update"),
+    ):
+      with self.subTest(recipe="A", mode=mode):
+        proc, calls = _run_bash(
+            recipe_a_script,
+            extra_env={"STUB_GCLOUD_DESCRIBE_RC": desc_rc, "STUB_BQ_SHOW_RC": show_rc},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        bq_mk = [c for c in calls if c["tool"] == "bq" and "mk" in c["args"]]
+        self.assertEqual(len(bq_mk), 1 if mode == "create" else 0)
+        bq_queries = [c for c in calls if c["tool"] == "bq" and "query" in c["args"]]
+        self.assertEqual(len(bq_queries), 1)
+        ddl_stdin = str(bq_queries[0]["stdin"])
+        self.assertIn("CREATE TABLE IF NOT EXISTS", ddl_stdin)
+        self.assertNotIn("{PROJECT}", ddl_stdin)
+        self.assertNotIn("{DATASET}", ddl_stdin)
+        self.assertNotIn("{TABLE}", ddl_stdin)
+
+        writer_role_calls = [
+            c for c in calls
+            if c["tool"] == "gcloud"
+            and c["args"][:4] == ["iam", "roles", expected_verb, "bqaaEventWriter"]
+        ]
+        self.assertEqual(len(writer_role_calls), 1, calls)
+        writer_perms = [
+            a.split("=", 1)[1] for a in writer_role_calls[0]["args"] if a.startswith("--permissions=")
+        ]
+        self.assertEqual(len(writer_perms), 1)
+        self.assertEqual(
+            set(writer_perms[0].split(",")),
+            {"bigquery.tables.get", "bigquery.tables.updateData"},
+        )
+
+        meta_role_calls = [
+            c for c in calls
+            if c["tool"] == "gcloud"
+            and c["args"][:4] == ["iam", "roles", expected_verb, "bqaaDatasetMetadata"]
+        ]
+        self.assertEqual(len(meta_role_calls), 1, calls)
+        meta_perms = [
+            a.split("=", 1)[1] for a in meta_role_calls[0]["args"] if a.startswith("--permissions=")
+        ]
+        self.assertEqual(meta_perms, ["bigquery.datasets.get"])
+
+        iam_binds = [
+            c for c in calls
+            if c["tool"] == "bq" and "add-iam-policy-binding" in c["args"]
+        ]
+        self.assertEqual(len(iam_binds), 1)
+
+    # 2. dashboards/looker_studio/README.md §2 deploy block:
+    #    (a) Recipe C split datasets: dedup deploys to RAW_DATASET, all 4 rollups
+    #        deploy to DATASET and read FROM RAW_DATASET (never DATASET).
+    #    (b) Failing python3 renderer exits non-zero without calling bq query.
+    looker_text = _LOOKER_README.read_text(encoding="utf-8")
+    deploy_section = _extract_markdown_section(looker_text, "2. One-Minute View Deployment")
+    deploy_fences = re.findall(r"```bash\n([\s\S]*?)```", deploy_section)
+    self.assertEqual(len(deploy_fences), 1)
+    deploy_script = deploy_fences[0]
+
+    recipe_c_script = deploy_script.replace(
+        'export RAW_DATASET="agent_analytics"',
+        'export RAW_DATASET="agent_analytics_raw"',
+        1,
+    ).replace(
+        'export DATASET="${RAW_DATASET}"',
+        'export DATASET="agent_analytics_reporting"',
+        1,
+    )
+    self.assertNotEqual(recipe_c_script, deploy_script)
+    proc_c, calls_c = _run_bash(recipe_c_script, extra_env={})
+    self.assertEqual(proc_c.returncode, 0, proc_c.stdout + proc_c.stderr)
+    bq_q_c = [c for c in calls_c if c["tool"] == "bq" and "query" in c["args"]]
+    self.assertEqual(len(bq_q_c), 6)
+    for q in bq_q_c:
+      sql_in = str(q["stdin"])
+      self.assertTrue(sql_in.strip())
+      for placeholder in ("{PROJECT}", "{RAW_DATASET}", "{DATASET}", "{TABLE}"):
+        self.assertNotIn(placeholder, sql_in)
+    # 1st query: dedup view into agent_analytics_raw reading agent_events.
+    self.assertIn("`my-gcp-project.agent_analytics_raw.v_antigravity_events_dedup`", str(bq_q_c[0]["stdin"]))
+    self.assertIn("`my-gcp-project.agent_analytics_raw.agent_events`", str(bq_q_c[0]["stdin"]))
+    # Queries 2..5: 4 rollup views into agent_analytics_reporting reading agent_analytics_raw.
+    for rollup_q in bq_q_c[1:5]:
+      sql_in = str(rollup_q["stdin"])
+      self.assertIn("CREATE OR REPLACE VIEW `my-gcp-project.agent_analytics_reporting.", sql_in)
+      self.assertIn("FROM `my-gcp-project.agent_analytics_raw.v_antigravity_events_dedup`", sql_in)
+      self.assertNotIn("FROM `my-gcp-project.agent_analytics_reporting.v_antigravity_events_dedup`", sql_in)
+    # 6th query: pricing table & cost view in agent_analytics_reporting.
+    self.assertIn("`my-gcp-project.agent_analytics_reporting.antigravity_model_pricing`", str(bq_q_c[5]["stdin"]))
+    self.assertIn("`my-gcp-project.agent_analytics_reporting.v_antigravity_daily_estimated_cost`", str(bq_q_c[5]["stdin"]))
+
+    # (b) Failing python3 renderer must abort before submitting any bq query.
+    fail_bin = self.root / "fail_python_bin"
+    fail_bin.mkdir()
+    bad_py = fail_bin / "python3"
+    bad_py.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    bad_py.chmod(0o755)
+    proc_fail, calls_fail = _run_bash(
+        deploy_script, extra_env={}, prepend_bin=fail_bin
+    )
+    self.assertNotEqual(proc_fail.returncode, 0)
+    self.assertEqual(
+        [c for c in calls_fail if c["tool"] == "bq"],
+        [],
+        "Failing renderer must not invoke bq with an empty SQL payload",
+    )
 
 
 if __name__ == "__main__":
