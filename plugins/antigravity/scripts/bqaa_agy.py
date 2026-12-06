@@ -1395,7 +1395,26 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
     cfg_path = _global_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
     dest = _spool.destination_dir(cfg)
-    replayed = _spool.replay_dead_letters(dest)
+    try:
+        replayed = _spool.replay_dead_letters(dest)
+    except OSError as exc:
+        err_msg = _sanitize_terminal_text(
+            _redact_diag(f"replay_dead_letters_error: {exc}", max_chars=1000)
+        )
+        payload = {
+            "action": "backfill",
+            "ok": False,
+            "dest_dir": str(dest),
+            "error": err_msg,
+            "replayed": {"replayed_files": 0, "replayed_rows": 0, "skipped_files": 0},
+            "drain": None,
+        }
+        _emit(
+            payload,
+            as_json=bool(args.json),
+            text_lines=[f"Backfill failed: {err_msg}"],
+        )
+        return 1
 
     drain_res: dict[str, Any] | None = None
     if not args.no_flush and not bool(getattr(cfg, "dry_run", False)) and replayed["replayed_files"] > 0:

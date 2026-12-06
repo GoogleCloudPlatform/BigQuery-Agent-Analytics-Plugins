@@ -398,7 +398,10 @@ def _process_envelope_file(
         try:
             _spool.quarantine_corrupt_file(dest_dir, env_path, str(exc))
         except OSError as qexc:
-            return _defer_unreadable(qexc)
+            stats["last_error"] = _bq_rest.redact_diagnostic(
+                f"spool_quarantine_error: {qexc}", 1000
+            )
+            raise _SpoolRewriteError(f"spool_quarantine_error: {qexc}") from qexc
         if unreadable_backoff is not None:
             unreadable_backoff.pop(env_path, None)
         stats["files_dead_lettered"] += 1
@@ -486,7 +489,7 @@ def _process_envelope_file(
         else:
             stats["rows_dead_lettered"] += len(rows)
             stats["files_dead_lettered"] += 1
-            stats["last_error"] = "max_retry_age_exceeded"
+            batch_error = "max_retry_age_exceeded"
         rows = []
 
     if rows:
@@ -501,7 +504,7 @@ def _process_envelope_file(
             else:
                 stats["rows_dead_lettered"] += len(rows)
                 stats["files_dead_lettered"] += 1
-                stats["last_error"] = "missing_destination"
+                batch_error = "missing_destination"
             rows = []
 
     sub_batches = (
@@ -712,6 +715,13 @@ def drain_destination(
             while not preflight_done:
                 try:
                     scan = _scan_pending_for_dry_run(dest_dir, deadline=overall_deadline)
+                except _spool.SpoolSecurityError as exc:
+                    stats["last_error"] = _bq_rest.redact_diagnostic(
+                        f"queue_dir_unreadable: {exc}", 1000
+                    )
+                    stats["outcome"] = "error"
+                    _persist_drain_status(dest_dir, stats)
+                    return stats
                 except OSError as exc:
                     stats["last_error"] = _bq_rest.redact_diagnostic(
                         f"queue_dir_unreadable: {exc}", 1000
@@ -766,6 +776,12 @@ def drain_destination(
                 else:
                     try:
                         pending = _spool.list_pending_files(dest_dir)
+                    except _spool.SpoolSecurityError as exc:
+                        stats["last_error"] = _bq_rest.redact_diagnostic(
+                            f"queue_dir_unreadable: {exc}", 1000
+                        )
+                        queue_error = True
+                        break
                     except OSError as exc:
                         stats["last_error"] = _bq_rest.redact_diagnostic(
                             f"queue_dir_unreadable: {exc}", 1000

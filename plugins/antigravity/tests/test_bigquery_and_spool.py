@@ -2095,6 +2095,218 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(res_race["pending_remaining"], 0)
         self.assertIsNone(res_race["last_error"])
 
+    def test_corrupt_quarantine_unlink_error_fails_closed_without_spinning(
+        self,
+    ) -> None:
+        real_unlink = Path.unlink
+
+        # (a) once=True with PermissionError on corrupt_path.unlink() fails
+        # closed with outcome='error', files_dead_lettered=0, pending_remaining=1.
+        dest_once = self.spool_root / "dest-corrupt-unlink-once"
+        dest_once.mkdir(parents=True, mode=0o700)
+        corrupt_once = dest_once / "001-corrupt.json"
+        corrupt_once.write_text("{not valid json", encoding="utf-8")
+        once_calls = [0]
+
+        def _deny_once(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == corrupt_once:
+                once_calls[0] += 1
+                raise PermissionError(errno.EACCES, "Permission denied", str(p))
+            return real_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_deny_once):
+            res_once = drainer.drain_destination(
+                dest_once, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(res_once["outcome"], "error")
+        self.assertEqual(res_once["files_dead_lettered"], 0)
+        self.assertEqual(res_once["pending_remaining"], 1)
+        self.assertIn("spool_quarantine_error", str(res_once.get("last_error") or ""))
+        self.assertEqual(once_calls[0], 1)
+        self.assertTrue(corrupt_once.exists())
+
+        # (b) once=False daemon mode exits immediately after 1 failed unlink
+        # instead of spinning until deadline.
+        dest_daemon = self.spool_root / "dest-corrupt-unlink-daemon"
+        dest_daemon.mkdir(parents=True, mode=0o700)
+        corrupt_daemon = dest_daemon / "001-corrupt.json"
+        corrupt_daemon.write_text("{not valid json", encoding="utf-8")
+        daemon_calls = [0]
+
+        def _deny_daemon(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == corrupt_daemon:
+                daemon_calls[0] += 1
+                raise PermissionError(errno.EACCES, "Permission denied", str(p))
+            return real_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_deny_daemon):
+            res_daemon = drainer.drain_destination(
+                dest_daemon,
+                self.cfg,
+                once=False,
+                deadline_s=0.1,
+                idle_exit_s=0.01,
+                ignore_backoff=True,
+                client=self.client,
+            )
+        self.assertEqual(res_daemon["outcome"], "error")
+        self.assertEqual(res_daemon["files_dead_lettered"], 0)
+        self.assertEqual(res_daemon["pending_remaining"], 1)
+        self.assertIn("spool_quarantine_error", str(res_daemon.get("last_error") or ""))
+        self.assertEqual(daemon_calls[0], 1)
+        self.assertTrue(corrupt_daemon.exists())
+
+        # (c) Concurrent FileNotFoundError on corrupt_path.unlink() still
+        # quarantines cleanly without error.
+        dest_race = self.spool_root / "dest-corrupt-unlink-enoent"
+        dest_race.mkdir(parents=True, mode=0o700)
+        corrupt_race = dest_race / "001-corrupt.json"
+        corrupt_race.write_text("{not valid json", encoding="utf-8")
+
+        def _enoent_race(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == corrupt_race:
+                real_unlink(p)
+                raise FileNotFoundError(errno.ENOENT, "No such file", str(p))
+            return real_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_enoent_race):
+            res_race = drainer.drain_destination(
+                dest_race, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(res_race["files_dead_lettered"], 1)
+        self.assertEqual(res_race["pending_remaining"], 0)
+        self.assertEqual(len(spool.list_dead_letter_files(dest_race)), 1)
+
+    def test_replay_dead_letters_unlink_error_rolls_back_and_fails_backfill(
+        self,
+    ) -> None:
+        import argparse  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        dl_envelope = {
+            "version": 1,
+            "destination": {
+                "project": self.cfg.gcp_project,
+                "dataset": self.cfg.dataset,
+                "table": self.cfg.table,
+                "auto_create_table": False,
+            },
+            "rows": [make_sample_row("evt-replay-unlink-err")],
+        }
+        real_os_unlink = os.unlink
+        real_path_unlink = Path.unlink
+
+        # (a) PermissionError on dead-letter unlink raises PermissionError,
+        # rolls back newly created pending replay-*.json, and causes backfill
+        # to exit 1 with ok=False and zero BigQuery inserts.
+        for use_fd in (True, False):
+            dest = self.spool_root / f"dest-replay-unlink-err-{use_fd}"
+            dl_dir = spool.dead_letter_dir(dest)
+            dl_dir.mkdir(parents=True, mode=0o700)
+            dl_file = dl_dir / "001-dl.json"
+            dl_file.write_text(json.dumps(dl_envelope), encoding="utf-8")
+
+            def _deny_os_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+                if str(path).endswith("001-dl.json"):
+                    raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                return real_os_unlink(path, *args, **kwargs)
+
+            def _deny_path_unlink(p: Path, *args: Any, **kwargs: Any) -> None:
+                if p == dl_file:
+                    raise PermissionError(errno.EACCES, "Permission denied", str(p))
+                return real_path_unlink(p, *args, **kwargs)
+
+            with mock.patch.object(
+                spool,
+                "_SCANDIR_SUPPORTS_FD",
+                use_fd and (os.scandir in getattr(os, "supports_fd", ())),
+            ):
+                with mock.patch.object(spool.os, "unlink", side_effect=_deny_os_unlink):
+                    with mock.patch.object(
+                        Path, "unlink", autospec=True, side_effect=_deny_path_unlink
+                    ):
+                        with self.assertRaises(PermissionError):
+                            spool.replay_dead_letters(dest)
+            # Pending replay copy must be rolled back so a background drainer
+            # cannot duplicate inserts while 001-dl.json stays in dead-letter/.
+            self.assertEqual(spool.list_pending_files(dest), [])
+            self.assertTrue(dl_file.exists())
+
+        # End-to-end bqaa_agy._cmd_backfill fails closed with rc=1, ok=False,
+        # drain=None, and zero BigQuery requests.
+        dest_cli = self.spool_root / "dest-backfill-unlink-err"
+        dl_cli = spool.dead_letter_dir(dest_cli)
+        dl_cli.mkdir(parents=True, mode=0o700)
+        dl_cli_file = dl_cli / "001-dl.json"
+        dl_cli_file.write_text(json.dumps(dl_envelope), encoding="utf-8")
+        self.server.requests.clear()
+
+        def _deny_cli_os_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+            if str(path).endswith("001-dl.json"):
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_os_unlink(path, *args, **kwargs)
+
+        def _deny_cli_path_unlink(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == dl_cli_file:
+                raise PermissionError(errno.EACCES, "Permission denied", str(p))
+            return real_path_unlink(p, *args, **kwargs)
+
+        bf_args = argparse.Namespace(
+            workspace=None,
+            config=None,
+            json=True,
+            no_flush=False,
+            timeout=10.0,
+        )
+        out_buf = io.StringIO()
+        with mock.patch.object(bqaa_agy, "_get_resolved_config", return_value=self.cfg):
+            with mock.patch.object(bqaa_agy._spool, "destination_dir", return_value=dest_cli):
+                with mock.patch.object(spool.os, "unlink", side_effect=_deny_cli_os_unlink):
+                    with mock.patch.object(
+                        Path, "unlink", autospec=True, side_effect=_deny_cli_path_unlink
+                    ):
+                        with contextlib.redirect_stdout(out_buf):
+                            rc = bqaa_agy._cmd_backfill(bf_args)
+        self.assertEqual(rc, 1)
+        bf_payload = json.loads(out_buf.getvalue())
+        self.assertFalse(bf_payload["ok"])
+        self.assertIsNone(bf_payload["drain"])
+        self.assertIn("replay_dead_letters_error", bf_payload["error"])
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(spool.list_pending_files(dest_cli), [])
+        self.assertTrue(dl_cli_file.exists())
+
+        # (b) Concurrent FileNotFoundError on dead-letter unlink still succeeds
+        # cleanly and leaves the replayed pending envelope intact.
+        dest_race = self.spool_root / "dest-replay-unlink-enoent"
+        dl_race = spool.dead_letter_dir(dest_race)
+        dl_race.mkdir(parents=True, mode=0o700)
+        dl_race_file = dl_race / "001-dl.json"
+        dl_race_file.write_text(json.dumps(dl_envelope), encoding="utf-8")
+
+        def _enoent_os_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+            if str(path).endswith("001-dl.json"):
+                real_os_unlink(path, *args, **kwargs)
+                raise FileNotFoundError(errno.ENOENT, "No such file", str(path))
+            return real_os_unlink(path, *args, **kwargs)
+
+        def _enoent_path_unlink(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == dl_race_file:
+                real_path_unlink(p)
+                raise FileNotFoundError(errno.ENOENT, "No such file", str(p))
+            return real_path_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(spool.os, "unlink", side_effect=_enoent_os_unlink):
+            with mock.patch.object(
+                Path, "unlink", autospec=True, side_effect=_enoent_path_unlink
+            ):
+                rep = spool.replay_dead_letters(dest_race)
+        self.assertEqual(rep["replayed_files"], 1)
+        self.assertEqual(rep["replayed_rows"], 1)
+        self.assertEqual(len(spool.list_pending_files(dest_race)), 1)
+
 
 class RedactDiagnosticTests(unittest.TestCase):
     def test_redact_diagnostic_runs_sanitize_and_fallback_patterns(self) -> None:

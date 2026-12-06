@@ -27,7 +27,7 @@ import stat
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Protocol, Sequence
 
 
 def _import_sibling(module_name: str) -> Any | None:
@@ -543,6 +543,20 @@ def _is_regular_non_symlink(entry: Any) -> bool:
 _SCANDIR_SUPPORTS_FD = os.scandir in getattr(os, "supports_fd", ())
 
 
+class _PendingDirEntry(Protocol):
+    """Minimal DirEntry interface shared by os.DirEntry and _ScopedDirEntry."""
+
+    name: str
+    path: str
+
+    def is_symlink(self) -> bool: ...
+    def is_file(self, *, follow_symlinks: bool = True) -> bool: ...
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool: ...
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result: ...
+    def inode(self) -> int: ...
+    def __fspath__(self) -> str: ...
+
+
 class _ScopedDirEntry:
     """Wraps an ``os.scandir(dir_fd)`` DirEntry with a full ``dest_dir/name`` path.
 
@@ -606,7 +620,7 @@ class _ScopedDirEntry:
 
 
 @contextlib.contextmanager
-def open_dir_entries(dest_dir: Path) -> Iterator[Iterator[Any]]:
+def open_dir_entries(dest_dir: Path) -> Iterator[Iterator[_PendingDirEntry]]:
     """Open ``dest_dir`` safely without following symlinks for incremental iteration.
 
     Yields an empty iterator only when ``dest_dir`` does not exist
@@ -663,7 +677,7 @@ def open_dir_entries(dest_dir: Path) -> Iterator[Iterator[Any]]:
         yield it
 
 
-def list_pending_entries(dest_dir: Path) -> list[os.DirEntry[str]]:
+def list_pending_entries(dest_dir: Path) -> list[_PendingDirEntry]:
     """Return sorted candidate ``.json`` DirEntries without per-file metadata calls."""
     with open_dir_entries(dest_dir) as it:
         entries = [entry for entry in it if _is_pending_filename(entry.name)]
@@ -812,7 +826,7 @@ def quarantine_corrupt_file(dest_dir: Path, corrupt_path: Path, error: str) -> P
         written = write_envelope_atomic(dl_dir, dl_envelope, filename=target_name)
     try:
         corrupt_path.unlink()
-    except OSError:
+    except FileNotFoundError:
         pass
     return written
 
@@ -858,6 +872,7 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
         is_dry_run = bool(env.get("dry_run"))
         target_name = _deterministic_handoff_filename("replay", dl_path.name, raw)
         target_path = dest_dir / target_name
+        created_handoff = False
         if _has_valid_handoff_copy(
             target_path,
             expected_key="replayed_from",
@@ -879,6 +894,7 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
             if is_dry_run:
                 new_env["dry_run"] = True
             write_envelope_atomic(dest_dir, new_env, filename=target_name)
+            created_handoff = True
         try:
             if dl_fd is not None:
                 os.unlink(dl_path.name, dir_fd=dl_fd)
@@ -886,8 +902,15 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
                 dl_st = os.lstat(dl_path)
                 if not stat.S_ISLNK(dl_st.st_mode) and stat.S_ISREG(dl_st.st_mode):
                     dl_path.unlink()
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError:
+            if created_handoff:
+                try:
+                    target_path.unlink()
+                except OSError:
+                    pass
+            raise
         replayed_files += 1
         replayed_rows += len(rows)
 
