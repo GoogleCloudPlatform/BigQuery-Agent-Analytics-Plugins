@@ -936,10 +936,15 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     content_desc_pos = step1_sql.find("COALESCE(TO_JSON_STRING(content), '') DESC")
     user_id_nonnull_pos = step1_sql.find("IF(user_id IS NOT NULL, 0, 1) ASC")
     user_id_asc_pos = step1_sql.find("COALESCE(user_id, '') ASC")
+    total_ms_desc_pos = step1_sql.find(
+        "COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC"
+    )
     self.assertGreaterEqual(user_id_nonnull_pos, 0, "Missing deterministic user_id null-order tie-breaker in Step 1")
     self.assertGreaterEqual(user_id_asc_pos, 0, "Missing deterministic COALESCE(user_id, '') ASC tie-breaker in Step 1")
+    self.assertGreaterEqual(total_ms_desc_pos, 0, "Missing deterministic latency_ms.total_ms tie-breaker in Step 1")
     self.assertLess(content_desc_pos, user_id_nonnull_pos)
     self.assertLess(user_id_nonnull_pos, user_id_asc_pos)
+    self.assertLess(user_id_asc_pos, total_ms_desc_pos)
     self.assertNotRegex(step1_sql, r"\bevent_id\s+ASC\b")
 
     # Step 2: TOOL_COMPLETED step_index + transcript_pending deduplication
@@ -2238,36 +2243,33 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq show --dataset_view=ACL", recipe_c_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", recipe_c_norm)
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
-    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", recipe_c_norm)
-    self.assertRegex(
-        recipe_c_norm.lower(),
-        r"first-time authorized view registration on `agent_analytics_raw`.*"
-        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
+    self.assertIn(
+        "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
+        recipe_c_norm,
     )
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"first-time authorized view registration on `agent_analytics_raw`.*"
-        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*"
-        r"(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
+        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*.*"
+        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
     )
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views.*"
-        r"on `agent_analytics_reporting`\*\*(?:(?!\.\s).)*and `bigquery\.datasets\.update`\*\* on \*\*`agent_analytics_reporting`\*\*.*"
-        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
+        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
+        r"\*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views "
+        r"require `roles/bigquery\.dataviewer` \+ \*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*(?:(?!\.\s).)*`roles/bigquery\.dataeditor`(?:(?!\.\s).)*on `agent_analytics_reporting`",
     )
-    self.assertRegex(
+    self.assertIn(
+        "no extra `bigquery.datasets.update` grant on `agent_analytics_reporting` is needed",
         recipe_c_norm.lower(),
-        r"on `agent_analytics_raw`\*\*(?:(?!\.\s).)*requires only `roles/bigquery\.dataviewer` \(`bigquery\.tables\.getdata`\)"
-        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `agent_analytics_raw`",
     )
     self.assertNotRegex(
         recipe_c_norm.lower(),
-        r"no\s+(?:extra\s+)?`bigquery\.datasets\.update`\s+grant(?:\s+on\s+`agent_analytics_reporting`)?\s+is\s+needed",
+        r"requires only `roles/bigquery\.dataviewer`(?:(?!\.\s).)*on `agent_analytics_raw`",
     )
     self.assertNotRegex(
         recipe_c_norm.lower(),
-        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
+        r"grant `roles/bigquery\.dataeditor` \+ minimal custom `\{bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `agent_analytics_reporting`",
     )
     self.assertNotIn(
         "fine-grained dataset acls**: initial registration uses bigquery.datasets.get + bigquery.datasets.update",
@@ -3935,6 +3937,23 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       self.assertEqual(len(h_res["dedup"]), 1)
       self.assertEqual(h_res["dedup"][0]["total_latency_ms"], 250)
 
+    # Pair H2: Equally rich duplicate rows differing only in latency_ms.total_ms
+    # deterministically select the larger total_ms regardless of input order.
+    lat_120_row = dict(
+        measured_lat_row,
+        event_id="evt-rank-latency-tie",
+        latency_ms=json.dumps({"total_ms": 120}),
+    )
+    lat_250_row = dict(
+        measured_lat_row,
+        event_id="evt-rank-latency-tie",
+        latency_ms=json.dumps({"total_ms": 250}),
+    )
+    for ordered_rows in ([lat_120_row, lat_250_row], [lat_250_row, lat_120_row]):
+      h2_res = _eval_views_in_sqlite(ordered_rows)
+      self.assertEqual(len(h2_res["dedup"]), 1)
+      self.assertEqual(h2_res["dedup"][0]["total_latency_ms"], 250)
+
     # Pair I: A real model name ('gpt-4o') beats '(unknown)', '', and NULL on
     # otherwise identical duplicate rows in both row orderings (even though
     # '(unknown)' is longer than 'gpt-4o').
@@ -4953,31 +4972,33 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq show --dataset_view=ACL", prereq_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", prereq_norm)
     self.assertNotRegex(" ".join(text.split()).lower(), r"bq update[^`\"')]*--dataset_view")
-    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", prereq_norm)
-    self.assertRegex(
-        prereq_norm.lower(),
-        r"first-time authorized view registration on `\{raw_dataset\}`.*"
-        r"on `\{raw_dataset\}`\*\*(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`.*"
-        r"fine-grained dataset acls",
+    self.assertIn(
+        "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
+        prereq_norm,
     )
     self.assertRegex(
         prereq_norm.lower(),
-        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views in `\{dataset\}`.*"
-        r"on `\{dataset\}`\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.update`\*\*.*"
-        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
+        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`\{project\}\.\{raw_dataset\}`\*\*.*"
+        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
     )
     self.assertRegex(
         prereq_norm.lower(),
-        r"on `\{raw_dataset\}`\*\*(?:(?!\.\s).)*requires only `roles/bigquery\.dataviewer` \(`bigquery\.tables\.getdata`\)"
-        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\{raw_dataset\}`",
+        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
+        r"\*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views "
+        r"require `roles/bigquery\.dataviewer` \+ \*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on \*\*`\{project\}\.\{raw_dataset\}`\*\*(?:(?!\.\s).)*`roles/bigquery\.dataeditor`(?:(?!\.\s).)*on `\{dataset\}`",
+    )
+    self.assertIn(
+        "no extra `bigquery.datasets.update` grant on `{dataset}` is needed",
+        prereq_norm.lower(),
     )
     self.assertNotRegex(
         prereq_norm.lower(),
-        r"no\s+(?:extra\s+)?`bigquery\.datasets\.update`\s+grant(?:\s+on\s+`\{dataset\}`)?\s+is\s+needed",
+        r"requires only `roles/bigquery\.dataviewer`(?:(?!\.\s).)*on `\{raw_dataset\}`",
     )
     self.assertNotRegex(
         prereq_norm.lower(),
-        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
+        r"grant `roles/bigquery\.dataeditor` \+ minimal custom `\{bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `\{dataset\}`",
     )
     self.assertNotIn(
         "initial authorized view registration still uses `bigquery.datasets.get` + `bigquery.datasets.update`",
@@ -4989,30 +5010,32 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("fine-grained dataset acls", deploy_norm.lower())
     self.assertIn("bq show --dataset_view=ACL", deploy_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", deploy_norm)
-    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", deploy_norm)
+    self.assertIn(
+        "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
+        deploy_norm,
+    )
     self.assertRegex(
         deploy_norm.lower(),
-        r"first-time authorized view registration on `\$\{raw_dataset\}`.*"
         r"under \*\*default dataset acls\*\*(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*.*"
-        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*",
+        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
     )
     self.assertRegex(
         deploy_norm.lower(),
-        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views.*"
-        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*.*"
-        r"`roles/bigquery\.dataeditor` alone does \*\*not\*\* include `bigquery\.datasets\.update`",
+        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
+        r"\*\*and\*\* later `create or replace view` upgrades require `roles/bigquery\.dataviewer` \+ \*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*(?:(?!\.\s).)*`roles/bigquery\.dataeditor`(?:(?!\.\s).)*on `\$\{dataset\}`",
     )
-    self.assertRegex(
+    self.assertIn(
+        "no extra `bigquery.datasets.update` grant on `${dataset}` is needed",
+        deploy_norm.lower(),
+    )
+    self.assertNotRegex(
+        deploy_norm.lower(),
+        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*",
+    )
+    self.assertNotRegex(
         deploy_norm.lower(),
         r"does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\$\{raw_dataset\}`",
-    )
-    self.assertNotRegex(
-        deploy_norm.lower(),
-        r"no\s+(?:extra\s+)?`bigquery\.datasets\.update`\s+grant(?:\s+on\s+`\$\{dataset\}`)?\s+is\s+needed",
-    )
-    self.assertNotRegex(
-        deploy_norm.lower(),
-        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
     )
     self.assertNotIn(
         "suffices for initial authorized view registration and—under **default dataset acls**",
@@ -5514,6 +5537,356 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     mix_tx = [r for r in mix_res["dedup"] if r["event_id"] == "evt-mix-t1"][0]
     self.assertEqual(mix_tx["model"], "gemini-2.5-pro")
 
+    # (5) Ordinary time-ordered branch (h.timestamp >= t.timestamp) MUST NOT
+    #     pair rows on invalid negative step_index or call_index (-1), even when
+    #     the other index matches or the peer leaves the negative index NULL.
+    for neg_label, neg_t_attrs, neg_h_attrs in (
+        ("neg_step_causal", {"step_index": -1}, {"step_index": -1}),
+        ("neg_call_causal", {"call_index": -1}, {"call_index": -1}),
+        (
+            "neg_step_on_tx_with_matching_call",
+            {"call_index": 0, "step_index": -1},
+            {"call_index": 0},
+        ),
+        (
+            "neg_call_on_hook_with_matching_step",
+            {"step_index": 1},
+            {"call_index": -1, "step_index": 1},
+        ),
+    ):
+      neg_rows = [
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id=f"sess-{neg_label}",
+              invocation_id=f"sess-{neg_label}:inv-1",
+              event_id=f"evt-{neg_label}-t1",
+              timestamp="2026-12-03T10:00:01.000000Z",
+              content={"content": "tx", "content_bytes": 2},
+              attributes={
+                  "source": "MODEL",
+                  "step_type": "PLANNER_RESPONSE",
+                  "model": "gemini-2.5-pro",
+                  "agy_project": f"proj-{neg_label}",
+                  "usage_metadata": {
+                      "prompt_token_count": 6,
+                      "uncached_input_token_count": 6,
+                      "candidates_token_count": 3,
+                      "total_token_count": 9,
+                  },
+                  **neg_t_attrs,
+              },
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id=f"sess-{neg_label}",
+              invocation_id=f"sess-{neg_label}:inv-1",
+              event_id=f"evt-{neg_label}-h1",
+              timestamp="2026-12-03T10:00:05.000000Z",
+              content={"content": "hook", "content_bytes": 4},
+              attributes={
+                  "source": "hook",
+                  "model": "gemini-2.5-pro",
+                  "agy_project": f"proj-{neg_label}",
+                  **neg_h_attrs,
+              },
+          ),
+      ]
+      neg_res = _eval_views_in_sqlite(neg_rows)
+      self.assertEqual(
+          {r["event_id"] for r in neg_res["dedup"]},
+          {f"evt-{neg_label}-t1", f"evt-{neg_label}-h1"},
+          f"[{neg_label}] Negative index must not collapse in time-ordered branch",
+      )
+
+    # (6) Uniqueness windows MUST exclude invalid negative-index siblings so a
+    #     valid late pair still collapses cleanly.
+    for sib_label, h_valid_attrs, bad_sib_row in (
+        (
+            "invalid_neg_call_hook_sibling",
+            {"source": "hook", "transcript_pending": True, "model": "gemini-2.5-pro", "call_index": 0, "step_index": 1, "agy_project": "proj-sib-1"},
+            schema.make_row(
+                event_type="LLM_RESPONSE",
+                session_id="sess-sib-1",
+                invocation_id="sess-sib-1:inv-1",
+                event_id="evt-sib-1-hbad",
+                timestamp="2026-12-03T10:00:02.000000Z",
+                content={"content": "bad", "content_bytes": 3},
+                attributes={"source": "hook", "transcript_pending": True, "model": "gemini-2.5-pro", "call_index": -1, "step_index": 1, "agy_project": "proj-sib-1"},
+            ),
+        ),
+        (
+            "invalid_neg_step_tx_sibling",
+            {"source": "hook", "transcript_pending": True, "model": "gemini-2.5-pro", "call_index": 0, "agy_project": "proj-sib-2"},
+            schema.make_row(
+                event_type="LLM_RESPONSE",
+                session_id="sess-sib-2",
+                invocation_id="sess-sib-2:inv-1",
+                event_id="evt-sib-2-tbad",
+                timestamp="2026-12-03T10:00:06.000000Z",
+                content={"content": "bad", "content_bytes": 3},
+                attributes={
+                    "source": "MODEL",
+                    "step_type": "PLANNER_RESPONSE",
+                    "model": "gemini-2.5-pro",
+                    "call_index": 0,
+                    "step_index": -1,
+                    "agy_project": "proj-sib-2",
+                    "usage_metadata": {"prompt_token_count": 1, "uncached_input_token_count": 1, "candidates_token_count": 1, "total_token_count": 2},
+                },
+            ),
+        ),
+    ):
+      sid = str(bad_sib_row["session_id"])
+      iid = str(bad_sib_row["invocation_id"])
+      sib_rows = [
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id=sid,
+              invocation_id=iid,
+              event_id=f"evt-{sib_label}-hvalid",
+              timestamp="2026-12-03T10:00:01.000000Z",
+              content={"content": "valid", "content_bytes": 5},
+              attributes=h_valid_attrs,
+          ),
+          bad_sib_row,
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id=sid,
+              invocation_id=iid,
+              event_id=f"evt-{sib_label}-tvalid",
+              timestamp="2026-12-03T10:00:05.000000Z",
+              content={"content": "valid", "content_bytes": 5},
+              attributes={
+                  "source": "MODEL",
+                  "step_type": "PLANNER_RESPONSE",
+                  "call_index": 0,
+                  "step_index": 1,
+                  "agy_project": str(h_valid_attrs["agy_project"]),
+                  "usage_metadata": {"prompt_token_count": 6, "uncached_input_token_count": 6, "candidates_token_count": 3, "total_token_count": 9},
+              },
+          ),
+      ]
+      sib_res = _eval_views_in_sqlite(sib_rows)
+      self.assertEqual(
+          {r["event_id"] for r in sib_res["dedup"]},
+          {str(bad_sib_row["event_id"]), f"evt-{sib_label}-tvalid"},
+          f"[{sib_label}] Invalid negative-index sibling must not block valid late pair",
+      )
+
+    # (7) Two-call turn with Call 0 pending text fallback + Call 1 continuation
+    #     planner step (no native call_index): Call 1 MUST NOT steal Call 0's
+    #     call_index or erase Call 0 in v_antigravity_events_dedup / daily rollup
+    #     across full/metadata_only modes and PostInvocation / PostToolUse /
+    #     direct Stop / late Call 0 flush / ambiguous text continuation paths.
+    for privacy, tail_via in (
+        ("full", "post_invocation"),
+        ("full", "stop_direct"),
+        ("full", "post_tool_use"),
+        ("full", "mixed_text_tool_post_tool_use"),
+        ("full", "mixed_text_tool_stop_direct"),
+        ("full", "text_only_post_tool_use"),
+        ("full", "text_only_stop_direct"),
+        ("full", "matching_text_inferred_collapses"),
+        ("full", "single_call_late_flush_collapses"),
+        ("full", "single_call_text_and_tool_collapses"),
+        ("full", "late_call0_flush_bounded"),
+        ("full", "ambiguous_text_post_invocation"),
+        ("metadata_only", "post_invocation"),
+        ("metadata_only", "stop_direct"),
+        ("metadata_only", "mixed_text_tool_post_tool_use"),
+        ("metadata_only", "mixed_text_tool_stop_direct"),
+        ("metadata_only", "text_only_post_tool_use"),
+        ("metadata_only", "text_only_stop_direct"),
+        ("metadata_only", "matching_text_inferred_stays_separate"),
+        ("metadata_only", "single_call_late_flush_collapses"),
+    ):
+        tc_label = f"twocall_{privacy}_{tail_via}"
+        tc_pd = plugin_data / tc_label
+        tc_pd.mkdir()
+        tc_gpath = config.save_global_config(
+            {
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "agy_project": f"proj-{tc_label}",
+                    "privacy_mode": privacy,
+                }
+            },
+            env={**self.base_env, "BQAA_CONFIG_PATH": str(self.root / f"cfg_{tc_label}.json")},
+        )
+        tc_env = {
+            **self.base_env,
+            "PLUGIN_DATA": str(tc_pd),
+            "BQAA_CONFIG_PATH": str(tc_gpath),
+        }
+        tc_tfile = self.root / f"{tc_label}.jsonl"
+        tc_tfile.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "check repo",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        tc_emitted: list[dict[str, object]] = []
+
+        def tc_fire(
+            event: str,
+            _cid: str = f"conv-{tc_label}",
+            _tf: pathlib.Path = tc_tfile,
+            _ev: dict[str, str] = tc_env,
+            _out: list[dict[str, object]] = tc_emitted,
+            **fields: object,
+        ) -> None:
+          hook_entrypoint.handle_hook(
+              event,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tf),
+                  "executionId": f"exec-{_cid}",
+                  **fields,
+              },
+              env=_ev,
+              enqueue_fn=lambda _c, r: _out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+
+        tc_fire("SessionStart")
+        tc_fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+        post0_extra: dict[str, object] = {}
+        if tail_via == "late_call0_flush_bounded":
+          post0_extra["stepIdx"] = 1
+        tc_fire(
+            "PostInvocation",
+            invocationNum=0,
+            modelOutput="Let me check.",
+            modelName="gemini-2.5-pro",
+            **post0_extra,
+        )
+        time.sleep(0.02)
+        if tail_via in ("single_call_text_and_tool_collapses", "single_call_late_flush_collapses"):
+          step_payload: dict[str, object] = {
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "Let me check.",
+              "input_tokens": 10,
+              "output_tokens": 4,
+          }
+          if tail_via == "single_call_text_and_tool_collapses":
+            step_payload["tool_calls"] = [{"id": "tc-0", "name": "list_dir", "args": {}}]
+          with tc_tfile.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(step_payload) + "\n")
+          tc_fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        else:
+          tc_fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+          call1_step: dict[str, object] = {
+              "step_index": 2 if tail_via == "late_call0_flush_bounded" else 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "input_tokens": 20,
+              "output_tokens": 5,
+          }
+          if tail_via == "ambiguous_text_post_invocation":
+            call1_step["content"] = "Done checking."
+          elif tail_via in ("mixed_text_tool_post_tool_use", "mixed_text_tool_stop_direct"):
+            call1_step["content"] = "Checking file."
+            call1_step["tool_calls"] = [{"id": "tc-1", "name": "run_command", "args": {"cmd": "ls"}}]
+          elif tail_via in ("text_only_post_tool_use", "text_only_stop_direct"):
+            call1_step["content"] = "Final answer."
+          elif tail_via in ("matching_text_inferred_collapses", "matching_text_inferred_stays_separate"):
+            call1_step["content"] = "Let me check."
+          else:
+            call1_step["tool_calls"] = [{"id": "tc-1", "name": "run_command", "args": {"cmd": "ls"}}]
+          with tc_tfile.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(call1_step) + "\n")
+          if tail_via in ("post_tool_use", "mixed_text_tool_post_tool_use", "text_only_post_tool_use"):
+            tc_fire(
+                "PostToolUse",
+                toolName="run_command",
+                toolCallId="tc-1",
+                toolStatus="DONE",
+            )
+          if tail_via in ("post_invocation", "late_call0_flush_bounded", "ambiguous_text_post_invocation"):
+            tc_fire("PostInvocation", invocationNum=1, modelOutput="", modelName="gemini-2.5-pro")
+          if tail_via == "late_call0_flush_bounded":
+            with tc_tfile.open("a", encoding="utf-8") as fh:
+              fh.write(
+                  json.dumps({
+                      "step_index": 1,
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      "content": "Let me check.",
+                      "tool_calls": [{"id": "tc-0", "name": "list_dir", "args": {}}],
+                      "input_tokens": 10,
+                      "output_tokens": 4,
+                  }) + "\n"
+              )
+          tc_fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+        tc_eval = _eval_views_in_sqlite(tc_emitted)
+        tc_dedup_llms = [r for r in tc_eval["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+        single_expected = tail_via in (
+            "single_call_text_and_tool_collapses",
+            "single_call_late_flush_collapses",
+            "matching_text_inferred_collapses",
+        )
+        expected_calls = 1 if single_expected else 2
+        self.assertEqual(
+            len(tc_dedup_llms),
+            expected_calls,
+            f"[{tc_label}] Expected {expected_calls} LLM call(s) after dedup, got {tc_dedup_llms}",
+        )
+        self.assertEqual(
+            sum(r["llm_calls"] for r in tc_eval["by_model"]),
+            expected_calls,
+            f"[{tc_label}] Daily model rollup must count {expected_calls} call(s), got {tc_eval['by_model']}",
+        )
+        expected_tokens = (
+            14
+            if tail_via in ("single_call_text_and_tool_collapses", "single_call_late_flush_collapses")
+            else (39 if tail_via == "late_call0_flush_bounded" else 25)
+        )
+        self.assertEqual(
+            sum(r["total_token_count"] for r in tc_eval["by_model"]),
+            expected_tokens,
+            f"[{tc_label}] Daily model rollup must keep expected tokens ({expected_tokens})",
+        )
+        if single_expected or tail_via == "late_call0_flush_bounded":
+          self.assertEqual(
+              sum(r["is_hook_fallback"] for r in tc_dedup_llms),
+              0,
+              f"[{tc_label}] Real Call 0 transcript row must collapse Call 0 hook fallback",
+          )
+        tx_emitted_llms = [
+            json.loads(str(r["attributes"]))
+            for r in tc_emitted
+            if r["event_type"] == "LLM_RESPONSE"
+            and json.loads(str(r["attributes"])).get("source") != "hook"
+        ]
+        if tail_via == "single_call_late_flush_collapses":
+          self.assertFalse(
+              any(a.get("call_index_inferred") for a in tx_emitted_llms),
+              f"[{tc_label}] Unambiguous single-call late flush must not set call_index_inferred",
+          )
+        elif tail_via in (
+            "mixed_text_tool_post_tool_use",
+            "mixed_text_tool_stop_direct",
+            "text_only_post_tool_use",
+            "text_only_stop_direct",
+            "matching_text_inferred_collapses",
+            "matching_text_inferred_stays_separate",
+        ):
+          self.assertEqual(
+              [a.get("call_index_inferred") for a in tx_emitted_llms],
+              [True],
+              f"[{tc_label}] Ambiguous rem_pending match must stamp call_index_inferred=True",
+          )
+
   def test_readme_bash_recipes_execute_cleanly_with_recording_stubs(self) -> None:
     """Executes fenced Bash blocks from examples & Looker READMEs with stub CLIs."""
     repo_root = _PLUGIN_ROOT.parent.parent
@@ -5716,6 +6089,204 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         [],
         "Failing renderer must not invoke bq with an empty SQL payload",
     )
+
+  def test_inferred_call_index_guard_applies_across_all_timestamp_orderings_and_modes(
+      self,
+  ) -> None:
+    def _mk_llm_row(
+        *,
+        event_id: str,
+        ts: str | None,
+        content_obj: dict[str, object],
+        attrs_obj: dict[str, object],
+    ) -> dict[str, object]:
+      return {
+          "timestamp": ts,
+          "event_id": event_id,
+          "event_type": "LLM_RESPONSE",
+          "agent": "demo-proj",
+          "session_id": "sess-inf-ts",
+          "invocation_id": "sess-inf-ts:inv-1",
+          "user_id": "dev",
+          "trace_id": "a" * 32,
+          "span_id": event_id[:16],
+          "parent_span_id": "b" * 16,
+          "content": json.dumps(content_obj),
+          "content_parts": [],
+          "attributes": json.dumps(attrs_obj),
+          "latency_ms": None,
+          "status": "OK",
+          "error_message": None,
+          "is_truncated": False,
+      }
+
+    cases = [
+        # (label, hook_ts, tx_ts, hook_content, tx_content, hook_step, tx_step, privacy_mode, expected_count)
+        (
+            "same_microsecond_full_diff_text",
+            "2026-04-01T10:00:00.250000Z",
+            "2026-04-01T10:00:00.250000Z",
+            {"content": "Let me check.", "content_bytes": 13},
+            {"content": "Final answer.", "content_bytes": 13},
+            None,
+            1,
+            "full",
+            2,
+        ),
+        (
+            "same_microsecond_metadata_only",
+            "2026-04-01T10:00:00.250000Z",
+            "2026-04-01T10:00:00.250000Z",
+            {"content_bytes": 13},
+            {"content_bytes": 13},
+            None,
+            1,
+            "metadata_only",
+            2,
+        ),
+        (
+            "second_precision_created_at_full",
+            "2026-04-01T10:00:00.250000Z",
+            "2026-04-01T10:00:00Z",
+            {"content": "Let me check.", "content_bytes": 13},
+            {"content": "Final answer.", "content_bytes": 13},
+            None,
+            1,
+            "full",
+            2,
+        ),
+        (
+            "second_precision_created_at_metadata_only",
+            "2026-04-01T10:00:00.250000Z",
+            "2026-04-01T10:00:00Z",
+            {"content_bytes": 13},
+            {"content_bytes": 13},
+            None,
+            1,
+            "metadata_only",
+            2,
+        ),
+        (
+            "null_hook_timestamp_full",
+            None,
+            "2026-04-01T10:00:00Z",
+            {"content": "Let me check.", "content_bytes": 13},
+            {"content": "Final answer.", "content_bytes": 13},
+            None,
+            1,
+            "full",
+            2,
+        ),
+        (
+            "null_tx_timestamp_metadata_only",
+            "2026-04-01T10:00:00.250000Z",
+            None,
+            {"content_bytes": 13},
+            {"content_bytes": 13},
+            None,
+            1,
+            "metadata_only",
+            2,
+        ),
+        (
+            "thinking_only_hook_same_timestamp",
+            "2026-04-01T10:00:00.250000Z",
+            "2026-04-01T10:00:00.250000Z",
+            {"content": "", "content_bytes": 0, "thinking": "Plan step 0", "thinking_bytes": 11},
+            {"content": "", "content_bytes": 0, "thinking": "Plan step 1", "thinking_bytes": 11},
+            None,
+            1,
+            "full",
+            2,
+        ),
+        (
+            "positive_control_same_timestamp_matching_content",
+            "2026-04-01T10:00:00.250000Z",
+            "2026-04-01T10:00:00.250000Z",
+            {"content": "Exact same reply.", "content_bytes": 17},
+            {"content": "Exact same reply.", "content_bytes": 17},
+            None,
+            1,
+            "full",
+            1,
+        ),
+        (
+            "positive_control_exact_step_index_match_on_inferred_row",
+            "2026-04-01T10:00:00.250000Z",
+            "2026-04-01T10:00:00Z",
+            {"content_bytes": 13},
+            {"content_bytes": 13},
+            1,
+            1,
+            "metadata_only",
+            1,
+        ),
+    ]
+
+    for (
+        label,
+        h_ts,
+        t_ts,
+        h_content,
+        t_content,
+        h_step,
+        t_step,
+        pm,
+        expected_count,
+    ) in cases:
+      with self.subTest(case=label):
+        writer_meta = {
+            "plugin": "bigquery-agent-analytics-antigravity",
+            "version": "0.1.0",
+            "mode": "hook+transcript",
+        }
+        h_attrs: dict[str, object] = {
+            "source": "hook",
+            "transcript_pending": True,
+            "call_index": 0,
+            "model": "gemini-2.5-pro",
+            "privacy_mode": pm,
+            "writer": writer_meta,
+        }
+        if h_step is not None:
+          h_attrs["step_index"] = h_step
+        t_attrs: dict[str, object] = {
+            "step_type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "step_index": t_step,
+            "call_index": 0,
+            "call_index_inferred": True,
+            "model": "gemini-2.5-pro",
+            "privacy_mode": pm,
+            "writer": writer_meta,
+            "usage_metadata": {
+                "prompt_token_count": 20,
+                "uncached_input_token_count": 20,
+                "candidates_token_count": 5,
+                "total_token_count": 25,
+            },
+        }
+        rows = [
+            _mk_llm_row(
+                event_id="hook000000000001",
+                ts=h_ts,
+                content_obj=h_content,
+                attrs_obj=h_attrs,
+            ),
+            _mk_llm_row(
+                event_id="tx00000000000002",
+                ts=t_ts,
+                content_obj=t_content,
+                attrs_obj=t_attrs,
+            ),
+        ]
+        ev = _eval_views_in_sqlite(rows)
+        dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(
+            len(dedup_llms),
+            expected_count,
+            f"[{label}] expected {expected_count} dedup LLM row(s), got {dedup_llms}",
+        )
 
 
 if __name__ == "__main__":

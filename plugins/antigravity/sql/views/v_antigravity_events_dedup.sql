@@ -26,7 +26,8 @@
 --      favor of richer legacy-normalized token totals, cached input, output,
 --      and prompt tokens, then explicit uncached field presence, populated
 --      model, latency, non-empty attributed user_id, attributes length,
---      content, and deterministic non-null/ascending `user_id`).
+--      content, deterministic non-null/ascending `user_id`, and `total_ms` /
+--      serialized `latency_ms`).
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
@@ -226,7 +227,9 @@ event_id_deduped_cte AS (
            COALESCE(TO_JSON_STRING(attributes), '') DESC,
            COALESCE(TO_JSON_STRING(content), '') DESC,
            IF(user_id IS NOT NULL, 0, 1) ASC,
-           COALESCE(user_id, '') ASC
+           COALESCE(user_id, '') ASC,
+           COALESCE(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64), -1) DESC,
+           COALESCE(TO_JSON_STRING(latency_ms), '') DESC
        ) = 1
 ),
 tool_deduped_cte AS (
@@ -348,7 +351,11 @@ indexed_events_cte AS (
     COALESCE(
       NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
       NULLIF(JSON_VALUE(attributes, '$._step_index'), '')
-    ) AS _step_index
+    ) AS _step_index,
+    COALESCE(
+      LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'true',
+      FALSE
+    ) AS _call_index_inferred
   FROM tool_deduped_cte
 ),
 indexed_events_counts_cte AS (
@@ -387,13 +394,22 @@ indexed_events_counts_cte AS (
     _execution_id,
     _call_index,
     _step_index,
+    _call_index_inferred,
     IF(
       _is_hook_fallback
       AND NULLIF(session_id, '') IS NOT NULL
       AND NULLIF(invocation_id, '') IS NOT NULL
       AND (_call_index IS NULL OR SAFE_CAST(_call_index AS INT64) >= 0)
       AND SAFE_CAST(_step_index AS INT64) >= 0,
-      COUNT(*) OVER (
+      SUM(
+        CASE
+          WHEN _is_hook_fallback
+            AND (_call_index IS NULL OR SAFE_CAST(_call_index AS INT64) >= 0)
+            AND SAFE_CAST(_step_index AS INT64) >= 0
+          THEN 1
+          ELSE 0
+        END
+      ) OVER (
         PARTITION BY
           session_id,
           invocation_id,
@@ -408,7 +424,15 @@ indexed_events_counts_cte AS (
       AND NULLIF(invocation_id, '') IS NOT NULL
       AND (_call_index IS NULL OR SAFE_CAST(_call_index AS INT64) >= 0)
       AND SAFE_CAST(_step_index AS INT64) >= 0,
-      COUNT(*) OVER (
+      SUM(
+        CASE
+          WHEN _is_transcript_llm
+            AND (_call_index IS NULL OR SAFE_CAST(_call_index AS INT64) >= 0)
+            AND SAFE_CAST(_step_index AS INT64) >= 0
+          THEN 1
+          ELSE 0
+        END
+      ) OVER (
         PARTITION BY
           session_id,
           invocation_id,
@@ -421,8 +445,17 @@ indexed_events_counts_cte AS (
       _is_hook_fallback
       AND NULLIF(session_id, '') IS NOT NULL
       AND NULLIF(invocation_id, '') IS NOT NULL
-      AND SAFE_CAST(_call_index AS INT64) >= 0,
-      COUNT(*) OVER (
+      AND SAFE_CAST(_call_index AS INT64) >= 0
+      AND (_step_index IS NULL OR SAFE_CAST(_step_index AS INT64) >= 0),
+      SUM(
+        CASE
+          WHEN _is_hook_fallback
+            AND SAFE_CAST(_call_index AS INT64) >= 0
+            AND (_step_index IS NULL OR SAFE_CAST(_step_index AS INT64) >= 0)
+          THEN 1
+          ELSE 0
+        END
+      ) OVER (
         PARTITION BY
           session_id,
           invocation_id,
@@ -437,7 +470,15 @@ indexed_events_counts_cte AS (
       AND NULLIF(invocation_id, '') IS NOT NULL
       AND SAFE_CAST(_call_index AS INT64) >= 0
       AND (_step_index IS NULL OR SAFE_CAST(_step_index AS INT64) >= 0),
-      COUNT(*) OVER (
+      SUM(
+        CASE
+          WHEN _is_transcript_llm
+            AND SAFE_CAST(_call_index AS INT64) >= 0
+            AND (_step_index IS NULL OR SAFE_CAST(_step_index AS INT64) >= 0)
+          THEN 1
+          ELSE 0
+        END
+      ) OVER (
         PARTITION BY
           session_id,
           invocation_id,
@@ -454,7 +495,13 @@ hook_fallback_edges_cte AS (
     h.invocation_id,
     h._row_seq AS hook_row_seq,
     t._row_seq AS transcript_row_seq,
-    IF(h._step_index IS NOT NULL AND t._step_index IS NOT NULL AND h._step_index = t._step_index, 0, 1) AS step_rank,
+    IF(
+      SAFE_CAST(h._step_index AS INT64) >= 0
+      AND SAFE_CAST(t._step_index AS INT64) >= 0
+      AND h._step_index = t._step_index,
+      0,
+      1
+    ) AS step_rank,
     IF(h._execution_id IS NOT NULL AND t._execution_id IS NOT NULL AND h._execution_id = t._execution_id, 0, 1) AS exec_rank,
     IF(h._model IS NOT NULL AND t._model IS NOT NULL AND h._model = t._model, 0, 1) AS model_rank,
     COALESCE(ABS(TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND)), 9223372036854775807) AS time_diff_us,
@@ -495,11 +542,31 @@ hook_fallback_edges_cte AS (
     )
     AND (h._model IS NULL OR t._model IS NULL OR h._model = t._model)
     AND (h._execution_id IS NULL OR t._execution_id IS NULL OR h._execution_id = t._execution_id)
+    AND (h._call_index IS NULL OR SAFE_CAST(h._call_index AS INT64) >= 0)
+    AND (t._call_index IS NULL OR SAFE_CAST(t._call_index AS INT64) >= 0)
+    AND (h._step_index IS NULL OR SAFE_CAST(h._step_index AS INT64) >= 0)
+    AND (t._step_index IS NULL OR SAFE_CAST(t._step_index AS INT64) >= 0)
     AND (h._call_index IS NULL OR t._call_index IS NULL OR h._call_index = t._call_index)
     AND (h._step_index IS NULL OR t._step_index IS NULL OR h._step_index = t._step_index)
     AND (
-      (h._call_index IS NOT NULL AND t._call_index IS NOT NULL AND h._call_index = t._call_index)
-      OR (h._step_index IS NOT NULL AND t._step_index IS NOT NULL AND h._step_index = t._step_index)
+      (
+        SAFE_CAST(h._call_index AS INT64) >= 0
+        AND SAFE_CAST(t._call_index AS INT64) >= 0
+        AND h._call_index = t._call_index
+        AND (
+          NOT t._call_index_inferred
+          OR (
+            NULLIF(TRIM(JSON_VALUE(h.content, '$.content')), '') IS NOT NULL
+            AND NULLIF(TRIM(JSON_VALUE(h.content, '$.content')), '')
+              = NULLIF(TRIM(JSON_VALUE(t.content, '$.content')), '')
+          )
+        )
+      )
+      OR (
+        SAFE_CAST(h._step_index AS INT64) >= 0
+        AND SAFE_CAST(t._step_index AS INT64) >= 0
+        AND h._step_index = t._step_index
+      )
     )
 ),
 hook_fallback_pass1_ranked_cte AS (
