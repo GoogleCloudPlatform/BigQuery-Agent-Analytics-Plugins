@@ -2518,6 +2518,85 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(rep_vanish["skipped_files"], 0)
         self.assertEqual(rep_vanish["replayed_files"], 0)
 
+    def test_replay_dead_letters_and_backfill_fail_closed_on_dead_letter_symlink(
+        self,
+    ) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX symlink semantics")
+
+        import argparse  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        outside = Path(self.tmp.name) / "outside_dl_symlink_target"
+        outside.mkdir(mode=0o700)
+        victim = outside / "victim.json"
+        victim_content = json.dumps({
+            "version": 1,
+            "destination": {
+                "project": self.cfg.gcp_project,
+                "dataset": self.cfg.dataset,
+                "table": self.cfg.table,
+                "auto_create_table": False,
+            },
+            "rows": [make_sample_row("evt-dl-symlink-victim")],
+        })
+        victim.write_text(victim_content, encoding="utf-8")
+
+        for use_fd in (True, False):
+            dest = self.spool_root / f"dest-dl-symlink-{use_fd}"
+            dl_dir = spool.dead_letter_dir(dest)
+            dl_dir.mkdir(parents=True, mode=0o700)
+            sym_live = dl_dir / "001-sym-live.json"
+            sym_dangling = dl_dir / "002-sym-dangling.json"
+            os.symlink(victim, sym_live)
+            os.symlink(outside / "does-not-exist.json", sym_dangling)
+
+            effective_scandir_fd = use_fd and spool._SCANDIR_SUPPORTS_FD
+            with mock.patch.object(
+                spool, "_SCANDIR_SUPPORTS_FD", effective_scandir_fd
+            ):
+                rep = spool.replay_dead_letters(dest)
+            self.assertEqual(rep["replayed_files"], 0)
+            self.assertEqual(rep["replayed_rows"], 0)
+            self.assertEqual(rep["skipped_files"], 0)
+            self.assertEqual(rep["failed_files"], 2)
+            self.assertEqual(spool.list_pending_files(dest), [])
+            self.assertTrue(victim.exists())
+            self.assertEqual(victim.read_text(encoding="utf-8"), victim_content)
+
+            self.server.requests.clear()
+            bf_args = argparse.Namespace(
+                workspace=None,
+                config=None,
+                json=True,
+                no_flush=False,
+                timeout=10.0,
+            )
+            out_buf = io.StringIO()
+            with mock.patch.object(
+                spool, "_SCANDIR_SUPPORTS_FD", effective_scandir_fd
+            ):
+                with mock.patch.object(
+                    bqaa_agy, "_get_resolved_config", return_value=self.cfg
+                ):
+                    with mock.patch.object(
+                        bqaa_agy._spool, "destination_dir", return_value=dest
+                    ):
+                        with contextlib.redirect_stdout(out_buf):
+                            rc = bqaa_agy._cmd_backfill(bf_args)
+            self.assertEqual(rc, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["replayed"]["failed_files"], 2)
+            self.assertIsNone(payload["drain"])
+            self.assertIn("replay_dead_letters_error", payload["error"])
+            self.assertEqual(self.server.requests, [])
+            self.assertTrue(victim.exists())
+            self.assertTrue(os.path.islink(sym_live))
+            self.assertTrue(os.path.islink(sym_dangling))
+
 
 class RedactDiagnosticTests(unittest.TestCase):
     def test_redact_diagnostic_runs_sanitize_and_fallback_patterns(self) -> None:

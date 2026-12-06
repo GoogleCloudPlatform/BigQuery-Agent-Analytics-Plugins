@@ -57,6 +57,7 @@ _REPLAY_VERSION = 1
 _OUTBOX_VERSION = 1
 _DEFAULT_REPLAY_TTL_S = 90 * 86_400
 _OUTBOX_INFLIGHT_STALE_S = 30.0
+_MAX_OUTBOX_BYTES = 16 * 1024 * 1024
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _CONV_STATE_FILE_RE = re.compile(r"^conv-([0-9a-f]{24})\.(json|lock)$")
 _REPLAY_STATE_FILE_RE = re.compile(r"^replay-([0-9a-f]{24})\.json$")
@@ -65,6 +66,9 @@ _OUTBOX_PENDING_FILE_RE = re.compile(
 )
 _OUTBOX_INFLIGHT_FILE_RE = re.compile(
     r"^outbox-([0-9a-f]{24})-([0-9]+-[0-9a-f]{8})\.inflight\.json$"
+)
+_OUTBOX_CLAIM_FILE_RE = re.compile(
+    r"^\.claim-(outbox-([0-9a-f]{24})-([0-9]+-[0-9a-f]{8})(?:\.inflight)?\.json)\.[0-9]+\.[0-9a-f]{8}\.tmp$"
 )
 
 
@@ -1421,7 +1425,7 @@ def drain_pending_outbox(
   )
   excluded_names = {Path(p).name for p in (exclude_paths or ())}
 
-  candidates: list[tuple[str, Path, bool]] = []
+  candidates: list[tuple[str, Path, bool, bool, str]] = []
   for entry in sorted(os.listdir(directory)):
     if entry in excluded_names:
       continue
@@ -1429,14 +1433,20 @@ def drain_pending_outbox(
     if pm is not None:
       digest, batch_id = pm.group(1), pm.group(2)
       if filter_digest is None or digest == filter_digest:
-        candidates.append((batch_id, directory / entry, False))
+        candidates.append((batch_id, directory / entry, False, False, entry))
       continue
     im = _OUTBOX_INFLIGHT_FILE_RE.match(entry)
     if im is not None:
       digest, batch_id = im.group(1), im.group(2)
       if filter_digest is None or digest == filter_digest:
-        candidates.append((batch_id, directory / entry, True))
-  candidates.sort(key=lambda item: (item[0], item[2], item[1].name))
+        candidates.append((batch_id, directory / entry, True, False, entry))
+      continue
+    cm = _OUTBOX_CLAIM_FILE_RE.match(entry)
+    if cm is not None:
+      orig_name, digest, batch_id = cm.group(1), cm.group(2), cm.group(3)
+      if filter_digest is None or digest == filter_digest:
+        candidates.append((batch_id, directory / entry, False, True, orig_name))
+  candidates.sort(key=lambda item: (item[0], item[2], item[3], item[1].name))
   if not candidates:
     return summary
 
@@ -1455,7 +1465,7 @@ def drain_pending_outbox(
   active_dry_run = bool(getattr(cfg, "dry_run", False))
   max_row_bytes = int(getattr(cfg, "max_row_bytes", 512 * 1024) or 512 * 1024)
 
-  for batch_id, path, is_inflight in candidates:
+  for batch_id, path, is_inflight, is_claim, claim_base_name in candidates:
     if fcntl is not None:
       fd: int | None = None
       locked = False
@@ -1483,6 +1493,8 @@ def drain_pending_outbox(
         if euid is not None and finfo.st_uid != euid:
           summary["failed_files"] += 1
           continue
+        if is_claim and (now - finfo.st_mtime) < inflight_stale_s:
+          continue
         try:
           pinfo = os.lstat(path)
         except FileNotFoundError:
@@ -1493,7 +1505,7 @@ def drain_pending_outbox(
             or pinfo.st_dev != finfo.st_dev
         ):
           continue
-        if finfo.st_size > 16 * 1024 * 1024:
+        if finfo.st_size > _MAX_OUTBOX_BYTES:
           summary["skipped_files"] += 1
           _unlink_regular_matching_inode(
               path, ino=finfo.st_ino, dev=finfo.st_dev
@@ -1501,11 +1513,23 @@ def drain_pending_outbox(
           continue
         chunks: list[bytes] = []
         os.lseek(fd, 0, os.SEEK_SET)
+        total_read = 0
+        oversized = False
         while True:
           chunk = os.read(fd, 65536)
           if not chunk:
             break
+          total_read += len(chunk)
+          if total_read > _MAX_OUTBOX_BYTES:
+            oversized = True
+            break
           chunks.append(chunk)
+        if oversized:
+          summary["skipped_files"] += 1
+          _unlink_regular_matching_inode(
+              path, ino=finfo.st_ino, dev=finfo.st_dev
+          )
+          continue
         raw_bytes = b"".join(chunks)
         try:
           env = json.loads(raw_bytes.decode("utf-8"))
@@ -1586,14 +1610,28 @@ def drain_pending_outbox(
         summary["failed_files"] += 1
         append_error_log(directory, f"Outbox stat error ({path.name}): {exc}")
         continue
-      if stat.S_ISLNK(st_info.st_mode) or not stat.S_ISREG(st_info.st_mode):
+      if stat.S_ISLNK(st_info.st_mode):
+        summary["failed_files"] += 1
+        append_error_log(
+            directory, f"Outbox open error ({path.name}): refusing symlink"
+        )
+        continue
+      if not stat.S_ISREG(st_info.st_mode):
         summary["skipped_files"] += 1
         continue
-      if is_inflight and (now - st_info.st_mtime) < inflight_stale_s:
+      euid = _euid()
+      if euid is not None and st_info.st_uid != euid:
+        summary["failed_files"] += 1
+        append_error_log(
+            directory,
+            f"Outbox ownership error ({path.name}): uid {st_info.st_uid} != {euid}",
+        )
+        continue
+      if (is_inflight or is_claim) and (now - st_info.st_mtime) < inflight_stale_s:
         continue
       claim_path = (
           directory
-          / f".claim-{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+          / f".claim-{claim_base_name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
       )
       try:
         os.replace(path, claim_path)
@@ -1603,9 +1641,17 @@ def drain_pending_outbox(
         summary["failed_files"] += 1
         append_error_log(directory, f"Outbox claim error ({path.name}): {exc}")
         continue
+      try:
+        os.utime(claim_path, None)
+      except OSError:
+        pass
       restore_claim = True
       try:
-        parsed_env = _read_json_nofollow(claim_path, raise_on_io_error=True)
+        parsed_env = _read_json_nofollow(
+            claim_path,
+            max_bytes=_MAX_OUTBOX_BYTES,
+            raise_on_io_error=True,
+        )
         if not isinstance(parsed_env, dict):
           summary["skipped_files"] += 1
           restore_claim = False
@@ -1643,6 +1689,9 @@ def drain_pending_outbox(
         restore_claim = False
         summary["recovered_files"] += 1
         summary["recovered_rows"] += len(safe_rows)
+      except _OversizedStateFileError:
+        summary["skipped_files"] += 1
+        restore_claim = False
       except Exception as exc:
         summary["failed_files"] += 1
         append_error_log(
@@ -1651,6 +1700,12 @@ def drain_pending_outbox(
         )
       finally:
         if restore_claim:
+          try:
+            os.utime(
+                claim_path, ns=(st_info.st_atime_ns, st_info.st_mtime_ns)
+            )
+          except OSError:
+            pass
           try:
             os.replace(claim_path, path)
           except OSError:
@@ -2307,6 +2362,7 @@ def cleanup_stale_states(
       if (
           _OUTBOX_PENDING_FILE_RE.match(entry) is None
           and _OUTBOX_INFLIGHT_FILE_RE.match(entry) is None
+          and _OUTBOX_CLAIM_FILE_RE.match(entry) is None
       ):
         continue
       opath = directory / entry

@@ -557,6 +557,16 @@ def _is_regular_non_symlink(entry: Any) -> bool:
         return False
 
 
+def _is_dead_letter_candidate(entry: Any) -> bool:
+    """Return True for regular files and symlinks so symlinks fail closed on replay."""
+    try:
+        if isinstance(entry, Path):
+            return entry.is_symlink() or entry.is_file()
+        return entry.is_symlink() or entry.is_file(follow_symlinks=False)
+    except OSError:
+        return False
+
+
 _SCANDIR_SUPPORTS_FD = os.scandir in getattr(os, "supports_fd", ())
 _OPEN_SUPPORTS_DIR_FD = os.open in getattr(os, "supports_dir_fd", ())
 _UNLINK_SUPPORTS_DIR_FD = os.unlink in getattr(os, "supports_dir_fd", ())
@@ -985,14 +995,24 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
                     entry.name
                     for entry in it
                     if _is_pending_filename(entry.name)
-                    and _is_regular_non_symlink(entry)
+                    and _is_dead_letter_candidate(entry)
                 )
             for name in dl_names:
                 _replay_one(dl_dir / name, dl_fd=dl_fd)
         finally:
             os.close(dl_fd)
     else:
-        for dl_path in list_dead_letter_files(dest_dir):
+        with open_dir_entries(dl_dir) as it:
+            dl_paths = sorted(
+                (
+                    Path(entry.path)
+                    for entry in it
+                    if _is_pending_filename(entry.name)
+                    and _is_dead_letter_candidate(entry)
+                ),
+                key=lambda p: p.name,
+            )
+        for dl_path in dl_paths:
             _replay_one(dl_path, dl_fd=None)
 
     return {

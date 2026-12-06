@@ -12877,6 +12877,247 @@ class TestParityAndTranscript(unittest.TestCase):
         [p for p in state_dir.iterdir() if p.name.startswith("outbox-")], []
     )
 
+  def test_outbox_truncated_full_row_preview_scrubbed_under_metadata_only(
+      self,
+  ) -> None:
+    import schema as schema_mod  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    env_full = self._hook_env("outbox_trunc_preview_scrub")
+    cfg_full = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_full
+    )
+    state_dir = Path(env_full["BQAA_STATE_DIR"])
+    secret = "SECRET_TRUNC_PREVIEW"
+    trunc_row = schema_mod.make_row(
+        event_type="TOOL_COMPLETED",
+        session_id="conv-trunc-preview",
+        invocation_id="inv-1",
+        trace_id="a" * 32,
+        span_id="b" * 16,
+        content={"result": f"{secret} " + ("body " * 200)},
+        attributes={"tool_name": "read_file", "note": f"{secret} " + ("x" * 800)},
+        privacy_mode="full",
+        max_row_bytes=900,
+    )
+    self.assertIn(secret, json.dumps(trunc_row))
+    self.assertIn('"preview"', str(trunc_row["content"]))
+
+    handle = state_mod.stage_inflight_outbox(
+        state_dir, "conv-trunc-preview", [trunc_row], cfg=cfg_full
+    )
+    state_mod.promote_inflight_outbox_to_pending(handle)
+
+    env_meta = dict(env_full)
+    env_meta["BQAA_PRIVACY_MODE"] = "metadata_only"
+    cfg_meta = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_meta
+    )
+    res = state_mod.drain_pending_outbox(
+        state_dir, cfg_meta, conversation_id="conv-trunc-preview"
+    )
+    self.assertEqual(res["recovered_files"], 1)
+    self.assertEqual(res["failed_files"], 0)
+    dest = spool.destination_dir(cfg_meta)
+    spooled_rows = [
+        r
+        for p in spool.list_pending_files(dest)
+        for r in spool.read_envelope(p).get("rows", [])
+    ]
+    self.assertEqual(len(spooled_rows), 1)
+    self.assertNotIn(secret, json.dumps(spooled_rows[0]))
+    content_obj = json.loads(str(spooled_rows[0]["content"]))
+    self.assertTrue(content_obj.get("truncated"))
+    self.assertIn("original_chars", content_obj)
+    self.assertNotIn("preview", content_obj)
+    self.assertGreater(int(content_obj.get("preview_bytes") or 0), 0)
+    attrs_obj = json.loads(str(spooled_rows[0]["attributes"]))
+    self.assertEqual(attrs_obj.get("privacy_mode"), "metadata_only")
+    self.assertNotIn("preview", attrs_obj)
+
+  def test_outbox_oversized_and_symlink_parity_across_posix_and_lockless(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX symlink semantics")
+
+    import state as state_mod  # noqa: PLC0415
+
+    outside_dir = self.root / "outside_outbox_target"
+    outside_dir.mkdir(mode=0o700)
+    victim = outside_dir / "victim_outbox.json"
+    victim_payload = json.dumps({
+        "version": 1,
+        "batch_id": "1700000000000-abcdef01",
+        "conversation_id": "conv-sym",
+        "privacy_mode": "full",
+        "dry_run": False,
+        "destination": {
+            "project": "gcp-demo",
+            "dataset": "agent_analytics",
+            "table": "agent_events",
+        },
+        "rows": [{"event_id": "evt-victim-do-not-enqueue"}],
+    })
+    victim.write_text(victim_payload, encoding="utf-8")
+
+    for lockless in (False, True):
+      label = "lockless" if lockless else "posix"
+      env = self._hook_env(f"outbox_parity_{label}")
+      cfg = config.resolve_config(
+          workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+      )
+      state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+      conv_id = f"conv-parity-{label}"
+      digest = state_mod._conv_digest(conv_id)
+
+      # (a) Oversized >16 MiB outbox file is skipped and unlinked (never a
+      # permanent poison pill) on both POSIX and lockless fallback.
+      big_path = state_dir / f"outbox-{digest}-1700000000001-11111111.json"
+      with open(big_path, "wb") as fh:
+        fh.seek(state_mod._MAX_OUTBOX_BYTES)
+        fh.write(b"x" * 64)
+      self.assertGreater(big_path.stat().st_size, state_mod._MAX_OUTBOX_BYTES)
+
+      enqueued_big: list[object] = []
+      fcntl_patch = (
+          mock.patch.object(state_mod, "fcntl", None)
+          if lockless
+          else mock.patch.object(state_mod, "fcntl", state_mod.fcntl)
+      )
+      with fcntl_patch:
+        res_big = state_mod.drain_pending_outbox(
+            state_dir,
+            cfg,
+            conversation_id=conv_id,
+            enqueue_fn=lambda _c, r: enqueued_big.extend(r),
+        )
+        res_big_again = state_mod.drain_pending_outbox(
+            state_dir,
+            cfg,
+            conversation_id=conv_id,
+            enqueue_fn=lambda _c, r: enqueued_big.extend(r),
+        )
+      self.assertEqual(res_big["skipped_files"], 1, label)
+      self.assertEqual(res_big["failed_files"], 0, label)
+      self.assertEqual(res_big["recovered_files"], 0, label)
+      self.assertEqual(enqueued_big, [], label)
+      self.assertFalse(big_path.exists(), label)
+      self.assertEqual(res_big_again["skipped_files"], 0, label)
+      self.assertEqual(res_big_again["failed_files"], 0, label)
+
+      # (b) Symlink outbox file fails closed (failed_files == 1) without
+      # following, enqueuing, or deleting the outside target.
+      sym_path = state_dir / f"outbox-{digest}-1700000000002-22222222.json"
+      os.symlink(victim, sym_path)
+      enqueued_sym: list[object] = []
+      with fcntl_patch:
+        res_sym = state_mod.drain_pending_outbox(
+            state_dir,
+            cfg,
+            conversation_id=conv_id,
+            enqueue_fn=lambda _c, r: enqueued_sym.extend(r),
+        )
+      self.assertEqual(res_sym["failed_files"], 1, label)
+      self.assertEqual(res_sym["skipped_files"], 0, label)
+      self.assertEqual(res_sym["recovered_files"], 0, label)
+      self.assertEqual(enqueued_sym, [], label)
+      self.assertTrue(victim.exists(), label)
+      self.assertEqual(victim.read_text(encoding="utf-8"), victim_payload, label)
+      self.assertTrue(os.path.islink(sym_path), label)
+
+  def test_lockless_stale_claim_tmp_recovered_by_drain_and_reaped_by_cleanup(
+      self,
+  ) -> None:
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("lockless_stale_claim")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+    conv_id = "conv-lockless-stale-claim"
+    digest = state_mod._conv_digest(conv_id)
+
+    orig_name = f"outbox-{digest}-1700000000010-aaaa1111.json"
+    claim_path = state_dir / f".claim-{orig_name}.99999.deadbeef.tmp"
+    claim_env = {
+        "version": 1,
+        "batch_id": "1700000000010-aaaa1111",
+        "conversation_id": conv_id,
+        "created_at": time.time() - 120.0,
+        "privacy_mode": "full",
+        "dry_run": False,
+        "destination": {
+            "project": cfg.gcp_project,
+            "dataset": cfg.dataset,
+            "table": cfg.table,
+            "location": cfg.location,
+            "auto_create_table": True,
+        },
+        "rows": [{"event_id": "evt-recovered-claim", "event_type": "TOOL_COMPLETED"}],
+    }
+    claim_path.write_text(json.dumps(claim_env), encoding="utf-8")
+
+    # Fresh .claim-*.tmp (active concurrent worker) is left untouched.
+    with mock.patch.object(state_mod, "fcntl", None):
+      res_fresh = state_mod.drain_pending_outbox(
+          state_dir, cfg, conversation_id=conv_id
+      )
+    self.assertEqual(res_fresh["recovered_files"], 0)
+    self.assertTrue(claim_path.exists())
+
+    # Once stale past inflight_stale_s, drain_pending_outbox recovers its rows
+    # into spool and removes the leaked .claim-*.tmp file.
+    old_ts = time.time() - 120.0
+    os.utime(claim_path, (old_ts, old_ts))
+    with mock.patch.object(state_mod, "fcntl", None):
+      res_stale = state_mod.drain_pending_outbox(
+          state_dir, cfg, conversation_id=conv_id
+      )
+    self.assertEqual(res_stale["recovered_files"], 1)
+    self.assertEqual(res_stale["recovered_rows"], 1)
+    self.assertEqual(res_stale["failed_files"], 0)
+    self.assertFalse(claim_path.exists())
+    self.assertEqual(
+        [p for p in state_dir.iterdir() if p.name.startswith(".claim-")], []
+    )
+    dest = spool.destination_dir(cfg)
+    spooled_ids = [
+        str(r.get("event_id") or "")
+        for p in spool.list_pending_files(dest)
+        for r in spool.read_envelope(p).get("rows", [])
+    ]
+    self.assertEqual(spooled_ids, ["evt-recovered-claim"])
+
+    # cleanup_stale_states also reaps abandoned stale .claim-*.tmp files while
+    # refusing to follow symlinks.
+    abandoned_claim = (
+        state_dir
+        / f".claim-outbox-{digest}-1700000000011-bbbb2222.json.88888.cafebabe.tmp"
+    )
+    abandoned_claim.write_text(json.dumps(claim_env), encoding="utf-8")
+    very_old = time.time() - 3600.0
+    os.utime(abandoned_claim, (very_old, very_old))
+
+    outside_victim = self.root / "claim_symlink_victim.txt"
+    outside_victim.write_text("do-not-delete", encoding="utf-8")
+    sym_claim = (
+        state_dir
+        / f".claim-outbox-{digest}-1700000000012-cccc3333.json.77777.12345678.tmp"
+    )
+    if os.name == "posix":
+      os.symlink(outside_victim, sym_claim)
+
+    with mock.patch.object(state_mod, "fcntl", None):
+      removed = state_mod.cleanup_stale_states(state_dir, ttl_s=60.0)
+    self.assertGreaterEqual(removed, 1)
+    self.assertFalse(abandoned_claim.exists())
+    self.assertTrue(outside_victim.exists())
+    self.assertEqual(outside_victim.read_text(encoding="utf-8"), "do-not-delete")
+
 
 if __name__ == "__main__":
   unittest.main()
