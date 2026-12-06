@@ -4397,6 +4397,104 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             ("dark",),
             "Cookie: theme=[REDACTED]; note=public_body",
         ),
+        (
+            "quoted_curl_cookie_wrap_preserves_closer_and_url",
+            "curl -H 'Cookie: theme=dark;\n  sid=my_secret_123' https://api.example.com/v1",
+            ("dark", "my_secret_123"),
+            "curl -H 'Cookie: theme=[REDACTED]; sid=[REDACTED]' https://api.example.com/v1",
+        ),
+        (
+            "quoted_two_headers_same_continuation_line",
+            "curl -H 'Cookie: theme=dark;\n  sid=my_secret_123' -H 'X-Api-Key: sec_two' https://api.example.com/v1",
+            ("dark", "my_secret_123", "sec_two"),
+            "curl -H 'Cookie: theme=[REDACTED]; sid=[REDACTED]' -H 'X-Api-Key: [REDACTED]' https://api.example.com/v1",
+        ),
+        (
+            "dquoted_two_headers_same_continuation_line",
+            'curl -H "Cookie: theme=dark;\n  sid=my_secret_123" -H "X-Api-Key: sec_two" https://api.example.com/v1',
+            ("dark", "my_secret_123", "sec_two"),
+            'curl -H "Cookie: theme=[REDACTED]; sid=[REDACTED]" -H "X-Api-Key: [REDACTED]" https://api.example.com/v1',
+        ),
+        (
+            "quoted_cookie_closing_quote_at_eol_stops_before_next_indented_arg",
+            "curl -H 'Cookie: theme=dark;\n  sid=my_secret_123'\n  --header 'X-Other: public'",
+            ("dark", "my_secret_123"),
+            "curl -H 'Cookie: theme=[REDACTED]; sid=[REDACTED]' --header 'X-Other: public'",
+        ),
+        (
+            "json_string_auth_digest_wrap_preserves_sibling_field",
+            '{"err": "Authorization: Digest username=\\"alice\\",\n  response=\\"my_secret_123\\"", "code": 401}',
+            ("alice", "my_secret_123"),
+            '{"err": "Authorization: [REDACTED]", "code": 401}',
+        ),
+        (
+            "nested_escaped_json_auth_wrap_preserves_outer_closer",
+            '{"outer": "{\\"err\\": \\"Authorization: Digest username=\\\\\\"alice\\\\\\",\n  response=\\\\\\"my_secret_123\\\\\\"\\", \\"code\\": 401}"}',
+            ("alice", "my_secret_123"),
+            '{"outer": "{\\"err\\": \\"Authorization: [REDACTED]\\", \\"code\\": 401}"}',
+        ),
+        (
+            "quoted_empty_first_line_cookie_wrap_preserves_closer_and_status",
+            "'Cookie:\n  theme=dark;\n  sid=my_secret_123' status=401",
+            ("dark", "my_secret_123"),
+            "'Cookie: theme=[REDACTED]; sid=[REDACTED]' status=401",
+        ),
+        (
+            "quoted_newline_before_colon_preserves_closer_and_url",
+            "curl -H 'Cookie\n: theme=dark' https://api.example.com/v1",
+            ("dark",),
+            "curl -H 'Cookie : theme=[REDACTED]' https://api.example.com/v1",
+        ),
+        (
+            "indented_midline_cookie_preserves_same_indent_sibling_logs",
+            "  [ERROR] request failed with Cookie: theme=dark\n"
+            "  [INFO] retrying request_id=req-123\n"
+            "  [INFO] final status=401\n",
+            ("dark",),
+            "[ERROR] request failed with Cookie: theme=[REDACTED] [INFO] retrying request_id=req-123 [INFO] final status=401",
+        ),
+        (
+            "indented_quoted_curl_more_indented_continuation_folds",
+            "  curl -H 'Cookie: theme=dark;\n    sid=my_secret_123' https://api.example.com/v1",
+            ("dark", "my_secret_123"),
+            "curl -H 'Cookie: theme=[REDACTED]; sid=[REDACTED]' https://api.example.com/v1",
+        ),
+        (
+            "empty_header_lf_blank_line_preserves_status",
+            "X-Api-Key:\n\nstatus=401\nnext=ok",
+            (),
+            "X-Api-Key: status=401 next=ok",
+        ),
+        (
+            "empty_header_crlf_blank_line_preserves_status",
+            "X-Api-Key:\r\n\r\nstatus=401\r\nnext=ok",
+            (),
+            "X-Api-Key: status=401 next=ok",
+        ),
+        (
+            "empty_header_cr_blank_line_preserves_status",
+            "X-Api-Key:\r\rstatus=401\rnext=ok",
+            (),
+            "X-Api-Key: status=401 next=ok",
+        ),
+        (
+            "empty_header_ws_blank_line_preserves_status",
+            "X-Api-Key:\n   \nstatus=401\nnext=ok",
+            (),
+            "X-Api-Key: status=401 next=ok",
+        ),
+        (
+            "empty_header_single_newline_redacts_secret",
+            "X-Api-Key:\n  secret123\nstatus=401",
+            ("secret123",),
+            "X-Api-Key: [REDACTED] status=401",
+        ),
+        (
+            "empty_header_followed_by_next_http_header_preserves_next_header",
+            "X-Api-Key:\nContent-Type: application/json\nstatus=401",
+            (),
+            "X-Api-Key: Content-Type: application/json status=401",
+        ),
     )
     for label, raw, forbidden, expected in wrapped_cases:
       with self.subTest(wrapped_hdr=label):

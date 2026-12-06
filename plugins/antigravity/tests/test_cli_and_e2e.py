@@ -1684,6 +1684,70 @@ class CliAndE2ETests(unittest.TestCase):
             ["my-helper", "-q", "[REDACTED]"],
         )
 
+    def test_fallback_resolve_config_handles_malformed_access_token_command_env(
+        self,
+    ) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        raw_bad_cmd = 'token-helper --api-key "unclosed_env_secret_987'
+        orig_import = bqaa_agy._import_sibling
+
+        def _without_config(name: str) -> Any:
+            if name == "config":
+                return None
+            return orig_import(name)
+
+        env = {
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root),
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "BQAA_ACCESS_TOKEN_COMMAND": raw_bad_cmd,
+        }
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                }
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch.object(bqaa_agy, "_import_sibling", side_effect=_without_config):
+            resolved = bqaa_agy._resolve_config(
+                self.workspace,
+                config_path=self.config_path,
+                env=env,
+            )
+            self.assertEqual(resolved.access_token_command, raw_bad_cmd)
+            self.assertEqual(bqaa_agy._command_parts(resolved.access_token_command), [])
+            redacted = bqaa_agy._redacted_command(resolved.access_token_command)
+            self.assertEqual(redacted, ["token-helper", "--api-key", "[REDACTED]"])
+            self.assertNotIn("unclosed_env_secret_987", " ".join(redacted))
+
+            # Exercise doctor --json end-to-end against the malformed env fallback.
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", buf):
+                rc = bqaa_agy.main([
+                    "doctor",
+                    "--json",
+                    "--config",
+                    str(self.config_path),
+                    "--workspace",
+                    str(self.workspace),
+                ])
+            self.assertNotEqual(rc, 0)
+            out_text = buf.getvalue()
+            self.assertNotIn("unclosed_env_secret_987", out_text)
+            payload = json.loads(out_text)
+            cred_checks = [
+                c for c in payload.get("checks", []) if c.get("name") == "credentials_detected"
+            ]
+            self.assertEqual(len(cred_checks), 1)
+            self.assertFalse(cred_checks[0]["ok"])
+            self.assertIn("invalid shell quoting", cred_checks[0]["detail"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

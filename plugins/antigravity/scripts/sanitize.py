@@ -1681,24 +1681,27 @@ def _collect_sensitive_header_spans(
         pos = m.end()
         continue
     ctx.advance_to(text, match_start)
+    saved_quote_stack = list(ctx.quote_stack)
+    closer = saved_quote_stack[-1] if saved_quote_stack else ""
+    outer_closer = (
+        saved_quote_stack[-2]
+        if len(saved_quote_stack) >= 2 and closer.endswith('\\"')
+        else ""
+    )
     hdr_line_start = ctx.line_start
     hdr_indent = 0
     while hdr_line_start + hdr_indent < match_start and _is_horiz_ws(
         text[hdr_line_start + hdr_indent]
     ):
       hdr_indent += 1
-    base_indent = hdr_indent if hdr_line_start + hdr_indent == match_start else 0
+    base_indent = hdr_indent
     start = m.end()
     colon_idx = text.find(":", m.start() + len(m.group(1)), start)
     after_colon = colon_idx + 1 if colon_idx != -1 else start
     if allow_wrapped_value and after_colon > ctx.trimmed_line_stop:
       ctx.advance_to(text, after_colon)
-    closer = ctx.quote_stack[-1] if ctx.quote_stack else ""
-    outer_closer = (
-        ctx.quote_stack[-2]
-        if len(ctx.quote_stack) >= 2 and closer.endswith('\\"')
-        else ""
-    )
+      if saved_quote_stack and not ctx.quote_stack:
+        ctx.quote_stack[:] = saved_quote_stack
     hdr_stop = max(start, ctx.trimmed_line_stop)
     clamped_by_nul = False
     next_nul = len(text)
@@ -1713,30 +1716,31 @@ def _collect_sensitive_header_spans(
       if allow_wrapped_value and not clamped_by_nul:
         # In redact_diagnostic, a header whose value wrapped onto the next line
         # (e.g. "X-Api-Key:\n<secret>" or "Cookie:\nsid=<secret>") has an empty
-        # first line; consume ONLY the next non-empty line so following status
-        # lines stay intact.
+        # first line; cross strictly ONE line break (\r\n, \n, or \r) so a
+        # blank line or subsequent HTTP header terminates an empty header.
         wrap_limit = next_nul
-        wrap_start = start
-        crossed_nl = False
-        while wrap_start < wrap_limit:
-          ch = text[wrap_start]
-          if ch in "\r\n":
-            crossed_nl = True
-            wrap_start += 1
-          elif _is_horiz_ws(ch):
-            wrap_start += 1
+        brk = start
+        while brk < wrap_limit and _is_horiz_ws(text[brk]):
+          brk += 1
+        if brk < wrap_limit and text[brk] in "\r\n":
+          if text[brk] == "\r" and brk + 1 < wrap_limit and text[brk + 1] == "\n":
+            wrap_line_start = brk + 2
           else:
-            break
-        if crossed_nl and wrap_start < wrap_limit:
-          ctx.advance_to(text, wrap_start)
-          start = wrap_start
-          closer = ctx.quote_stack[-1] if ctx.quote_stack else ""
-          outer_closer = (
-              ctx.quote_stack[-2]
-              if len(ctx.quote_stack) >= 2 and closer.endswith('\\"')
-              else ""
-          )
-          hdr_stop = min(max(start, ctx.trimmed_line_stop), wrap_limit)
+            wrap_line_start = brk + 1
+          wrap_start = wrap_line_start
+          while wrap_start < wrap_limit and _is_horiz_ws(text[wrap_start]):
+            wrap_start += 1
+          if (
+              wrap_start < wrap_limit
+              and text[wrap_start] not in "\r\n"
+              and _HTTP_HEADER_LINE_RE.match(text, wrap_start, wrap_limit) is None
+              and header_re.match(text, wrap_start, wrap_limit) is None
+          ):
+            ctx.advance_to(text, wrap_start)
+            if saved_quote_stack and not ctx.quote_stack:
+              ctx.quote_stack[:] = saved_quote_stack
+            start = wrap_start
+            hdr_stop = min(max(start, ctx.trimmed_line_stop), wrap_limit)
       if hdr_stop <= start:
         pos = max(hdr_stop, after_colon)
         ctx.advance_past_value(pos)
@@ -1798,12 +1802,8 @@ def _collect_sensitive_header_spans(
         ):
           break
         ctx.advance_to(text, content_start)
-        next_closer = ctx.quote_stack[-1] if ctx.quote_stack else ""
-        next_outer_closer = (
-            ctx.quote_stack[-2]
-            if len(ctx.quote_stack) >= 2 and next_closer.endswith('\\"')
-            else ""
-        )
+        if saved_quote_stack and not ctx.quote_stack:
+          ctx.quote_stack[:] = saved_quote_stack
         next_hdr_stop = min(max(content_start, ctx.trimmed_line_stop), next_nul)
         if next_hdr_stop <= content_start:
           break
@@ -1811,8 +1811,8 @@ def _collect_sensitive_header_spans(
             text,
             content_start,
             next_hdr_stop,
-            next_closer,
-            next_outer_closer,
+            closer,
+            outer_closer,
             ctx.char_cache,
             ctx.http_block_eol,
         )
@@ -1821,7 +1821,12 @@ def _collect_sensitive_header_spans(
         cur_hdr_stop = next_hdr_stop
     pos = end
     ctx.advance_past_value(end)
-    core_end = start + len(_rstrip_horiz_ws(text[start:end]))
+    core_end = end
+    while core_end > start and (
+        _is_horiz_ws(text[core_end - 1])
+        or (allow_wrapped_value and text[core_end - 1] in "\r\n")
+    ):
+      core_end -= 1
     same_quote_open = bool(
         closer and start < core_end and text.startswith(closer, start, core_end)
     )
