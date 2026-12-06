@@ -6143,9 +6143,16 @@ export class Writer {
                         typeof foundRecord.retiredAt === 'number' && Number.isFinite(foundRecord.retiredAt)
                           ? foundRecord.retiredAt
                           : undefined
-                      const allParentRecs = [...pSlotJournals, ...pDoneRecords].filter((r): r is Partial<Journal> => r !== undefined)
+                      const childDigest = fnv1a(rawChild)
+                      const hasTornParentSlot =
+                        pv1.tornSizes.length > 0 ||
+                        pv2.tornSizes.length > 0 ||
+                        pSlotJournals.some(s => s !== undefined && (typeof s !== 'object' || s === null || Array.isArray(s)))
+                      const allParentRecs = [...pSlotJournals, ...pDoneRecords].filter(
+                        (r): r is Partial<Journal> => r !== undefined && typeof r === 'object' && r !== null && !Array.isArray(r),
+                      )
                       const isValidDiffGenAdoption = (j: Partial<Journal>): boolean => {
-                        if (pDoneTorn || !hasDiffGenAdoption(j)) return false
+                        if (pDoneTorn || hasTornParentSlot || !hasDiffGenAdoption(j)) return false
                         const jSeq = seqOf(j)
                         const jRetiredAt = typeof j.retiredAt === 'number' && Number.isFinite(j.retiredAt) ? j.retiredAt : undefined
                         if (
@@ -6172,19 +6179,14 @@ export class Writer {
                         }
                         const ref = normalizeStagedRefs(j.deliverableRefs).find(r => r.name === name)
                         if (ref === undefined) return false
-                        const hasAnyObserved =
-                          ref.observedRetiredSeq !== undefined ||
-                          ref.observedRetiredAt !== undefined ||
-                          ref.observedRetiredFates !== undefined ||
-                          ref.observedMarkBy !== undefined
-                        if (hasAnyObserved) {
-                          if (ref.observedRetiredSeq === undefined || ref.observedRetiredFates === undefined) return false
-                          if (seqOf(foundRecord) !== ref.observedRetiredSeq) return false
-                          if (ref.observedRetiredAt !== foundRetiredAt) return false
-                          if (foundFates !== ref.observedRetiredFates) return false
-                          if (ref.observedMarkBy !== undefined && foundMarkBy !== ref.observedMarkBy) return false
-                          if (ref.observedMarkBy === undefined && foundMarkBy !== undefined) return false
+                        if (ref.size < 0 || ref.size !== source.size || ref.fnv1a === '' || ref.fnv1a !== childDigest) {
+                          return false
                         }
+                        if (ref.observedRetiredSeq === undefined || ref.observedRetiredFates === undefined) return false
+                        if (seqOf(foundRecord) !== ref.observedRetiredSeq) return false
+                        if (ref.observedRetiredAt !== foundRetiredAt) return false
+                        if (foundFates !== ref.observedRetiredFates) return false
+                        if (ref.observedMarkBy !== foundMarkBy) return false
                         return true
                       }
                       hasDifferentChildGen = allParentRecs.some(isValidDiffGenAdoption)
@@ -6193,7 +6195,7 @@ export class Writer {
                           dir,
                           name,
                           source.size,
-                          fnv1a(rawChild),
+                          childDigest,
                           parsedChild,
                           found.journal,
                           c,

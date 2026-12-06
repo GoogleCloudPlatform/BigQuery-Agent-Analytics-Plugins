@@ -10399,8 +10399,8 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
     const pN = `retry-20200101T000000001Z-${tag}-p.jsonl`
     const cN = `spill-20200101T000000002Z-${tag}-c.jsonl`
     const pT = packFiles([dlLine('retry', null, 'SAME_SCAN_P')])[0]!
-    const cGen1 = packFiles([dlLine('spill', null, 'SAME_SCAN_OLD')], pN)[0]!
     const cT = packFiles([dlLine('spill', null, 'SAME_SCAN_C')], pN)[0]!
+    const tNow = h.io.now()
     h.files.set(`${PART_DIR}/${pN}`, pT)
     h.files.set(`${PART_DIR}/${cN}`, cT)
     h.store.set(`replayed:v2:${TABLE}/${pN}`, {
@@ -10416,7 +10416,18 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
       adopted: [cN],
       unverifiedAdopted: [cN],
       diffGenAdopted: [cN],
-      deliverableRefs: [{ name: cN, size: utf8Length(cGen1), fnv1a: fnv1a(cGen1), replaces: cN }],
+      deliverableRefs: [
+        {
+          name: cN,
+          size: utf8Length(cT),
+          fnv1a: fnv1a(cT),
+          replaces: cN,
+          observedRetiredSeq: 2,
+          observedRetiredAt: tNow,
+          observedRetiredFates: 'L',
+          observedMarkBy: 'legc',
+        },
+      ],
     })
     h.files.set(
       `${PART_DIR}/outcome-done-legc-${cN}`,
@@ -10433,7 +10444,7 @@ test('interop: unverifiedAdopted recovery (held retry, v2 crash, auto mutex, sam
           files: [],
           written: [],
           retired: true,
-          retiredAt: h.io.now(),
+          retiredAt: tNow,
         })}\n`,
       ),
     )
@@ -15126,13 +15137,20 @@ test('interop: saved positive diffGenAdopted decision is invalidated by a later 
     expect(h.files.get(`${PART_DIR}/${c}`)).toBe(cT)
   }
 
-  // 3. Torn parent done mark, low-seq/clockless legacy parent completion, partial observed* tuple,
-  // mismatched child fates, and unbound deliverableRefs all invalidate saved diffGenAdopted.
+  // 3. Torn parent done mark, torn parent v1/v2 slot files, low-seq/clockless legacy parent completion,
+  // partial/present-but-unbound observed* tuple, mismatched live child size/fnv1a, mismatched child fates,
+  // and unbound deliverableRefs all invalidate saved diffGenAdopted.
   for (const mode of [
     'torn-p-done',
+    'torn-v1-slot',
+    'torn-v2-slot',
     'low-seq-same-tick-p',
     'clockless-p',
     'partial-observed',
+    'present-unbound-ref',
+    'empty-child-digest',
+    'mismatched-child-digest',
+    'mismatched-child-size',
     'mismatched-child-fates',
     'unbound-ref',
   ] as const) {
@@ -15142,6 +15160,7 @@ test('interop: saved positive diffGenAdopted decision is invalidated by a later 
     const c = `retry-20200101T000000002Z-${tag}-c.jsonl`
     const pT = packFiles([dlLine('spill', null, `DGT_P_${tag}`)])[0]!
     const cT = packFiles([dlLine('retry', null, `DGT_C_${tag}`)], p)[0]!
+    const cOther = packFiles([dlLine('retry', null, `DGT_O_${tag}`)], p)[0]!
     const pSize = utf8Length(pT)
     const cSize = utf8Length(cT)
     const tSame = h.io.now() - 30_000
@@ -15152,20 +15171,22 @@ test('interop: saved positive diffGenAdopted decision is invalidated by a later 
     const baseRef =
       mode === 'unbound-ref'
         ? undefined
-        : mode === 'partial-observed'
-          ? [{ name: c, size: cSize, fnv1a: fnv1a(cT), replaces: c, observedRetiredSeq: 2, observedRetiredAt: tSame, observedMarkBy: '013c' }]
-          : [
-              {
-                name: c,
-                size: cSize,
-                fnv1a: fnv1a(cT),
-                replaces: c,
-                observedRetiredSeq: 2,
-                observedRetiredAt: tSame,
-                observedRetiredFates: mode === 'mismatched-child-fates' ? 'W' : 'L',
-                observedMarkBy: '013c',
-              },
-            ]
+        : mode === 'present-unbound-ref'
+          ? [{ name: c, size: cSize, fnv1a: fnv1a(cT), replaces: c }]
+          : mode === 'partial-observed'
+            ? [{ name: c, size: cSize, fnv1a: fnv1a(cT), replaces: c, observedRetiredSeq: 2, observedRetiredAt: tSame, observedMarkBy: '013c' }]
+            : [
+                {
+                  name: c,
+                  size: mode === 'mismatched-child-size' ? cSize + 5 : cSize,
+                  fnv1a: mode === 'empty-child-digest' ? '' : mode === 'mismatched-child-digest' ? fnv1a(cOther) : fnv1a(cT),
+                  replaces: c,
+                  observedRetiredSeq: 2,
+                  observedRetiredAt: tSame,
+                  observedRetiredFates: mode === 'mismatched-child-fates' ? 'W' : 'L',
+                  observedMarkBy: '013c',
+                },
+              ]
     const parentRec = {
       size: pSize,
       sourceFnv1a: fnv1a(pT),
@@ -15177,16 +15198,42 @@ test('interop: saved positive diffGenAdopted decision is invalidated by a later 
       files: [c],
       written: [true],
       adopted: [c],
-      unverifiedAdopted: [c],
+      ...(mode === 'mismatched-child-digest' ? {} : { unverifiedAdopted: [c] }),
       diffGenAdopted: [c],
       ...(baseRef !== undefined ? { deliverableRefs: baseRef } : {}),
       retired: true,
       retiredAt: tSame,
     }
     h.store.set(`replayed:v2:${TABLE}/${p}`, parentRec)
+    if (mode === 'mismatched-child-digest') {
+      h.files.set(
+        `${PART_DIR}/outcome-done-014a-${p}`,
+        sealFile(
+          `${JSON.stringify({
+            size: pSize,
+            sourceFnv1a: fnv1a(pT),
+            fates: 'W',
+            reasons: [],
+            refusals: [],
+            waits: false,
+            seq: 2,
+            files: [c],
+            written: [true],
+            adopted: [c],
+            unverifiedAdopted: [c],
+            retired: true,
+            retiredAt: tSame - 10_000,
+          })}\n`,
+        ),
+      )
+    }
 
     if (mode === 'torn-p-done') {
       h.files.set(`${PART_DIR}/outcome-done-torn-${p}`, '{"fates":"L"')
+    } else if (mode === 'torn-v1-slot') {
+      h.files.set(`${PART_DIR}/outcome-${p}`, '{"fates":"L"')
+    } else if (mode === 'torn-v2-slot') {
+      h.files.set(`${PART_DIR}/outcome2-${p}`, '{"fates":"W"')
     } else if (mode === 'low-seq-same-tick-p' || mode === 'clockless-p') {
       h.files.set(
         `${PART_DIR}/outcome-done-013p-${p}`,
