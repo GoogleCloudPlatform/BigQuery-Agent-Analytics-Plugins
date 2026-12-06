@@ -2734,7 +2734,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._assert_runtime_pins_disabled(nested_ut)
 
-        # Benign update-type config that does not weaken soak or set enabled:True passes.
+        # Benign update-type config that does not weaken soak or set enabled (True or False) passes.
         ok_ut = copy.deepcopy(data)
         ok_ut["major"] = {"automerge": False}
         self._assert_github_actions_soak_and_order(ok_ut)
@@ -3104,7 +3104,11 @@ class TestWorkflowRunners(unittest.TestCase):
                         quote = ch
                         quote_buf.clear()
                         quote_start_line = lineno
-                        quote_result_idx = len(results)
+                        quote_result_idx = (
+                            active_splice_idx
+                            if active_splice_idx is not None
+                            else len(results)
+                        )
                         quote_node_indent = node_indent
                         idx += 1
                         continue
@@ -3225,22 +3229,40 @@ class TestWorkflowRunners(unittest.TestCase):
                     continue
                 stripped = code_part.lstrip(" ")
                 indent = len(code_part) - len(stripped)
-                if uses_indent is not None:
-                    if not stripped:
-                        continue
-                    if indent > uses_indent:
-                        repo = cls._extract_action_repo_from_value(stripped)
-                        if repo:
-                            actions.add(repo)
-                        uses_indent = None
-                        continue
-                    uses_indent = None
+                if not stripped:
+                    continue
                 prev_stack = flow_stack
                 flow_stack = cls._update_yaml_flow_stack(code_part, prev_stack)
+                tail_scan_part = code_part
+                tail_scan_stack = prev_stack
+                if uses_indent is not None:
+                    if indent > uses_indent or prev_stack:
+                        if prev_stack:
+                            val_start = indent
+                            val_part = cls._slice_yaml_flow_value_tail(
+                                code_part, val_start
+                            )
+                            repo = cls._extract_action_repo_from_value(val_part)
+                            if repo:
+                                actions.add(repo)
+                            uses_indent = None
+                            val_end = val_start + len(val_part)
+                            tail_scan_part = code_part[val_end:]
+                            tail_scan_stack = cls._update_yaml_flow_stack(
+                                code_part[:val_end], prev_stack
+                            )
+                        else:
+                            repo = cls._extract_action_repo_from_value(stripped)
+                            if repo:
+                                actions.add(repo)
+                            uses_indent = None
+                            continue
+                    else:
+                        uses_indent = None
                 for _key, raw_tail in cls._extract_yaml_mapping_tails(
-                    code_part,
+                    tail_scan_part,
                     frozenset({"uses"}),
-                    flow_stack=prev_stack,
+                    flow_stack=tail_scan_stack,
                 ):
                     tail = raw_tail.strip()
                     if not tail or cls._parse_block_scalar_header(tail)[0]:
@@ -4015,6 +4037,14 @@ class TestWorkflowRunners(unittest.TestCase):
                 "          actions/labeler@v5\n"
                 "      - uses: >-\n"
                 "          actions/github-script@v7\n"
+                '      - "us\\\n'
+                '          es": "actions/\\\n'
+                '          configure-pages@v5"\n'
+                "      - { uses:\n"
+                "            actions/attest-build-provenance@v1 }\n"
+                "      - uses: actions/create-release@v1\n"
+                "      - steps: [{ uses:\n"
+                "            actions/stale@v9 }, { uses: actions/first-interaction@v1 }]\n"
                 "      - uses: ./local/action\n",
                 encoding="utf-8",
             )
@@ -4029,6 +4059,11 @@ class TestWorkflowRunners(unittest.TestCase):
                     "actions/setup-node",
                     "actions/labeler",
                     "actions/github-script",
+                    "actions/configure-pages",
+                    "actions/attest-build-provenance",
+                    "actions/create-release",
+                    "actions/stale",
+                    "actions/first-interaction",
                 },
             )
 
@@ -4043,6 +4078,9 @@ class TestWorkflowRunners(unittest.TestCase):
             "    runs-on: 'it''s # ubuntu-22.04'\n",
             '    runs-on: "ubuntu-\\\n      22.04"\n',
             '    "runs-\\\n      on": ubuntu-22.04\n',
+            '    "runs-\\\n      on": "ubuntu-\\\n      22.04"\n',
+            '    { "a\n      b": "c\n      d", "runs-\\\n      on": "ubuntu-\\\n      22.04" }\n',
+            '    "runs-\\\n      on": "ubuntu-\\\n      22.04',
             "    env:\n      NOTE: 'line 1\n        [literal text'\n    runs-on: ubuntu-22.04\n",
             "    runs-on: >-\n      ubuntu-22.04\n",
             "    runs-on: |-\n      ubuntu-${{ matrix.ver }}\n",
