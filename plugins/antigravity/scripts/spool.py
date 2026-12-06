@@ -447,12 +447,20 @@ def write_envelope_atomic(
     return _write_bytes_atomic(target_dir, fname, payload)
 
 
-def enqueue_rows(cfg: Any, rows: Sequence[Mapping[str, Any]]) -> list[Path]:
+def enqueue_rows(
+    cfg: Any,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    batch_id: str | None = None,
+) -> list[Path]:
     """Write redacted rows into owner-only 0700 spool envelopes.
 
     When ``cfg.dry_run`` is True, envelopes are written under
     ``<spool_root>/dry-run/<dest_key>/`` so callers can inspect the exact
     17-column rows offline without triggering any network drain.
+    When ``batch_id`` is provided, deterministic batch filenames are derived so
+    retrying an interrupted outbox publish overwrites in place without
+    duplicating pending spool envelopes.
     """
     if not rows:
         return []
@@ -483,7 +491,7 @@ def enqueue_rows(cfg: Any, rows: Sequence[Mapping[str, Any]]) -> list[Path]:
         # Phase 1: Stage and fsync all batch temp files before publishing any,
         # so an ENOSPC or I/O error on batch 2+ leaves zero partial batches in
         # the pending spool for a subsequent retry to duplicate.
-        for batch in batches:
+        for batch_idx, batch in enumerate(batches):
             envelope: dict[str, Any] = {
                 "version": SPOOL_VERSION,
                 "destination": destination_meta,
@@ -494,7 +502,16 @@ def enqueue_rows(cfg: Any, rows: Sequence[Mapping[str, Any]]) -> list[Path]:
             }
             if dry_run:
                 envelope["dry_run"] = True
-            fname = _new_envelope_filename()
+            if batch_id:
+                clean_bid = "".join(
+                    ch for ch in str(batch_id) if ch.isalnum() or ch in ("-", "_")
+                )[:48]
+                batch_digest = hashlib.sha256(
+                    f"{batch_id}:{batch_idx}:{len(batches)}".encode("utf-8")
+                ).hexdigest()[:16]
+                fname = f"{clean_bid or 'outbox'}-b{batch_idx:03d}-{batch_digest}.json"
+            else:
+                fname = _new_envelope_filename()
             payload = json.dumps(
                 envelope, separators=(",", ":"), ensure_ascii=False
             ).encode("utf-8")
@@ -849,23 +866,36 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
             "replayed_files": 0,
             "replayed_rows": 0,
             "skipped_files": 0,
+            "failed_files": 0,
         }
 
     replayed_files = 0
     replayed_rows = 0
     skipped_files = 0
+    failed_files = 0
 
     def _replay_one(dl_path: Path, *, dl_fd: int | None) -> None:
-        nonlocal replayed_files, replayed_rows, skipped_files
+        nonlocal replayed_files, replayed_rows, skipped_files, failed_files
         if dl_fd is None and os.path.islink(dl_path):
-            skipped_files += 1
+            failed_files += 1
             return
         try:
             raw = _open_regular_nofollow_read(dl_path, dir_fd=dl_fd)
+        except SpoolSecurityError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                return
+            failed_files += 1
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            failed_files += 1
+            return
+        try:
             env = json.loads(raw.decode("utf-8"))
             if not isinstance(env, dict):
                 raise ValueError(f"Envelope {dl_path.name} is not a JSON object")
-        except Exception:
+        except (ValueError, UnicodeDecodeError):
             skipped_files += 1
             return
         rows = env.get("rows")
@@ -935,6 +965,7 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
                 "replayed_files": 0,
                 "replayed_rows": 0,
                 "skipped_files": 0,
+                "failed_files": 0,
             }
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.ENOTDIR):
@@ -968,6 +999,7 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
         "replayed_files": replayed_files,
         "replayed_rows": replayed_rows,
         "skipped_files": skipped_files,
+        "failed_files": failed_files,
     }
 
 

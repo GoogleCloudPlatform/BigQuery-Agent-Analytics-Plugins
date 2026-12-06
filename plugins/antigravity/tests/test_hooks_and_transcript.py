@@ -12450,6 +12450,433 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertFalse(rolled_back)
     self.assertEqual(st_file.read_bytes(), newer_bytes)
 
+  def test_overlapping_pretool_with_failing_posttool_spool_recovers_via_outbox(
+      self,
+  ) -> None:
+    import errno  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    for lockless in (False, True):
+      label = "lockless" if lockless else "posix"
+      env = self._hook_env(f"overlap_fail_outbox_{label}")
+      conv_id = f"conv-overlap-fail-outbox-{label}"
+      tf = self.root / f"overlap_fail_outbox_{label}.jsonl"
+      tf.write_text("", encoding="utf-8")
+      cfg = config.resolve_config(
+          workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+      )
+      dest = spool.destination_dir(cfg)
+      state_dir = Path(env["BQAA_STATE_DIR"])
+
+      fcntl_patch = (
+          mock.patch.object(state_mod, "fcntl", None)
+          if lockless
+          else mock.patch.object(state_mod, "fcntl", state_mod.fcntl)
+      )
+      with fcntl_patch:
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "invocationNum": 0,
+                "lastUserInput": "Run overlapping tools",
+            },
+            env=env,
+        )
+        hook_entrypoint.handle_hook(
+            "PreToolUse",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "toolCall": {"id": "tc-1", "name": "tool_1", "args": {}},
+            },
+            env=env,
+        )
+
+        # Flush a new transcript step so PostToolUse advances transcript_offset
+        # and emitted_steps in conv-*.json alongside TOOL_COMPLETED.
+        tf.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-01T08:00:01Z",
+                "model": "gemini-2.5-pro",
+                "content": "Running tool 1 and tool 2",
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        real_enqueue = spool.enqueue_rows
+        post_in_enqueue = threading.Event()
+        release_post_failure = threading.Event()
+        post_result: list[list[dict[str, object]]] = []
+        post_errors: list[BaseException] = []
+
+        def _intercept_enqueue(
+            c: object,
+            rows: list[dict[str, object]],
+            *,
+            batch_id: str | None = None,
+        ) -> list[Path]:
+          has_tool_completed = any(
+              r.get("event_type") == "TOOL_COMPLETED" for r in rows
+          )
+          if has_tool_completed:
+            post_in_enqueue.set()
+            release_post_failure.wait(timeout=5.0)
+            raise OSError(errno.ENOSPC, "No space left on device")
+          return real_enqueue(c, rows, batch_id=batch_id)
+
+        def _run_failing_post() -> None:
+          try:
+            _, r = hook_entrypoint.handle_hook(
+                "PostToolUse",
+                {
+                    "conversationId": conv_id,
+                    "workspacePaths": [str(self.ws)],
+                    "transcriptPath": str(tf),
+                    "toolCall": {"id": "tc-1", "name": "tool_1", "args": {}},
+                    "result": "tool-1-result",
+                },
+                env=env,
+            )
+            post_result.append(r)
+          except BaseException as exc:  # noqa: BLE001
+            post_errors.append(exc)
+
+        with mock.patch.object(
+            spool, "enqueue_rows", side_effect=_intercept_enqueue
+        ):
+          t_post = threading.Thread(target=_run_failing_post)
+          t_post.start()
+          self.assertTrue(post_in_enqueue.wait(timeout=3.0))
+
+          # Parallel PreToolUse advances conv-*.json while PostToolUse is stuck
+          # in spool enqueue, then PostToolUse fails with ENOSPC.
+          resp, pre2_rows = hook_entrypoint.handle_hook(
+              "PreToolUse",
+              {
+                  "conversationId": conv_id,
+                  "workspacePaths": [str(self.ws)],
+                  "transcriptPath": str(tf),
+                  "toolCall": {"id": "tc-2", "name": "tool_2", "args": {}},
+              },
+              env=env,
+          )
+          self.assertEqual(resp, {"decision": "allow"})
+          self.assertEqual(len(pre2_rows), 1)
+
+          release_post_failure.set()
+          t_post.join(timeout=5.0)
+
+        self.assertEqual(post_errors, [])
+        self.assertEqual(post_result, [[]])
+
+        # CAS rollback did NOT clobber tc-2, and PostToolUse promoted a durable
+        # outbox batch in state_dir.
+        st_file = next(state_dir.glob("conv-*.json"))
+        cur_st = json.loads(st_file.read_text(encoding="utf-8"))
+        self.assertIn("tc-2", cur_st.get("open_tool_spans", {}))
+        self.assertNotIn("tc-1", cur_st.get("open_tool_spans", {}))
+        promoted = [
+            p
+            for p in state_dir.iterdir()
+            if p.name.startswith("outbox-")
+            and p.name.endswith(".json")
+            and not p.name.endswith(".inflight.json")
+        ]
+        self.assertEqual(len(promoted), 1)
+
+        # Once spool recovers, the next hook drains the promoted outbox cleanly
+        # with zero lost events and zero duplicate event_ids.
+        _, stop_rows = hook_entrypoint.handle_hook(
+            "Stop",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "executionNum": 1,
+                "terminationReason": "COMPLETED",
+                "fullyIdle": True,
+            },
+            env=env,
+        )
+        self.assertTrue(stop_rows)
+
+        remaining_outbox = [
+            p for p in state_dir.iterdir() if p.name.startswith("outbox-")
+        ]
+        self.assertEqual(remaining_outbox, [])
+
+        all_spooled_rows: list[dict[str, object]] = []
+        for p in spool.list_pending_files(dest):
+          all_spooled_rows.extend(spool.read_envelope(p).get("rows", []))
+
+        event_ids = [str(r.get("event_id") or "") for r in all_spooled_rows]
+        self.assertEqual(len(event_ids), len(set(event_ids)))
+        event_types = [str(r.get("event_type") or "") for r in all_spooled_rows]
+        self.assertIn("TOOL_COMPLETED", event_types)
+        self.assertIn("LLM_RESPONSE", event_types)
+        self.assertIn("INVOCATION_COMPLETED", event_types)
+        started_tools = [
+            json.loads(str(r["attributes"])).get("tool_name")
+            for r in all_spooled_rows
+            if r.get("event_type") == "TOOL_STARTING"
+        ]
+        self.assertEqual(sorted(started_tools), ["tool_1", "tool_2"])
+
+  def test_outbox_recovery_via_cli_flush_backfill_and_metadata_only_scrub(
+      self,
+  ) -> None:
+    import argparse  # noqa: PLC0415
+    import bqaa_agy  # noqa: PLC0415
+    import contextlib  # noqa: PLC0415
+    import errno  # noqa: PLC0415
+    import io  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    def _create_promoted_outbox(
+        tag: str, secret_result: str
+    ) -> tuple[dict[str, str], object, Path, Path]:
+      env = self._hook_env(tag)
+      conv_id = f"conv-{tag}"
+      tf = self.root / f"{tag}.jsonl"
+      tf.write_text("", encoding="utf-8")
+      cfg = config.resolve_config(
+          workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+      )
+      dest = spool.destination_dir(cfg)
+      state_dir = Path(env["BQAA_STATE_DIR"])
+
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "toolCall": {"id": "tc-1", "name": "tool_1", "args": {}},
+          },
+          env=env,
+      )
+      real_enqueue = spool.enqueue_rows
+      post_in_enqueue = threading.Event()
+      release_fail = threading.Event()
+
+      def _fail_post(
+          c: object,
+          rows: list[dict[str, object]],
+          *,
+          batch_id: str | None = None,
+      ) -> list[Path]:
+        if any(r.get("event_type") == "TOOL_COMPLETED" for r in rows):
+          post_in_enqueue.set()
+          release_fail.wait(timeout=5.0)
+          raise OSError(errno.ENOSPC, "No space left on device")
+        return real_enqueue(c, rows, batch_id=batch_id)
+
+      with mock.patch.object(spool, "enqueue_rows", side_effect=_fail_post):
+        t = threading.Thread(
+            target=hook_entrypoint.handle_hook,
+            args=(
+                "PostToolUse",
+                {
+                    "conversationId": conv_id,
+                    "workspacePaths": [str(self.ws)],
+                    "transcriptPath": str(tf),
+                    "toolCall": {"id": "tc-1", "name": "tool_1", "args": {}},
+                    "result": secret_result,
+                },
+            ),
+            kwargs={"env": env},
+        )
+        t.start()
+        self.assertTrue(post_in_enqueue.wait(timeout=3.0))
+        hook_entrypoint.handle_hook(
+            "PreToolUse",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "toolCall": {"id": "tc-2", "name": "tool_2", "args": {}},
+            },
+            env=env,
+        )
+        release_fail.set()
+        t.join(timeout=5.0)
+      return env, cfg, dest, state_dir
+
+    # (a) bqaa_agy._cmd_flush recovers promoted outbox batches into spool
+    # before draining the destination.
+    _, cfg_flush, dest_flush, state_flush = _create_promoted_outbox(
+        "outbox_cli_flush", "flush-recovered-payload"
+    )
+    seen_event_types: list[str] = []
+
+    def _fake_drain(dest_dir: Path, *_args: object, **_kwargs: object) -> dict[str, object]:
+      for p in spool.list_pending_files(dest_dir):
+        for r in spool.read_envelope(p).get("rows", []):
+          seen_event_types.append(str(r.get("event_type") or ""))
+      return {
+          "outcome": "drained",
+          "rows_sent": len(seen_event_types),
+          "rows_dead_lettered": 0,
+          "files_retried": 0,
+          "pending_remaining": 0,
+      }
+
+    flush_args = argparse.Namespace(
+        workspace=str(self.ws),
+        config=None,
+        all=False,
+        timeout=10.0,
+        json=True,
+    )
+    out_flush = io.StringIO()
+    with mock.patch.object(
+        bqaa_agy, "_get_resolved_config", return_value=cfg_flush
+    ):
+      with mock.patch.object(
+          bqaa_agy._drainer, "drain_destination", side_effect=_fake_drain
+      ):
+        with contextlib.redirect_stdout(out_flush):
+          rc_flush = bqaa_agy._cmd_flush(flush_args)
+    self.assertEqual(rc_flush, 0)
+    flush_payload = json.loads(out_flush.getvalue())
+    self.assertTrue(flush_payload["ok"])
+    self.assertEqual(flush_payload["outbox"]["recovered_files"], 1)
+    self.assertIn("TOOL_COMPLETED", seen_event_types)
+    self.assertEqual(
+        [p for p in state_flush.iterdir() if p.name.startswith("outbox-")], []
+    )
+
+    # (b) bqaa_agy._cmd_backfill recovers promoted outbox batches and scrubs
+    # full-mode rows if active privacy_mode switched to metadata_only.
+    env_bf, _, dest_bf, state_bf = _create_promoted_outbox(
+        "outbox_cli_backfill", "TOP_SECRET_TOOL_RESULT_98765"
+    )
+    env_bf_meta = dict(env_bf)
+    env_bf_meta["BQAA_PRIVACY_MODE"] = "metadata_only"
+    cfg_bf_meta = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_bf_meta
+    )
+    bf_args = argparse.Namespace(
+        workspace=str(self.ws),
+        config=None,
+        no_flush=True,
+        timeout=10.0,
+        json=True,
+    )
+    out_bf = io.StringIO()
+    with mock.patch.object(
+        bqaa_agy, "_get_resolved_config", return_value=cfg_bf_meta
+    ):
+      with contextlib.redirect_stdout(out_bf):
+        rc_bf = bqaa_agy._cmd_backfill(bf_args)
+    self.assertEqual(rc_bf, 0)
+    bf_payload = json.loads(out_bf.getvalue())
+    self.assertTrue(bf_payload["ok"])
+    self.assertEqual(bf_payload["outbox"]["recovered_files"], 1)
+    self.assertEqual(
+        [p for p in state_bf.iterdir() if p.name.startswith("outbox-")], []
+    )
+    recovered_rows = [
+        r
+        for p in spool.list_pending_files(dest_bf)
+        for r in spool.read_envelope(p).get("rows", [])
+        if r.get("event_type") == "TOOL_COMPLETED"
+    ]
+    self.assertEqual(len(recovered_rows), 1)
+    row_json = json.dumps(recovered_rows[0])
+    self.assertNotIn("TOP_SECRET_TOOL_RESULT_98765", row_json)
+    self.assertEqual(
+        json.loads(str(recovered_rows[0]["attributes"])).get("privacy_mode"),
+        "metadata_only",
+    )
+
+  def test_metadata_only_rollback_on_unwritable_spool_never_restores_full_reply_text(
+      self,
+  ) -> None:
+    import errno  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+
+    env_full = self._hook_env("meta_rollback_privacy")
+    conv_id = "conv-meta-rollback-privacy"
+    tf = self.root / "meta_rollback_privacy.jsonl"
+    secret_reply = "CONFIDENTIAL_FULL_MODE_REPLY_XYZ_12345"
+    tf.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-01T08:00:01Z",
+            "model": "gemini-2.5-pro",
+            "content": secret_reply,
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    # First run in full mode stores redacted reply text in conv-*.json.
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+        },
+        env=env_full,
+    )
+    state_dir = Path(env_full["BQAA_STATE_DIR"])
+    st_file = next(state_dir.glob("conv-*.json"))
+    before_raw = st_file.read_text(encoding="utf-8")
+    self.assertIn(secret_reply, before_raw)
+
+    # Switch to metadata_only while spool is unwritable (EACCES/ENOSPC).
+    env_meta = dict(env_full)
+    env_meta["BQAA_PRIVACY_MODE"] = "metadata_only"
+    with mock.patch.object(
+        spool,
+        "enqueue_rows",
+        side_effect=PermissionError(errno.EACCES, "spool unwritable"),
+    ):
+      _, failed_rows = hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "toolCall": {"id": "tc-meta-rb", "name": "read_file", "args": {}},
+          },
+          env=env_meta,
+      )
+    self.assertEqual(failed_rows, [])
+
+    # Rollback must revert tc-meta-rb WITHOUT restoring the full-mode reply
+    # text, while preserving last_assistant_text_bytes and leaving zero outbox
+    # files behind.
+    after_raw = st_file.read_text(encoding="utf-8")
+    self.assertNotIn(secret_reply, after_raw)
+    after_st = json.loads(after_raw)
+    self.assertNotIn("tc-meta-rb", after_st.get("open_tool_spans", {}))
+    self.assertEqual(after_st.get("last_assistant_text"), "")
+    self.assertFalse(after_st.get("last_assistant_text_truncated"))
+    self.assertEqual(
+        after_st.get("last_assistant_text_bytes"),
+        len(secret_reply.encode("utf-8")),
+    )
+    self.assertEqual(
+        [p for p in state_dir.iterdir() if p.name.startswith("outbox-")], []
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

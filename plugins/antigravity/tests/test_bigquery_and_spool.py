@@ -2223,17 +2223,17 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                     raise PermissionError(errno.EACCES, "Permission denied", str(p))
                 return real_path_unlink(p, *args, **kwargs)
 
+            effective_scandir_fd = use_fd and spool._SCANDIR_SUPPORTS_FD
             expect_dir_fd = (
-                use_fd
+                effective_scandir_fd
                 and os.name == "posix"
-                and spool._SCANDIR_SUPPORTS_FD
                 and spool._OPEN_SUPPORTS_DIR_FD
                 and spool._UNLINK_SUPPORTS_DIR_FD
             )
             with mock.patch.object(
                 spool,
                 "_SCANDIR_SUPPORTS_FD",
-                use_fd and (os.scandir in getattr(os, "supports_fd", ())),
+                effective_scandir_fd,
             ):
                 with mock.patch.object(spool.os, "unlink", side_effect=_deny_os_unlink):
                     with mock.patch.object(
@@ -2376,6 +2376,147 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             self.assertIn("replay_dead_letters_error", payload["error"])
         finally:
             os.chmod(dest, 0o700)
+
+    def test_replay_dead_letters_and_backfill_fail_closed_on_unreadable_dead_letter_file(
+        self,
+    ) -> None:
+        if os.name != "posix" or getattr(os, "geteuid", lambda: 0)() == 0:
+            self.skipTest("Requires non-root POSIX file read permissions")
+
+        import argparse  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        valid_dl_envelope = {
+            "version": 1,
+            "destination": {
+                "project": self.cfg.gcp_project,
+                "dataset": self.cfg.dataset,
+                "table": self.cfg.table,
+                "auto_create_table": False,
+            },
+            "rows": [make_sample_row("evt-unreadable-dl")],
+        }
+        corrupt_stub = {
+            "version": 1,
+            "destination": {},
+            "reason": "corrupt_envelope: bad json",
+            "original_file": "bad.json",
+            "rows": [],
+        }
+
+        for use_fd in (True, False):
+            dest = self.spool_root / f"dest-unreadable-dl-{use_fd}"
+            dl_dir = spool.dead_letter_dir(dest)
+            dl_dir.mkdir(parents=True, mode=0o700)
+            unreadable = dl_dir / "001-unreadable.json"
+            unreadable.write_text(json.dumps(valid_dl_envelope), encoding="utf-8")
+            empty_stub = dl_dir / "002-corrupt-stub.json"
+            empty_stub.write_text(json.dumps(corrupt_stub), encoding="utf-8")
+            bad_json = dl_dir / "003-bad-json.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            os.chmod(unreadable, 0o000)
+            try:
+                effective_scandir_fd = use_fd and spool._SCANDIR_SUPPORTS_FD
+                with mock.patch.object(
+                    spool, "_SCANDIR_SUPPORTS_FD", effective_scandir_fd
+                ):
+                    rep = spool.replay_dead_letters(dest)
+                self.assertEqual(rep["replayed_files"], 0)
+                self.assertEqual(rep["replayed_rows"], 0)
+                self.assertEqual(rep["skipped_files"], 2)
+                self.assertEqual(rep["failed_files"], 1)
+                self.assertTrue(unreadable.exists())
+
+                self.server.requests.clear()
+                bf_args = argparse.Namespace(
+                    workspace=None,
+                    config=None,
+                    json=True,
+                    no_flush=False,
+                    timeout=10.0,
+                )
+                out_buf = io.StringIO()
+                with mock.patch.object(
+                    spool, "_SCANDIR_SUPPORTS_FD", effective_scandir_fd
+                ):
+                    with mock.patch.object(
+                        bqaa_agy, "_get_resolved_config", return_value=self.cfg
+                    ):
+                        with mock.patch.object(
+                            bqaa_agy._spool, "destination_dir", return_value=dest
+                        ):
+                            with contextlib.redirect_stdout(out_buf):
+                                rc = bqaa_agy._cmd_backfill(bf_args)
+                self.assertEqual(rc, 1)
+                payload = json.loads(out_buf.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["replayed"]["failed_files"], 1)
+                self.assertEqual(payload["replayed"]["skipped_files"], 2)
+                self.assertIsNone(payload["drain"])
+                self.assertIn("replay_dead_letters_error", payload["error"])
+                self.assertEqual(self.server.requests, [])
+            finally:
+                os.chmod(unreadable, 0o600)
+
+        # With only empty-rows stubs / invalid JSON (no open/read errors),
+        # skipped_files are non-fatal and backfill still succeeds cleanly.
+        dest_skip_only = self.spool_root / "dest-skip-only-dl"
+        dl_skip = spool.dead_letter_dir(dest_skip_only)
+        dl_skip.mkdir(parents=True, mode=0o700)
+        (dl_skip / "001-corrupt-stub.json").write_text(
+            json.dumps(corrupt_stub), encoding="utf-8"
+        )
+        (dl_skip / "002-bad-json.json").write_text("{broken", encoding="utf-8")
+        rep_skip = spool.replay_dead_letters(dest_skip_only)
+        self.assertEqual(rep_skip["failed_files"], 0)
+        self.assertEqual(rep_skip["skipped_files"], 2)
+        bf_args_ok = argparse.Namespace(
+            workspace=None,
+            config=None,
+            json=True,
+            no_flush=False,
+            timeout=10.0,
+        )
+        out_ok = io.StringIO()
+        with mock.patch.object(
+            bqaa_agy, "_get_resolved_config", return_value=self.cfg
+        ):
+            with mock.patch.object(
+                bqaa_agy._spool, "destination_dir", return_value=dest_skip_only
+            ):
+                with contextlib.redirect_stdout(out_ok):
+                    rc_ok = bqaa_agy._cmd_backfill(bf_args_ok)
+        self.assertEqual(rc_ok, 0)
+        ok_payload = json.loads(out_ok.getvalue())
+        self.assertTrue(ok_payload["ok"])
+        self.assertEqual(ok_payload["replayed"]["failed_files"], 0)
+        self.assertEqual(ok_payload["replayed"]["skipped_files"], 2)
+
+        # A dead-letter file that vanishes between scandir and open (ENOENT)
+        # must not be counted as failed_files.
+        dest_vanish = self.spool_root / "dest-vanish-dl"
+        dl_vanish = spool.dead_letter_dir(dest_vanish)
+        dl_vanish.mkdir(parents=True, mode=0o700)
+        vanish_file = dl_vanish / "001-vanish.json"
+        vanish_file.write_text(json.dumps(valid_dl_envelope), encoding="utf-8")
+        real_open_read = spool._open_regular_nofollow_read
+
+        def _vanish_on_read(path: Path, *, dir_fd: int | None = None) -> bytes:
+            if path.name == "001-vanish.json":
+                raise spool.SpoolSecurityError("vanished") from FileNotFoundError(
+                    errno.ENOENT, "No such file", str(path)
+                )
+            return real_open_read(path, dir_fd=dir_fd)
+
+        with mock.patch.object(
+            spool, "_open_regular_nofollow_read", side_effect=_vanish_on_read
+        ):
+            rep_vanish = spool.replay_dead_letters(dest_vanish)
+        self.assertEqual(rep_vanish["failed_files"], 0)
+        self.assertEqual(rep_vanish["skipped_files"], 0)
+        self.assertEqual(rep_vanish["replayed_files"], 0)
 
 
 class RedactDiagnosticTests(unittest.TestCase):
@@ -2544,7 +2685,11 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            with mock.patch.object(spool, "_SCANDIR_SUPPORTS_FD", use_fd):
+            with mock.patch.object(
+                spool,
+                "_SCANDIR_SUPPORTS_FD",
+                use_fd and spool._SCANDIR_SUPPORTS_FD,
+            ):
                 rep = spool.replay_dead_letters(dest_ok)
             self.assertEqual(rep["replayed_files"], 1)
             self.assertEqual(rep["replayed_rows"], 1)
@@ -2591,7 +2736,7 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             with mock.patch.object(
                 spool,
                 "_SCANDIR_SUPPORTS_FD",
-                use_fd and (os.scandir in getattr(os, "supports_fd", ())),
+                use_fd and spool._SCANDIR_SUPPORTS_FD,
             ):
                 entries = spool.list_pending_entries(dest)
             self.assertEqual(len(entries), 1)

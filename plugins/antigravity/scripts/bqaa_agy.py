@@ -59,6 +59,7 @@ _bq_rest = _import_sibling("bigquery_rest")
 _sanitize = _import_sibling("sanitize")
 _spool = _import_sibling("spool")
 _drainer = _import_sibling("drainer")
+_state = _import_sibling("state")
 
 _KEBAB_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _WORKSPACE_LOCAL_CANDIDATES = (
@@ -1335,6 +1336,27 @@ def _cmd_flush(args: argparse.Namespace) -> int:
         )
         return 0
 
+    outbox_res: dict[str, int] = {
+        "recovered_files": 0,
+        "recovered_rows": 0,
+        "failed_files": 0,
+        "skipped_files": 0,
+    }
+    outbox_err = ""
+    state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
+    if _state is not None and state_dir_raw:
+        try:
+            outbox_res = _state.drain_pending_outbox(
+                state_dir_raw,
+                cfg,
+                match_all_destinations=bool(args.all),
+            )
+        except OSError as exc:
+            outbox_res["failed_files"] += 1
+            outbox_err = _sanitize_terminal_text(
+                _redact_diag(f"outbox_drain_error: {exc}", max_chars=1000)
+            )
+
     targets: list[Path] = []
     if args.all:
         root = _spool._spool_root(cfg)
@@ -1363,29 +1385,41 @@ def _cmd_flush(args: argparse.Namespace) -> int:
     total_dead = sum(r["rows_dead_lettered"] for r in results)
     total_retried = sum(r["files_retried"] for r in results)
     total_remaining = sum(r["pending_remaining"] for r in results)
+    outbox_failed = int(outbox_res.get("failed_files") or 0)
     ok = (
         total_dead == 0
         and total_retried == 0
         and total_remaining == 0
+        and outbox_failed == 0
         and all(r.get("outcome") not in ("error", "timeout", "locked") for r in results)
     )
 
-    payload = {
+    payload: dict[str, Any] = {
         "action": "flush",
         "ok": ok,
         "rows_sent": total_sent,
         "rows_dead_lettered": total_dead,
         "files_retried": total_retried,
         "pending_remaining": total_remaining,
+        "outbox": outbox_res,
         "destinations": results,
     }
+    if outbox_err:
+        payload["error"] = outbox_err
+    elif outbox_failed > 0:
+        payload["error"] = (
+            f"outbox_drain_error: {outbox_failed} pending outbox file(s) could not be enqueued"
+        )
+    text_lines = [
+        f"Flush complete: sent={total_sent} dead_lettered={total_dead} "
+        f"retried_files={total_retried} pending_remaining={total_remaining}"
+    ]
+    if payload.get("error"):
+        text_lines.append(f"Outbox error: {payload['error']}")
     _emit(
         payload,
         as_json=bool(args.json),
-        text_lines=[
-            f"Flush complete: sent={total_sent} dead_lettered={total_dead} "
-            f"retried_files={total_retried} pending_remaining={total_remaining}"
-        ],
+        text_lines=text_lines,
     )
     return 0 if ok else 1
 
@@ -1406,7 +1440,12 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
             "ok": False,
             "dest_dir": str(dest),
             "error": err_msg,
-            "replayed": {"replayed_files": 0, "replayed_rows": 0, "skipped_files": 0},
+            "replayed": {
+                "replayed_files": 0,
+                "replayed_rows": 0,
+                "skipped_files": 0,
+                "failed_files": 0,
+            },
             "drain": None,
         }
         _emit(
@@ -1416,8 +1455,33 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
         )
         return 1
 
+    outbox_res: dict[str, int] = {
+        "recovered_files": 0,
+        "recovered_rows": 0,
+        "failed_files": 0,
+        "skipped_files": 0,
+    }
+    outbox_err = ""
+    state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
+    if _state is not None and state_dir_raw:
+        try:
+            outbox_res = _state.drain_pending_outbox(
+                state_dir_raw,
+                cfg,
+                match_all_destinations=False,
+            )
+        except OSError as exc:
+            outbox_res["failed_files"] += 1
+            outbox_err = _sanitize_terminal_text(
+                _redact_diag(f"outbox_drain_error: {exc}", max_chars=1000)
+            )
+
     drain_res: dict[str, Any] | None = None
-    if not args.no_flush and not bool(getattr(cfg, "dry_run", False)) and replayed["replayed_files"] > 0:
+    if (
+        not args.no_flush
+        and not bool(getattr(cfg, "dry_run", False))
+        and (replayed["replayed_files"] > 0 or outbox_res["recovered_files"] > 0)
+    ):
         drain_res = _drainer.drain_destination(
             dest,
             cfg,
@@ -1426,8 +1490,10 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
             deadline_s=float(args.timeout),
         )
 
-    ok = True
-    if drain_res is not None:
+    failed_dl = int(replayed.get("failed_files") or 0)
+    outbox_failed = int(outbox_res.get("failed_files") or 0)
+    ok = failed_dl == 0 and outbox_failed == 0
+    if ok and drain_res is not None:
         ok = (
             drain_res["rows_dead_lettered"] == 0
             and drain_res["files_retried"] == 0
@@ -1435,22 +1501,44 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
             and drain_res.get("outcome") not in ("error", "timeout", "locked")
         )
 
-    payload = {
+    err_parts: list[str] = []
+    if failed_dl > 0:
+        err_parts.append(
+            f"replay_dead_letters_error: {failed_dl} dead-letter file(s) could not be opened or read"
+        )
+    if outbox_err:
+        err_parts.append(outbox_err)
+    elif outbox_failed > 0:
+        err_parts.append(
+            f"outbox_drain_error: {outbox_failed} pending outbox file(s) could not be enqueued"
+        )
+
+    payload: dict[str, Any] = {
         "action": "backfill",
         "ok": ok,
         "dest_dir": str(dest),
         "replayed": replayed,
+        "outbox": outbox_res,
         "drain": drain_res,
     }
+    if err_parts:
+        payload["error"] = "; ".join(err_parts)
     lines = [
         f"Replayed {replayed['replayed_files']} dead-letter file(s) "
         f"({replayed['replayed_rows']} row(s)) in {dest}"
     ]
+    if outbox_res["recovered_files"] > 0:
+        lines.append(
+            f"Recovered {outbox_res['recovered_files']} outbox file(s) "
+            f"({outbox_res['recovered_rows']} row(s))"
+        )
     if drain_res is not None:
         lines.append(
             f"Drain result: outcome={drain_res['outcome']} sent={drain_res['rows_sent']} "
             f"dead_lettered={drain_res['rows_dead_lettered']} pending={drain_res['pending_remaining']}"
         )
+    if err_parts:
+        lines.append(f"Backfill error: {payload['error']}")
     _emit(payload, as_json=bool(args.json), text_lines=lines)
     return 0 if ok else 1
 
