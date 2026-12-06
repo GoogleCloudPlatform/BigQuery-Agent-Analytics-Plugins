@@ -12860,6 +12860,230 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(retry_si["invocation_id"], t1_si["invocation_id"])
     self.assertEqual(retry_si["event_id"], t1_si["event_id"])
 
+  def test_delayed_prior_turn_post_invocation_retry_preserves_active_turn_bounds_and_call_index(
+      self,
+  ) -> None:
+    env = self._hook_env("delayed_retry_preserves_bounds")
+    tfile = self.root / "delayed_retry_preserves_bounds.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-delayed-retry-bounds"
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **kw,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    # Turn 1 completes with a Call 0 fallback at stepIdx=1.
+    fire("PreInvocation", invocationNum=0, lastUserInput="Turn 1")
+    t1_post = fire(
+        "PostInvocation", invocationNum=0, stepIdx=1, modelOutput="Done."
+    )
+    t1_fb = [r for r in t1_post if r["event_type"] == "LLM_RESPONSE"][0]
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Turn 2 advances to Call 1 with strict bounds {'0': {'min': 5}, '1': {'min': 7}}.
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=5,
+        lastUserInput="Turn 2",
+    )
+    fire("PostInvocation", invocationNum=0, modelOutput="Call 0 reply.")
+    fire(
+        "PreInvocation",
+        invocationNum=1,
+        initialNumSteps=7,
+        lastUserInput="Turn 2",
+    )
+
+    # Delayed Turn 1 Call 0 retry arrives during active Turn 2 Call 1.
+    delayed = fire(
+        "PostInvocation", invocationNum=0, stepIdx=1, modelOutput="Done."
+    )
+    delayed_llms = [r for r in delayed if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(delayed_llms), 1)
+    self.assertEqual(delayed_llms[0]["invocation_id"], t1_fb["invocation_id"])
+    self.assertEqual(delayed_llms[0]["event_id"], t1_fb["event_id"])
+
+    # Active Turn 2 state MUST remain completely uncorrupted.
+    st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_mid["current_call_index"], 1)
+    self.assertEqual(st_mid["llm_call_bounds"], {"0": {"min": 5}, "1": {"min": 7}})
+    self.assertEqual(st_mid["pending_llm_call_indices"], [0])
+    self.assertEqual(st_mid["last_assistant_text"], "Call 0 reply.")
+
+    # When Turn 2's step 5 flushes at Stop, it MUST still emit call_index=0.
+    tfile.write_text(
+        "\n".join([
+            json.dumps({"step_index": 4, "type": "USER_INPUT", "content": "Turn 2"}),
+            json.dumps({
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Call 0 reply.",
+                "tool_calls": [{"name": "bash", "id": "tc-t2-5"}],
+            }),
+            json.dumps({"step_index": 6, "type": "RUN_COMMAND", "content": "ok"}),
+            json.dumps({
+                "step_index": 7,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Call 1 reply.",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    stop_t2 = fire(
+        "Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True
+    )
+    tx_pairs = [
+        (
+            json.loads(str(r["attributes"])).get("step_index"),
+            json.loads(str(r["attributes"])).get("call_index"),
+        )
+        for r in stop_t2
+        if r["event_type"] == "LLM_RESPONSE"
+    ]
+    self.assertEqual(tx_pairs, [(5, 0), (7, 1)])
+
+  def test_delayed_post_stop_retry_preserves_pending_calls_and_turn_inactive(
+      self,
+  ) -> None:
+    env = self._hook_env("delayed_post_stop_retry")
+    tfile = self.root / "delayed_post_stop_retry.jsonl"
+    tfile.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "T1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Call 0 ans.",
+                "tool_calls": [{"name": "bash", "id": "tc-dps-1"}],
+            }),
+            json.dumps({"step_index": 2, "type": "RUN_COMMAND", "content": "ok"}),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    conv_id = "conv-delayed-post-stop"
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **kw,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="T1")
+    fire("PostInvocation", invocationNum=0, modelOutput="Call 0 ans.")
+    fire("PreInvocation", invocationNum=1, initialNumSteps=3, lastUserInput="T1")
+    p1 = fire(
+        "PostInvocation", invocationNum=1, stepIdx=3, modelOutput="Call 1 pending."
+    )
+    p1_fb = [r for r in p1 if r["event_type"] == "LLM_RESPONSE"][0]
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Delayed post-Stop retry of already-emitted Call 0 (stepIdx=1) MUST NOT
+    # wipe pending=[1], set turn_active=True, or emit a duplicate fallback.
+    retry_c0 = fire(
+        "PostInvocation", invocationNum=0, stepIdx=1, modelOutput="Call 0 ans."
+    )
+    self.assertEqual([r for r in retry_c0 if r["event_type"] == "LLM_RESPONSE"], [])
+    st_after_c0 = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertFalse(st_after_c0["turn_active"])
+    self.assertEqual(st_after_c0["pending_llm_call_indices"], [1])
+    self.assertEqual(st_after_c0["llm_call_bounds"]["1"]["min"], 3)
+
+    # Delayed post-Stop retry of pending Call 1 (matching recent_fallbacks)
+    # re-emits idempotently with same event_id and still preserves pending=[1].
+    retry_c1 = fire(
+        "PostInvocation", invocationNum=1, stepIdx=3, modelOutput="Call 1 pending."
+    )
+    retry_c1_llms = [r for r in retry_c1 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(retry_c1_llms), 1)
+    self.assertEqual(retry_c1_llms[0]["event_id"], p1_fb["event_id"])
+    st_after_c1 = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertFalse(st_after_c1["turn_active"])
+    self.assertEqual(st_after_c1["pending_llm_call_indices"], [1])
+
+    # Turn 1's late step 3 arrives at SessionStart -> MUST emit call_index=1.
+    with tfile.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 3,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "Call 1 pending.",
+          })
+          + "\n"
+      )
+    ss_rows = fire("SessionStart")
+    ss_llms = [r for r in ss_rows if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(ss_llms), 1)
+    self.assertEqual(json.loads(str(ss_llms[0]["attributes"])).get("call_index"), 1)
+
+  def test_record_llm_call_bound_rejects_exact_step_below_min_and_stop_execution_num_parse(
+      self,
+  ) -> None:
+    bounds: dict[str, dict[str, int]] = {}
+    hook_entrypoint._record_llm_call_bound(bounds, 0, min_step=5)
+    hook_entrypoint._record_llm_call_bound(bounds, 0, exact_step=1)
+    self.assertEqual(bounds, {"0": {"min": 5}})
+    self.assertEqual(
+        hook_entrypoint._call_step_interval(
+            0, hook_entrypoint._extract_bounds_map({"llm_call_bounds": bounds})
+        ),
+        (5, None),
+    )
+    hook_entrypoint._record_llm_call_bound(bounds, 0, exact_step=5)
+    self.assertEqual(bounds, {"0": {"min": 5, "exact": 5}})
+    hook_entrypoint._record_llm_call_bound(bounds, 0, exact_step=7)
+    self.assertEqual(bounds, {"0": {"min": 7, "exact": 7}})
+
+    # Non-integer / boolean / negative executionNum on Stop degrades safely to 0.
+    for bad_exec in ("abc", True, -5, None):
+      with self.subTest(bad_exec=bad_exec):
+        env = self._hook_env(f"stop_bad_exec_{type(bad_exec).__name__}_{bad_exec}")
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            "Stop",
+            {
+                "conversationId": f"conv-bad-exec-{bad_exec}",
+                "workspacePaths": [str(self.ws)],
+                "executionNum": bad_exec,
+                "terminationReason": "COMPLETED",
+                "fullyIdle": True,
+                "finalModelOutput": "ok",
+            },
+            env=env,
+            enqueue_fn=lambda _c, r: out.extend(r),
+        )
+        completed = [r for r in out if r["event_type"] == "INVOCATION_COMPLETED"]
+        self.assertEqual(len(completed), 1)
+        self.assertEqual(
+            json.loads(str(completed[0]["content"])).get("execution_num"), 0
+        )
+
 
 if __name__ == "__main__":
   unittest.main()
