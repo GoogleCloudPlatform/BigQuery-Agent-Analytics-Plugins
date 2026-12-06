@@ -978,7 +978,9 @@ def handle_hook(
             min(_POST_TOOL_WAIT_POLL_S, max(0.0, wait_deadline - time.monotonic()))
         )
 
-  enqueued = True
+  needs_enqueue = False
+  pre_raw_bytes: bytes | None = None
+  committed_bytes: bytes | None = None
   with state_mod.locked_conversation_state(
       cfg.state_dir,
       conversation_id,
@@ -986,6 +988,9 @@ def handle_hook(
       privacy_mode=cfg.privacy_mode,
       write_back=False,
   ) as st:
+    pre_raw_bytes = state_mod.snapshot_raw_state_file(
+        cfg.state_dir, conversation_id
+    )
     emitted_steps: set[int] = {
         int(x) for x in st.get("emitted_steps", []) if isinstance(x, int)
     }
@@ -2651,63 +2656,62 @@ def handle_hook(
     st["emitted_planner_call_indices"] = sorted(emitted_planner_call_indices)[-64:]
     st["emitted_planner_step_calls"] = emitted_planner_step_calls
 
-    # PreToolUse never tails the transcript or advances checkpoints, and uses a
-    # 100ms lock timeout so concurrent tool starts must not stall on spool fsync.
-    # Commit its turn identity / open_tool_spans inside the lock first (so
-    # parallel PreToolUse calls share one trace_id and Stop preserves the span),
-    # then enqueue outside the lock. All other hooks serialize spool enqueue +
-    # state commit under the lock so overlapping hooks see fresh state and a
-    # failed enqueue never advances checkpoints.
-    if event_name == "PreToolUse":
-      state_mod.commit_locked_state(
-          cfg.state_dir,
-          conversation_id,
-          st,
-          privacy_mode=cfg.privacy_mode,
-          unlink_replay=False,
+    needs_enqueue = bool(rows) and (
+        bool(cfg.dry_run) or bool(cfg.gcp_project and cfg.dataset)
+    )
+    # Commit state atomically inside the short conversation lock BEFORE spool
+    # enqueue so:
+    # (1) slow spool fsync never holds conv_lock and blocks parallel PreToolUse,
+    # (2) overlapping hooks (including on Windows where fcntl is unavailable)
+    #     immediately observe updated reply/cursor/turn/span state without
+    #     stale post-enqueue overwrites, and
+    # (3) a failed state write aborts BEFORE any rows are published to spool.
+    # Defer replay-<digest>.json removal until spool enqueue succeeds.
+    committed_bytes = state_mod.commit_locked_state(
+        cfg.state_dir,
+        conversation_id,
+        st,
+        privacy_mode=cfg.privacy_mode,
+        unlink_replay=not needs_enqueue,
+    )
+
+  # Run spool enqueue and drainer spawn strictly outside the conversation lock.
+  enqueued = (
+      _dispatch_to_spool_and_drainer(
+          cfg,
+          rows,
+          env_map,
+          state_mod=state_mod,
+          enqueue_fn=enqueue_fn,
+          drainer_fn=drainer_fn,
       )
-    else:
-      enqueued = (
-          _dispatch_to_spool_and_drainer(
-              cfg,
-              rows,
-              env_map,
-              state_mod=state_mod,
-              enqueue_fn=enqueue_fn,
-              drainer_fn=drainer_fn,
-              spawn_drainer=False,
-          )
-          is not False
-      )
-      if enqueued:
-        state_mod.commit_locked_state(
+      is not False
+  )
+  if needs_enqueue:
+    if enqueued:
+      state_mod.unlink_replay_if_present(cfg.state_dir, conversation_id)
+    elif committed_bytes is not None:
+      # Spool enqueue failed before publishing any batches (two-phase staging);
+      # roll back conv-<digest>.json if no concurrent hook has advanced it.
+      try:
+        with state_mod.locked_conversation_state(
             cfg.state_dir,
             conversation_id,
-            st,
+            lock_timeout_s=lock_timeout_s,
             privacy_mode=cfg.privacy_mode,
-            unlink_replay=True,
+            write_back=False,
+        ):
+          state_mod.rollback_locked_state(
+              cfg.state_dir,
+              conversation_id,
+              expected_bytes=committed_bytes,
+              previous_raw_bytes=pre_raw_bytes,
+          )
+      except Exception as exc:
+        state_mod.append_error_log(
+            cfg.state_dir,
+            f"State rollback error ({type(exc).__name__}): {exc}",
         )
-
-  if event_name == "PreToolUse":
-    enqueued = (
-        _dispatch_to_spool_and_drainer(
-            cfg,
-            rows,
-            env_map,
-            state_mod=state_mod,
-            enqueue_fn=enqueue_fn,
-            drainer_fn=drainer_fn,
-        )
-        is not False
-    )
-  elif enqueued:
-    _spawn_drainer(
-        cfg,
-        rows,
-        env_map,
-        state_mod=state_mod,
-        drainer_fn=drainer_fn,
-    )
 
   if (
       enqueued

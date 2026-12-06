@@ -541,6 +541,8 @@ def _is_regular_non_symlink(entry: Any) -> bool:
 
 
 _SCANDIR_SUPPORTS_FD = os.scandir in getattr(os, "supports_fd", ())
+_OPEN_SUPPORTS_DIR_FD = os.open in getattr(os, "supports_dir_fd", ())
+_UNLINK_SUPPORTS_DIR_FD = os.unlink in getattr(os, "supports_dir_fd", ())
 
 
 class _PendingDirEntry(Protocol):
@@ -840,13 +842,14 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
     """
     ensure_secure_dir(dest_dir, root_boundary=dest_dir)
     dl_dir = dead_letter_dir(dest_dir)
-    if not os.path.lexists(dl_dir):
+    try:
+        _validate_dir_no_symlink(dl_dir)
+    except FileNotFoundError:
         return {
             "replayed_files": 0,
             "replayed_rows": 0,
             "skipped_files": 0,
         }
-    _validate_dir_no_symlink(dl_dir)
 
     replayed_files = 0
     replayed_rows = 0
@@ -916,14 +919,13 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
 
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
-    supports_dir_fd = getattr(os, "supports_dir_fd", ())
     if (
         os.name == "posix"
         and o_nofollow
         and o_directory
         and _SCANDIR_SUPPORTS_FD
-        and os.open in supports_dir_fd
-        and os.unlink in supports_dir_fd
+        and _OPEN_SUPPORTS_DIR_FD
+        and _UNLINK_SUPPORTS_DIR_FD
     ):
         flags = os.O_RDONLY | o_directory | o_nofollow | getattr(os, "O_CLOEXEC", 0)
         try:

@@ -12276,6 +12276,180 @@ class TestParityAndTranscript(unittest.TestCase):
     ]
     self.assertEqual(len(user_rows), 1)
 
+  def test_slow_posttool_fsync_never_blocks_parallel_pretool_start(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX file fsync semantics")
+
+    import spool  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    env = self._hook_env("slow_posttool_parallel_pretool")
+    conv_id = "conv-slow-posttool-parallel-pretool"
+    tf = self.root / "slow_posttool_parallel_pretool.jsonl"
+    tf.write_text("", encoding="utf-8")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    dest = spool.destination_dir(cfg)
+
+    # Start tool_1 first.
+    hook_entrypoint.handle_hook(
+        "PreToolUse",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "toolCall": {"id": "tc-1", "name": "tool_1", "args": {}},
+        },
+        env=env,
+    )
+
+    real_fsync = spool.os.fsync
+    slow_started = threading.Event()
+    slow_once = [False]
+    errors: list[BaseException] = []
+
+    def _slow_posttool_fsync(fd: int) -> None:
+      if stat.S_ISREG(os.fstat(fd).st_mode) and not slow_once[0]:
+        slow_once[0] = True
+        slow_started.set()
+        time.sleep(0.30)
+      real_fsync(fd)
+
+    def _finish_tool_1() -> None:
+      try:
+        hook_entrypoint.handle_hook(
+            "PostToolUse",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "toolCall": {"id": "tc-1", "name": "tool_1", "args": {}},
+                "result": "ok",
+            },
+            env=env,
+        )
+      except BaseException as exc:  # noqa: BLE001
+        errors.append(exc)
+
+    with mock.patch.object(spool.os, "fsync", side_effect=_slow_posttool_fsync):
+      t_post = threading.Thread(target=_finish_tool_1)
+      t_post.start()
+      self.assertTrue(slow_started.wait(timeout=3.0))
+      # Parallel tool_2 starts while tool_1's PostToolUse is sleeping 300ms in
+      # spool fsync; PreToolUse must NOT time out on the 100ms state lock.
+      resp, pre2_rows = hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "toolCall": {"id": "tc-2", "name": "tool_2", "args": {}},
+          },
+          env=env,
+      )
+      t_post.join(timeout=5.0)
+
+    self.assertEqual(errors, [])
+    self.assertEqual(resp, {"decision": "allow"})
+    self.assertEqual(len(pre2_rows), 1)
+    started_tools: list[str] = []
+    trace_ids: set[str] = set()
+    for p in spool.list_pending_files(dest):
+      for row in spool.read_envelope(p).get("rows", []):
+        if row.get("event_type") == "TOOL_STARTING":
+          attrs = json.loads(str(row["attributes"]))
+          started_tools.append(str(attrs.get("tool_name") or ""))
+          trace_ids.add(str(row.get("trace_id") or ""))
+    self.assertEqual(sorted(started_tools), ["tool_1", "tool_2"])
+    self.assertEqual(len(trace_ids), 1)
+
+  def test_overlapping_hooks_preserve_state_under_windows_lockless_fallback(
+      self,
+  ) -> None:
+    import state as state_mod  # noqa: PLC0415
+
+    # Patch state.fcntl = None to exercise the Windows lockless fallback path
+    # across all overlapping hook concurrency scenarios.
+    with mock.patch.object(state_mod, "fcntl", None):
+      self.test_overlapping_postinvocation_and_scrubbed_stop_preserves_final_response()
+      self.test_overlapping_postinvocation_and_stop_with_transcript_reply_emits_step_once()
+      self.test_pretool_and_posttool_overlapping_stop_preserve_latency_and_close_span()
+      self.test_overlapping_stop_and_next_turn_preinvocation_serialize_cleanly()
+
+  def test_failed_state_write_never_publishes_rows_without_dedup(self) -> None:
+    import errno  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("failed_state_write")
+    conv_id = "conv-failed-state-write"
+    tf = self.root / "failed_state_write.jsonl"
+    tf.write_text("", encoding="utf-8")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    dest = spool.destination_dir(cfg)
+
+    with mock.patch.object(
+        state_mod,
+        "_write_state_atomic",
+        side_effect=OSError(errno.ENOSPC, "state volume full"),
+    ):
+      with self.assertRaises(OSError):
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "invocationNum": 0,
+                "lastUserInput": "Do not duplicate prompt",
+            },
+            env=env,
+        )
+    # State write failed BEFORE enqueue: zero pending files published to spool.
+    self.assertEqual(spool.list_pending_files(dest), [])
+
+    # Subsequent healthy PreInvocation publishes the prompt exactly once.
+    _, ok_rows = hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "lastUserInput": "Do not duplicate prompt",
+        },
+        env=env,
+    )
+    user_rows = [
+        r for r in ok_rows if r.get("event_type") == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(len(user_rows), 1)
+    spooled_user_rows = [
+        r
+        for p in spool.list_pending_files(dest)
+        for r in spool.read_envelope(p).get("rows", [])
+        if r.get("event_type") == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(len(spooled_user_rows), 1)
+
+    # Rollback guard: if another hook advanced conv-*.json after our commit,
+    # rollback_locked_state must refuse to overwrite the newer state.
+    st_file = next(Path(env["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    newer_bytes = st_file.read_bytes()
+    rolled_back = state_mod.rollback_locked_state(
+        env["BQAA_STATE_DIR"],
+        conv_id,
+        expected_bytes=b'{"stale":true}\n',
+        previous_raw_bytes=None,
+    )
+    self.assertFalse(rolled_back)
+    self.assertEqual(st_file.read_bytes(), newer_bytes)
+
 
 if __name__ == "__main__":
   unittest.main()

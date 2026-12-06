@@ -2208,16 +2208,28 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             dl_file = dl_dir / "001-dl.json"
             dl_file.write_text(json.dumps(dl_envelope), encoding="utf-8")
 
+            seen_dir_fds: list[Any] = []
+            seen_path_unlinks: list[Path] = []
+
             def _deny_os_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
                 if str(path).endswith("001-dl.json"):
+                    seen_dir_fds.append(kwargs.get("dir_fd"))
                     raise PermissionError(errno.EACCES, "Permission denied", str(path))
                 return real_os_unlink(path, *args, **kwargs)
 
             def _deny_path_unlink(p: Path, *args: Any, **kwargs: Any) -> None:
                 if p == dl_file:
+                    seen_path_unlinks.append(p)
                     raise PermissionError(errno.EACCES, "Permission denied", str(p))
                 return real_path_unlink(p, *args, **kwargs)
 
+            expect_dir_fd = (
+                use_fd
+                and os.name == "posix"
+                and spool._SCANDIR_SUPPORTS_FD
+                and spool._OPEN_SUPPORTS_DIR_FD
+                and spool._UNLINK_SUPPORTS_DIR_FD
+            )
             with mock.patch.object(
                 spool,
                 "_SCANDIR_SUPPORTS_FD",
@@ -2229,6 +2241,12 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                     ):
                         with self.assertRaises(PermissionError):
                             spool.replay_dead_letters(dest)
+            if expect_dir_fd:
+                self.assertEqual(len(seen_dir_fds), 1)
+                self.assertIsInstance(seen_dir_fds[0], int)
+                self.assertEqual(seen_path_unlinks, [])
+            else:
+                self.assertEqual(seen_path_unlinks, [dl_file])
             # Pending replay copy must be rolled back so a background drainer
             # cannot duplicate inserts while 001-dl.json stays in dead-letter/.
             self.assertEqual(spool.list_pending_files(dest), [])
@@ -2306,6 +2324,58 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(rep["replayed_files"], 1)
         self.assertEqual(rep["replayed_rows"], 1)
         self.assertEqual(len(spool.list_pending_files(dest_race)), 1)
+
+    def test_replay_dead_letters_and_backfill_fail_closed_on_unsearchable_dest_dir(
+        self,
+    ) -> None:
+        if os.name != "posix" or getattr(os, "geteuid", lambda: 0)() == 0:
+            self.skipTest("Requires non-root POSIX directory search permissions")
+
+        import argparse  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        dest = self.spool_root / "dest-unsearchable-backfill"
+        dl_dir = spool.dead_letter_dir(dest)
+        dl_dir.mkdir(parents=True, mode=0o700)
+        (dl_dir / "001-dl.json").write_text(
+            json.dumps({
+                "version": 1,
+                "destination": {
+                    "project": self.cfg.gcp_project,
+                    "dataset": self.cfg.dataset,
+                    "table": self.cfg.table,
+                },
+                "rows": [make_sample_row("evt-hidden-dl")],
+            }),
+            encoding="utf-8",
+        )
+        # Mode 0o600 removes search (+x) permission so lstat(dest/dead-letter) raises EACCES.
+        os.chmod(dest, 0o600)
+        try:
+            with self.assertRaises(PermissionError):
+                spool.replay_dead_letters(dest)
+
+            bf_args = argparse.Namespace(
+                workspace=None,
+                config=None,
+                json=True,
+                no_flush=False,
+                timeout=10.0,
+            )
+            out_buf = io.StringIO()
+            with mock.patch.object(bqaa_agy, "_get_resolved_config", return_value=self.cfg):
+                with mock.patch.object(bqaa_agy._spool, "destination_dir", return_value=dest):
+                    with contextlib.redirect_stdout(out_buf):
+                        rc = bqaa_agy._cmd_backfill(bf_args)
+            self.assertEqual(rc, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertIsNone(payload["drain"])
+            self.assertIn("replay_dead_letters_error", payload["error"])
+        finally:
+            os.chmod(dest, 0o700)
 
 
 class RedactDiagnosticTests(unittest.TestCase):

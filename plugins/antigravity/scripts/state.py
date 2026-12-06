@@ -817,9 +817,7 @@ def _drop_text_for_privacy_mode(
     state["last_assistant_text_truncated"] = False
 
 
-def _write_json_atomic(path: Path, doc: dict[str, Any]) -> None:
-  payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n"
-
+def _write_raw_bytes_atomic(path: Path, data: bytes) -> bytes:
   tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
   flags = (
       os.O_WRONLY
@@ -830,14 +828,15 @@ def _write_json_atomic(path: Path, doc: dict[str, Any]) -> None:
   )
   fd: int | None = os.open(tmp_path, flags, 0o600)
   try:
-    handle = os.fdopen(fd, "w", encoding="utf-8")
+    handle = os.fdopen(fd, "wb")
     fd = None
     with handle:
-      handle.write(payload)
+      handle.write(data)
       handle.flush()
       if hasattr(os, "fchmod"):
         os.fchmod(handle.fileno(), 0o600)
     os.replace(tmp_path, path)
+    return data
   except BaseException:
     if fd is not None:
       try:
@@ -851,7 +850,12 @@ def _write_json_atomic(path: Path, doc: dict[str, Any]) -> None:
     raise
 
 
-def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
+def _write_json_atomic(path: Path, doc: dict[str, Any]) -> bytes:
+  payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n"
+  return _write_raw_bytes_atomic(path, payload.encode("utf-8"))
+
+
+def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   # Enforce bounded growth before persisting.
   emitted = state.get("emitted_steps")
   if isinstance(emitted, list) and len(emitted) > _MAX_EMITTED_STEPS:
@@ -920,7 +924,7 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
     ]
 
   state["updated_at"] = time.time()
-  _write_json_atomic(path, state)
+  return _write_json_atomic(path, state)
 
 
 def _acquire_flock_bounded(lock_fd: int, timeout_s: float = 0.1) -> bool:
@@ -938,6 +942,53 @@ def _acquire_flock_bounded(lock_fd: int, timeout_s: float = 0.1) -> bool:
       time.sleep(0.005)
 
 
+def snapshot_raw_state_file(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+) -> bytes | None:
+  """Returns the exact raw bytes of ``conv-<digest>.json`` or ``None`` if absent."""
+  directory = ensure_private_dir(state_dir)
+  digest = _conv_digest(conversation_id or "default")
+  state_path = directory / f"conv-{digest}.json"
+  flags = (
+      os.O_RDONLY
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+  )
+  try:
+    fd = os.open(state_path, flags)
+  except FileNotFoundError:
+    return None
+  try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+      return None
+    with os.fdopen(fd, "rb") as handle:
+      fd = -1
+      return handle.read()
+  finally:
+    if fd >= 0:
+      try:
+        os.close(fd)
+      except OSError:
+        pass
+
+
+def unlink_replay_if_present(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+) -> None:
+  """Removes ``replay-<digest>.json`` after durable enqueue completes."""
+  directory = ensure_private_dir(state_dir)
+  digest = _conv_digest(conversation_id or "default")
+  replay_path = directory / f"replay-{digest}.json"
+  if os.path.lexists(replay_path) and not os.path.islink(replay_path):
+    try:
+      os.unlink(replay_path)
+    except OSError:
+      pass
+
+
 def commit_locked_state(
     state_dir: str | os.PathLike[str],
     conversation_id: str,
@@ -945,19 +996,40 @@ def commit_locked_state(
     *,
     privacy_mode: str | None = None,
     unlink_replay: bool = True,
-) -> None:
+) -> bytes | None:
   """Persists ``state`` atomically while the caller holds the conversation lock."""
   directory = ensure_private_dir(state_dir)
   digest = _conv_digest(conversation_id or "default")
   state_path = directory / f"conv-{digest}.json"
-  replay_path = directory / f"replay-{digest}.json"
   _drop_text_for_privacy_mode(state, privacy_mode)
-  _write_state_atomic(state_path, state)
-  if unlink_replay and os.path.lexists(replay_path) and not os.path.islink(replay_path):
+  written = _write_state_atomic(state_path, state)
+  if unlink_replay:
+    unlink_replay_if_present(state_dir, conversation_id)
+  return written
+
+
+def rollback_locked_state(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    expected_bytes: bytes,
+    previous_raw_bytes: bytes | None,
+) -> bool:
+  """Restores ``previous_raw_bytes`` iff ``conv-<digest>.json`` still matches ``expected_bytes``."""
+  directory = ensure_private_dir(state_dir)
+  digest = _conv_digest(conversation_id or "default")
+  state_path = directory / f"conv-{digest}.json"
+  current_bytes = snapshot_raw_state_file(state_dir, conversation_id)
+  if current_bytes != expected_bytes:
+    return False
+  if previous_raw_bytes is None:
     try:
-      os.unlink(replay_path)
-    except OSError:
+      os.unlink(state_path)
+    except FileNotFoundError:
       pass
+    return True
+  _write_raw_bytes_atomic(state_path, previous_raw_bytes)
+  return True
 
 
 @contextlib.contextmanager
