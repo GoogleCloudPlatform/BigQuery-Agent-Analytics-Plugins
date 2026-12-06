@@ -1642,8 +1642,11 @@ def drain_pending_outbox(
         append_error_log(directory, f"Outbox claim error ({path.name}): {exc}")
         continue
       try:
-        os.utime(claim_path, None)
-      except OSError:
+        if os.utime in getattr(os, "supports_follow_symlinks", ()):
+          os.utime(claim_path, None, follow_symlinks=False)
+        elif not os.path.islink(claim_path):
+          os.utime(claim_path, None)
+      except (OSError, NotImplementedError):
         pass
       restore_claim = True
       try:
@@ -1701,10 +1704,17 @@ def drain_pending_outbox(
       finally:
         if restore_claim:
           try:
-            os.utime(
-                claim_path, ns=(st_info.st_atime_ns, st_info.st_mtime_ns)
-            )
-          except OSError:
+            if os.utime in getattr(os, "supports_follow_symlinks", ()):
+              os.utime(
+                  claim_path,
+                  ns=(st_info.st_atime_ns, st_info.st_mtime_ns),
+                  follow_symlinks=False,
+              )
+            elif not os.path.islink(claim_path):
+              os.utime(
+                  claim_path, ns=(st_info.st_atime_ns, st_info.st_mtime_ns)
+              )
+          except (OSError, NotImplementedError):
             pass
           try:
             os.replace(claim_path, path)
