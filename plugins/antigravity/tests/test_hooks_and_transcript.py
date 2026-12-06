@@ -16944,6 +16944,246 @@ class TestParityAndTranscript(unittest.TestCase):
     st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
     self.assertEqual(st_doc["invocation_id"], f"{conv_id}:inv-1")
 
+  def test_stale_sweep_fails_closed_on_global_defaults_disabled_and_malformed_saved_config(
+      self,
+  ) -> None:
+    for case_name, updated_cfg_text in (
+        (
+            "global_defaults_disabled",
+            json.dumps({
+                "defaults": {
+                    "enabled": False,
+                    "gcp_project": "demo-p",
+                    "privacy_mode": "full",
+                }
+            }),
+        ),
+        ("malformed_json", "{not valid json"),
+        ("non_dict_json", json.dumps(["unexpected", "list"])),
+    ):
+      with self.subTest(case=case_name):
+        ws = self.root / f"ws_global_fail_closed_{case_name}"
+        ws.mkdir(parents=True)
+        st_dir = self.root / f"st_global_fail_closed_{case_name}"
+        sp_dir = self.root / f"sp_global_fail_closed_{case_name}"
+        cfg_file = self.root / f"global_fail_closed_{case_name}.json"
+        cfg_file.write_text(
+            json.dumps({
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-p",
+                    "privacy_mode": "full",
+                    "state_dir": str(st_dir),
+                    "spool_dir": str(sp_dir),
+                }
+            }),
+            encoding="utf-8",
+        )
+        env = {"BQAA_NO_SPAWN_DRAINER": "1"}
+        conv_id = f"conv-global-fc-{case_name}"
+        secret = f"Paused secret reply for {case_name}"
+
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(ws)],
+                "invocationNum": 0,
+                "lastUserInput": "Work",
+            },
+            env=env,
+            config_path=str(cfg_file),
+            enqueue_fn=lambda _c, _r: None,
+        )
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(ws)],
+                "invocationNum": 0,
+                "modelOutput": secret,
+            },
+            env=env,
+            config_path=str(cfg_file),
+            enqueue_fn=lambda _c, _r: None,
+        )
+
+        # Mutate global config (disable globally or corrupt JSON), then sweep
+        # with env=None -> MUST fail closed and strip last_assistant_text.
+        cfg_file.write_text(updated_cfg_text, encoding="utf-8")
+        prefix = state._state_prefix(conv_id)
+        digest = prefix[len("conv-") :]
+        old_mtime = time.time() - (8 * 86_400)
+        os.utime(st_dir / f"{prefix}.json", (old_mtime, old_mtime))
+        os.utime(st_dir / f"{prefix}.lock", (old_mtime, old_mtime))
+
+        state.cleanup_stale_states(st_dir)
+        replay_path = st_dir / f"replay-{digest}.json"
+        self.assertTrue(replay_path.exists())
+        replay_raw = replay_path.read_text(encoding="utf-8")
+        self.assertNotIn(secret, replay_raw)
+        replay_doc = json.loads(replay_raw)
+        self.assertNotIn("last_assistant_text", replay_doc)
+        self.assertEqual(replay_doc.get("privacy_mode"), "metadata_only")
+
+  def test_completed_exec_calls_dedups_after_turn2_stop_and_avoids_pipe_suffix_collision(
+      self,
+  ) -> None:
+    # (a) Turn 1 completes exec-1:0, Turn 2 runs with exec-2 and stops
+    #     (is_stopped_state=True, inv-2), then delayed Turn 1 PostInvocation(exec-1)
+    #     arrives -> MUST emit zero duplicate rows and MUST NOT allocate inv-3.
+    env_a = self._hook_env("delayed_t1_after_t2_stop")
+    tf_a = self.root / "delayed_t1_after_t2_stop.jsonl"
+    tf_a.write_text("", encoding="utf-8")
+    conv_a = "conv-delayed-t1-after-t2-stop"
+
+    def fire_a(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_a,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf_a),
+              **kw,
+          },
+          env=env_a,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire_a(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=1,
+        executionId="exec-1",
+        lastUserInput="Turn 1",
+    )
+    tf_a.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Turn 1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Turn 1 answer",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire_a(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="Turn 1 answer",
+    )
+    fire_a("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    fire_a(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=3,
+        executionId="exec-2",
+        lastUserInput="Turn 2",
+    )
+    with tf_a.open("a", encoding="utf-8") as fh:
+      fh.write(
+          "\n".join([
+              json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "Turn 2"}),
+              json.dumps({
+                  "step_index": 3,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "Turn 2 answer",
+              }),
+          ])
+          + "\n"
+      )
+    fire_a(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-2",
+        modelOutput="Turn 2 answer",
+    )
+    fire_a("Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+
+    delayed_t1 = fire_a(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="Turn 1 answer",
+    )
+    self.assertEqual(delayed_t1, [])
+    st_a = json.loads(self._state_file(env_a).read_text(encoding="utf-8"))
+    self.assertEqual(st_a["invocation_id"], f"{conv_a}:inv-2")
+    self.assertFalse(st_a["turn_active"])
+
+    # (b) Pipe-containing executionId="a|1" in Turn 1 MUST NOT falsely match
+    #     legitimate Turn 2 executionId="1" via suffix collision.
+    env_b = self._hook_env("pipe_exec_id_no_suffix_collision")
+    tf_b = self.root / "pipe_exec_id_no_suffix_collision.jsonl"
+    tf_b.write_text("", encoding="utf-8")
+    conv_b = "conv|pipe:inv-99"
+
+    def fire_b(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_b,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf_b),
+              **kw,
+          },
+          env=env_b,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire_b(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=1,
+        executionId="a|1",
+        lastUserInput="Turn 1",
+    )
+    tf_b.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Turn 1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Turn 1 pipe answer",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire_b(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="a|1",
+        modelOutput="Turn 1 pipe answer",
+    )
+    fire_b("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    fire_b("PreInvocation", invocationNum=0, lastUserInput="Turn 2")
+    t2_pipe = fire_b(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="1",
+        modelOutput="Legitimate Turn 2 answer",
+    )
+    t2_llms = [r for r in t2_pipe if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(t2_llms), 1)
+    self.assertEqual(t2_llms[0]["invocation_id"], f"{conv_b}:inv-2")
+    self.assertEqual(
+        json.loads(str(t2_llms[0]["content"])).get("content"),
+        "Legitimate Turn 2 answer",
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

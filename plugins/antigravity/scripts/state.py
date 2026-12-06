@@ -1437,12 +1437,42 @@ def _resolve_state_current_policy(
     return None, False
   live_pm: str | None = None
   live_dry_run = False
+  base_env = env if env is not None else os.environ
+  gpath = (
+      config_mod._expand_path(eff_cfg_path, base_env)
+      if eff_cfg_path is not None
+      else config_mod.default_global_config_path(base_env)
+  )
+  global_explicitly_disabled = False
+  if os.path.lexists(gpath):
+    global_cfg, _global_warn = config_mod._read_json_dict(
+        gpath, reject_symlink=False
+    )
+    if global_cfg is None:
+      # Fail closed on malformed/unreadable global config file.
+      return "metadata_only", bool(raw_state.get("dry_run") is True)
+    defaults_sec = global_cfg.get("defaults")
+    defaults_enabled = (
+        config_mod._parse_bool(defaults_sec.get("enabled"))
+        if isinstance(defaults_sec, Mapping) and "enabled" in defaults_sec
+        else None
+    )
+    top_enabled = (
+        config_mod._parse_bool(global_cfg.get("enabled"))
+        if "enabled" in global_cfg
+        else None
+    )
+    global_explicitly_disabled = (defaults_enabled is False) or (
+        top_enabled is False
+    )
   resolve_env: Mapping[str, str]
   if env is not None:
     resolve_env = env
   else:
     probe_env = dict(os.environ)
-    if (probe_env.get("BQAA_TRACE_ENABLED") or "").strip().lower() not in (
+    if not global_explicitly_disabled and (
+        probe_env.get("BQAA_TRACE_ENABLED") or ""
+    ).strip().lower() not in (
         "false",
         "0",
         "no",

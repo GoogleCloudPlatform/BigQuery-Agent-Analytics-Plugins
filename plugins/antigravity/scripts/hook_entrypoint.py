@@ -1090,6 +1090,27 @@ def _record_completed_turn_calls(
       completed_turn_calls.append(entry)
 
 
+def _has_completed_exec_call(
+    completed_exec_calls: list[str],
+    conversation_id: str,
+    exec_id_str: str,
+    eff_call_idx: int | None,
+) -> bool:
+  if not exec_id_str or eff_call_idx is None:
+    return False
+  target = f"{exec_id_str}:{eff_call_idx}"
+  inv_prefix = f"{conversation_id}:inv-"
+  for key in completed_exec_calls:
+    if key == target:
+      return True
+    if key.startswith(inv_prefix):
+      rest = key[len(inv_prefix) :]
+      sep = rest.find("|")
+      if sep > 0 and rest[:sep].isdigit() and rest[sep + 1 :] == target:
+        return True
+  return False
+
+
 def _matched_project_prefix(source_chain: list[str]) -> str:
   for entry in source_chain:
     if entry.startswith("global:project:"):
@@ -3352,6 +3373,17 @@ def handle_hook(
                 matched_consumed_transcript_retry = True
           if (
               not is_stopped_turn_retry
+              and not has_new_turn_user
+              and bool(exec_id_str)
+              and exec_id_str != str(st.get("turn_execution_id") or "")
+              and _has_completed_exec_call(
+                  completed_exec_calls, conversation_id, exec_id_str, eff_call_idx
+              )
+          ):
+            is_stopped_turn_retry = True
+            matched_consumed_transcript_retry = True
+          if (
+              not is_stopped_turn_retry
               and last_turn_completed_calls
               and not has_new_turn_user
           ):
@@ -3409,10 +3441,8 @@ def handle_hook(
               bool(exec_id_str)
               and eff_call_idx is not None
               and exec_id_str != str(st.get("turn_execution_id") or "")
-              and any(
-                  k == f"{exec_id_str}:{eff_call_idx}"
-                  or k.endswith(f"|{exec_id_str}:{eff_call_idx}")
-                  for k in completed_exec_calls
+              and _has_completed_exec_call(
+                  completed_exec_calls, conversation_id, exec_id_str, eff_call_idx
               )
           )
           or (
