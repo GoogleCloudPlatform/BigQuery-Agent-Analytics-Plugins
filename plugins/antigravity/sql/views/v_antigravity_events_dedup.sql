@@ -353,9 +353,9 @@ indexed_events_cte AS (
       NULLIF(JSON_VALUE(attributes, '$._step_index'), '')
     ) AS _step_index,
     COALESCE(
-      LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'true',
+      LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false',
       FALSE
-    ) AS _call_index_inferred
+    ) AS _call_index_confirmed
   FROM tool_deduped_cte
 ),
 indexed_events_counts_cte AS (
@@ -394,7 +394,7 @@ indexed_events_counts_cte AS (
     _execution_id,
     _call_index,
     _step_index,
-    _call_index_inferred,
+    _call_index_confirmed,
     IF(
       _is_hook_fallback
       AND NULLIF(session_id, '') IS NOT NULL
@@ -466,6 +466,7 @@ indexed_events_counts_cte AS (
     ) AS _hook_call_count,
     IF(
       _is_transcript_llm
+      AND _call_index_confirmed
       AND NULLIF(session_id, '') IS NOT NULL
       AND NULLIF(invocation_id, '') IS NOT NULL
       AND SAFE_CAST(_call_index AS INT64) >= 0
@@ -473,6 +474,7 @@ indexed_events_counts_cte AS (
       SUM(
         CASE
           WHEN _is_transcript_llm
+            AND _call_index_confirmed
             AND SAFE_CAST(_call_index AS INT64) >= 0
             AND (_step_index IS NULL OR SAFE_CAST(_step_index AS INT64) >= 0)
           THEN 1
@@ -535,6 +537,7 @@ hook_fallback_edges_cte AS (
         AND h._step_index IS NULL
         AND h._call_index IS NOT NULL
         AND t._call_index IS NOT NULL
+        AND t._call_index_confirmed
         AND h._call_index = t._call_index
         AND h._hook_call_count = 1
         AND t._transcript_call_count = 1
@@ -546,26 +549,28 @@ hook_fallback_edges_cte AS (
     AND (t._call_index IS NULL OR SAFE_CAST(t._call_index AS INT64) >= 0)
     AND (h._step_index IS NULL OR SAFE_CAST(h._step_index AS INT64) >= 0)
     AND (t._step_index IS NULL OR SAFE_CAST(t._step_index AS INT64) >= 0)
-    AND (h._call_index IS NULL OR t._call_index IS NULL OR h._call_index = t._call_index)
-    AND (h._step_index IS NULL OR t._step_index IS NULL OR h._step_index = t._step_index)
     AND (
       (
-        SAFE_CAST(h._call_index AS INT64) >= 0
-        AND SAFE_CAST(t._call_index AS INT64) >= 0
-        AND h._call_index = t._call_index
-        AND (
-          NOT t._call_index_inferred
-          OR (
-            NULLIF(TRIM(JSON_VALUE(h.content, '$.content')), '') IS NOT NULL
-            AND NULLIF(TRIM(JSON_VALUE(h.content, '$.content')), '')
-              = NULLIF(TRIM(JSON_VALUE(t.content, '$.content')), '')
-          )
-        )
-      )
-      OR (
         SAFE_CAST(h._step_index AS INT64) >= 0
         AND SAFE_CAST(t._step_index AS INT64) >= 0
         AND h._step_index = t._step_index
+        AND (
+          NOT t._call_index_confirmed
+          OR h._call_index IS NULL
+          OR t._call_index IS NULL
+          OR h._call_index = t._call_index
+        )
+      )
+      OR (
+        t._call_index_confirmed
+        AND SAFE_CAST(h._call_index AS INT64) >= 0
+        AND SAFE_CAST(t._call_index AS INT64) >= 0
+        AND h._call_index = t._call_index
+        AND (
+          h._step_index IS NULL
+          OR t._step_index IS NULL
+          OR h._step_index = t._step_index
+        )
       )
     )
 ),

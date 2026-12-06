@@ -1041,6 +1041,8 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     self.assertIn("h._execution_id = t._execution_id", edges_sql)
     self.assertIn("h._call_index = t._call_index", edges_sql)
     self.assertIn("h._step_index = t._step_index", edges_sql)
+    self.assertIn("t._call_index_confirmed", edges_sql)
+    self.assertNotIn("JSON_VALUE(h.content", edges_sql)
     self.assertNotIn("_content_text", edges_sql)
     self.assertNotIn("_content_bytes", edges_sql)
     self.assertIn("AS step_rank", edges_sql)
@@ -2243,33 +2245,36 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq show --dataset_view=ACL", recipe_c_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", recipe_c_norm)
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
-    self.assertIn(
-        "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
-        recipe_c_norm,
+    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", recipe_c_norm)
+    self.assertRegex(
+        recipe_c_norm.lower(),
+        r"first-time authorized view registration on `agent_analytics_raw`.*"
+        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
     )
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*.*"
-        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
+        r"first-time authorized view registration on `agent_analytics_raw`.*"
+        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
     )
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
-        r"\*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views "
-        r"require `roles/bigquery\.dataviewer` \+ \*\*`bigquery\.datasets\.setiampolicy`\*\*"
-        r"(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*(?:(?!\.\s).)*`roles/bigquery\.dataeditor`(?:(?!\.\s).)*on `agent_analytics_reporting`",
+        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views.*"
+        r"on `agent_analytics_reporting`\*\*(?:(?!\.\s).)*and `bigquery\.datasets\.update`\*\* on \*\*`agent_analytics_reporting`\*\*.*"
+        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
     )
-    self.assertIn(
-        "no extra `bigquery.datasets.update` grant on `agent_analytics_reporting` is needed",
+    self.assertRegex(
         recipe_c_norm.lower(),
-    )
-    self.assertNotRegex(
-        recipe_c_norm.lower(),
-        r"requires only `roles/bigquery\.dataviewer`(?:(?!\.\s).)*on `agent_analytics_raw`",
+        r"on `agent_analytics_raw`\*\*(?:(?!\.\s).)*requires only `roles/bigquery\.dataviewer` \(`bigquery\.tables\.getdata`\)"
+        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `agent_analytics_raw`",
     )
     self.assertNotRegex(
         recipe_c_norm.lower(),
-        r"grant `roles/bigquery\.dataeditor` \+ minimal custom `\{bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `agent_analytics_reporting`",
+        r"no\s+(?:extra\s+)?`bigquery\.datasets\.update`\s+grant(?:\s+on\s+`agent_analytics_reporting`)?\s+is\s+needed",
+    )
+    self.assertNotRegex(
+        recipe_c_norm.lower(),
+        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
     )
     self.assertNotIn(
         "fine-grained dataset acls**: initial registration uses bigquery.datasets.get + bigquery.datasets.update",
@@ -2385,6 +2390,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         }
         if "call_index" in hook_extra_attrs:
           t_attrs["call_index"] = hook_extra_attrs["call_index"]
+          t_attrs["call_index_inferred"] = False
         transcript_row = schema.make_row(
             event_type="LLM_RESPONSE",
             session_id=f"sess-pair-{privacy}-{sorted(hook_extra_attrs.items())}",
@@ -2451,6 +2457,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         }
         if "call_index" in hook_id_attrs:
           t_attrs["call_index"] = hook_id_attrs["call_index"]
+          t_attrs["call_index_inferred"] = False
         t_row = schema.make_row(
             event_type=t_evt,
             session_id=f"sess-1b-{case_name}",
@@ -2782,6 +2789,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "MODEL",
                 "step_index": 1,
                 "call_index": 1,
+                "call_index_inferred": False,
                 "model": "gemini-2.5-pro",
                 "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
             },
@@ -2883,6 +2891,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "MODEL",
                 "step_index": 1,
                 "call_index": 1,
+                "call_index_inferred": False,
                 "model": "gemini-2.5-pro",
                 "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
             },
@@ -3002,6 +3011,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         attrs["model"] = model
       if call_index is not None:
         attrs["call_index"] = call_index
+        attrs["call_index_inferred"] = False
       if exec_id is not None:
         attrs["execution_id"] = exec_id
       return schema.make_row(
@@ -3261,6 +3271,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "MODEL",
                 "step_index": 1,
                 "call_index": 1,
+                "call_index_inferred": False,
                 "model": "gemini-2.5-pro",
                 "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
             },
@@ -3286,6 +3297,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "MODEL",
                 "step_index": 1,
                 "call_index": 1,
+                "call_index_inferred": False,
                 "model": "gemini-2.5-pro",
                 "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
             },
@@ -3311,6 +3323,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "MODEL",
                 "step_index": 1,
                 "call_index": 1,
+                "call_index_inferred": False,
                 "model": "gemini-2.5-pro",
                 "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
             },
@@ -3336,6 +3349,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "MODEL",
                 "step_index": 1,
                 "call_index": 1,
+                "call_index_inferred": False,
                 "model": "gemini-2.5-pro",
                 "usage_metadata": {"total_token_count": 30, "uncached_input_token_count": 20, "candidates_token_count": 10},
             },
@@ -3938,21 +3952,22 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       self.assertEqual(h_res["dedup"][0]["total_latency_ms"], 250)
 
     # Pair H2: Equally rich duplicate rows differing only in latency_ms.total_ms
-    # deterministically select the larger total_ms regardless of input order.
-    lat_120_row = dict(
+    # deterministically select the numerically larger INT64 total_ms (100 > 99,
+    # opposite of lexicographic "99" > "100") regardless of input order.
+    lat_99_row = dict(
         measured_lat_row,
         event_id="evt-rank-latency-tie",
-        latency_ms=json.dumps({"total_ms": 120}),
+        latency_ms=json.dumps({"total_ms": 99}),
     )
-    lat_250_row = dict(
+    lat_100_row = dict(
         measured_lat_row,
         event_id="evt-rank-latency-tie",
-        latency_ms=json.dumps({"total_ms": 250}),
+        latency_ms=json.dumps({"total_ms": 100}),
     )
-    for ordered_rows in ([lat_120_row, lat_250_row], [lat_250_row, lat_120_row]):
+    for ordered_rows in ([lat_99_row, lat_100_row], [lat_100_row, lat_99_row]):
       h2_res = _eval_views_in_sqlite(ordered_rows)
       self.assertEqual(len(h2_res["dedup"]), 1)
-      self.assertEqual(h2_res["dedup"][0]["total_latency_ms"], 250)
+      self.assertEqual(h2_res["dedup"][0]["total_latency_ms"], 100)
 
     # Pair I: A real model name ('gpt-4o') beats '(unknown)', '', and NULL on
     # otherwise identical duplicate rows in both row orderings (even though
@@ -4037,6 +4052,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           "step_type": "PLANNER_RESPONSE",
           "step_index": 7,
           "call_index": 0,
+          "call_index_inferred": False,
           "agy_project": "proj-model-fill",
           "usage_metadata": {
               "prompt_token_count": 8,
@@ -4101,6 +4117,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                   "source": "MODEL",
                   "step_type": "PLANNER_RESPONSE",
                   "call_index": 0,
+                  "call_index_inferred": False,
                   "model": "model-own",
                   "agy_project": "proj-own-model",
                   "usage_metadata": {
@@ -4151,6 +4168,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "MODEL",
                 "step_type": "PLANNER_RESPONSE",
                 "call_index": 0,
+                "call_index_inferred": False,
                 "agy_project": "proj-ambig-model",
                 "usage_metadata": {
                     "prompt_token_count": 8,
@@ -4209,6 +4227,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "MODEL",
                 "step_type": "PLANNER_RESPONSE",
                 "call_index": 0,
+                "call_index_inferred": False,
                 "agy_project": "proj-ambig-null-hook",
                 "usage_metadata": {
                     "prompt_token_count": 8,
@@ -4267,6 +4286,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "MODEL",
                 "step_type": "PLANNER_RESPONSE",
                 "call_index": 0,
+                "call_index_inferred": False,
                 "agy_project": "proj-cascade-model",
                 "usage_metadata": {
                     "prompt_token_count": 8,
@@ -4287,6 +4307,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "MODEL",
                 "step_type": "PLANNER_RESPONSE",
                 "call_index": 0,
+                "call_index_inferred": False,
                 "model": "model-b",
                 "agy_project": "proj-cascade-model",
                 "usage_metadata": {
@@ -4350,6 +4371,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "MODEL",
                 "step_type": "PLANNER_RESPONSE",
                 "call_index": 0,
+                "call_index_inferred": False,
                 "agy_project": "proj-no-leak-model",
                 "usage_metadata": {
                     "prompt_token_count": 8,
@@ -4851,6 +4873,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 "source": "MODEL",
                 "step_index": 1,
                 "call_index": 1,
+                "call_index_inferred": False,
                 "model": "gemini-2.5-pro",
                 "usage_metadata": {"total_token_count": 55},
             },
@@ -4972,33 +4995,31 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq show --dataset_view=ACL", prereq_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", prereq_norm)
     self.assertNotRegex(" ".join(text.split()).lower(), r"bq update[^`\"')]*--dataset_view")
-    self.assertIn(
-        "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
-        prereq_norm,
+    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", prereq_norm)
+    self.assertRegex(
+        prereq_norm.lower(),
+        r"first-time authorized view registration on `\{raw_dataset\}`.*"
+        r"on `\{raw_dataset\}`\*\*(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`.*"
+        r"fine-grained dataset acls",
     )
     self.assertRegex(
         prereq_norm.lower(),
-        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`\{project\}\.\{raw_dataset\}`\*\*.*"
-        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
+        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views in `\{dataset\}`.*"
+        r"on `\{dataset\}`\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.update`\*\*.*"
+        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
     )
     self.assertRegex(
         prereq_norm.lower(),
-        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
-        r"\*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views "
-        r"require `roles/bigquery\.dataviewer` \+ \*\*`bigquery\.datasets\.setiampolicy`\*\*"
-        r"(?:(?!\.\s).)*on \*\*`\{project\}\.\{raw_dataset\}`\*\*(?:(?!\.\s).)*`roles/bigquery\.dataeditor`(?:(?!\.\s).)*on `\{dataset\}`",
-    )
-    self.assertIn(
-        "no extra `bigquery.datasets.update` grant on `{dataset}` is needed",
-        prereq_norm.lower(),
+        r"on `\{raw_dataset\}`\*\*(?:(?!\.\s).)*requires only `roles/bigquery\.dataviewer` \(`bigquery\.tables\.getdata`\)"
+        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\{raw_dataset\}`",
     )
     self.assertNotRegex(
         prereq_norm.lower(),
-        r"requires only `roles/bigquery\.dataviewer`(?:(?!\.\s).)*on `\{raw_dataset\}`",
+        r"no\s+(?:extra\s+)?`bigquery\.datasets\.update`\s+grant(?:\s+on\s+`\{dataset\}`)?\s+is\s+needed",
     )
     self.assertNotRegex(
         prereq_norm.lower(),
-        r"grant `roles/bigquery\.dataeditor` \+ minimal custom `\{bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `\{dataset\}`",
+        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
     )
     self.assertNotIn(
         "initial authorized view registration still uses `bigquery.datasets.get` + `bigquery.datasets.update`",
@@ -5010,32 +5031,30 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("fine-grained dataset acls", deploy_norm.lower())
     self.assertIn("bq show --dataset_view=ACL", deploy_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", deploy_norm)
-    self.assertIn(
-        "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
-        deploy_norm,
-    )
+    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", deploy_norm)
     self.assertRegex(
         deploy_norm.lower(),
+        r"first-time authorized view registration on `\$\{raw_dataset\}`.*"
         r"under \*\*default dataset acls\*\*(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*.*"
-        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
+        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*",
     )
     self.assertRegex(
         deploy_norm.lower(),
-        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
-        r"\*\*and\*\* later `create or replace view` upgrades require `roles/bigquery\.dataviewer` \+ \*\*`bigquery\.datasets\.setiampolicy`\*\*"
-        r"(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*(?:(?!\.\s).)*`roles/bigquery\.dataeditor`(?:(?!\.\s).)*on `\$\{dataset\}`",
+        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views.*"
+        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*.*"
+        r"`roles/bigquery\.dataeditor` alone does \*\*not\*\* include `bigquery\.datasets\.update`",
     )
-    self.assertIn(
-        "no extra `bigquery.datasets.update` grant on `${dataset}` is needed",
-        deploy_norm.lower(),
-    )
-    self.assertNotRegex(
-        deploy_norm.lower(),
-        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*",
-    )
-    self.assertNotRegex(
+    self.assertRegex(
         deploy_norm.lower(),
         r"does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\$\{raw_dataset\}`",
+    )
+    self.assertNotRegex(
+        deploy_norm.lower(),
+        r"no\s+(?:extra\s+)?`bigquery\.datasets\.update`\s+grant(?:\s+on\s+`\$\{dataset\}`)?\s+is\s+needed",
+    )
+    self.assertNotRegex(
+        deploy_norm.lower(),
+        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
     )
     self.assertNotIn(
         "suffices for initial authorized view registration and—under **default dataset acls**",
@@ -5147,7 +5166,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       def fire(
           event: str,
           _conv_id: str = sub_conv_id,
-          _tfile: pathlib.Path = sub_tfile,
+          _tfile: Path = sub_tfile,
           _env: dict[str, str] = sub_env,
           _out: list[dict[str, object]] = emitted,
           **fields: object,
@@ -5629,6 +5648,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                     "step_type": "PLANNER_RESPONSE",
                     "model": "gemini-2.5-pro",
                     "call_index": 0,
+                    "call_index_inferred": False,
                     "step_index": -1,
                     "agy_project": "proj-sib-2",
                     "usage_metadata": {"prompt_token_count": 1, "uncached_input_token_count": 1, "candidates_token_count": 1, "total_token_count": 2},
@@ -5660,6 +5680,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                   "source": "MODEL",
                   "step_type": "PLANNER_RESPONSE",
                   "call_index": 0,
+                  "call_index_inferred": False,
                   "step_index": 1,
                   "agy_project": str(h_valid_attrs["agy_project"]),
                   "usage_metadata": {"prompt_token_count": 6, "uncached_input_token_count": 6, "candidates_token_count": 3, "total_token_count": 9},
@@ -5686,11 +5707,14 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         ("full", "mixed_text_tool_stop_direct"),
         ("full", "text_only_post_tool_use"),
         ("full", "text_only_stop_direct"),
-        ("full", "matching_text_inferred_collapses"),
+        ("full", "matching_text_inferred_stays_separate"),
         ("full", "single_call_late_flush_collapses"),
         ("full", "single_call_text_and_tool_collapses"),
         ("full", "late_call0_flush_bounded"),
         ("full", "ambiguous_text_post_invocation"),
+        ("full", "ambiguous_text_post_invocation_then_late_call0"),
+        ("full", "ambiguous_thinking_post_invocation"),
+        ("full", "call0_flushes_during_call1_post_invocation"),
         ("metadata_only", "post_invocation"),
         ("metadata_only", "stop_direct"),
         ("metadata_only", "mixed_text_tool_post_tool_use"),
@@ -5699,6 +5723,10 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         ("metadata_only", "text_only_stop_direct"),
         ("metadata_only", "matching_text_inferred_stays_separate"),
         ("metadata_only", "single_call_late_flush_collapses"),
+        ("metadata_only", "ambiguous_text_post_invocation"),
+        ("metadata_only", "ambiguous_text_post_invocation_then_late_call0"),
+        ("metadata_only", "ambiguous_thinking_post_invocation"),
+        ("metadata_only", "call0_flushes_during_call1_post_invocation"),
     ):
         tc_label = f"twocall_{privacy}_{tail_via}"
         tc_pd = plugin_data / tc_label
@@ -5736,7 +5764,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         def tc_fire(
             event: str,
             _cid: str = f"conv-{tc_label}",
-            _tf: pathlib.Path = tc_tfile,
+            _tf: Path = tc_tfile,
             _ev: dict[str, str] = tc_env,
             _out: list[dict[str, object]] = tc_emitted,
             **fields: object,
@@ -5785,20 +5813,35 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         else:
           tc_fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
           call1_step: dict[str, object] = {
-              "step_index": 2 if tail_via == "late_call0_flush_bounded" else 1,
+              "step_index": (
+                  2
+                  if tail_via in (
+                      "late_call0_flush_bounded",
+                      "ambiguous_text_post_invocation_then_late_call0",
+                  )
+                  else 1
+              ),
               "type": "PLANNER_RESPONSE",
               "status": "DONE",
-              "input_tokens": 20,
-              "output_tokens": 5,
+              "input_tokens": 10 if tail_via == "call0_flushes_during_call1_post_invocation" else 20,
+              "output_tokens": 4 if tail_via == "call0_flushes_during_call1_post_invocation" else 5,
           }
-          if tail_via == "ambiguous_text_post_invocation":
+          if tail_via in (
+              "ambiguous_text_post_invocation",
+              "ambiguous_text_post_invocation_then_late_call0",
+          ):
             call1_step["content"] = "Done checking."
+          elif tail_via == "ambiguous_thinking_post_invocation":
+            call1_step["content"] = ""
+            call1_step["thinking"] = "Checking repository state."
+          elif tail_via == "call0_flushes_during_call1_post_invocation":
+            call1_step["content"] = "Let me check."
           elif tail_via in ("mixed_text_tool_post_tool_use", "mixed_text_tool_stop_direct"):
             call1_step["content"] = "Checking file."
             call1_step["tool_calls"] = [{"id": "tc-1", "name": "run_command", "args": {"cmd": "ls"}}]
           elif tail_via in ("text_only_post_tool_use", "text_only_stop_direct"):
             call1_step["content"] = "Final answer."
-          elif tail_via in ("matching_text_inferred_collapses", "matching_text_inferred_stays_separate"):
+          elif tail_via == "matching_text_inferred_stays_separate":
             call1_step["content"] = "Let me check."
           else:
             call1_step["tool_calls"] = [{"id": "tc-1", "name": "run_command", "args": {"cmd": "ls"}}]
@@ -5811,21 +5854,43 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
                 toolCallId="tc-1",
                 toolStatus="DONE",
             )
-          if tail_via in ("post_invocation", "late_call0_flush_bounded", "ambiguous_text_post_invocation"):
+          if tail_via in ("post_invocation", "late_call0_flush_bounded"):
             tc_fire("PostInvocation", invocationNum=1, modelOutput="", modelName="gemini-2.5-pro")
-          if tail_via == "late_call0_flush_bounded":
+          elif tail_via in (
+              "ambiguous_text_post_invocation",
+              "ambiguous_text_post_invocation_then_late_call0",
+              "call0_flushes_during_call1_post_invocation",
+          ):
+            tc_fire(
+                "PostInvocation",
+                invocationNum=1,
+                modelOutput="Done checking.",
+                modelName="gemini-2.5-pro",
+            )
+          elif tail_via == "ambiguous_thinking_post_invocation":
+            tc_fire(
+                "PostInvocation",
+                invocationNum=1,
+                modelOutput="",
+                modelThinking="Checking repository state.",
+                modelName="gemini-2.5-pro",
+            )
+          if tail_via in (
+              "late_call0_flush_bounded",
+              "ambiguous_text_post_invocation_then_late_call0",
+          ):
+            late_call0_step: dict[str, object] = {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Let me check.",
+                "input_tokens": 10,
+                "output_tokens": 4,
+            }
+            if tail_via == "late_call0_flush_bounded":
+              late_call0_step["tool_calls"] = [{"id": "tc-0", "name": "list_dir", "args": {}}]
             with tc_tfile.open("a", encoding="utf-8") as fh:
-              fh.write(
-                  json.dumps({
-                      "step_index": 1,
-                      "type": "PLANNER_RESPONSE",
-                      "status": "DONE",
-                      "content": "Let me check.",
-                      "tool_calls": [{"id": "tc-0", "name": "list_dir", "args": {}}],
-                      "input_tokens": 10,
-                      "output_tokens": 4,
-                  }) + "\n"
-              )
+              fh.write(json.dumps(late_call0_step) + "\n")
           tc_fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
 
         tc_eval = _eval_views_in_sqlite(tc_emitted)
@@ -5833,7 +5898,6 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         single_expected = tail_via in (
             "single_call_text_and_tool_collapses",
             "single_call_late_flush_collapses",
-            "matching_text_inferred_collapses",
         )
         expected_calls = 1 if single_expected else 2
         self.assertEqual(
@@ -5848,19 +5912,39 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         )
         expected_tokens = (
             14
-            if tail_via in ("single_call_text_and_tool_collapses", "single_call_late_flush_collapses")
-            else (39 if tail_via == "late_call0_flush_bounded" else 25)
+            if tail_via in (
+                "single_call_text_and_tool_collapses",
+                "single_call_late_flush_collapses",
+                "call0_flushes_during_call1_post_invocation",
+            )
+            else (
+                39
+                if tail_via in (
+                    "late_call0_flush_bounded",
+                    "ambiguous_text_post_invocation_then_late_call0",
+                )
+                else 25
+            )
         )
         self.assertEqual(
             sum(r["total_token_count"] for r in tc_eval["by_model"]),
             expected_tokens,
             f"[{tc_label}] Daily model rollup must keep expected tokens ({expected_tokens})",
         )
-        if single_expected or tail_via == "late_call0_flush_bounded":
+        if single_expected or tail_via in (
+            "late_call0_flush_bounded",
+            "ambiguous_text_post_invocation_then_late_call0",
+        ):
           self.assertEqual(
               sum(r["is_hook_fallback"] for r in tc_dedup_llms),
               0,
               f"[{tc_label}] Real Call 0 transcript row must collapse Call 0 hook fallback",
+          )
+        elif tail_via == "call0_flushes_during_call1_post_invocation":
+          self.assertEqual(
+              sum(r["is_hook_fallback"] for r in tc_dedup_llms),
+              1,
+              f"[{tc_label}] Call 0 must upgrade to MODEL while Call 1 stays preserved via hook fallback",
           )
         tx_emitted_llms = [
             json.loads(str(r["attributes"]))
@@ -5878,7 +5962,6 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             "mixed_text_tool_stop_direct",
             "text_only_post_tool_use",
             "text_only_stop_direct",
-            "matching_text_inferred_collapses",
             "matching_text_inferred_stays_separate",
         ):
           self.assertEqual(
@@ -6200,7 +6283,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             2,
         ),
         (
-            "positive_control_same_timestamp_matching_content",
+            "same_timestamp_matching_content_stays_separate_on_inferred_row",
             "2026-04-01T10:00:00.250000Z",
             "2026-04-01T10:00:00.250000Z",
             {"content": "Exact same reply.", "content_bytes": 17},
@@ -6208,7 +6291,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             None,
             1,
             "full",
-            1,
+            2,
         ),
         (
             "positive_control_exact_step_index_match_on_inferred_row",
@@ -6287,6 +6370,698 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             expected_count,
             f"[{label}] expected {expected_count} dedup LLM row(s), got {dedup_llms}",
         )
+
+  def test_post_invocation_explicit_matching_handles_step_baseline_truncation_and_whitespace(
+      self,
+  ) -> None:
+    """Verifies PostInvocation step-baseline contradiction, truncated matches, and whitespace output."""
+    ws = self.root / "ws_post_inv_edges"
+    ws.mkdir()
+
+    def _new_session(label: str, privacy: str) -> tuple[Path, list[dict[str, object]], object]:
+      pd = self.root / f"pd_{label}"
+      pd.mkdir()
+      gpath = config.save_global_config(
+          {
+              "defaults": {
+                  "enabled": True,
+                  "gcp_project": "demo-gcp",
+                  "dataset": "agent_analytics",
+                  "agy_project": f"proj-{label}",
+                  "privacy_mode": privacy,
+              }
+          },
+          env={**self.base_env, "BQAA_CONFIG_PATH": str(self.root / f"cfg_{label}.json")},
+      )
+      env = {
+          **self.base_env,
+          "PLUGIN_DATA": str(pd),
+          "BQAA_CONFIG_PATH": str(gpath),
+      }
+      tfile = self.root / f"{label}.jsonl"
+      tfile.write_text(
+          json.dumps({
+              "step_index": 0,
+              "source": "USER_EXPLICIT",
+              "type": "USER_INPUT",
+              "status": "DONE",
+              "content": "check repo",
+          }) + "\n",
+          encoding="utf-8",
+      )
+      emitted: list[dict[str, object]] = []
+
+      def _fire(
+          event: str,
+          _cid: str = f"conv-{label}",
+          _tf: Path = tfile,
+          _ev: dict[str, str] = env,
+          _out: list[dict[str, object]] = emitted,
+          **fields: object,
+      ) -> None:
+        hook_entrypoint.handle_hook(
+            event,
+            {
+                "conversationId": _cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(_tf),
+                "executionId": f"exec-{_cid}",
+                **fields,
+            },
+            env=_ev,
+            enqueue_fn=lambda _c, r: _out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+
+      return tfile, emitted, _fire
+
+    for privacy in ("full", "metadata_only"):
+      # 1. Three-call turn without initialNumSteps: Call 0 lags, Call 1 (step 2)
+      #    resolves, Call 2 sets pre_inv_step_baseline=3, then Call 0 (step 1)
+      #    flushes during Call 2 PostInvocation (even with identical text), and
+      #    Call 2 (step 3) flushes at Stop -> 3 MODEL calls, 75 tokens, 0 fallbacks.
+      with self.subTest(case=f"three_call_pre_baseline_late_flush_{privacy}"):
+        tfile, emitted, fire = _new_session(f"3call_base_{privacy}", privacy)
+        fire("SessionStart")
+        fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+        fire("PostInvocation", invocationNum=0, modelOutput="Step zero.", modelName="gemini-2.5-pro")
+        time.sleep(0.02)
+        fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+        with tfile.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 2,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "Step one.",
+                  "input_tokens": 20,
+                  "output_tokens": 5,
+              }) + "\n"
+          )
+        fire("PostInvocation", invocationNum=1, modelOutput="Step one.", modelName="gemini-2.5-pro")
+        time.sleep(0.02)
+        fire("PreInvocation", invocationNum=2, modelName="gemini-2.5-pro")
+        with tfile.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 1,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "Step zero.",
+                  "input_tokens": 20,
+                  "output_tokens": 5,
+              }) + "\n"
+          )
+        fire("PostInvocation", invocationNum=2, modelOutput="Step zero.", modelName="gemini-2.5-pro")
+        time.sleep(0.02)
+        with tfile.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 3,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "Step zero.",
+                  "input_tokens": 20,
+                  "output_tokens": 5,
+              }) + "\n"
+          )
+        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        ev = _eval_views_in_sqlite(emitted)
+        dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(len(dedup_llms), 3, f"[{privacy}] expected 3 calls, got {dedup_llms}")
+        self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 0)
+        self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 3)
+        self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 75)
+
+      # 2a. Transcript step with truncated_fields=["content"] matching Call 1.
+      # 2b. Prefix-truncated hook modelOutput (>=16 chars) matching Call 1.
+      for sub_name, step_content, step_trunc, hook_out in (
+          (
+              "truncated_transcript_fields",
+              "Completed detailed repository audit",
+              ["content"],
+              "Completed detailed repository audit and verified all checks.",
+          ),
+          (
+              "truncated_transcript_suffix_stem",
+              "Completed detailed repository...[TRUNCATED]",
+              ["content"],
+              "Completed detailed repository audit and verified all checks.",
+          ),
+          (
+              "prefix_truncated_hook_output",
+              "Completed detailed repository audit and verified all checks.",
+              None,
+              "Completed detailed repository audit",
+          ),
+      ):
+        with self.subTest(case=f"{sub_name}_{privacy}"):
+          tfile, emitted, fire = _new_session(f"{sub_name}_{privacy}", privacy)
+          fire("SessionStart")
+          fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+          fire("PostInvocation", invocationNum=0, modelOutput="Let me check.", modelName="gemini-2.5-pro")
+          time.sleep(0.02)
+          fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+          step_rec: dict[str, object] = {
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": step_content,
+              "input_tokens": 20,
+              "output_tokens": 5,
+          }
+          if step_trunc is not None:
+            step_rec["truncated_fields"] = step_trunc
+          with tfile.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(step_rec) + "\n")
+          fire("PostInvocation", invocationNum=1, modelOutput=hook_out, modelName="gemini-2.5-pro")
+          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          ev = _eval_views_in_sqlite(emitted)
+          dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+          self.assertEqual(len(dedup_llms), 2, f"[{sub_name}/{privacy}] got {dedup_llms}")
+          self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 1)
+          self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 2)
+          self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 25)
+
+      # 2c. Short non-truncated prefix ("OK" vs "OK, let me check.") MUST NOT match Call 1.
+      with self.subTest(case=f"short_non_truncated_prefix_no_match_{privacy}"):
+        tfile, emitted, fire = _new_session(f"short_pfx_{privacy}", privacy)
+        fire("SessionStart")
+        fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+        fire("PostInvocation", invocationNum=0, modelOutput="OK", modelName="gemini-2.5-pro")
+        time.sleep(0.02)
+        fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+        with tfile.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 1,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "OK",
+                  "input_tokens": 10,
+                  "output_tokens": 4,
+              }) + "\n"
+          )
+        fire("PostInvocation", invocationNum=1, modelOutput="OK, let me check.", modelName="gemini-2.5-pro")
+        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        ev = _eval_views_in_sqlite(emitted)
+        dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(len(dedup_llms), 2, f"[{privacy}] got {dedup_llms}")
+        self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 1)
+        self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 2)
+        self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 14)
+
+      # 3. Whitespace-only modelOutput="   " (and whitespace-only modelThinking="   ")
+      #    contradicts Call 0's non-whitespace step -> Call 0 upgrades to MODEL,
+      #    Call 1 stays preserved via hook fallback (2 calls, 14 tokens, 1 fallback).
+      for ws_name, post1_kw in (
+          ("whitespace_only_output", {"modelOutput": "   "}),
+          ("whitespace_only_thinking", {"modelOutput": "", "modelThinking": "   "}),
+      ):
+        with self.subTest(case=f"{ws_name}_{privacy}"):
+          tfile, emitted, fire = _new_session(f"{ws_name}_{privacy}", privacy)
+          fire("SessionStart")
+          fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+          fire("PostInvocation", invocationNum=0, modelOutput="Let me check.", modelName="gemini-2.5-pro")
+          time.sleep(0.02)
+          fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+          with tfile.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Let me check.",
+                    "input_tokens": 10,
+                    "output_tokens": 4,
+                }) + "\n"
+            )
+          fire("PostInvocation", invocationNum=1, modelName="gemini-2.5-pro", **post1_kw)
+          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          ev = _eval_views_in_sqlite(emitted)
+          dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+          self.assertEqual(len(dedup_llms), 2, f"[{ws_name}/{privacy}] got {dedup_llms}")
+          self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 1)
+          self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 2)
+          self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 14)
+
+      # 4. Short truncated stems (<16 chars) MUST NOT false-match Call 1 or invert
+      #    call_index attribution on a subsequent Stop flush.
+      for probe_name, call0_out, step1_content, call1_out, stop_step2 in (
+          (
+              "short_trunc_stem_a_dots",
+              "a...",
+              "a...",
+              "all checks passed successfully.",
+              None,
+          ),
+          (
+              "short_trunc_stem_i_marker_no_inversion",
+              "I...[TRUNCATED]",
+              "I...[TRUNCATED]",
+              "In conclusion, done.",
+              "In conclusion, done.",
+          ),
+          (
+              "short_trunc_stem_dots_only",
+              "...",
+              "...",
+              "...done",
+              None,
+          ),
+      ):
+        with self.subTest(case=f"{probe_name}_{privacy}"):
+          tfile, emitted, fire = _new_session(f"{probe_name}_{privacy}", privacy)
+          fire("SessionStart")
+          fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+          fire("PostInvocation", invocationNum=0, modelOutput=call0_out, modelName="gemini-2.5-pro")
+          time.sleep(0.02)
+          fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+          with tfile.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": step1_content,
+                    "truncated_fields": ["content"],
+                    "input_tokens": 10,
+                    "output_tokens": 4,
+                }) + "\n"
+            )
+          fire("PostInvocation", invocationNum=1, modelOutput=call1_out, modelName="gemini-2.5-pro")
+          if stop_step2 is not None:
+            time.sleep(0.02)
+            with tfile.open("a", encoding="utf-8") as fh:
+              fh.write(
+                  json.dumps({
+                      "step_index": 2,
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      "content": stop_step2,
+                      "input_tokens": 20,
+                      "output_tokens": 5,
+                  }) + "\n"
+              )
+          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          raw_llms = [
+              (
+                  json.loads(str(r["attributes"])).get("source"),
+                  json.loads(str(r["attributes"])).get("call_index"),
+                  json.loads(str(r["attributes"])).get("step_index"),
+              )
+              for r in emitted
+              if r["event_type"] == "LLM_RESPONSE"
+          ]
+          self.assertIn(
+              ("hook", 1, None),
+              raw_llms,
+              f"[{probe_name}/{privacy}] Call 1 hook fallback must not be dropped: {raw_llms}",
+          )
+          self.assertNotIn(
+              ("MODEL", 1, 1),
+              raw_llms,
+              f"[{probe_name}/{privacy}] Short truncated stem must not steal call_index=1: {raw_llms}",
+          )
+          if stop_step2 is not None:
+            self.assertNotIn(
+                ("MODEL", 0, 2),
+                raw_llms,
+                f"[{probe_name}/{privacy}] Call 1 step_index=2 must not get inverted call_index=0: {raw_llms}",
+            )
+
+      # 5. Unrelated truncated_fields=["tool_calls"] must not treat intact
+      #    content="OK" as truncated: it must not match Call 1 and must cleanly
+      #    contradict Call 1 so Call 0 upgrades to MODEL while Call 1 keeps its hook fallback.
+      with self.subTest(case=f"unrelated_tool_calls_truncated_field_{privacy}"):
+        tfile, emitted, fire = _new_session(f"trunc_tc_{privacy}", privacy)
+        fire("SessionStart")
+        fire("PreInvocation", invocationNum=0, lastUserInput="check repo", modelName="gemini-2.5-pro")
+        fire("PostInvocation", invocationNum=0, modelOutput="OK", modelName="gemini-2.5-pro")
+        time.sleep(0.02)
+        fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+        with tfile.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 1,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "OK",
+                  "truncated_fields": ["tool_calls"],
+                  "input_tokens": 10,
+                  "output_tokens": 4,
+              }) + "\n"
+          )
+        fire("PostInvocation", invocationNum=1, modelOutput="OK, let me check.", modelName="gemini-2.5-pro")
+        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        raw_llms = [
+            (
+                json.loads(str(r["attributes"])).get("source"),
+                json.loads(str(r["attributes"])).get("call_index"),
+                json.loads(str(r["attributes"])).get("step_index"),
+            )
+            for r in emitted
+            if r["event_type"] == "LLM_RESPONSE"
+        ]
+        self.assertEqual(
+            raw_llms,
+            [("hook", 0, None), ("MODEL", 0, 1), ("hook", 1, None)],
+            f"[{privacy}] Expected Call 0 MODEL + Call 1 hook fallback, got {raw_llms}",
+        )
+        ev = _eval_views_in_sqlite(emitted)
+        dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(len(dedup_llms), 2, f"[{privacy}] got {dedup_llms}")
+        self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 1)
+        self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 2)
+        self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 14)
+
+  def test_historical_main_rows_without_call_index_provenance_preserve_call_history(
+      self,
+  ) -> None:
+    """Migration replay: origin/main rows lacking call_index_inferred stay ambiguous without shared step_index."""
+    writer_meta = {
+        "plugin": "bigquery-agent-analytics-antigravity",
+        "version": "0.1.0",
+        "mode": "hook+transcript",
+    }
+
+    def _mk_legacy_row(
+        *,
+        event_id: str,
+        ts: str,
+        content_obj: dict[str, object],
+        attrs_obj: dict[str, object],
+    ) -> dict[str, object]:
+      return {
+          "timestamp": ts,
+          "event_id": event_id,
+          "event_type": "LLM_RESPONSE",
+          "agent": "proj-legacy-migration",
+          "session_id": "sess-legacy-migration",
+          "invocation_id": "sess-legacy-migration:inv-1",
+          "user_id": "dev@example.com",
+          "trace_id": "a" * 32,
+          "span_id": event_id[:16],
+          "parent_span_id": "b" * 16,
+          "content": json.dumps(content_obj),
+          "content_parts": [],
+          "attributes": json.dumps(attrs_obj),
+          "latency_ms": None,
+          "status": "OK",
+          "error_message": None,
+          "is_truncated": False,
+      }
+
+    for privacy in ("full", "metadata_only"):
+      for order_label, h_ts, t_ts in (
+          ("hook_before_tx", "2026-04-01T10:00:00.100000Z", "2026-04-01T10:00:01.000000Z"),
+          ("hook_after_tx", "2026-04-01T10:00:01.000000Z", "2026-04-01T10:00:00.000000Z"),
+      ):
+        h_content = (
+            {"content": "Checking.", "content_bytes": 9}
+            if privacy == "full"
+            else {"content_bytes": 9}
+        )
+        t_content = (
+            {"content": "Checking.", "content_bytes": 9}
+            if privacy == "full"
+            else {"content_bytes": 9}
+        )
+        # Exact origin/main writer shape: Call 0 hook fallback (step_index absent,
+        # call_index=0) + Call 1 transcript PLANNER_RESPONSE assigned oldest pending
+        # call_index=0 with step_index=1 and NO call_index_inferred key in attributes.
+        with self.subTest(case=f"legacy_no_shared_step_{privacy}_{order_label}"):
+          h_row = _mk_legacy_row(
+              event_id="leg-h0-0000000001",
+              ts=h_ts,
+              content_obj=h_content,
+              attrs_obj={
+                  "source": "hook",
+                  "transcript_pending": True,
+                  "call_index": 0,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-legacy-migration",
+                  "privacy_mode": privacy,
+                  "writer": writer_meta,
+              },
+          )
+          t_row = _mk_legacy_row(
+              event_id="leg-t1-0000000002",
+              ts=t_ts,
+              content_obj=t_content,
+              attrs_obj={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 1,
+                  "call_index": 0,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-legacy-migration",
+                  "privacy_mode": privacy,
+                  "writer": writer_meta,
+                  "usage_metadata": {
+                      "prompt_token_count": 20,
+                      "uncached_input_token_count": 20,
+                      "candidates_token_count": 5,
+                      "total_token_count": 25,
+                  },
+              },
+          )
+          ev = _eval_views_in_sqlite([h_row, t_row])
+          dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+          self.assertEqual(
+              len(dedup_llms),
+              2,
+              f"[{privacy}/{order_label}] Historical main rows without provenance must stay 2 calls: {dedup_llms}",
+          )
+          self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 2)
+          self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 25)
+
+        # Positive control on historical origin/main rows: shared native step_index=1
+        # STILL collapses cleanly to 1 call even without call_index_inferred.
+        with self.subTest(case=f"legacy_shared_step_collapses_{privacy}_{order_label}"):
+          h_row = _mk_legacy_row(
+              event_id="leg-hs0-000000001",
+              ts=h_ts,
+              content_obj=h_content,
+              attrs_obj={
+                  "source": "hook",
+                  "transcript_pending": True,
+                  "call_index": 0,
+                  "step_index": 1,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-legacy-migration",
+                  "privacy_mode": privacy,
+                  "writer": writer_meta,
+              },
+          )
+          t_row = _mk_legacy_row(
+              event_id="leg-ts1-000000002",
+              ts=t_ts,
+              content_obj=t_content,
+              attrs_obj={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 1,
+                  "call_index": 0,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-legacy-migration",
+                  "privacy_mode": privacy,
+                  "writer": writer_meta,
+                  "usage_metadata": {
+                      "prompt_token_count": 20,
+                      "uncached_input_token_count": 20,
+                      "candidates_token_count": 5,
+                      "total_token_count": 25,
+                  },
+              },
+          )
+          ev = _eval_views_in_sqlite([h_row, t_row])
+          dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+          self.assertEqual(
+              len(dedup_llms),
+              1,
+              f"[{privacy}/{order_label}] Historical rows sharing native step_index must collapse to 1: {dedup_llms}",
+          )
+          self.assertEqual(dedup_llms[0]["is_hook_fallback"], 0)
+          self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 1)
+
+  def test_shared_step_index_overrides_guessed_call_index_without_merging_identical_replies(
+      self,
+  ) -> None:
+    """Identical replies never confirm inferred call_index, while shared step_index overrides guessed call_index."""
+    writer_meta = {
+        "plugin": "bigquery-agent-analytics-antigravity",
+        "version": "0.1.0",
+        "mode": "hook+transcript",
+    }
+
+    def _mk_row(
+        *,
+        event_id: str,
+        ts: str,
+        content_obj: dict[str, object],
+        attrs_obj: dict[str, object],
+    ) -> dict[str, object]:
+      return {
+          "timestamp": ts,
+          "event_id": event_id,
+          "event_type": "LLM_RESPONSE",
+          "agent": "proj-step-override",
+          "session_id": "sess-step-override",
+          "invocation_id": "sess-step-override:inv-1",
+          "user_id": "dev@example.com",
+          "trace_id": "c" * 32,
+          "span_id": event_id[:16],
+          "parent_span_id": "d" * 16,
+          "content": json.dumps(content_obj),
+          "content_parts": [],
+          "attributes": json.dumps(attrs_obj),
+          "latency_ms": None,
+          "status": "OK",
+          "error_message": None,
+          "is_truncated": False,
+      }
+
+    for privacy in ("full", "metadata_only"):
+      reply_content = (
+          {"content": "Checking.", "content_bytes": 9}
+          if privacy == "full"
+          else {"content_bytes": 9}
+      )
+      for order_label, h0_ts, h1_ts, t1_ts in (
+          (
+              "hook_after_tx",
+              "2026-04-01T10:00:02.500000Z",
+              "2026-04-01T10:00:03.000000Z",
+              "2026-04-01T10:00:02.000000Z",
+          ),
+          (
+              "hook_before_tx",
+              "2026-04-01T10:00:01.000000Z",
+              "2026-04-01T10:00:02.000000Z",
+              "2026-04-01T10:00:03.000000Z",
+          ),
+      ):
+        # Case A: Two back-to-back calls both saying "Checking." where Call 1's
+        # transcript has guessed call_index=0 (call_index_inferred=True) and no
+        # shared step_index -> MUST remain 2 distinct calls (never merged by text).
+        with self.subTest(case=f"two_calls_identical_checking_{privacy}_{order_label}"):
+          rows_a = [
+              _mk_row(
+                  event_id="ov-h0-00000000001",
+                  ts=h0_ts,
+                  content_obj=reply_content,
+                  attrs_obj={
+                      "source": "hook",
+                      "transcript_pending": True,
+                      "call_index": 0,
+                      "model": "gemini-2.5-pro",
+                      "agy_project": "proj-step-override",
+                      "privacy_mode": privacy,
+                      "writer": writer_meta,
+                  },
+              ),
+              _mk_row(
+                  event_id="ov-t1-00000000002",
+                  ts=t1_ts,
+                  content_obj=reply_content,
+                  attrs_obj={
+                      "step_type": "PLANNER_RESPONSE",
+                      "source": "MODEL",
+                      "step_index": 1,
+                      "call_index": 0,
+                      "call_index_inferred": True,
+                      "model": "gemini-2.5-pro",
+                      "agy_project": "proj-step-override",
+                      "privacy_mode": privacy,
+                      "writer": writer_meta,
+                      "usage_metadata": {
+                          "prompt_token_count": 20,
+                          "uncached_input_token_count": 20,
+                          "candidates_token_count": 5,
+                          "total_token_count": 25,
+                      },
+                  },
+              ),
+          ]
+          ev_a = _eval_views_in_sqlite(rows_a)
+          dedup_a = [r for r in ev_a["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+          self.assertEqual(
+              len(dedup_a),
+              2,
+              f"[{privacy}/{order_label}] Identical 'Checking.' replies must stay 2 calls: {dedup_a}",
+          )
+          self.assertEqual(sum(r["llm_calls"] for r in ev_a["by_model"]), 2)
+
+        # Case B: Call 0 hook fallback (call_index=0, step_index=None, "Checking."),
+        # Call 1 hook fallback (call_index=1, step_index=2, "Checking."), and
+        # Call 1 transcript (step_index=2, guessed call_index=0, call_index_inferred=True).
+        # Real shared step_index=2 MUST pair Call 1 hook with Call 1 transcript,
+        # leaving Call 0 hook intact -> 2 distinct calls total.
+        with self.subTest(case=f"shared_step_overrides_guessed_call_{privacy}_{order_label}"):
+          rows_b = [
+              _mk_row(
+                  event_id="ov-b-h0-000000001",
+                  ts=h0_ts,
+                  content_obj=reply_content,
+                  attrs_obj={
+                      "source": "hook",
+                      "transcript_pending": True,
+                      "call_index": 0,
+                      "model": "gemini-2.5-pro",
+                      "agy_project": "proj-step-override",
+                      "privacy_mode": privacy,
+                      "writer": writer_meta,
+                  },
+              ),
+              _mk_row(
+                  event_id="ov-b-h1-000000002",
+                  ts=h1_ts,
+                  content_obj=reply_content,
+                  attrs_obj={
+                      "source": "hook",
+                      "transcript_pending": True,
+                      "call_index": 1,
+                      "step_index": 2,
+                      "model": "gemini-2.5-pro",
+                      "agy_project": "proj-step-override",
+                      "privacy_mode": privacy,
+                      "writer": writer_meta,
+                  },
+              ),
+              _mk_row(
+                  event_id="ov-b-t1-000000003",
+                  ts=t1_ts,
+                  content_obj=reply_content,
+                  attrs_obj={
+                      "step_type": "PLANNER_RESPONSE",
+                      "source": "MODEL",
+                      "step_index": 2,
+                      "call_index": 0,
+                      "call_index_inferred": True,
+                      "model": "gemini-2.5-pro",
+                      "agy_project": "proj-step-override",
+                      "privacy_mode": privacy,
+                      "writer": writer_meta,
+                      "usage_metadata": {
+                          "prompt_token_count": 20,
+                          "uncached_input_token_count": 20,
+                          "candidates_token_count": 5,
+                          "total_token_count": 25,
+                      },
+                  },
+              ),
+          ]
+          ev_b = _eval_views_in_sqlite(rows_b)
+          dedup_b = [r for r in ev_b["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+          self.assertEqual(
+              {r["event_id"] for r in dedup_b},
+              {"ov-b-h0-000000001", "ov-b-t1-000000003"},
+              f"[{privacy}/{order_label}] Shared step_index=2 must collapse Call 1 hook and keep Call 0 hook: {dedup_b}",
+          )
+          self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_b), 1)
+          self.assertEqual(sum(r["llm_calls"] for r in ev_b["by_model"]), 2)
+          self.assertEqual(sum(r["total_token_count"] for r in ev_b["by_model"]), 25)
 
 
 if __name__ == "__main__":

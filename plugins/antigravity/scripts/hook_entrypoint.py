@@ -664,10 +664,15 @@ def _planner_call_indices_for_steps(
     emitted_planner_call_indices: set[int] | None = None,
     strict_ambiguous: bool = False,
     inferred_out: list[bool] | None = None,
+    explicit_call_output: str = "",
+    explicit_call_thinking: str = "",
+    explicit_call_model: str = "",
+    min_explicit_step: int | None = None,
 ) -> list[int | None]:
   seen_step_indices: set[int] = set()
   explicit_call_indices: list[int] = []
   target_steps: list[int | None] = []
+  target_step_objs: list[dict[str, Any]] = []
   target_is_tool_only: list[bool] = []
   for s in steps:
     s_idx = s.get("step_index")
@@ -689,6 +694,7 @@ def _planner_call_indices_for_steps(
       explicit_call_indices.append(raw_step_call)
       continue
     target_steps.append(s_idx if has_int_idx else None)
+    target_step_objs.append(s)
     has_text = any(
         str(s.get(k) or "").strip()
         for k in ("content", "response", "text", "thinking")
@@ -841,6 +847,173 @@ def _planner_call_indices_for_steps(
           used_calls.add(cand)
           if is_ambig:
             inferred[pos] = True
+    elif explicit_call_num is not None and explicit_call_num in rem_cands:
+      exp_out = explicit_call_output.strip()
+      exp_think = explicit_call_thinking.strip()
+      exp_model = explicit_call_model.strip()
+
+      def _field_is_truncated(raw_trunc: Any, names: tuple[str, ...]) -> bool:
+        if not raw_trunc:
+          return False
+        if isinstance(raw_trunc, (list, tuple, set, frozenset)):
+          return any(
+              isinstance(item, str) and item.strip().lower() in names
+              for item in raw_trunc
+          )
+        if isinstance(raw_trunc, Mapping):
+          return any(
+              isinstance(k, str) and k.strip().lower() in names and bool(v)
+              for k, v in raw_trunc.items()
+          )
+        if isinstance(raw_trunc, str):
+          return raw_trunc.strip().lower() in names
+        return bool(raw_trunc)
+
+      def _prefix_truncated(a: str, b: str) -> bool:
+        return min(len(a), len(b)) >= 16 and (a.startswith(b) or b.startswith(a))
+
+      def _text_matches(
+          step_text: str, exp_text: str, *, truncated: bool
+      ) -> bool:
+        if step_text == exp_text or _prefix_truncated(step_text, exp_text):
+          return True
+        if truncated and step_text and exp_text:
+          for suffix in ("...[TRUNCATED]", "..."):
+            if step_text.endswith(suffix):
+              stem = step_text[: -len(suffix)].rstrip()
+              if _prefix_truncated(stem, exp_text):
+                return True
+        return False
+
+      def _matches_explicit(pos: int) -> bool:
+        if not _cand_compatible(pos, explicit_call_num):
+          return False
+        s_idx = target_steps[pos]
+        if (
+            min_explicit_step is not None
+            and s_idx is not None
+            and s_idx < min_explicit_step
+        ):
+          return False
+        step_obj = target_step_objs[pos]
+        s_model = str(step_obj.get("model") or "").strip()
+        if s_model and exp_model and s_model != exp_model:
+          return False
+        raw_trunc = step_obj.get("truncated_fields")
+        content_trunc = _field_is_truncated(
+            raw_trunc, ("content", "response", "text")
+        )
+        thinking_trunc = _field_is_truncated(raw_trunc, ("thinking",))
+        s_content = str(step_obj.get("content") or "")
+        s_thinking = str(step_obj.get("thinking") or "")
+        if exp_out:
+          if not _text_matches(
+              s_content.strip(), exp_out, truncated=content_trunc
+          ):
+            return False
+          if (
+              exp_think
+              and s_thinking.strip()
+              and not _text_matches(
+                  s_thinking.strip(), exp_think, truncated=thinking_trunc
+              )
+          ):
+            return False
+          return True
+        if exp_think:
+          return not s_content.strip() and _text_matches(
+              s_thinking.strip(), exp_think, truncated=thinking_trunc
+          )
+        if explicit_call_output:
+          return s_content == explicit_call_output
+        if explicit_call_thinking:
+          return not s_content and s_thinking == explicit_call_thinking
+        return False
+
+      def _contradicts_explicit(pos: int) -> bool:
+        if not _cand_compatible(pos, explicit_call_num):
+          return True
+        s_idx = target_steps[pos]
+        if (
+            min_explicit_step is not None
+            and s_idx is not None
+            and s_idx < min_explicit_step
+        ):
+          return True
+        step_obj = target_step_objs[pos]
+        s_model = str(step_obj.get("model") or "").strip()
+        if s_model and exp_model and s_model != exp_model:
+          return True
+        raw_trunc = step_obj.get("truncated_fields")
+        content_trunc = _field_is_truncated(
+            raw_trunc, ("content", "response", "text")
+        )
+        thinking_trunc = _field_is_truncated(raw_trunc, ("thinking",))
+        s_content = str(step_obj.get("content") or "")
+        s_thinking = str(step_obj.get("thinking") or "")
+        if exp_out:
+          if not content_trunc:
+            sc = s_content.strip()
+            if sc != exp_out and not _prefix_truncated(sc, exp_out):
+              return True
+          if (
+              not thinking_trunc
+              and exp_think
+              and s_thinking.strip()
+              and s_thinking.strip() != exp_think
+              and not _prefix_truncated(s_thinking.strip(), exp_think)
+          ):
+            return True
+          return False
+        if exp_think:
+          if s_content.strip():
+            return True
+          if not thinking_trunc:
+            st_s = s_thinking.strip()
+            if st_s != exp_think and not _prefix_truncated(st_s, exp_think):
+              return True
+          return False
+        if explicit_call_output:
+          return bool(s_content.strip())
+        if explicit_call_thinking:
+          return bool(s_content.strip() or s_thinking.strip())
+        return False
+
+      matching_pos = [pos for pos in rem_pos if _matches_explicit(pos)]
+      if matching_pos:
+        match_pos = matching_pos[-1]
+        assigned[match_pos] = explicit_call_num
+        used_calls.add(explicit_call_num)
+        rem_pos_after = [i for i, a in enumerate(assigned) if a is None]
+        rem_cands_after = [c for c in candidates if c not in used_calls]
+        if (
+            rem_pos_after
+            and len(rem_pos_after) == len(rem_cands_after)
+            and all(
+                _cand_compatible(pos, cand)
+                for pos, cand in zip(rem_pos_after, rem_cands_after)
+            )
+        ):
+          for pos, cand in zip(rem_pos_after, rem_cands_after):
+            assigned[pos] = cand
+            used_calls.add(cand)
+      elif all(_contradicts_explicit(pos) for pos in rem_pos):
+        other_pending = [
+            c
+            for c in rem_cands
+            if c in pending_llm_call_indices and c != explicit_call_num
+        ]
+        if (
+            other_pending
+            and len(rem_pos) == len(other_pending)
+            and all(
+                _cand_compatible(pos, cand)
+                for pos, cand in zip(rem_pos, other_pending)
+            )
+        ):
+          for pos, cand in zip(rem_pos, other_pending):
+            assigned[pos] = cand
+            used_calls.add(cand)
 
   if used_calls and pending_llm_call_indices:
     pending_llm_call_indices[:] = [
@@ -2399,6 +2572,8 @@ def handle_hook(
       prev_emitted_planner_steps = set(emitted_planner_steps)
       prev_emitted_planner_call_indices = set(emitted_planner_call_indices)
       prev_emitted_planner_step_calls = dict(emitted_planner_step_calls)
+      model_output = str(payload.get("modelOutput") or "")
+      model_thinking = str(payload.get("modelThinking") or "")
       emitted_rows: list[dict[str, Any]] = []
       if new_steps:
         prev_emitted_before_post = set(emitted_steps)
@@ -2412,6 +2587,10 @@ def handle_hook(
             emitted_planner_call_indices=emitted_planner_call_indices,
             strict_ambiguous=True,
             inferred_out=post_call_inferred,
+            explicit_call_output=model_output,
+            explicit_call_thinking=model_thinking,
+            explicit_call_model=model_name,
+            min_explicit_step=baseline,
         )
         emitted_rows = transcript_mod.steps_to_rows(
             new_steps,
@@ -2495,8 +2674,6 @@ def handle_hook(
             idx >= baseline for idx in prev_emitted_planner_steps
         )
 
-      model_output = str(payload.get("modelOutput") or "")
-      model_thinking = str(payload.get("modelThinking") or "")
       if model_output:
         state_mod.remember_reply_text(st, model_output, cfg.privacy_mode)
 

@@ -534,8 +534,7 @@ def steps_to_rows(
         attrs["step_index"] = step_idx
       if call_index_val is not None:
         attrs["call_index"] = call_index_val
-        if call_index_inferred:
-          attrs["call_index_inferred"] = True
+        attrs["call_index_inferred"] = bool(call_index_inferred)
       model_name = str(step.get("model") or fallback_model or "")
       if model_name:
         attrs["model"] = model_name
