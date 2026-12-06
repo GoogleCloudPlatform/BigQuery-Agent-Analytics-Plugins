@@ -13861,6 +13861,9 @@ test('interop: rolling-restart all-landed shortcut inspects all v2 store and bot
     'companion2-attempts',
     'companion2-landed-keys',
     'companion2-supersedesv1-mismatch',
+    'v2-store-all-landed-fates-count-mismatch',
+    'v2-companion2-all-landed-fates-count-mismatch',
+    'v1-companion2-all-landed-fates-count-mismatch',
   ] as const) {
     const h = makeInteropHarness()
     const tag = `rr-allv2-${variant}`
@@ -13871,11 +13874,14 @@ test('interop: rolling-restart all-landed shortcut inspects all v2 store and bot
     const v1Key = `replayed:${TABLE}/${p}`
     const v2Key = `replayed:v2:${TABLE}/${p}`
     const pRow = dlLine('spill', null, `P_${tag}`, `${p}#0`)
-    const parent = packFiles([pRow])[0]!
+    const parent =
+      variant.endsWith('all-landed-fates-count-mismatch')
+        ? packFiles([pRow, dlLine('spill', null, `P2_${tag}`, `${p}#1`)])[0]!
+        : packFiles([pRow])[0]!
     const newChild = packFiles([dlLine('retry', null, `C_NEW_${tag}`, `${p}#2`)], p)[0]!
     const legacy = {
       size: utf8Length(parent),
-      fates: 'L',
+      fates: variant.endsWith('all-landed-fates-count-mismatch') ? 'LL' : 'L',
       reasons: [],
       refusals: [],
       waits: false,
@@ -13963,6 +13969,12 @@ test('interop: rolling-restart all-landed shortcut inspects all v2 store and bot
         seq: 3,
         supersedesV1: { size: utf8Length(parent), seq: 99, fates: 'L', files: [] },
       })
+    } else if (variant === 'v2-store-all-landed-fates-count-mismatch') {
+      h.store.set(v2Key, { ...exact, fates: 'L', waits: false, seq: 4 })
+    } else if (variant === 'v2-companion2-all-landed-fates-count-mismatch') {
+      put(`outcome2-b-${p}`, { ...exact, fates: 'L', waits: false, seq: 3 })
+    } else if (variant === 'v1-companion2-all-landed-fates-count-mismatch') {
+      put(`outcome-b-${p}`, { ...legacy, fates: 'L', waits: false, seq: 1 })
     } else {
       put(`outcome2-b-${p}`, { ...exact, seq: 4 })
       h.setRead(async path => {
@@ -13979,5 +13991,148 @@ test('interop: rolling-restart all-landed shortcut inspects all v2 store and bot
     const sent = h.count(`C_NEW_${tag}`)
     const recoverable = h.liveDataFiles().some(path => h.files.get(path)?.includes(`C_NEW_${tag}`))
     expect(sent === 1 || recoverable).toBe(true)
+  }
+})
+
+test('interop: rolling-restart shortcut holds when an earlier parent generation v2 checkpoint protects a live child', async () => {
+  for (const genCase of ['diff-size-store', 'equal-size-diff-digest-companion2'] as const) {
+    const h = makeInteropHarness()
+    const tag = `rr-prevgen-${genCase}`
+    const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+    const c = `retry-20200101T000000002Z-${tag}-child.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const childPath = `${PART_DIR}/${c}`
+    const v1Key = `replayed:${TABLE}/${p}`
+    const v2Key = `replayed:v2:${TABLE}/${p}`
+    const pRow1 = dlLine('spill', null, `PREV_P1_${tag}`, `${p}#0`)
+    const gen1P = packFiles([pRow1])[0]!
+    const gen2P =
+      genCase === 'diff-size-store'
+        ? packFiles([dlLine('spill', null, `PREV_P2_LONGER_BYTES_${tag}`, `${p}#0`)])[0]!
+        : packFiles([dlLine('spill', null, `PREV_P2_${tag}`, `${p}#0`)])[0]!
+    if (genCase === 'diff-size-store') expect(utf8Length(gen2P)).not.toBe(utf8Length(gen1P))
+    else expect(utf8Length(gen2P)).toBe(utf8Length(gen1P))
+    const cGen1 = packFiles([pRow1, dlLine('retry', null, `GEN1_CHILD_${tag}`, `${p}#1`)], p)[0]!
+    const cT = packFiles([dlLine('retry', null, 'LANDED', `${p}#0`), dlLine('retry', null, 'EXTRA', `${p}#1`)], p)[0]!
+    expect(utf8Length(cT)).not.toBe(utf8Length(cGen1))
+
+    h.files.set(parentPath, gen1P)
+    h.files.set(childPath, cGen1)
+    h.store.set(v1Key, {
+      size: utf8Length(gen1P),
+      sourceFnv1a: fnv1a(gen1P),
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 1,
+      files: [],
+      written: [],
+    })
+    h.setRead(async path => {
+      if (path === childPath && h.store.has(v2Key)) throw new Error('EIO interrupting gen1 child reconcile')
+      return undefined
+    })
+    await h.newCurrent(`cur-${tag}-gen1-int`).backfill(['spill'], 'force')
+    h.setRead(null)
+    const gen1V2 = h.store.get(v2Key) as { pendingReconcile?: { name: string }[] } | undefined
+    expect(gen1V2?.pendingReconcile?.map(r => r.name)).toEqual([c])
+
+    // Gen 2 parent (`gen2P`) and new child (`cT`) arrive; legacy 0.1.3 delivers `cT` once (insertId `""`)
+    // under a temporary lease on `p`, fails to truncate `c`, and later finishes `gen2P` via 0.1.3 while
+    // gen1's v2 `pendingReconcile` checkpoint still sits in the other v2 slot.
+    const put = (name: string, value: unknown) =>
+      h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+    h.files.set(parentPath, gen2P)
+    h.files.set(childPath, cT)
+    const pLeaseKey = `lease:${TABLE}/${p}`
+    h.store.set(pLeaseKey, { by: 'other', until: h.io.now() + 60_000 })
+    h.setWrite(async (path, txt) => {
+      if (path === childPath && txt === '') throw new Error('EIO before 0.1.3 child truncate')
+      return undefined
+    })
+    await h.newDist(`dist-${tag}`).backfill(['retry'], 'auto')
+    h.store.delete(pLeaseKey)
+    h.setWrite(null)
+    expect(h.count('LANDED')).toBe(1)
+    expect(h.count('EXTRA')).toBe(1)
+
+    const leg2 = {
+      size: utf8Length(gen2P),
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 1,
+      files: [],
+      written: [],
+    }
+    const exact2 = { ...leg2, sourceFnv1a: fnv1a(gen2P) }
+    h.store.set(v1Key, leg2)
+    put(`outcome-done-013-${p}`, { ...leg2, seq: 2, retired: true, retiredAt: h.io.now() })
+    if (genCase === 'equal-size-diff-digest-companion2') {
+      put(`outcome2-b-${p}`, gen1V2)
+      h.store.set(v2Key, { ...exact2, seq: 1 })
+    } else {
+      put(`outcome2-${p}`, { ...exact2, seq: 1 })
+    }
+
+    // Subsequent `0.1.4` `auto` scans MUST keep `'conflict'` on `p` and NEVER emit duplicate `LANDED` or `EXTRA`.
+    const r1 = await h.newCurrent(`cur-${tag}-auto1`).backfill(['spill'], 'auto')
+    const r2 = await h.newCurrent(`cur-${tag}-auto2`).backfill(['spill', 'retry'], 'auto')
+    expect(r1.skippedFiles).toBe(1)
+    expect(r2.skippedFiles > 0).toBe(true)
+    expect(h.files.get(parentPath)).toBe(gen2P)
+    expect(h.count('LANDED')).toBe(1)
+    expect(h.count('EXTRA')).toBe(1)
+    expect(h.files.get(childPath)).toBe(cT)
+  }
+})
+
+test('interop: rolling-restart shortcut holds when a corroborating v1 record coexists with a contradictory v1 retry plan', async () => {
+  for (const companionFile of ['outcome', 'outcome-b'] as const) {
+    const h = makeInteropHarness()
+    const tag = `rr-v1contra-${companionFile}`
+    const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+    const c = `retry-20200101T000000002Z-${tag}-child.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const childPath = `${PART_DIR}/${c}`
+    const pT = packFiles([dlLine('spill', null, `V1C_P_${tag}`, `${p}#0`)])[0]!
+    const cT = packFiles([dlLine('retry', null, 'LANDED_ONCE', `${p}#1`)], p)[0]!
+    h.files.set(parentPath, pT)
+    h.files.set(childPath, cT)
+    const put = (name: string, value: unknown) =>
+      h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+    const legL = {
+      size: utf8Length(pT),
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 1,
+      files: [],
+      written: [],
+    }
+    // Store holds corroborating `L` (`files: []`), while a companion v1 file holds a
+    // contradictory `W` retry plan naming `c` as written.
+    h.store.set(`replayed:${TABLE}/${p}`, legL)
+    put(`${companionFile}-${p}`, {
+      size: utf8Length(pT),
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      waits: true,
+      seq: 1,
+      files: [c],
+      written: [true],
+    })
+    put(`outcome-done-013-${p}`, { ...legL, seq: 2, retired: true, retiredAt: h.io.now() })
+    h.store.set(`replayed:v2:${TABLE}/${p}`, { ...legL, sourceFnv1a: fnv1a(pT), seq: 1 })
+
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['spill', 'retry'], 'auto')
+    expect(rAuto.skippedFiles).toBe(2)
+    expect(h.files.get(parentPath)).toBe(pT)
+    expect(h.files.get(childPath)).toBe(cT)
+    expect(h.count('LANDED_ONCE')).toBe(0)
   }
 })

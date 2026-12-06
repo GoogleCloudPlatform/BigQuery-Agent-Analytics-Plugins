@@ -8457,16 +8457,34 @@ export class Writer {
             (!Array.isArray(j.landedRowKeys) || j.landedRowKeys.length === 0) &&
             j.emitRetiredAccountedKeys !== true &&
             j.supersedesV1 === undefined
+          const v2OtherGenClean = v2Records.every(
+            r =>
+              r === undefined ||
+              (r.size === source.size && digestOfRec(r) === liveDigest) ||
+              (r.size === source.size && digestOfRec(r) === undefined) ||
+              allLandedNothingPending(r),
+          )
+          const v1AllClean =
+            v1SlotAll.tornSizes.length === 0 &&
+            v1Records.every(
+              r =>
+                r === undefined ||
+                (ignoreSuperseded !== undefined && Writer.matchesAnySuperseded(r, ignoreSuperseded)) ||
+                (allLandedNothingPending(r) &&
+                  (r.size !== source.size ||
+                    (r.legacyResumed !== true &&
+                      seqOf(foundRec.journal) > seqOf(r) &&
+                      r.fates === foundRec.journal.fates))),
+            )
           if (
             !hasUnsupersededDigestlessV2 &&
+            v2OtherGenClean &&
+            v1AllClean &&
             !v2Slot.torn &&
             v2Slot.found !== undefined &&
-            v2SlotAll.tornSizes.every(sz => sz !== null && sz !== source.size) &&
+            v2SlotAll.tornSizes.length === 0 &&
             unsupersededV2.length > 0 &&
             allLandedNothingPending(foundRec.journal) &&
-            v2Slot.found.journal.legacyResumed !== true &&
-            allLandedNothingPending(v2Slot.found.journal) &&
-            v2Slot.found.journal.fates === foundRec.journal.fates &&
             unsupersededV2.every(
               r => r.legacyResumed !== true && allLandedNothingPending(r) && r.fates === foundRec.journal.fates,
             )
