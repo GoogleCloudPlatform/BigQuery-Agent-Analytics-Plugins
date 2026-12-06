@@ -50,6 +50,7 @@ _MAX_RECENT_FALLBACKS = 16
 _MAX_COMPLETED_EXEC_CALLS = 32
 _MAX_STOP_RETRY_REPLIES = 8
 _MAX_COMPLETED_TURN_CALLS = 16
+_MAX_PRIOR_TRANSCRIPT_PATH_HASHES = 8
 _CALL_TRACKING_SCHEMA_KEYS = (
     "pending_llm_call_indices",
     "llm_call_bounds",
@@ -203,6 +204,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "workspace_root_hash": "",
       "effective_workspace_root": "",
       "effective_workspace_root_hash": "",
+      "owner_destination_key": "",
       "config_path": "",
       "updated_at": time.time(),
       "session_started": False,
@@ -220,6 +222,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "backlog_post_inv_seen": False,
       "turn_had_post_inv": False,
       "turn_had_tx_planner": False,
+      "turn_transcript_rotated": False,
       "turn_user_hash": "",
       "turn_execution_id": "",
       "pre_inv_step_baseline": 0,
@@ -234,6 +237,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "last_turn_completed_calls": [],
       "last_stopped_turn": {},
       "stop_retry_replies": {},
+      "stop_retry_destinations": {},
       "last_assistant_text": "",
       "last_assistant_text_bytes": 0,
       "last_assistant_text_truncated": False,
@@ -246,6 +250,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "transcript_inode": 0,
       "transcript_path": "",
       "transcript_path_hash": "",
+      "prior_transcript_path_hashes": [],
       "emitted_steps": [],
       "emitted_planner_steps": [],
       "awaiting_emitted_steps": [],
@@ -255,11 +260,14 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
   }
 
 
+_EXEC_INV_SEP_RE = re.compile(r":inv-([0-9]+)\|(.*)$")
+
+
 def _split_inv_num(inv_id: Any) -> int | None:
   if not isinstance(inv_id, str) or ":inv-" not in inv_id:
     return None
   tail = inv_id.rsplit(":inv-", 1)[1]
-  if tail.isdigit():
+  if tail.isascii() and tail.isdigit():
     val = int(tail)
     if val > 0:
       return val
@@ -295,13 +303,13 @@ def _scrub_completed_exec_entry(entry: str, conv_id: Any = None) -> str:
     prefix = f"{conv_id}:inv-"
     if entry.startswith(prefix):
       tail = entry[len(conv_id) + 1 :]
-      if "|" in tail and tail.split("|", 1)[0][4:].isdigit():
+      inv_part = tail.split("|", 1)[0][4:] if "|" in tail else ""
+      if inv_part.isascii() and inv_part.isdigit() and int(inv_part) > 0:
         return tail
   if "|" in entry:
-    head, tail = entry.rsplit("|", 1)
-    inv_n = _split_inv_num(head)
-    if inv_n is not None:
-      return f"inv-{inv_n}|{tail}"
+    m = _EXEC_INV_SEP_RE.search(entry)
+    if m and int(m.group(1)) > 0:
+      return f"inv-{int(m.group(1))}|{m.group(2)}"
   return entry
 
 
@@ -390,6 +398,9 @@ def _sanitize_last_stopped_turn(
   }
   if raw.get("dr") is True:
     clean_lst["dr"] = True
+  raw_uh = raw.get("uh")
+  if _is_hex_hash(raw_uh):
+    clean_lst["uh"] = str(raw_uh)
   return clean_lst
 
 
@@ -622,6 +633,9 @@ def _sanitize_recent_fallbacks(raw: Any) -> list[dict[str, Any]]:
       raw_x = item.get("x")
       if _is_hex_hash(raw_x):
         clean_fb["x"] = str(raw_x)
+      raw_uh = item.get("uh")
+      if _is_hex_hash(raw_uh):
+        clean_fb["uh"] = str(raw_uh)
       raw_p = item.get("p")
       if isinstance(raw_p, int) and not isinstance(raw_p, bool) and raw_p >= 0:
         clean_fb["p"] = raw_p
@@ -649,6 +663,18 @@ def _sanitize_completed_exec_calls(raw: Any) -> list[str]:
     if isinstance(item, str) and 0 < len(item) <= 256 and item not in out:
       out.append(item)
   return out
+
+
+def _sanitize_prior_transcript_path_hashes(raw: Any) -> list[str]:
+  if not isinstance(raw, list):
+    return []
+  out: list[str] = []
+  for item in raw:
+    if _is_hex_hash(item):
+      val = str(item)
+      if val not in out:
+        out.append(val)
+  return out[-_MAX_PRIOR_TRANSCRIPT_PATH_HASHES:]
 
 
 def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:
@@ -680,6 +706,9 @@ def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:
       raw_i = item.get("i")
       if isinstance(raw_i, str) and raw_i.strip():
         clean["i"] = raw_i.strip()[:128]
+      raw_uh = item.get("uh")
+      if _is_hex_hash(raw_uh):
+        clean["uh"] = str(raw_uh)
       for tk in ("in", "out", "th", "ca", "tc", "p"):
         tv = item.get(tk)
         if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
@@ -737,6 +766,27 @@ def _sanitize_stop_retry_replies(
       if val.get("dry_run") is True:
         clean_retry["dry_run"] = True
       out[key] = clean_retry
+  return out
+
+
+def _is_dest_key(val: Any) -> bool:
+  return (
+      isinstance(val, str)
+      and val.startswith("dest-")
+      and len(val) > 5
+      and _is_hex_hash(val[5:])
+  )
+
+
+def _sanitize_stop_retry_destinations(raw: Any) -> dict[str, str]:
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, str] = {}
+  for key, val in list(raw.items())[-_MAX_STOP_RETRY_REPLIES:]:
+    if not isinstance(key, str) or not (0 < len(key) <= 160):
+      continue
+    if _is_dest_key(val):
+      out[key] = str(val)
   return out
 
 
@@ -832,6 +882,9 @@ def _read_replay_file(
   tpath_hash = parsed.get("transcript_path_hash")
   if _is_hex_hash(tpath_hash):
     merged["transcript_path_hash"] = tpath_hash
+  merged["prior_transcript_path_hashes"] = _sanitize_prior_transcript_path_hashes(
+      parsed.get("prior_transcript_path_hashes")
+  )
   inv_num = parsed.get("invocation_num")
   if isinstance(inv_num, int) and not isinstance(inv_num, bool) and inv_num >= 0:
     merged["invocation_num"] = inv_num
@@ -880,6 +933,9 @@ def _read_replay_file(
   turn_had_tx = parsed.get("turn_had_tx_planner")
   if isinstance(turn_had_tx, bool):
     merged["turn_had_tx_planner"] = turn_had_tx
+  turn_tx_rotated = parsed.get("turn_transcript_rotated")
+  if isinstance(turn_tx_rotated, bool):
+    merged["turn_transcript_rotated"] = turn_tx_rotated
   turn_user_hash = parsed.get("turn_user_hash")
   if _is_hex_hash(turn_user_hash):
     merged["turn_user_hash"] = turn_user_hash
@@ -955,11 +1011,13 @@ def _read_replay_file(
   if isinstance(raw_completed_exec, list):
     expanded_exec: list[Any] = []
     for item in raw_completed_exec:
+      inv_part = item.split("|", 1)[0][4:] if isinstance(item, str) and "|" in item else ""
       if (
           isinstance(item, str)
           and item.startswith("inv-")
           and "|" in item
-          and item.split("|", 1)[0][4:].isdigit()
+          and inv_part.isascii()
+          and inv_part.isdigit()
       ):
         expanded_exec.append(f"{conversation_id}:{item}")
       else:
@@ -1001,6 +1059,9 @@ def _read_replay_file(
   replay_eff_ws_hash = parsed.get("effective_workspace_root_hash")
   if _is_hex_hash(replay_eff_ws_hash):
     merged["effective_workspace_root_hash"] = str(replay_eff_ws_hash)
+  replay_owner_dest = parsed.get("owner_destination_key")
+  if _is_dest_key(replay_owner_dest):
+    merged["owner_destination_key"] = str(replay_owner_dest)
   effective_replay_pm = (
       "metadata_only"
       if (privacy_mode == "metadata_only" or replay_pm == "metadata_only")
@@ -1025,6 +1086,9 @@ def _read_replay_file(
   merged["stop_retry_replies"] = _sanitize_stop_retry_replies(
       parsed.get("stop_retry_replies"),
       privacy_mode=effective_replay_pm,
+  )
+  merged["stop_retry_destinations"] = _sanitize_stop_retry_destinations(
+      parsed.get("stop_retry_destinations")
   )
   raw_lst = parsed.get("last_stopped_turn")
   if isinstance(raw_lst, Mapping) and not raw_lst.get("i"):
@@ -1136,6 +1200,9 @@ def _read_state_file(
   merged["completed_exec_calls"] = _sanitize_completed_exec_calls(
       merged.get("completed_exec_calls")
   )
+  merged["prior_transcript_path_hashes"] = _sanitize_prior_transcript_path_hashes(
+      merged.get("prior_transcript_path_hashes")
+  )
   merged["last_turn_completed_calls"] = _sanitize_completed_turn_calls(
       merged.get("last_turn_completed_calls")
   )
@@ -1175,6 +1242,10 @@ def _read_state_file(
     )
   else:
     merged["effective_workspace_root_hash"] = ""
+  raw_owner_dest = merged.get("owner_destination_key")
+  merged["owner_destination_key"] = (
+      str(raw_owner_dest) if _is_dest_key(raw_owner_dest) else ""
+  )
   merged["last_stopped_turn"] = _sanitize_last_stopped_turn(
       merged.get("last_stopped_turn"),
       privacy_mode=merged.get("privacy_mode") or None,
@@ -1241,6 +1312,9 @@ def _read_state_file(
   merged["turn_had_tx_planner"] = bool(
       merged.get("turn_had_tx_planner") is True
   )
+  merged["turn_transcript_rotated"] = bool(
+      merged.get("turn_transcript_rotated") is True
+  )
   raw_inv_num = merged.get("invocation_num")
   inv_num_loaded = (
       int(raw_inv_num)
@@ -1285,6 +1359,9 @@ def _read_state_file(
       merged.get("stop_retry_replies"),
       privacy_mode=effective_load_pm,
       is_legacy=is_legacy,
+  )
+  merged["stop_retry_destinations"] = _sanitize_stop_retry_destinations(
+      merged.get("stop_retry_destinations")
   )
   if effective_load_pm == "metadata_only":
     _drop_text_for_privacy_mode(merged, "metadata_only")
@@ -1477,6 +1554,15 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
   if isinstance(comp_execs, list) and len(comp_execs) > _MAX_COMPLETED_EXEC_CALLS:
     state["completed_exec_calls"] = comp_execs[-_MAX_COMPLETED_EXEC_CALLS:]
 
+  prior_tx_hashes = state.get("prior_transcript_path_hashes")
+  if (
+      isinstance(prior_tx_hashes, list)
+      and len(prior_tx_hashes) > _MAX_PRIOR_TRANSCRIPT_PATH_HASHES
+  ):
+    state["prior_transcript_path_hashes"] = prior_tx_hashes[
+        -_MAX_PRIOR_TRANSCRIPT_PATH_HASHES:
+    ]
+
   comp_turn = state.get("last_turn_completed_calls")
   if isinstance(comp_turn, list) and len(comp_turn) > _MAX_COMPLETED_TURN_CALLS:
     state["last_turn_completed_calls"] = comp_turn[-_MAX_COMPLETED_TURN_CALLS:]
@@ -1485,6 +1571,11 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
   if isinstance(stop_retries, dict) and len(stop_retries) > _MAX_STOP_RETRY_REPLIES:
     keys = list(stop_retries.keys())[-_MAX_STOP_RETRY_REPLIES:]
     state["stop_retry_replies"] = {k: stop_retries[k] for k in keys}
+
+  stop_dests = state.get("stop_retry_destinations")
+  if isinstance(stop_dests, dict) and len(stop_dests) > _MAX_STOP_RETRY_REPLIES:
+    keys = list(stop_dests.keys())[-_MAX_STOP_RETRY_REPLIES:]
+    state["stop_retry_destinations"] = {k: stop_dests[k] for k in keys}
 
   await_steps = state.get("awaiting_emitted_steps")
   if isinstance(await_steps, list) and len(await_steps) > _MAX_PLANNER_STEPS:
@@ -1724,10 +1815,13 @@ def _matching_global_project_roots(
         path_hash(cand) in target_hashes
         for cand in (real_norm, abs_norm, cleaned_raw)
     ):
-      if os.path.islink(abs_norm):
+      if os.path.islink(abs_norm) or (
+          real_norm != abs_norm and path_hash(real_norm) not in target_hashes
+      ):
         has_symlink = True
       if real_norm not in matched and not os.path.islink(real_norm):
         matched.append(real_norm)
+  matched.sort(key=lambda p: (len(Path(p).parts), len(p), p))
   return matched, has_symlink
 
 
@@ -1755,7 +1849,11 @@ def _resolve_state_current_policy(
   for raw_r in (owner_root, child_root):
     if isinstance(raw_r, str) and raw_r.strip():
       cleaned = raw_r.strip()
-      if os.path.islink(cleaned):
+      if (
+          os.path.islink(cleaned)
+          or os.path.normpath(os.path.realpath(cleaned))
+          != os.path.normpath(os.path.abspath(cleaned))
+      ):
         has_symlink_root = True
       elif cleaned not in roots:
         roots.append(cleaned)
@@ -1834,10 +1932,14 @@ def _resolve_state_current_policy(
       continue
     if rcfg.privacy_mode == "metadata_only" or not rcfg.enabled:
       live_pm = "metadata_only"
-    elif live_pm is None and (ws_arg is not None or has_global_cfg):
+    elif live_pm is None and ws_arg is not None:
       live_pm = _sanitize_privacy_mode(rcfg.privacy_mode)
     if rcfg.dry_run:
       live_dry_run = True
+  if not roots:
+    # Legacy owner-less state has no verifiable owner workspace on disk; fail
+    # closed to metadata_only so an upgraded tightened workspace never leaks.
+    live_pm = "metadata_only"
   return live_pm, live_dry_run
 
 
@@ -1968,6 +2070,8 @@ def _build_replay_checkpoint(
     effective_privacy_mode: str | None = "metadata_only"
   elif live_pm == "metadata_only":
     effective_privacy_mode = "metadata_only"
+  elif not saved_owner_hash and not saved_eff_hash:
+    effective_privacy_mode = "metadata_only"
   elif live_pm == "full":
     effective_privacy_mode = "full"
   elif (
@@ -2044,6 +2148,9 @@ def _build_replay_checkpoint(
           raw_state.get("completed_exec_calls")
       )
   ]
+  prior_tx_path_hashes = _sanitize_prior_transcript_path_hashes(
+      raw_state.get("prior_transcript_path_hashes")
+  )
   completed_turn_calls = [
       _scrub_inv_field_for_checkpoint(c_item, key="i")
       for c_item in _sanitize_completed_turn_calls(
@@ -2054,6 +2161,9 @@ def _build_replay_checkpoint(
       raw_state.get("stop_retry_replies"),
       privacy_mode=effective_privacy_mode,
       is_legacy=is_legacy_src,
+  )
+  stop_retry_destinations = _sanitize_stop_retry_destinations(
+      raw_state.get("stop_retry_destinations")
   )
   emitted_raw = raw_state.get("emitted_steps")
   emitted_steps = (
@@ -2103,6 +2213,9 @@ def _build_replay_checkpoint(
   )
   turn_had_post_inv = bool(raw_state.get("turn_had_post_inv") is True)
   turn_had_tx_planner = bool(raw_state.get("turn_had_tx_planner") is True)
+  turn_transcript_rotated = bool(
+      raw_state.get("turn_transcript_rotated") is True
+  )
   last_stopped_turn = _scrub_stopped_turn_for_checkpoint(
       _sanitize_last_stopped_turn(
           raw_state.get("last_stopped_turn"),
@@ -2118,6 +2231,7 @@ def _build_replay_checkpoint(
       and not backlog_post
       and not turn_had_post_inv
       and not turn_had_tx_planner
+      and not turn_transcript_rotated
       and not last_stopped_turn
       and reply_bytes == 0
       and not replay_reply_text
@@ -2130,6 +2244,7 @@ def _build_replay_checkpoint(
       and not emitted_planner_step_calls
       and not recent_fallbacks
       and not completed_exec_calls
+      and not prior_tx_path_hashes
       and not completed_turn_calls
       and not stop_retry_replies
       and not emitted_steps
@@ -2147,6 +2262,7 @@ def _build_replay_checkpoint(
       "transcript_offset": offset,
       "transcript_inode": inode,
       "transcript_path_hash": tpath_hash,
+      "prior_transcript_path_hashes": prior_tx_path_hashes,
       "invocation_num": inv_num,
       "max_invocation_num": max_inv_num,
       "invocation_start_ms": inv_start_ms,
@@ -2161,6 +2277,7 @@ def _build_replay_checkpoint(
       "backlog_post_inv_seen": backlog_post,
       "turn_had_post_inv": turn_had_post_inv,
       "turn_had_tx_planner": turn_had_tx_planner,
+      "turn_transcript_rotated": turn_transcript_rotated,
       "turn_user_hash": turn_user_hash,
       "turn_execution_id": turn_execution_id,
       "last_assistant_text_bytes": reply_bytes,
@@ -2204,6 +2321,11 @@ def _build_replay_checkpoint(
     ckpt["workspace_root_hash"] = saved_owner_hash
   if saved_eff_hash:
     ckpt["effective_workspace_root_hash"] = saved_eff_hash
+  raw_owner_dest = raw_state.get("owner_destination_key")
+  if _is_dest_key(raw_owner_dest):
+    ckpt["owner_destination_key"] = str(raw_owner_dest)
+  if stop_retry_destinations:
+    ckpt["stop_retry_destinations"] = stop_retry_destinations
   if ckpt_pm != "metadata_only":
     if isinstance(raw_owner_root, str) and raw_owner_root.strip():
       ckpt["workspace_root"] = raw_owner_root.strip()[:1024]

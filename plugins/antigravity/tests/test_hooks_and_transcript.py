@@ -22374,6 +22374,6423 @@ class TestParityAndTranscript(unittest.TestCase):
       r_bar = fire("PostInvocation", **kw_bar)
       self.assertNotEqual(r_foo[0]["event_id"], r_bar[0]["event_id"])
 
+  def test_active_turn_does_not_clear_prior_dry_run_retry_on_mismatched_exec_or_call(
+      self,
+  ) -> None:
+    ws = self.root / "ws_active_prior_dr"
+    ws.mkdir(parents=True)
+    env = self._hook_env("active_prior_dr")
+    env.pop("BQAA_DRY_RUN", None)
+    gcfg = config.default_global_config_path(env)
+    gcfg.parent.mkdir(parents=True, exist_ok=True)
+    gcfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "project_id": "gcp-demo",
+                "dataset": "agent_analytics",
+                "privacy_mode": "full",
+                "dry_run": True,
+            }
+        }),
+        encoding="utf-8",
+    )
+    tf = self.root / "tf_active_prior_dr.jsonl"
+    tf.write_text("", encoding="utf-8")
+    cid = "conv-active-prior-dr"
+
+    def fire(event: str, **fields: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tf),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire(
+        "PreInvocation",
+        invocationNum=1,
+        executionId="exec-1",
+        lastUserInput="T1",
+        modelName="gemini-2.5-pro",
+    )
+    fire(
+        "PostInvocation",
+        invocationNum=1,
+        executionId="exec-1",
+        modelOutput="Secret dry preview",
+        modelName="gemini-2.5-pro",
+    )
+    fire("Stop", executionNum=1, modelName="gemini-2.5-pro")
+
+    # Switch to live config and start Turn 2 with exec-2 + Call 0 transcript reply.
+    gcfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "project_id": "gcp-demo",
+                "dataset": "agent_analytics",
+                "privacy_mode": "full",
+                "dry_run": False,
+            }
+        }),
+        encoding="utf-8",
+    )
+    fire("SessionStart")
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        executionId="exec-2",
+        lastUserInput="T2",
+        modelName="gemini-2.5-pro",
+    )
+    tf.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T2",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Turn 2 real reply",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire("PostToolUse", toolName="read_file")
+
+    # Delayed dry-run Turn 1 retry (exec-1, invocationNum=1) arrives during
+    # active Turn 2 -> must stay suppressed (0 rows) and NOT overwrite reply.
+    delayed = fire(
+        "PostInvocation",
+        invocationNum=1,
+        executionId="exec-1",
+        modelOutput="Secret dry preview",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(delayed, [])
+    stop_rows = fire(
+        "Stop",
+        executionId="exec-2",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+    agent_rows = [r for r in stop_rows if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_rows), 1)
+    self.assertEqual(
+        json.loads(str(agent_rows[0]["content"]))["response"],
+        "Turn 2 real reply",
+    )
+
+  def test_stopped_state_preserves_peek_user_flag_and_cursor_on_rotated_transcript(
+      self,
+  ) -> None:
+    ws = self.root / "ws_rot_peek_user"
+    ws.mkdir(parents=True)
+    env = self._hook_env("rot_peek_user")
+    tx1 = self.root / "tf_rot_peek_1.jsonl"
+    tx2 = self.root / "tf_rot_peek_2.jsonl"
+    tx1.write_text("", encoding="utf-8")
+    tx2.write_text("", encoding="utf-8")
+    cid = "conv-rot-peek-user"
+
+    def fire(
+        event: str, tf_path: Path, **fields: object
+    ) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tf_path),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    # Turn 1 records fallback on inv-1 with stepIdx=1, then Turn 2 (inv-2) stops
+    # with step_index=1 in emitted_planner_steps so last_stopped is inv-2 while
+    # recent_fallbacks holds Turn 1's exec-1 entry.
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        stepIdx=1,
+        lastUserInput="T1",
+        modelName="gemini-2.5-pro",
+    )
+    fire(
+        "PostInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        stepIdx=1,
+        modelOutput="Done.",
+        modelName="gemini-2.5-pro",
+    )
+    fire("Stop", tx1, executionNum=1, modelName="gemini-2.5-pro")
+
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-2",
+        lastUserInput="T2",
+        modelName="gemini-2.5-pro",
+    )
+    tx1.write_text(
+        json.dumps({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "T2 reply",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(
+        "Stop",
+        tx1,
+        executionId="exec-2",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+
+    # First verify cursor restoration when rotated tx2 only has USER_INPUT and a
+    # genuine Turn 1 retry arrives without a matching tx2 planner response.
+    tx2.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "T3",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    st_before = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    t1_retry = fire(
+        "PostInvocation",
+        tx2,
+        invocationNum=0,
+        executionId="exec-1",
+        stepIdx=1,
+        modelOutput="Done.",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual([r["invocation_id"] for r in t1_retry], [f"{cid}:inv-1"])
+    st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_mid["transcript_offset"], st_before["transcript_offset"])
+    self.assertEqual(st_mid["transcript_path"], st_before["transcript_path"])
+
+    # Now rotated tx2 receives step_index=1 PLANNER_RESPONSE ("Done.") ->
+    # PostInvocation(stepIdx=1, executionId="exec-1", "Done.") matches tx2's
+    # current turn and MUST emit USER_MESSAGE_RECEIVED + LLM_RESPONSE on inv-3!
+    with tx2.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "Done.",
+          })
+          + "\n"
+      )
+    t3_rows = fire(
+        "PostInvocation",
+        tx2,
+        invocationNum=0,
+        executionId="exec-1",
+        stepIdx=1,
+        modelOutput="Done.",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(
+        [(r["event_type"], r["invocation_id"]) for r in t3_rows],
+        [
+            ("USER_MESSAGE_RECEIVED", f"{cid}:inv-3"),
+            ("LLM_RESPONSE", f"{cid}:inv-3"),
+        ],
+    )
+
+  def test_stopped_same_turn_fb_content_requires_compatible_telemetry(
+      self,
+  ) -> None:
+    ws = self.root / "ws_same_fb_tel"
+    ws.mkdir(parents=True)
+    env = self._hook_env("same_fb_tel")
+    tf = self.root / "tf_same_fb_tel.jsonl"
+    tf.write_text("", encoding="utf-8")
+    cid = "conv-same-fb-tel"
+
+    def fire(event: str, **fields: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tf),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire("SessionStart")
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="T1",
+        modelName="gemini-2.5-flash",
+    )
+    fire(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="OK",
+        modelName="gemini-2.5-flash",
+        usageMetadata={"promptTokenCount": 10, "candidatesTokenCount": 2},
+    )
+    fire("Stop", executionNum=1, modelName="gemini-2.5-flash")
+    st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    saved_offset = st_mid["transcript_offset"]
+
+    tf.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "T2",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    # Identical model+tokens delayed Turn 1 retry still deduplicates cleanly.
+    dup_t1 = fire(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="OK",
+        modelName="gemini-2.5-flash",
+        usageMetadata={"promptTokenCount": 10, "candidatesTokenCount": 2},
+    )
+    self.assertEqual(dup_t1, [])
+    st_after_dup = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_after_dup["transcript_offset"], saved_offset)
+
+    # Distinct model+tokens Turn 2 "OK" MUST NOT be dropped by Turn 1 fallback.
+    t2_rows = fire(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+        usageMetadata={"promptTokenCount": 500, "candidatesTokenCount": 4},
+    )
+    self.assertEqual(
+        [(r["event_type"], r["invocation_id"]) for r in t2_rows],
+        [
+            ("USER_MESSAGE_RECEIVED", f"{cid}:inv-2"),
+            ("LLM_RESPONSE", f"{cid}:inv-2"),
+        ],
+    )
+
+  def test_state_rejects_unicode_digits_in_invocation_suffix(self) -> None:
+    self.assertIsNone(state._split_inv_num("conv-1:inv-\u00b2"))
+    self.assertEqual(
+        state._scrub_completed_exec_entry("conv-1:inv-\u00b2|exec:0"),
+        "conv-1:inv-\u00b2|exec:0",
+    )
+    self.assertEqual(
+        state._scrub_completed_exec_entry(
+            "conv-1:inv-\u00b2|exec:0", conv_id="conv-1"
+        ),
+        "conv-1:inv-\u00b2|exec:0",
+    )
+    replay_path = self.root / "replay-unicode-digit.json"
+    replay_path.write_text(
+        json.dumps({"completed_exec_calls": ["inv-\u00b2|exec:0"]}),
+        encoding="utf-8",
+    )
+    loaded = state._read_replay_file(replay_path, "conv-1")
+    self.assertEqual(loaded["completed_exec_calls"], ["inv-\u00b2|exec:0"])
+
+  def test_scrub_completed_exec_entry_handles_pipes_without_conv_id(
+      self,
+  ) -> None:
+    self.assertEqual(
+        state._scrub_completed_exec_entry(
+            "pipe|conv|1:inv-3|exec|part:0", conv_id="pipe|conv|1"
+        ),
+        "inv-3|exec|part:0",
+    )
+    self.assertEqual(
+        state._scrub_completed_exec_entry("c1:inv-1|exec|part:0"),
+        "inv-1|exec|part:0",
+    )
+    self.assertEqual(
+        state._scrub_completed_exec_entry("pipe|conv|1:inv-2|exec|part:0"),
+        "inv-2|exec|part:0",
+    )
+    self.assertEqual(
+        state._scrub_completed_exec_entry("a:inv-1|b:inv-2|c"),
+        "inv-1|b:inv-2|c",
+    )
+
+  def test_stopped_rotated_delayed_retry_with_step_idx_matches_prior_call(
+      self,
+  ) -> None:
+    ws = self.root / "ws_rot_delayed_stepidx"
+    ws.mkdir(parents=True)
+    env = self._hook_env("rot_delayed_stepidx")
+    tx1 = self.root / "tf_rot_del_1.jsonl"
+    tx2 = self.root / "tf_rot_del_2.jsonl"
+    tx1.write_text("", encoding="utf-8")
+    tx2.write_text("", encoding="utf-8")
+    cid = "conv-rot-delayed-stepidx"
+
+    def fire(
+        event: str, tf_path: Path, **fields: object
+    ) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tf_path),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire("SessionStart", tx1, modelName="gemini-2.5-pro")
+    fire(
+        "PreInvocation",
+        tx1,
+        executionId="exec-1",
+        lastUserInput="T1",
+        modelName="gemini-2.5-pro",
+    )
+    tx1.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T1",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "T1 done",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        tx1,
+        executionId="exec-1",
+        stepIdx=1,
+        modelOutput="T1 done",
+        modelName="gemini-2.5-pro",
+    )
+    fire(
+        "Stop",
+        tx1,
+        executionId="exec-1",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+
+    tx2.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "T2",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    st_before = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    retry_rows = fire(
+        "PostInvocation",
+        tx2,
+        executionId="exec-1",
+        stepIdx=1,
+        modelOutput="T1 done",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertTrue(all(r["invocation_id"] == f"{cid}:inv-1" for r in retry_rows))
+    st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_mid["transcript_path"], st_before["transcript_path"])
+    self.assertEqual(st_mid["transcript_offset"], st_before["transcript_offset"])
+    self.assertEqual(st_mid["emitted_steps"], [0, 1])
+
+    with tx2.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "T2 done",
+          })
+          + "\n"
+      )
+    t2_rows = fire(
+        "PostInvocation",
+        tx2,
+        executionId="exec-2",
+        stepIdx=1,
+        modelOutput="T2 done",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(
+        [(r["event_type"], r["invocation_id"]) for r in t2_rows],
+        [
+            ("USER_MESSAGE_RECEIVED", f"{cid}:inv-2"),
+            ("LLM_RESPONSE", f"{cid}:inv-2"),
+        ],
+    )
+
+  def test_active_turn_peek_on_rotated_transcript_recognizes_new_turn_steps(
+      self,
+  ) -> None:
+    ws = self.root / "ws_active_rot_peek"
+    ws.mkdir(parents=True)
+    env = self._hook_env("active_rot_peek")
+    tx1 = self.root / "tf_act_rot_1.jsonl"
+    tx2 = self.root / "tf_act_rot_2.jsonl"
+    tx1.write_text("", encoding="utf-8")
+    tx2.write_text("", encoding="utf-8")
+    cid = "conv-active-rot-peek"
+
+    def fire(
+        event: str, tf_path: Path, **fields: object
+    ) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tf_path),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire("SessionStart", tx1, modelName="gemini-2.5-pro")
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="T1",
+        modelName="gemini-2.5-pro",
+    )
+    tx1.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "T1",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    with tx1.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "T1 final",
+          })
+          + "\n"
+      )
+    fire(
+        "Stop",
+        tx1,
+        executionId="exec-1",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+
+    t2_pre = fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        lastUserInput="T2",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(
+        [(r["event_type"], r["invocation_id"]) for r in t2_pre],
+        [
+            ("USER_MESSAGE_RECEIVED", f"{cid}:inv-2"),
+            ("INVOCATION_STARTING", f"{cid}:inv-2"),
+        ],
+    )
+    tx2.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T2",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    t2_rows = fire(
+        "PostInvocation",
+        tx2,
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(
+        [(r["event_type"], r["invocation_id"]) for r in t2_rows],
+        [("LLM_RESPONSE", f"{cid}:inv-2")],
+    )
+    self.assertEqual(json.loads(str(t2_rows[0]["content"])).get("content"), "OK")
+    st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_after["transcript_path"], str(tx2))
+
+  def test_active_turn_rotated_pretail_clears_emitted_steps_for_earlier_steps(
+      self,
+  ) -> None:
+    ws = self.root / "ws_active_rot_pretail"
+    ws.mkdir(parents=True)
+    env = self._hook_env("active_rot_pretail")
+    tx1 = self.root / "tf_act_pre_1.jsonl"
+    tx2 = self.root / "tf_act_pre_2.jsonl"
+    tx1.write_text("", encoding="utf-8")
+    tx2.write_text("", encoding="utf-8")
+    cid = "conv-active-rot-pretail"
+
+    def fire(
+        event: str, tf_path: Path, **fields: object
+    ) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tf_path),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire("SessionStart", tx1, modelName="gemini-2.5-pro")
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="T1",
+        modelName="gemini-2.5-pro",
+    )
+    tx1.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T1",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        stepIdx=1,
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    fire(
+        "Stop",
+        tx1,
+        executionId="exec-1",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+
+    # Turn 2 PreInvocation omits executionId while tx1 still has emitted_steps
+    # [0, 1], then rotates onto tx2 with steps [0, 1, 2] and reuses exec-1.
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        lastUserInput="T2",
+        modelName="gemini-2.5-pro",
+    )
+    tx2.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T2",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "t2-step1-KEPT",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    t2_rows = fire(
+        "PostInvocation",
+        tx2,
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    t2_responses = [
+        json.loads(str(r["content"])).get("content")
+        for r in t2_rows
+        if r["event_type"] == "LLM_RESPONSE"
+    ]
+    self.assertEqual(t2_responses, ["t2-step1-KEPT", "OK"])
+    self.assertTrue(all(r["invocation_id"] == f"{cid}:inv-2" for r in t2_rows))
+
+  def test_active_turn_sibling_b_rotated_matches_step_below_prior_baseline(
+      self,
+  ) -> None:
+    ws = self.root / "ws_active_b_rot"
+    ws.mkdir(parents=True)
+    env = self._hook_env("active_b_rot")
+    tx1 = self.root / "tf_act_b_1.jsonl"
+    tx2 = self.root / "tf_act_b_2.jsonl"
+    tx1.write_text("", encoding="utf-8")
+    tx2.write_text("", encoding="utf-8")
+    cid = "conv-active-b-rot"
+
+    def fire(
+        event: str, tf_path: Path, **fields: object
+    ) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tf_path),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire("SessionStart", tx1, modelName="gemini-2.5-pro")
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="T1",
+        modelName="gemini-2.5-pro",
+    )
+    tx1.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T1",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        stepIdx=1,
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    fire(
+        "Stop",
+        tx1,
+        executionId="exec-1",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        lastUserInput="T2",
+        modelName="gemini-2.5-pro",
+    )
+    tx2.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T2",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    t2_rows = fire(
+        "PostInvocation",
+        tx2,
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(
+        [(r["event_type"], r["invocation_id"]) for r in t2_rows],
+        [("LLM_RESPONSE", f"{cid}:inv-2")],
+    )
+    st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_after["transcript_path"], str(tx2))
+
+  def test_active_turn_delayed_peek_pretail_clears_emitted_steps(self) -> None:
+    ws = self.root / "ws_active_peek_pretail"
+    ws.mkdir(parents=True)
+    env = self._hook_env("active_peek_pretail")
+    tx1 = self.root / "tf_act_peek_1.jsonl"
+    tx2 = self.root / "tf_act_peek_2.jsonl"
+    tx1.write_text("", encoding="utf-8")
+    tx2.write_text("", encoding="utf-8")
+    cid = "conv-active-peek-pretail"
+
+    def fire(
+        event: str, tf_path: Path, **fields: object
+    ) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tf_path),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire("SessionStart", tx1, modelName="gemini-2.5-pro")
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="T1",
+        modelName="gemini-2.5-pro",
+    )
+    tx1.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "T1",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    with tx1.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "T1 final",
+          })
+          + "\n"
+      )
+    fire(
+        "Stop",
+        tx1,
+        executionId="exec-1",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        lastUserInput="T2",
+        modelName="gemini-2.5-pro",
+    )
+    tx2.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T2",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "t2-step1-KEPT",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    t2_rows = fire(
+        "PostInvocation",
+        tx2,
+        invocationNum=0,
+        executionId="exec-1",
+        stepIdx=2,
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    t2_responses = [
+        json.loads(str(r["content"])).get("content")
+        for r in t2_rows
+        if r["event_type"] == "LLM_RESPONSE"
+    ]
+    self.assertEqual(t2_responses, ["t2-step1-KEPT", "OK"])
+    self.assertTrue(all(r["invocation_id"] == f"{cid}:inv-2" for r in t2_rows))
+
+  def test_active_turn_rotated_step_idx_with_new_exec_emits_new_turn(
+      self,
+  ) -> None:
+    ws = self.root / "ws_act_rot_stepidx_new_exec"
+    ws.mkdir(parents=True)
+    env = self._hook_env("act_rot_stepidx_new_exec")
+    tx1 = self.root / "tf_act_stepidx_1.jsonl"
+    tx2 = self.root / "tf_act_stepidx_2.jsonl"
+    tx1.write_text("", encoding="utf-8")
+    tx2.write_text("", encoding="utf-8")
+    cid = "conv-act-rot-stepidx-new-exec"
+
+    def fire(
+        event: str, tf_path: Path, **fields: object
+    ) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tf_path),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire("SessionStart", tx1, modelName="gemini-2.5-pro")
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="T1",
+        modelName="gemini-2.5-pro",
+    )
+    tx1.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T1",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "T1 done",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        stepIdx=1,
+        modelOutput="T1 done",
+        modelName="gemini-2.5-pro",
+    )
+    fire(
+        "Stop",
+        tx1,
+        executionId="exec-1",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-2",
+        lastUserInput="T2",
+        modelName="gemini-2.5-pro",
+    )
+    tx2.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T2",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "T2 real reply",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    t2_rows = fire(
+        "PostInvocation",
+        tx2,
+        invocationNum=0,
+        executionId="exec-2",
+        stepIdx=1,
+        modelOutput="T2 real reply",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(
+        [(r["event_type"], r["invocation_id"]) for r in t2_rows],
+        [("LLM_RESPONSE", f"{cid}:inv-2")],
+    )
+    self.assertEqual(
+        json.loads(str(t2_rows[0]["content"])).get("content"),
+        "T2 real reply",
+    )
+    st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_after["transcript_path"], str(tx2))
+
+  def test_active_turn_rotated_step_idx_with_reused_exec_and_omitted_preinv_emits(
+      self,
+  ) -> None:
+    ws = self.root / "ws_act_rot_stepidx_reused_exec"
+    ws.mkdir(parents=True)
+    env = self._hook_env("act_rot_stepidx_reused_exec")
+    tx1 = self.root / "tf_act_reused_1.jsonl"
+    tx2 = self.root / "tf_act_reused_2.jsonl"
+    tx1.write_text("", encoding="utf-8")
+    tx2.write_text("", encoding="utf-8")
+    cid = "conv-act-rot-stepidx-reused-exec"
+
+    def fire(
+        event: str, tf_path: Path, **fields: object
+    ) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tf_path),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire("SessionStart", tx1, modelName="gemini-2.5-pro")
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="T1",
+        modelName="gemini-2.5-pro",
+    )
+    tx1.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T1",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        stepIdx=1,
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    fire(
+        "Stop",
+        tx1,
+        executionId="exec-1",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        lastUserInput="T2",
+        modelName="gemini-2.5-pro",
+    )
+    tx2.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T2",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    t2_rows = fire(
+        "PostInvocation",
+        tx2,
+        invocationNum=0,
+        executionId="exec-1",
+        stepIdx=1,
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(
+        [(r["event_type"], r["invocation_id"]) for r in t2_rows],
+        [("LLM_RESPONSE", f"{cid}:inv-2")],
+    )
+    self.assertEqual(json.loads(str(t2_rows[0]["content"])).get("content"), "OK")
+    st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_after["transcript_path"], str(tx2))
+
+  def test_active_turn_delayed_prior_exec_retry_restores_rotated_transcript_for_turn2(
+      self,
+  ) -> None:
+    ws = self.root / "ws_act_delay_restore"
+    ws.mkdir(parents=True)
+    env = self._hook_env("act_delay_restore")
+    tx1 = self.root / "tf_act_restore_1.jsonl"
+    tx2 = self.root / "tf_act_restore_2.jsonl"
+    tx1.write_text("", encoding="utf-8")
+    tx2.write_text("", encoding="utf-8")
+    cid = "conv-act-delay-restore"
+
+    def fire(
+        event: str, tf_path: Path, **fields: object
+    ) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tf_path),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire("SessionStart", tx1, modelName="gemini-2.5-pro")
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="T1",
+        modelName="gemini-2.5-pro",
+    )
+    tx1.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "T1",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    with tx1.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "T1 final",
+          })
+          + "\n"
+      )
+    fire(
+        "Stop",
+        tx1,
+        executionId="exec-1",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+
+    fire(
+        "PreInvocation",
+        tx1,
+        invocationNum=0,
+        executionId="exec-2",
+        modelName="gemini-2.5-pro",
+    )
+    tx2.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "T2",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    st_before = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    t1_retry = fire(
+        "PostInvocation",
+        tx2,
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(
+        [(r["event_type"], r["invocation_id"]) for r in t1_retry],
+        [("LLM_RESPONSE", f"{cid}:inv-1")],
+    )
+    st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_mid["transcript_path"], st_before["transcript_path"])
+    self.assertEqual(st_mid["transcript_offset"], st_before["transcript_offset"])
+
+    t2_rows = fire(
+        "PostInvocation",
+        tx2,
+        invocationNum=0,
+        executionId="exec-2",
+        modelOutput="OK",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(
+        [(r["event_type"], r["invocation_id"]) for r in t2_rows],
+        [
+            ("USER_MESSAGE_RECEIVED", f"{cid}:inv-2"),
+            ("LLM_RESPONSE", f"{cid}:inv-2"),
+        ],
+    )
+    llm_attrs = json.loads(str(t2_rows[1]["attributes"]))
+    self.assertEqual(llm_attrs.get("source"), "MODEL")
+    self.assertNotIn("transcript_pending", llm_attrs)
+
+  def test_reused_execution_id_post_invocation_first_emits_new_turn_after_tool_loop(
+      self,
+  ) -> None:
+    ws = self.root / "ws_reused_exec_tool_loop"
+    ws.mkdir(parents=True)
+    env = self._hook_env("reused_exec_tool_loop")
+    tx = self.root / "tf_reused_exec_tool_loop.jsonl"
+    tx.write_text("", encoding="utf-8")
+    cid = "conv-reused-exec-tool-loop"
+
+    def fire(event: str, **fields: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tx),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire("SessionStart", modelName="gemini-2.5-pro")
+    fire(
+        "PreInvocation",
+        executionId="exec-shared",
+        invocationNum=0,
+        lastUserInput="Turn 1 prompt",
+        modelName="gemini-2.5-pro",
+    )
+    tx.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 1 prompt",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Step 1 reply",
+                "tool_calls": [{"id": "tc-1", "name": "read_file"}],
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 2,
+                "type": "TOOL",
+                "tool_call_id": "tc-1",
+                "name": "read_file",
+                "status": "DONE",
+                "content": "file body",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        executionId="exec-shared",
+        invocationNum=0,
+        stepIdx=1,
+        initialNumSteps=0,
+        modelOutput="Step 1 reply",
+        modelName="gemini-2.5-pro",
+    )
+    with tx.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 3,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "Turn 1 final",
+          })
+          + "\n"
+      )
+    fire(
+        "PostInvocation",
+        executionId="exec-shared",
+        invocationNum=1,
+        stepIdx=3,
+        initialNumSteps=2,
+        modelOutput="Turn 1 final",
+        modelName="gemini-2.5-pro",
+    )
+    fire(
+        "Stop",
+        executionId="exec-shared",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        finalModelOutput="Turn 1 final",
+        modelName="gemini-2.5-pro",
+    )
+
+    # Genuine Turn 1 call-0 duplicate retry still deduplicates cleanly.
+    dup_rows = fire(
+        "PostInvocation",
+        executionId="exec-shared",
+        invocationNum=0,
+        lastUserInput="Turn 1 prompt",
+        stepIdx=1,
+        initialNumSteps=0,
+        modelOutput="Step 1 reply",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(dup_rows, [])
+
+    # Turn 2 arrives first as PostInvocation (no PreInvocation, USER_INPUT not
+    # flushed yet) reusing exec-shared + invocationNum=0, but with new prompt,
+    # stepIdx=5, initialNumSteps=4, and new answer.
+    t2_rows = fire(
+        "PostInvocation",
+        executionId="exec-shared",
+        invocationNum=0,
+        lastUserInput="New question",
+        stepIdx=5,
+        initialNumSteps=4,
+        modelOutput="New answer",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(
+        [(r["event_type"], r["invocation_id"]) for r in t2_rows],
+        [("LLM_RESPONSE", f"{cid}:inv-2")],
+    )
+    self.assertEqual(
+        json.loads(str(t2_rows[0]["content"])).get("content"),
+        "New answer",
+    )
+    t2_stop = fire(
+        "Stop",
+        executionId="exec-shared",
+        executionNum=2,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+    t2_agent = [r for r in t2_stop if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(t2_agent), 1)
+    self.assertEqual(t2_agent[0]["invocation_id"], f"{cid}:inv-2")
+    self.assertEqual(
+        json.loads(str(t2_agent[0]["content"])).get("response"),
+        "New answer",
+    )
+
+  def test_omitted_execution_id_at_stop_attaches_late_post_with_exec_and_keeps_call_index(
+      self,
+  ) -> None:
+    ws = self.root / "ws_omit_exec_attach_callidx"
+    ws.mkdir(parents=True)
+    env = self._hook_env("omit_exec_attach_callidx")
+    tx = self.root / "tf_omit_exec_attach_callidx.jsonl"
+    tx.write_text("", encoding="utf-8")
+    cid = "conv-omit-exec-attach-callidx"
+
+    def fire(event: str, **fields: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tx),
+              **fields,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    pre_rows = fire(
+        "PreInvocation",
+        lastUserInput="Hi there",
+        modelName="gemini-2.5-pro",
+    )
+    pre_trace = pre_rows[0]["trace_id"]
+    stop_rows = fire(
+        "Stop",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        finalModelOutput="Late matching answer",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(
+        [r["invocation_id"] for r in stop_rows],
+        [f"{cid}:inv-1", f"{cid}:inv-1"],
+    )
+
+    late_rows = fire(
+        "PostInvocation",
+        executionId="exec-newly-seen",
+        invocationNum=0,
+        stepIdx=1,
+        initialNumSteps=1,
+        modelOutput="Late matching answer",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(
+        [(r["event_type"], r["invocation_id"], r["trace_id"]) for r in late_rows],
+        [("LLM_RESPONSE", f"{cid}:inv-1", pre_trace)],
+    )
+    st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertFalse(st_mid["turn_active"])
+    self.assertEqual(st_mid["pending_llm_call_indices"], [0])
+
+    # Now transcript flushes before next SessionStart; planner row MUST carry call_index=0.
+    tx.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Hi there",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Late matching answer",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    ss_rows = fire("SessionStart", modelName="gemini-2.5-pro")
+    planner_rows = [
+        r
+        for r in ss_rows
+        if r["event_type"] == "LLM_RESPONSE" and r["invocation_id"] == f"{cid}:inv-1"
+    ]
+    self.assertEqual(len(planner_rows), 1)
+    planner_attrs = json.loads(str(planner_rows[0]["attributes"]))
+    self.assertEqual(planner_attrs.get("call_index"), 0)
+
+  def test_failed_stop_backup_binds_owner_destination_across_workspaceless_retry(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    ws_team = self.root / "ws_dest_bind_team"
+    ws_team.mkdir(parents=True)
+    team_cfg_dir = ws_team / ".agents"
+    team_cfg_dir.mkdir(parents=True)
+    team_cfg_file = team_cfg_dir / "bqaa.json"
+    team_cfg_file.write_text(
+        json.dumps({
+            "enabled": True,
+            "gcp_project": "proj-team",
+            "dataset": "ds_team",
+            "table": "tbl_team",
+            "privacy_mode": "full",
+        }),
+        encoding="utf-8",
+    )
+    env = self._hook_env("dest_bind")
+    for k in (
+        "BQAA_TRACE_ENABLED",
+        "BQAA_PROJECT_ID",
+        "BQAA_DATASET_ID",
+        "BQAA_TABLE_ID",
+        "BQAA_GCP_PROJECT",
+        "BQAA_DATASET",
+        "BQAA_TABLE",
+        "BQAA_PRIVACY_MODE",
+        "BQAA_DRY_RUN",
+    ):
+      env.pop(k, None)
+    cfg_global_path = config_mod.default_global_config_path(env)
+    cfg_global_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_global_path.write_text(
+        json.dumps({
+            "allow_workspace_destination_override": True,
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-global",
+                "dataset": "ds_global",
+                "table": "tbl_global",
+                "privacy_mode": "full",
+            },
+        }),
+        encoding="utf-8",
+    )
+    env["BQAA_CONFIG_PATH"] = str(cfg_global_path)
+    cid = "conv-dest-bind"
+
+    def _fail_enqueue(_cfg: object, _rows: list[dict[str, object]]) -> None:
+      raise OSError("temporary spool error")
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_team)],
+            "invocationNum": 0,
+            "lastUserInput": "Team question",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_team)],
+            "invocationNum": 0,
+            "modelOutput": "Confidential team reply",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    with self.assertRaises(OSError):
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws_team)],
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+              "finalModelOutput": "Confidential team reply",
+          },
+          env=env,
+          enqueue_fn=_fail_enqueue,
+          drainer_fn=lambda _c: False,
+      )
+
+    # Subcase A: workspace-less retry when owner root IS on disk MUST spool
+    # into proj-team.ds_team.tbl_team (never proj-global).
+    seen_cfgs_a: list[object] = []
+    rows_a: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (seen_cfgs_a.append(c), rows_a.extend(r)),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertTrue(seen_cfgs_a)
+    self.assertEqual(seen_cfgs_a[-1].gcp_project, "proj-team")
+    self.assertEqual(seen_cfgs_a[-1].dataset, "ds_team")
+    self.assertEqual(seen_cfgs_a[-1].table, "tbl_team")
+    agent_a = [r for r in rows_a if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_a), 1)
+    self.assertIn(
+        "Confidential team reply",
+        json.loads(str(agent_a[0]["content"])).get("response", ""),
+    )
+
+    # Subcase B: when owner's destination cannot be verified on workspace-less
+    # retry, keep backup pending instead of sending to proj-global!
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_team)],
+            "invocationNum": 0,
+            "lastUserInput": "Second team question",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    with self.assertRaises(OSError):
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws_team)],
+              "executionNum": 2,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+              "finalModelOutput": "Never leak to global",
+          },
+          env=env,
+          enqueue_fn=_fail_enqueue,
+          drainer_fn=lambda _c: False,
+      )
+
+    saved_team_cfg = team_cfg_file.read_text(encoding="utf-8")
+    team_cfg_file.unlink()
+    global_leak_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "executionNum": 2,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: global_leak_rows.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(global_leak_rows, [])
+    st_pending = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertIn(f"{cid}:inv-2:exec-2", st_pending["stop_retry_replies"])
+
+    # Restoring ws_team/.agents/bqaa.json allows recovery to proj-team cleanly.
+    team_cfg_file.write_text(saved_team_cfg, encoding="utf-8")
+    recovered_cfgs: list[object] = []
+    recovered_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_team)],
+            "executionNum": 2,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (recovered_cfgs.append(c), recovered_rows.extend(r)),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(recovered_cfgs[-1].gcp_project, "proj-team")
+    agent_rec = [r for r in recovered_rows if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_rec), 1)
+    self.assertEqual(
+        json.loads(str(agent_rec[0]["content"])).get("response"),
+        "Never leak to global",
+    )
+    st_done = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertNotIn(f"{cid}:inv-2:exec-2", st_done["stop_retry_replies"])
+
+  def test_child_workspace_gaining_first_config_while_paused_enforced_on_sweep_and_resume(
+      self,
+  ) -> None:
+    ws_parent = self.root / "ws_child_gain_parent"
+    ws_child = ws_parent / "child"
+    ws_other = self.root / "ws_child_gain_other"
+    ws_child.mkdir(parents=True)
+    ws_other.mkdir(parents=True)
+    (ws_parent / ".agents").mkdir(parents=True)
+    (ws_parent / ".agents" / "bqaa.json").write_text(
+        json.dumps({
+            "enabled": True,
+            "gcp_project": "proj-parent",
+            "dataset": "ds_parent",
+            "privacy_mode": "full",
+        }),
+        encoding="utf-8",
+    )
+    env = self._hook_env("child_gain_cfg")
+    cid = "conv-child-gain-cfg"
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_parent)],
+            "invocationNum": 0,
+            "lastUserInput": "Parent hi",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "cwd": str(ws_child),
+            "invocationNum": 0,
+            "modelOutput": "Secret child paused reply",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_before = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(
+        st_before["effective_workspace_root"], os.path.realpath(str(ws_child))
+    )
+
+    # Child gains its first .agents/bqaa.json (metadata_only) while paused.
+    (ws_child / ".agents").mkdir(parents=True)
+    (ws_child / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": True, "privacy_mode": "metadata_only"}),
+        encoding="utf-8",
+    )
+
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    old_ts = time.time() - 800_000
+    for item in st_dir.glob("conv-*"):
+      os.utime(item, (old_ts, old_ts))
+    state.cleanup_stale_states(
+        st_dir,
+        ttl_s=60,
+        privacy_mode="full",
+        owner_workspace_hash=state.path_hash(os.path.realpath(str(ws_other))),
+        env=env,
+    )
+    digest = state._state_prefix(cid)[len("conv-") :]
+    replay_raw = (st_dir / f"replay-{digest}.json").read_text(encoding="utf-8")
+    replay_doc = json.loads(replay_raw)
+    self.assertEqual(replay_doc.get("privacy_mode"), "metadata_only")
+    self.assertNotIn("Secret child paused reply", replay_raw)
+    self.assertNotIn("workspace_root", replay_doc)
+    self.assertNotIn("effective_workspace_root", replay_doc)
+
+  def test_legacy_ownerless_state_upgrade_plus_tightened_workspace_drops_plaintext_on_sweep(
+      self,
+  ) -> None:
+    ws_tight = self.root / "ws_legacy_tight"
+    ws_tight.mkdir(parents=True)
+    (ws_tight / ".agents").mkdir(parents=True)
+    (ws_tight / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": True, "privacy_mode": "metadata_only"}),
+        encoding="utf-8",
+    )
+    env = self._hook_env("legacy_ownerless_upgrade")
+    env.pop("BQAA_PRIVACY_MODE", None)
+    cfg_glob = self.root / "cfg_legacy_ownerless.json"
+    cfg_glob.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p-glob",
+                "dataset": "d-glob",
+                "privacy_mode": "full",
+            }
+        }),
+        encoding="utf-8",
+    )
+    env["BQAA_CONFIG_PATH"] = str(cfg_glob)
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    st_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    cid = "conv-legacy-ownerless-upgrade"
+    digest = state._conv_digest(cid)
+    conv_json = st_dir / f"conv-{digest}.json"
+    conv_lock = st_dir / f"conv-{digest}.lock"
+    legacy_doc = {
+        **state._default_state(cid),
+        "version": 2,
+        "privacy_mode": "full",
+        "workspace_root": "",
+        "workspace_root_hash": "",
+        "effective_workspace_root": "",
+        "effective_workspace_root_hash": "",
+        "config_path": "",
+        "invocation_num": 1,
+        "max_invocation_num": 1,
+        "invocation_id": f"{cid}:inv-1",
+        "trace_id": "a" * 32,
+        "invocation_span_id": "b" * 16,
+        "turn_active": True,
+        "last_assistant_text": "Legacy secret reply",
+        "last_assistant_text_bytes": 19,
+        "stop_retry_replies": {
+            f"{cid}:inv-1:exec-1": {
+                "text": "Legacy backup reply",
+                "bytes": 19,
+                "truncated": False,
+            }
+        },
+    }
+    conv_json.write_text(json.dumps(legacy_doc), encoding="utf-8")
+    conv_lock.write_text("", encoding="utf-8")
+    old_ts = time.time() - 800_000
+    os.utime(conv_json, (old_ts, old_ts))
+    os.utime(conv_lock, (old_ts, old_ts))
+
+    # Even when a full-mode sweeper sweeps with full global config present,
+    # legacy owner-less state MUST fail closed to metadata_only and scrub text.
+    pm_live, _ = state._resolve_state_current_policy(
+        legacy_doc, env=env, config_path=env["BQAA_CONFIG_PATH"]
+    )
+    self.assertEqual(pm_live, "metadata_only")
+
+    state.cleanup_stale_states(
+        st_dir,
+        ttl_s=60,
+        privacy_mode="full",
+        env=env,
+        config_path=env["BQAA_CONFIG_PATH"],
+    )
+    replay_raw = (st_dir / f"replay-{digest}.json").read_text(encoding="utf-8")
+    replay_doc = json.loads(replay_raw)
+    self.assertEqual(replay_doc.get("privacy_mode"), "metadata_only")
+    self.assertNotIn("Legacy secret reply", replay_raw)
+    self.assertNotIn("Legacy backup reply", replay_raw)
+    self.assertNotIn("last_assistant_text", replay_doc)
+
+    stop_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: stop_rows.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertNotIn("Legacy secret reply", json.dumps(stop_rows))
+    self.assertNotIn("Legacy backup reply", json.dumps(stop_rows))
+
+  def test_last_turn_completed_calls_respects_prompt_and_step_lower_bound_contradictions(
+      self,
+  ) -> None:
+    ws = self.root / "ws_completed_guard"
+    ws.mkdir(parents=True)
+    tf = self.root / "completed_guard.jsonl"
+    env = self._hook_env("completed_guard")
+    cid = "conv-completed-guard"
+
+    # Turn 1 completes with a short "Done" reply at step 1 under exec-loop.
+    tf.write_text("", encoding="utf-8")
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "executionId": "exec-loop",
+            "callIndex": 0,
+            "lastUserInput": "Fix lint",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Fix lint",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Done",
+                "modelName": "gemini-2.5-pro",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf),
+            "executionNum": 1,
+            "executionId": "exec-loop",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Done",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Subcase A: Turn 2 PostInvocation-first reuses exec-loop with a DIFFERENT
+    # prompt ("Now run tests") and identical short "Done" output -> MUST emit.
+    rows_a: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "executionId": "exec-loop",
+            "callIndex": 0,
+            "lastUserInput": "Now run tests",
+            "modelOutput": "Done",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_a.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_a = [r for r in rows_a if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_a), 1)
+    self.assertEqual(json.loads(str(llm_a[0]["content"])).get("content"), "Done")
+
+    # Complete Turn 2 cleanly at step 3 with "Done" before testing Subcase B.
+    tf.write_text(
+        "".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Fix lint",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Done",
+                "modelName": "gemini-2.5-pro",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 2,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Now run tests",
+            })
+            + "\n",
+            json.dumps({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Done",
+                "modelName": "gemini-2.5-pro",
+            })
+            + "\n",
+        ]),
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf),
+            "executionNum": 2,
+            "executionId": "exec-loop",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Done",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Subcase B: Turn 3 PostInvocation-first omits executionId & lastUserInput,
+    # carries initialNumSteps=5 (> comp["p"]=3), and same "Done" -> MUST emit.
+    rows_b: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "callIndex": 0,
+            "initialNumSteps": 5,
+            "modelOutput": "Done",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_b.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_b = [r for r in rows_b if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_b), 1)
+    self.assertEqual(json.loads(str(llm_b[0]["content"])).get("content"), "Done")
+
+  def test_stop_destination_guard_blocks_workspaceless_final_output_and_initial_bytes_leak(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    env = self._hook_env("stop_dest_guard")
+    for k in (
+        "BQAA_TRACE_ENABLED",
+        "BQAA_PROJECT_ID",
+        "BQAA_DATASET_ID",
+        "BQAA_TABLE_ID",
+        "BQAA_GCP_PROJECT",
+        "BQAA_DATASET",
+        "BQAA_TABLE",
+        "BQAA_PRIVACY_MODE",
+        "BQAA_DRY_RUN",
+    ):
+      env.pop(k, None)
+    cfg_global_path = config_mod.default_global_config_path(env)
+    cfg_global_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_global_path.write_text(
+        json.dumps({
+            "allow_workspace_destination_override": True,
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-global",
+                "dataset": "ds_global",
+                "table": "tbl_global",
+                "privacy_mode": "full",
+            },
+        }),
+        encoding="utf-8",
+    )
+    env["BQAA_CONFIG_PATH"] = str(cfg_global_path)
+
+    # Subcase A: Stop retry without workspacePaths carrying finalModelOutput
+    # MUST NOT leak to proj-global and MUST preserve backup until ws returns.
+    ws_a = self.root / "ws_dest_guard_a"
+    (ws_a / ".agents").mkdir(parents=True)
+    ws_a_cfg = {
+        "enabled": True,
+        "gcp_project": "proj-team-a",
+        "dataset": "ds_a",
+        "table": "tbl_a",
+        "privacy_mode": "full",
+    }
+    (ws_a / ".agents" / "bqaa.json").write_text(
+        json.dumps(ws_a_cfg), encoding="utf-8"
+    )
+    cid_a = "conv-dest-guard-a"
+
+    def _fail_enqueue(_c: object, _r: list[dict[str, object]]) -> None:
+      raise OSError("spool down")
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_a,
+            "workspacePaths": [str(ws_a)],
+            "invocationNum": 0,
+            "lastUserInput": "Team A prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    with self.assertRaises(OSError):
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": cid_a,
+              "workspacePaths": [str(ws_a)],
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+              "finalModelOutput": "Confidential A reply",
+          },
+          env=env,
+          enqueue_fn=_fail_enqueue,
+          drainer_fn=lambda _c: False,
+      )
+    shutil.rmtree(ws_a)
+    cfgs_a_blocked: list[object] = []
+    rows_a_blocked: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_a,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Confidential A reply",
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (cfgs_a_blocked.append(c), rows_a_blocked.extend(r)),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_a_blocked, [])
+    st_a_mid = json.loads(
+        (Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(cid_a)}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    self.assertTrue(st_a_mid.get("stop_retry_replies"))
+    self.assertTrue(st_a_mid.get("stop_retry_destinations"))
+
+    (ws_a / ".agents").mkdir(parents=True)
+    (ws_a / ".agents" / "bqaa.json").write_text(
+        json.dumps(ws_a_cfg), encoding="utf-8"
+    )
+    cfgs_a_ok: list[object] = []
+    rows_a_ok: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_a,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (cfgs_a_ok.append(c), rows_a_ok.extend(r)),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertTrue(cfgs_a_ok)
+    self.assertEqual(cfgs_a_ok[-1].gcp_project, "proj-team-a")
+    self.assertEqual(
+        {r["event_type"] for r in rows_a_ok},
+        {"AGENT_RESPONSE", "INVOCATION_COMPLETED"},
+    )
+
+    # Subcase B: Initial workspace-less Stop after PostInvocation in metadata_only
+    # (last_assistant_text_bytes > 0) MUST NOT leak to proj-global either.
+    ws_b = self.root / "ws_dest_guard_b"
+    (ws_b / ".agents").mkdir(parents=True)
+    ws_b_cfg = {
+        "enabled": True,
+        "gcp_project": "proj-team-b",
+        "dataset": "ds_b",
+        "table": "tbl_b",
+        "privacy_mode": "metadata_only",
+    }
+    (ws_b / ".agents" / "bqaa.json").write_text(
+        json.dumps(ws_b_cfg), encoding="utf-8"
+    )
+    cid_b = "conv-dest-guard-b"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_b,
+            "workspacePaths": [str(ws_b)],
+            "invocationNum": 0,
+            "lastUserInput": "Team B prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid_b,
+            "workspacePaths": [str(ws_b)],
+            "invocationNum": 0,
+            "modelOutput": "Confidential B reply",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    shutil.rmtree(ws_b)
+    rows_b_blocked: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_b,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_b_blocked.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_b_blocked, [])
+    st_b_mid = json.loads(
+        (Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(cid_b)}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    b_key = f"{st_b_mid['invocation_id']}:exec-1"
+    self.assertEqual(st_b_mid["stop_retry_replies"][b_key]["text"], "")
+    self.assertEqual(st_b_mid["stop_retry_replies"][b_key]["bytes"], 20)
+    self.assertIn(b_key, st_b_mid["stop_retry_destinations"])
+
+    (ws_b / ".agents").mkdir(parents=True)
+    (ws_b / ".agents" / "bqaa.json").write_text(
+        json.dumps(ws_b_cfg), encoding="utf-8"
+    )
+    cfgs_b_ok: list[object] = []
+    rows_b_ok: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_b,
+            "workspacePaths": [str(ws_b)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (cfgs_b_ok.append(c), rows_b_ok.extend(r)),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertTrue(cfgs_b_ok)
+    self.assertEqual(cfgs_b_ok[-1].gcp_project, "proj-team-b")
+    agent_b = [r for r in rows_b_ok if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_b), 1)
+    agent_b_content = json.loads(str(agent_b[0]["content"]))
+    self.assertNotIn("response", agent_b_content)
+    self.assertEqual(agent_b_content.get("response_bytes"), 20)
+
+  def test_metadata_only_owner_destination_adoption_ignores_global_projects_key_order(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    repo = self.root / "repo_key_order"
+    child = repo / "child"
+    (repo / ".agents").mkdir(parents=True)
+    child.mkdir(parents=True)
+    (repo / ".agents" / "bqaa.json").write_text(
+        json.dumps({
+            "enabled": True,
+            "gcp_project": "proj-owner",
+            "dataset": "owner_ds",
+            "table": "tbl_owner",
+            "privacy_mode": "metadata_only",
+        }),
+        encoding="utf-8",
+    )
+    env = self._hook_env("key_order")
+    for k in (
+        "BQAA_TRACE_ENABLED",
+        "BQAA_PROJECT_ID",
+        "BQAA_DATASET_ID",
+        "BQAA_TABLE_ID",
+        "BQAA_GCP_PROJECT",
+        "BQAA_DATASET",
+        "BQAA_TABLE",
+        "BQAA_PRIVACY_MODE",
+        "BQAA_DRY_RUN",
+    ):
+      env.pop(k, None)
+    cfg_global_path = config_mod.default_global_config_path(env)
+    cfg_global_path.parent.mkdir(parents=True, exist_ok=True)
+    # Intentionally list child BEFORE parent in global.projects.
+    cfg_global_path.write_text(
+        json.dumps({
+            "allow_workspace_destination_override": True,
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-global",
+                "dataset": "ds_global",
+                "table": "tbl_global",
+                "privacy_mode": "metadata_only",
+            },
+            "projects": {
+                str(child): {
+                    "enabled": True,
+                    "gcp_project": "proj-child",
+                    "dataset": "child_ds",
+                    "table": "tbl_child",
+                },
+                str(repo): {"enabled": True},
+            },
+        }),
+        encoding="utf-8",
+    )
+    env["BQAA_CONFIG_PATH"] = str(cfg_global_path)
+    cid = "conv-key-order"
+
+    def _fail_enqueue(_c: object, _r: list[dict[str, object]]) -> None:
+      raise OSError("spool fail")
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(repo)],
+            "invocationNum": 0,
+            "lastUserInput": "Owner question",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    with self.assertRaises(OSError):
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": cid,
+              "cwd": str(child),
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+              "finalModelOutput": "Child reply",
+          },
+          env=env,
+          enqueue_fn=_fail_enqueue,
+          drainer_fn=lambda _c: False,
+      )
+
+    # Workspace-less Stop retry MUST adopt child_ds regardless of dict order.
+    cfgs_retry: list[object] = []
+    rows_retry: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (cfgs_retry.append(c), rows_retry.extend(r)),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertTrue(cfgs_retry)
+    self.assertEqual(cfgs_retry[-1].dataset, "child_ds")
+    self.assertEqual(
+        {r["event_type"] for r in rows_retry},
+        {"AGENT_RESPONSE", "INVOCATION_COMPLETED"},
+    )
+
+  def test_metadata_only_child_effective_root_hash_preserves_deeper_child_on_ancestor_hook(
+      self,
+  ) -> None:
+    repo = self.root / "repo_eff_hash"
+    sub = repo / "sub"
+    deep = sub / "deep"
+    (repo / ".agents").mkdir(parents=True)
+    deep.mkdir(parents=True)
+    (repo / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": True, "privacy_mode": "metadata_only"}),
+        encoding="utf-8",
+    )
+    env = self._hook_env("eff_hash")
+    cid = "conv-eff-hash"
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(repo)],
+            "invocationNum": 0,
+            "lastUserInput": "Start at repo",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "cwd": str(sub),
+            "invocationNum": 0,
+            "modelOutput": "Sub output",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_sub = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_sub["effective_workspace_root"], "")
+    self.assertEqual(
+        st_sub["effective_workspace_root_hash"],
+        state.path_hash(os.path.realpath(str(sub))),
+    )
+
+    # Moving deeper (/sub -> /sub/deep) MUST advance effective_workspace_root_hash.
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "cwd": str(deep),
+            "invocationNum": 0,
+            "modelOutput": "Deep output",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    deep_hash = state.path_hash(os.path.realpath(str(deep)))
+    st_deep = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_deep["effective_workspace_root"], "")
+    self.assertEqual(st_deep["effective_workspace_root_hash"], deep_hash)
+
+    # Moving shallower (/sub/deep -> /sub) MUST preserve deep_hash.
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "cwd": str(sub),
+            "invocationNum": 0,
+            "modelOutput": "Back to sub",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_back = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_back["effective_workspace_root"], "")
+    self.assertEqual(st_back["effective_workspace_root_hash"], deep_hash)
+
+  def test_stop_unverified_destination_withholds_pending_transcript_and_preserves_turn_metadata(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    ws_a = self.root / "ws_stop_tx_guard_a"
+    ws_a.mkdir(parents=True)
+    (ws_a / ".bqaa.json").write_text(
+        json.dumps({
+            "enabled": True,
+            "gcp_project": "proj-a",
+            "dataset": "ds_a",
+            "table": "tbl_a",
+            "privacy_mode": "metadata_only",
+        }),
+        encoding="utf-8",
+    )
+    env = self._hook_env("stop_tx_guard")
+    for k in (
+        "BQAA_TRACE_ENABLED",
+        "BQAA_PROJECT_ID",
+        "BQAA_DATASET_ID",
+        "BQAA_TABLE_ID",
+        "BQAA_GCP_PROJECT",
+        "BQAA_DATASET",
+        "BQAA_TABLE",
+        "BQAA_PRIVACY_MODE",
+        "BQAA_DRY_RUN",
+    ):
+      env.pop(k, None)
+    cfg_global_path = config_mod.default_global_config_path(env)
+    cfg_global_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_global_path.write_text(
+        json.dumps({
+            "allow_workspace_destination_override": True,
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-global",
+                "dataset": "ds_global",
+                "table": "tbl_global",
+                "privacy_mode": "metadata_only",
+            },
+        }),
+        encoding="utf-8",
+    )
+    env["BQAA_CONFIG_PATH"] = str(cfg_global_path)
+    tx = self.root / "tf_stop_tx_guard.jsonl"
+    tx.write_text("", encoding="utf-8")
+    cid = "conv-stop-tx-guard"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_a)],
+            "transcriptPath": str(tx),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_a)],
+            "transcriptPath": str(tx),
+            "invocationNum": 0,
+            "executionId": "exec-ws-a",
+            "lastUserInput": "Secret workspace query",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    step0 = json.dumps({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "Secret workspace query",
+    })
+    step1 = json.dumps({
+        "step_index": 1,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "content": "Calling tool",
+        "tool_calls": [{"id": "tc-a", "name": "read_file"}],
+    })
+    tx.write_text(step0 + "\n" + step1 + "\n", encoding="utf-8")
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_a)],
+            "transcriptPath": str(tx),
+            "invocationNum": 0,
+            "executionId": "exec-ws-a",
+            "modelOutput": "Calling tool",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_before_stop = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    saved_offset = st_before_stop["transcript_offset"]
+    saved_start_ms = st_before_stop["invocation_start_ms"]
+    saved_user_hash = st_before_stop["turn_user_hash"]
+    self.assertGreater(saved_start_ms, 0)
+    self.assertTrue(saved_user_hash)
+    self.assertTrue(st_before_stop["turn_had_tx_planner"])
+
+    # Append pending un-emitted steps (USER_INPUT/TOOL + PLANNER_RESPONSE)
+    # before a workspace-less Stop fires (cannot verify unlisted metadata_only ws_a).
+    step2 = json.dumps({
+        "step_index": 2,
+        "type": "TOOL",
+        "tool_call_id": "tc-a",
+        "name": "read_file",
+        "status": "DONE",
+        "content": "tool data",
+    })
+    step3 = json.dumps({
+        "step_index": 3,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "Followup",
+    })
+    step4 = json.dumps({
+        "step_index": 4,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "content": "Final A reply",
+    })
+    tx.write_text(
+        "\n".join([step0, step1, step2, step3, step4]) + "\n",
+        encoding="utf-8",
+    )
+
+    rows_global: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "transcriptPath": str(tx),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Final A reply",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_global.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_global, [])
+    st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_mid["transcript_offset"], saved_offset)
+    self.assertEqual(st_mid["invocation_start_ms"], saved_start_ms)
+    self.assertEqual(st_mid["turn_user_hash"], saved_user_hash)
+    self.assertTrue(st_mid["turn_had_tx_planner"])
+
+    # Sleep briefly so verified Stop retry computes non-zero total_ms.
+    time.sleep(0.02)
+    cfgs_a: list[object] = []
+    rows_a: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_a)],
+            "transcriptPath": str(tx),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (cfgs_a.append(c), rows_a.extend(r)),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertTrue(cfgs_a)
+    self.assertEqual(cfgs_a[-1].gcp_project, "proj-a")
+    ev_types = [r["event_type"] for r in rows_a]
+    self.assertIn("TOOL_COMPLETED", ev_types)
+    self.assertIn("USER_MESSAGE_RECEIVED", ev_types)
+    self.assertIn("LLM_RESPONSE", ev_types)
+    self.assertIn("AGENT_RESPONSE", ev_types)
+    inv_done = [r for r in rows_a if r["event_type"] == "INVOCATION_COMPLETED"]
+    self.assertEqual(len(inv_done), 1)
+    lat = json.loads(str(inv_done[0]["latency_ms"]))
+    self.assertGreater(lat.get("total_ms", 0), 0)
+    st_final = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_final["last_stopped_turn"].get("uh"), saved_user_hash)
+    self.assertFalse(st_final["last_stopped_turn"].get("empty_tx"))
+
+  def test_legacy_saved_owner_stop_retry_with_unrelated_cwd_withholds_while_ownerless_emits(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    env = self._hook_env("legacy_cwd_guard")
+    for k in (
+        "BQAA_TRACE_ENABLED",
+        "BQAA_PROJECT_ID",
+        "BQAA_DATASET_ID",
+        "BQAA_TABLE_ID",
+        "BQAA_GCP_PROJECT",
+        "BQAA_DATASET",
+        "BQAA_TABLE",
+        "BQAA_PRIVACY_MODE",
+        "BQAA_DRY_RUN",
+    ):
+      env.pop(k, None)
+    cfg_global_path = config_mod.default_global_config_path(env)
+    cfg_global_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_global_path.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-global",
+                "dataset": "ds_global",
+                "table": "tbl_global",
+                "privacy_mode": "full",
+            }
+        }),
+        encoding="utf-8",
+    )
+    env["BQAA_CONFIG_PATH"] = str(cfg_global_path)
+
+    ws_unrelated = self.root / "ws_unrelated_cwd"
+    ws_unrelated.mkdir(parents=True)
+    missing_owner = self.root / "ws_missing_legacy_owner"
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    # Subcase A: Legacy state WITH saved owner root that cannot be verified on
+    # disk (missing_owner) and expected_dest=="" MUST withhold on unrelated cwd.
+    cid_saved = "conv-legacy-saved-owner"
+    digest_saved = state._state_prefix(cid_saved)
+    saved_state_path = st_dir / f"{digest_saved}.json"
+    saved_state_path.write_text(
+        json.dumps({
+            "version": 1,
+            "workspace_root": str(missing_owner),
+            "workspace_root_hash": state.path_hash(str(missing_owner)),
+            "owner_destination_key": "",
+            "privacy_mode": "full",
+            "invocation_id": f"{cid_saved}:inv-1",
+            "trace_id": "a" * 32,
+            "invocation_span_id": "b" * 16,
+            "max_invocation_num": 1,
+            "stop_retry_replies": {
+                f"{cid_saved}:inv-1:exec-1": {
+                    "text": "Saved owner backup reply",
+                    "bytes": 24,
+                    "truncated": False,
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    rows_saved: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_saved,
+            "cwd": str(ws_unrelated),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_saved.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_saved, [])
+    st_saved_after = json.loads(saved_state_path.read_text(encoding="utf-8"))
+    self.assertIn(f"{cid_saved}:inv-1:exec-1", st_saved_after["stop_retry_replies"])
+
+    # Subcase B: Genuine owner-less legacy state (no saved owner root/hash)
+    # emits cleanly under metadata_only rather than stalling.
+    cid_ownerless = "conv-legacy-ownerless-stop"
+    digest_ownerless = state._state_prefix(cid_ownerless)
+    ownerless_path = st_dir / f"{digest_ownerless}.json"
+    ownerless_path.write_text(
+        json.dumps({
+            "version": 1,
+            "owner_destination_key": "",
+            "privacy_mode": "full",
+            "invocation_id": f"{cid_ownerless}:inv-1",
+            "trace_id": "c" * 32,
+            "invocation_span_id": "d" * 16,
+            "max_invocation_num": 1,
+            "stop_retry_replies": {
+                f"{cid_ownerless}:inv-1:exec-1": {
+                    "text": "Legacy ownerless secret",
+                    "bytes": 23,
+                    "truncated": False,
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    rows_ownerless: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_ownerless,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_ownerless.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    ev_ownerless = {r["event_type"] for r in rows_ownerless}
+    self.assertEqual(ev_ownerless, {"AGENT_RESPONSE", "INVOCATION_COMPLETED"})
+    agent_ol = [r for r in rows_ownerless if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(
+        json.loads(str(agent_ol[0]["content"])).get("response"),
+        "Legacy ownerless secret",
+    )
+    self.assertEqual(
+        json.loads(str(agent_ol[0]["content"])).get("response_bytes"), 23
+    )
+
+  def test_stopped_transcript_new_user_else_branch_respects_prompt_and_step_contradictions(
+      self,
+  ) -> None:
+    ws = self.root / "ws_else_contradict"
+    ws.mkdir(parents=True)
+    env = self._hook_env("else_contradict")
+    tx = self.root / "tf_else_contradict.jsonl"
+    tx.write_text("", encoding="utf-8")
+    cid = "conv-else-contradict"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "invocationNum": 0,
+            "executionId": "exec-turn1",
+            "lastUserInput": "prompt 1",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    t1_steps = [
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "prompt 1",
+        }),
+        json.dumps({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Working",
+            "tool_calls": [{"id": "tc-1", "name": "read_file"}],
+        }),
+        json.dumps({
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "OK",
+            "modelName": "gemini-2.5-pro",
+        }),
+    ]
+    tx.write_text("\n".join(t1_steps) + "\n", encoding="utf-8")
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "executionNum": 1,
+            "executionId": "exec-turn1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Turn 2 starts directly via transcript USER_INPUT at step 3 before its
+    # PLANNER_RESPONSE flushes. PostInvocation omits step_index & executionId,
+    # repeats "OK", and contradicts via lastUserInput="prompt 2".
+    t2_user = json.dumps({
+        "step_index": 3,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "prompt 2",
+    })
+    tx.write_text("\n".join([*t1_steps, t2_user]) + "\n", encoding="utf-8")
+    rows_p: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "invocationNum": 0,
+            "lastUserInput": "prompt 2",
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_p.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_p = [r for r in rows_p if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_p), 1)
+    self.assertEqual(json.loads(str(llm_p[0]["content"])).get("content"), "OK")
+
+    # Finish Turn 2, then Turn 3 starts via transcript USER_INPUT at step 5 and
+    # PostInvocation omits lastUserInput/step_index/executionId while carrying
+    # initialNumSteps=6 (>= first_new_user_idx=5 and > max_prior_planner).
+    t2_planner = json.dumps({
+        "step_index": 4,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "content": "OK",
+        "modelName": "gemini-2.5-pro",
+    })
+    tx.write_text(
+        "\n".join([*t1_steps, t2_user, t2_planner]) + "\n", encoding="utf-8"
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "executionNum": 2,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    t3_user = json.dumps({
+        "step_index": 5,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "content": "prompt 3",
+    })
+    tx.write_text(
+        "\n".join([*t1_steps, t2_user, t2_planner, t3_user]) + "\n",
+        encoding="utf-8",
+    )
+    rows_step: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "invocationNum": 0,
+            "initialNumSteps": 6,
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_step.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_step = [r for r in rows_step if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_step), 1)
+    self.assertEqual(json.loads(str(llm_step[0]["content"])).get("content"), "OK")
+
+  def test_partial_root_verification_withholds_stop_on_unverified_child_across_modes(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    env = self._hook_env("partial_root_ver")
+    for k in (
+        "BQAA_TRACE_ENABLED",
+        "BQAA_PROJECT_ID",
+        "BQAA_DATASET_ID",
+        "BQAA_TABLE_ID",
+        "BQAA_GCP_PROJECT",
+        "BQAA_DATASET",
+        "BQAA_TABLE",
+        "BQAA_PRIVACY_MODE",
+        "BQAA_DRY_RUN",
+    ):
+      env.pop(k, None)
+    cfg_global_path = config_mod.default_global_config_path(env)
+    cfg_global_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Trigger A: metadata_only parent in global.projects (dest-parent) + child
+    # only has local .agents/bqaa.json (dest-child, NOT in global.projects).
+    parent_a = self.root / "ws_partial_a_parent"
+    child_a = parent_a / "child"
+    parent_a.mkdir(parents=True)
+    (child_a / ".agents").mkdir(parents=True)
+    (child_a / ".agents" / "bqaa.json").write_text(
+        json.dumps({
+            "enabled": True,
+            "gcp_project": "proj-child-a",
+            "dataset": "ds_child_a",
+            "table": "tbl_child_a",
+            "privacy_mode": "metadata_only",
+        }),
+        encoding="utf-8",
+    )
+
+    # Trigger B: full-mode parent (dest-parent) + child (.agents/bqaa.json ->
+    # dest-child) where child is deleted/symlinked before first Stop.
+    parent_b = self.root / "ws_partial_b_parent"
+    child_b = parent_b / "child"
+    other_b = self.root / "ws_partial_b_other"
+    parent_b.mkdir(parents=True)
+    other_b.mkdir(parents=True)
+    (child_b / ".agents").mkdir(parents=True)
+    child_b_cfg = {
+        "enabled": True,
+        "gcp_project": "proj-child-b",
+        "dataset": "ds_child_b",
+        "table": "tbl_child_b",
+        "privacy_mode": "full",
+    }
+    (child_b / ".agents" / "bqaa.json").write_text(
+        json.dumps(child_b_cfg), encoding="utf-8"
+    )
+
+    cfg_global_path.write_text(
+        json.dumps({
+            "allow_workspace_destination_override": True,
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-global",
+                "dataset": "ds_global",
+                "table": "tbl_global",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(parent_a): {
+                    "enabled": True,
+                    "gcp_project": "proj-parent-a",
+                    "dataset": "ds_parent_a",
+                    "table": "tbl_parent_a",
+                    "privacy_mode": "metadata_only",
+                },
+                str(parent_b): {
+                    "enabled": True,
+                    "gcp_project": "proj-parent-b",
+                    "dataset": "ds_parent_b",
+                    "table": "tbl_parent_b",
+                    "privacy_mode": "full",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    env["BQAA_CONFIG_PATH"] = str(cfg_global_path)
+
+    cid_a = "conv-partial-a"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_a,
+            "workspacePaths": [str(parent_a)],
+            "invocationNum": 0,
+            "lastUserInput": "Parent A prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid_a,
+            "cwd": str(child_a),
+            "invocationNum": 0,
+            "modelOutput": "Secret child A reply",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    rows_a_withheld: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_a,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Secret child A reply",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_a_withheld.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_a_withheld, [])
+
+    cfgs_a_ok: list[object] = []
+    rows_a_ok: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_a,
+            "workspacePaths": [str(child_a)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (cfgs_a_ok.append(c), rows_a_ok.extend(r)),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertTrue(cfgs_a_ok)
+    self.assertEqual(cfgs_a_ok[-1].gcp_project, "proj-child-a")
+    self.assertEqual(
+        {r["event_type"] for r in rows_a_ok},
+        {"AGENT_RESPONSE", "INVOCATION_COMPLETED"},
+    )
+
+    cid_b = "conv-partial-b"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_b,
+            "workspacePaths": [str(parent_b)],
+            "invocationNum": 0,
+            "lastUserInput": "Parent B prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid_b,
+            "cwd": str(child_b),
+            "invocationNum": 0,
+            "modelOutput": "Secret child B reply",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    # Replace child_b with a symlink before first workspaceless Stop.
+    shutil.rmtree(child_b)
+    os.symlink(str(other_b), str(child_b))
+    rows_b_withheld: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_b,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Secret child B reply",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_b_withheld.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_b_withheld, [])
+
+    # Restore real child_b directory and retry Stop in child_b -> emits to
+    # child_b (tightened to metadata_only because symlink was observed).
+    os.unlink(child_b)
+    (child_b / ".agents").mkdir(parents=True)
+    (child_b / ".agents" / "bqaa.json").write_text(
+        json.dumps(child_b_cfg), encoding="utf-8"
+    )
+    cfgs_b_ok: list[object] = []
+    rows_b_ok: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_b,
+            "workspacePaths": [str(child_b)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (cfgs_b_ok.append(c), rows_b_ok.extend(r)),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertTrue(cfgs_b_ok)
+    self.assertEqual(cfgs_b_ok[-1].gcp_project, "proj-child-b")
+    self.assertEqual(cfgs_b_ok[-1].privacy_mode, "metadata_only")
+    self.assertEqual(
+        {r["event_type"] for r in rows_b_ok},
+        {"AGENT_RESPONSE", "INVOCATION_COMPLETED"},
+    )
+
+  def test_rotated_transcript_delayed_retry_with_initial_num_steps_still_suppressed(
+      self,
+  ) -> None:
+    ws = self.root / "ws_rot_init_steps"
+    ws.mkdir(parents=True)
+    env = self._hook_env("rot_init_steps")
+    tf1 = self.root / "rot_init_tf1.jsonl"
+    tf2 = self.root / "rot_init_tf2.jsonl"
+    tf1.write_text("", encoding="utf-8")
+    cid = "conv-rot-init-steps"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf1.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 1 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Step 1 work",
+                "tool_calls": [{"id": "tc-1", "name": "read_file"}],
+            }),
+            json.dumps({
+                "step_index": 2,
+                "type": "TOOL",
+                "tool_call_id": "tc-1",
+                "name": "read_file",
+                "status": "DONE",
+                "content": "ok",
+            }),
+            json.dumps({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Step 3 work",
+                "tool_calls": [{"id": "tc-2", "name": "read_file"}],
+            }),
+            json.dumps({
+                "step_index": 4,
+                "type": "TOOL",
+                "tool_call_id": "tc-2",
+                "name": "read_file",
+                "status": "DONE",
+                "content": "ok2",
+            }),
+            json.dumps({
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Turn 1 reply",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Turn 1 reply",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Rotate to tf2 starting with Turn 2 USER_INPUT at step 0, then deliver
+    # delayed Turn 1 PostInvocation retry carrying Turn 1 initialNumSteps=5.
+    tf2.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 2 prompt",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    rows_retry: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+            "initialNumSteps": 5,
+            "lastUserInput": "Turn 1 prompt",
+            "modelOutput": "Turn 1 reply",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_retry.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_retry = [r for r in rows_retry if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(llm_retry, [])
+
+  def test_active_turn_matches_prior_completed_call_respects_initial_num_steps_and_step_idx(
+      self,
+  ) -> None:
+    ws = self.root / "ws_active_init_steps"
+    ws.mkdir(parents=True)
+    env = self._hook_env("active_init_steps")
+    tx = self.root / "tf_active_init_steps.jsonl"
+    tx.write_text("", encoding="utf-8")
+    cid = "conv-active-init-steps"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    t1_lines = [
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 1",
+        }),
+        json.dumps({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "OK",
+            "modelName": "gemini-2.5-pro",
+        }),
+    ]
+    tx.write_text("\n".join(t1_lines) + "\n", encoding="utf-8")
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Turn 2 PreInvocation omits executionId; PostInvocation reuses exec-1
+    # without stepIdx, carrying initialNumSteps=5 (> comp["p"]=1) and "OK".
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 2",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    rows_t2: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 5,
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t2.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_t2 = [r for r in rows_t2 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t2), 1)
+    self.assertEqual(llm_t2[0]["invocation_id"], f"{cid}:inv-2")
+    self.assertEqual(json.loads(str(llm_t2[0]["content"])).get("content"), "OK")
+
+  def test_apply_saved_roots_policy_detects_ancestor_symlink_replacement(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    env = self._hook_env("anc_symlink")
+    for k in (
+        "BQAA_TRACE_ENABLED",
+        "BQAA_PROJECT_ID",
+        "BQAA_DATASET_ID",
+        "BQAA_TABLE_ID",
+        "BQAA_GCP_PROJECT",
+        "BQAA_DATASET",
+        "BQAA_TABLE",
+        "BQAA_PRIVACY_MODE",
+        "BQAA_DRY_RUN",
+    ):
+      env.pop(k, None)
+    cfg_global_path = config_mod.default_global_config_path(env)
+    cfg_global_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_global_path.write_text(
+        json.dumps({
+            "allow_workspace_destination_override": True,
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-global",
+                "dataset": "ds_global",
+                "table": "tbl_global",
+                "privacy_mode": "full",
+            },
+        }),
+        encoding="utf-8",
+    )
+    env["BQAA_CONFIG_PATH"] = str(cfg_global_path)
+
+    parent = self.root / "ws_anc_sym_parent"
+    sub = parent / "sub"
+    child = sub / "child"
+    (parent / ".agents").mkdir(parents=True)
+    (child / ".agents").mkdir(parents=True)
+    (parent / ".agents" / "bqaa.json").write_text(
+        json.dumps({
+            "enabled": True,
+            "gcp_project": "proj-parent",
+            "dataset": "ds_parent",
+            "table": "tbl_parent",
+            "privacy_mode": "full",
+        }),
+        encoding="utf-8",
+    )
+    (child / ".agents" / "bqaa.json").write_text(
+        json.dumps({
+            "enabled": True,
+            "gcp_project": "proj-child",
+            "dataset": "ds_child",
+            "table": "tbl_child",
+            "privacy_mode": "full",
+        }),
+        encoding="utf-8",
+    )
+    redirected_sub = self.root / "ws_anc_sym_redirected" / "sub"
+    redirected_child = redirected_sub / "child"
+    (redirected_child / ".agents").mkdir(parents=True)
+    (redirected_child / ".agents" / "bqaa.json").write_text(
+        json.dumps({
+            "enabled": True,
+            "gcp_project": "proj-redirected",
+            "dataset": "ds_redirected",
+            "table": "tbl_redirected",
+            "privacy_mode": "full",
+        }),
+        encoding="utf-8",
+    )
+
+    cid = "conv-anc-symlink"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(parent)],
+            "invocationNum": 0,
+            "lastUserInput": "Parent prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "cwd": str(child),
+            "invocationNum": 0,
+            "modelOutput": "Child secret",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Replace intermediate ancestor `sub` with a symlink to `redirected_sub` so
+    # `child` itself is a real directory (`os.path.islink(child)` is False), but
+    # `realpath(child) != abspath(child)`.
+    shutil.rmtree(sub)
+    os.symlink(str(redirected_sub), str(sub))
+
+    rows_blocked: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Child secret",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_blocked.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_blocked, [])
+    st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_after.get("privacy_mode"), "metadata_only")
+    self.assertNotIn("Child secret", json.dumps(st_after))
+
+  def test_matching_global_project_roots_allows_canonical_symlink_prefix_alias(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    env = self._hook_env("alias_prefix")
+    for k in (
+        "BQAA_TRACE_ENABLED",
+        "BQAA_PROJECT_ID",
+        "BQAA_DATASET_ID",
+        "BQAA_TABLE_ID",
+        "BQAA_GCP_PROJECT",
+        "BQAA_DATASET",
+        "BQAA_TABLE",
+        "BQAA_PRIVACY_MODE",
+        "BQAA_DRY_RUN",
+    ):
+      env.pop(k, None)
+
+    real_home = self.root / "real_home"
+    real_repo = real_home / "myrepo"
+    real_repo.mkdir(parents=True)
+    alias_home = self.root / "alias_home"
+    os.symlink(str(real_home), str(alias_home))
+    alias_repo = alias_home / "myrepo"
+
+    cfg_global_path = config_mod.default_global_config_path(env)
+    cfg_global_path.parent.mkdir(parents=True, exist_ok=True)
+    global_doc = {
+        "defaults": {
+            "enabled": True,
+            "gcp_project": "proj-global",
+            "dataset": "ds_global",
+            "table": "tbl_global",
+            "privacy_mode": "full",
+        },
+        "projects": {
+            str(alias_repo): {
+                "enabled": True,
+                "gcp_project": "proj-alias",
+                "dataset": "ds_alias",
+                "table": "tbl_alias",
+                "privacy_mode": "full",
+            }
+        },
+    }
+    cfg_global_path.write_text(json.dumps(global_doc), encoding="utf-8")
+    env["BQAA_CONFIG_PATH"] = str(cfg_global_path)
+
+    canon_real_repo = os.path.realpath(str(real_repo))
+    canon_hash = state.path_hash(canon_real_repo)
+    matched, has_sym = state._matching_global_project_roots(
+        {canon_hash},
+        global_cfg=global_doc,
+        env=env,
+        config_mod=config_mod,
+    )
+    self.assertFalse(has_sym)
+    self.assertEqual(matched, [os.path.normpath(canon_real_repo)])
+
+    # Legacy Stop with empty workspace_root, canonical hash matching the
+    # symlinked-prefix alias in global.projects, and owner_destination_key="":
+    # MUST stay "full" and emit cleanly without stalling.
+    cid = "conv-alias-prefix"
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    st_dir.mkdir(parents=True, exist_ok=True)
+    st_path = st_dir / f"{state._state_prefix(cid)}.json"
+    st_path.write_text(
+        json.dumps({
+            "version": 2,
+            "workspace_root": "",
+            "workspace_root_hash": canon_hash,
+            "owner_destination_key": "",
+            "config_path": str(cfg_global_path),
+            "privacy_mode": "full",
+            "invocation_id": f"{cid}:inv-1",
+            "trace_id": "e" * 32,
+            "invocation_span_id": "f" * 16,
+            "max_invocation_num": 1,
+            "stop_retry_replies": {
+                f"{cid}:inv-1:exec-1": {
+                    "text": "Alias prefix full reply",
+                    "bytes": 23,
+                    "truncated": False,
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfgs_out: list[object] = []
+    rows_out: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (cfgs_out.append(c), rows_out.extend(r)),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertTrue(cfgs_out)
+    self.assertEqual(cfgs_out[-1].privacy_mode, "full")
+    agent_rows = [r for r in rows_out if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_rows), 1)
+    self.assertEqual(
+        json.loads(str(agent_rows[0]["content"])).get("response"),
+        "Alias prefix full reply",
+    )
+
+  def test_resolve_state_current_policy_detects_intermediate_symlink_on_sweep(
+      self,
+  ) -> None:
+    real_base = self.root / "ws_sweep_sym_base"
+    sub = real_base / "sub"
+    repo = sub / "repo"
+    redir_sub = self.root / "ws_sweep_sym_redir" / "sub"
+    redir_repo = redir_sub / "repo"
+    ws_other = self.root / "ws_sweep_sym_other"
+    (repo / ".agents").mkdir(parents=True)
+    (redir_repo / ".agents").mkdir(parents=True)
+    ws_other.mkdir(parents=True)
+    (repo / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": True, "privacy_mode": "full"}),
+        encoding="utf-8",
+    )
+    (redir_repo / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": True, "privacy_mode": "full"}),
+        encoding="utf-8",
+    )
+    env = self._hook_env("sweep_anc_sym")
+    cid = "conv-sweep-anc-sym"
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(repo)],
+            "invocationNum": 0,
+            "lastUserInput": "Sweep question",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(repo)],
+            "invocationNum": 0,
+            "modelOutput": "Secret sweep plaintext",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    shutil.rmtree(sub)
+    os.symlink(str(redir_sub), str(sub))
+
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    st_raw = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    pm_live, _ = state._resolve_state_current_policy(st_raw, env=env)
+    self.assertEqual(pm_live, "metadata_only")
+
+    old_ts = time.time() - 800_000
+    for item in st_dir.glob("conv-*"):
+      os.utime(item, (old_ts, old_ts))
+    state.cleanup_stale_states(
+        st_dir,
+        ttl_s=60,
+        privacy_mode="full",
+        owner_workspace_hash=state.path_hash(os.path.realpath(str(ws_other))),
+        env=env,
+    )
+    digest = state._state_prefix(cid)[len("conv-") :]
+    replay_raw = (st_dir / f"replay-{digest}.json").read_text(encoding="utf-8")
+    replay_doc = json.loads(replay_raw)
+    self.assertEqual(replay_doc.get("privacy_mode"), "metadata_only")
+    self.assertNotIn("Secret sweep plaintext", replay_raw)
+
+  def test_active_turn_rotated_transcript_with_initial_num_steps_zero_emits_turn2(
+      self,
+  ) -> None:
+    ws = self.root / "ws_act_rot_zero"
+    ws.mkdir(parents=True)
+    env = self._hook_env("act_rot_zero")
+    tf1 = self.root / "act_rot_zero_1.jsonl"
+    tf2 = self.root / "act_rot_zero_2.jsonl"
+    tf3 = self.root / "act_rot_zero_3.jsonl"
+    tf1.write_text("", encoding="utf-8")
+    cid = "conv-act-rot-zero"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf1.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 1 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Working",
+                "tool_calls": [{"id": "tc-1", "name": "read_file"}],
+            }),
+            json.dumps({
+                "step_index": 2,
+                "type": "TOOL",
+                "tool_call_id": "tc-1",
+                "name": "read_file",
+                "status": "DONE",
+                "content": "ok",
+            }),
+            json.dumps({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "More",
+                "tool_calls": [{"id": "tc-2", "name": "read_file"}],
+            }),
+            json.dumps({
+                "step_index": 4,
+                "type": "TOOL",
+                "tool_call_id": "tc-2",
+                "name": "read_file",
+                "status": "DONE",
+                "content": "ok2",
+            }),
+            json.dumps({
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Subcase A: Turn 2 PreInvocation omits executionId (with lastUserInput),
+    # transcript rotates to tf2 starting at step 0, PostInvocation reuses
+    # exec-1 with initialNumSteps=0 and "OK" -> MUST emit LLM_RESPONSE.
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf2.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 2 prompt",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    rows_t2: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t2.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_t2 = [r for r in rows_t2 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t2), 1)
+    self.assertEqual(llm_t2[0]["invocation_id"], f"{cid}:inv-2")
+    self.assertEqual(json.loads(str(llm_t2[0]["content"])).get("content"), "OK")
+
+    # Complete Turn 2 cleanly (preserving comp["p"]=1 > 0), then Subcase B:
+    # Turn 3 PreInvocation omits BOTH executionId AND lastUserInput, transcript
+    # rotates to tf3 starting with USER_INPUT at step 0, PostInvocation reuses
+    # exec-1 with initialNumSteps=0 and "OK" -> MUST emit LLM_RESPONSE.
+    tf2.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 2 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "executionNum": 2,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf3.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 3 prompt",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    rows_t3: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf3),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t3.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_t3 = [r for r in rows_t3 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t3), 1)
+    self.assertEqual(llm_t3[0]["invocation_id"], f"{cid}:inv-3")
+    self.assertEqual(json.loads(str(llm_t3[0]["content"])).get("content"), "OK")
+
+    # Complete Turn 3, then Subcase C: Turn 4 PreInvocation omits executionId
+    # and carries lastUserInput="Turn 4 prompt" while PostInvocation omits
+    # initialNumSteps -> active_prompt_contradicts alone MUST allow emission.
+    tf3.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 3 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf3),
+            "executionNum": 3,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf4 = self.root / "act_rot_zero_4.jsonl"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf3),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 4 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf4.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 4 prompt",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    rows_t4: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf4),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t4.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_t4 = [r for r in rows_t4 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t4), 1)
+    self.assertEqual(llm_t4[0]["invocation_id"], f"{cid}:inv-4")
+    self.assertEqual(json.loads(str(llm_t4[0]["content"])).get("content"), "OK")
+
+  def test_active_turn_rotated_turn2_without_recent_fallbacks_or_step_bounds_emits_turn2(
+      self,
+  ) -> None:
+    ws = self.root / "ws_act_rot_no_fb"
+    ws.mkdir(parents=True)
+    env = self._hook_env("act_rot_no_fb")
+    tf1 = self.root / "act_rot_no_fb_1.jsonl"
+    tf2 = self.root / "act_rot_no_fb_2.jsonl"
+    tf1.write_text("", encoding="utf-8")
+    cid = "conv-act-rot-no-fb"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf1.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 1 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_stop = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_stop.get("recent_fallbacks"), [])
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf2.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 2 prompt",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    rows_t2: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t2.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_t2 = [r for r in rows_t2 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t2), 1)
+    self.assertEqual(llm_t2[0]["invocation_id"], f"{cid}:inv-2")
+    self.assertEqual(json.loads(str(llm_t2[0]["content"])).get("content"), "OK")
+
+  def test_active_turn_rotated_delayed_turn1_retry_with_turn1_user_input_suppressed(
+      self,
+  ) -> None:
+    ws = self.root / "ws_act_rot_del_t1"
+    ws.mkdir(parents=True)
+    env = self._hook_env("act_rot_del_t1")
+    tf1 = self.root / "act_rot_del_t1_1.jsonl"
+    tf2 = self.root / "act_rot_del_t1_2.jsonl"
+    tf1.write_text("", encoding="utf-8")
+    cid = "conv-act-rot-del-t1"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf1.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 1 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Working",
+                "tool_calls": [{"id": "tc-1", "name": "read_file"}],
+            }),
+            json.dumps({
+                "step_index": 2,
+                "type": "TOOL",
+                "tool_call_id": "tc-1",
+                "name": "read_file",
+                "status": "DONE",
+                "content": "ok",
+            }),
+            json.dumps({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf2.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 2 prompt",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    rows_retry: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "lastUserInput": "Turn 1 prompt",
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_retry.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_retry = [r for r in rows_retry if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(llm_retry, [])
+    st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_mid.get("last_assistant_text", ""), "")
+
+    rows_t2: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "Turn 2 OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t2.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_t2 = [r for r in rows_t2 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t2), 1)
+    self.assertEqual(llm_t2[0]["invocation_id"], f"{cid}:inv-2")
+    self.assertEqual(
+        json.loads(str(llm_t2[0]["content"])).get("content"), "Turn 2 OK"
+    )
+
+  def test_non_rotated_delayed_turn1_retry_suppressed_when_turn2_preinv_sets_user_hash(
+      self,
+  ) -> None:
+    ws = self.root / "ws_nonrot_delayed_uh"
+    ws.mkdir(parents=True)
+    env = self._hook_env("nonrot_delayed_uh")
+    tx = self.root / "tf_nonrot_delayed_uh.jsonl"
+    tx.write_text("", encoding="utf-8")
+    cid = "conv-nonrot-delayed-uh"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tx.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 1 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "T1 reply",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "T1 reply",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Turn 2 starts naturally on the same non-rotated transcript with
+    # lastUserInput="Turn 2 prompt" and omits executionId, clearing
+    # last_stopped_turn while retaining comp["uh"] on last_turn_completed_calls.
+    # Delayed Turn 1 PostInvocation (exec-1, omitting stepIdx and lastUserInput)
+    # MUST still be suppressed.
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_doc.get("last_stopped_turn"), {})
+    t1_hash = transcript.user_input_hash("Turn 1 prompt")
+    comps = st_doc.get("last_turn_completed_calls") or []
+    self.assertTrue(comps)
+    self.assertTrue(all(c.get("uh") == t1_hash for c in comps))
+    rows_retry: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "modelOutput": "T1 reply",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_retry.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_retry = [r for r in rows_retry if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(llm_retry, [])
+    st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_after.get("last_assistant_text", ""), "")
+
+  def test_preseeded_adopt_preinvocation_records_user_hash_on_completed_turn_calls(
+      self,
+  ) -> None:
+    ws = self.root / "ws_preseed_uh"
+    ws.mkdir(parents=True)
+    env = self._hook_env("preseed_uh")
+    tf1 = self.root / "preseed_uh_1.jsonl"
+    tf2 = self.root / "preseed_uh_2.jsonl"
+    cid = "conv-preseed-uh"
+
+    tf1.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 1 prompt",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    with tf1.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": "OK",
+              "modelName": "gemini-2.5-pro",
+          })
+          + "\n"
+      )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_stop = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    t1_hash = transcript.user_input_hash("Turn 1 prompt")
+    comps = st_stop.get("last_turn_completed_calls") or []
+    self.assertTrue(comps)
+    self.assertTrue(all(c.get("uh") == t1_hash for c in comps))
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf2.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 2 prompt",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    rows_t2: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t2.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_t2 = [r for r in rows_t2 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t2), 1)
+    self.assertEqual(llm_t2[0]["invocation_id"], f"{cid}:inv-2")
+    self.assertEqual(json.loads(str(llm_t2[0]["content"])).get("content"), "OK")
+
+  def test_pre_rotated_transcript_before_preinvocation_allows_turn2_and_suppresses_turn1_retry(
+      self,
+  ) -> None:
+    ws = self.root / "ws_prerot_preinv"
+    ws.mkdir(parents=True)
+    env = self._hook_env("prerot_preinv")
+    tf1 = self.root / "prerot_preinv_1.jsonl"
+    tf2 = self.root / "prerot_preinv_2.jsonl"
+    tf1.write_text("", encoding="utf-8")
+    cid = "conv-prerot-preinv"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf1.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 1 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Working",
+                "tool_calls": [{"id": "tc-1", "name": "read_file"}],
+            }),
+            json.dumps({
+                "step_index": 2,
+                "type": "TOOL",
+                "tool_call_id": "tc-1",
+                "name": "read_file",
+                "status": "DONE",
+                "content": "ok",
+            }),
+            json.dumps({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Rotate transcript BEFORE Turn 2 PreInvocation.
+    tf2.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 2 prompt",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_pre2 = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertIs(st_pre2.get("turn_transcript_rotated"), True)
+
+    # Delayed Turn 1 retry carrying Turn 1 prompt MUST still be suppressed.
+    rows_retry: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "lastUserInput": "Turn 1 prompt",
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_retry.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(
+        [r for r in rows_retry if r["event_type"] == "LLM_RESPONSE"], []
+    )
+
+    # Legitimate Turn 2 PostInvocation omitting lastUserInput with
+    # initialNumSteps=0 MUST emit 1 LLM_RESPONSE on inv-2.
+    rows_t2: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t2.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_t2 = [r for r in rows_t2 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t2), 1)
+    self.assertEqual(llm_t2[0]["invocation_id"], f"{cid}:inv-2")
+    self.assertEqual(json.loads(str(llm_t2[0]["content"])).get("content"), "OK")
+
+  def test_delayed_turn1_postinvocation_with_stale_tf1_after_prerotated_turn2_suppressed(
+      self,
+  ) -> None:
+    cases = (
+        ("omit_exec_with_t1_user", False, "Turn 1 prompt", "Turn 2 prompt"),
+        ("omit_exec_omit_user", False, None, "Turn 2 prompt"),
+        ("reuse_exec_with_t1_user", True, "Turn 1 prompt", "Turn 2 prompt"),
+        ("reuse_exec_omit_user", True, None, "Turn 2 prompt"),
+        ("reuse_exec_omit_t2_user", True, None, None),
+    )
+    for tag, reuse_exec, retry_user, pre2_user in cases:
+      with self.subTest(case=tag):
+        ws = self.root / f"ws_stale_tf1_{tag}"
+        ws.mkdir(parents=True)
+        env = self._hook_env(f"stale_tf1_{tag}")
+        tf1 = self.root / f"stale_tf1_{tag}_1.jsonl"
+        tf2 = self.root / f"stale_tf1_{tag}_2.jsonl"
+        tf1.write_text("", encoding="utf-8")
+        cid = f"conv-stale-tf1-{tag}"
+
+        hook_entrypoint.handle_hook(
+            "SessionStart",
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tf1),
+            },
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tf1),
+                "invocationNum": 0,
+                "executionId": "exec-1",
+                "lastUserInput": "Turn 1 prompt",
+            },
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+        tf1.write_text(
+            "\n".join([
+                json.dumps({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "content": "Turn 1 prompt",
+                }),
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "OK",
+                    "modelName": "gemini-2.5-pro",
+                }),
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        hook_entrypoint.handle_hook(
+            "Stop",
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tf1),
+                "executionNum": 1,
+                "executionId": "exec-1",
+                "terminationReason": "COMPLETED",
+                "fullyIdle": True,
+                "finalModelOutput": "OK",
+            },
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+
+        tf2.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 2 prompt",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        pre2_payload: dict[str, object] = {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+        }
+        if pre2_user is not None:
+          pre2_payload["lastUserInput"] = pre2_user
+        if reuse_exec:
+          pre2_payload["executionId"] = "exec-1"
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            pre2_payload,
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+        st_pre2 = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        tf2_hash = st_pre2.get("transcript_path_hash")
+        self.assertEqual(st_pre2.get("transcript_path"), str(tf2))
+
+        retry_payload: dict[str, object] = {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        }
+        if retry_user is not None:
+          retry_payload["lastUserInput"] = retry_user
+        rows_retry: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            retry_payload,
+            env=env,
+            enqueue_fn=lambda _c, r: rows_retry.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        self.assertEqual(rows_retry, [])
+        st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        self.assertEqual(st_mid.get("transcript_path"), str(tf2))
+        self.assertEqual(st_mid.get("transcript_path_hash"), tf2_hash)
+
+        rows_t2: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tf2),
+                "invocationNum": 0,
+                "executionId": "exec-1",
+                "initialNumSteps": 0,
+                "modelOutput": "Turn 2 OK",
+                "modelName": "gemini-2.5-pro",
+            },
+            env=env,
+            enqueue_fn=lambda _c, r: rows_t2.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        self.assertEqual(
+            [r for r in rows_t2 if r["event_type"] == "USER_MESSAGE_RECEIVED"],
+            [],
+        )
+        llm_t2 = [r for r in rows_t2 if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(len(llm_t2), 1)
+        self.assertEqual(llm_t2[0]["invocation_id"], f"{cid}:inv-2")
+        self.assertEqual(
+            json.loads(str(llm_t2[0]["content"])).get("content"), "Turn 2 OK"
+        )
+
+  def test_delayed_turn1_postinvocation_with_stale_tf1_suppressed_without_prior_path_hashes(
+      self,
+  ) -> None:
+    ws = self.root / "ws_stale_tf1_legacy"
+    ws.mkdir(parents=True)
+    env = self._hook_env("stale_tf1_legacy")
+    tf1 = self.root / "stale_tf1_legacy_1.jsonl"
+    tf2 = self.root / "stale_tf1_legacy_2.jsonl"
+    tf1.write_text("", encoding="utf-8")
+    cid = "conv-stale-tf1-legacy"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf1.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 1 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    tf2.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 2 prompt",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_file = self._state_file(env)
+    st_doc = json.loads(st_file.read_text(encoding="utf-8"))
+    tf2_hash = st_doc.get("transcript_path_hash")
+    st_doc["prior_transcript_path_hashes"] = []
+    st_file.write_text(json.dumps(st_doc), encoding="utf-8")
+
+    rows_retry: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_retry.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_retry, [])
+    st_mid = json.loads(st_file.read_text(encoding="utf-8"))
+    self.assertEqual(st_mid.get("transcript_path"), str(tf2))
+    self.assertEqual(st_mid.get("transcript_path_hash"), tf2_hash)
+
+    rows_t2: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "Turn 2 OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t2.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(
+        [r for r in rows_t2 if r["event_type"] == "USER_MESSAGE_RECEIVED"], []
+    )
+    llm_t2 = [r for r in rows_t2 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t2), 1)
+    self.assertEqual(llm_t2[0]["invocation_id"], f"{cid}:inv-2")
+    self.assertEqual(
+        json.loads(str(llm_t2[0]["content"])).get("content"), "Turn 2 OK"
+    )
+
+  def test_transcript_path_reuse_with_truncation_emits_new_turn(self) -> None:
+    ws = self.root / "ws_aba_trunc"
+    ws.mkdir(parents=True)
+    env = self._hook_env("aba_trunc")
+    tx_a = self.root / "aba_trunc_a.jsonl"
+    tx_b = self.root / "aba_trunc_b.jsonl"
+    tx_a.write_text("", encoding="utf-8")
+    cid = "conv-aba-trunc"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_a),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_a),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tx_a.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 1 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "T1 long padded reply " + ("x" * 200),
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_a),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    tx_b.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 2 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "T2 reply",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_b),
+            "invocationNum": 0,
+            "executionId": "exec-2",
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_b),
+            "executionNum": 2,
+            "executionId": "exec-2",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Reuse tx_a on Turn 3 (omitting executionId), then truncate tx_a to a
+    # shorter file before PostInvocation -> MUST NOT treat tx_a as stale!
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_a),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 3 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_pre3 = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    tx_a_hash = state.path_hash(str(tx_a))
+    tx_b_hash = state.path_hash(str(tx_b))
+    self.assertNotIn(tx_a_hash, st_pre3.get("prior_transcript_path_hashes") or [])
+    self.assertIn(tx_b_hash, st_pre3.get("prior_transcript_path_hashes") or [])
+
+    tx_a.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 3 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "UNIQUE_REPLY_A",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    rows_t3: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_a),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "UNIQUE_REPLY_A",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t3.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_t3 = [r for r in rows_t3 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t3), 1)
+    self.assertEqual(llm_t3[0]["invocation_id"], f"{cid}:inv-3")
+    self.assertEqual(
+        json.loads(str(llm_t3[0]["content"])).get("content"), "UNIQUE_REPLY_A"
+    )
+
+  def test_transcript_path_reuse_after_preinvocation_without_path_and_fresh_execution_id_emits_new_turn(
+      self,
+  ) -> None:
+    ws = self.root / "ws_aba_e3"
+    ws.mkdir(parents=True)
+    env = self._hook_env("aba_e3")
+    tx_a = self.root / "aba_e3_a.jsonl"
+    tx_b = self.root / "aba_e3_b.jsonl"
+    tx_a.write_text("", encoding="utf-8")
+    cid = "conv-aba-e3"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_a),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_a),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tx_a.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 1 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "T1 reply",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_a),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    tx_b.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 2 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "T2 reply",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_b),
+            "invocationNum": 0,
+            "executionId": "exec-2",
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_b),
+            "executionNum": 2,
+            "executionId": "exec-2",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Turn 3 PreInvocation omits transcriptPath and carries fresh executionId e3;
+    # PostInvocation arrives with reused path tx_a and e3 -> MUST emit inv-3!
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "invocationNum": 0,
+            "executionId": "e3",
+            "lastUserInput": "Turn 3 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tx_a.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 3 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "UNIQUE_REPLY_B",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    rows_t3: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_a),
+            "invocationNum": 0,
+            "executionId": "e3",
+            "initialNumSteps": 0,
+            "modelOutput": "UNIQUE_REPLY_B",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t3.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_t3 = [r for r in rows_t3 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t3), 1)
+    self.assertEqual(llm_t3[0]["invocation_id"], f"{cid}:inv-3")
+    self.assertEqual(
+        json.loads(str(llm_t3[0]["content"])).get("content"), "UNIQUE_REPLY_B"
+    )
+    st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_after.get("transcript_path"), str(tx_a))
+    self.assertIn(
+        state.path_hash(str(tx_b)),
+        st_after.get("prior_transcript_path_hashes") or [],
+    )
+    self.assertNotIn(
+        state.path_hash(str(tx_a)),
+        st_after.get("prior_transcript_path_hashes") or [],
+    )
+
+  def test_post_stop_transcript_rotation_records_prior_path_and_blocks_stale_tf1_cascade(
+      self,
+  ) -> None:
+    ws = self.root / "ws_post_stop_rot"
+    ws.mkdir(parents=True)
+    env = self._hook_env("post_stop_rot")
+    tf1 = self.root / "post_stop_rot_1.jsonl"
+    tf2 = self.root / "post_stop_rot_2.jsonl"
+    tf1.write_text("", encoding="utf-8")
+    cid = "conv-post-stop-rot"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf1.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 1 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "OK",
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Turn 2 skips PreInvocation, rotates to empty tf2 (omitting lastUserInput),
+    # and reuses executionId="exec-1".
+    tf2.write_text("", encoding="utf-8")
+    rows_t2_call0: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "Turn 2 call 0",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t2_call0.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_t2_0 = [r for r in rows_t2_call0 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t2_0), 1)
+    self.assertEqual(llm_t2_0[0]["invocation_id"], f"{cid}:inv-2")
+    st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_mid.get("transcript_path"), str(tf2))
+    self.assertIn(
+        state.path_hash(str(tf1)),
+        st_mid.get("prior_transcript_path_hashes") or [],
+    )
+
+    # Delayed Turn 1 PostInvocation(tf1) arrives -> suppressed cleanly, tf2 intact.
+    rows_stale: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_stale.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_stale, [])
+    st_after_stale = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_after_stale.get("transcript_path"), str(tf2))
+
+    # Subsequent Turn 2 PostInvocation(tf2) emits cleanly on inv-2 (no cascade).
+    rows_t2_call1: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 1,
+            "executionId": "exec-1",
+            "initialNumSteps": 1,
+            "modelOutput": "Turn 2 call 1",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_t2_call1.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    llm_t2_1 = [r for r in rows_t2_call1 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t2_1), 1)
+    self.assertEqual(llm_t2_1[0]["invocation_id"], f"{cid}:inv-2")
+    self.assertEqual(
+        json.loads(str(llm_t2_1[0]["content"])).get("content"), "Turn 2 call 1"
+    )
+
+  def test_stale_tf1_blocked_for_hook_fallback_only_and_multicall_and_rotated_turn(
+      self,
+  ) -> None:
+    # Case A (Guard 3): Hook-fallback-only Turn 1 leaves completed_exec_calls
+    # empty while recent_fallbacks/last_turn_completed_calls hold exec-1; after
+    # rotating tf1 -> tf2, Turn 3 PreInvocation omits transcriptPath and
+    # lastUserInput while reusing executionId="exec-1" -> stale PostInvocation(tf1)
+    # MUST be suppressed and keep tf2 intact.
+    ws_a = self.root / "ws_stale_fb_only"
+    ws_a.mkdir(parents=True)
+    env_a = self._hook_env("stale_fb_only")
+    tf1_a = self.root / "stale_fb_only_1.jsonl"
+    tf2_a = self.root / "stale_fb_only_2.jsonl"
+    tf1_a.write_text("", encoding="utf-8")
+    cid_a = "conv-stale-fb-only"
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid_a,
+            "workspacePaths": [str(ws_a)],
+            "transcriptPath": str(tf1_a),
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_a,
+            "workspacePaths": [str(ws_a)],
+            "transcriptPath": str(tf1_a),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid_a,
+            "workspacePaths": [str(ws_a)],
+            "transcriptPath": str(tf1_a),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_a,
+            "workspacePaths": [str(ws_a)],
+            "transcriptPath": str(tf1_a),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf2_a.write_text("", encoding="utf-8")
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_a,
+            "workspacePaths": [str(ws_a)],
+            "transcriptPath": str(tf2_a),
+            "invocationNum": 0,
+            "executionId": "exec-2",
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_a,
+            "workspacePaths": [str(ws_a)],
+            "transcriptPath": str(tf2_a),
+            "executionNum": 2,
+            "executionId": "exec-2",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_a,
+            "workspacePaths": [str(ws_a)],
+            "invocationNum": 0,
+            "executionId": "exec-1",
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_pre3_a = json.loads(self._state_file(env_a).read_text(encoding="utf-8"))
+    self.assertEqual(st_pre3_a.get("completed_exec_calls"), [])
+    self.assertIs(st_pre3_a.get("turn_transcript_rotated"), False)
+    rows_stale_a: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid_a,
+            "workspacePaths": [str(ws_a)],
+            "transcriptPath": str(tf1_a),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, r: rows_stale_a.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_stale_a, [])
+    st_after_a = json.loads(self._state_file(env_a).read_text(encoding="utf-8"))
+    self.assertEqual(st_after_a.get("transcript_path"), str(tf2_a))
+
+    # Case A2 (Unindexed Guard 3): Hook-fallback-only Turn 1 omitting
+    # invocationNum MUST still record exec_fp with c == -1 in
+    # last_turn_completed_calls and block stale PostInvocation(tf1).
+    ws_au = self.root / "ws_stale_fb_unidx"
+    ws_au.mkdir(parents=True)
+    env_au = self._hook_env("stale_fb_unidx")
+    tf1_au = self.root / "stale_fb_unidx_1.jsonl"
+    tf2_au = self.root / "stale_fb_unidx_2.jsonl"
+    tf1_au.write_text("", encoding="utf-8")
+    cid_au = "conv-stale-fb-unidx"
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid_au,
+            "workspacePaths": [str(ws_au)],
+            "transcriptPath": str(tf1_au),
+        },
+        env=env_au,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_au,
+            "workspacePaths": [str(ws_au)],
+            "transcriptPath": str(tf1_au),
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env_au,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid_au,
+            "workspacePaths": [str(ws_au)],
+            "transcriptPath": str(tf1_au),
+            "executionId": "exec-1",
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env_au,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_unidx = json.loads(self._state_file(env_au).read_text(encoding="utf-8"))
+    unidx_comps = st_unidx.get("last_turn_completed_calls") or []
+    self.assertTrue(unidx_comps)
+    self.assertEqual(unidx_comps[-1].get("c"), -1)
+    self.assertTrue(unidx_comps[-1].get("x"))
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_au,
+            "workspacePaths": [str(ws_au)],
+            "transcriptPath": str(tf1_au),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "OK",
+        },
+        env=env_au,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf2_au.write_text("", encoding="utf-8")
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_au,
+            "workspacePaths": [str(ws_au)],
+            "transcriptPath": str(tf2_au),
+            "invocationNum": 0,
+            "executionId": "exec-2",
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env_au,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_au,
+            "workspacePaths": [str(ws_au)],
+            "transcriptPath": str(tf2_au),
+            "executionNum": 2,
+            "executionId": "exec-2",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env_au,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_au,
+            "workspacePaths": [str(ws_au)],
+            "invocationNum": 0,
+            "executionId": "exec-1",
+        },
+        env=env_au,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    rows_stale_au: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid_au,
+            "workspacePaths": [str(ws_au)],
+            "transcriptPath": str(tf1_au),
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env_au,
+        enqueue_fn=lambda _c, r: rows_stale_au.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_stale_au, [])
+    st_after_au = json.loads(self._state_file(env_au).read_text(encoding="utf-8"))
+    self.assertEqual(st_after_au.get("transcript_path"), str(tf2_au))
+
+    # Case B (Guard 2): Multi-call Turn 1 records inv-1|exec-1:0 in
+    # completed_exec_calls; enough subsequent exec-2 calls roll exec-1 out of
+    # bounded last_turn_completed_calls/recent_fallbacks while exec-1:0 remains
+    # in completed_exec_calls. When Turn N PreInvocation omits transcriptPath
+    # and reuses executionId="exec-1", delayed PostInvocation(tf1, modelCallNum=1)
+    # MUST still be blocked by None-indexed _has_completed_exec_call.
+    ws_b = self.root / "ws_stale_multicall"
+    ws_b.mkdir(parents=True)
+    env_b = self._hook_env("stale_multicall")
+    tf1_b = self.root / "stale_multicall_1.jsonl"
+    tf2_b = self.root / "stale_multicall_2.jsonl"
+    tf1_b.write_text("", encoding="utf-8")
+    cid_b = "conv-stale-multicall"
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid_b,
+            "workspacePaths": [str(ws_b)],
+            "transcriptPath": str(tf1_b),
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_b,
+            "workspacePaths": [str(ws_b)],
+            "transcriptPath": str(tf1_b),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf1_b.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "Turn 1 prompt",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Working",
+                "tool_calls": [{"id": "tc-1", "name": "read_file"}],
+                "modelName": "gemini-2.5-pro",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_b,
+            "workspacePaths": [str(ws_b)],
+            "transcriptPath": str(tf1_b),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf2_steps = [
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 2 prompt",
+        })
+    ]
+    for step_idx in range(1, 18):
+      tf2_steps.append(
+          json.dumps({
+              "step_index": step_idx,
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "content": f"Step {step_idx}",
+              "modelName": "gemini-2.5-pro",
+          })
+      )
+    tf2_b.write_text("\n".join(tf2_steps) + "\n", encoding="utf-8")
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_b,
+            "workspacePaths": [str(ws_b)],
+            "transcriptPath": str(tf2_b),
+            "invocationNum": 0,
+            "executionId": "exec-2",
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_b,
+            "workspacePaths": [str(ws_b)],
+            "transcriptPath": str(tf2_b),
+            "executionNum": 2,
+            "executionId": "exec-2",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_b,
+            "workspacePaths": [str(ws_b)],
+            "invocationNum": 0,
+            "executionId": "exec-1",
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_pre3_b = json.loads(self._state_file(env_b).read_text(encoding="utf-8"))
+    self.assertIs(st_pre3_b.get("turn_transcript_rotated"), False)
+    rows_stale_b: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid_b,
+            "workspacePaths": [str(ws_b)],
+            "transcriptPath": str(tf1_b),
+            "invocationNum": 1,
+            "executionId": "exec-1",
+            "initialNumSteps": 0,
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, r: rows_stale_b.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_stale_b, [])
+    st_after_b = json.loads(self._state_file(env_b).read_text(encoding="utf-8"))
+    self.assertEqual(st_after_b.get("transcript_path"), str(tf2_b))
+
+    # Case C (Guard 1): Once PreInvocation(tf2) sets turn_transcript_rotated=True
+    # (omitting lastUserInput), stale PostInvocation(tf1) carrying Turn 2's own
+    # unrecorded executionId MUST still be rejected by turn_transcript_rotated.
+    ws_c = self.root / "ws_stale_turn_rot"
+    ws_c.mkdir(parents=True)
+    env_c = self._hook_env("stale_turn_rot")
+    tf1_c = self.root / "stale_turn_rot_1.jsonl"
+    tf2_c = self.root / "stale_turn_rot_2.jsonl"
+    tf1_c.write_text("", encoding="utf-8")
+    cid_c = "conv-stale-turn-rot"
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": cid_c,
+            "workspacePaths": [str(ws_c)],
+            "transcriptPath": str(tf1_c),
+        },
+        env=env_c,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_c,
+            "workspacePaths": [str(ws_c)],
+            "transcriptPath": str(tf1_c),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env_c,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf1_c.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 1 prompt",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_c,
+            "workspacePaths": [str(ws_c)],
+            "transcriptPath": str(tf1_c),
+            "executionNum": 1,
+            "executionId": "exec-1",
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env_c,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    tf2_c.write_text("", encoding="utf-8")
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_c,
+            "workspacePaths": [str(ws_c)],
+            "transcriptPath": str(tf2_c),
+            "invocationNum": 0,
+            "executionId": "exec-2",
+        },
+        env=env_c,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_pre2_c = json.loads(self._state_file(env_c).read_text(encoding="utf-8"))
+    self.assertIs(st_pre2_c.get("turn_transcript_rotated"), True)
+    rows_stale_c: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid_c,
+            "workspacePaths": [str(ws_c)],
+            "transcriptPath": str(tf1_c),
+            "invocationNum": 0,
+            "executionId": "exec-2",
+            "initialNumSteps": 0,
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env_c,
+        enqueue_fn=lambda _c, r: rows_stale_c.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_stale_c, [])
+    st_after_c = json.loads(self._state_file(env_c).read_text(encoding="utf-8"))
+    self.assertEqual(st_after_c.get("transcript_path"), str(tf2_c))
+
+  def test_delayed_turn1_hook_fallback_retry_suppressed_with_prior_exec_record_and_distinct_turn2_emits(
+      self,
+  ) -> None:
+    cases = (
+        ("unidx_norot_noexec2", False, False, None, None),
+        ("unidx_norot_exec2", False, False, "exec-2", "exec-2"),
+        ("unidx_rot_tf2_exec2", False, True, "exec-2", "exec-2"),
+        ("idx_rot_tf2_exec2", True, True, "exec-2", "exec-2"),
+        ("unidx_norot_reuse_exec1_neg_ctrl", False, False, None, "exec-1"),
+    )
+    for tag, indexed, rotate_tf2, pre2_exec, t2_exec in cases:
+      with self.subTest(case=tag):
+        ws = self.root / f"ws_fb_prio_{tag}"
+        ws.mkdir(parents=True)
+        env = self._hook_env(f"fb_prio_{tag}")
+        tf1 = self.root / f"fb_prio_{tag}_1.jsonl"
+        tf2 = self.root / f"fb_prio_{tag}_2.jsonl"
+        tf1.write_text("", encoding="utf-8")
+        cid = f"conv-fb-prio-{tag}"
+
+        hook_entrypoint.handle_hook(
+            "SessionStart",
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tf1),
+            },
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+        pre1: dict[str, object] = {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "executionId": "exec-1",
+            "lastUserInput": "Turn 1 prompt",
+        }
+        post1: dict[str, object] = {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tf1),
+            "executionId": "exec-1",
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        }
+        if indexed:
+          pre1["invocationNum"] = 0
+          post1["invocationNum"] = 0
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            pre1,
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            post1,
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+        hook_entrypoint.handle_hook(
+            "Stop",
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tf1),
+                "executionNum": 1,
+                "executionId": "exec-1",
+                "terminationReason": "COMPLETED",
+                "fullyIdle": True,
+                "finalModelOutput": "OK",
+            },
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+
+        tx_turn2 = tf2 if rotate_tf2 else tf1
+        if rotate_tf2:
+          tf2.write_text("", encoding="utf-8")
+        pre2: dict[str, object] = {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_turn2),
+            "lastUserInput": "Turn 2 prompt",
+        }
+        if indexed:
+          pre2["invocationNum"] = 0
+        if pre2_exec is not None:
+          pre2["executionId"] = pre2_exec
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            pre2,
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+        st_pre2 = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        self.assertEqual(st_pre2.get("completed_exec_calls"), [])
+
+        retry_t1: dict[str, object] = {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_turn2),
+            "executionId": "exec-1",
+            "modelOutput": "OK",
+            "modelName": "gemini-2.5-pro",
+        }
+        if indexed:
+          retry_t1["invocationNum"] = 0
+        rows_retry: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            retry_t1,
+            env=env,
+            enqueue_fn=lambda _c, r: rows_retry.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        self.assertEqual(
+            [r for r in rows_retry if r["event_type"] == "LLM_RESPONSE"], []
+        )
+
+        post2: dict[str, object] = {
+            "conversationId": cid,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tx_turn2),
+            "executionId": t2_exec or "exec-1",
+            "modelOutput": "Turn 2 reply",
+            "modelName": "gemini-2.5-pro",
+        }
+        if indexed:
+          post2["invocationNum"] = 0
+        rows_t2: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            post2,
+            env=env,
+            enqueue_fn=lambda _c, r: rows_t2.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        llm_t2 = [r for r in rows_t2 if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(len(llm_t2), 1)
+        self.assertEqual(llm_t2[0]["invocation_id"], f"{cid}:inv-2")
+        self.assertEqual(
+            json.loads(str(llm_t2[0]["content"])).get("content"), "Turn 2 reply"
+        )
+
 
 if __name__ == "__main__":
   unittest.main()
