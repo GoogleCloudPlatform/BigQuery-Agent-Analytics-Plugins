@@ -22,7 +22,8 @@ What each test module verifies:
 | [`tests/test_hooks_and_transcript.py`](tests/test_hooks_and_transcript.py) | `plugin.json` and root `hooks.json` structure, `PreToolUse` fail-open `{"decision": "allow"}` across malformed/empty/faulted runs, 6-hook lifecycle, scrubbed hook parity via `transcript_full.jsonl` (including `exit_code` recovery), symlink rejection, deterministic `event_id`, one trace per turn (including turn 1 when `SessionStart` tails the prompt), and no raw reply text in the state file (none at all under `metadata_only`). |
 | [`tests/test_bigquery_and_spool.py`](tests/test_bigquery_and_spool.py) | Loopback BigQuery REST v2 `tabledata.insertAll`, `404` table auto-create (`tables.insert` + `409` idempotency), `404` missing dataset dead-lettering, `403` `rateLimitExceeded` retry vs `accessDenied` dead-letter, `401` token refresh, the built-in credential chain (ADC refresh without `gcloud`), slow-drip HTTP wall-clock deadline enforcement, `0700` spool permissions, and `flock` single-drainer locking. |
 | [`tests/test_cli_and_e2e.py`](tests/test_cli_and_e2e.py) | `bqaa_agy.py` subcommands (`enable`, `disable`, `projects`, `status`, `doctor`, `flush`, `backfill`, `import`, `drain`), parent/subparser `--json` flag parity, `--dry-run` safety, `doctor` credential detection, redacted `access_token_command` in `projects`/`status`, and zero `__pycache__` creation. |
-| [`tests/test_plugin_data_discovery.py`](tests/test_plugin_data_discovery.py) | CLI resolves the same spool as hooks: `--plugin-data` flag (before or after the subcommand; empty values rejected) > `PLUGIN_DATA` env > auto-discovered `~/.gemini/*/plugin_data/<plugin>` > temp-dir fallback; `~` expansion; ranking by nested `spool/dest-*` activity with deterministic ties; `flush`/`drain`/`import`/`backfill` refusing (and touching no queue) when several directories exist; `flush` draining a discovered spool end to end; one-level scan boundary; symlinked components (including `~/.gemini` itself) ignored; `drain --dest-dir` never uploading dry-run envelopes (live config with absolute, relative, `.`, `..`, symlinked, and copied `--dest-dir` paths), and `drain` without `--dest-dir` skipping when the config is dry-run, while a live spool root named `dry-run` still drains; explicit `--dest-dir` (drained even when another install is more recently active) / `BQAA_SPOOL_DIR` / configured `spool_dir` (global defaults or matching project, including a pin to the newest install's own spool) allowed when ambiguous; sanitized candidate paths on stderr; CLI matching rows written by the real `hook_entrypoint.py`; `PLUGIN_DATA` restored by `main()`; `BQAA_DISABLE_PLUGIN_DATA_DISCOVERY` opt-out. |
+| [`tests/test_plugin_data_discovery.py`](tests/test_plugin_data_discovery.py) | CLI resolves the same spool as hooks: `--plugin-data` flag (before or after the subcommand; empty values rejected) > `PLUGIN_DATA` env > auto-discovered `~/.gemini/*/plugin_data/<plugin>` > temp-dir fallback; `~` expansion; ranking by nested `spool/dest-*` activity with deterministic ties (pinning `spool.dest_dir` under the winning host directory); `flush`/`drain`/`import`/`backfill` refusing (and touching no queue) when several directories exist, and `doctor` reporting an advisory naming the selected directory and candidates; single-pass config resolution so explicit `spool_dir` stays pinned through delivery; `flush` draining a discovered spool end to end; one-level scan boundary; symlinked components (including `~/.gemini` itself) ignored; empty/whitespace `--dest-dir` rejected while leaving queued rows in both the default spool and a space-named directory untouched; locked whole-queue + per-envelope `dry_run` guards inside `drainer.py` (taking `.drainer.lock` first, counting the scan against `--timeout`, and stopping immediately if a dry-run envelope is copied in mid-drain) plus path guards for `drain --dest-dir` (absolute, relative, `.`, `..`, symlinked, `shell/active/../queue` keeping expanded I/O paths, and copied paths), and `drain` without `--dest-dir` skipping when the config is dry-run, while a live spool root named `dry-run` still drains; explicit `--dest-dir` (drained even when another install is more recently active) / `BQAA_SPOOL_DIR` / configured `spool_dir` (global defaults or matching project, including a pin to the newest install's own spool) allowed when ambiguous; sanitized candidate paths on stderr; CLI matching rows written by the real `hook_entrypoint.py`; `PLUGIN_DATA` restored by `main()`; `BQAA_DISABLE_PLUGIN_DATA_DISCOVERY` opt-out. |
+| [`tests/test_wave1b_fixes.py`](tests/test_wave1b_fixes.py) | Targeted regression tests for planner tool FIFO clearing and command `exit_code` gating, structural `<USER_REQUEST>` extraction, per-UID `0700` spool/base directory hardening, Windows detached drainer spawn and idle-exit wake-up race handling, and CI manifest/hooks schema validation. |
 
 ## 2. Repository Hygiene Checks
 
@@ -139,7 +140,7 @@ verify that an edit does not accidentally rely on optional hook stdin fields:
    | `flag` / `env` | You chose the directory with `--plugin-data` or `PLUGIN_DATA`. |
    | `discovered` | Exactly one host directory was found and is used. |
    | `discovered_ambiguous` | Several were found. `status` shows the most recently active one (listed in `plugin_data.candidates`), but `flush`, `drain`, `backfill`, and `import` (without `--dry-run`) refuse to run until you pass `--plugin-data <dir>` or set `PLUGIN_DATA`. Commands whose destination is already explicit (`drain --dest-dir`, `BQAA_SPOOL_DIR`, or a `spool_dir` in the global defaults or the matching project config) still run. |
-   | `unset` / `discovery_disabled` | No host directory is used (none found, or `BQAA_DISABLE_PLUGIN_DATA_DISCOVERY=1`); the CLI uses the temp-dir spool, which may or may not hold rows, unless `spool_dir` or `BQAA_SPOOL_DIR` sets the spool (text `status` then says so). |
+   | `unset` / `discovery_disabled` | No host directory is used (none found, or `BQAA_DISABLE_PLUGIN_DATA_DISCOVERY=1`); the CLI uses the temp-dir spool (which may still hold queued hook output — check `spool.dest_dir` and `spool.pending_rows`), unless `spool_dir` or `BQAA_SPOOL_DIR` sets the spool (text `status` then says so). |
 
    Confirm `spool.dest_dir` is the spool you expect, then compare
    `spool.pending_rows` from the two `status` runs against `rows_sent` from
@@ -148,10 +149,14 @@ verify that an edit does not accidentally rely on optional hook stdin fields:
 
    > **Note on the first drain**: With `auto_create_table` on, the first insert
    > into a missing table returns `404`; the drainer creates the table and
-   > retries, and that drain normally finishes `ok`. A retryable failure leaves
-   > rows pending (`outcome = "retry"`) for a later drain, while a permanent
-   > insert error (or a missing *dataset*, which is never created) moves the
-   > rows to dead-letter storage, visible as `dead_letter_rows` in `status` and
+   > retries, and that drain normally finishes `ok`. If BigQuery still returns
+   > `404` right after table creation (brief streaming metadata lag), or on any
+   > other retryable failure, the drain finishes `outcome = "retry"` when every
+   > attempted batch fails transiently (or `outcome = "partial"` when other rows
+   > in the same run succeeded or were dead-lettered), leaving the retryable
+   > rows in `pending_rows` for a later drain. A permanent insert error (or a
+   > missing *dataset*, which is rejected rather than created) moves the rows to
+   > dead-letter storage, visible as `dead_letter_rows` in `status` and
    > replayable with `backfill` once fixed. Judge a drain by `rows_sent`,
    > `pending_rows`, and `dead_letter_rows` rather than `outcome` alone.
 
@@ -184,16 +189,21 @@ verify that an edit does not accidentally rely on optional hook stdin fields:
    `INVOCATION_COMPLETED`. Depending on the session you may also see
    `STATE_DELTA` and `LLM_ERROR`.
 
-   > **Note on ordering**: Hook-emitted rows use the wall clock at hook time,
-   > while transcript-derived rows use the step's `created_at`, so events in
-   > the same second can sort out of logical order with `ORDER BY timestamp`
-   > alone (for example a `TOOL_COMPLETED` ahead of its `TOOL_STARTING`). For a
-   > logical timeline, group by `session_id` and `invocation_id`, put
-   > `INVOCATION_STARTING` first and `INVOCATION_COMPLETED` last (these rows
-   > have no step index), and order the rows in between by
+   > **Note on ordering**: Hook-emitted rows normally use the wall clock at hook
+   > time (except matched `PostToolUse` `TOOL_COMPLETED` rows, which reuse the
+   > transcript step's `created_at` when present), while transcript-derived rows
+   > use the step's `created_at`, so events in the same second can sort out of
+   > logical order with `ORDER BY timestamp` alone (for example a
+   > `TOOL_COMPLETED` ahead of its `TOOL_STARTING`). For a logical timeline,
+   > group by `session_id` and `invocation_id`, put `INVOCATION_STARTING` first,
+   > then order the indexed steps by
    > `SAFE_CAST(JSON_VALUE(attributes, '$.step_index') AS INT64)` (`JSON_VALUE`
    > returns a string, so sorting it directly puts step 10 before step 2), with
-   > each `*_STARTING` row before its matching completion.
+   > each `*_STARTING` row before its matching completion, and put
+   > `AGENT_RESPONSE` followed by `INVOCATION_COMPLETED` last (`INVOCATION_*`
+   > and `AGENT_RESPONSE` have no `step_index`, so an ascending sort would
+   > otherwise place `AGENT_RESPONSE` ahead of indexed steps, such as a
+   > transcript-derived `USER_MESSAGE_RECEIVED`).
 
    > **Note on `attributes.model`**: When the host runs with automatic model
    > selection and does not report a resolved per-call model, rows carry

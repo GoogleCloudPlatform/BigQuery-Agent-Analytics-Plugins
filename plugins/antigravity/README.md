@@ -7,11 +7,16 @@ tool calls, exit codes, and latency—to the 17-column
 [BigQuery Agent Analytics](https://adk.dev/integrations/bigquery-agent-analytics/)
 `agent_events` v2 schema.
 
-Because it writes the same `agent_events` v2 table structure as
-[`plugins/claude_code_mod`](../claude_code_mod/), you can query Antigravity,
-Claude Code, and ADK agent telemetry side by side, slice metrics by
-Antigravity workspace project (`agy_project`), and deduplicate reliably on
-`event_id`.
+Because it writes the same 17-column `agent_events` v2 table structure (with
+`event_id`) as [`plugins/claude_code_mod`](../claude_code_mod/), you can query
+Antigravity, Claude Code (`bigquery-agent-analytics-mod`), and ADK agent
+telemetry side by side, slice metrics by Antigravity workspace project
+(`agy_project`), and deduplicate reliably on `event_id`. Keep Antigravity on a
+separate table from [`plugins/claude_code`](../claude_code/)
+(`bigquery-agent-analytics-tracing`), whose 16-column v1 schema omits
+`event_id` (writing to an un-migrated 16-column table silently drops `event_id`
+under `ignoreUnknownValues`; see [`sql/agent_events_ddl.sql`](sql/agent_events_ddl.sql)
+for the `ALTER TABLE ... ADD COLUMN IF NOT EXISTS event_id STRING` upgrade).
 
 ## Architecture
 
@@ -43,7 +48,13 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `gcloud`, and never perform network I/O. `PreToolUse` is wrapped in a
   top-level `try/except/finally` guard that always prints
   `{"decision": "allow"}` and exits `0`, even on malformed input or disk errors,
-  so your coding session is never blocked.
+  so your coding session is never blocked. Hook `stdin` payloads are bounded at
+  **4 MiB**; oversized hook payloads are skipped fail-open (printing
+  `{"decision": "allow"}` for `PreToolUse` or `{}` for other hooks, exiting `0`,
+  and recording a diagnostic line in `<state_dir>/errors.log` when enabled)
+  rather than emitting a truncated hook row, while transcript tailing recovers
+  steps from `transcript_full.jsonl` (stream-skipping individual lines over
+  4 MiB).
 - **Full parity via `transcript_full.jsonl`**: Hook payloads alone can omit
   large model outputs, thinking blocks, tool results, or non-zero command exit
   codes. Tailing `transcript_full.jsonl` from a saved byte offset recovers
@@ -51,8 +62,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `usage_metadata.prompt_token_count = input_tokens + cache_read_tokens`,
   `uncached_input_token_count = input_tokens`,
   `cached_content_token_count = cache_read_tokens`,
+  `cache_creation_input_token_count = cache_write_tokens` (when present),
   `candidates_token_count = output_tokens`, and
-  `total_token_count = input_tokens + cache_read_tokens + output_tokens`—along
+  `total_token_count = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens`—along
   with `model`, `content`, `thinking`, `tool_calls`, and tool/command
   `exit_code` (including generic tool steps and `"Command exited with code <N>."`
   diagnostics).
@@ -255,9 +267,10 @@ being written to spool or BigQuery:
   `X-Api-Key`, `X-Auth-Token`, and `X-Goog-Api-Key` values are redacted up to
   the end of the line (or the closing quote of an enclosing string), so
   multi-part values such as Digest, OAuth 1.0, or AWS SigV4 parameters never
-  leak. Every `Cookie` / `Set-Cookie` pair value is redacted; cookie names and
-  ordinary `Set-Cookie` attributes (`Path`, `Domain`, `Expires`, `Max-Age`,
-  `SameSite`, `Secure`, `HttpOnly`) stay readable.
+  leak. Every `Cookie` / `Set-Cookie` pair value is redacted (including
+  comma-folded `Set-Cookie` entries); cookie names and ordinary `Set-Cookie`
+  attributes (`Path`, `Domain`, `Expires`, `Max-Age`, `SameSite`, `Priority`,
+  `Version`, `Secure`, `HttpOnly`, `Partitioned`) stay readable.
 - **Redact before truncate**: Redaction runs before field truncation and row
   byte capping (`512 KiB` default), ensuring secrets straddling a size limit
   never leak a prefix.
@@ -269,11 +282,15 @@ being written to spool or BigQuery:
   POSIX/Windows absolute paths while keeping event types, timestamps, latency,
   token counts, model name, tool name, byte lengths, `status`, `exit_code`,
   `error_code`, `agy_project`, and `tags`.
-- **Local hook state**: the per-conversation state file under `state_dir`
-  keeps the agent's latest reply only for the `Stop`-time `AGENT_RESPONSE`
-  fallback: redacted and capped like row content, or just its byte count
-  under `metadata_only`. Prompts are kept only as short hashes for
-  deduplication.
+- **Local hook state & spool directory safety**: the per-conversation state
+  file under `state_dir` keeps the agent's latest reply only for the `Stop`-time
+  `AGENT_RESPONSE` fallback: redacted and capped like row content, or just its
+  byte count under `metadata_only`. Prompts are kept only as short hashes for
+  deduplication. Spool and per-UID temp base directories are created `0700`;
+  user-owned legacy `0755`/`0775` directories are automatically self-healed to
+  `0700`, while symlinks, foreign-owned directories, and world-writable
+  (`0777`) spool or base directories are refused with a `chmod 700` recovery
+  hint.
 
 ## Operator CLI (`scripts/bqaa_agy.py`)
 
@@ -379,7 +396,10 @@ ORDER BY agy_project, tool_calls DESC;
 ## Testing
 
 See [`TESTING.md`](TESTING.md) for offline unit test commands, manifest/hook
-validation, loopback HTTP tests, and live BigQuery verification steps.
+validation, loopback HTTP tests, and live BigQuery verification steps. Targeted
+regression tests for transcript exit-code/queue handling, spool directory
+hardening, drainer wakeup/Windows spawn, and CI schema validation live in
+[`tests/test_wave1b_fixes.py`](tests/test_wave1b_fixes.py).
 
 ## Troubleshooting
 

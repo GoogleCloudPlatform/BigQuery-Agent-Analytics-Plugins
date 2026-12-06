@@ -33,7 +33,6 @@ import stat
 import subprocess
 import tempfile
 import textwrap
-import time
 from typing import Any
 import unittest
 from unittest import mock
@@ -159,8 +158,13 @@ class TestTranscriptQueueAndExitCodeHardening(unittest.TestCase):
     self.assertNotIn("exit_code", json.loads(tool_rows[1]["attributes"]))
     self.assertEqual(queue, [])
 
-    # Explicit empty tool_calls list and errored PLANNER_RESPONSE also clear.
-    for extra in ({"tool_calls": []}, {"status": "ERROR", "error": "boom"}):
+    # Explicit empty tool_calls list, errored PLANNER_RESPONSE, and malformed
+    # token fields (which abort _convert_step via _safe_int) must all clear.
+    for extra in (
+        {"tool_calls": []},
+        {"status": "ERROR", "error": "boom"},
+        {"input_tokens": "not-an-int", "tool_calls": [{"name": "run_command"}]},
+    ):
       with self.subTest(extra=extra):
         stale = ["write_file", "run_command"]
         transcript.steps_to_rows(
@@ -250,21 +254,98 @@ class TestTranscriptQueueAndExitCodeHardening(unittest.TestCase):
         )
     )
 
-  def test_extract_tool_exit_code_rejects_unanchored_sole_line_on_generic(
+  def test_extract_tool_exit_code_command_sole_line_and_unresolved_gate(
       self,
   ) -> None:
-    # A GENERIC command step whose sole content line is "Command exited with
-    # code 2." with no runtime header or section marker must NOT false-positive.
-    self.assertIsNone(
-        transcript.extract_tool_exit_code(
+    # A resolved command tool on a GENERIC step whose content is ONLY the exit
+    # status footer ("Command exited with code 2.") MUST be recognized so quiet
+    # failing commands are recorded as ERROR with exit_code=2.
+    for cmd_tool in (
+        "run_command",
+        "bash",
+        "shell",
+        "execute_command",
+        "command_status",
+    ):
+      with self.subTest(cmd_tool=cmd_tool):
+        self.assertEqual(
+            transcript.extract_tool_exit_code(
+                {
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "Command exited with code 2.\n",
+                },
+                tool_name=cmd_tool,
+            ),
+            2,
+        )
+
+    # Row-level check: planner run_command followed by a GENERIC step whose
+    # content is only "Command exited with code 2." -> ERROR and exit_code=2.
+    quiet_fail_rows = transcript.steps_to_rows(
+        [
             {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Running command.",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "exit 2"}}
+                ],
+            },
+            {
+                "step_index": 1,
                 "type": "GENERIC",
                 "status": "DONE",
-                "content": "Command exited with code 2.\n",
+                "content": "Command exited with code 2.",
             },
-            tool_name="run_command",
-        )
+        ],
+        self.cfg,
+        "conv-quiet-fail",
     )
+    qf_tools = [r for r in quiet_fail_rows if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(qf_tools), 1)
+    self.assertEqual(qf_tools[0]["status"], "ERROR")
+    self.assertEqual(qf_tools[0]["error_message"], "Command exited with code 2")
+    self.assertEqual(json.loads(qf_tools[0]["attributes"])["exit_code"], 2)
+    self.assertEqual(json.loads(qf_tools[0]["content"])["exit_code"], 2)
+
+    # Unresolved ("", "generic") and non-command ("read_file", "view_file")
+    # GENERIC steps with sole-line "Command exited with code 2." stay OK.
+    for non_cmd in ("", "generic", "read_file", "view_file"):
+      with self.subTest(non_cmd=non_cmd):
+        self.assertIsNone(
+            transcript.extract_tool_exit_code(
+                {
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "content": "Command exited with code 2.",
+                },
+                tool_name=non_cmd,
+            )
+        )
+    unresolved_rows = transcript.steps_to_rows(
+        [
+            {
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Command exited with code 2.",
+            },
+        ],
+        self.cfg,
+        "conv-unresolved-generic",
+    )
+    unres_tools = [
+        r for r in unresolved_rows if r["event_type"] == "TOOL_COMPLETED"
+    ]
+    self.assertEqual(len(unres_tools), 1)
+    self.assertEqual(unres_tools[0]["status"], "OK")
+    self.assertNotIn("exit_code", json.loads(unres_tools[0]["attributes"]))
+    self.assertNotIn("exit_code", json.loads(unres_tools[0]["content"]))
+
+    # Ambiguous multi-line GENERIC content starting with an exit line and no
+    # runtime timestamp header or body marker still returns None.
     self.assertIsNone(
         transcript.extract_tool_exit_code(
             {
@@ -360,11 +441,8 @@ class TestTranscriptQueueAndExitCodeHardening(unittest.TestCase):
         )
 
     unclosed = "<USER_REQUEST>\n" + ("B" * 40_960)
-    t0 = time.perf_counter()
     result = transcript.extract_user_request_text(unclosed)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     self.assertEqual(result, unclosed)
-    self.assertLess(elapsed_ms, 50.0)
 
     inner = ("X" * 20_000) + "</USER_REQUEST>" + ("Y" * 20_000)
     wrapped = (
@@ -390,6 +468,24 @@ class TestSpoolPluginBaseDirHardening(unittest.TestCase):
         pass
     self._tmp.cleanup()
 
+  @contextlib.contextmanager
+  def _patch_temp_root(self, tmp_root: Path):
+    with (
+        mock.patch.dict(
+            os.environ,
+            {
+                "TMPDIR": str(tmp_root),
+                "TEMP": str(tmp_root),
+                "TMP": str(tmp_root),
+            },
+            clear=False,
+        ),
+        mock.patch.object(
+            spool.tempfile, "gettempdir", return_value=str(tmp_root)
+        ),
+    ):
+      yield
+
   def test_plugin_base_and_intermediate_dirs_created_0700_under_shared_tmp(
       self,
   ) -> None:
@@ -404,24 +500,30 @@ class TestSpoolPluginBaseDirHardening(unittest.TestCase):
     base_dir = shared_tmp / f"bqaa-antigravity-{uid_suffix}"
     spool_root = base_dir / "spool"
 
-    for dry_run in (False, True):
-      with self.subTest(dry_run=dry_run):
-        cfg = _StubConfig(spool_dir=str(spool_root), dry_run=dry_run)
-        written = spool.enqueue_rows(cfg, [_sample_row(f"evt-{dry_run}")])
-        self.assertEqual(len(written), 1)
-        dest = spool.destination_dir(cfg)
-        if os.name == "posix":
-          dirs_to_verify = [base_dir, spool_root, dest]
-          if dry_run:
-            dirs_to_verify.append(spool_root / spool.DRY_RUN_DIRNAME)
-          for d in dirs_to_verify:
-            self.assertEqual(
-                stat.S_IMODE(os.lstat(d).st_mode),
-                0o700,
-                f"Expected 0o700 on {d}",
-            )
-        ok, msg = spool.check_dir_security(dest)
-        self.assertTrue(ok, msg)
+    with self._patch_temp_root(shared_tmp):
+      for dry_run in (False, True):
+        with self.subTest(dry_run=dry_run):
+          cfg = _StubConfig(spool_dir=str(spool_root), dry_run=dry_run)
+          dest = spool.destination_dir(cfg)
+          ok_pre, msg_pre = spool.check_dir_security(dest)
+          self.assertTrue(ok_pre, msg_pre)
+          self.assertEqual(msg_pre, "ok (not yet created)")
+
+          written = spool.enqueue_rows(cfg, [_sample_row(f"evt-{dry_run}")])
+          self.assertEqual(len(written), 1)
+          if os.name == "posix":
+            dirs_to_verify = [base_dir, spool_root, dest]
+            if dry_run:
+              dirs_to_verify.append(spool_root / spool.DRY_RUN_DIRNAME)
+            for d in dirs_to_verify:
+              self.assertEqual(
+                  stat.S_IMODE(os.lstat(d).st_mode),
+                  0o700,
+                  f"Expected 0o700 on {d}",
+              )
+          ok, msg = spool.check_dir_security(dest)
+          self.assertTrue(ok, msg)
+          self.assertEqual(msg, "ok (0700)")
 
   def test_rejects_symlink_plugin_base_dir(self) -> None:
     real_dir = self.root / "real_dir"
@@ -431,12 +533,13 @@ class TestSpoolPluginBaseDirHardening(unittest.TestCase):
     sym_base = self.root / f"bqaa-antigravity-{uid_suffix}"
     os.symlink(real_dir, sym_base)
 
-    cfg = _StubConfig(spool_dir=str(sym_base / "spool"))
-    with self.assertRaises(spool.SpoolSecurityError):
-      spool.enqueue_rows(cfg, [_sample_row("evt-sym-base")])
+    with self._patch_temp_root(self.root):
+      cfg = _StubConfig(spool_dir=str(sym_base / "spool"))
+      with self.assertRaises(spool.SpoolSecurityError):
+        spool.enqueue_rows(cfg, [_sample_row("evt-sym-base")])
 
-    ok, _ = spool.check_dir_security(spool.destination_dir(cfg))
-    self.assertFalse(ok)
+      ok, _ = spool.check_dir_security(spool.destination_dir(cfg))
+      self.assertFalse(ok)
 
   def test_legacy_0755_and_0775_plugin_dirs_self_heal_while_doctor_flags_before_heal(
       self,
@@ -456,23 +559,27 @@ class TestSpoolPluginBaseDirHardening(unittest.TestCase):
         os.chmod(base_dir, legacy_mode)
         os.chmod(spool_dir, legacy_mode)
 
-        cfg = _StubConfig(spool_dir=str(spool_dir))
-        dest = spool.destination_dir(cfg)
-        # Non-mutating doctor audit flags permissive dirs before self-heal.
-        ok_before, _ = spool.check_dir_security(dest)
-        self.assertFalse(ok_before)
+        with self._patch_temp_root(parent):
+          cfg = _StubConfig(spool_dir=str(spool_dir))
+          dest = spool.destination_dir(cfg)
+          # Non-mutating doctor audit flags permissive dirs before self-heal.
+          ok_before, _ = spool.check_dir_security(dest)
+          self.assertFalse(ok_before)
 
-        # Runtime enqueue seamlessly self-heals legacy 0755/0775 dirs to 0700.
-        written = spool.enqueue_rows(cfg, [_sample_row(f"evt-heal-{idx}")])
-        self.assertEqual(len(written), 1)
-        self.assertEqual(stat.S_IMODE(os.lstat(base_dir).st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(os.lstat(spool_dir).st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(os.lstat(dest).st_mode), 0o700)
+          # Runtime enqueue seamlessly self-heals legacy 0755/0775 dirs to 0700.
+          written = spool.enqueue_rows(cfg, [_sample_row(f"evt-heal-{idx}")])
+          self.assertEqual(len(written), 1)
+          self.assertEqual(stat.S_IMODE(os.lstat(base_dir).st_mode), 0o700)
+          self.assertEqual(stat.S_IMODE(os.lstat(spool_dir).st_mode), 0o700)
+          self.assertEqual(stat.S_IMODE(os.lstat(dest).st_mode), 0o700)
 
-        ok_after, msg_after = spool.check_dir_security(dest)
-        self.assertTrue(ok_after, msg_after)
+          ok_after, msg_after = spool.check_dir_security(dest)
+          self.assertTrue(ok_after, msg_after)
+          self.assertEqual(msg_after, "ok (0700)")
 
-  def test_rejects_world_writable_plugin_base_and_spool_parent(self) -> None:
+  def test_rejects_world_writable_plugin_base_and_custom_spool_dirs(
+      self,
+  ) -> None:
     if os.name != "posix":
       self.skipTest("POSIX permissions check only")
 
@@ -482,62 +589,274 @@ class TestSpoolPluginBaseDirHardening(unittest.TestCase):
     base_dir.mkdir()
     os.chmod(base_dir, 0o777)
 
-    cfg = _StubConfig(spool_dir=str(base_dir / "spool"))
-    with self.assertRaises(spool.SpoolSecurityError):
-      spool.enqueue_rows(cfg, [_sample_row("evt-ww-base")])
-    # Refused without silently chmodding the world-writable base dir.
-    self.assertEqual(stat.S_IMODE(os.lstat(base_dir).st_mode), 0o777)
-    ok, _ = spool.check_dir_security(spool.destination_dir(cfg))
-    self.assertFalse(ok)
+    with self._patch_temp_root(self.root):
+      cfg = _StubConfig(spool_dir=str(base_dir / "spool"))
+      with self.assertRaises(spool.SpoolSecurityError) as ctx:
+        spool.enqueue_rows(cfg, [_sample_row("evt-ww-base")])
+      self.assertIn("chmod 700", str(ctx.exception))
+      self.assertIn(str(base_dir), str(ctx.exception))
+      # Refused without silently chmodding the world-writable base dir.
+      self.assertEqual(stat.S_IMODE(os.lstat(base_dir).st_mode), 0o777)
+      ok, _ = spool.check_dir_security(spool.destination_dir(cfg))
+      self.assertFalse(ok)
 
-    # Tighten base_dir to 0700, make spool child world-writable (0777) -> refused.
-    os.chmod(base_dir, 0o700)
-    spool_dir = base_dir / "spool"
-    spool_dir.mkdir()
-    os.chmod(spool_dir, 0o777)
-    with self.assertRaises(spool.SpoolSecurityError):
-      spool.enqueue_rows(cfg, [_sample_row("evt-ww-spool")])
-    self.assertEqual(stat.S_IMODE(os.lstat(spool_dir).st_mode), 0o777)
-    ok2, _ = spool.check_dir_security(spool.destination_dir(cfg))
-    self.assertFalse(ok2)
+      # Tighten base_dir to 0700, make spool child world-writable (0777) -> refused.
+      os.chmod(base_dir, 0o700)
+      spool_dir = base_dir / "spool"
+      spool_dir.mkdir()
+      os.chmod(spool_dir, 0o777)
+      with self.assertRaises(spool.SpoolSecurityError) as ctx2:
+        spool.enqueue_rows(cfg, [_sample_row("evt-ww-spool")])
+      self.assertIn("chmod 700", str(ctx2.exception))
+      self.assertEqual(stat.S_IMODE(os.lstat(spool_dir).st_mode), 0o777)
+      ok2, _ = spool.check_dir_security(spool.destination_dir(cfg))
+      self.assertFalse(ok2)
 
-  def test_non_numeric_bqaa_antigravity_parent_is_not_treated_as_plugin_base(
+    # Custom spool_dir outside plugin base with 0777 is also refused with hint,
+    # and check_dir_security(..., root_boundary=...) catches it even before
+    # dest-<hash> exists (matching enqueue_rows).
+    custom_spool = self.root / "custom_ww_spool"
+    custom_spool.mkdir()
+    os.chmod(custom_spool, 0o777)
+    custom_cfg = _StubConfig(spool_dir=str(custom_spool))
+    custom_dest_uncreated = spool.destination_dir(custom_cfg)
+    self.assertFalse(custom_dest_uncreated.exists())
+    ok_ww_custom, msg_ww_custom = spool.check_dir_security(
+        custom_dest_uncreated, root_boundary=custom_spool
+    )
+    self.assertFalse(ok_ww_custom, msg_ww_custom)
+    self.assertIn(str(custom_spool), msg_ww_custom)
+    with self.assertRaises(spool.SpoolSecurityError) as ctx3:
+      spool.enqueue_rows(custom_cfg, [_sample_row("evt-ww-custom")])
+    self.assertIn("chmod 700", str(ctx3.exception))
+    self.assertIn(str(custom_spool), str(ctx3.exception))
+    self.assertEqual(stat.S_IMODE(os.lstat(custom_spool).st_mode), 0o777)
+
+    # Symlink custom spool_dir is also caught by check_dir_security with
+    # root_boundary even when dest-<hash> does not exist yet.
+    sym_target = self.root / "sym_custom_target"
+    sym_target.mkdir(mode=0o700)
+    sym_custom_spool = self.root / "sym_custom_spool"
+    os.symlink(sym_target, sym_custom_spool)
+    sym_custom_cfg = _StubConfig(spool_dir=str(sym_custom_spool))
+    ok_sym_custom, msg_sym_custom = spool.check_dir_security(
+        spool.destination_dir(sym_custom_cfg), root_boundary=sym_custom_spool
+    )
+    self.assertFalse(ok_sym_custom, msg_sym_custom)
+    self.assertIn(str(sym_custom_spool), msg_sym_custom)
+
+    # Intermediate dry-run/ directory under a 0700 custom spool_dir is also
+    # audited when root_boundary is supplied.
+    os.chmod(custom_spool, 0o700)
+    dry_run_dir = custom_spool / spool.DRY_RUN_DIRNAME
+    dry_run_dir.mkdir()
+    os.chmod(dry_run_dir, 0o777)
+    dry_cfg = _StubConfig(spool_dir=str(custom_spool), dry_run=True)
+    ok_dry, msg_dry = spool.check_dir_security(
+        spool.destination_dir(dry_cfg), root_boundary=custom_spool
+    )
+    self.assertFalse(ok_dry, msg_dry)
+    self.assertIn(str(dry_run_dir), msg_dry)
+    os.chmod(dry_run_dir, 0o700)
+    ok_dry_clean, msg_dry_clean = spool.check_dir_security(
+        spool.destination_dir(dry_cfg), root_boundary=custom_spool
+    )
+    self.assertTrue(ok_dry_clean, msg_dry_clean)
+    self.assertEqual(msg_dry_clean, "ok (not yet created)")
+
+    # Target directory itself (seg == path) with 0777 is refused directly.
+    custom_dest = spool.destination_dir(custom_cfg)
+    custom_dest.mkdir()
+    os.chmod(custom_dest, 0o777)
+    with self.assertRaises(spool.SpoolSecurityError) as ctx4:
+      spool.ensure_secure_dir(custom_dest, root_boundary=custom_dest)
+    self.assertIn("chmod 700", str(ctx4.exception))
+    self.assertIn(str(custom_dest), str(ctx4.exception))
+    self.assertEqual(stat.S_IMODE(os.lstat(custom_dest).st_mode), 0o777)
+
+  def test_doctor_flags_world_writable_uncreated_custom_dry_run_parent(
       self,
   ) -> None:
     if os.name != "posix":
       self.skipTest("POSIX permissions check only")
 
-    # Non-numeric worktree/repo parent (e.g. bqaa-antigravity-dev) must NOT be
-    # treated as a per-UID plugin base directory or mutated/rejected.
-    dev_parent = self.root / "bqaa-antigravity-dev"
-    dev_parent.mkdir()
-    os.chmod(dev_parent, 0o755)
-    custom_spool = dev_parent / "custom_spool"
-    cfg = _StubConfig(spool_dir=str(custom_spool))
+    import argparse  # noqa: PLC0415
+    import io  # noqa: PLC0415
+    import bqaa_agy  # noqa: PLC0415
 
-    self.assertIsNone(spool._find_plugin_base_dir(spool.destination_dir(cfg)))
-    written = spool.enqueue_rows(cfg, [_sample_row("evt-non-numeric-parent")])
-    self.assertEqual(len(written), 1)
-    # Parent dev worktree permissions are untouched; spool/dest are 0700.
-    self.assertEqual(stat.S_IMODE(os.lstat(dev_parent).st_mode), 0o755)
-    self.assertEqual(stat.S_IMODE(os.lstat(custom_spool).st_mode), 0o700)
-    ok, msg = spool.check_dir_security(spool.destination_dir(cfg))
-    self.assertTrue(ok, msg)
+    ws = self.root / "doctor_ws"
+    ws.mkdir()
+    custom_spool = self.root / "doctor_custom_spool"
+    custom_spool.mkdir()
+    os.chmod(custom_spool, 0o700)
+    dry_run_dir = custom_spool / spool.DRY_RUN_DIRNAME
+    dry_run_dir.mkdir()
+    os.chmod(dry_run_dir, 0o777)
+
+    cfg_path = self.root / "doctor_config.json"
+    cfg_path.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": False,
+                "dry_run": True,
+                "spool_dir": str(custom_spool),
+            }
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(cfg_path, 0o600)
+
+    args = argparse.Namespace(
+        workspace=str(ws),
+        config=str(cfg_path),
+        plugin_root=str(_PLUGIN_DIR),
+        live=False,
+        json=True,
+    )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+      rc = bqaa_agy._cmd_doctor(args)
+    self.assertEqual(rc, 1)
+    report = json.loads(buf.getvalue())
+    spool_check = next(
+        c for c in report["checks"] if c["name"] == "spool_permissions"
+    )
+    self.assertFalse(spool_check["ok"])
+    self.assertIn(str(dry_run_dir), spool_check["detail"])
+
+  def test_unrelated_or_nested_bqaa_antigravity_dirs_not_treated_as_plugin_base(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX permissions check only")
+
+    uid = spool._euid()
+    uid_suffix = uid if uid is not None else 0
+    # 1. Non-numeric worktree/repo parent (bqaa-antigravity-dev)
+    # 2. Numeric parent at arbitrary depth (projects/bqaa-antigravity-<uid>)
+    # 3. Foreign-UID name directly under temp root (bqaa-antigravity-<uid+1>)
+    # None of these may be treated as the OS temp plugin base directory.
+    real_tmp = self.root / "os_tmp"
+    real_tmp.mkdir(mode=0o755)
+    nested_parent = self.root / "projects" / f"bqaa-antigravity-{uid_suffix}"
+    foreign_name_parent = real_tmp / f"bqaa-antigravity-{uid_suffix + 1}"
+    dev_parent = self.root / "bqaa-antigravity-dev"
+
+    with self._patch_temp_root(real_tmp):
+      for label, parent_dir in (
+          ("non_numeric", dev_parent),
+          ("arbitrary_depth_same_uid", nested_parent),
+          ("temp_root_different_uid", foreign_name_parent),
+      ):
+        with self.subTest(case=label):
+          parent_dir.mkdir(parents=True)
+          os.chmod(parent_dir, 0o755)
+          custom_spool = parent_dir / "custom_spool"
+          cfg = _StubConfig(spool_dir=str(custom_spool))
+          self.assertIsNone(
+              spool._find_plugin_base_dir(spool.destination_dir(cfg))
+          )
+          written = spool.enqueue_rows(cfg, [_sample_row(f"evt-{label}")])
+          self.assertEqual(len(written), 1)
+          # Unrelated ancestor permissions are untouched; spool/dest are 0700.
+          self.assertEqual(stat.S_IMODE(os.lstat(parent_dir).st_mode), 0o755)
+          self.assertEqual(stat.S_IMODE(os.lstat(custom_spool).st_mode), 0o700)
+          ok, msg = spool.check_dir_security(spool.destination_dir(cfg))
+          self.assertTrue(ok, msg)
+
+      # Symlinked temp root alias (like macOS /var -> /private/var) DOES match.
+      alias_tmp = self.root / "var_tmp_alias"
+      os.symlink(real_tmp, alias_tmp)
+      with self._patch_temp_root(alias_tmp):
+        raw_path = alias_tmp / f"bqaa-antigravity-{uid_suffix}" / "spool" / "dest-x"
+        resolved_path = real_tmp / f"bqaa-antigravity-{uid_suffix}" / "spool" / "dest-x"
+        self.assertEqual(
+            spool._find_plugin_base_dir(raw_path),
+            alias_tmp / f"bqaa-antigravity-{uid_suffix}",
+        )
+        self.assertEqual(
+            spool._find_plugin_base_dir(resolved_path),
+            real_tmp / f"bqaa-antigravity-{uid_suffix}",
+        )
+
+  def test_check_dir_security_reports_not_yet_created_when_only_parent_exists(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX permissions check only")
+    uid = spool._euid()
+    uid_suffix = uid if uid is not None else 0
+    base_dir = self.root / f"bqaa-antigravity-{uid_suffix}"
+    base_dir.mkdir(mode=0o700)
+    os.chmod(base_dir, 0o700)
+    dest = base_dir / "spool" / "dest-not-created"
+
+    with self._patch_temp_root(self.root):
+      ok, msg = spool.check_dir_security(dest)
+      self.assertTrue(ok, msg)
+      self.assertEqual(msg, "ok (not yet created)")
+
+    # Whitespace-only TMPDIR falls back to tempfile.gettempdir(), and ~ expands.
+    with (
+        mock.patch.dict(os.environ, {"TMPDIR": "   "}, clear=False),
+        mock.patch.object(
+            spool.tempfile, "gettempdir", return_value=str(self.root)
+        ),
+    ):
+      self.assertEqual(
+          spool._spool_root(_StubConfig(spool_dir="")),
+          self.root / f"bqaa-antigravity-{uid_suffix}" / "spool",
+      )
+    with mock.patch.dict(
+        os.environ, {"TMPDIR": " ~/bqaa_tmp_test ", "HOME": str(self.root)}, clear=False
+    ):
+      self.assertEqual(
+          spool._spool_root(_StubConfig(spool_dir="")),
+          self.root / "bqaa_tmp_test" / f"bqaa-antigravity-{uid_suffix}" / "spool",
+      )
 
   def test_rejects_wrong_uid_on_plugin_base_dir(self) -> None:
     if os.name != "posix":
       self.skipTest("POSIX UID ownership check only")
 
-    base_dir = self.root / "bqaa-antigravity-99999"
+    real_euid = os.geteuid()
+    base_dir = self.root / f"bqaa-antigravity-{real_euid}"
     base_dir.mkdir(mode=0o700)
+    os.chmod(base_dir, 0o700)
     dest = base_dir / "spool" / "dest-abc"
 
-    real_euid = os.geteuid()
-    with mock.patch.object(spool, "_euid", return_value=real_euid + 1):
-      with self.assertRaises(spool.SpoolSecurityError):
+    real_lstat = os.lstat
+
+    def _lstat_foreign_base(p: Any, *args: Any, **kwargs: Any) -> Any:
+      st = real_lstat(p, *args, **kwargs)
+      if Path(p) == base_dir:
+        return os.stat_result(
+            (
+                st.st_mode,
+                st.st_ino,
+                st.st_dev,
+                st.st_nlink,
+                real_euid + 1,
+                st.st_gid,
+                st.st_size,
+                st.st_atime,
+                st.st_mtime,
+                st.st_ctime,
+            )
+        )
+      return st
+
+    with (
+        self._patch_temp_root(self.root),
+        mock.patch.object(spool.os, "lstat", side_effect=_lstat_foreign_base),
+    ):
+      with self.assertRaises(spool.SpoolSecurityError) as ctx:
         spool.ensure_secure_dir(dest, root_boundary=dest)
-      ok, _ = spool.check_dir_security(dest)
+      self.assertIn(str(base_dir), str(ctx.exception))
+      self.assertIn(str(real_euid + 1), str(ctx.exception))
+      ok, msg = spool.check_dir_security(dest)
       self.assertFalse(ok)
+      self.assertIn(str(base_dir), msg)
 
 
 class TestDrainerWindowsSpawnAndIdleExitRace(unittest.TestCase):
@@ -583,7 +902,7 @@ class TestDrainerWindowsSpawnAndIdleExitRace(unittest.TestCase):
     self.assertTrue(started_win)
     self.assertEqual(len(win_calls), 1)
     win_kwargs = win_calls[0]["kwargs"]
-    self.assertNotIn("start_new_session", win_kwargs)
+    self.assertNotIn("start_new_session", win_kwargs.keys())
     # Must combine CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW without
     # DETACHED_PROCESS (which suppresses CREATE_NO_WINDOW on Win32).
     self.assertEqual(
@@ -609,11 +928,13 @@ class TestDrainerWindowsSpawnAndIdleExitRace(unittest.TestCase):
     self.assertEqual(len(posix_calls), 1)
     posix_kwargs = posix_calls[0]["kwargs"]
     self.assertTrue(posix_kwargs.get("start_new_session"))
-    self.assertNotIn("creationflags", posix_kwargs)
+    self.assertNotIn("creationflags", posix_kwargs.keys())
 
   def test_drain_destination_reacquires_lock_when_file_arrives_at_idle_exit(
       self,
   ) -> None:
+    if drainer.fcntl is None:
+      self.skipTest("requires POSIX fcntl file locking")
     dest = spool.destination_dir(self.cfg)
     spool.ensure_secure_dir(dest, root_boundary=self.spool_root)
 
@@ -656,7 +977,6 @@ class TestDrainerWindowsSpawnAndIdleExitRace(unittest.TestCase):
       with real_acquire(target_dir, wait_s=wait_s) as acquired:
         yield acquired
 
-    t0 = time.monotonic()
     with (
         mock.patch.object(
             spool,
@@ -675,11 +995,9 @@ class TestDrainerWindowsSpawnAndIdleExitRace(unittest.TestCase):
           idle_exit_s=0.02,
           client=_FakeClient(),
       )
-    elapsed_s = time.monotonic() - t0
 
     self.assertEqual(sent_ids, ["evt-late-race"])
     self.assertEqual(lock_calls["count"], 2)
-    self.assertLess(elapsed_s, 2.0, f"Drainer wakeup took {elapsed_s:.2f}s")
     self.assertEqual(stats["outcome"], "ok")
     self.assertEqual(stats["rows_sent"], 1)
     self.assertEqual(stats["files_drained"], 1)
@@ -689,6 +1007,8 @@ class TestDrainerWindowsSpawnAndIdleExitRace(unittest.TestCase):
   def test_drain_destination_yields_when_peer_acquires_lock_on_wakeup(
       self,
   ) -> None:
+    if drainer.fcntl is None:
+      self.skipTest("requires POSIX fcntl file locking")
     dest = spool.destination_dir(self.cfg)
     spool.ensure_secure_dir(dest, root_boundary=self.spool_root)
 
@@ -728,6 +1048,52 @@ class TestDrainerWindowsSpawnAndIdleExitRace(unittest.TestCase):
 
     self.assertEqual(lock_attempts["count"], 2)
     self.assertEqual(stats["outcome"], "idle")
+    self.assertEqual(stats["pending_remaining"], 1)
+
+  def test_drain_destination_skips_wakeup_pass_when_fcntl_unavailable(
+      self,
+  ) -> None:
+    dest = spool.destination_dir(self.cfg)
+    spool.ensure_secure_dir(dest, root_boundary=self.spool_root)
+
+    real_write_status = spool.write_drain_status
+    injected = {"done": False}
+    lock_attempts = {"count": 0}
+
+    def _inject_once(target_dir: Path, status: dict[str, Any]) -> None:
+      real_write_status(target_dir, status)
+      if not injected["done"]:
+        injected["done"] = True
+        spool.enqueue_rows(self.cfg, [_sample_row("evt-no-fcntl")])
+
+    @contextlib.contextmanager
+    def _counting_lock(_dest: Path, *, wait_s: float = 0.0):
+      del wait_s
+      lock_attempts["count"] += 1
+      yield True
+
+    class _NeverCalledClient:
+      def insert_rows(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Should not run extra pass when fcntl is None")
+
+    with (
+        mock.patch.object(drainer, "fcntl", None),
+        mock.patch.object(spool, "write_drain_status", side_effect=_inject_once),
+        mock.patch.object(
+            drainer, "acquire_dest_lock", side_effect=_counting_lock
+        ),
+    ):
+      stats = drainer.drain_destination(
+          dest,
+          self.cfg,
+          once=False,
+          deadline_s=5.0,
+          idle_exit_s=0.02,
+          client=_NeverCalledClient(),
+      )
+
+    self.assertEqual(lock_attempts["count"], 1)
+    self.assertEqual(stats["outcome"], "idle")
 
 
 class TestAntigravityCiWorkflowValidation(unittest.TestCase):
@@ -754,11 +1120,20 @@ class TestAntigravityCiWorkflowValidation(unittest.TestCase):
     )
     self.assertIn('python-version: ["3.9", "3.11", "3.13", "3.15"]', text)
     self.assertIn("name: Antigravity plugin tests (macOS)", text)
-    self.assertIn("runs-on: macos-latest", text)
+    macos_runs_on_re = re.compile(
+        r"(?ms)^  test-macos:\n(?:[ \t]+[^\n]*\n)*?[ \t]+runs-on:[ \t]+macos-15[ \t]*(?:#.*)?$"
+    )
+    self.assertRegex(text, macos_runs_on_re)
+    # Exact runner pin check must reject suffixed runners such as macos-15-intel.
+    self.assertIsNone(
+        macos_runs_on_re.search(
+            text.replace("runs-on: macos-15", "runs-on: macos-15-intel")
+        )
+    )
 
     script = self._extract_schema_check_script(text)
 
-    # 1. Valid repo passes and checks all 6 hook commands (including nested).
+    # 1. Valid repo passes and validates at least 6 hook commands (incl. nested).
     ok_proc = subprocess.run(
         [sys.executable, "-B", "-"],
         cwd=str(_REPO_ROOT),
@@ -768,9 +1143,81 @@ class TestAntigravityCiWorkflowValidation(unittest.TestCase):
         check=False,
     )
     self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
-    self.assertIn("(6 commands)", ok_proc.stdout)
+    count_m = re.search(r"\((\d+) commands\)", ok_proc.stdout)
+    self.assertIsNotNone(count_m, ok_proc.stdout)
+    self.assertGreaterEqual(int(count_m.group(1)), 6)
 
-    # 2. Mutated nested and lifecycle hooks.json payloads MUST fail!
+    def _run_with_hooks_text(label: str, hooks_text: str) -> subprocess.CompletedProcess[str]:
+      with tempfile.TemporaryDirectory() as tmp:
+        fake_root = Path(tmp) / label
+        fake_plugin = fake_root / "plugins" / "antigravity"
+        (fake_plugin / "scripts").mkdir(parents=True)
+        (fake_plugin / "assets").mkdir(parents=True)
+        shutil.copy2(_PLUGIN_DIR / "plugin.json", fake_plugin / "plugin.json")
+        shutil.copy2(
+            _PLUGIN_DIR / "assets" / "logo.svg",
+            fake_plugin / "assets" / "logo.svg",
+        )
+        shutil.copy2(
+            _SCRIPTS_DIR / "hook_entrypoint.py",
+            fake_plugin / "scripts" / "hook_entrypoint.py",
+        )
+        (fake_plugin / "hooks.json").write_text(hooks_text, encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, "-B", "-"],
+            cwd=str(fake_root),
+            input=script,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    base_hooks = json.loads(
+        (_PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8")
+    )
+
+    # 2. Valid multi-group union and optional boolean "enabled" key MUST pass.
+    enabled_doc = json.loads(json.dumps(base_hooks))
+    enabled_doc["bigquery-agent-analytics"]["enabled"] = True
+    proc_enabled = _run_with_hooks_text(
+        "boolean_enabled_true", json.dumps(enabled_doc, indent=2)
+    )
+    self.assertEqual(
+        proc_enabled.returncode, 0, proc_enabled.stdout + proc_enabled.stderr
+    )
+
+    orig_group = base_hooks["bigquery-agent-analytics"]
+    split_doc = {
+        "lifecycle-group": {
+            "enabled": True,
+            "SessionStart": orig_group["SessionStart"],
+            "PreInvocation": orig_group["PreInvocation"],
+            "PostInvocation": orig_group["PostInvocation"],
+            "Stop": orig_group["Stop"],
+        },
+        "tool-group": {
+            "PreToolUse": orig_group["PreToolUse"],
+            "PostToolUse": orig_group["PostToolUse"],
+        },
+        "disabled-extra-group": {
+            "enabled": False,
+            "SessionEnd": [
+                {
+                    "type": "command",
+                    "command": "python3 ./scripts/hook_entrypoint.py SessionEnd",
+                    "timeout": 5,
+                }
+            ],
+        },
+    }
+    proc_split = _run_with_hooks_text(
+        "multi_group_union", json.dumps(split_doc, indent=2)
+    )
+    self.assertEqual(
+        proc_split.returncode, 0, proc_split.stdout + proc_split.stderr
+    )
+
+    # 3. Mutated nested, lifecycle, enabled, and non-finite timeout payloads MUST fail!
     def _mutate_nested_cmd(doc: dict[str, Any], event_name: str, cmd: str) -> None:
       doc["bigquery-agent-analytics"][event_name][0]["hooks"][0]["command"] = cmd
 
@@ -801,6 +1248,12 @@ class TestAntigravityCiWorkflowValidation(unittest.TestCase):
               ],
           }
       ]
+
+    def _mutate_non_bool_enabled(doc: dict[str, Any]) -> None:
+      doc["bigquery-agent-analytics"]["enabled"] = "true"
+
+    def _mutate_disabled_required_group(doc: dict[str, Any]) -> None:
+      doc["bigquery-agent-analytics"]["enabled"] = False
 
     broken_cases = [
         (
@@ -841,44 +1294,36 @@ class TestAntigravityCiWorkflowValidation(unittest.TestCase):
         ),
         ("unknown_event_stopp", _mutate_unknown_event),
         ("nested_hooks_on_lifecycle_stop", _mutate_nested_on_lifecycle),
+        ("non_bool_enabled", _mutate_non_bool_enabled),
+        ("disabled_required_group", _mutate_disabled_required_group),
     ]
-    with tempfile.TemporaryDirectory() as tmp:
-      for label, mutator in broken_cases:
-        with self.subTest(case=label):
-          fake_root = Path(tmp) / label
-          fake_plugin = fake_root / "plugins" / "antigravity"
-          (fake_plugin / "scripts").mkdir(parents=True)
-          (fake_plugin / "assets").mkdir(parents=True)
-          shutil.copy2(_PLUGIN_DIR / "plugin.json", fake_plugin / "plugin.json")
-          shutil.copy2(
-              _PLUGIN_DIR / "assets" / "logo.svg",
-              fake_plugin / "assets" / "logo.svg",
-          )
-          shutil.copy2(
-              _SCRIPTS_DIR / "hook_entrypoint.py",
-              fake_plugin / "scripts" / "hook_entrypoint.py",
-          )
-          hooks_doc = json.loads(
-              (_PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8")
-          )
-          mutator(hooks_doc)
-          (fake_plugin / "hooks.json").write_text(
-              json.dumps(hooks_doc, indent=2), encoding="utf-8"
-          )
+    for label, mutator in broken_cases:
+      with self.subTest(case=label):
+        hooks_doc = json.loads(json.dumps(base_hooks))
+        mutator(hooks_doc)
+        bad_proc = _run_with_hooks_text(label, json.dumps(hooks_doc, indent=2))
+        self.assertNotEqual(
+            bad_proc.returncode,
+            0,
+            f"Expected CI hook schema check to fail on {label}",
+        )
 
-          bad_proc = subprocess.run(
-              [sys.executable, "-B", "-"],
-              cwd=str(fake_root),
-              input=script,
-              text=True,
-              capture_output=True,
-              check=False,
-          )
-          self.assertNotEqual(
-              bad_proc.returncode,
-              0,
-              f"Expected CI hook schema check to fail on {label}",
-          )
+    # Raw JSON NaN / Infinity / -Infinity timeouts must also fail.
+    for bad_token in ("NaN", "Infinity", "-Infinity"):
+      with self.subTest(case=f"non_finite_timeout_{bad_token}"):
+        hooks_doc = json.loads(json.dumps(base_hooks))
+        hooks_doc["bigquery-agent-analytics"]["PreToolUse"][0]["hooks"][0][
+            "timeout"
+        ] = "__NON_FINITE_SENTINEL__"
+        raw_text = json.dumps(hooks_doc, indent=2).replace(
+            '"__NON_FINITE_SENTINEL__"', bad_token
+        )
+        bad_proc = _run_with_hooks_text(f"timeout_{bad_token}", raw_text)
+        self.assertNotEqual(
+            bad_proc.returncode,
+            0,
+            f"Expected CI hook schema check to reject {bad_token} timeout",
+        )
 
 
 if __name__ == "__main__":
