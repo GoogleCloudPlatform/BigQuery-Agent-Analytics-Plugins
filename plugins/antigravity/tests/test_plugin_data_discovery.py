@@ -1044,6 +1044,75 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                         expected_rc,
                     )
 
+    def test_dry_run_scan_timeout_after_marker_returns_timeout_and_exits_nonzero(
+        self,
+    ) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        self.server = LoopbackBQServer()
+        self._enable()
+        dest = self.root / "dry_run_timeout_after_marker"
+        dest.mkdir(mode=0o700)
+        for i in range(10):
+            spool.write_envelope_atomic(
+                dest,
+                {
+                    "version": 1,
+                    "dry_run": True,
+                    "destination": {
+                        "project": "demo-gcp",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                    },
+                    "rows": [{"event_id": f"dry-{i}"}],
+                },
+                filename=f"dry-{i:04d}.json",
+            )
+
+        real_is_reg = spool._is_regular_non_symlink
+        fake_now = [100.0]
+
+        def _slow_meta(entry: Any) -> bool:
+            fake_now[0] += 0.04
+            return real_is_reg(entry)
+
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with mock.patch.object(spool, "_is_regular_non_symlink", side_effect=_slow_meta):
+                with mock.patch.object(
+                    drainer.time, "monotonic", side_effect=lambda: fake_now[0]
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                        rc = bqaa_agy.main([
+                            "--workspace", str(self.workspace),
+                            "drain", "--once", "--dest-dir", str(dest),
+                            "--timeout", "0.1", "--json",
+                        ])
+        self.assertEqual(rc, 1)
+        payload = json.loads(out_buf.getvalue())
+        self.assertEqual(payload["outcome"], "timeout")
+        self.assertEqual(payload["last_error"], "dry_run_scan_timeout")
+        self.assertTrue(payload.get("dry_run"))
+        self.assertLess(payload["pending_remaining"], 10)
+        self.assertEqual(self.server.inserted_rows, [])
+        persisted = spool.read_drain_status(dest)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted["outcome"], "timeout")
+        self.assertEqual(persisted["last_error"], "dry_run_scan_timeout")
+
+        # Direct drainer.main() also exits 1 on timed-out dry-run scan.
+        fake_now[0] = 200.0
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with mock.patch.object(spool, "_is_regular_non_symlink", side_effect=_slow_meta):
+                with mock.patch.object(
+                    drainer.time, "monotonic", side_effect=lambda: fake_now[0]
+                ):
+                    rc_drainer = drainer.main([
+                        "--dest-dir", str(dest), "--once", "--deadline", "0.1",
+                    ])
+        self.assertEqual(rc_drainer, 1)
+
     def test_unreadable_queue_dir_propagates_and_fails_flush(self) -> None:
         import bqaa_agy  # noqa: PLC0415
         import spool  # noqa: PLC0415

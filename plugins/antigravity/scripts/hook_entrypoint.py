@@ -20,6 +20,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import copy
 import importlib
 import json
 import os
@@ -833,6 +834,112 @@ def _update_last_assistant_from_steps(
     state_mod.remember_reply_text(state, last_text, privacy_mode)
 
 
+_CHECKPOINT_KEYS: tuple[str, ...] = (
+    "transcript_offset",
+    "transcript_inode",
+    "transcript_path_hash",
+    "emitted_steps",
+    "emitted_planner_steps",
+    "awaiting_emitted_steps",
+    "emitted_planner_call_indices",
+    "emitted_planner_step_calls",
+    "transcript_emitted_user_hashes",
+)
+
+
+def _merge_staged_state(
+    live_st: dict[str, Any],
+    pre_state: Mapping[str, Any],
+    staged_st: Mapping[str, Any],
+) -> None:
+  """Commits ``staged_st`` into ``live_st`` without clobbering concurrent hooks."""
+  if live_st.get("updated_at") == pre_state.get("updated_at"):
+    live_st.clear()
+    live_st.update(copy.deepcopy(dict(staged_st)))
+    return
+
+  # A concurrent hook modified live_st between Phase 1 and Phase 2; perform a
+  # monotonic 3-way merge preserving concurrent turn/span updates while
+  # advancing our committed transcript checkpoint.
+  same_live_file = (
+      staged_st.get("transcript_inode") == live_st.get("transcript_inode")
+      and staged_st.get("transcript_path_hash")
+      == live_st.get("transcript_path_hash")
+  )
+  staged_rotated = (
+      staged_st.get("transcript_inode") != pre_state.get("transcript_inode")
+      or staged_st.get("transcript_path_hash")
+      != pre_state.get("transcript_path_hash")
+  )
+  if same_live_file:
+    live_st["transcript_offset"] = max(
+        int(live_st.get("transcript_offset") or 0),
+        int(staged_st.get("transcript_offset") or 0),
+    )
+  elif staged_rotated and (
+      live_st.get("transcript_inode") == pre_state.get("transcript_inode")
+      and live_st.get("transcript_path_hash")
+      == pre_state.get("transcript_path_hash")
+  ):
+    live_st["transcript_inode"] = staged_st.get("transcript_inode")
+    live_st["transcript_path_hash"] = staged_st.get("transcript_path_hash")
+    live_st["transcript_offset"] = staged_st.get("transcript_offset")
+
+  for set_key, cap in (
+      ("emitted_steps", None),
+      ("emitted_planner_steps", 64),
+      ("emitted_planner_call_indices", 64),
+  ):
+    merged_set = sorted(
+        {
+            int(x)
+            for x in list(live_st.get(set_key) or [])
+            + list(staged_st.get(set_key) or [])
+            if isinstance(x, int) and not isinstance(x, bool)
+        }
+    )
+    live_st[set_key] = merged_set[-cap:] if cap is not None else merged_set
+
+  for map_key in (
+      "open_tool_spans",
+      "completed_tool_spans",
+      "step_tool_meta",
+      "emitted_planner_step_calls",
+  ):
+    pre_map = pre_state.get(map_key)
+    staged_map = staged_st.get(map_key)
+    live_map = live_st.get(map_key)
+    if isinstance(staged_map, Mapping):
+      base_pre = pre_map if isinstance(pre_map, Mapping) else {}
+      out_map = dict(live_map) if isinstance(live_map, Mapping) else {}
+      for mk, mv in staged_map.items():
+        if mk not in base_pre or base_pre.get(mk) != mv:
+          out_map[mk] = copy.deepcopy(mv)
+      for mk in base_pre:
+        if mk not in staged_map and out_map.get(mk) == base_pre.get(mk):
+          out_map.pop(mk, None)
+      live_st[map_key] = out_map
+
+  handled = {
+      "updated_at",
+      "transcript_offset",
+      "transcript_inode",
+      "transcript_path_hash",
+      "emitted_steps",
+      "emitted_planner_steps",
+      "emitted_planner_call_indices",
+      "open_tool_spans",
+      "completed_tool_spans",
+      "step_tool_meta",
+      "emitted_planner_step_calls",
+  }
+  for k, v in staged_st.items():
+    if k in handled:
+      continue
+    if v != pre_state.get(k) and live_st.get(k) == pre_state.get(k):
+      live_st[k] = copy.deepcopy(v)
+
+
 def _dispatch_to_spool_and_drainer(
     cfg: Any,
     rows: list[dict[str, Any]],
@@ -958,12 +1065,17 @@ def handle_hook(
             min(_POST_TOOL_WAIT_POLL_S, max(0.0, wait_deadline - time.monotonic()))
         )
 
+  deferred_state_commit = False
+  pre_state_snapshot: dict[str, Any] = {}
+  staged_state: dict[str, Any] = {}
   with state_mod.locked_conversation_state(
       cfg.state_dir,
       conversation_id,
       lock_timeout_s=lock_timeout_s,
       privacy_mode=cfg.privacy_mode,
+      write_back=False,
   ) as st:
+    pre_state_snapshot = copy.deepcopy(st)
     emitted_steps: set[int] = {
         int(x) for x in st.get("emitted_steps", []) if isinstance(x, int)
     }
@@ -2629,6 +2741,46 @@ def handle_hook(
     st["emitted_planner_call_indices"] = sorted(emitted_planner_call_indices)[-64:]
     st["emitted_planner_step_calls"] = emitted_planner_step_calls
 
+    checkpoint_changed = any(
+        st.get(k) != pre_state_snapshot.get(k) for k in _CHECKPOINT_KEYS
+    )
+    needs_enqueue = bool(rows) and (
+        bool(cfg.dry_run) or bool(cfg.gcp_project and cfg.dataset)
+    )
+    if needs_enqueue and (checkpoint_changed or event_name == "Stop"):
+      # Defer committing the advanced transcript checkpoint (and Stop turn
+      # reset / replay-<digest>.json removal) until spool enqueue succeeds
+      # outside the lock, so a pre-rename spool failure never drops rows.
+      deferred_state_commit = True
+      staged_state = copy.deepcopy(st)
+      state_file = (
+          Path(cfg.state_dir)
+          / f"conv-{state_mod._conv_digest(conversation_id or 'default')}.json"
+      )
+      if state_file.is_file() and event_name != "Stop":
+        partial_st = copy.deepcopy(st)
+        for k in _CHECKPOINT_KEYS:
+          if k in pre_state_snapshot:
+            partial_st[k] = copy.deepcopy(pre_state_snapshot[k])
+          else:
+            partial_st.pop(k, None)
+        state_mod.commit_locked_state(
+            cfg.state_dir,
+            conversation_id,
+            partial_st,
+            privacy_mode=cfg.privacy_mode,
+            unlink_replay=False,
+        )
+        pre_state_snapshot["updated_at"] = partial_st.get("updated_at")
+    else:
+      state_mod.commit_locked_state(
+          cfg.state_dir,
+          conversation_id,
+          st,
+          privacy_mode=cfg.privacy_mode,
+          unlink_replay=True,
+      )
+
   # Keep the conversation state lock short: write/fsync spool batches and spawn
   # the drainer strictly outside locked_conversation_state so parallel hooks in
   # the same conversation never time out waiting on disk sync.
@@ -2643,6 +2795,22 @@ def handle_hook(
       )
       is not False
   )
+
+  if enqueued and deferred_state_commit:
+    try:
+      with state_mod.locked_conversation_state(
+          cfg.state_dir,
+          conversation_id,
+          lock_timeout_s=lock_timeout_s,
+          privacy_mode=cfg.privacy_mode,
+          write_back=True,
+      ) as live_st:
+        _merge_staged_state(live_st, pre_state_snapshot, staged_state)
+    except Exception as exc:
+      state_mod.append_error_log(
+          cfg.state_dir,
+          f"State checkpoint commit error ({type(exc).__name__}): {exc}",
+      )
 
   if (
       enqueued

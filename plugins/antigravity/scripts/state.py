@@ -938,6 +938,28 @@ def _acquire_flock_bounded(lock_fd: int, timeout_s: float = 0.1) -> bool:
       time.sleep(0.005)
 
 
+def commit_locked_state(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    state: dict[str, Any],
+    *,
+    privacy_mode: str | None = None,
+    unlink_replay: bool = True,
+) -> None:
+  """Persists ``state`` atomically while the caller holds the conversation lock."""
+  directory = ensure_private_dir(state_dir)
+  digest = _conv_digest(conversation_id or "default")
+  state_path = directory / f"conv-{digest}.json"
+  replay_path = directory / f"replay-{digest}.json"
+  _drop_text_for_privacy_mode(state, privacy_mode)
+  _write_state_atomic(state_path, state)
+  if unlink_replay and os.path.lexists(replay_path) and not os.path.islink(replay_path):
+    try:
+      os.unlink(replay_path)
+    except OSError:
+      pass
+
+
 @contextlib.contextmanager
 def locked_conversation_state(
     state_dir: str | os.PathLike[str],
@@ -1022,13 +1044,13 @@ def locked_conversation_state(
     _drop_text_for_privacy_mode(state, privacy_mode)
     yield state
     if write_back:
-      _drop_text_for_privacy_mode(state, privacy_mode)
-      _write_state_atomic(state_path, state)
-      if os.path.lexists(replay_path) and not os.path.islink(replay_path):
-        try:
-          os.unlink(replay_path)
-        except OSError:
-          pass
+      commit_locked_state(
+          state_dir,
+          conversation_id,
+          state,
+          privacy_mode=privacy_mode,
+          unlink_replay=True,
+      )
   finally:
     if lock_fd is not None:
       if acquired and fcntl is not None:

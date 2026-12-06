@@ -755,6 +755,11 @@ def _count_files_rows_bytes(files: Sequence[Path]) -> tuple[int, int, int]:
             rows = env.get("rows")
             if isinstance(rows, list):
                 total_rows += len(rows)
+            pending_dl = env.get("pending_dead_letters")
+            if isinstance(pending_dl, list):
+                for dl_entry in pending_dl:
+                    if isinstance(dl_entry, dict) and isinstance(dl_entry.get("rows"), list):
+                        total_rows += len(dl_entry["rows"])
         except Exception:
             pass
     return len(files), total_rows, total_bytes

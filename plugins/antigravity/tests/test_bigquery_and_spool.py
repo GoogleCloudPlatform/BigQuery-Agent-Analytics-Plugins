@@ -1636,6 +1636,131 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(rc2, 0, buf2.getvalue())
         self.assertEqual(_inserted_ids(), ["evt-backfill-1"])
 
+    def test_partial_insert_dead_letter_sync_failure_does_not_resend_accepted_row(
+        self,
+    ) -> None:
+        base_dest = {
+            "project": "test-gcp-proj",
+            "dataset": "agent_analytics",
+            "table": "agent_events",
+        }
+        real_write_atomic = spool._write_bytes_atomic
+
+        def _inserted_ids() -> list[str]:
+            ids: list[str] = []
+            for req in self.server.requests:
+                if req["path"].endswith("/insertAll") and isinstance(req["body"], dict):
+                    for r in req["body"].get("rows", []):
+                        ids.append(str(r.get("insertId") or ""))
+            return ids
+
+        # (a) 2-row batch: row 0 accepted, row 1 rejected permanently; dead-letter
+        # write fails on pre-rename sync during Drain #1. Drain #2 must dead-letter
+        # row 1 without making any insertAll call or resending row 0.
+        dest2 = self.spool_root / "dest-partial-dl-fail-2"
+        dest2.mkdir(parents=True, mode=0o700)
+        dl_dir2 = spool.dead_letter_dir(dest2)
+        spool.write_envelope_atomic(
+            dest2,
+            {
+                "version": 1,
+                "destination": base_dest,
+                "rows": [make_sample_row("evt-acc-2"), make_sample_row("evt-rej-2")],
+            },
+            filename="001-two.json",
+        )
+        self.server.queue_insert(
+            200,
+            {"insertErrors": [{"index": 1, "errors": [{"reason": "invalid", "message": "bad"}]}]},
+        )
+
+        def _fail_dl_write2(target_dir: Path, filename: str, data: bytes) -> Path:
+            if target_dir == dl_dir2:
+                raise OSError(errno.EIO, "dead-letter file fsync failed")
+            return real_write_atomic(target_dir, filename, data)
+
+        with mock.patch.object(spool, "_write_bytes_atomic", side_effect=_fail_dl_write2):
+            res1 = drainer.drain_destination(
+                dest2, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(res1["outcome"], "partial")
+        self.assertEqual(res1["rows_sent"], 1)
+        self.assertEqual(res1["rows_dead_lettered"], 0)
+        self.assertEqual(res1["files_retried"], 1)
+        self.assertEqual(len(spool.list_pending_files(dest2)), 1)
+        self.assertEqual(spool.list_dead_letter_files(dest2), [])
+        self.assertEqual(_inserted_ids(), ["evt-acc-2", "evt-rej-2"])
+
+        # Clear fault: Drain #2 flushes the pending dead-letter with ZERO insertAll calls.
+        req_count_before = len(self.server.requests)
+        res2 = drainer.drain_destination(
+            dest2, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(len(self.server.requests), req_count_before)
+        self.assertEqual(res2["rows_sent"], 0)
+        self.assertEqual(res2["rows_dead_lettered"], 1)
+        self.assertEqual(spool.list_pending_files(dest2), [])
+        dl_files2 = spool.list_dead_letter_files(dest2)
+        self.assertEqual(len(dl_files2), 1)
+        dl_env2 = spool.read_envelope(dl_files2[0])
+        self.assertEqual([r["event_id"] for r in dl_env2["rows"]], ["evt-rej-2"])
+
+        # (b) 3-row batch: row 0 accepted, row 1 permanent error, row 2 retryable;
+        # dead-letter write fails on Drain #1. Drain #2 dead-letters row 1 and
+        # resends ONLY row 2 (never row 0).
+        self.server.requests.clear()
+        dest3 = self.spool_root / "dest-partial-dl-fail-3"
+        dest3.mkdir(parents=True, mode=0o700)
+        dl_dir3 = spool.dead_letter_dir(dest3)
+        spool.write_envelope_atomic(
+            dest3,
+            {
+                "version": 1,
+                "destination": base_dest,
+                "rows": [
+                    make_sample_row("evt-acc-3"),
+                    make_sample_row("evt-rej-3"),
+                    make_sample_row("evt-retry-3"),
+                ],
+            },
+            filename="001-three.json",
+        )
+        self.server.queue_insert(
+            200,
+            {
+                "insertErrors": [
+                    {"index": 1, "errors": [{"reason": "invalid", "message": "bad"}]},
+                    {"index": 2, "errors": [{"reason": "rateLimitExceeded", "message": "slow down"}]},
+                ]
+            },
+        )
+        self.server.queue_insert(200, {})
+
+        def _fail_dl_write3(target_dir: Path, filename: str, data: bytes) -> Path:
+            if target_dir == dl_dir3:
+                raise OSError(errno.EIO, "dead-letter file fsync failed")
+            return real_write_atomic(target_dir, filename, data)
+
+        with mock.patch.object(spool, "_write_bytes_atomic", side_effect=_fail_dl_write3):
+            r3_1 = drainer.drain_destination(
+                dest3, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(r3_1["rows_sent"], 1)
+        self.assertEqual(r3_1["files_retried"], 1)
+
+        r3_2 = drainer.drain_destination(
+            dest3, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(r3_2["rows_sent"], 1)
+        self.assertEqual(r3_2["rows_dead_lettered"], 1)
+        self.assertEqual(spool.list_pending_files(dest3), [])
+        self.assertEqual(len(spool.list_dead_letter_files(dest3)), 1)
+        # First insertAll sent all 3; second sent ONLY evt-retry-3 (evt-acc-3 sent once).
+        self.assertEqual(
+            _inserted_ids(),
+            ["evt-acc-3", "evt-rej-3", "evt-retry-3", "evt-retry-3"],
+        )
+
 
 class RedactDiagnosticTests(unittest.TestCase):
     def test_redact_diagnostic_runs_sanitize_and_fallback_patterns(self) -> None:

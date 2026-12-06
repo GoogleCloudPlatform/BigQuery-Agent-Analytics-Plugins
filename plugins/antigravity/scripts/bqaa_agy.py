@@ -1756,7 +1756,7 @@ def _cmd_drain(args: argparse.Namespace) -> int:
         deadline_s=float(args.timeout),
         idle_exit_s=float(args.idle_exit),
     )
-    if res.get("dry_run"):
+    if res.get("dry_run") and res.get("outcome") not in ("error", "timeout"):
         payload = dict(res)
         payload.setdefault("action", "drain")
         payload.setdefault(

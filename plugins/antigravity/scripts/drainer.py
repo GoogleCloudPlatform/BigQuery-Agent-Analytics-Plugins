@@ -129,7 +129,7 @@ def _scan_pending_for_dry_run(
     pending_files.sort(key=lambda p: p.name)
     return _DryRunScanResult(
         has_dry_run=has_dry_run,
-        timed_out=timed_out and not has_dry_run,
+        timed_out=timed_out,
         pending_files=pending_files,
         pending_count=len(pending_files),
     )
@@ -399,8 +399,19 @@ def _process_envelope_file(
     if not ignore_backoff and next_attempt_at > now_wall:
         return time.monotonic() + (next_attempt_at - now_wall)
 
-    rows = envelope.get("rows")
-    if not isinstance(rows, list) or not rows:
+    raw_rows = envelope.get("rows")
+    rows: list[dict[str, Any]] = list(raw_rows) if isinstance(raw_rows, list) else []
+    pending_dl_entries: list[dict[str, Any]] = []
+    raw_pending_dl = envelope.get("pending_dead_letters")
+    if isinstance(raw_pending_dl, list):
+        for dl_entry in raw_pending_dl:
+            if (
+                isinstance(dl_entry, dict)
+                and isinstance(dl_entry.get("rows"), list)
+                and dl_entry["rows"]
+            ):
+                pending_dl_entries.append(dict(dl_entry))
+    if not rows and not pending_dl_entries:
         try:
             env_path.unlink()
         except OSError:
@@ -410,44 +421,76 @@ def _process_envelope_file(
 
     enqueued_at = float(envelope.get("enqueued_at") or now_wall)
     attempts = int(envelope.get("attempts") or 0)
-    if attempts > 0 and max_retry_age_s > 0 and (now_wall - enqueued_at) > max_retry_age_s:
-        _spool.quarantine_rows(
-            dest_dir,
-            envelope,
-            rows,
-            f"max_retry_age_exceeded ({int(now_wall - enqueued_at)}s > {max_retry_age_s}s)",
-        )
-        try:
-            env_path.unlink()
-        except OSError:
-            pass
-        stats["rows_dead_lettered"] += len(rows)
-        stats["files_dead_lettered"] += 1
-        stats["last_error"] = "max_retry_age_exceeded"
-        return None
-
-    project, dataset, table, auto_create = _extract_destination(envelope, cfg)
-    if not project or not dataset or not table:
-        _spool.quarantine_rows(
-            dest_dir,
-            envelope,
-            rows,
-            "missing_destination (project, dataset, or table is empty)",
-        )
-        try:
-            env_path.unlink()
-        except OSError:
-            pass
-        stats["rows_dead_lettered"] += len(rows)
-        stats["files_dead_lettered"] += 1
-        stats["last_error"] = "missing_destination"
-        return None
-
-    sub_batches = _spool.split_rows_into_batches(
-        rows, batch_size=batch_size, max_batch_bytes=max_batch_bytes
-    )
     remaining_for_retry: list[dict[str, Any]] = []
+    remaining_dead_letters: list[dict[str, Any]] = []
     batch_error: str | None = None
+
+    # Flush any previously rejected rows whose dead-letter write failed before
+    # touching BigQuery, so already-accepted rows are never resent.
+    for dl_idx, dl_entry in enumerate(pending_dl_entries):
+        dl_rows = dl_entry["rows"]
+        dl_reason = str(dl_entry.get("reason") or "rejected")
+        raw_errs = dl_entry.get("row_errors")
+        dl_row_errors: dict[int, str] | None = None
+        if isinstance(raw_errs, Mapping):
+            dl_row_errors = {}
+            for k, v in raw_errs.items():
+                try:
+                    dl_row_errors[int(k)] = str(v)
+                except (TypeError, ValueError):
+                    continue
+        try:
+            _spool.quarantine_rows(
+                dest_dir,
+                envelope,
+                dl_rows,
+                dl_reason,
+                row_errors=dl_row_errors,
+            )
+        except OSError as exc:
+            remaining_dead_letters.extend(pending_dl_entries[dl_idx:])
+            remaining_for_retry.extend(rows)
+            batch_error = f"dead_letter_write_error: {exc}"
+            rows = []
+            break
+        stats["rows_dead_lettered"] += len(dl_rows)
+        stats["files_dead_lettered"] += 1
+
+    if rows and attempts > 0 and max_retry_age_s > 0 and (now_wall - enqueued_at) > max_retry_age_s:
+        age_reason = f"max_retry_age_exceeded ({int(now_wall - enqueued_at)}s > {max_retry_age_s}s)"
+        try:
+            _spool.quarantine_rows(dest_dir, envelope, rows, age_reason)
+        except OSError as exc:
+            remaining_dead_letters.append({"reason": age_reason, "row_errors": {}, "rows": rows})
+            batch_error = f"dead_letter_write_error: {exc}"
+        else:
+            stats["rows_dead_lettered"] += len(rows)
+            stats["files_dead_lettered"] += 1
+            stats["last_error"] = "max_retry_age_exceeded"
+        rows = []
+
+    if rows:
+        project, dataset, table, auto_create = _extract_destination(envelope, cfg)
+        if not project or not dataset or not table:
+            dest_reason = "missing_destination (project, dataset, or table is empty)"
+            try:
+                _spool.quarantine_rows(dest_dir, envelope, rows, dest_reason)
+            except OSError as exc:
+                remaining_dead_letters.append({"reason": dest_reason, "row_errors": {}, "rows": rows})
+                batch_error = f"dead_letter_write_error: {exc}"
+            else:
+                stats["rows_dead_lettered"] += len(rows)
+                stats["files_dead_lettered"] += 1
+                stats["last_error"] = "missing_destination"
+            rows = []
+
+    sub_batches = (
+        _spool.split_rows_into_batches(
+            rows, batch_size=batch_size, max_batch_bytes=max_batch_bytes
+        )
+        if rows
+        else []
+    )
 
     for batch_idx, sub_rows in enumerate(sub_batches):
         outcome = client.insert_rows(
@@ -474,13 +517,24 @@ def _process_envelope_file(
                 else:
                     stats["rows_sent"] += 1
             if rejected_list:
-                _spool.quarantine_rows(
-                    dest_dir,
-                    envelope,
-                    rejected_list,
-                    "partial_insert_errors",
-                    row_errors=rejected_errs,
-                )
+                try:
+                    _spool.quarantine_rows(
+                        dest_dir,
+                        envelope,
+                        rejected_list,
+                        "partial_insert_errors",
+                        row_errors=rejected_errs,
+                    )
+                except OSError as exc:
+                    remaining_dead_letters.append({
+                        "reason": "partial_insert_errors",
+                        "row_errors": {str(k): v for k, v in rejected_errs.items()},
+                        "rows": rejected_list,
+                    })
+                    for later_batch in sub_batches[batch_idx + 1 :]:
+                        remaining_for_retry.extend(later_batch)
+                    batch_error = f"dead_letter_write_error: {exc}"
+                    break
                 stats["rows_dead_lettered"] += len(rejected_list)
                 stats["files_dead_lettered"] += 1
                 batch_error = next(iter(rejected_errs.values()), "partial_insert_errors")
@@ -489,15 +543,22 @@ def _process_envelope_file(
             continue
 
         if outcome.kind == "rejected":
-            _spool.quarantine_rows(
-                dest_dir,
-                envelope,
-                sub_rows,
-                outcome.message or "rejected",
-            )
+            rej_reason = outcome.message or "rejected"
+            try:
+                _spool.quarantine_rows(dest_dir, envelope, sub_rows, rej_reason)
+            except OSError as exc:
+                remaining_dead_letters.append({
+                    "reason": rej_reason,
+                    "row_errors": {},
+                    "rows": list(sub_rows),
+                })
+                for later_batch in sub_batches[batch_idx + 1 :]:
+                    remaining_for_retry.extend(later_batch)
+                batch_error = f"dead_letter_write_error: {exc}"
+                break
             stats["rows_dead_lettered"] += len(sub_rows)
             stats["files_dead_lettered"] += 1
-            batch_error = outcome.message or "rejected"
+            batch_error = rej_reason
             continue
 
         # Retryable failure (network, timeout, 408, 429, 5xx, 403 rateLimit,
@@ -512,7 +573,7 @@ def _process_envelope_file(
     if batch_error:
         stats["last_error"] = _bq_rest.redact_diagnostic(batch_error, 1000)
 
-    if remaining_for_retry:
+    if remaining_for_retry or remaining_dead_letters:
         new_attempts = attempts + 1
         backoff_s = compute_backoff_s(new_attempts)
         retry_at_wall = time.time() + backoff_s
@@ -522,7 +583,14 @@ def _process_envelope_file(
         updated["next_attempt_at"] = retry_at_wall
         updated["last_error"] = _bq_rest.redact_diagnostic(batch_error or "retry", 1000)
         updated["rows"] = remaining_for_retry
-        _spool.write_envelope_atomic(dest_dir, updated, filename=env_path.name)
+        if remaining_dead_letters:
+            updated["pending_dead_letters"] = remaining_dead_letters
+        else:
+            updated.pop("pending_dead_letters", None)
+        try:
+            _spool.write_envelope_atomic(dest_dir, updated, filename=env_path.name)
+        except OSError as exc:
+            return _defer_unreadable(exc)
         stats["files_retried"] += 1
         return retry_at_mono
 
@@ -637,18 +705,21 @@ def drain_destination(
                     time.sleep(min(max(0.05, wait_for), remaining_budget))
                     continue
 
+                if scan.timed_out:
+                    if scan.has_dry_run:
+                        stats["dry_run"] = True
+                        stats["pending_files"] = scan.pending_count
+                    stats["outcome"] = "timeout"
+                    stats["last_error"] = "dry_run_scan_timeout"
+                    stats["pending_remaining"] = scan.pending_count
+                    _persist_drain_status(dest_dir, stats)
+                    return stats
                 if scan.has_dry_run:
                     stats["dry_run"] = True
                     stats["outcome"] = "dry_run"
                     stats["last_error"] = "dry_run_envelope_detected"
                     stats["pending_remaining"] = scan.pending_count
                     stats["pending_files"] = scan.pending_count
-                    _persist_drain_status(dest_dir, stats)
-                    return stats
-                if scan.timed_out:
-                    stats["outcome"] = "timeout"
-                    stats["last_error"] = "dry_run_scan_timeout"
-                    stats["pending_remaining"] = scan.pending_count
                     _persist_drain_status(dest_dir, stats)
                     return stats
                 initial_pending = scan.pending_files

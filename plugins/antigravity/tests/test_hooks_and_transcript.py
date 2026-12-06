@@ -11423,16 +11423,55 @@ class TestParityAndTranscript(unittest.TestCase):
     inv_starts = [r for r in all_eio_rows if r["event_type"] == "INVOCATION_STARTING"]
     self.assertLessEqual(len(inv_starts), 1)
 
-    # (c) Pre-rename file fsync EIO still fails cleanly without publishing
-    # partial temp files and logs the spool enqueue error.
+    # (c) Pre-rename file fsync EIO during SessionStart leaves checkpoint
+    # uncommitted (nothing queued, no conv-*.json created), so clearing the
+    # fault and retrying SessionStart recovers ALL prompt, model, tool, and
+    # STATE_DELTA rows rather than emitting STATE_DELTA alone.
     env_pre = self._hook_env("pre_rename_file_eio")
+    conv_pre = "conv-pre-eio"
     tf_pre = self.root / "pre_rename_file_eio.jsonl"
-    tf_pre.write_text("", encoding="utf-8")
+    tf_pre.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-01T08:00:00Z",
+                "content": "Summarize failures",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-01T08:00:01Z",
+                "model": "gemini-2.5-pro",
+                "content": "Checking logs now",
+            }),
+            json.dumps({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "created_at": "2026-12-01T08:00:02Z",
+                "content": "Command exited with code 0",
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
     cfg_pre = config.resolve_config(
         workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_pre
     )
     dest_pre = spool.destination_dir(cfg_pre)
     dest_pre.mkdir(parents=True, mode=0o700)
+    payload_pre = {
+        "conversationId": conv_pre,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_pre),
+        "hookEventName": "SessionStart",
+        "cwd": str(self.ws),
+    }
 
     def _file_eio_fsync(fd: int) -> None:
       if stat.S_ISREG(os.fstat(fd).st_mode):
@@ -11441,22 +11480,117 @@ class TestParityAndTranscript(unittest.TestCase):
 
     with mock.patch.object(spool.os, "fsync", side_effect=_file_eio_fsync):
       resp_pre, rows_pre = hook_entrypoint.handle_hook(
-          "PreToolUse",
-          {
-              "conversationId": "conv-pre-eio",
-              "workspacePaths": [str(self.ws)],
-              "transcriptPath": str(tf_pre),
-              "hookEventName": "PreToolUse",
-              "toolCall": {"id": "tc-pre", "name": "read_file", "args": {}},
-          },
-          env=env_pre,
+          "SessionStart", payload_pre, env=env_pre
       )
-    self.assertEqual(resp_pre, {"decision": "allow"})
+    self.assertEqual(resp_pre, {})
     self.assertEqual(rows_pre, [])
     self.assertEqual(spool.list_pending_files(dest_pre), [])
+    self.assertEqual(list(Path(env_pre["BQAA_STATE_DIR"]).glob("conv-*.json")), [])
     err_log = Path(env_pre["BQAA_STATE_DIR"]) / "errors.log"
     self.assertTrue(err_log.is_file())
     self.assertIn("Spool enqueue error", err_log.read_text(encoding="utf-8"))
+
+    # Fault cleared: retrying SessionStart recovers prompt + model + tool + STATE_DELTA.
+    resp_rec, rows_rec = hook_entrypoint.handle_hook(
+        "SessionStart", payload_pre, env=env_pre
+    )
+    self.assertEqual(resp_rec, {})
+    rec_types = [r["event_type"] for r in rows_rec]
+    self.assertIn("USER_MESSAGE_RECEIVED", rec_types)
+    self.assertIn("LLM_RESPONSE", rec_types)
+    self.assertIn("TOOL_COMPLETED", rec_types)
+    self.assertIn("STATE_DELTA", rec_types)
+    queued_rec = _collect_pending_rows(dest_pre)
+    self.assertEqual(len(queued_rec), len(rows_rec))
+    self.assertEqual(len(list(Path(env_pre["BQAA_STATE_DIR"]).glob("conv-*.json"))), 1)
+
+    # Checkpoint is now committed: third run emits only STATE_DELTA.
+    _, rows_after = hook_entrypoint.handle_hook(
+        "SessionStart", payload_pre, env=env_pre
+    )
+    self.assertEqual([r["event_type"] for r in rows_after], ["STATE_DELTA"])
+
+    # (d) Resumed session with replay-<digest>.json preserves the replay file
+    # on pre-rename file fsync EIO, then recovers all new steps and unlinks
+    # replay-<digest>.json once retry succeeds.
+    env_rp = self._hook_env("pre_rename_replay_ckpt")
+    conv_rp = "conv-pre-replay-ckpt"
+    tf_rp = self.root / "pre_rename_replay_ckpt.jsonl"
+    prior_line = json.dumps({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-12-01T07:59:00Z",
+        "content": "Earlier turn",
+    }) + "\n"
+    tf_rp.write_text(prior_line, encoding="utf-8")
+    prior_offset = len(prior_line.encode("utf-8"))
+    prior_inode = int(os.stat(tf_rp).st_ino)
+    with open(tf_rp, "a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "source": "USER_EXPLICIT",
+              "type": "USER_INPUT",
+              "status": "DONE",
+              "created_at": "2026-12-01T08:00:00Z",
+              "content": "Resumed prompt",
+          }) + "\n" + json.dumps({
+              "step_index": 2,
+              "source": "MODEL",
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "created_at": "2026-12-01T08:00:01Z",
+              "model": "gemini-2.5-pro",
+              "content": "Resumed reply",
+          }) + "\n"
+      )
+    st_dir_rp = Path(env_rp["BQAA_STATE_DIR"])
+    st_dir_rp.mkdir(parents=True, mode=0o700)
+    digest_rp = state._conv_digest(conv_rp)
+    replay_path = st_dir_rp / f"replay-{digest_rp}.json"
+    replay_path.write_text(
+        json.dumps({
+            "version": 1,
+            "transcript_offset": prior_offset,
+            "transcript_inode": prior_inode,
+            "transcript_path_hash": state.path_hash(str(tf_rp)),
+            "invocation_num": 1,
+            "max_invocation_num": 1,
+            "emitted_steps": [0],
+        }),
+        encoding="utf-8",
+    )
+    cfg_rp = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_rp
+    )
+    dest_rp = spool.destination_dir(cfg_rp)
+    dest_rp.mkdir(parents=True, mode=0o700)
+    payload_rp = {
+        "conversationId": conv_rp,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_rp),
+        "hookEventName": "SessionStart",
+        "cwd": str(self.ws),
+    }
+
+    with mock.patch.object(spool.os, "fsync", side_effect=_file_eio_fsync):
+      _, rows_rp_fail = hook_entrypoint.handle_hook(
+          "SessionStart", payload_rp, env=env_rp
+      )
+    self.assertEqual(rows_rp_fail, [])
+    self.assertTrue(replay_path.exists())
+    self.assertFalse((st_dir_rp / f"conv-{digest_rp}.json").exists())
+
+    _, rows_rp_ok = hook_entrypoint.handle_hook(
+        "SessionStart", payload_rp, env=env_rp
+    )
+    rp_types = [r["event_type"] for r in rows_rp_ok]
+    self.assertIn("USER_MESSAGE_RECEIVED", rp_types)
+    self.assertIn("LLM_RESPONSE", rp_types)
+    self.assertFalse(replay_path.exists())
+    self.assertTrue((st_dir_rp / f"conv-{digest_rp}.json").exists())
 
 
 if __name__ == "__main__":
