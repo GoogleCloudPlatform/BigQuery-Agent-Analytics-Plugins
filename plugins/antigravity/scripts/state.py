@@ -708,6 +708,9 @@ def _read_replay_file(
   turn_user_hash = parsed.get("turn_user_hash")
   if _is_hex_hash(turn_user_hash):
     merged["turn_user_hash"] = turn_user_hash
+  raw_turn_exec = parsed.get("turn_execution_id")
+  if isinstance(raw_turn_exec, str) and raw_turn_exec:
+    merged["turn_execution_id"] = raw_turn_exec[:128]
   reply_bytes = parsed.get("last_assistant_text_bytes")
   if (
       isinstance(reply_bytes, int)
@@ -1442,6 +1445,12 @@ def _build_replay_checkpoint(
       if _is_hex_hash(raw_state.get("turn_user_hash"))
       else ""
   )
+  raw_turn_exec = raw_state.get("turn_execution_id")
+  turn_execution_id = (
+      raw_turn_exec[:128]
+      if isinstance(raw_turn_exec, str) and raw_turn_exec
+      else ""
+  )
   reply_bytes_raw = raw_state.get("last_assistant_text_bytes")
   reply_bytes = (
       reply_bytes_raw
@@ -1635,6 +1644,7 @@ def _build_replay_checkpoint(
       "turn_preseed_user_step_index": turn_preseed_user_step_index,
       "backlog_post_inv_seen": backlog_post,
       "turn_user_hash": turn_user_hash,
+      "turn_execution_id": turn_execution_id,
       "last_assistant_text_bytes": reply_bytes,
       "last_assistant_text_truncated": reply_truncated,
       "last_model": last_model,

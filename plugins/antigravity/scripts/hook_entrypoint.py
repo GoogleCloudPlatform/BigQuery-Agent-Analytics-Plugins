@@ -1656,6 +1656,7 @@ def handle_hook(
             st["turn_preseed_user_step_index"] = None
             st["backlog_post_inv_seen"] = False
             st["turn_user_hash"] = preserve_turn_user_hash
+            st["turn_execution_id"] = ""
             st["fallback_seq"] = 0
             st["current_call_index"] = None
             pending_llm_call_indices.clear()
@@ -2174,6 +2175,7 @@ def handle_hook(
             )
             st["backlog_post_inv_seen"] = False
             st["turn_user_hash"] = final_u_hash
+            st["turn_execution_id"] = ""
             st["fallback_seq"] = 0
             st["current_call_index"] = None
             st["pre_inv_step_baseline"] = max(

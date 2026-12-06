@@ -15904,6 +15904,157 @@ class TestParityAndTranscript(unittest.TestCase):
         [f"{conv_f}:inv-2"],
     )
 
+  def test_session_start_new_invocation_clears_turn_execution_id_for_late_prior_retry(
+      self,
+  ) -> None:
+    # Turn 1 ends WITHOUT Stop (holding turn_execution_id="exec-t1"), then
+    # SessionStart pre-seeds Turn 2 (inv-2) or emits a backlog turn -> MUST
+    # clear turn_execution_id so a late Turn 1 PostInvocation redelivery with
+    # executionId="exec-t1" still routes via matched_prior_turn_fb to inv-1.
+    for mode in ("preseed", "backlog"):
+      with self.subTest(session_start_mode=mode):
+        env = self._hook_env(f"ss_clear_turn_exec_{mode}")
+        tfile = self.root / f"ss_clear_turn_exec_{mode}.jsonl"
+        tfile.write_text("", encoding="utf-8")
+        conv_id = f"conv-ss-clear-exec-{mode}"
+
+        def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": conv_id,
+                  "workspacePaths": [str(self.ws)],
+                  "transcriptPath": str(tfile),
+                  **kw,
+              },
+              env=env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+          )
+          return out
+
+        fire(
+            "PreInvocation",
+            invocationNum=0,
+            executionId="exec-t1",
+            lastUserInput="Turn 1",
+        )
+        t1_post = fire(
+            "PostInvocation",
+            invocationNum=0,
+            executionId="exec-t1",
+            modelOutput="Turn 1 answer",
+        )
+        t1_fb = [r for r in t1_post if r["event_type"] == "LLM_RESPONSE"][0]
+
+        # Simulate missed Stop + SessionStart allocating inv-2.
+        if mode == "preseed":
+          tfile.write_text(
+              "\n".join([
+                  json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Turn 1"}),
+                  json.dumps({
+                      "step_index": 1,
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      "content": "Turn 1 answer",
+                  }),
+                  json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "Turn 2"}),
+              ])
+              + "\n",
+              encoding="utf-8",
+          )
+          fire("SessionStart", lastUserInput="Turn 2")
+        else:
+          tfile.write_text(
+              "\n".join([
+                  json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Turn 1"}),
+                  json.dumps({
+                      "step_index": 1,
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      "content": "Turn 1 answer",
+                  }),
+                  json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "Old B"}),
+                  json.dumps({
+                      "step_index": 3,
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      "content": "Old B answer",
+                  }),
+              ])
+              + "\n",
+              encoding="utf-8",
+          )
+          fire("SessionStart", lastUserInput="Turn 3")
+
+        st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        self.assertEqual(st_mid["invocation_id"], f"{conv_id}:inv-2")
+        self.assertEqual(st_mid["turn_execution_id"], "")
+
+        # Late Turn 1 PostInvocation redelivery MUST match matched_prior_turn_fb
+        # and route back to inv-1 with Turn 1's exact event_id.
+        late = fire(
+            "PostInvocation",
+            invocationNum=0,
+            executionId="exec-t1",
+            modelOutput="Turn 1 answer",
+        )
+        late_llms = [r for r in late if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(len(late_llms), 1)
+        self.assertEqual(late_llms[0]["invocation_id"], f"{conv_id}:inv-1")
+        self.assertEqual(late_llms[0]["event_id"], t1_fb["event_id"])
+
+  def test_replay_checkpoint_preserves_turn_execution_id_for_reused_execution_id(
+      self,
+  ) -> None:
+    env = self._hook_env("replay_preserves_turn_exec_id")
+    conv_id = "conv-replay-turn-exec-id"
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {"conversationId": conv_id, "workspacePaths": [str(self.ws)], **kw},
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire("PreInvocation", invocationNum=0, executionId="exec-shared", lastUserInput="T1")
+    t1_fb = [
+        r
+        for r in fire(
+            "PostInvocation",
+            invocationNum=0,
+            executionId="exec-shared",
+            modelOutput="Same",
+        )
+        if r["event_type"] == "LLM_RESPONSE"
+    ][0]
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Turn 2 starts with reused executionId="exec-shared", then ages past TTL
+    # into a replay checkpoint before Turn 2's PostInvocation arrives.
+    fire("PreInvocation", invocationNum=0, executionId="exec-shared", lastUserInput="T2")
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    prefix = state._state_prefix(conv_id)
+    old_mtime = time.time() - (8 * 86_400)
+    os.utime(st_dir / f"{prefix}.json", (old_mtime, old_mtime))
+    os.utime(st_dir / f"{prefix}.lock", (old_mtime, old_mtime))
+    state.cleanup_stale_states(st_dir)
+    self.assertFalse((st_dir / f"{prefix}.json").exists())
+
+    t2_rows = fire(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-shared",
+        modelOutput="Same",
+    )
+    t2_llms = [r for r in t2_rows if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(t2_llms), 1)
+    self.assertEqual(t2_llms[0]["invocation_id"], f"{conv_id}:inv-2")
+    self.assertNotEqual(t2_llms[0]["event_id"], t1_fb["event_id"])
+
 
 if __name__ == "__main__":
   unittest.main()
