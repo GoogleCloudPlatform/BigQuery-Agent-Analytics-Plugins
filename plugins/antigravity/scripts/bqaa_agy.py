@@ -911,39 +911,8 @@ def _command_parts(cmd: Any) -> list[str]:
     return parts
 
 
-def _has_unclosed_quote(val: str) -> bool:
-    """True when ``val`` contains an unclosed POSIX single/double quote."""
-    in_single = False
-    in_double = False
-    i = 0
-    n = len(val)
-    while i < n:
-        ch = val[i]
-        if in_single:
-            if ch == "'":
-                in_single = False
-        elif in_double:
-            if ch == "\\" and i + 1 < n and val[i + 1] in ('"', "\\"):
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-        else:
-            if ch == "\\" and i + 1 < n and val[i + 1] in ('"', "'", "\\"):
-                i += 2
-                continue
-            if ch == "'":
-                in_single = True
-            elif ch == '"':
-                in_double = True
-        i += 1
-    return in_single or in_double
-
-
-def _ends_with_unescaped_backslash(val: str) -> bool:
-    """True when ``val`` ends with an unescaped backslash outside quotes."""
-    if not val or not val.endswith("\\"):
-        return False
+def _scan_posix_quote_state(val: str) -> tuple[bool, bool]:
+    """Scans POSIX quote state, returning ``(unclosed_quote, trailing_backslash)``."""
     in_single = False
     in_double = False
     i = 0
@@ -962,7 +931,7 @@ def _ends_with_unescaped_backslash(val: str) -> bool:
         else:
             if ch == "\\":
                 if i + 1 == n:
-                    return True
+                    return False, True
                 i += 2
                 continue
             if ch == "'":
@@ -970,13 +939,25 @@ def _ends_with_unescaped_backslash(val: str) -> bool:
             elif ch == '"':
                 in_double = True
         i += 1
-    return False
+    return in_single or in_double, False
 
 
-_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
-_LONG_FLAG_NAME_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]*$")
-_LONG_FLAG_TOKEN_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]*(?:=.*)?$")
-_SINGLE_DASH_OPTION_RE = re.compile(r"^-[A-Za-z][A-Za-z0-9_-]*(?:=.*)?$")
+def _has_unclosed_quote(val: str) -> bool:
+    """True when ``val`` contains an unclosed POSIX single/double quote."""
+    return _scan_posix_quote_state(val)[0]
+
+
+def _ends_with_unescaped_backslash(val: str) -> bool:
+    """True when ``val`` ends with an unescaped backslash outside quotes."""
+    if not val or not val.endswith("\\"):
+        return False
+    return _scan_posix_quote_state(val)[1]
+
+
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}\Z")
+_LONG_FLAG_NAME_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+_LONG_FLAG_TOKEN_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]*(?:=.*)?\Z")
+_SINGLE_DASH_OPTION_RE = re.compile(r"^-[A-Za-z][A-Za-z0-9_-]*(?:=.*)?\Z")
 _SENSITIVE_SHORT_FLAGS = frozenset({"-H"})
 _SENSITIVE_EXTRA_FLAG_NAMES = frozenset({"header", "headers"})
 _SAFE_COMMAND_SUBCOMMANDS = frozenset({

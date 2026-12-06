@@ -1346,6 +1346,36 @@ class CliAndE2ETests(unittest.TestCase):
                 ("raw_secret", "eq_secret"),
             ),
             (
+                "list_form_long_flag_trailing_newline_redacted",
+                ["my-helper", "--foo\n"],
+                ["my-helper", "[REDACTED]"],
+                ("\n", "--foo"),
+            ),
+            (
+                "list_form_long_flag_trailing_newline_before_eq_redacted",
+                ["my-helper", "--foo\n=secret"],
+                ["my-helper", "[REDACTED]"],
+                ("\n", "--foo", "secret"),
+            ),
+            (
+                "list_form_sensitive_short_flag_before_trailing_newline_long_flag",
+                ["my-helper", "-H", "--api-key\n"],
+                ["my-helper", "-H", "[REDACTED]"],
+                ("\n", "--api-key"),
+            ),
+            (
+                "list_form_sensitive_short_flag_before_trailing_newline_safe_flag_eq",
+                ["my-helper", "-H", "--project=secret_hdr\n"],
+                ["my-helper", "-H", "[REDACTED]"],
+                ("\n", "secret_hdr", "--project"),
+            ),
+            (
+                "list_form_short_switch_before_trailing_newline_single_dash_token",
+                ["my-helper", "-v", "-token\n", "secret"],
+                ["my-helper", "-v", "[REDACTED]", "[REDACTED]"],
+                ("\n", "secret"),
+            ),
+            (
                 "list_form_short_switch_before_token_and_safe_subcommand_value",
                 ["token-helper", "-v", "-token", "auth"],
                 ["token-helper", "-v", "-t[REDACTED]", "[REDACTED]"],
