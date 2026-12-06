@@ -13697,6 +13697,37 @@ test('interop: mergeStagedRef enforces atomic content-bound observation tuples a
     })
     const emptyCur = { name: 'child.jsonl', size: -1, fnv1a: '' }
     expect(mergeStagedRef(emptyCur, observedSecond)).toEqual(observedSecond)
+
+    const incompleteObserved = {
+      name: 'child.jsonl',
+      size: 100,
+      fnv1a: '',
+      observedRetiredSeq: 1,
+      observedRetiredAt: 1_700_000_000_001,
+      observedRetiredFates: 'L',
+      observedMarkBy: 'dist1',
+    }
+    const incomingDigestWithReplaces = {
+      name: 'child.jsonl',
+      size: 100,
+      fnv1a: 'bbbb2222',
+      replaces: 'old.jsonl',
+      rowKeys: ['k1'],
+      unreadableLines: ['bad'],
+    }
+    expect(mergeStagedRef(incompleteObserved, incomingDigestWithReplaces)).toEqual(incompleteObserved)
+    expect(
+      mergeStagedRef(
+        { name: 'child.jsonl', size: 100, fnv1a: 'bbbb2222' },
+        { name: 'child.jsonl', size: 100, fnv1a: '', replaces: 'old.jsonl' },
+      ),
+    ).toEqual({ name: 'child.jsonl', size: 100, fnv1a: 'bbbb2222' })
+    expect(
+      mergeStagedRef(
+        { name: 'child.jsonl', size: 100, fnv1a: 'bbbb2222' },
+        { name: 'child.jsonl', size: 100, fnv1a: 'cccc3333', replaces: 'old.jsonl' },
+      ),
+    ).toEqual({ name: 'child.jsonl', size: 100, fnv1a: 'bbbb2222' })
   }
 
   // 2. End-to-end `Writer` verification: duplicate `deliverableRefs` with mismatched digest or a
@@ -14135,4 +14166,131 @@ test('interop: rolling-restart shortcut holds when a corroborating v1 record coe
     expect(h.files.get(childPath)).toBe(cT)
     expect(h.count('LANDED_ONCE')).toBe(0)
   }
+})
+
+test('interop: rolling-restart shortcut fails closed on 0-byte torn v1 and v2 companion files across both slots', async () => {
+  for (const companionPrefix of ['outcome', 'outcome-b', 'outcome2', 'outcome2-b'] as const) {
+    const h = makeInteropHarness()
+    const tag = `rr-zerotorn-${companionPrefix}`
+    const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+    const c = `retry-20200101T000000002Z-${tag}-child.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const childPath = `${PART_DIR}/${c}`
+    const pT = packFiles([dlLine('spill', null, `ZT_P_${tag}`, `${p}#0`)])[0]!
+    const cT = packFiles([dlLine('retry', null, `ZT_UNSENT_${tag}`, `${p}#1`)], p)[0]!
+    h.files.set(parentPath, pT)
+    h.files.set(childPath, cT)
+    const put = (name: string, value: unknown) =>
+      h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+    const leg = {
+      size: utf8Length(pT),
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 1,
+      files: [],
+      written: [],
+    }
+    const exact = { ...leg, sourceFnv1a: fnv1a(pT) }
+    h.store.set(`replayed:${TABLE}/${p}`, leg)
+    put(`outcome-done-013-${p}`, { ...leg, seq: 2, retired: true, retiredAt: h.io.now() })
+    h.store.set(`replayed:v2:${TABLE}/${p}`, { ...exact, seq: 1 })
+    if (companionPrefix.startsWith('outcome2')) {
+      h.files.set(`${PART_DIR}/${companionPrefix}-${p}`, '')
+    } else {
+      put(`outcome2-${p}`, { ...exact, seq: 1 })
+      h.files.set(`${PART_DIR}/${companionPrefix}-${p}`, '')
+    }
+
+    const r1 = await h.newCurrent(`cur-${tag}-auto1`).backfill(['spill'], 'auto')
+    const r2 = await h.newCurrent(`cur-${tag}-auto2`).backfill(['spill', 'retry'], 'auto')
+    expect(r1.skippedFiles).toBe(1)
+    expect(r2.skippedFiles).toBe(2)
+    expect(h.files.get(parentPath)).toBe(pT)
+    expect(h.files.get(childPath)).toBe(cT)
+    expect(h.count(`ZT_UNSENT_${tag}`)).toBe(0)
+  }
+})
+
+test('interop: rolling-restart shortcut returns single-snapshot verified v2 record without TOCTOU drift', async () => {
+  const h = makeInteropHarness()
+  const tag = 'rr-v2-toctou'
+  const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+  const c = `retry-20200101T000000002Z-${tag}-child.jsonl`
+  const parentPath = `${PART_DIR}/${p}`
+  const pT = packFiles([dlLine('spill', null, `TCT_P_${tag}`, `${p}#0`)])[0]!
+  const cT = packFiles([dlLine('retry', null, `TCT_C_${tag}`, `${p}#1`)], p)[0]!
+  h.files.set(parentPath, pT)
+  h.files.set(`${PART_DIR}/${c}`, cT)
+  const leg = {
+    size: utf8Length(pT),
+    fates: 'L',
+    reasons: [],
+    refusals: [],
+    waits: false,
+    seq: 1,
+    files: [],
+    written: [],
+  }
+  const exact = { ...leg, sourceFnv1a: fnv1a(pT) }
+  const v1Key = `replayed:${TABLE}/${p}`
+  const v2Key = `replayed:v2:${TABLE}/${p}`
+  h.store.set(v1Key, leg)
+  h.files.set(`${PART_DIR}/outcome-done-013-${p}`, sealFile(`${JSON.stringify({ ...leg, seq: 2, retired: true, retiredAt: h.io.now() })}\n`))
+  h.store.set(v2Key, { ...exact, seq: 4 })
+  h.files.set(`${PART_DIR}/outcome2-${p}`, sealFile(`${JSON.stringify({ ...exact, seq: 3 })}\n`))
+
+  let v2StoreReads = 0
+  h.setStoreGet(async key => {
+    if (key === v2Key) {
+      v2StoreReads += 1
+      if (v2StoreReads === 2) {
+        h.store.set(v2Key, {
+          ...exact,
+          seq: 5,
+          fates: 'LW',
+          waits: true,
+          pendingReconcile: [{ name: c, size: utf8Length(cT), fnv1a: fnv1a(cT) }],
+        })
+      }
+    }
+  })
+
+  const cur = h.newCurrent(`cur-${tag}`)
+  const reader = cur as unknown as {
+    readLiveJournal: (
+      path: string,
+      source: {
+        dir: string
+        name: string
+        kind: 'spill' | 'retry' | 'rejected'
+        size: number
+        recordKey: string
+        recordFiles: readonly string[]
+        v2RecordKey: string
+        v2RecordFiles: readonly string[]
+        live: boolean
+      },
+    ) => Promise<{
+      found?: { journal?: { seq?: number; fates?: string; waits?: boolean; pendingReconcile?: unknown[] }; filed?: boolean; v2?: boolean }
+    }>
+  }
+  const res = await reader.readLiveJournal(parentPath, {
+    dir: PART_DIR,
+    name: p,
+    kind: 'spill',
+    size: utf8Length(pT),
+    recordKey: v1Key,
+    recordFiles: [`${PART_DIR}/outcome-${p}`, `${PART_DIR}/outcome-b-${p}`],
+    v2RecordKey: v2Key,
+    v2RecordFiles: [`${PART_DIR}/outcome2-${p}`, `${PART_DIR}/outcome2-b-${p}`],
+    live: true,
+  })
+  expect(v2StoreReads).toBe(1)
+  expect(res.found?.v2).toBe(true)
+  expect(res.found?.journal?.seq).toBe(4)
+  expect(res.found?.journal?.fates).toBe('L')
+  expect(res.found?.journal?.waits).toBe(false)
+  expect(res.found?.journal?.pendingReconcile).toBeUndefined()
 })

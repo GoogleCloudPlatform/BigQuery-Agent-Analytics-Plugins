@@ -1084,10 +1084,11 @@ export const mergeStagedRef = (cur: StagedFile, incoming: StagedFile): StagedFil
     cur.observedRetiredAt !== undefined ||
     cur.observedMarkBy !== undefined
   const incHasObs = incoming.observedRetiredSeq !== undefined && incoming.observedRetiredFates !== undefined
+  const canFillEmptyDigest = cur.fnv1a === '' && !curHasObs
   const contentCompatible =
-    sizesCompatible && incoming.fnv1a !== '' && (cur.fnv1a === '' || cur.fnv1a === incoming.fnv1a)
-  const needsDigest = cur.fnv1a === '' && incoming.fnv1a !== '' && sizesCompatible
-  const needsReplaces = cur.replaces === undefined && incoming.replaces !== undefined
+    sizesCompatible && incoming.fnv1a !== '' && (canFillEmptyDigest || cur.fnv1a === incoming.fnv1a)
+  const needsDigest = canFillEmptyDigest && contentCompatible
+  const needsReplaces = contentCompatible && cur.replaces === undefined && incoming.replaces !== undefined
   const needsRowKeys =
     contentCompatible && cur.rowKeys === undefined && incoming.rowKeys !== undefined && incoming.rowKeys.length > 0
   const needsUnreadable =
@@ -1099,7 +1100,7 @@ export const mergeStagedRef = (cur: StagedFile, incoming: StagedFile): StagedFil
   if (!needsDigest && !needsReplaces && !needsRowKeys && !needsUnreadable && !adoptObs) {
     return cur
   }
-  const mergedReplaces = cur.replaces ?? incoming.replaces
+  const mergedReplaces = cur.replaces ?? (contentCompatible ? incoming.replaces : undefined)
   const mergedRowKeys =
     cur.rowKeys ?? (contentCompatible && incoming.rowKeys !== undefined && incoming.rowKeys.length > 0 ? incoming.rowKeys : undefined)
   const mergedUnreadable =
@@ -3834,7 +3835,7 @@ export class Writer {
                   const pEntries = await this.io.listDir(dir)
                   const pCompanions = groupCompanions(pEntries)
                   const [pV1Slot, pV1Done] = await Promise.all([
-                    this.readJournalSlotAll(pSource.recordKey, pSource.recordFiles),
+                    this.readJournalSlotAll(pSource.recordKey, pSource.recordFiles, pSource.live),
                     this.doneMarksAll({ ...pSource, fnv1a: undefined, strictFnv1a: undefined }, pCompanions.get(parentName) ?? []),
                   ])
                   const effV1 = effectiveUnretiredEarlierV1(pSize, effectiveDigest, pV1Slot, pV1Done.records)
@@ -6350,7 +6351,7 @@ export class Writer {
               let v1InspectFailed = false
               try {
                 const [v1SlotNow, v1DoneNow] = await Promise.all([
-                  this.readJournalSlotAll(source.recordKey, source.recordFiles),
+                  this.readJournalSlotAll(source.recordKey, source.recordFiles, source.live),
                   this.doneMarksAll({ ...source, fnv1a: undefined, strictFnv1a: undefined }, companions.get(name) ?? []),
                 ])
                 const v1Records = [v1SlotNow.stored, ...v1SlotNow.filed].filter((r): r is Partial<Journal> => r !== undefined)
@@ -8365,8 +8366,8 @@ export class Writer {
     }
     if (foundRec.filed === true && foundRec.journal.retired === true && foundDigest === undefined) {
       const [v2SlotAll, v1SlotAll] = await Promise.all([
-        this.readJournalSlotAll(source.v2RecordKey, source.v2RecordFiles),
-        this.readJournalSlotAll(source.recordKey, source.recordFiles),
+        this.readJournalSlotAll(source.v2RecordKey, source.v2RecordFiles, source.live),
+        this.readJournalSlotAll(source.recordKey, source.recordFiles, source.live),
       ])
       const v2Records = [v2SlotAll.stored, ...v2SlotAll.filed]
       const v1Records = [v1SlotAll.stored, ...v1SlotAll.filed]
@@ -8407,17 +8408,35 @@ export class Writer {
             return supV1 !== undefined && corroboratingV1.every(v1Rec => matchesSupersededV1(v1Rec, supV1))
           })
         if (!v2ProvesLaterAttempt && v2MatchingDigest.length > 0 && corroboratingV1.length > 0) {
-          const v2Slot = await this.readJournalSlot(
-            { ...source, fnv1a: liveDigest, strictFnv1a: true },
-            source.v2RecordKey,
-            source.v2RecordFiles,
-            true,
-            ignoreSuperseded,
-          )
-          const unsupersededV2 =
-            ignoreSuperseded !== undefined
-              ? v2MatchingDigest.filter(r => !Writer.matchesAnySuperseded(r, ignoreSuperseded))
-              : v2MatchingDigest
+          const isUnsupersededMatchingV2 = (r: Partial<Journal> | undefined): r is Partial<Journal> =>
+            r !== undefined &&
+            r.size === source.size &&
+            digestOfRec(r) === liveDigest &&
+            (ignoreSuperseded === undefined || !Writer.matchesAnySuperseded(r, ignoreSuperseded))
+          const unsupersededV2 = v2MatchingDigest.filter(isUnsupersededMatchingV2)
+          const verifiedStored = isUnsupersededMatchingV2(v2SlotAll.stored) ? v2SlotAll.stored : undefined
+          let verifiedFiled: Partial<Journal> | undefined
+          for (const f of v2SlotAll.filed) {
+            if (isUnsupersededMatchingV2(f) && (verifiedFiled === undefined || seqOf(f) > seqOf(verifiedFiled))) {
+              verifiedFiled = f
+            }
+          }
+          let verifiedV2Found: Found | undefined
+          if (verifiedStored !== undefined && verifiedFiled !== undefined) {
+            const newest = seqOf(verifiedFiled) >= seqOf(verifiedStored) ? verifiedFiled : verifiedStored
+            verifiedV2Found = {
+              journal: {
+                ...newest,
+                retired: verifiedStored.retired === true || verifiedFiled.retired === true,
+              },
+              filed: true,
+              v2: true,
+            }
+          } else if (verifiedFiled !== undefined) {
+            verifiedV2Found = { journal: verifiedFiled, filed: true, v2: true }
+          } else if (verifiedStored !== undefined) {
+            verifiedV2Found = { journal: verifiedStored, filed: false, v2: true }
+          }
           const hasUnsupersededDigestlessV2 = v2Records.some(
             r =>
               r !== undefined &&
@@ -8480,17 +8499,19 @@ export class Writer {
             !hasUnsupersededDigestlessV2 &&
             v2OtherGenClean &&
             v1AllClean &&
-            !v2Slot.torn &&
-            v2Slot.found !== undefined &&
             v2SlotAll.tornSizes.length === 0 &&
+            verifiedV2Found !== undefined &&
             unsupersededV2.length > 0 &&
             allLandedNothingPending(foundRec.journal) &&
+            verifiedV2Found.journal.legacyResumed !== true &&
+            allLandedNothingPending(verifiedV2Found.journal) &&
+            verifiedV2Found.journal.fates === foundRec.journal.fates &&
             unsupersededV2.every(
               r => r.legacyResumed !== true && allLandedNothingPending(r) && r.fates === foundRec.journal.fates,
             )
           ) {
             return {
-              found: v2Slot.found,
+              found: verifiedV2Found,
               liveDigest,
               strict: true,
               staleHeld: held !== undefined && held.sourceFnv1a !== undefined && held.sourceFnv1a !== liveDigest,
@@ -8501,6 +8522,13 @@ export class Writer {
           // closed as 'conflict' so 'auto' neither resends rows after a completed
           // 0.1.3 replay nor truncates an equal-size Gen 2 file unsent, while
           // preserving both superseded descriptors for `/bqaa-backfill force`.
+          const v2Slot = await this.readJournalSlot(
+            { ...source, fnv1a: liveDigest, strictFnv1a: true },
+            source.v2RecordKey,
+            source.v2RecordFiles,
+            true,
+            ignoreSuperseded,
+          )
           let v2Con = v2Slot.found?.journal
           if (v2Con === undefined) {
             v2Con = v2MatchingDigest[0]!
@@ -8547,6 +8575,7 @@ export class Writer {
   private async readJournalSlotAll(
     recordKey: string,
     recordFiles: readonly string[],
+    live = false,
   ): Promise<{ stored: Partial<Journal> | undefined; filed: Partial<Journal>[]; tornSizes: (number | null)[] }> {
     const rawRead = await this.io.storeGet(recordKey)
     const read = isClearedSlot(rawRead) ? undefined : (rawRead as Partial<Journal>)
@@ -8555,7 +8584,9 @@ export class Writer {
     for (const file of recordFiles) {
       if (this.io.exists !== undefined && !(await this.io.exists(file))) continue
       const text = await this.io.readFile(file)
-      const kept = journalOf(text)
+      // An existing empty companion beside a live source file is a torn write
+      // interrupted before its first byte (matches `readJournalSlot`).
+      const kept = text === '' && this.io.exists !== undefined && live ? 'torn' : journalOf(text)
       if (kept === 'torn') {
         const matched = /(?<!\\)"size"\s*:\s*(\d+)\s*[,}]/.exec(text)
         tornSizes.push(matched ? Number(matched[1]) : null)
