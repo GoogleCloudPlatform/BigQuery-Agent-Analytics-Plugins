@@ -2207,36 +2207,32 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq show --dataset_view=ACL", recipe_c_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", recipe_c_norm)
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
-    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", recipe_c_norm)
-    self.assertRegex(
-        recipe_c_norm.lower(),
-        r"first-time authorized view registration on `agent_analytics_raw`.*"
-        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
+    self.assertIn(
+        "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
+        recipe_c_norm,
     )
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"first-time authorized view registration on `agent_analytics_raw`.*"
-        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*"
-        r"(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
+        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*.*"
+        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
     )
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views.*"
-        r"on `agent_analytics_reporting`\*\*(?:(?!\.\s).)*and `bigquery\.datasets\.update`\*\* on \*\*`agent_analytics_reporting`\*\*.*"
-        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
+        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
+        r"\*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views "
+        r"require \*\*`bigquery\.datasets\.setiampolicy`\*\*(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
     )
-    self.assertRegex(
-        recipe_c_norm.lower(),
-        r"on `agent_analytics_raw`\*\*(?:(?!\.\s).)*requires only `roles/bigquery\.dataviewer` \(`bigquery\.tables\.getdata`\)"
-        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `agent_analytics_raw`",
-    )
-    self.assertNotIn(
-        "no `bigquery.datasets.update` grant is needed on `agent_analytics_reporting`",
+    self.assertIn(
+        "no extra `bigquery.datasets.update` grant on `agent_analytics_reporting` is needed",
         recipe_c_norm.lower(),
     )
     self.assertNotRegex(
         recipe_c_norm.lower(),
-        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
+        r"requires only `roles/bigquery\.dataviewer`(?:(?!\.\s).)*on `agent_analytics_raw`",
+    )
+    self.assertNotRegex(
+        recipe_c_norm.lower(),
+        r"grant `roles/bigquery\.dataeditor` \+ minimal custom `\{bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `agent_analytics_reporting`",
     )
     self.assertNotIn(
         "fine-grained dataset acls**: initial registration uses bigquery.datasets.get + bigquery.datasets.update",
@@ -4836,31 +4832,32 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq show --dataset_view=ACL", prereq_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", prereq_norm)
     self.assertNotRegex(" ".join(text.split()).lower(), r"bq update[^`\"')]*--dataset_view")
-    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", prereq_norm)
-    self.assertRegex(
-        prereq_norm.lower(),
-        r"first-time authorized view registration on `\{raw_dataset\}`.*"
-        r"on `\{raw_dataset\}`\*\*(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`.*"
-        r"fine-grained dataset acls",
+    self.assertIn(
+        "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
+        prereq_norm,
     )
     self.assertRegex(
         prereq_norm.lower(),
-        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views in `\{dataset\}`.*"
-        r"on `\{dataset\}`\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.update`\*\*.*"
-        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
+        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`\{project\}\.\{raw_dataset\}`\*\*.*"
+        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
     )
     self.assertRegex(
         prereq_norm.lower(),
-        r"on `\{raw_dataset\}`\*\*(?:(?!\.\s).)*requires only `roles/bigquery\.dataviewer` \(`bigquery\.tables\.getdata`\)"
-        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\{raw_dataset\}`",
+        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
+        r"\*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views "
+        r"require \*\*`bigquery\.datasets\.setiampolicy`\*\*(?:(?!\.\s).)*on \*\*`\{project\}\.\{raw_dataset\}`\*\*",
     )
-    self.assertNotIn(
-        "no `bigquery.datasets.update` grant is needed on `{dataset}`",
+    self.assertIn(
+        "no extra `bigquery.datasets.update` grant on `{dataset}` is needed",
         prereq_norm.lower(),
     )
     self.assertNotRegex(
         prereq_norm.lower(),
-        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
+        r"requires only `roles/bigquery\.dataviewer`(?:(?!\.\s).)*on `\{raw_dataset\}`",
+    )
+    self.assertNotRegex(
+        prereq_norm.lower(),
+        r"grant `roles/bigquery\.dataeditor` \+ minimal custom `\{bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `\{dataset\}`",
     )
     self.assertNotIn(
         "initial authorized view registration still uses `bigquery.datasets.get` + `bigquery.datasets.update`",
@@ -4872,30 +4869,32 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("fine-grained dataset acls", deploy_norm.lower())
     self.assertIn("bq show --dataset_view=ACL", deploy_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", deploy_norm)
-    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", deploy_norm)
+    self.assertIn(
+        "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
+        deploy_norm,
+    )
     self.assertRegex(
         deploy_norm.lower(),
-        r"first-time authorized view registration on `\$\{raw_dataset\}`.*"
         r"under \*\*default dataset acls\*\*(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*.*"
-        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*",
+        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
     )
     self.assertRegex(
         deploy_norm.lower(),
-        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views.*"
-        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*.*"
-        r"`roles/bigquery\.dataeditor` alone does \*\*not\*\* include `bigquery\.datasets\.update`",
+        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
+        r"\*\*and\*\* later `create or replace view` upgrades require \*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*",
     )
-    self.assertRegex(
-        deploy_norm.lower(),
-        r"does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\$\{raw_dataset\}`",
-    )
-    self.assertNotIn(
-        "no `bigquery.datasets.update` grant is needed on `${dataset}`",
+    self.assertIn(
+        "no extra `bigquery.datasets.update` grant on `${dataset}` is needed",
         deploy_norm.lower(),
     )
     self.assertNotRegex(
         deploy_norm.lower(),
-        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
+        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*",
+    )
+    self.assertNotRegex(
+        deploy_norm.lower(),
+        r"does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\$\{raw_dataset\}`",
     )
     self.assertNotIn(
         "suffices for initial authorized view registration and—under **default dataset acls**",
@@ -5059,6 +5058,69 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         [("gemini-2.5-pro", 1, 9)],
     )
 
+    # Non-unique late-match guard (= 1, never >= 1): two distinct hook callbacks
+    # sharing (call_index, step_index) plus one later transcript row must NOT
+    # ambiguously collapse either hook row.
+    non_unique_late_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-nonunique-late",
+            invocation_id="sess-nonunique-late:inv-1",
+            event_id="evt-nu-h1",
+            timestamp="2026-12-03T10:00:01.000000Z",
+            content={"content": "first", "content_bytes": 5},
+            attributes={
+                "source": "hook",
+                "model": "gemini-2.5-pro",
+                "call_index": 0,
+                "step_index": 1,
+                "agy_project": "proj-nonunique-late",
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-nonunique-late",
+            invocation_id="sess-nonunique-late:inv-1",
+            event_id="evt-nu-h2",
+            timestamp="2026-12-03T10:00:02.000000Z",
+            content={"content": "second", "content_bytes": 6},
+            attributes={
+                "source": "hook",
+                "model": "gemini-2.5-pro",
+                "call_index": 0,
+                "step_index": 1,
+                "agy_project": "proj-nonunique-late",
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-nonunique-late",
+            invocation_id="sess-nonunique-late:inv-1",
+            event_id="evt-nu-t1",
+            timestamp="2026-12-03T10:00:05.000000Z",
+            content={"content": "late", "content_bytes": 4},
+            attributes={
+                "source": "MODEL",
+                "step_type": "PLANNER_RESPONSE",
+                "model": "gemini-2.5-pro",
+                "call_index": 0,
+                "step_index": 1,
+                "agy_project": "proj-nonunique-late",
+                "usage_metadata": {
+                    "prompt_token_count": 6,
+                    "uncached_input_token_count": 6,
+                    "candidates_token_count": 3,
+                    "total_token_count": 9,
+                },
+            },
+        ),
+    ]
+    nu_res = _eval_views_in_sqlite(non_unique_late_rows)
+    self.assertEqual(
+        {r["event_id"] for r in nu_res["dedup"]},
+        {"evt-nu-h1", "evt-nu-h2", "evt-nu-t1"},
+    )
+
   def test_readme_bash_recipes_execute_cleanly_with_recording_stubs(self) -> None:
     """Executes fenced Bash blocks from examples & Looker READMEs with stub CLIs."""
     repo_root = _PLUGIN_ROOT.parent.parent
@@ -5174,6 +5236,19 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             if c["tool"] == "bq" and "add-iam-policy-binding" in c["args"]
         ]
         self.assertEqual(len(iam_binds), 1)
+        bind_args = iam_binds[0]["args"]
+        self.assertIn(
+            "--member=group:eng-antigravity-writers@example.com",
+            bind_args,
+        )
+        self.assertIn(
+            "--role=projects/YOUR_OBSERVABILITY_GCP_PROJECT/roles/bqaaEventWriter",
+            bind_args,
+        )
+        self.assertIn(
+            "YOUR_OBSERVABILITY_GCP_PROJECT:agent_analytics.agent_events",
+            bind_args,
+        )
 
     # 2. dashboards/looker_studio/README.md §2 deploy block:
     #    (a) Recipe C split datasets: dedup deploys to RAW_DATASET, all 4 rollups
@@ -5207,12 +5282,28 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     # 1st query: dedup view into agent_analytics_raw reading agent_events.
     self.assertIn("`my-gcp-project.agent_analytics_raw.v_antigravity_events_dedup`", str(bq_q_c[0]["stdin"]))
     self.assertIn("`my-gcp-project.agent_analytics_raw.agent_events`", str(bq_q_c[0]["stdin"]))
-    # Queries 2..5: 4 rollup views into agent_analytics_reporting reading agent_analytics_raw.
+    # Queries 2..5: all 4 distinct rollup views into agent_analytics_reporting
+    # reading FROM agent_analytics_raw.v_antigravity_events_dedup.
+    deployed_rollups: list[str] = []
     for rollup_q in bq_q_c[1:5]:
       sql_in = str(rollup_q["stdin"])
-      self.assertIn("CREATE OR REPLACE VIEW `my-gcp-project.agent_analytics_reporting.", sql_in)
+      m_view = re.search(
+          r"CREATE OR REPLACE VIEW `my-gcp-project\.agent_analytics_reporting\.([^`]+)`",
+          sql_in,
+      )
+      self.assertIsNotNone(m_view, f"Missing reporting view DDL in:\n{sql_in[:200]}")
+      deployed_rollups.append(m_view.group(1))
       self.assertIn("FROM `my-gcp-project.agent_analytics_raw.v_antigravity_events_dedup`", sql_in)
       self.assertNotIn("FROM `my-gcp-project.agent_analytics_reporting.v_antigravity_events_dedup`", sql_in)
+    self.assertEqual(
+        deployed_rollups,
+        [
+            "v_antigravity_daily_usage_by_project",
+            "v_antigravity_daily_usage_by_model",
+            "v_antigravity_daily_usage_by_user",
+            "v_antigravity_tool_health",
+        ],
+    )
     # 6th query: pricing table & cost view in agent_analytics_reporting.
     self.assertIn("`my-gcp-project.agent_analytics_reporting.antigravity_model_pricing`", str(bq_q_c[5]["stdin"]))
     self.assertIn("`my-gcp-project.agent_analytics_reporting.v_antigravity_daily_estimated_cost`", str(bq_q_c[5]["stdin"]))
