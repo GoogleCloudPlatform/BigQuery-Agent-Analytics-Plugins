@@ -1076,30 +1076,45 @@ const sameStringList = (a: readonly string[] | undefined, b: readonly string[] |
 const normalizeSkippedRowKeys = (raw: unknown): string[] =>
   Array.isArray(raw) ? [...new Set(raw.filter((k): k is string => typeof k === 'string' && k !== ''))].sort() : []
 
-const mergeStagedRef = (cur: StagedFile, incoming: StagedFile): StagedFile => {
-  const needsDigest = cur.fnv1a === '' && incoming.fnv1a !== ''
+export const mergeStagedRef = (cur: StagedFile, incoming: StagedFile): StagedFile => {
+  const sizesCompatible = cur.size <= 0 || incoming.size <= 0 || cur.size === incoming.size
+  const curHasObs =
+    cur.observedRetiredSeq !== undefined ||
+    cur.observedRetiredFates !== undefined ||
+    cur.observedRetiredAt !== undefined ||
+    cur.observedMarkBy !== undefined
+  const incHasObs = incoming.observedRetiredSeq !== undefined && incoming.observedRetiredFates !== undefined
+  const contentCompatible =
+    sizesCompatible && incoming.fnv1a !== '' && (cur.fnv1a === '' || cur.fnv1a === incoming.fnv1a)
+  const needsDigest = cur.fnv1a === '' && incoming.fnv1a !== '' && sizesCompatible
   const needsReplaces = cur.replaces === undefined && incoming.replaces !== undefined
-  const needsRowKeys = cur.rowKeys === undefined && incoming.rowKeys !== undefined && incoming.rowKeys.length > 0
-  const needsUnreadable = cur.unreadableLines === undefined && incoming.unreadableLines !== undefined && incoming.unreadableLines.length > 0
-  const needsObsSeq = cur.observedRetiredSeq === undefined && incoming.observedRetiredSeq !== undefined
-  const needsObsAt = cur.observedRetiredAt === undefined && incoming.observedRetiredAt !== undefined
-  const needsObsFates = cur.observedRetiredFates === undefined && incoming.observedRetiredFates !== undefined
-  const needsObsBy = cur.observedMarkBy === undefined && incoming.observedMarkBy !== undefined
-  if (!needsDigest && !needsReplaces && !needsRowKeys && !needsUnreadable && !needsObsSeq && !needsObsAt && !needsObsFates && !needsObsBy) {
+  const needsRowKeys =
+    contentCompatible && cur.rowKeys === undefined && incoming.rowKeys !== undefined && incoming.rowKeys.length > 0
+  const needsUnreadable =
+    contentCompatible &&
+    cur.unreadableLines === undefined &&
+    incoming.unreadableLines !== undefined &&
+    incoming.unreadableLines.length > 0
+  const adoptObs = !curHasObs && incHasObs && contentCompatible
+  if (!needsDigest && !needsReplaces && !needsRowKeys && !needsUnreadable && !adoptObs) {
     return cur
   }
   const mergedReplaces = cur.replaces ?? incoming.replaces
-  const mergedRowKeys = cur.rowKeys ?? (incoming.rowKeys !== undefined && incoming.rowKeys.length > 0 ? incoming.rowKeys : undefined)
+  const mergedRowKeys =
+    cur.rowKeys ?? (contentCompatible && incoming.rowKeys !== undefined && incoming.rowKeys.length > 0 ? incoming.rowKeys : undefined)
   const mergedUnreadable =
-    cur.unreadableLines ?? (incoming.unreadableLines !== undefined && incoming.unreadableLines.length > 0 ? incoming.unreadableLines : undefined)
-  const mergedObsSeq = cur.observedRetiredSeq ?? incoming.observedRetiredSeq
-  const mergedObsAt = cur.observedRetiredAt ?? incoming.observedRetiredAt
-  const mergedObsFates = cur.observedRetiredFates ?? incoming.observedRetiredFates
-  const mergedObsBy = cur.observedMarkBy ?? incoming.observedMarkBy
+    cur.unreadableLines ??
+    (contentCompatible && incoming.unreadableLines !== undefined && incoming.unreadableLines.length > 0
+      ? incoming.unreadableLines
+      : undefined)
+  const mergedObsSeq = adoptObs ? incoming.observedRetiredSeq : cur.observedRetiredSeq
+  const mergedObsAt = adoptObs ? incoming.observedRetiredAt : cur.observedRetiredAt
+  const mergedObsFates = adoptObs ? incoming.observedRetiredFates : cur.observedRetiredFates
+  const mergedObsBy = adoptObs ? incoming.observedMarkBy : cur.observedMarkBy
   return {
     name: cur.name,
-    size: cur.size > 0 ? cur.size : incoming.size >= 0 ? incoming.size : cur.size,
-    fnv1a: cur.fnv1a !== '' ? cur.fnv1a : incoming.fnv1a,
+    size: cur.size > 0 ? cur.size : needsDigest || adoptObs ? (incoming.size >= 0 ? incoming.size : cur.size) : cur.size,
+    fnv1a: needsDigest ? incoming.fnv1a : cur.fnv1a,
     ...(mergedReplaces !== undefined ? { replaces: mergedReplaces } : {}),
     ...(mergedRowKeys !== undefined && mergedRowKeys.length > 0 ? { rowKeys: mergedRowKeys } : {}),
     ...(mergedUnreadable !== undefined && mergedUnreadable.length > 0 ? { unreadableLines: mergedUnreadable } : {}),

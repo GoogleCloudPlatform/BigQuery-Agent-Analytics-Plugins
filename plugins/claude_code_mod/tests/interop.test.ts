@@ -23,7 +23,7 @@ import { Writer as DistWriter } from '../../claude_code_dist/bigquery-agent-anal
 import { deadLetterPartition, resolveConfig, tableRef } from '../hooks/lib/config.ts'
 import { fnv1a, packFiles, sealFile } from '../hooks/lib/deadletter.ts'
 import { utf8Length } from '../hooks/lib/rows.ts'
-import { type Io, Writer as CurrentWriter } from '../hooks/lib/writer.ts'
+import { type Io, mergeStagedRef, Writer as CurrentWriter } from '../hooks/lib/writer.ts'
 import { ACCESS_TOKEN } from './helpers.ts'
 
 const OPTIONS = {
@@ -13645,5 +13645,165 @@ test('interop: unretired v2 unverifiedAdopted or Phase-1-to-markDone TOCTOU neve
     expect(rAuto2.heldFiles).toBe(1)
     expect(rAuto1.held ?? rAuto2.held ?? '').toMatch(/sent rows and has recorded no outcome/i)
     expect(h.files.get(cPath)).toBe(cGen2)
+  }
+})
+
+test('interop: mergeStagedRef enforces atomic content-bound observation tuples and fails closed in childHasDifferentGenEvidence', async () => {
+  // 1. Unit contract: cross-digest / cross-size grafting is refused, partial observation tuples
+  // never hybridize via per-field backfill, and unbound -> observed matching content promotes atomically.
+  {
+    const unboundH1 = { name: 'child.jsonl', size: 100, fnv1a: 'aaaa1111' }
+    const observedH2 = {
+      name: 'child.jsonl',
+      size: 100,
+      fnv1a: 'bbbb2222',
+      observedRetiredSeq: 2,
+      observedRetiredAt: 1_700_000_000_000,
+      observedRetiredFates: 'L',
+      observedMarkBy: 'dist1',
+    }
+    expect(mergeStagedRef(unboundH1, observedH2)).toEqual(unboundH1)
+
+    const unboundDiffSize = { name: 'child.jsonl', size: 99, fnv1a: '' }
+    expect(mergeStagedRef(unboundDiffSize, observedH2)).toEqual(unboundDiffSize)
+
+    const observedPartial = {
+      name: 'child.jsonl',
+      size: 100,
+      fnv1a: 'bbbb2222',
+      observedRetiredSeq: 2,
+      observedRetiredFates: 'L',
+    }
+    const observedSecond = {
+      name: 'child.jsonl',
+      size: 100,
+      fnv1a: 'bbbb2222',
+      observedRetiredSeq: 5,
+      observedRetiredAt: 1_700_000_000_999,
+      observedRetiredFates: 'L',
+      observedMarkBy: 'dist2',
+    }
+    expect(mergeStagedRef(observedPartial, observedSecond)).toEqual(observedPartial)
+
+    const unboundMatching = { name: 'child.jsonl', size: 100, fnv1a: 'bbbb2222' }
+    expect(mergeStagedRef(unboundMatching, observedSecond)).toEqual({
+      name: 'child.jsonl',
+      size: 100,
+      fnv1a: 'bbbb2222',
+      observedRetiredSeq: 5,
+      observedRetiredAt: 1_700_000_000_999,
+      observedRetiredFates: 'L',
+      observedMarkBy: 'dist2',
+    })
+    const emptyCur = { name: 'child.jsonl', size: -1, fnv1a: '' }
+    expect(mergeStagedRef(emptyCur, observedSecond)).toEqual(observedSecond)
+  }
+
+  // 2. End-to-end `Writer` verification: duplicate `deliverableRefs` with mismatched digest or a
+  // partial-vs-second-mark tuple fail closed on `auto`, while unbound -> observed matching content promotes.
+  for (const mergeCase of ['cross-digest-no-graft', 'partial-obs-no-hybrid', 'matching-content-promotes'] as const) {
+    const h = makeInteropHarness()
+    const tag = `mergeref-${mergeCase}`
+    const pN = `retry-20200101T000000001Z-${tag}-p.jsonl`
+    const cN = `spill-20200101T000000002Z-${tag}-c.jsonl`
+    const cPath = `${PART_DIR}/${cN}`
+    const cGen1 = packFiles([dlLine('spill', null, 'MERGE_G1_AAAA', `${pN}#1`)], pN)[0]!
+    const cLive = packFiles([dlLine('spill', null, 'MERGE_G2_BBBB', `${pN}#1`)], pN)[0]!
+    const cSize = utf8Length(cLive)
+    expect(utf8Length(cGen1)).toBe(cSize)
+
+    h.files.set(`${PART_DIR}/${pN}`, '')
+    h.files.set(cPath, cLive)
+    const deliverableRefs =
+      mergeCase === 'cross-digest-no-graft'
+        ? [
+            { name: cN, size: cSize, fnv1a: fnv1a(cGen1), replaces: cN },
+            {
+              name: cN,
+              size: cSize,
+              fnv1a: fnv1a(cLive),
+              replaces: cN,
+              observedRetiredSeq: 2,
+              observedRetiredAt: h.io.now(),
+              observedRetiredFates: 'L',
+              observedMarkBy: 'm2',
+            },
+          ]
+        : mergeCase === 'partial-obs-no-hybrid'
+          ? [
+              {
+                name: cN,
+                size: cSize,
+                fnv1a: fnv1a(cGen1),
+                replaces: cN,
+                observedRetiredSeq: 2,
+                observedRetiredFates: 'L',
+              },
+              {
+                name: cN,
+                size: cSize,
+                fnv1a: fnv1a(cGen1),
+                replaces: cN,
+                observedRetiredSeq: 2,
+                observedRetiredAt: h.io.now(),
+                observedRetiredFates: 'L',
+                observedMarkBy: 'm2',
+              },
+            ]
+          : [
+              { name: cN, size: cSize, fnv1a: fnv1a(cGen1), replaces: cN },
+              {
+                name: cN,
+                size: cSize,
+                fnv1a: fnv1a(cGen1),
+                replaces: cN,
+                observedRetiredSeq: 2,
+                observedRetiredAt: h.io.now(),
+                observedRetiredFates: 'L',
+                observedMarkBy: 'm2',
+              },
+            ]
+
+    h.store.set(`replayed:v2:${TABLE}/${pN}`, {
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      size: 64,
+      waits: true,
+      seq: 5,
+      files: [cN],
+      written: [true],
+      adopted: [cN],
+      unverifiedAdopted: [cN],
+      deliverableRefs,
+    })
+    h.files.set(
+      `${PART_DIR}/outcome-done-m2-${cN}`,
+      sealFile(
+        `${JSON.stringify({
+          fates: 'L',
+          reasons: [],
+          refusals: [],
+          size: cSize,
+          waits: false,
+          seq: 2,
+          files: [],
+          written: [],
+          retired: true,
+          retiredAt: h.io.now(),
+        })}\n`,
+      ),
+    )
+
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['spill', 'retry', 'rejected'], 'auto')
+    if (mergeCase === 'matching-content-promotes') {
+      expect(rAuto.skippedFiles).toBe(0)
+      expect(h.count('MERGE_G2_BBBB')).toBe(1)
+      expect(h.files.get(cPath)).toBe('')
+    } else {
+      expect(rAuto.heldFiles).toBe(1)
+      expect(h.count('MERGE_G2_BBBB')).toBe(0)
+      expect(h.files.get(cPath)).toBe(cLive)
+    }
   }
 })
