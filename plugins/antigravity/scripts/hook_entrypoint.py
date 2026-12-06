@@ -20,6 +20,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+from collections import Counter
 import copy
 import importlib
 import json
@@ -893,6 +894,34 @@ def _merge_3way_str_list(
   return out[-cap:] if cap is not None else out
 
 
+def _merge_3way_str_multiset(
+    live_vals: Any,
+    pre_vals: Any,
+    staged_vals: Any,
+    *,
+    cap: int | None = None,
+) -> list[str]:
+  """3-way merges an ordered multiset of strings without collapsing duplicates."""
+  live_list = [str(x) for x in (live_vals or []) if isinstance(x, str) and x]
+  pre_list = [str(x) for x in (pre_vals or []) if isinstance(x, str) and x]
+  staged_list = [str(x) for x in (staged_vals or []) if isinstance(x, str) and x]
+  pre_counts = Counter(pre_list)
+  staged_counts = Counter(staged_list)
+  removed = pre_counts - staged_counts
+  added = staged_counts - pre_counts
+  out: list[str] = []
+  for item in live_list:
+    if removed[item] > 0:
+      removed[item] -= 1
+      continue
+    out.append(item)
+  for item in staged_list:
+    if added[item] > 0:
+      added[item] -= 1
+      out.append(item)
+  return out[-cap:] if cap is not None else out
+
+
 def _turn_entry_key(entry: Mapping[str, Any]) -> tuple[Any, Any, Any, Any]:
   return (entry.get("h"), entry.get("n"), entry.get("t"), entry.get("s"))
 
@@ -1103,6 +1132,8 @@ def _merge_staged_state(
       not staged_advanced_turn
       and not live_advanced_turn
       and not live_stopped_turn
+      and staged_inv_num == pre_inv_num
+      and live_inv_num == pre_inv_num
       and bool(pre_state.get("turn_active"))
       and not bool(staged_st.get("turn_active"))
   )
@@ -1112,7 +1143,7 @@ def _merge_staged_state(
   #    file-epoch transcript progress and cross-turn tool/pending-hash state.
   if staged_advanced_turn:
     _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=True)
-    live_st["pending_hook_user_hashes"] = _merge_3way_str_list(
+    live_st["pending_hook_user_hashes"] = _merge_3way_str_multiset(
         live_st.get("pending_hook_user_hashes"),
         pre_state.get("pending_hook_user_hashes"),
         staged_st.get("pending_hook_user_hashes"),
@@ -1131,16 +1162,30 @@ def _merge_staged_state(
       live_st["last_model"] = staged_st["last_model"]
     return
 
-  # 3. Newer turn already started in live_st; never let an older turn's commit
-  #    overwrite Turn N+1 lifecycle or leak Turn N planner call indices.
+  # 3. Newer turn already started in live_st; preserve cross-turn completed
+  #    tool spans/meta and pending hook queues, but never overwrite Turn N+1
+  #    lifecycle or leak Turn N planner call indices.
   if live_advanced_turn:
+    _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=False)
+    live_st["pending_hook_user_hashes"] = _merge_3way_str_multiset(
+        live_st.get("pending_hook_user_hashes"),
+        pre_state.get("pending_hook_user_hashes"),
+        staged_st.get("pending_hook_user_hashes"),
+        cap=32,
+    )
+    live_st["pending_hook_turns"] = _merge_3way_pending_turns(
+        live_st.get("pending_hook_turns"),
+        pre_state.get("pending_hook_turns"),
+        staged_st.get("pending_hook_turns"),
+        cap=32,
+    )
     return
 
   # 4. Concurrent Stop already closed this turn; never resurrect turn_active,
   #    open_tool_spans, planner call indices, awaiting steps, or user hashes.
   if live_stopped_turn:
     _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=False)
-    live_st["pending_hook_user_hashes"] = _merge_3way_str_list(
+    live_st["pending_hook_user_hashes"] = _merge_3way_str_multiset(
         live_st.get("pending_hook_user_hashes"),
         pre_state.get("pending_hook_user_hashes"),
         staged_st.get("pending_hook_user_hashes"),
@@ -1158,7 +1203,7 @@ def _merge_staged_state(
   #    hook committed; preserve tool/pending-hash updates and apply Stop's clear.
   if staged_stopped_turn:
     _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=True)
-    live_st["pending_hook_user_hashes"] = _merge_3way_str_list(
+    live_st["pending_hook_user_hashes"] = _merge_3way_str_multiset(
         live_st.get("pending_hook_user_hashes"),
         pre_state.get("pending_hook_user_hashes"),
         staged_st.get("pending_hook_user_hashes"),
@@ -1212,7 +1257,7 @@ def _merge_staged_state(
       staged_st.get("transcript_emitted_user_hashes"),
       cap=32,
   )
-  live_st["pending_hook_user_hashes"] = _merge_3way_str_list(
+  live_st["pending_hook_user_hashes"] = _merge_3way_str_multiset(
       live_st.get("pending_hook_user_hashes"),
       pre_state.get("pending_hook_user_hashes"),
       staged_st.get("pending_hook_user_hashes"),

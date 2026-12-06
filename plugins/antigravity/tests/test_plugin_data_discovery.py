@@ -946,13 +946,21 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                         fake_now[0] += scandir_step_s
                         return item
 
+                dest_stat = os.stat(dest)
+
+                def _matches_dest(path: Any) -> bool:
+                    if isinstance(path, int):
+                        st_fd = os.fstat(path)
+                        return (st_fd.st_dev, st_fd.st_ino) == (dest_stat.st_dev, dest_stat.st_ino)
+                    return Path(path) == dest
+
                 @contextlib.contextmanager
                 def _tracked_scandir(path: Any = "."):
-                    resolved = Path(path)
-                    if resolved == dest:
+                    is_dest = _matches_dest(path)
+                    if is_dest:
                         scandir_calls[0] += 1
                     with real_scandir(path) as it:
-                        if resolved == dest:
+                        if is_dest:
                             raw = [_TrackedDirEntry(e) for e in it]
                             if decoys_first:
                                 raw.sort(
@@ -1144,9 +1152,16 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         use_real_chmod = os.name == "posix" and getattr(os, "geteuid", lambda: 0)() != 0
         real_scandir = spool.os.scandir
 
+        dest_stat = os.stat(dest)
+
         def _deny_dest_scandir(path: Any = "."):
-            if Path(path) == dest:
-                raise PermissionError(13, "Permission denied", str(path))
+            is_dest = (
+                (os.fstat(path).st_dev, os.fstat(path).st_ino) == (dest_stat.st_dev, dest_stat.st_ino)
+                if isinstance(path, int)
+                else Path(path) == dest
+            )
+            if is_dest:
+                raise PermissionError(13, "Permission denied", str(dest))
             return real_scandir(path)
 
         if use_real_chmod:

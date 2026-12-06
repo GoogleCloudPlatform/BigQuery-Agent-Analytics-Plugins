@@ -12148,6 +12148,91 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertIn("tc-1", live_t1_stopped["completed_tool_spans"])
     self.assertNotIn("tc-1", live_t1_stopped["open_tool_spans"])
 
+  def test_merge_staged_state_preserves_duplicate_pending_hashes_and_live_advanced_turn_spans(
+      self,
+  ) -> None:
+    import copy  # noqa: PLC0415
+
+    # (a) Identical prompt hash ("continue") across overlapping Turn 1 Stop and
+    # Turn 2 PreInvocation must preserve multiset count rather than collapsing.
+    pre = {
+        "updated_at": 1.0,
+        "transcript_inode": 100,
+        "transcript_path_hash": "hash-a",
+        "transcript_path": "/tmp/a.jsonl",
+        "transcript_offset": 100,
+        "invocation_num": 1,
+        "max_invocation_num": 1,
+        "invocation_id": "c:inv-1",
+        "turn_active": True,
+        "pending_hook_user_hashes": ["hash-continue"],
+        "pending_hook_turns": [
+            {"h": "hash-continue", "n": 1, "t": "t1", "s": "s1"}
+        ],
+        "completed_tool_spans": {},
+        "step_tool_meta": {},
+    }
+    live_stop = copy.deepcopy(pre)
+    live_stop.update({
+        "updated_at": 2.0,
+        "turn_active": False,
+        "pending_hook_user_hashes": [],
+        "pending_hook_turns": [],
+    })
+    staged_t2 = copy.deepcopy(pre)
+    staged_t2.update({
+        "invocation_num": 2,
+        "max_invocation_num": 2,
+        "invocation_id": "c:inv-2",
+        "turn_active": True,
+        "pending_hook_user_hashes": ["hash-continue", "hash-continue"],
+        "pending_hook_turns": [
+            {"h": "hash-continue", "n": 1, "t": "t1", "s": "s1"},
+            {"h": "hash-continue", "n": 2, "t": "t2", "s": "s2"},
+        ],
+    })
+    hook_entrypoint._merge_staged_state(live_stop, pre, staged_t2)
+    self.assertEqual(live_stop["invocation_num"], 2)
+    self.assertEqual(live_stop["pending_hook_user_hashes"], ["hash-continue"])
+    self.assertEqual(
+        live_stop["pending_hook_turns"],
+        [{"h": "hash-continue", "n": 2, "t": "t2", "s": "s2"}],
+    )
+
+    # (b) live_advanced_turn preserves Turn 1's completed_tool_spans and
+    # step_tool_meta and consumes Turn 1's pending hash without losing Turn 2's
+    # identical pending hash or clobbering Turn 2's lifecycle.
+    live_t2 = copy.deepcopy(pre)
+    live_t2.update({
+        "updated_at": 3.0,
+        "invocation_num": 2,
+        "max_invocation_num": 2,
+        "invocation_id": "c:inv-2",
+        "turn_active": True,
+        "pending_hook_user_hashes": ["hash-continue", "hash-continue"],
+        "pending_hook_turns": [
+            {"h": "hash-continue", "n": 1, "t": "t1", "s": "s1"},
+            {"h": "hash-continue", "n": 2, "t": "t2", "s": "s2"},
+        ],
+    })
+    staged_t1_post = copy.deepcopy(pre)
+    staged_t1_post.update({
+        "pending_hook_user_hashes": [],
+        "pending_hook_turns": [],
+        "completed_tool_spans": {"tc-9": {"span_id": "sp-9", "completed_ms": 9}},
+        "step_tool_meta": {"9": {"tool_name": "read_file", "span_id": "sp-9"}},
+    })
+    hook_entrypoint._merge_staged_state(live_t2, pre, staged_t1_post)
+    self.assertEqual(live_t2["invocation_num"], 2)
+    self.assertTrue(live_t2["turn_active"])
+    self.assertIn("tc-9", live_t2["completed_tool_spans"])
+    self.assertIn("9", live_t2["step_tool_meta"])
+    self.assertEqual(live_t2["pending_hook_user_hashes"], ["hash-continue"])
+    self.assertEqual(
+        live_t2["pending_hook_turns"],
+        [{"h": "hash-continue", "n": 2, "t": "t2", "s": "s2"}],
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

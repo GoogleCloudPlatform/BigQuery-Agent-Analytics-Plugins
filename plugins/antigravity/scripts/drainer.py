@@ -455,6 +455,12 @@ def _process_envelope_file(
             break
         stats["rows_dead_lettered"] += len(dl_rows)
         stats["files_dead_lettered"] += 1
+        dl_detail = (
+            next(iter(dl_row_errors.values()), dl_reason)
+            if dl_row_errors
+            else dl_reason
+        )
+        batch_error = batch_error or dl_detail
 
     if rows and attempts > 0 and max_retry_age_s > 0 and (now_wall - enqueued_at) > max_retry_age_s:
         age_reason = f"max_retry_age_exceeded ({int(now_wall - enqueued_at)}s > {max_retry_age_s}s)"
@@ -838,13 +844,7 @@ def drain_destination(
                 stats["pending_files"] = stats["pending_remaining"]
             elif queue_error:
                 stats["outcome"] = "error"
-            elif (
-                deadline_exceeded
-                and stats["pending_remaining"] > 0
-                and stats["rows_sent"] == 0
-                and stats["files_retried"] == 0
-                and stats["rows_dead_lettered"] == 0
-            ):
+            elif deadline_exceeded and stats["pending_remaining"] > 0:
                 stats["outcome"] = "timeout"
                 stats["last_error"] = stats["last_error"] or "drain_timeout"
             elif stats["files_retried"] > 0 and stats["rows_sent"] == 0 and stats["rows_dead_lettered"] == 0:

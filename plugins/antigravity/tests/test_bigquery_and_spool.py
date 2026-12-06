@@ -1215,14 +1215,21 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             filename="002-dry.json",
         )
         real_scandir = spool.os.scandir
+        dest_stat = os.stat(dest)
         scandir_calls = [0]
         fake_mono = [500.0]
 
+        def _matches_dir(path: Any, target: Path, target_stat: os.stat_result) -> bool:
+            if isinstance(path, int):
+                st_fd = os.fstat(path)
+                return (st_fd.st_dev, st_fd.st_ino) == (target_stat.st_dev, target_stat.st_ino)
+            return Path(path) == target
+
         def _fail_first_scandir(path: Any = "."):
-            if Path(path) == dest:
+            if _matches_dir(path, dest, dest_stat):
                 scandir_calls[0] += 1
                 if scandir_calls[0] == 1:
-                    raise PermissionError(13, "Permission denied", str(path))
+                    raise PermissionError(13, "Permission denied", str(dest))
             return real_scandir(path)
 
         def _advancing_sleep(seconds: float) -> None:
@@ -1268,10 +1275,11 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             },
         )
         fake_mono_err = [600.0]
+        dest_err_stat = os.stat(dest_err)
 
         def _always_deny_scandir(path: Any = "."):
-            if Path(path) == dest_err:
-                raise PermissionError(13, "Permission denied", str(path))
+            if _matches_dir(path, dest_err, dest_err_stat):
+                raise PermissionError(13, "Permission denied", str(dest_err))
             return real_scandir(path)
 
         def _advancing_sleep_err(seconds: float) -> None:
@@ -1761,6 +1769,101 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             ["evt-acc-3", "evt-rej-3", "evt-retry-3", "evt-retry-3"],
         )
 
+    def test_partial_progress_hitting_deadline_reports_timeout_and_exits_nonzero(
+        self,
+    ) -> None:
+        dest = self.spool_root / "dest-partial-timeout"
+        dest.mkdir(parents=True, mode=0o700)
+        for idx in range(2):
+            spool.write_envelope_atomic(
+                dest,
+                {
+                    "version": 1,
+                    "destination": {
+                        "gcp_project": self.cfg.gcp_project,
+                        "dataset": self.cfg.dataset,
+                        "table": self.cfg.table,
+                        "auto_create_table": False,
+                    },
+                    "enqueued_at": time.time(),
+                    "attempts": 0,
+                    "next_attempt_at": 0.0,
+                    "rows": [make_sample_row(f"evt-pt-{idx}")],
+                },
+                filename=f"00{idx}-pt.json",
+            )
+
+        fake_mono = [100.0]
+
+        class _SlowOkClient:
+            def insert_rows(self, *args: Any, **kwargs: Any) -> Any:
+                fake_mono[0] += 0.06
+                return bigquery_rest.InsertOutcome(kind="ok")
+
+        with mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_mono[0]):
+            res = drainer.drain_destination(
+                dest,
+                self.cfg,
+                once=False,
+                deadline_s=0.05,
+                idle_exit_s=0.01,
+                client=_SlowOkClient(),
+            )
+        self.assertEqual(res["outcome"], "timeout")
+        self.assertEqual(res["rows_sent"], 1)
+        self.assertEqual(res["files_drained"], 1)
+        self.assertEqual(res["pending_remaining"], 1)
+        self.assertEqual(res["last_error"], "drain_timeout")
+        persisted = spool.read_drain_status(dest)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted["outcome"], "timeout")
+        self.assertEqual(persisted["last_error"], "drain_timeout")
+
+        # Verify drainer.main also exits 1 on partial-progress timeout.
+        with mock.patch.object(drainer, "drain_destination", return_value=res):
+            with mock.patch.object(drainer, "_load_drainer_config", return_value=self.cfg):
+                rc = drainer.main(["--dest-dir", str(dest)])
+        self.assertEqual(rc, 1)
+
+    def test_pending_dead_letters_flush_sets_last_error_for_rejected_outcome(
+        self,
+    ) -> None:
+        dest = self.spool_root / "dest-pdl-last-error"
+        dest.mkdir(parents=True, mode=0o700)
+        spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "gcp_project": self.cfg.gcp_project,
+                    "dataset": self.cfg.dataset,
+                    "table": self.cfg.table,
+                    "auto_create_table": False,
+                },
+                "enqueued_at": time.time(),
+                "attempts": 1,
+                "next_attempt_at": 0.0,
+                "rows": [],
+                "pending_dead_letters": [
+                    {
+                        "reason": "partial_insert_non_retryable",
+                        "row_errors": {"0": "invalid: bad"},
+                        "rows": [make_sample_row("evt-pdl-bad")],
+                    }
+                ],
+            },
+            filename="001-pdl.json",
+        )
+        res = drainer.drain_destination(
+            dest, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(res["outcome"], "rejected")
+        self.assertEqual(res["rows_dead_lettered"], 1)
+        self.assertEqual(res["pending_remaining"], 0)
+        self.assertEqual(res["last_error"], "invalid: bad")
+        self.assertEqual(len(spool.list_dead_letter_files(dest)), 1)
+        self.assertEqual(self.server.requests, [])
+
 
 class RedactDiagnosticTests(unittest.TestCase):
     def test_redact_diagnostic_runs_sanitize_and_fallback_patterns(self) -> None:
@@ -1863,6 +1966,52 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             with drainer.acquire_dest_lock(dest, wait_s=0.0) as second_ok:
                 self.assertFalse(second_ok)
             self.assertFalse(drainer.ensure_drainer(self.cfg))
+
+    def test_symlink_dead_letter_and_queue_dirs_rejected_without_touching_outside_files(
+        self,
+    ) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX symlink semantics")
+
+        tmp_root = Path(self.tmp.name)
+        outside = tmp_root / "outside_victim_dir"
+        outside.mkdir(mode=0o700)
+        victim = outside / "victim.json"
+        victim.write_text(
+            json.dumps({
+                "version": 1,
+                "destination": {
+                    "gcp_project": "proj-sec",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-outside-victim")],
+            }),
+            encoding="utf-8",
+        )
+
+        # (a) Symlinked dead-letter directory -> outside/: replay_dead_letters and
+        # list_dead_letter_files must fail closed and NEVER read or delete victim.
+        dest = tmp_root / "dest_symlink_dl"
+        dest.mkdir(mode=0o700)
+        os.symlink(outside, dest / "dead-letter")
+        with self.assertRaises(spool.SpoolSecurityError):
+            spool.list_dead_letter_files(dest)
+        with self.assertRaises(spool.SpoolSecurityError):
+            spool.replay_dead_letters(dest)
+        self.assertTrue(victim.exists())
+        self.assertEqual(spool.list_pending_files(dest), [])
+
+        # (b) Symlinked queue directory -> outside/: open_dir_entries and
+        # list_pending_files must fail closed with SpoolSecurityError.
+        symlink_queue = tmp_root / "symlink_queue_dir"
+        os.symlink(outside, symlink_queue)
+        with self.assertRaises(spool.SpoolSecurityError):
+            with spool.open_dir_entries(symlink_queue) as it:
+                list(it)
+        with self.assertRaises(spool.SpoolSecurityError):
+            spool.list_pending_files(symlink_queue)
+        self.assertTrue(victim.exists())
 
 
 class SqlArtifactsTests(unittest.TestCase):

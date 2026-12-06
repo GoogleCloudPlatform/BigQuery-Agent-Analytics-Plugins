@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import importlib
 import json
@@ -491,15 +492,79 @@ def _is_regular_non_symlink(entry: Any) -> bool:
         return False
 
 
+class _ScopedDirEntry:
+    """Wraps an ``os.scandir(dir_fd)`` DirEntry with a full ``dest_dir/name`` path."""
+
+    __slots__ = ("_entry", "name", "path")
+
+    def __init__(self, entry: os.DirEntry[str], base_dir: Path) -> None:
+        self._entry = entry
+        self.name = entry.name
+        self.path = os.path.join(str(base_dir), entry.name)
+
+    def is_symlink(self) -> bool:
+        return self._entry.is_symlink()
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        return self._entry.is_file(follow_symlinks=follow_symlinks)
+
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        return self._entry.stat(follow_symlinks=follow_symlinks)
+
+    def inode(self) -> int:
+        return self._entry.inode()
+
+    def __fspath__(self) -> str:
+        return self.path
+
+
 @contextlib.contextmanager
-def open_dir_entries(dest_dir: Path) -> Iterator[Iterator[os.DirEntry[str]]]:
-    """Open ``dest_dir`` via ``os.scandir`` for incremental directory iteration.
+def open_dir_entries(dest_dir: Path) -> Iterator[Iterator[Any]]:
+    """Open ``dest_dir`` safely without following symlinks for incremental iteration.
 
     Yields an empty iterator only when ``dest_dir`` does not exist
-    (``FileNotFoundError``). Propagates ``PermissionError`` and other
-    ``OSError`` failures so callers never mistake an unreadable queue
-    directory for an empty queue.
+    (``FileNotFoundError``). Raises ``SpoolSecurityError`` if ``dest_dir`` is a
+    symlink, non-directory, or owned by another user. Propagates
+    ``PermissionError`` and other ``OSError`` failures so callers never mistake
+    an unreadable queue directory for an empty queue.
     """
+    try:
+        _validate_dir_no_symlink(dest_dir)
+    except FileNotFoundError:
+        yield iter(())
+        return
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    if os.name == "posix" and o_nofollow and o_directory:
+        flags = os.O_RDONLY | o_directory | o_nofollow | getattr(os, "O_CLOEXEC", 0)
+        try:
+            dir_fd = os.open(dest_dir, flags)
+        except FileNotFoundError:
+            yield iter(())
+            return
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise SpoolSecurityError(f"Refusing unsafe directory: {dest_dir}") from exc
+            raise
+        try:
+            fst = os.fstat(dir_fd)
+            if not stat.S_ISDIR(fst.st_mode):
+                raise SpoolSecurityError(f"Expected directory at {dest_dir}")
+            euid = _euid()
+            if euid is not None and fst.st_uid != euid:
+                raise SpoolSecurityError(
+                    f"Directory {dest_dir} is owned by uid {fst.st_uid}, expected {euid}"
+                )
+            with os.scandir(dir_fd) as it:
+                yield (_ScopedDirEntry(entry, dest_dir) for entry in it)
+        finally:
+            os.close(dir_fd)
+        return
+
     try:
         scandir_it = os.scandir(dest_dir)
     except FileNotFoundError:
@@ -671,10 +736,16 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
     copy and unlinks the dead-letter source without queueing duplicate rows.
     """
     ensure_secure_dir(dest_dir, root_boundary=dest_dir)
+    dl_dir = dead_letter_dir(dest_dir)
+    if os.path.lexists(dl_dir):
+        _validate_dir_no_symlink(dl_dir)
     replayed_files = 0
     replayed_rows = 0
     skipped_files = 0
     for dl_path in list_dead_letter_files(dest_dir):
+        if os.path.islink(dl_path):
+            skipped_files += 1
+            continue
         try:
             raw = _open_regular_nofollow_read(dl_path)
             env = json.loads(raw.decode("utf-8"))
@@ -712,7 +783,10 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
                 new_env["dry_run"] = True
             write_envelope_atomic(dest_dir, new_env, filename=target_name)
         try:
-            dl_path.unlink()
+            if not os.path.islink(dl_dir):
+                dl_st = os.lstat(dl_path)
+                if not stat.S_ISLNK(dl_st.st_mode) and stat.S_ISREG(dl_st.st_mode):
+                    dl_path.unlink()
         except OSError:
             pass
         replayed_files += 1
