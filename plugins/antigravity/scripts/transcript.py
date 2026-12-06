@@ -610,6 +610,15 @@ def steps_to_rows(
       )
       if has_int_idx and emitted_steps is not None:
         emitted_steps.add(step_idx)
+      if not denied:
+        if has_int_idx and emitted_planner_steps is not None:
+          emitted_planner_steps.add(step_idx)
+        if emitted_planner_meta is not None:
+          emitted_planner_meta.append({
+              "step_index": step_idx if has_int_idx else None,
+              "call_index": None,
+              "is_error": 1,
+          })
       return row
 
     if step_is_tool_step(step):

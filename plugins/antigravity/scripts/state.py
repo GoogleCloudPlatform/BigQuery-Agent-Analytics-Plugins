@@ -47,6 +47,14 @@ _MAX_PLANNER_STEPS = 64
 _MAX_STEP_TOOL_META = 64
 _MAX_PLANNER_TOOL_NAMES = 64
 _MAX_RECENT_FALLBACKS = 16
+_MAX_COMPLETED_EXEC_CALLS = 32
+_MAX_STOP_RETRY_REPLIES = 8
+_CALL_TRACKING_SCHEMA_KEYS = (
+    "pending_llm_call_indices",
+    "llm_call_bounds",
+    "emitted_planner_call_indices",
+    "emitted_planner_step_calls",
+)
 PRE_TOOL_LOCK_TIMEOUT_S = 0.1
 DEFAULT_LOCK_TIMEOUT_S = 0.5
 # Version 2: last_assistant_text holds only redacted, capped text (or nothing
@@ -176,6 +184,13 @@ def _sanitize_privacy_mode(raw: Any) -> str | None:
   return cleaned if cleaned in _ALLOWED_PRIVACY_MODES else None
 
 
+def _has_call_tracking_schema(parsed: Mapping[str, Any]) -> bool:
+  raw_flag = parsed.get("call_tracking_v2")
+  if isinstance(raw_flag, bool):
+    return raw_flag
+  return any(k in parsed for k in _CALL_TRACKING_SCHEMA_KEYS)
+
+
 def _default_state(conversation_id: str) -> dict[str, Any]:
   return {
       "version": _STATE_VERSION,
@@ -205,6 +220,8 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "emitted_planner_call_indices": [],
       "emitted_planner_step_calls": {},
       "recent_fallbacks": [],
+      "completed_exec_calls": [],
+      "stop_retry_replies": {},
       "last_assistant_text": "",
       "last_assistant_text_bytes": 0,
       "last_assistant_text_truncated": False,
@@ -455,6 +472,59 @@ def _sanitize_recent_fallbacks(raw: Any) -> list[dict[str, Any]]:
   return out
 
 
+def _sanitize_completed_exec_calls(raw: Any) -> list[str]:
+  if not isinstance(raw, list):
+    return []
+  out: list[str] = []
+  for item in raw[-_MAX_COMPLETED_EXEC_CALLS:]:
+    if isinstance(item, str) and 0 < len(item) <= 160 and item not in out:
+      out.append(item)
+  return out
+
+
+def _sanitize_stop_retry_replies(
+    raw: Any,
+    *,
+    privacy_mode: str | None = None,
+    is_legacy: bool = False,
+) -> dict[str, dict[str, Any]]:
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, dict[str, Any]] = {}
+  for key, val in list(raw.items())[-_MAX_STOP_RETRY_REPLIES:]:
+    if not isinstance(key, str) or not (0 < len(key) <= 160):
+      continue
+    if not isinstance(val, dict):
+      continue
+    raw_text = val.get("text")
+    text = raw_text if isinstance(raw_text, str) else ""
+    raw_bytes = val.get("bytes")
+    nbytes = (
+        raw_bytes
+        if isinstance(raw_bytes, int)
+        and not isinstance(raw_bytes, bool)
+        and raw_bytes >= 0
+        else 0
+    )
+    truncated = bool(val.get("truncated") is True)
+    if text and nbytes <= 0:
+      nbytes = len(text.encode("utf-8", errors="replace"))
+    if privacy_mode == "metadata_only":
+      text = ""
+      truncated = False
+    elif text:
+      tmp_reply = {
+          "last_assistant_text": text,
+          "last_assistant_text_truncated": truncated,
+      }
+      _re_redact_loaded_reply_text(tmp_reply, is_legacy=is_legacy)
+      text = str(tmp_reply.get("last_assistant_text") or "")
+      truncated = bool(tmp_reply.get("last_assistant_text_truncated"))
+    if text or nbytes > 0:
+      out[key] = {"text": text, "bytes": nbytes, "truncated": truncated}
+  return out
+
+
 def _read_json_nofollow(
     path: Path,
     *,
@@ -637,13 +707,27 @@ def _read_replay_file(
   merged["emitted_planner_step_calls"] = _sanitize_step_call_map(
       parsed.get("emitted_planner_step_calls")
   )
-  merged["call_tracking_v2"] = bool(parsed.get("call_tracking_v2") is True)
+  merged["call_tracking_v2"] = _has_call_tracking_schema(parsed)
   merged["recent_fallbacks"] = _sanitize_recent_fallbacks(
       parsed.get("recent_fallbacks")
+  )
+  merged["completed_exec_calls"] = _sanitize_completed_exec_calls(
+      parsed.get("completed_exec_calls")
   )
   replay_pm = _sanitize_privacy_mode(parsed.get("privacy_mode"))
   if replay_pm is not None:
     merged["privacy_mode"] = replay_pm
+  effective_replay_pm = (
+      "metadata_only"
+      if (privacy_mode == "metadata_only" or replay_pm == "metadata_only")
+      else (_sanitize_privacy_mode(privacy_mode) or replay_pm)
+  )
+  merged["stop_retry_replies"] = _sanitize_stop_retry_replies(
+      parsed.get("stop_retry_replies"),
+      privacy_mode=effective_replay_pm,
+  )
+  if effective_replay_pm == "metadata_only":
+    _drop_text_for_privacy_mode(merged, "metadata_only")
   emitted = parsed.get("emitted_steps")
   if isinstance(emitted, list):
     merged["emitted_steps"] = [
@@ -713,9 +797,12 @@ def _read_state_file(
     return _default_state(conversation_id)
   merged = _default_state(conversation_id)
   merged.update(parsed)
-  merged["call_tracking_v2"] = bool(parsed.get("call_tracking_v2") is True)
+  merged["call_tracking_v2"] = _has_call_tracking_schema(parsed)
   merged["recent_fallbacks"] = _sanitize_recent_fallbacks(
       merged.get("recent_fallbacks")
+  )
+  merged["completed_exec_calls"] = _sanitize_completed_exec_calls(
+      merged.get("completed_exec_calls")
   )
   merged["privacy_mode"] = _sanitize_privacy_mode(merged.get("privacy_mode")) or ""
   if not isinstance(merged.get("open_tool_spans"), dict):
@@ -801,8 +888,22 @@ def _read_state_file(
   )
   if is_legacy:
     merged["version"] = _STATE_VERSION
-  if privacy_mode == "metadata_only":
-    _drop_text_for_privacy_mode(merged, privacy_mode)
+  stored_pm = _sanitize_privacy_mode(merged.get("privacy_mode"))
+  effective_load_pm = (
+      "metadata_only"
+      if (
+          privacy_mode == "metadata_only"
+          or (privacy_mode is None and stored_pm == "metadata_only")
+      )
+      else (_sanitize_privacy_mode(privacy_mode) or stored_pm)
+  )
+  merged["stop_retry_replies"] = _sanitize_stop_retry_replies(
+      merged.get("stop_retry_replies"),
+      privacy_mode=effective_load_pm,
+      is_legacy=is_legacy,
+  )
+  if effective_load_pm == "metadata_only":
+    _drop_text_for_privacy_mode(merged, "metadata_only")
   else:
     # Re-redact idempotently on every load (bounded <= 32 KiB) so even a
     # downgrade/upgrade cycle (v2 -> 0.1.0 -> v2) cannot leave raw secrets.
@@ -876,6 +977,12 @@ def _drop_text_for_privacy_mode(
   if privacy_mode == "metadata_only":
     state["last_assistant_text"] = ""
     state["last_assistant_text_truncated"] = False
+    retries = state.get("stop_retry_replies")
+    if isinstance(retries, dict):
+      for entry in retries.values():
+        if isinstance(entry, dict):
+          entry["text"] = ""
+          entry["truncated"] = False
 
 
 def _write_json_atomic(path: Path, doc: dict[str, Any]) -> None:
@@ -965,6 +1072,15 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
   rec_fbs = state.get("recent_fallbacks")
   if isinstance(rec_fbs, list) and len(rec_fbs) > _MAX_RECENT_FALLBACKS:
     state["recent_fallbacks"] = rec_fbs[-_MAX_RECENT_FALLBACKS:]
+
+  comp_execs = state.get("completed_exec_calls")
+  if isinstance(comp_execs, list) and len(comp_execs) > _MAX_COMPLETED_EXEC_CALLS:
+    state["completed_exec_calls"] = comp_execs[-_MAX_COMPLETED_EXEC_CALLS:]
+
+  stop_retries = state.get("stop_retry_replies")
+  if isinstance(stop_retries, dict) and len(stop_retries) > _MAX_STOP_RETRY_REPLIES:
+    keys = list(stop_retries.keys())[-_MAX_STOP_RETRY_REPLIES:]
+    state["stop_retry_replies"] = {k: stop_retries[k] for k in keys}
 
   await_steps = state.get("awaiting_emitted_steps")
   if isinstance(await_steps, list) and len(await_steps) > _MAX_PLANNER_STEPS:
@@ -1084,13 +1200,18 @@ def locked_conversation_state(
     )
     # Applied on load and again before saving, so neither an older file nor
     # a caller can put reply text on disk under metadata_only.
-    _drop_text_for_privacy_mode(state, privacy_mode)
+    load_pm = (
+        _sanitize_privacy_mode(privacy_mode)
+        or _sanitize_privacy_mode(state.get("privacy_mode"))
+    )
+    _drop_text_for_privacy_mode(state, load_pm)
     yield state
     if write_back:
       normalized_pm = _sanitize_privacy_mode(privacy_mode)
       if normalized_pm is not None:
         state["privacy_mode"] = normalized_pm
-      _drop_text_for_privacy_mode(state, privacy_mode)
+      save_pm = normalized_pm or _sanitize_privacy_mode(state.get("privacy_mode"))
+      _drop_text_for_privacy_mode(state, save_pm)
       _write_state_atomic(state_path, state)
       if os.path.lexists(replay_path) and not os.path.islink(replay_path):
         try:
@@ -1253,6 +1374,12 @@ def _build_replay_checkpoint(
       if owner_privacy_mode is not None
       else _sanitize_privacy_mode(privacy_mode)
   )
+  raw_ver = raw_state.get("version")
+  is_legacy_src = (
+      not isinstance(raw_ver, int)
+      or isinstance(raw_ver, bool)
+      or raw_ver < _STATE_VERSION
+  )
   # Only a paused/active turn in full mode keeps redacted reply text for a
   # deferred Stop fallback; metadata_only drops reply text and keeps only bytes.
   # Always prefer the owning conversation's saved privacy policy over the
@@ -1261,12 +1388,6 @@ def _build_replay_checkpoint(
   if effective_privacy_mode == "metadata_only":
     reply_truncated = False
   elif (turn_active or turn_preseeded) and isinstance(raw_reply, str) and raw_reply:
-    raw_ver = raw_state.get("version")
-    is_legacy_src = (
-        not isinstance(raw_ver, int)
-        or isinstance(raw_ver, bool)
-        or raw_ver < _STATE_VERSION
-    )
     tmp_reply = {
         "last_assistant_text": raw_reply,
         "last_assistant_text_truncated": reply_truncated,
@@ -1303,9 +1424,17 @@ def _build_replay_checkpoint(
   emitted_planner_step_calls = _sanitize_step_call_map(
       raw_state.get("emitted_planner_step_calls")
   )
-  call_tracking_v2 = bool(raw_state.get("call_tracking_v2") is True)
+  call_tracking_v2 = _has_call_tracking_schema(raw_state)
   recent_fallbacks = _sanitize_recent_fallbacks(
       raw_state.get("recent_fallbacks")
+  )
+  completed_exec_calls = _sanitize_completed_exec_calls(
+      raw_state.get("completed_exec_calls")
+  )
+  stop_retry_replies = _sanitize_stop_retry_replies(
+      raw_state.get("stop_retry_replies"),
+      privacy_mode=effective_privacy_mode,
+      is_legacy=is_legacy_src,
   )
   emitted_raw = raw_state.get("emitted_steps")
   emitted_steps = (
@@ -1367,6 +1496,8 @@ def _build_replay_checkpoint(
       and not emitted_planner_calls
       and not emitted_planner_step_calls
       and not recent_fallbacks
+      and not completed_exec_calls
+      and not stop_retry_replies
       and not emitted_steps
       and not emitted_planner_steps
       and not awaiting_emitted_steps
@@ -1406,6 +1537,8 @@ def _build_replay_checkpoint(
       "emitted_planner_step_calls": emitted_planner_step_calls,
       "call_tracking_v2": call_tracking_v2,
       "recent_fallbacks": recent_fallbacks,
+      "completed_exec_calls": completed_exec_calls,
+      "stop_retry_replies": stop_retry_replies,
       "emitted_steps": emitted_steps,
       "emitted_planner_steps": emitted_planner_steps,
       "awaiting_emitted_steps": awaiting_emitted_steps,
