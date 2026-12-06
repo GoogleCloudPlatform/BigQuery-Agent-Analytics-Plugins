@@ -355,8 +355,8 @@ def _collapse_nul_interleaved(text: str) -> str:
     trail_keep = (
         "\x00"
         if end + 1 < len(text)
-        and text[end] != "\x00"
-        and text[end + 1] != "\x00"
+        and (text[end] in _WORD_CHARS or text[end] == "-")
+        and (text[end + 1] in _WORD_CHARS or text[end + 1] == "-")
         else ""
     )
     return lead_keep + body[::2] + trail_keep
@@ -1832,6 +1832,17 @@ def _scan_assign_val_end(
           or _SENSITIVE_HEADER_RE.match(text, i + 1)
       ):
         return i + 1
+      if i + 1 < n and text[i + 1] in ('"', "'") and stop_chars is _CLI_STOP_CHARS:
+        q = text[i + 1]
+        if line_cache is not None:
+          if line_cache[0] <= i + 1:
+            line_cache[0] = _line_stop(text, i + 2)
+          q_limit = min(line_cache[0], n)
+        else:
+          q_limit = min(_line_stop(text, i + 2), n)
+        q_end = text.find(q, i + 2, q_limit)
+        if q_end != -1:
+          return q_end + 1
     i += 1
   return i
 
@@ -2354,6 +2365,8 @@ def _collect_redaction_spans(
         full_eq_sensitive = (
             f_end_eff < n
             and text[f_end_eff] == "="
+            and f_end_eff + 1 < n
+            and text[f_end_eff + 1] not in ("=", " ", "\t", "\r", "\n")
             and is_sensitive_key(text[f_start + 2 : f_end_eff])
         )
         for b in range(f_start + 4, f_end_eff + 1):
@@ -2421,14 +2434,31 @@ def _collect_redaction_spans(
           continue
         val = text[val_start:val_end]
         followed_by_eq = False
-        if sep != "=" and val.startswith("-"):
+        if (
+            sep != "="
+            and f_end_eff in nul_bounds_set
+            and val.startswith("-")
+            and is_sensitive_key(flag_name + val.rstrip("="))
+        ):
           if val.endswith("="):
-            followed_by_eq = True
-          else:
-            eq_scan = val_end
-            while eq_scan < n and text[eq_scan] in " \t":
-              eq_scan += 1
-            if eq_scan < n and text[eq_scan] == "=":
+            if (
+                not val.endswith("==")
+                and val_end < n
+                and text[val_end] not in ("=", " ", "\t", "\r", "\n")
+            ):
+              followed_by_eq = True
+          elif (
+              val_end in nul_bounds_set
+              and val_end + 1 < n
+              and text[val_end + 1] == "="
+          ):
+            after_eq = val_end + 2
+            if after_eq in nul_bounds_set:
+              after_eq += 1
+            if (
+                after_eq < n
+                and text[after_eq] not in ("=", " ", "\t", "\r", "\n")
+            ):
               followed_by_eq = True
         if (
             val.startswith("[REDACTED")

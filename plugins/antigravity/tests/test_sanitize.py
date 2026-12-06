@@ -2597,6 +2597,41 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertNotIn("\x00", out_argv)
         self.assertIn("[REDACTED", out_argv)
 
+    # UTF-16BE secrets followed by trailing ASCII text or newline MUST NOT
+    # leak their final character before the separator.
+    def _utf16be_interleave(s: str) -> str:
+      return "\x00" + _utf16le_interleave(s)[:-1]
+
+    utf16be_tail_cases = (
+        ("u16be_hdr_exit", _utf16be_interleave("X-Api-Key: hdr_be_99") + " (exit 1)", "9", "X-Api-Key: [REDACTED]"),
+        ("u16be_hdr_nl", _utf16be_interleave("X-Api-Key: hdr_be_99") + "\n", "9", "X-Api-Key: [REDACTED]"),
+        ("u16be_cli_exit", _utf16be_interleave("--api-key=secret9") + " (exit 1)", "9", "--api-key=[REDACTED] (exit 1)"),
+        ("u16be_bearer_exit", _utf16be_interleave("Bearer tok123459") + " (exit 1)", "9", "Bearer [REDACTED] (exit 1)"),
+    )
+    for label, raw_be, forbidden_tail, expected_be in utf16be_tail_cases:
+      with self.subTest(utf16be_tail=label):
+        out_be = sanitize.redact_diagnostic(raw_be, max_chars=500)
+        self.assertNotIn("\x00", out_be)
+        self.assertNotIn(forbidden_tail, out_be.replace("(exit 1)", ""))
+        self.assertEqual(out_be, expected_be)
+
+    # Real hyphen-prefixed CLI secrets (e.g. base64 with trailing '=' / '==',
+    # embedded 'k="v"', or followed by ' = foo' / '\0=foo') MUST still be
+    # redacted completely without being mistaken for flag continuations.
+    hyphen_secret_cases = (
+        ("b64_space", "--api-key -abc123def456==", "abc123def456", "--api-key [REDACTED]"),
+        ("b64_nul_1eq", "--api-key\x00-abc123=", "abc123", "--api-key\x00[REDACTED]"),
+        ("b64_nul_2eq", "--api-key\x00-abc123==", "abc123", "--api-key\x00[REDACTED]"),
+        ("space_foo_eq_q", '--api-key -foo="secret_val"', "secret_val", "--api-key [REDACTED]"),
+        ("space_eq_foo", "--api-key -abc123def = foo", "abc123def", "--api-key [REDACTED] = foo"),
+        ("space_nul_eq_foo", "--api-key -abc123def\x00=foo", "abc123def", "--api-key [REDACTED]\x00=foo"),
+    )
+    for label, raw_hs, secret_hs, expected_hs in hyphen_secret_cases:
+      with self.subTest(hyphen_secret=label):
+        out_hs = sanitize.redact_text(raw_hs)
+        self.assertNotIn(secret_hs, out_hs)
+        self.assertEqual(out_hs, expected_hs)
+
     # Interior NUL or ANSI boundary inside a hyphenated sensitive CLI sub-flag
     # before '=' MUST redact the secret in both redact_text and redact_diagnostic.
     subflag_cases = (
