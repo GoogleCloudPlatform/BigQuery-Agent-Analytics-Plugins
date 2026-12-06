@@ -242,6 +242,25 @@ def _is_horiz_ws(ch: str) -> bool:
   return ch in (" ", "\t") or (ch.isspace() and ch not in _VERT_WS_CHARS)
 
 
+def _rstrip_horiz_ws(s: str) -> str:
+  """Trims trailing ASCII/Unicode horizontal whitespace without stripping line breaks."""
+  end = len(s)
+  while end > 0 and _is_horiz_ws(s[end - 1]):
+    end -= 1
+  return s[:end]
+
+
+def _strip_horiz_ws(s: str) -> str:
+  """Trims leading and trailing ASCII/Unicode horizontal whitespace."""
+  start = 0
+  end = len(s)
+  while start < end and _is_horiz_ws(s[start]):
+    start += 1
+  while end > start and _is_horiz_ws(s[end - 1]):
+    end -= 1
+  return s[start:end]
+
+
 _BEARER_BASIC_RE = re.compile(
     rf"(?i)\b(Bearer|Basic)({_HORIZ_WS_RE_CLASS}+)(?:{_BEARER_BASIC_VAL_BODY})"
 )
@@ -1613,7 +1632,7 @@ def _collect_sensitive_header_spans(
     )
     pos = end
     ctx.advance_past_value(end)
-    core_end = start + len(text[start:end].rstrip(" \t"))
+    core_end = start + len(_rstrip_horiz_ws(text[start:end]))
     same_quote_open = bool(
         closer and start < core_end and text.startswith(closer, start, core_end)
     )
@@ -1636,19 +1655,18 @@ def _collect_sensitive_header_spans(
           earlier_cursor,
           spans,
       )
-    elif value.strip(" \t") and not _REDACTED_VALUE_RE.fullmatch(
-        value.strip(" \t")
-    ):
-      # Keep "Bearer " / "Basic " scheme prefixes intact when the entire header
-      # value is a single Bearer/Basic token (already covered by _BEARER_BASIC_RE)
-      # or a bare scheme keyword with no credential after it.
-      val_stripped = value.strip(" \t")
-      if header in ("authorization", "proxy-authorization") and (
-          _BEARER_BASIC_RE.fullmatch(val_stripped)
-          or _BEARER_BASIC_SCHEME_RE.fullmatch(val_stripped)
-      ):
-        continue
-      spans.append((start, core_end, REDACTED, 1, 2))
+    else:
+      val_stripped = _strip_horiz_ws(value)
+      if val_stripped and not _REDACTED_VALUE_RE.fullmatch(val_stripped):
+        # Keep "Bearer " / "Basic " scheme prefixes intact when the entire header
+        # value is a single Bearer/Basic token (already covered by _BEARER_BASIC_RE)
+        # or a bare scheme keyword with no credential after it.
+        if header in ("authorization", "proxy-authorization") and (
+            _BEARER_BASIC_RE.fullmatch(val_stripped)
+            or _BEARER_BASIC_SCHEME_RE.fullmatch(val_stripped)
+        ):
+          continue
+        spans.append((start, core_end, REDACTED, 1, 2))
   return spans
 
 
@@ -1904,7 +1922,12 @@ def _scan_assign_val_end(
     ):
       if line_end == no_quote_before[first]:
         return val_start
-    q_end = text.find(first, val_start + 1, line_end)
+    if first == '"':
+      q_end = _find_unescaped_dq_cached(
+          text, val_start + 1, line_end, quote_find_cache
+      )
+    else:
+      q_end = text.find(first, val_start + 1, line_end)
     if q_end == -1:
       if not nul_bounds and no_quote_before is not None:
         no_quote_before[first] = line_end
@@ -2594,7 +2617,9 @@ def _collect_redaction_spans(
         if not is_sensitive_key(flag_name):
           cli_pos = dd if dd != -1 else val_start
           continue
-        if sep != "=" and text.startswith("--", val_start):
+        if (sep != "=" or val_start > f_end_eff + 1) and text.startswith(
+            "--", val_start
+        ):
           cli_pos = val_start
           continue
         val_end = _scan_assign_val_end(
@@ -2653,6 +2678,7 @@ def _collect_redaction_spans(
     p_idx = 0
     env_line_cache = [-1]
     env_no_quote: dict[str, int] = {}
+    env_quote_find_cache: dict[str, tuple[int, int]] = {}
     pos = 0
     while pos < n:
       eq = text.find("=", pos)
@@ -2730,6 +2756,14 @@ def _collect_redaction_spans(
           and val_start not in nul_bounds_set
       ):
         val_start += 1
+      if (
+          key_start >= 2
+          and text[key_start - 2 : key_start] == "--"
+          and val_start > eq + 1
+          and text.startswith("--", val_start)
+      ):
+        pos = val_start
+        continue
       val_end = _scan_assign_val_end(
           text,
           val_start,
@@ -2738,6 +2772,7 @@ def _collect_redaction_spans(
           env_no_quote,
           nul_bounds,
           stop_at_start_nul=True,
+          quote_find_cache=env_quote_find_cache,
       )
       if val_end <= val_start:
         pos = eq + 1
@@ -2825,24 +2860,58 @@ def _collect_dual_view_spans(
 def _strip_diagnostic_controls_with_map(text: str) -> tuple[str, list[int]]:
   """Strips ANSI escapes (to space) and control chars with orig-index map.
 
-  A NUL immediately preceding a long CLI flag (e.g. ``--verbose``) emits a
-  synthetic newline separator so following argv flags are not fused onto the
-  previous flag value as a secret tail.
+  A NUL immediately preceding a long CLI flag (e.g. ``--verbose``) outside an
+  open quote emits a synthetic newline separator so following argv flags are
+  not fused onto the previous flag value as a secret tail.
   """
   out_chars: list[str] = []
   char_to_orig: list[int] = []
   pos = 0
   n = len(text)
+  dq_open = False
+  sq_open = False
+  escaped = False
+  prev_emitted = ""
 
   def _emit_range(start: int, end: int) -> None:
+    nonlocal dq_open, sq_open, escaped, prev_emitted
     for i in range(start, end):
       ch = text[i]
       if ch not in _CONTROL_CHAR_SET:
         out_chars.append(ch)
         char_to_orig.append(i)
-      elif ch == "\x00" and i + 1 < n and _CLI_FLAG_NAME_RE.match(text, i + 1):
-        out_chars.append("\n")
-        char_to_orig.append(-1)
+        if ch in _VERT_WS_CHARS:
+          dq_open = False
+          sq_open = False
+          escaped = False
+        elif escaped:
+          escaped = False
+        elif ch == "\\" and not sq_open:
+          escaped = True
+        elif ch == '"' and not sq_open:
+          dq_open = not dq_open
+        elif ch == "'" and not dq_open:
+          if sq_open:
+            sq_open = False
+          elif not prev_emitted or not prev_emitted.isalnum():
+            sq_open = True
+        prev_emitted = ch
+      else:
+        if ch in _VERT_WS_CHARS:
+          dq_open = False
+          sq_open = False
+          escaped = False
+          prev_emitted = ch
+        elif (
+            ch == "\x00"
+            and not dq_open
+            and not sq_open
+            and i + 1 < n
+            and _CLI_FLAG_NAME_RE.match(text, i + 1)
+        ):
+          out_chars.append("\n")
+          char_to_orig.append(-1)
+          prev_emitted = "\n"
 
   if "\x1b" in text:
     for m in _ANSI_ESCAPE_RE.finditer(text):
@@ -2850,6 +2919,8 @@ def _strip_diagnostic_controls_with_map(text: str) -> tuple[str, list[int]]:
       _emit_range(pos, s)
       out_chars.append(" ")
       char_to_orig.append(-1)
+      escaped = False
+      prev_emitted = " "
       pos = e
   _emit_range(pos, n)
   return "".join(out_chars), char_to_orig

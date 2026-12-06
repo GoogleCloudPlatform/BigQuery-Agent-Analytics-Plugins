@@ -3436,6 +3436,121 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertEqual(out, prose)
         self.assertEqual(st.redactions, 0)
 
+  def test_cli_whitespace_after_eq_before_flag_and_quoted_nul_flag_tail(
+      self,
+  ) -> None:
+    # Whitespace after "--flag=" before another "--next-flag" MUST NOT consume
+    # the following flag, while "--flag=--secret" without whitespace still masks.
+    cli_eq_cases = (
+        ("space_before_verbose", "--api-key= --verbose", "--api-key= --verbose", 0),
+        ("nbsp_before_verbose", "--api-key=\u00a0--verbose", "--api-key=\u00a0--verbose", 0),
+        (
+            "space_before_second_secret_flag",
+            "--api-key= --token=secret99",
+            "--api-key= --token=[REDACTED]",
+            1,
+        ),
+        (
+            "nbsp_before_second_secret_flag",
+            "--api-key=\u00a0--token=secret99",
+            "--api-key=\u00a0--token=[REDACTED]",
+            1,
+        ),
+        ("glued_double_dash_secret", "--api-key=--my-secret", "--api-key=[REDACTED]", 1),
+    )
+    for label, raw, expected, expected_redactions in cli_eq_cases:
+      with self.subTest(cli_eq=label):
+        st = sanitize.SanitizeStats()
+        out = sanitize.redact_text(raw, stats=st)
+        self.assertEqual(out, expected)
+        self.assertEqual(st.redactions, expected_redactions)
+        idem = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=idem), out)
+        self.assertEqual(idem.redactions, 0)
+
+    # Quoted NUL-split secrets whose post-NUL segment begins with "--" MUST be
+    # redacted completely in redact_diagnostic, while NUL-separated flags
+    # outside quotes (including after prose apostrophes or closed quotes) stay
+    # intact.
+    quoted_nul_dash_cases = (
+        ("env_dq_nul_dash", 'API_KEY="abc\x00--def"', ("abc", "--def"), "API_KEY=[REDACTED]"),
+        ("cli_dq_nul_dash", '--api-key="abc\x00--def"', ("abc", "--def"), "--api-key=[REDACTED]"),
+        ("bearer_dq_nul_dash", 'Bearer "abcdef\x00--ghij"', ("abcdef", "--ghij"), "Bearer [REDACTED]"),
+        ("env_sq_nul_dash", "API_KEY='abc\x00--def'", ("abc", "--def"), "API_KEY=[REDACTED]"),
+        ("env_dq_escaped_quote_nul_dash", 'API_KEY="a\\"b\x00--def"', ("a\\", "--def"), "API_KEY=[REDACTED]"),
+        (
+            "env_dq_nul_dash_then_nul_verbose",
+            'API_KEY="abc\x00--def"\x00--verbose',
+            ("abc", "--def"),
+            "API_KEY=[REDACTED]--verbose",
+        ),
+        (
+            "env_dq_even_bs_then_nul_verbose",
+            'API_KEY="abc\\\\"\x00--verbose',
+            ("abc",),
+            "API_KEY=[REDACTED]--verbose",
+        ),
+        (
+            "prose_apostrophe_then_cli_nul_verbose",
+            "don't --api-key=sample\x00--verbose",
+            ("sample",),
+            "don't --api-key=[REDACTED]--verbose",
+        ),
+    )
+    for label, raw, forbidden, expected in quoted_nul_dash_cases:
+      with self.subTest(quoted_nul_dash=label):
+        out = sanitize.redact_diagnostic(raw, max_chars=500)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertNotIn("\x00", out)
+        self.assertEqual(out, expected)
+        if "[REDACTED]--verbose" not in expected:
+          self.assertEqual(sanitize.redact_diagnostic(out, max_chars=500), out)
+
+    # Trailing Unicode horizontal whitespace in sensitive HTTP headers MUST
+    # preserve Bearer/Basic prefixes and remain strictly idempotent on pass 2.
+    header_pad_cases = (
+        (
+            "auth_bearer_trailing_nbsp",
+            "Authorization:\u00a0Bearer\u00a0abcdef123\u00a0",
+            ("abcdef123",),
+            "Authorization:\u00a0Bearer\u00a0[REDACTED]\u00a0",
+            1,
+        ),
+        (
+            "x_api_key_trailing_emspace",
+            "X-Api-Key:\u00a0secret_val\u2003",
+            ("secret_val",),
+            "X-Api-Key:\u00a0[REDACTED]\u2003",
+            1,
+        ),
+        (
+            "auth_bare_bearer_trailing_nbsp",
+            "Authorization:\u00a0Bearer\u00a0",
+            (),
+            "Authorization:\u00a0Bearer\u00a0",
+            0,
+        ),
+        (
+            "x_api_key_only_unicode_ws",
+            "X-Api-Key:\u00a0\u2003",
+            (),
+            "X-Api-Key:\u00a0\u2003",
+            0,
+        ),
+    )
+    for label, raw, forbidden, expected, expected_redactions in header_pad_cases:
+      with self.subTest(header_pad=label):
+        st = sanitize.SanitizeStats()
+        out = sanitize.redact_text(raw, stats=st)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        self.assertEqual(st.redactions, expected_redactions)
+        idem = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=idem), out)
+        self.assertEqual(idem.redactions, 0)
+
 
 if __name__ == "__main__":
   unittest.main()
