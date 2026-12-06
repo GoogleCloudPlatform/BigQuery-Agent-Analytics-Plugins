@@ -1714,11 +1714,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
         action_enabled = {occ: True for occ in action_occurrences}
         action_force_disabled = {occ: False for occ in action_occurrences}
         for rule in rules:
-            if (
-                "enabled" in rule
-                and self._coerce_bool(rule["enabled"]) is None
-                and self._rule_matches_github_actions(rule, fail_closed_match=True)
-                and any(
+            matches_actions = self._rule_matches_github_actions(
+                rule, fail_closed_match=True
+            ) and (
+                any(
                     self._rule_matches_record(
                         rule,
                         occ[1],
@@ -1730,11 +1729,36 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     )
                     for occ in action_occurrences
                 )
-            ):
-                self.fail(
-                    f"Invalid non-boolean enabled={rule['enabled']!r} on "
-                    "rule matching workflow GitHub Actions"
+                or self._rule_matches_record(
+                    rule,
+                    "GoogleCloudPlatform/reusable-workflow",
+                    "GoogleCloudPlatform/reusable-workflow",
+                    self._GITHUB_ACTIONS_DATASOURCES,
+                    dep_types=("workflow",),
+                    file_paths=workflow_paths,
+                    fail_closed_match=True,
                 )
+            )
+            if matches_actions:
+                self._assert_update_type_blocks_safe(
+                    rule, context="packageRule"
+                )
+                self._assert_vulnerability_alert_blocks_safe(
+                    rule, context="packageRule"
+                )
+                self._assert_force_block_safe(
+                    rule, context="packageRule"
+                )
+                if self._has_rule_extends(rule):
+                    self.fail(
+                        "Rule matching workflow GitHub Actions must not use "
+                        f"rule-local extends ({rule.get('extends')!r})"
+                    )
+                if "enabled" in rule and self._coerce_bool(rule["enabled"]) is None:
+                    self.fail(
+                        f"Invalid non-boolean enabled={rule['enabled']!r} on "
+                        "rule matching workflow GitHub Actions"
+                    )
             enabled = self._effective_rule_enabled(rule)
             if not isinstance(enabled, bool):
                 continue
@@ -2014,12 +2038,6 @@ class TestRenovateRuntimePins(unittest.TestCase):
         for later_rule in rules[soak_index + 1 :]:
             if not _rule_hits_workflow_scope(later_rule):
                 continue
-            if "isVulnerabilityAlert" in later_rule:
-                self.fail(
-                    "No packageRule matching github-actions may set "
-                    f"isVulnerabilityAlert ({later_rule.get('isVulnerabilityAlert')!r}); "
-                    "use top-level vulnerabilityAlerts instead"
-                )
             if "minimumReleaseAge" in later_rule:
                 later_age = self._parse_release_age_hours(
                     later_rule["minimumReleaseAge"]
@@ -3049,10 +3067,36 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         self._assert_runtime_pins_disabled(mutated)
 
-        # Rule-nested update-type block inside packageRules must also fail.
+        # Rule-nested update-type, vulnerabilityAlerts, force, and extends on
+        # github-actions and action-scoped rules must fail in both guards.
         for bad_nested in (
             {"matchManagers": ["github-actions"], "minor": {"minimumReleaseAge": "0 days"}},
             {"matchManagers": ["github-actions"], "pinDigest": {"enabled": False}},
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "major": {"enabled": False},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "vulnerabilityAlerts": {"extends": [":enableRenovate"]},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "force": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "extends": [":disableRenovate"],
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepTypes": ["workflow"],
+                "major": {"enabled": False},
+            },
         ):
             with self.subTest(bad_nested=bad_nested):
                 nested_ut = copy.deepcopy(data)
@@ -3287,7 +3331,7 @@ class TestWorkflowRunners(unittest.TestCase):
         boundary = r"(?=[ \t\r\n,\[\]{}]|$)" if in_flow else r"(?=[ \t]|$)"
         while rest:
             if rest.startswith("&"):
-                match = re.match(rf"^&([A-Za-z0-9_-]+){boundary}", rest)
+                match = re.match(rf"^&([^\s#,\[\]{{}}]+){boundary}", rest)
                 if not match:
                     break
                 anchors.append(match.group(1))
@@ -3378,13 +3422,15 @@ class TestWorkflowRunners(unittest.TestCase):
         block_parent_indent: int | None = None
         block_indent: int | None = None
         flow_depth = 0
+        flow_in_expr = False
+        flow_expr_quote: str | None = None
 
         lines = text.splitlines()
         for lineno, line in enumerate(lines, 1):
             stripped_leading = line.lstrip(" ")
             indent = len(line) - len(stripped_leading)
 
-            if quote is None:
+            if quote is None and not flow_in_expr:
                 if block_parent_indent is not None:
                     if not line.strip():
                         results.append((lineno, "", True))
@@ -3406,6 +3452,7 @@ class TestWorkflowRunners(unittest.TestCase):
             idx = 0
             length = len(line)
             at_node_start = True
+            just_closed_quote = False
             node_indent = indent
             active_splice_idx: int | None = None
 
@@ -3427,6 +3474,7 @@ class TestWorkflowRunners(unittest.TestCase):
                         quote_buf.clear()
                         quote = None
                         at_node_start = False
+                        just_closed_quote = True
                         idx += 1
                         continue
                     quote_buf.append(ch)
@@ -3446,10 +3494,45 @@ class TestWorkflowRunners(unittest.TestCase):
                         quote_buf.clear()
                         quote = None
                         at_node_start = False
+                        just_closed_quote = True
                         idx += 1
                         continue
                     quote_buf.append(ch)
                     idx += 1
+                elif flow_in_expr:
+                    out_chars.append(ch)
+                    if flow_expr_quote is not None:
+                        if (
+                            flow_expr_quote == '"'
+                            and ch == "\\"
+                            and idx + 1 < length
+                        ):
+                            out_chars.append(line[idx + 1])
+                            idx += 2
+                            continue
+                        if ch == flow_expr_quote:
+                            if (
+                                flow_expr_quote == "'"
+                                and idx + 1 < length
+                                and line[idx + 1] == "'"
+                            ):
+                                out_chars.append("'")
+                                idx += 2
+                                continue
+                            flow_expr_quote = None
+                        idx += 1
+                    else:
+                        if ch in ("'", '"'):
+                            flow_expr_quote = ch
+                            idx += 1
+                        elif line[idx : idx + 2] == "}}":
+                            out_chars.append("}")
+                            idx += 2
+                            flow_in_expr = False
+                            at_node_start = False
+                            just_closed_quote = False
+                        else:
+                            idx += 1
                 else:
                     if ch in (" ", "\t"):
                         out_chars.append(ch)
@@ -3457,6 +3540,13 @@ class TestWorkflowRunners(unittest.TestCase):
                         continue
                     if ch == "#" and (idx == 0 or line[idx - 1] in (" ", "\t")):
                         break
+                    if line[idx : idx + 3] == "${{":
+                        out_chars.append("${{")
+                        idx += 3
+                        flow_in_expr = True
+                        flow_expr_quote = None
+                        just_closed_quote = False
+                        continue
                     if ch in ("&", "!") and at_node_start:
                         prop_match = (
                             re.match(
@@ -3472,6 +3562,7 @@ class TestWorkflowRunners(unittest.TestCase):
                         if prop_match:
                             out_chars.append(prop_match.group(0))
                             idx += prop_match.end()
+                            just_closed_quote = False
                             continue
                     if ch in ('"', "'") and at_node_start:
                         quote = ch
@@ -3483,6 +3574,7 @@ class TestWorkflowRunners(unittest.TestCase):
                             else len(results)
                         )
                         quote_node_indent = node_indent
+                        just_closed_quote = False
                         idx += 1
                         continue
                     out_chars.append(ch)
@@ -3496,14 +3588,24 @@ class TestWorkflowRunners(unittest.TestCase):
                             at_node_start = True
                         else:
                             at_node_start = False
+                        just_closed_quote = False
                     elif ch in ("]", "}"):
                         if flow_depth > 0:
                             flow_depth -= 1
                         at_node_start = False
+                        just_closed_quote = False
                     elif ch == ",":
                         at_node_start = flow_depth > 0
+                        just_closed_quote = False
                     elif (
-                        (ch == ":" and (next_is_ws_or_eol or flow_depth > 0))
+                        (
+                            ch == ":"
+                            and (
+                                next_is_ws_or_eol
+                                or flow_depth > 0
+                                or just_closed_quote
+                            )
+                        )
                         or (ch in ("-", "?") and at_node_start and next_is_ws_or_eol)
                     ):
                         if next_is_ws_or_eol:
@@ -3535,10 +3637,15 @@ class TestWorkflowRunners(unittest.TestCase):
                                 scan_col += 1
                             node_indent = scan_col
                         at_node_start = True
+                        just_closed_quote = False
                     else:
                         at_node_start = False
+                        just_closed_quote = False
                     idx += 1
 
+            if flow_depth == 0:
+                flow_in_expr = False
+                flow_expr_quote = None
             if quote is not None:
                 quote_buf.append("\n")
 
@@ -3579,8 +3686,8 @@ class TestWorkflowRunners(unittest.TestCase):
             return cls._decode_yaml_single_quoted(text[1:-1])
         return text
 
-    @staticmethod
-    def _split_first_yaml_mapping_kv(stripped: str) -> tuple[str, str] | None:
+    @classmethod
+    def _split_first_yaml_mapping_kv(cls, stripped: str) -> tuple[str, str] | None:
         """Split a block-level ``key: tail`` line outside quotes/flow collections."""
         if (
             not stripped
@@ -3591,8 +3698,11 @@ class TestWorkflowRunners(unittest.TestCase):
             or stripped.startswith("? ")
         ):
             return None
+        _, after_props = cls._strip_yaml_node_properties(stripped)
+        key_start_idx = len(stripped) - len(after_props)
         quote: str | None = None
-        idx = 0
+        ended_with_quote = False
+        idx = key_start_idx
         length = len(stripped)
         while idx < length:
             ch = stripped[idx]
@@ -3602,6 +3712,7 @@ class TestWorkflowRunners(unittest.TestCase):
                     continue
                 if ch == '"':
                     quote = None
+                    ended_with_quote = True
                 idx += 1
             elif quote == "'":
                 if ch == "'":
@@ -3609,17 +3720,25 @@ class TestWorkflowRunners(unittest.TestCase):
                         idx += 2
                         continue
                     quote = None
+                    ended_with_quote = True
                 idx += 1
             else:
-                if ch in ('"', "'") and idx == 0:
+                if ch in ('"', "'") and idx == key_start_idx:
                     quote = ch
+                    ended_with_quote = False
                     idx += 1
                     continue
-                if ch == ":" and (idx + 1 == length or stripped[idx + 1] in (" ", "\t")):
+                if ch == ":" and (
+                    ended_with_quote
+                    or idx + 1 == length
+                    or stripped[idx + 1] in (" ", "\t")
+                ):
                     raw_key = stripped[:idx].rstrip(" \t")
                     if not raw_key:
                         return None
                     return raw_key, stripped[idx + 1 :]
+                if ch not in (" ", "\t"):
+                    ended_with_quote = False
                 idx += 1
         return None
 
@@ -3798,7 +3917,7 @@ class TestWorkflowRunners(unittest.TestCase):
                     break
                 idx += 1
             plain = " ".join(text[start:idx].split())
-            alias_match = re.fullmatch(r"\*([A-Za-z0-9_-]+)", plain)
+            alias_match = re.fullmatch(r"\*([^\s#,\[\]{}]+)", plain)
             if alias_match and not stop_on_colon:
                 node = ("alias", lineno, alias_match.group(1))
             else:
@@ -3865,22 +3984,27 @@ class TestWorkflowRunners(unittest.TestCase):
             return cls._consume_yaml_block_scalar(scanned, pos + 1, lineno)
         if rem.startswith("[") or rem.startswith("{"):
             flow_parts = [rem]
-            depth = max(0, cls._yaml_flow_delta(rem))
+            depth, in_expr, expr_quote = cls._step_yaml_flow_delta(rem)
+            depth = max(0, depth)
             cur = pos + 1
-            while depth > 0 and cur < len(scanned):
+            while (depth > 0 or in_expr) and cur < len(scanned):
                 _ln2, cp2, ib2 = scanned[cur]
                 cur += 1
                 if ib2 or not cp2.strip():
                     continue
                 flow_parts.append(cp2.strip())
-                depth = max(
-                    0, depth + cls._yaml_flow_delta(cp2, initial_depth=depth)
+                depth, in_expr, expr_quote = cls._step_yaml_flow_delta(
+                    cp2,
+                    initial_depth=depth,
+                    in_expr=in_expr,
+                    expr_quote=expr_quote,
                 )
+                depth = max(0, depth)
             node, _ = cls._parse_yaml_flow_node(
                 " ".join(flow_parts), 0, lineno, anchors
             )
             return node, cur
-        alias_match = re.fullmatch(r"\*([A-Za-z0-9_-]+)", rem)
+        alias_match = re.fullmatch(r"\*([^\s#,\[\]{}]+)", rem)
         if alias_match:
             return ("alias", lineno, alias_match.group(1)), pos + 1
         is_quoted = (
@@ -4063,7 +4187,8 @@ class TestWorkflowRunners(unittest.TestCase):
             if kv is None:
                 break
             raw_key, raw_tail = kv
-            key_text = cls._decode_yaml_scalar_token(raw_key).lower()
+            _, clean_raw_key = cls._strip_yaml_node_properties(raw_key)
+            key_text = cls._decode_yaml_scalar_token(clean_raw_key).lower()
             tail = raw_tail.strip()
             prop_anchors, rem = cls._strip_yaml_node_properties(tail)
             if cls._parse_block_scalar_header(tail)[0]:
@@ -4217,45 +4342,55 @@ class TestWorkflowRunners(unittest.TestCase):
         seen: frozenset[str] = frozenset(),
         active_maps: frozenset[int] = frozenset(),
     ) -> list[tuple[str, int, tuple]]:
-        """Yield ``(key_lower, lineno, val_node)`` entries including ``<<`` merges."""
+        """Yield ``(key_lower, lineno, val_node)`` entries respecting ``<<`` merge precedence."""
         node_id = id(map_node)
         if node_id in active_maps:
             return []
         next_maps = active_maps | {node_id}
-        entries: list[tuple[str, int, tuple]] = []
+        explicit_entries: list[tuple[str, int, tuple]] = []
+        explicit_keys: set[str] = set()
+        merge_nodes: list[tuple] = []
         for k, ln, v in map_node[2]:
             if k == "<<":
-                target, seen_after = cls._resolve_yaml_alias_with_seen(
-                    v, anchors, seen
-                )
-                if (
-                    target is not None
-                    and target[0] == "map"
-                    and id(target) not in next_maps
-                ):
-                    entries.extend(
-                        cls._iter_yaml_map_entries(
-                            target, anchors, seen_after, next_maps
-                        )
-                    )
-                elif target is not None and target[0] == "seq":
-                    for item in target[2]:
-                        sub, sub_seen = cls._resolve_yaml_alias_with_seen(
-                            item, anchors, seen_after
-                        )
-                        if (
-                            sub is not None
-                            and sub[0] == "map"
-                            and id(sub) not in next_maps
-                        ):
-                            entries.extend(
-                                cls._iter_yaml_map_entries(
-                                    sub, anchors, sub_seen, next_maps
-                                )
-                            )
+                merge_nodes.append(v)
             else:
-                entries.append((k, ln, v))
-        return entries
+                explicit_entries.append((k, ln, v))
+                explicit_keys.add(k)
+
+        merged_entries: list[tuple[str, int, tuple]] = []
+        seen_keys = set(explicit_keys)
+        for v in merge_nodes:
+            target, seen_after = cls._resolve_yaml_alias_with_seen(
+                v, anchors, seen
+            )
+            if (
+                target is not None
+                and target[0] == "map"
+                and id(target) not in next_maps
+            ):
+                for mk, mln, mv in cls._iter_yaml_map_entries(
+                    target, anchors, seen_after, next_maps
+                ):
+                    if mk not in seen_keys:
+                        seen_keys.add(mk)
+                        merged_entries.append((mk, mln, mv))
+            elif target is not None and target[0] == "seq":
+                for item in target[2]:
+                    sub, sub_seen = cls._resolve_yaml_alias_with_seen(
+                        item, anchors, seen_after
+                    )
+                    if (
+                        sub is not None
+                        and sub[0] == "map"
+                        and id(sub) not in next_maps
+                    ):
+                        for mk, mln, mv in cls._iter_yaml_map_entries(
+                            sub, anchors, sub_seen, next_maps
+                        ):
+                            if mk not in seen_keys:
+                                seen_keys.add(mk)
+                                merged_entries.append((mk, mln, mv))
+        return explicit_entries + merged_entries
 
     @classmethod
     def _iter_resolved_yaml_scalars(
@@ -4642,9 +4777,16 @@ class TestWorkflowRunners(unittest.TestCase):
         action_occs, _ = cls._collect_workflow_dep_occurrences(workflows_dir)
         return {occ[1] for occ in action_occs}
 
-    @staticmethod
-    def _yaml_flow_delta(code_part: str, *, initial_depth: int = 0) -> int:
-        """Return net ``[``/``{`` minus ``]``/``}`` flow depth outside quotes/plain scalars."""
+    @classmethod
+    def _step_yaml_flow_delta(
+        cls,
+        code_part: str,
+        *,
+        initial_depth: int = 0,
+        in_expr: bool = False,
+        expr_quote: str | None = None,
+    ) -> tuple[int, bool, str | None]:
+        """Advance flow depth and multiline ``${{ ... }}`` expression state across one line."""
         depth = initial_depth
         quote: str | None = None
         at_node_start = True
@@ -4652,6 +4794,36 @@ class TestWorkflowRunners(unittest.TestCase):
         length = len(code_part)
         while idx < length:
             ch = code_part[idx]
+            if in_expr:
+                if expr_quote is not None:
+                    if (
+                        expr_quote == '"'
+                        and ch == "\\"
+                        and idx + 1 < length
+                    ):
+                        idx += 2
+                        continue
+                    if ch == expr_quote:
+                        if (
+                            expr_quote == "'"
+                            and idx + 1 < length
+                            and code_part[idx + 1] == "'"
+                        ):
+                            idx += 2
+                            continue
+                        expr_quote = None
+                    idx += 1
+                else:
+                    if ch in ("'", '"'):
+                        expr_quote = ch
+                        idx += 1
+                    elif code_part[idx : idx + 2] == "}}":
+                        idx += 2
+                        in_expr = False
+                        at_node_start = False
+                    else:
+                        idx += 1
+                continue
             if quote == '"':
                 if ch == "\\" and idx + 1 < length:
                     idx += 2
@@ -4674,38 +4846,24 @@ class TestWorkflowRunners(unittest.TestCase):
                     continue
                 if code_part[idx : idx + 3] == "${{":
                     idx += 3
-                    expr_quote: str | None = None
-                    while idx < length:
-                        ech = code_part[idx]
-                        if expr_quote is not None:
-                            if (
-                                expr_quote == '"'
-                                and ech == "\\"
-                                and idx + 1 < length
-                            ):
-                                idx += 2
-                                continue
-                            if ech == expr_quote:
-                                if (
-                                    expr_quote == "'"
-                                    and idx + 1 < length
-                                    and code_part[idx + 1] == "'"
-                                ):
-                                    idx += 2
-                                    continue
-                                expr_quote = None
-                            idx += 1
-                        else:
-                            if ech == "'":
-                                expr_quote = "'"
-                            elif ech == '"':
-                                expr_quote = '"'
-                            elif code_part[idx : idx + 2] == "}}":
-                                idx += 2
-                                break
-                            idx += 1
-                    at_node_start = False
+                    in_expr = True
+                    expr_quote = None
                     continue
+                if ch in ("&", "!") and at_node_start:
+                    prop_match = (
+                        re.match(
+                            r"^&[^\s#,\[\]{}]+(?=[ \t,\[\]{}]|$)",
+                            code_part[idx:],
+                        )
+                        if ch == "&"
+                        else re.match(
+                            r"^!(?:<[^>]+>|[^\s#,\[\]{}]*)(?=[ \t,\[\]{}]|$)",
+                            code_part[idx:],
+                        )
+                    )
+                    if prop_match:
+                        idx += prop_match.end()
+                        continue
                 if ch in ('"', "'") and at_node_start:
                     quote = ch
                 elif ch in ("[", "{"):
@@ -4736,7 +4894,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 else:
                     at_node_start = False
                 idx += 1
-        return depth - initial_depth
+        return depth, in_expr, expr_quote
 
     def _assert_no_deprecated_ubuntu_22_04(self, workflows_dir: Path) -> None:
         workflow_files = sorted(
@@ -5272,11 +5430,155 @@ class TestWorkflowRunners(unittest.TestCase):
             "        os: [ubuntu-24.04]\n"
             '    env:\n'
             '      TAGGED: !!str "safe # ubuntu-22.04"\n'
+            '      URL_TEXT: https://example.com\n'
+            '      QUOTED_URL: "https://example.com"\n'
         )
         with tempfile.TemporaryDirectory(prefix="wf_yaml_ok_") as tmp:
             wf_dir = Path(tmp)
             (wf_dir / "ci.yml").write_text(clean_workflow, encoding="utf-8")
             self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_multiline_flow_expr_dotted_anchors_quoted_nospace_and_tagged_keys_and_merge_precedence(self):
+        """Multiline ${{ ... }} inside flow sequences/mappings, YAML 1.2 anchors
+        with dots/slashes, no-space quoted keys, tagged keys, and YAML merge-key
+        override precedence are handled accurately."""
+        bad_workflows = (
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: [\n"
+                "      ${{\n"
+                "        'self-hosted'\n"
+                "      }},\n"
+                "      ubuntu-22.04\n"
+                "    ]\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: [\n"
+                "      ${{\n"
+                "        'self-hosted'\n"
+                "      }}, \"foo # ubuntu-22.04\"\n"
+                "    ]\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: {\n"
+                "      a: ${{\n"
+                "        'line 1\n"
+                "        line 2'\n"
+                "      }},\n"
+                "      runs-on: ubuntu-22.04\n"
+                "    }\n"
+            ),
+            (
+                "x-runner: &ci.runner ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *ci.runner\n"
+            ),
+            (
+                "x-runner: &team/linux.runner >-\n"
+                "  ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: [*team/linux.runner]\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                '    "runs-on":"ubuntu-22.04"\n'
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    'runs-on':'ubuntu-22.04'\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                '    !!str "runs-on":"ubuntu-22.04"\n'
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    !!str runs-on: ubuntu-22.04\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    !<tag:yaml.org,2002:str> runs-on: ubuntu-22.04\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    {!!str runs-on: ubuntu-22.04}\n"
+            ),
+            (
+                "x-other: &other\n"
+                "  env:\n"
+                "    NOTE: ok\n"
+                "x-bad: &bad\n"
+                "  runs-on: ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    <<: [*other, *bad]\n"
+            ),
+        )
+        for wf_text in bad_workflows:
+            with self.subTest(bad_wf=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_edge_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        clean_merge_override = (
+            "x-bad: &bad\n"
+            "  runs-on: ubuntu-22.04\n"
+            "x-good: &good\n"
+            "  runs-on: ubuntu-24.04\n"
+            "jobs:\n"
+            "  child_override_after:\n"
+            "    <<: *bad\n"
+            "    runs-on: ubuntu-24.04\n"
+            "  child_override_before:\n"
+            "    runs-on: ubuntu-24.04\n"
+            "    <<: *bad\n"
+            "  seq_first_wins:\n"
+            "    <<: [*good, *bad]\n"
+            "  safe_multiline_flow:\n"
+            "    runs-on: [\n"
+            "      ${{\n"
+            "        'self-hosted'\n"
+            "      }},\n"
+            "      ubuntu-24.04\n"
+            "    ]\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_edge_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                clean_merge_override, encoding="utf-8"
+            )
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        with tempfile.TemporaryDirectory(prefix="wf_action_anchor_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "x-act: &ci.action actions/checkout@v4\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - uses: *ci.action\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self._collect_workflow_pinned_actions(wf_dir),
+                {"actions/checkout"},
+            )
 
 
 class TestDirectFunctions(unittest.TestCase):
