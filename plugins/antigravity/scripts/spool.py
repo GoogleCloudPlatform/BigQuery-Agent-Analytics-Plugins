@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import importlib
 import json
@@ -25,7 +27,7 @@ import stat
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 
 def _import_sibling(module_name: str) -> Any | None:
@@ -325,6 +327,41 @@ def _open_regular_nofollow_read(path: Path) -> bytes:
             os.close(fd)
 
 
+_DIR_FSYNC_IGNORED_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "EINVAL", None),
+        getattr(errno, "EBADF", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "EROFS", None),
+    )
+    if e is not None
+)
+
+
+def _fsync_dir(target_dir: Path) -> None:
+    """Flush directory entry metadata on POSIX after an atomic rename."""
+    if os.name != "posix":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(str(target_dir), flags)
+    except OSError as exc:
+        if exc.errno in _DIR_FSYNC_IGNORED_ERRNOS:
+            return
+        raise
+    try:
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if exc.errno in _DIR_FSYNC_IGNORED_ERRNOS:
+                return
+            raise
+    finally:
+        os.close(dir_fd)
+
+
 def _write_bytes_atomic(target_dir: Path, filename: str, data: bytes) -> Path:
     ensure_secure_dir(target_dir, root_boundary=target_dir)
     final_path = target_dir / filename
@@ -337,11 +374,9 @@ def _write_bytes_atomic(target_dir: Path, filename: str, data: bytes) -> Path:
             fd = -1
             fh.write(data)
             fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
+            os.fsync(fh.fileno())
         os.replace(str(tmp_path), str(final_path))
+        _fsync_dir(target_dir)
         return final_path
     except BaseException:
         if fd >= 0:
@@ -462,42 +497,55 @@ def _is_regular_non_symlink(entry: Any) -> bool:
         return False
 
 
+@contextlib.contextmanager
+def open_dir_entries(dest_dir: Path) -> Iterator[Iterator[os.DirEntry[str]]]:
+    """Open ``dest_dir`` via ``os.scandir`` for incremental directory iteration.
+
+    Yields an empty iterator only when ``dest_dir`` does not exist
+    (``FileNotFoundError``). Propagates ``PermissionError`` and other
+    ``OSError`` failures so callers never mistake an unreadable queue
+    directory for an empty queue.
+    """
+    try:
+        scandir_it = os.scandir(dest_dir)
+    except FileNotFoundError:
+        yield iter(())
+        return
+    with scandir_it as it:
+        yield it
+
+
 def list_pending_entries(dest_dir: Path) -> list[os.DirEntry[str]]:
     """Return sorted candidate ``.json`` DirEntries without per-file metadata calls."""
-    if not dest_dir.is_dir():
-        return []
-    try:
-        with os.scandir(dest_dir) as it:
-            entries = [entry for entry in it if _is_pending_filename(entry.name)]
-    except OSError:
-        return []
+    with open_dir_entries(dest_dir) as it:
+        entries = [entry for entry in it if _is_pending_filename(entry.name)]
     entries.sort(key=lambda entry: entry.name)
     return entries
 
 
 def list_pending_files(dest_dir: Path) -> list[Path]:
     """Return sorted pending envelope JSON files directly inside ``dest_dir``."""
-    return [
-        Path(entry.path)
-        for entry in list_pending_entries(dest_dir)
-        if _is_regular_non_symlink(entry)
-    ]
+    with open_dir_entries(dest_dir) as it:
+        files = [
+            Path(entry.path)
+            for entry in it
+            if _is_pending_filename(entry.name) and _is_regular_non_symlink(entry)
+        ]
+    files.sort(key=lambda p: p.name)
+    return files
 
 
 def list_dead_letter_files(dest_dir: Path) -> list[Path]:
     """Return sorted dead-letter JSON files inside ``dest_dir/dead-letter``."""
     dl_dir = dead_letter_dir(dest_dir)
-    if not dl_dir.is_dir():
-        return []
-    files: list[Path] = []
-    for entry in dl_dir.iterdir():
-        name = entry.name
-        if name.startswith(".") or not name.endswith(".json"):
-            continue
-        if entry.is_symlink() or not entry.is_file():
-            continue
-        files.append(entry)
-    return sorted(files, key=lambda p: p.name)
+    with open_dir_entries(dl_dir) as it:
+        files = [
+            Path(entry.path)
+            for entry in it
+            if _is_pending_filename(entry.name) and _is_regular_non_symlink(entry)
+        ]
+    files.sort(key=lambda p: p.name)
+    return files
 
 
 def read_envelope(path: Path) -> dict[str, Any]:
@@ -536,6 +584,8 @@ def quarantine_rows(
         "row_errors": redacted_row_errors,
         "rows": [dict(r) for r in rows],
     }
+    if bool(envelope.get("dry_run")):
+        dl_envelope["dry_run"] = True
     return write_envelope_atomic(dl_dir, dl_envelope, filename=_new_envelope_filename("dl-"))
 
 
@@ -594,6 +644,8 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
             "replayed_from": dl_path.name,
             "rows": rows,
         }
+        if bool(env.get("dry_run")):
+            new_env["dry_run"] = True
         write_envelope_atomic(dest_dir, new_env)
         try:
             dl_path.unlink()

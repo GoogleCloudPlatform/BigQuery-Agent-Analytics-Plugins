@@ -1338,10 +1338,13 @@ def _cmd_flush(args: argparse.Namespace) -> int:
     targets: list[Path] = []
     if args.all:
         root = _spool._spool_root(cfg)
-        if root.is_dir():
-            for entry in sorted(root.iterdir()):
-                if entry.is_dir() and not entry.is_symlink() and entry.name.startswith("dest-"):
-                    targets.append(entry)
+        try:
+            root_entries = sorted(root.iterdir())
+        except FileNotFoundError:
+            root_entries = []
+        for entry in root_entries:
+            if entry.is_dir() and not entry.is_symlink() and entry.name.startswith("dest-"):
+                targets.append(entry)
     else:
         targets.append(_spool.destination_dir(cfg))
 
@@ -1360,7 +1363,12 @@ def _cmd_flush(args: argparse.Namespace) -> int:
     total_dead = sum(r["rows_dead_lettered"] for r in results)
     total_retried = sum(r["files_retried"] for r in results)
     total_remaining = sum(r["pending_remaining"] for r in results)
-    ok = total_dead == 0 and total_retried == 0 and total_remaining == 0
+    ok = (
+        total_dead == 0
+        and total_retried == 0
+        and total_remaining == 0
+        and all(r.get("outcome") not in ("error", "timeout", "locked") for r in results)
+    )
 
     payload = {
         "action": "flush",
@@ -1405,6 +1413,7 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
             drain_res["rows_dead_lettered"] == 0
             and drain_res["files_retried"] == 0
             and drain_res["pending_remaining"] == 0
+            and drain_res.get("outcome") not in ("error", "timeout", "locked")
         )
 
     payload = {
@@ -1633,6 +1642,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
             drain_res["rows_dead_lettered"] == 0
             and drain_res["files_retried"] == 0
             and drain_res["pending_remaining"] == 0
+            and drain_res.get("outcome") not in ("error", "timeout", "locked")
         )
 
     payload = {
@@ -1747,13 +1757,19 @@ def _cmd_drain(args: argparse.Namespace) -> int:
         idle_exit_s=float(args.idle_exit),
     )
     if res.get("dry_run"):
-        res.setdefault("pending_files", res["pending_remaining"])
+        payload = dict(res)
+        payload.setdefault("action", "drain")
+        payload.setdefault(
+            "message",
+            "dry_run is enabled or dest_dir is a dry-run spool; skipped network drain",
+        )
+        payload.setdefault("pending_files", payload["pending_remaining"])
         _emit(
-            res,
+            payload,
             as_json=bool(args.json),
             text_lines=[
                 f"dry_run: skipped drain of {_sanitize_terminal_text(str(dest))} "
-                f"(sent={res['rows_sent']} pending={res['pending_remaining']})"
+                f"(sent={payload['rows_sent']} pending={payload['pending_remaining']})"
             ],
         )
         return 0
@@ -1765,7 +1781,7 @@ def _cmd_drain(args: argparse.Namespace) -> int:
             f"dead_lettered={res['rows_dead_lettered']} pending={res['pending_remaining']}"
         ],
     )
-    return 0
+    return 1 if res.get("outcome") == "error" else 0
 
 
 def _add_shared_flags(parser: argparse.ArgumentParser, *, is_subparser: bool) -> None:
