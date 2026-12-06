@@ -34,6 +34,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -719,9 +720,17 @@ class TestRenovateRuntimePins(unittest.TestCase):
             if ch == "\\":
                 if idx + 1 < length:
                     nxt = pattern[idx + 1]
-                    if nxt in "123456789gk":
+                    if nxt == "0":
+                        oct_match = re.match(r"0[0-7]{0,2}", pattern[idx + 1 :])
+                        idx += 1 + (oct_match.end() if oct_match else 1)
+                    elif nxt in "123" and re.match(
+                        r"[1-3][0-7]{2}", pattern[idx + 1 :]
+                    ):
+                        idx += 4
+                    elif nxt in "123456789gk":
                         return False
-                    idx += 2
+                    else:
+                        idx += 2
                 else:
                     idx += 1
                 prev_quantified = False
@@ -782,8 +791,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
         if not cls._is_re2_compatible_regex(body):
             return True, None
         flags = re.IGNORECASE if match.group(2) == "i" else 0
+        norm_body = re.sub(r"^(\^+)(\(\?[imsx]+\))", r"\2\1", body)
         try:
-            return True, re.compile(body, flags)
+            return True, re.compile(norm_body, flags)
         except re.error:
             return True, None
 
@@ -1097,7 +1107,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 saw_unknown = True
                 continue
             try:
-                if re.search(pat, target) is not None:
+                norm_pat = re.sub(r"^(\^+)(\(\?[imsx]+\))", r"\2\1", pat)
+                if re.search(norm_pat, target) is not None:
                     matched = True
             except re.error:
                 saw_unknown = True
@@ -1640,16 +1651,274 @@ class TestRenovateRuntimePins(unittest.TestCase):
             return cls._coerce_bool(force_block["enabled"])
         return cls._coerce_bool(rule.get("enabled"))
 
-    def _assert_package_rule_safe(
-        self, rule: dict, workflow_paths: tuple[str, ...]
-    ) -> None:
-        """Validate packageRule schema/blocks independent of active workflow matches."""
-        self.assertIsInstance(rule, dict, "Each packageRule must be an object")
-        if "enabled" in rule and self._coerce_bool(rule["enabled"]) is None:
-            self.fail(
-                f"Invalid non-boolean enabled={rule['enabled']!r} on packageRule"
+    _SYNTHETIC_GITHUB_ACTIONS_PROBES: tuple[
+        tuple[str, str, tuple[str, ...], tuple[str, ...]], ...
+    ] = (
+        ("python", "python", ("python-version",), ("uses-with", "action-input")),
+        (
+            "python",
+            "actions/python-versions",
+            ("github-releases", "github-tags", "python-version"),
+            ("uses-with", "action-input"),
+        ),
+        (
+            "actions/python-versions",
+            "actions/python-versions",
+            ("github-releases", "github-tags"),
+            ("uses-with", "action-input"),
+        ),
+        ("node", "node", ("node-version",), ("uses-with", "action-input")),
+        (
+            "node",
+            "actions/node-versions",
+            ("github-releases", "github-tags", "node-version"),
+            ("uses-with", "action-input"),
+        ),
+        (
+            "actions/node-versions",
+            "actions/node-versions",
+            ("github-releases", "github-tags"),
+            ("uses-with", "action-input"),
+        ),
+        ("ubuntu", "ubuntu", ("github-runners", "docker"), ("github-runner",)),
+        (
+            "ubuntu-22.04",
+            "ubuntu-22.04",
+            ("github-runners", "docker"),
+            ("github-runner",),
+        ),
+        (
+            "ubuntu-24.04",
+            "ubuntu-24.04",
+            ("github-runners", "docker"),
+            ("github-runner",),
+        ),
+        (
+            "ubuntu-latest",
+            "ubuntu-latest",
+            ("github-runners", "docker"),
+            ("github-runner",),
+        ),
+        ("macos", "macos", ("github-runners",), ("github-runner",)),
+        ("macos-15", "macos-15", ("github-runners",), ("github-runner",)),
+        ("windows", "windows", ("github-runners",), ("github-runner",)),
+        (
+            "windows-latest",
+            "windows-latest",
+            ("github-runners",),
+            ("github-runner",),
+        ),
+        (
+            "actions/checkout",
+            "actions/checkout",
+            ("github-releases", "github-tags"),
+            ("action",),
+        ),
+        (
+            "github/codeql-action",
+            "github/codeql-action",
+            ("github-releases", "github-tags"),
+            ("action",),
+        ),
+        (
+            "nonexistent/action",
+            "nonexistent/action",
+            ("github-releases", "github-tags"),
+            ("action",),
+        ),
+        (
+            "org/repo",
+            "org/repo",
+            ("github-releases", "github-tags", "github-digest"),
+            ("action",),
+        ),
+        (
+            "org/repo/.github/workflows/ci.yml",
+            "org/repo/.github/workflows/ci.yml",
+            ("github-releases", "github-tags", "git-refs", "github-digest"),
+            ("workflow",),
+        ),
+    )
+
+    _RUNNER_OR_RUNTIME_PREFIXES = (
+        "python",
+        "node",
+        "ubuntu",
+        "macos",
+        "windows",
+    )
+
+    @staticmethod
+    def _regex_has_unscoped_slash(pattern: str) -> bool:
+        """Return True if any ``|``-alternation branch contains ``/`` without required ``@``."""
+        norm = pattern.replace(r"\/", "/")
+        if "/" not in norm:
+            return False
+        leading_prefix_re = re.compile(r"^(?:\^|\(\?[imsxU-]+\))+")
+        opt_quant_re = re.compile(r"^(?:[?*]|{0+(?:,\d*)?})[?+]?")
+        opt_at_re = re.compile(r"^@(?:[?*]|{0+(?:,\d*)?})")
+        truncated = [False]
+
+        def _strip_leading_flags_and_anchor(expr: str) -> str:
+            return leading_prefix_re.sub("", expr)
+
+        def _split_top_or(expr: str) -> list[str]:
+            parts: list[str] = []
+            start = 0
+            depth = 0
+            in_cls = False
+            idx = 0
+            n = len(expr)
+            while idx < n:
+                ch = expr[idx]
+                if ch == "\\" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if in_cls:
+                    if ch == "]":
+                        in_cls = False
+                    idx += 1
+                    continue
+                if ch == "[":
+                    in_cls = True
+                    idx += 1
+                    if idx < n and expr[idx] == "^":
+                        idx += 1
+                    if idx < n and expr[idx] == "]":
+                        idx += 1
+                    continue
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    if depth > 0:
+                        depth -= 1
+                elif ch == "|" and depth == 0:
+                    parts.append(expr[start:idx])
+                    start = idx + 1
+                idx += 1
+            parts.append(expr[start:])
+            return parts
+
+        def _branches_at_start(expr: str, depth_cap: int = 8) -> list[str]:
+            cur = _strip_leading_flags_and_anchor(expr)
+            if not cur.startswith("("):
+                return [cur]
+            if depth_cap <= 0:
+                truncated[0] = True
+                return [cur]
+            depth = 0
+            in_cls = False
+            idx = 0
+            n = len(cur)
+            close_idx = -1
+            while idx < n:
+                ch = cur[idx]
+                if ch == "\\" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if in_cls:
+                    if ch == "]":
+                        in_cls = False
+                    idx += 1
+                    continue
+                if ch == "[":
+                    in_cls = True
+                    idx += 1
+                    if idx < n and cur[idx] == "^":
+                        idx += 1
+                    if idx < n and cur[idx] == "]":
+                        idx += 1
+                    continue
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        close_idx = idx
+                        break
+                idx += 1
+            if close_idx == -1:
+                return [cur]
+            inner = cur[1:close_idx]
+            flag_prefix = re.match(r"^\?[imsxU-]*:", inner)
+            if flag_prefix:
+                inner = inner[flag_prefix.end() :]
+            suffix = cur[close_idx + 1 :]
+            opt_match = opt_quant_re.match(suffix)
+            eff_suffix = suffix[opt_match.end() :] if opt_match else suffix
+            sub_branches: list[str] = []
+            for alt in _split_top_or(inner):
+                for resolved_alt in _branches_at_start(alt, depth_cap - 1):
+                    if len(sub_branches) >= 64:
+                        truncated[0] = True
+                        return sub_branches
+                    sub_branches.append(resolved_alt + eff_suffix)
+            if opt_match:
+                skip_branches = (
+                    _branches_at_start(eff_suffix, depth_cap - 1)
+                    if eff_suffix
+                    else [""]
+                )
+                for skip_branch in skip_branches:
+                    if len(sub_branches) >= 64:
+                        truncated[0] = True
+                        return sub_branches
+                    sub_branches.append(skip_branch)
+            return sub_branches
+
+        for top_alt in _split_top_or(norm):
+            for branch in _branches_at_start(top_alt):
+                if truncated[0]:
+                    return True
+                cleaned = _strip_leading_flags_and_anchor(branch)
+                if "/" in cleaned and (
+                    not cleaned.startswith("@")
+                    or opt_at_re.match(cleaned) is not None
+                ):
+                    return True
+        return truncated[0]
+
+    @classmethod
+    def _is_potential_ga_owner_repo_string(cls, entry: str) -> bool:
+        """Return True when literal/glob/regex *entry* resembles a GH Actions owner/repo or runner."""
+        clean = entry.strip()
+        if not clean or clean.startswith("!"):
+            return False
+        if clean.startswith("/"):
+            m_re = re.fullmatch(r"/(.+)/i?", clean, re.DOTALL)
+            inner = m_re.group(1) if m_re else clean[1:].rsplit("/", 1)[0]
+            return cls._regex_has_unscoped_slash(inner)
+        if "{" in clean and "}" in clean:
+            expanded = cls._expand_braces(clean)
+            if expanded is None:
+                return "/" in clean
+            return any(
+                cls._is_potential_ga_owner_repo_string(exp)
+                for exp in expanded
+                if "{" not in exp
             )
-        in_ga_scope = (
+        if clean.startswith("@"):
+            return False
+        lower = clean.lower()
+        if "/" in clean:
+            return True
+        return any(
+            lower == pref or lower.startswith((f"{pref}-", f"{pref}@", f"{pref}*"))
+            for pref in cls._RUNNER_OR_RUNTIME_PREFIXES
+        )
+
+    def _rule_can_target_github_actions(
+        self,
+        rule: dict,
+        workflow_paths: tuple[str, ...],
+        occ_specs: list[
+            tuple[str, str, str, tuple[str, ...], tuple[str, ...]]
+        ]
+        | None = None,
+    ) -> bool:
+        """Return True unless *rule* is provably scoped outside GitHub Actions."""
+        wf_targets = workflow_paths + (".github/workflows/__workflow__.yml",)
+        if not (
             self._rule_matches_github_actions(rule, fail_closed_match=True)
             and self._rule_matches_dep_types(
                 rule, self._GITHUB_ACTIONS_DEP_TYPES, fail_closed_match=True
@@ -1658,10 +1927,138 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 rule, self._GITHUB_ACTIONS_DATASOURCES, fail_closed_match=True
             )
             and self._rule_matches_files(
+                rule, wf_targets, fail_closed_match=True
+            )
+        ):
+            return False
+
+        for key in (
+            "matchDepTypes",
+            "matchDatasources",
+            "matchFileNames",
+        ) + tuple(self._PACKAGE_OR_DEP_SELECTORS):
+            if key in rule and rule[key] is not None and not isinstance(rule[key], list):
+                return True
+
+        if (
+            isinstance(rule.get("matchDepTypes"), list)
+            and rule["matchDepTypes"]
+            and self._rule_matches_dep_types(
                 rule,
-                workflow_paths + (".github/workflows/__workflow__.yml",),
+                ("workflow", "action", "github-runner", "action-input", "uses-with"),
                 fail_closed_match=True,
             )
+        ):
+            return True
+        if (
+            isinstance(rule.get("matchDatasources"), list)
+            and rule["matchDatasources"]
+            and self._rule_matches_datasources(
+                rule,
+                (
+                    "github-tags",
+                    "github-releases",
+                    "github-digest",
+                    "github-runners",
+                    "git-refs",
+                ),
+                fail_closed_match=True,
+            )
+        ):
+            return True
+        if (
+            isinstance(rule.get("matchFileNames"), list)
+            and rule["matchFileNames"]
+            and self._rule_matches_files(
+                rule, wf_targets, fail_closed_match=True
+            )
+        ):
+            return True
+
+        has_pkg_selector = any(
+            key in rule and rule[key] is not None
+            for key in self._PACKAGE_OR_DEP_SELECTORS
+        )
+        if not has_pkg_selector:
+            return True
+
+        if occ_specs and any(
+            self._rule_matches_record(
+                rule,
+                dep,
+                pkg,
+                dss,
+                dep_types=dts,
+                file_paths=(wf_path,),
+                fail_closed_match=True,
+            )
+            for wf_path, dep, pkg, dss, dts in occ_specs
+        ):
+            return True
+
+        probes: list[
+            tuple[str, str, tuple[str, ...], tuple[str, ...]]
+        ] = list(self._SYNTHETIC_GITHUB_ACTIONS_PROBES)
+        for name_key in ("matchPackageNames", "matchDepNames"):
+            entries = rule.get(name_key)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, str):
+                    return True
+                clean = entry.strip()
+                if self._is_potential_ga_owner_repo_string(entry):
+                    if clean.startswith("/") or any(c in clean for c in "*?[{"):
+                        return True
+                    probes.append(
+                        (
+                            entry,
+                            entry,
+                            ("github-releases", "github-tags", "github-digest"),
+                            ("action", "workflow"),
+                        )
+                    )
+        for pat_key in ("matchPackagePatterns", "matchDepPatterns"):
+            patterns = rule.get(pat_key)
+            if not isinstance(patterns, list):
+                continue
+            for pat in patterns:
+                if not isinstance(pat, str) or pat.startswith("!"):
+                    return True
+                if self._regex_has_unscoped_slash(pat):
+                    return True
+
+        return any(
+            self._rule_matches_record(
+                rule,
+                dep,
+                pkg,
+                dss,
+                dep_types=dts,
+                file_paths=wf_targets,
+                fail_closed_match=True,
+            )
+            for dep, pkg, dss, dts in probes
+        )
+
+    def _assert_package_rule_safe(
+        self,
+        rule: dict,
+        workflow_paths: tuple[str, ...],
+        *,
+        occ_specs: list[
+            tuple[str, str, str, tuple[str, ...], tuple[str, ...]]
+        ]
+        | None = None,
+    ) -> None:
+        """Validate packageRule schema/blocks independent of active workflow matches."""
+        self.assertIsInstance(rule, dict, "Each packageRule must be an object")
+        if "enabled" in rule and self._coerce_bool(rule["enabled"]) is None:
+            self.fail(
+                f"Invalid non-boolean enabled={rule['enabled']!r} on packageRule"
+            )
+        in_ga_scope = self._rule_can_target_github_actions(
+            rule, workflow_paths, occ_specs
         )
         if in_ga_scope:
             if "isVulnerabilityAlert" in rule:
@@ -1692,9 +2089,23 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self.assertTrue(rules, "renovate.json must define packageRules")
         target_workflows_dir = workflows_dir or self._WORKFLOWS_DIR
         workflow_paths = self._workflow_paths(target_workflows_dir)
+        action_occurrences, runtime_occurrences = (
+            TestWorkflowRunners._collect_workflow_dep_occurrences(
+                target_workflows_dir
+            )
+        )
+        all_occ_specs = [
+            (occ[0], occ[1], occ[1], (occ[3],), (occ[2],))
+            for occ in action_occurrences
+        ] + [
+            (occ[0], occ[1], occ[2], occ[3], occ[4])
+            for occ in runtime_occurrences
+        ]
 
         for rule in rules:
-            self._assert_package_rule_safe(rule, workflow_paths)
+            self._assert_package_rule_safe(
+                rule, workflow_paths, occ_specs=all_occ_specs
+            )
 
         found_rule = False
         for rule in rules:
@@ -2001,7 +2412,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
         # Fail closed unconditionally on any github-actions rule using rule-local
         # extends, invalid isVulnerabilityAlert, invalid enabled, or weakening blocks.
         for rule in rules:
-            self._assert_package_rule_safe(rule, workflow_paths)
+            self._assert_package_rule_safe(
+                rule, workflow_paths, occ_specs=all_occ_specs
+            )
 
         # Track whether any earlier rule weakened release-age, filter, or
         # behaviour settings without the general soak rule explicitly
@@ -3711,6 +4124,84 @@ class TestRenovateRuntimePins(unittest.TestCase):
             ),
         )
 
+        # Hyphenated and other version tags (v3, v3-node20, v4.2.0, v1_rc1,
+        # 1.2.3, 2025-01-01, 3-node20) map to github-releases/github-tags,
+        # whereas branch names remain github-digest.
+        for tag_ref in (
+            "v3",
+            "v3-node20",
+            "v4.2.0",
+            "v1_rc1",
+            "1.2.3",
+            "2025-01-01",
+            "3-node20",
+        ):
+            with self.subTest(tag_ref=tag_ref):
+                self.assertEqual(
+                    TestWorkflowRunners._extract_action_ref_from_value(
+                        f"actions/upload-artifact@{tag_ref}"
+                    ),
+                    (
+                        "actions/upload-artifact",
+                        "action",
+                        tag_ref,
+                        "",
+                        ("github-releases", "github-tags"),
+                    ),
+                )
+        for branch_ref in (
+            "main",
+            "master",
+            "develop",
+            "release/v1",
+            "v-next",
+        ):
+            with self.subTest(branch_ref=branch_ref):
+                self.assertEqual(
+                    TestWorkflowRunners._extract_action_ref_from_value(
+                        f"actions/upload-artifact@{branch_ref}"
+                    ),
+                    (
+                        "actions/upload-artifact",
+                        "action",
+                        branch_ref,
+                        "",
+                        ("github-digest",),
+                    ),
+                )
+
+        # Bare @v3-node20 and SHA-pinned @<sha> # v3-node20 both reject a
+        # 1-day github-tags soak override in full workflow soak evaluation.
+        for upload_uses in (
+            "actions/upload-artifact@v3-node20",
+            "actions/upload-artifact@0123456789abcdef0123456789abcdef01234567 # v3-node20",
+        ):
+            with self.subTest(upload_uses=upload_uses):
+                with tempfile.TemporaryDirectory(prefix="wf_hyphen_tag_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(
+                        "jobs:\n"
+                        "  build:\n"
+                        "    runs-on: ubuntu-24.04\n"
+                        "    steps:\n"
+                        f"      - uses: {upload_uses}\n"
+                        "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0\n"
+                        "        with:\n"
+                        "          python-version: '3.13'\n",
+                        encoding="utf-8",
+                    )
+                    bad_tag_soak = copy.deepcopy(data)
+                    bad_tag_soak["packageRules"].append({
+                        "matchManagers": ["github-actions"],
+                        "matchPackageNames": ["actions/upload-artifact"],
+                        "matchDatasources": ["github-tags"],
+                        "minimumReleaseAge": "1 day",
+                    })
+                    with self.assertRaises(AssertionError):
+                        self._assert_github_actions_soak_and_order(
+                            bad_tag_soak, wf_dir
+                        )
+
     def test_unmatched_github_actions_rules_validate_schema_and_blocks(self):
         """Malformed enabled, isVulnerabilityAlert, rule-local extends, and nested
         update/force blocks must fail even when no active workflow occurrence matches."""
@@ -3761,9 +4252,116 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "isVulnerabilityAlert": True,
             },
             {
+                "matchDepTypes": ["workflow"],
+                "isVulnerabilityAlert": True,
+            },
+            {
+                "matchDepTypes": ["workflow"],
+                "major": {"enabled": True},
+            },
+            {
+                "matchPackageNames": ["actions/checkout"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "isVulnerabilityAlert": True,
+            },
+            {
+                "extends": ["schedule:weekly"],
+            },
+            {
                 "matchManagers": ["github-actions"],
                 "matchPackageNames": ["nonexistent/action"],
                 "pinDigest": {"enabled": False},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": [r"/^my-org\/my-action$/"],
+                "isVulnerabilityAlert": True,
+            },
+            {
+                "matchPackageNames": [r"/^docker\/setup-buildx-action$/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": ["{docker,slsa-framework}/setup-*"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^@types/node|my-org/my-action"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": [r"/^(@types\/node|my-org\/my-action)$/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": [r"/^ubuntu-22\./"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^ubuntu-22\."],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^@?my-org/my-action$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^@*my-org/my-action$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^@{0,1}my-org/my-action$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^(?:@types/)?my-org/my-action$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^(?:@types/node)?my-org/my-action$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": [r"/^@?my-org\/my-action$/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": [r"/(?i)^@?my-org\/my-action$/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^((@a)?)custom-org/custom-action$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^((?:@a)?(?:@b)?)foo/bar$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": [r"/^((@a)?)custom-org\/custom-action$/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [
+                    "^(" + "|".join(f"@p{i}" for i in range(64)) + "|custom-org/custom-action)$"
+                ],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [
+                    "^(" + "|".join(f"@p{i}" for i in range(64)) + ")?custom-org/custom-action$"
+                ],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^@{00,1}custom-org/custom-action$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^(@types/){00,1}custom-org/custom-action$"],
+                "extends": ["schedule:weekly"],
             },
         ):
             with self.subTest(bad_rule=bad_rule):
@@ -3773,6 +4371,60 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     self._assert_github_actions_soak_and_order(mutated)
                 with self.assertRaises(AssertionError):
                     self._assert_runtime_pins_disabled(mutated)
+
+        # Rules provably scoped to non-Actions packages (e.g. npm deps not in
+        # workflows) may use rule-local extends even when matchManagers is omitted.
+        for ok_non_actions_rule in (
+            {
+                "matchPackageNames": ["typescript"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["typescript"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": ["@types/node"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": ["^@types/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": [r"/^@types\/node$/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchManagers": ["npm"],
+                "matchPackageNames": [r"/^my-org\/my-action$/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackageNames": [r"/(?i)^@types\/node$/"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^(?i)@types/node$"],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [
+                    "^(" + "|".join(f"@p{i}" for i in range(64)) + ")/pkg$"
+                ],
+                "extends": ["schedule:weekly"],
+            },
+            {
+                "matchPackagePatterns": [r"^((?:@a)?@b)/foo$"],
+                "extends": ["schedule:weekly"],
+            },
+        ):
+            with self.subTest(ok_non_actions_rule=ok_non_actions_rule):
+                ok_mutated = copy.deepcopy(data)
+                ok_mutated["packageRules"].append(ok_non_actions_rule)
+                self._assert_github_actions_soak_and_order(ok_mutated)
+                self._assert_runtime_pins_disabled(ok_mutated)
 
     def test_empty_pattern_lists_do_not_broaden_unrelated_rules(self):
         """Empty matchPackagePatterns: [] or matchPackageNames: [] alongside a
@@ -3826,6 +4478,14 @@ class TestRenovateRuntimePins(unittest.TestCase):
         """Lookarounds and backreferences rejected by Renovate's RE2 engine must
         fail closed in pattern and /regex/ matchers."""
         data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+
+        for valid_octal in (r"\171", r"^foo\171bar$", r"\0", r"\07", r"\377"):
+            with self.subTest(valid_octal=valid_octal):
+                self.assertTrue(self._is_re2_compatible_regex(valid_octal))
+
+        for bad_backref in (r"\1", r"\2", r"\18", r"\12", r"\400"):
+            with self.subTest(bad_backref=bad_backref):
+                self.assertFalse(self._is_re2_compatible_regex(bad_backref))
 
         for non_re2 in (
             "^(?=ubuntu)ubuntu$",
@@ -5136,9 +5796,9 @@ class TestWorkflowRunners(unittest.TestCase):
     @staticmethod
     def _scan_gh_expr_fromjson_calls(
         expr_text: str,
-    ) -> list[tuple[int, int, str, list[str], str]]:
-        """Return ``(call_start, call_end, arg_text, decoded_string_literals, outside_strings_text)`` per ``fromJSON(...)`` call."""
-        calls: list[tuple[int, int, str, list[str], str]] = []
+    ) -> list[tuple[int, int, str, list[tuple[int, int, str]], str]]:
+        """Return ``(call_start, call_end, arg_text, lit_spans, outside_strings_text)`` per ``fromJSON(...)`` call."""
+        calls: list[tuple[int, int, str, list[tuple[int, int, str]], str]] = []
         lower = expr_text.lower()
         search_pos = 0
         length = len(expr_text)
@@ -5160,7 +5820,7 @@ class TestWorkflowRunners(unittest.TestCase):
             pos = arg_start
             quote: str | None = None
             str_start = 0
-            lits: list[str] = []
+            lits: list[tuple[int, int, str]] = []
             outside_parts: list[str] = []
             outside_seg_start = arg_start
             while pos < length and depth > 0:
@@ -5178,17 +5838,63 @@ class TestWorkflowRunners(unittest.TestCase):
                             pos += 2
                             continue
                         raw_lit = expr_text[str_start:pos]
-                        if quote == "'":
-                            lits.append(raw_lit.replace("''", "'"))
-                        else:
-                            lits.append(
-                                raw_lit.replace('\\"', '"').replace("\\\\", "\\")
+                        decoded_lit = (
+                            raw_lit.replace("''", "'")
+                            if quote == "'"
+                            else raw_lit.replace('\\"', '"').replace("\\\\", "\\")
+                        )
+                        lits.append(
+                            (
+                                str_start - 1 - arg_start,
+                                pos + 1 - arg_start,
+                                decoded_lit,
                             )
+                        )
                         quote = None
                         outside_seg_start = pos + 1
                     pos += 1
                 else:
                     if ch in ("'", '"'):
+                        prev_scan = pos - 1
+                        while prev_scan >= arg_start and expr_text[prev_scan] in (
+                            " ",
+                            "\t",
+                            "\r",
+                            "\n",
+                        ):
+                            prev_scan -= 1
+                        if prev_scan >= arg_start and expr_text[prev_scan] == "[":
+                            q_end = pos + 1
+                            while q_end < length:
+                                qch = expr_text[q_end]
+                                if ch == '"' and qch == "\\" and q_end + 1 < length:
+                                    q_end += 2
+                                    continue
+                                if qch == ch:
+                                    if (
+                                        ch == "'"
+                                        and q_end + 1 < length
+                                        and expr_text[q_end + 1] == "'"
+                                    ):
+                                        q_end += 2
+                                        continue
+                                    break
+                                q_end += 1
+                            after_q = q_end + 1
+                            while after_q < length and expr_text[after_q] in (
+                                " ",
+                                "\t",
+                                "\r",
+                                "\n",
+                            ):
+                                after_q += 1
+                            if (
+                                q_end < length
+                                and after_q < length
+                                and expr_text[after_q] == "]"
+                            ):
+                                pos = after_q + 1
+                                continue
                         outside_parts.append(expr_text[outside_seg_start:pos])
                         quote = ch
                         str_start = pos + 1
@@ -5266,6 +5972,451 @@ class TestWorkflowRunners(unittest.TestCase):
             idx = pos + 2
         return segments
 
+    _FORMAT_MAX_DEPTH = 16
+    _FORMAT_MAX_RESULT_LEN = 16384
+
+    @classmethod
+    def _expand_gh_expr_format_calls(
+        cls,
+        arg_text: str,
+        workflow_inputs: dict[str, list[tuple[str, tuple]]] | None = None,
+        anchors: dict[str, tuple] | None = None,
+        *,
+        _depth: int = 0,
+        _depth_truncated: list[bool] | None = None,
+        _in_template: bool = False,
+    ) -> tuple[list[str], list[tuple[int, int]]]:
+        """Expand ``format('...', arg0, ...)`` calls using string literals or known inputs."""
+        if _depth >= cls._FORMAT_MAX_DEPTH:
+            if _depth_truncated is not None:
+                l_txt = arg_text.lower()
+                p = 0
+                n = len(arg_text)
+                q: str | None = None
+                while p < n:
+                    c = arg_text[p]
+                    if q is not None:
+                        if q == '"' and c == "\\" and p + 1 < n:
+                            p += 2
+                            continue
+                        if c == q:
+                            if q == "'" and p + 1 < n and arg_text[p + 1] == "'":
+                                p += 2
+                                continue
+                            q = None
+                        p += 1
+                    elif c in ("'", '"'):
+                        q = c
+                        p += 1
+                    elif l_txt.startswith("format", p) and (
+                        p == 0
+                        or not (arg_text[p - 1].isalnum() or arg_text[p - 1] == "_")
+                    ):
+                        s = p + 6
+                        while s < n and arg_text[s] in (" ", "\t", "\r", "\n"):
+                            s += 1
+                        if s < n and arg_text[s] == "(":
+                            _depth_truncated[0] = True
+                            break
+                        p += 6
+                    else:
+                        p += 1
+            return [], []
+
+        def _decode_expr_str_lit(raw_token: str) -> str | None:
+            s = raw_token.strip()
+            if len(s) < 2 or s[0] not in ("'", '"'):
+                return None
+            q = s[0]
+            pos = 1
+            slen = len(s)
+            while pos < slen:
+                c = s[pos]
+                if q == '"' and c == "\\" and pos + 1 < slen:
+                    pos += 2
+                    continue
+                if c == q:
+                    if q == "'" and pos + 1 < slen and s[pos + 1] == "'":
+                        pos += 2
+                        continue
+                    if pos == slen - 1:
+                        inner = s[1:pos]
+                        if q == "'":
+                            return inner.replace("''", "'")
+                        return inner.replace('\\"', '"').replace("\\\\", "\\")
+                    return None
+                pos += 1
+            return None
+
+        cap_tok = "ubuntu-${{ format_depth_cap }}"
+        fmt_tok_re = re.compile(r"\{\{|\}\}|\{(\d+)\}")
+
+        def _is_risky_runner_cand(val: str) -> bool:
+            lv = val.lower()
+            return "ubuntu" in lv or "22.04" in lv or "${{" in lv
+
+        def _cap_arg_candidates(cands: list[str], limit: int = 16) -> list[str]:
+            uniq = list(dict.fromkeys(cands))
+            if len(uniq) <= limit:
+                return uniq
+            risky = [v for v in uniq if _is_risky_runner_cand(v)]
+            safe = [v for v in uniq if not _is_risky_runner_cand(v)]
+            if len(risky) > limit:
+                kept = risky[: limit - 1]
+                if cap_tok not in kept:
+                    kept.append(cap_tok)
+                else:
+                    kept = risky[:limit]
+                return kept
+            return (risky + safe)[:limit]
+
+        input_ref_re = re.compile(
+            r"\b(?:github\.event\.)?inputs(?:\.([A-Za-z0-9_-]+)|\[\s*(['\"])([A-Za-z0-9_-]+)\2\s*\])",
+            re.IGNORECASE,
+        )
+        def _resolve_format_arg_candidates(
+            raw_arg: str, *, is_template: bool
+        ) -> tuple[list[str], bool]:
+            stripped = raw_arg.strip()
+            lit_val = _decode_expr_str_lit(stripped)
+            if lit_val is not None:
+                return [lit_val], False
+            m_inp = input_ref_re.fullmatch(stripped)
+            if m_inp and workflow_inputs is not None:
+                inp_name = (m_inp.group(1) or m_inp.group(3) or "").lower()
+                vals = [
+                    s_txt
+                    for _sk, inp_node in workflow_inputs.get(inp_name, ())
+                    for _ln, s_txt in cls._iter_resolved_yaml_scalars(
+                        inp_node, anchors or {}
+                    )
+                ]
+                uniq = list(dict.fromkeys(vals))
+                if uniq:
+                    return _cap_arg_candidates(uniq, 16), False
+            arg_truncated = [False]
+            in_tpl_subtree = _in_template or is_template
+            nested_vals, nested_spans = cls._expand_gh_expr_format_calls(
+                stripped,
+                workflow_inputs,
+                anchors,
+                _depth=_depth + 1,
+                _depth_truncated=arg_truncated,
+                _in_template=in_tpl_subtree,
+            )
+
+            def _apply_truncation(cands: list[str]) -> list[str]:
+                if not arg_truncated[0]:
+                    return cands
+                if in_tpl_subtree:
+                    if _depth_truncated is not None:
+                        _depth_truncated[0] = True
+                    return cands
+                if cap_tok not in cands:
+                    return cands + [cap_tok]
+                return cands
+
+            if nested_spans == [(0, len(stripped))]:
+                candidates = _apply_truncation(list(nested_vals))
+                return _cap_arg_candidates(candidates, 16), arg_truncated[0]
+
+            candidates = _cap_arg_candidates(list(nested_vals), 16)
+            outside_rem_parts: list[str] = []
+            idx = 0
+            slen = len(stripped)
+            paren_is_call: list[bool] = []
+            call_depth = 0
+            while idx < slen:
+                in_nested = False
+                for ns, ne in nested_spans:
+                    if ns <= idx < ne:
+                        idx = ne
+                        in_nested = True
+                        break
+                if in_nested:
+                    continue
+                c = stripped[idx]
+                if c == "(":
+                    prev_s = idx - 1
+                    while prev_s >= 0 and stripped[prev_s] in (" ", "\t", "\r", "\n"):
+                        prev_s -= 1
+                    is_call = prev_s >= 0 and (
+                        stripped[prev_s].isalnum() or stripped[prev_s] in ("_", "]")
+                    )
+                    paren_is_call.append(is_call)
+                    if is_call:
+                        call_depth += 1
+                    outside_rem_parts.append(c)
+                    idx += 1
+                    continue
+                if c == ")":
+                    if paren_is_call:
+                        if paren_is_call.pop() and call_depth > 0:
+                            call_depth -= 1
+                    outside_rem_parts.append(c)
+                    idx += 1
+                    continue
+                if c in ("'", '"'):
+                    prev_s = idx - 1
+                    while prev_s >= 0 and stripped[prev_s] in (" ", "\t", "\r", "\n"):
+                        prev_s -= 1
+                    is_br = prev_s >= 0 and stripped[prev_s] == "["
+                    q_end = idx + 1
+                    while q_end < slen:
+                        qc = stripped[q_end]
+                        if c == '"' and qc == "\\" and q_end + 1 < slen:
+                            q_end += 2
+                            continue
+                        if qc == c:
+                            if c == "'" and q_end + 1 < slen and stripped[q_end + 1] == "'":
+                                q_end += 2
+                                continue
+                            break
+                        q_end += 1
+                    after_s = q_end + 1
+                    while after_s < slen and stripped[after_s] in (" ", "\t", "\r", "\n"):
+                        after_s += 1
+                    if is_br and q_end < slen and after_s < slen and stripped[after_s] == "]":
+                        outside_rem_parts.append(stripped[idx : after_s + 1])
+                        idx = after_s + 1
+                        continue
+                    if q_end < slen:
+                        if call_depth == 0:
+                            dec = _decode_expr_str_lit(stripped[idx : q_end + 1])
+                            if dec is not None and dec not in candidates:
+                                candidates.append(dec)
+                        idx = q_end + 1
+                        continue
+                outside_rem_parts.append(c)
+                idx += 1
+
+            outside_rem = "".join(outside_rem_parts)
+            resolved_inps: set[str] = set()
+            if workflow_inputs is not None:
+                for dot_in, _q, br_in in input_ref_re.findall(outside_rem):
+                    inp_name = (dot_in or br_in).lower()
+                    vals = [
+                        s_txt
+                        for _sk, inp_node in workflow_inputs.get(inp_name, ())
+                        for _ln, s_txt in cls._iter_resolved_yaml_scalars(
+                            inp_node, anchors or {}
+                        )
+                    ]
+                    if vals:
+                        resolved_inps.add(inp_name)
+                        for v in _cap_arg_candidates(vals, 16):
+                            if v not in candidates:
+                                candidates.append(v)
+
+            candidates = _apply_truncation(candidates)
+
+            def _drop_resolved(m: re.Match[str]) -> str:
+                nm = (m.group(1) or m.group(3) or "").lower()
+                return "" if nm in resolved_inps else m.group(0)
+
+            leftover = input_ref_re.sub(_drop_resolved, outside_rem)
+            if re.search(r"[A-Za-z0-9_]", leftover):
+                if is_template:
+                    return _cap_arg_candidates(candidates, 16), arg_truncated[0]
+                fb = "${{ " + stripped + " }}"
+                if fb not in candidates:
+                    candidates.append(fb)
+            return _cap_arg_candidates(candidates, 16), arg_truncated[0]
+
+        lower = arg_text.lower()
+        length = len(arg_text)
+        scan_pos = 0
+        formatted_out: list[str] = []
+        expanded_spans: list[tuple[int, int]] = []
+        outer_quote: str | None = None
+        while scan_pos < length:
+            qch = arg_text[scan_pos]
+            if outer_quote is not None:
+                if outer_quote == '"' and qch == "\\" and scan_pos + 1 < length:
+                    scan_pos += 2
+                    continue
+                if qch == outer_quote:
+                    if (
+                        outer_quote == "'"
+                        and scan_pos + 1 < length
+                        and arg_text[scan_pos + 1] == "'"
+                    ):
+                        scan_pos += 2
+                        continue
+                    outer_quote = None
+                scan_pos += 1
+                continue
+            if qch in ("'", '"'):
+                outer_quote = qch
+                scan_pos += 1
+                continue
+            if not (
+                lower.startswith("format", scan_pos)
+                and (
+                    scan_pos == 0
+                    or not (
+                        arg_text[scan_pos - 1].isalnum()
+                        or arg_text[scan_pos - 1] == "_"
+                    )
+                )
+            ):
+                scan_pos += 1
+                continue
+            hit = scan_pos
+            scan = hit + 6
+            while scan < length and arg_text[scan] in (" ", "\t", "\r", "\n"):
+                scan += 1
+            if scan >= length or arg_text[scan] != "(":
+                scan_pos = hit + 6
+                continue
+            args: list[str] = []
+            cur_start = scan + 1
+            pos = cur_start
+            pdepth = 1
+            bdepth = 0
+            quote: str | None = None
+            while pos < length and pdepth > 0:
+                ch = arg_text[pos]
+                if quote is not None:
+                    if quote == '"' and ch == "\\" and pos + 1 < length:
+                        pos += 2
+                        continue
+                    if ch == quote:
+                        if (
+                            quote == "'"
+                            and pos + 1 < length
+                            and arg_text[pos + 1] == "'"
+                        ):
+                            pos += 2
+                            continue
+                        quote = None
+                    pos += 1
+                else:
+                    if ch in ("'", '"'):
+                        quote = ch
+                    elif ch == "(":
+                        pdepth += 1
+                    elif ch == ")":
+                        pdepth -= 1
+                        if pdepth == 0:
+                            args.append(arg_text[cur_start:pos].strip())
+                            pos += 1
+                            break
+                    elif ch == "[":
+                        bdepth += 1
+                    elif ch == "]":
+                        if bdepth > 0:
+                            bdepth -= 1
+                    elif ch == "," and pdepth == 1 and bdepth == 0:
+                        args.append(arg_text[cur_start:pos].strip())
+                        cur_start = pos + 1
+                    pos += 1
+            if pdepth != 0 or not args:
+                scan_pos = hit + 6
+                continue
+            fmt_candidates, tpl_truncated = _resolve_format_arg_candidates(
+                args[0], is_template=True
+            )
+            if not fmt_candidates:
+                scan_pos = pos if tpl_truncated else scan + 1
+                continue
+            scan_pos = pos
+            arg_val_lists: list[list[str]] = []
+            for raw_arg in args[1:]:
+                arg_cands, _ = _resolve_format_arg_candidates(
+                    raw_arg, is_template=False
+                )
+                arg_val_lists.append(arg_cands)
+
+            combos: list[tuple[str, ...]] = [()]
+            combos_overflow = False
+            for vals in arg_val_lists:
+                next_combos: list[tuple[str, ...]] = []
+                for prefix in combos:
+                    for v in vals:
+                        if len(next_combos) >= 64:
+                            combos_overflow = True
+                            break
+                        next_combos.append(prefix + (v,))
+                    if combos_overflow:
+                        break
+                combos = next_combos
+
+            if combos_overflow and any(
+                any(_is_risky_runner_cand(v) for v in vals)
+                for vals in arg_val_lists
+            ):
+                prioritized_lists = [
+                    [v for v in vals if _is_risky_runner_cand(v)] or vals
+                    for vals in arg_val_lists
+                ]
+                p_combos: list[tuple[str, ...]] = [()]
+                p_overflow = False
+                for vals in prioritized_lists:
+                    next_p: list[tuple[str, ...]] = []
+                    for prefix in p_combos:
+                        for v in vals:
+                            if len(next_p) >= 64:
+                                p_overflow = True
+                                break
+                            next_p.append(prefix + (v,))
+                        if p_overflow:
+                            break
+                    p_combos = next_p
+                seen_combos = set(combos)
+                for pc in p_combos:
+                    if pc not in seen_combos:
+                        combos.append(pc)
+                        seen_combos.add(pc)
+                if p_overflow:
+                    if _in_template:
+                        if _depth_truncated is not None:
+                            _depth_truncated[0] = True
+                    else:
+                        cap_tuple = tuple(cap_tok for _ in arg_val_lists)
+                        if cap_tuple not in seen_combos:
+                            combos.append(cap_tuple)
+
+            if combos and fmt_candidates:
+                expanded_spans.append((hit, pos))
+            for cand_fmt in fmt_candidates:
+                for cvals in combos:
+                    proj_len = len(cand_fmt)
+                    oversized = proj_len > cls._FORMAT_MAX_RESULT_LEN
+                    if not oversized:
+                        for m in fmt_tok_re.finditer(cand_fmt):
+                            tok = m.group(0)
+                            if tok in ("{{", "}}"):
+                                proj_len -= 1
+                            else:
+                                idx = int(m.group(1))
+                                if 0 <= idx < len(cvals):
+                                    proj_len += len(cvals[idx]) - len(tok)
+                                    if proj_len > cls._FORMAT_MAX_RESULT_LEN:
+                                        oversized = True
+                                        break
+                    if oversized:
+                        if _in_template:
+                            if _depth_truncated is not None:
+                                _depth_truncated[0] = True
+                        elif cap_tok not in formatted_out:
+                            formatted_out.append(cap_tok)
+                        continue
+
+                    def _sub_fmt(
+                        m: re.Match[str], _vals: tuple[str, ...] = cvals
+                    ) -> str:
+                        tok = m.group(0)
+                        if tok == "{{":
+                            return "{"
+                        if tok == "}}":
+                            return "}"
+                        idx = int(m.group(1))
+                        return _vals[idx] if 0 <= idx < len(_vals) else tok
+
+                    formatted_out.append(fmt_tok_re.sub(_sub_fmt, cand_fmt))
+        return formatted_out, expanded_spans
+
     @classmethod
     def _eval_fromjson_expr_segment(
         cls,
@@ -5273,6 +6424,8 @@ class TestWorkflowRunners(unittest.TestCase):
         expr_body: str,
         workflow_inputs: dict[str, list[tuple[str, tuple]]] | None = None,
         anchors: dict[str, tuple] | None = None,
+        *,
+        for_path_traversal: bool = False,
     ) -> tuple[list[tuple], list[str]]:
         """Evaluate one ``${{ ... }}`` expression containing ``fromJSON(...)``."""
         calls = cls._scan_gh_expr_fromjson_calls(expr_body)
@@ -5290,15 +6443,35 @@ class TestWorkflowRunners(unittest.TestCase):
             rem_parts.append(expr_body[rem_cursor:call_start])
             rem_cursor = call_end
             parsed_any_for_call = False
-            for lit in lits:
+            depth_truncated = [False]
+            formatted_lits, format_spans = cls._expand_gh_expr_format_calls(
+                arg_text,
+                workflow_inputs,
+                anchors,
+                _depth_truncated=depth_truncated,
+            )
+            extra_lits = [
+                lit_val
+                for lit_start, lit_end, lit_val in lits
+                if not any(
+                    fs <= lit_start and lit_end <= fe
+                    for fs, fe in format_spans
+                )
+            ]
+            candidate_lits = formatted_lits + extra_lits
+            for lit in candidate_lits:
                 try:
                     parsed_obj = json.loads(lit)
                 except ValueError:
+                    if "ubuntu-${{ format_depth_cap }}" in lit:
+                        depth_truncated[0] = True
                     continue
                 parsed_nodes.append(
                     cls._json_value_to_yaml_ast(parsed_obj, lineno)
                 )
                 parsed_any_for_call = True
+            if depth_truncated[0]:
+                residuals.append("ubuntu-${{ format_depth_cap }}")
             parsed_input_names: set[str] = set()
             if workflow_inputs is not None:
                 for dot_in, _q, br_in in input_ref_re.findall(outside_text):
@@ -5326,7 +6499,12 @@ class TestWorkflowRunners(unittest.TestCase):
                             )
                             parsed_any_for_call = True
                     parsed_nodes.extend(inp_parsed)
-                    if all_entries_parsed and inp_parsed:
+                    if (
+                        for_path_traversal
+                        and all_entries_parsed
+                        and inp_parsed
+                        and all(n[0] in ("map", "seq") for n in inp_parsed)
+                    ):
                         parsed_input_names.add(inp_name)
             if parsed_any_for_call:
                 def _strip_parsed_input(m: re.Match[str]) -> str:
@@ -5354,6 +6532,8 @@ class TestWorkflowRunners(unittest.TestCase):
         val_text: str,
         workflow_inputs: dict[str, list[tuple[str, tuple]]] | None = None,
         anchors: dict[str, tuple] | None = None,
+        *,
+        for_path_traversal: bool = False,
     ) -> tuple[list[tuple], list[tuple[int, str]]]:
         """Parse ``fromJSON(...)`` payloads into AST nodes plus fallback scalars."""
         if "fromjson" not in val_text.lower():
@@ -5361,12 +6541,17 @@ class TestWorkflowRunners(unittest.TestCase):
         segments = cls._split_gh_expr_segments(val_text)
         if len(segments) == 1 and segments[0][0]:
             parsed_nodes, residuals = cls._eval_fromjson_expr_segment(
-                lineno, segments[0][1], workflow_inputs, anchors
+                lineno,
+                segments[0][1],
+                workflow_inputs,
+                anchors,
+                for_path_traversal=for_path_traversal,
             )
             return parsed_nodes, [(lineno, res) for res in residuals]
 
         max_combinations = 64
         seg_options: list[list[str]] = []
+        seg_unique_vals: list[list[str]] = []
         truncated_segs: set[int] = set()
         fallback_scalars: list[tuple[int, str]] = []
         seen_fallbacks: set[str] = set()
@@ -5379,13 +6564,19 @@ class TestWorkflowRunners(unittest.TestCase):
         for seg_idx, (is_expr, seg_text) in enumerate(segments):
             if not is_expr:
                 seg_options.append([seg_text])
+                seg_unique_vals.append([seg_text])
             elif "fromjson" not in seg_text.lower():
                 expr_lit = "${{" + seg_text + "}}"
                 seg_options.append([expr_lit])
+                seg_unique_vals.append([expr_lit])
                 _emit_fallback(expr_lit)
             else:
                 seg_nodes, seg_residuals = cls._eval_fromjson_expr_segment(
-                    lineno, seg_text, workflow_inputs, anchors
+                    lineno,
+                    seg_text,
+                    workflow_inputs,
+                    anchors,
+                    for_path_traversal=for_path_traversal,
                 )
                 scalar_vals = [
                     s_txt
@@ -5406,6 +6597,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 if not opts:
                     opts = ["${{" + seg_text + "}}"]
                 seg_options.append(opts)
+                seg_unique_vals.append(unique_vals)
                 for res in seg_residuals:
                     _emit_fallback(res)
 
@@ -5421,13 +6613,97 @@ class TestWorkflowRunners(unittest.TestCase):
             for combo in combos:
                 _emit_fallback(combo)
         else:
-            template_stub = "".join(
+            stub_pieces = [
                 opts[0]
                 if len(opts) == 1 and seg_idx not in truncated_segs
                 else "${{ ... }}"
                 for seg_idx, opts in enumerate(seg_options)
-            )
-            _emit_fallback(template_stub)
+            ]
+            empty_collapsed_pieces = [
+                ""
+                if (len(opts) > 1 or seg_idx in truncated_segs)
+                and "" in seg_unique_vals[seg_idx]
+                else stub_pieces[seg_idx]
+                for seg_idx, opts in enumerate(seg_options)
+            ]
+            _emit_fallback("".join(stub_pieces))
+            if len(seg_options) > 1:
+                for p_idx, opts in enumerate(seg_options):
+                    has_later_seg = p_idx + 1 < len(seg_options)
+                    if (
+                        len(opts) > 1 and has_later_seg
+                    ) or p_idx in truncated_segs:
+                        stub_opts = list(opts)
+                        for extra_v in seg_unique_vals[p_idx][max_combinations:]:
+                            if "ubuntu" in extra_v.lower() and extra_v not in stub_opts:
+                                stub_opts.append(extra_v)
+                        for opt in stub_opts:
+                            _emit_fallback(
+                                "".join(
+                                    opt if k == p_idx else stub_pieces[k]
+                                    for k in range(len(seg_options))
+                                )
+                            )
+                            if empty_collapsed_pieces != stub_pieces:
+                                _emit_fallback(
+                                    "".join(
+                                        opt
+                                        if k == p_idx
+                                        else empty_collapsed_pieces[k]
+                                        for k in range(len(seg_options))
+                                    )
+                                )
+                for p_idx in range(len(seg_options)):
+                    ubuntu_opts = [
+                        v
+                        for v in seg_unique_vals[p_idx]
+                        if "ubuntu" in v.lower()
+                    ][:16]
+                    if not ubuntu_opts:
+                        continue
+                    before_p = "".join(stub_pieces[:p_idx])
+                    for q_idx in range(p_idx + 1, len(seg_options)):
+                        mid_seps: list[str] = [""]
+                        reachable = True
+                        for m_idx in range(p_idx + 1, q_idx):
+                            m_opts = seg_options[m_idx]
+                            if (
+                                len(m_opts) == 1
+                                and m_idx not in truncated_segs
+                            ):
+                                mid_seps = [s + m_opts[0] for s in mid_seps]
+                            else:
+                                join_toks = [
+                                    t
+                                    for t in ("", "-")
+                                    if t in seg_unique_vals[m_idx]
+                                ]
+                                if not join_toks:
+                                    reachable = False
+                                    break
+                                mid_seps = [
+                                    s + t for s in mid_seps for t in join_toks
+                                ][:4]
+                        if not reachable:
+                            continue
+                        ver_opts = [
+                            v
+                            for v in seg_unique_vals[q_idx]
+                            if "22.04" in v or "${{" in v
+                        ][:16]
+                        if not ver_opts:
+                            continue
+                        after_q = "".join(stub_pieces[q_idx + 1 :])
+                        for opt_p in ubuntu_opts:
+                            for sep in mid_seps:
+                                for opt_q in ver_opts:
+                                    _emit_fallback(
+                                        before_p
+                                        + opt_p
+                                        + sep
+                                        + opt_q
+                                        + after_q
+                                    )
             for opts in seg_options:
                 if len(opts) > 1:
                     for o in opts:
@@ -5650,7 +6926,11 @@ class TestWorkflowRunners(unittest.TestCase):
             )
         if node[0] == "scalar":
             fj_nodes, fj_fallbacks = cls._expand_fromjson_scalar_to_nodes(
-                node[1], node[2], workflow_inputs, anchors
+                node[1],
+                node[2],
+                workflow_inputs,
+                anchors,
+                for_path_traversal=True,
             )
             if fj_nodes or fj_fallbacks:
                 out_fj: list[tuple[int, str]] = list(fj_fallbacks)
@@ -5730,7 +7010,11 @@ class TestWorkflowRunners(unittest.TestCase):
             return []
         if resolved[0] == "scalar" and expand_matrix_scalar:
             fj_nodes, fj_fallbacks = cls._expand_fromjson_scalar_to_nodes(
-                resolved[1], resolved[2], workflow_inputs, anchors
+                resolved[1],
+                resolved[2],
+                workflow_inputs,
+                anchors,
+                for_path_traversal=True,
             )
             out_fj: list[tuple[int, str]] = list(fj_fallbacks)
             for fj_node in fj_nodes:
@@ -5977,7 +7261,7 @@ class TestWorkflowRunners(unittest.TestCase):
             re.IGNORECASE,
         )
         matrix_seg_re = re.compile(
-            r"\.([A-Za-z0-9_-]+)|\[\s*['\"]([^'\"]+)['\"]\s*\]"
+            r"\.([A-Za-z0-9_-]+)|\[\s*(['\"])([^'\"]+)\2\s*\]"
         )
         input_ref_re = re.compile(
             r"\b(?:github\.event\.)?inputs(?:\.([A-Za-z0-9_-]+)|\[\s*(['\"])([A-Za-z0-9_-]+)\2\s*\])",
@@ -6017,7 +7301,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 for suffix in matrix_expr_re.findall(cleaned):
                     segs = tuple(
                         (dot_s or br_s).lower()
-                        for dot_s, br_s in matrix_seg_re.findall(suffix)
+                        for dot_s, _mq, br_s in matrix_seg_re.findall(suffix)
                         if (dot_s or br_s)
                     )
                     if segs and segs not in seen_matrix_paths:
@@ -6135,7 +7419,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 return True
             return bool(
                 re.fullmatch(
-                    r"v?\d+(?:\.[0-9A-Za-z._-]+)*", clean, re.IGNORECASE
+                    r"v?\d[-._A-Za-z0-9+]*", clean, re.IGNORECASE
                 )
             )
 
@@ -7381,6 +8665,16 @@ class TestWorkflowRunners(unittest.TestCase):
         """fromJSON(...) payloads in strategy.matrix are parsed along remaining
         matrix.* path segments so deprecated runners are caught while sibling
         keys and unrelated dynamic fromJSON expressions do not false-positive."""
+        def _nest_fmt(expr: str, depth: int) -> str:
+            for _ in range(depth):
+                expr = f"format('{{0}}', {expr})"
+            return expr
+
+        def _nest_tpl(expr: str, depth: int) -> str:
+            for _ in range(depth):
+                expr = f"format({expr})"
+            return expr
+
         bad_workflows = (
             (
                 "jobs:\n"
@@ -7422,14 +8716,278 @@ class TestWorkflowRunners(unittest.TestCase):
                 "on:\n"
                 "  workflow_dispatch:\n"
                 "    inputs:\n"
-                "      os:\n"
-                "        default: ubuntu-22.04\n"
+                "      ver:\n"
+                "        default: '22.04'\n"
                 "jobs:\n"
                 "  build:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        target: ${{ fromJSON(format('[{\"runner\":\"{0}\"}]', inputs.os)) }}\n"
+                "        target: ${{ fromJSON(format('[{\"runner\":\"ubuntu-{0}\"}]', inputs.ver)) }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_call:\n"
+                "    inputs:\n"
+                "      version:\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-${{ fromJSON(inputs.version) }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      version:\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-${{ fromJSON(inputs.version) }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      runner-labels:\n"
+                "        options:\n"
+                "          - '[\"ubuntu-22.04\"]'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(inputs['runner-labels'] || '[\"ubuntu-24.04\"]') }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target-cfg: '[{\"runner\":\"ubuntu-22.04\"}]'\n"
+                "    runs-on: ${{ fromJSON(matrix['target-cfg'] || '[{\"runner\":\"ubuntu-24.04\"}]') }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(inputs.use_fmt && format('[\"ubuntu-{0}\"]', inputs.ver) || '[\"ubuntu-22.04\"]') }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(format('[{\"runner\":\"ubuntu-{0}\"}]', inputs.ver) || '[{\"runner\":\"ubuntu-22.04\"}]') }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        default: '22.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(inputs.note == 'bad format(' && format('[\"ubuntu-{0}\"]', inputs.ver)) }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        default: '22.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(inputs.note == \"bad format(\" && format('[\"ubuntu-{0}\"]', inputs.ver)) }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        default: '22.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(my_format('x') || format('[\"ubuntu-{0}\"]', inputs.ver)) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: \"${{ fromJSON(format('[\\\"{0}\\\"]', format('ubuntu-{0}', '22.04'))) }}\"\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: \"${{ fromJSON(format(format('[\\\"{0}\\\"]', 'ubuntu-22.04'))) }}\"\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: \"${{ fromJSON(format(unknown_fn(format('[\\\"{0}\\\"]', 'ubuntu-22.04')))) }}\"\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: \"${{ fromJSON(format(unknown_fn('x'), format('[\\\"ubuntu-{0}\\\"]', '22.04'))) }}\"\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      custom:\n"
+                "        default: \"\"\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}\"]', format('{0}', inputs.custom) || 'ubuntu-22.04')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format(format('{0}', '[\"{0}\"]') && '[\"ubuntu-22.04\"]', 'ubuntu-24.04')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}\"]', format('{0}', format('{0}', format('{0}', format('{0}-{1}', 'ubuntu', '22.04')))))) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(format('[{\"runner\":\"{0}\"}]', format('{0}', format('{0}', format('{0}', format('{0}-{1}', 'ubuntu', '22.04')))))) }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}\"]', format('{0}', format('{0}', format('{0}', format('{0}{1}-{2}', 'ub', 'untu', '22.04')))))) }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      os:\n"
+                "        default: '22.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}\"]', format('{0}', format('{0}', format('{0}', format('ubuntu-{0}', inputs.os)))))) }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      os:\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}\"]', "
+                + _nest_fmt("format('ubuntu-{0}', inputs.os)", 16)
+                + ")) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}{1}-{2}\"]', "
+                + _nest_fmt("'ub'", 4)
+                + ", 'untu', '22.04')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}-{1}\"]', format('{0}{1}', "
+                + _nest_fmt("'ub'", 3)
+                + ", 'untu'), '22.04')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}{1}-{2}\"]', 'ub', "
+                + _nest_fmt("'untu'", 4)
+                + ", '22.04')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}-{1}\"]', 'ubuntu', "
+                + _nest_fmt("'22.04'", 4)
+                + ")) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format("
+                + _nest_fmt("'[\"ubuntu-{0}\"]'", 4)
+                + ", '22.04')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format("
+                + _nest_fmt("'[\"ubuntu-{0}\"]'", 5)
+                + " || '[\"macos-15\"]', '22.04')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format("
+                + _nest_tpl("'[\"ubuntu-22.04\"]'", 5)
+                + ")) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format("
+                + _nest_fmt("'[\"ubuntu-{0}\"]'", 16)
+                + ", '22.04')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format("
+                + _nest_fmt("'[\"ubuntu-{0}\"]'", 16)
+                + " || '[\"macos-15\"]', '22.04')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format("
+                + _nest_tpl("'[\"ubuntu-22.04\"]'", 16)
+                + " || '[\"macos-15\"]')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}{1}-{2}\"]', "
+                + _nest_fmt("'ub'", 16)
+                + ", 'untu', '22.04')) }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      tpl:\n"
+                "        default: '\"{0}-{1}\"'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format(inputs.tpl, 'ubuntu', '22.04')) }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      tpl:\n"
+                "        default: '\"ubuntu-{0}\"'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format(inputs['tpl'] || '\"macos-{0}\"', '22.04')) }}\n"
             ),
             (
                 "jobs:\n"
@@ -7545,6 +9103,145 @@ class TestWorkflowRunners(unittest.TestCase):
                 "        target: ${{ fromJSON(needs.prep.outputs.targets) }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
             ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(format('[{\"runner\":\"ubuntu-{0}\",\"cache\":\"ubuntu-22.04\"}]', inputs.ver)) }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(inputs.use_fmt && format('[{\"runner\":\"ubuntu-{0}\",\"cache\":\"ubuntu-22.04\"}]', inputs.ver) || '[{\"runner\":\"ubuntu-24.04\",\"cache\":\"ubuntu-22.04\"}]') }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(inputs.note == 'bad format(' && format('[\"ubuntu-{0}\"]', inputs.ver)) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: \"${{ fromJSON(format('[\\\"{0}\\\"]', format('ubuntu-{0}', '24.04'))) }}\"\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      custom:\n"
+                "        default: ubuntu-24.04\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}\"]', format('{0}', inputs.custom) || 'ubuntu-24.04')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format(format('{0}', '[\"{0}\"]') && '[\"ubuntu-24.04\"]', 'ubuntu-24.04')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}\"]', format('{0}', format('{0}', format('{0}-{1}', 'ubuntu', '24.04'))))) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}\"]', format('{0}', format('{0}', format('{0}', format('{0}-{1}', 'macos', '15')))))) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(format('[{\"runner\":\"{0}\",\"cache\":\"ubuntu-22.04\",\"other\":\"ubuntu-24.04\"}]', format('{0}', format('{0}', format('{0}', format('{0}-{1}', 'macos', '15')))))) }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(format('[{\"runner\":\"ubuntu-24.04\",\"cache\":\"{0}\"}]', format('{0}', format('{0}', format('{0}', format('{0}-{1}', 'ubuntu', '22.04')))))) }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      tpl:\n"
+                "        default: '\"{0}-{1}\"'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format(inputs.tpl, 'ubuntu', '24.04')) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ inputs['runner-labels'] == 'ubuntu-22.04' && 'ubuntu-24.04' || 'macos-15' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON('[\"ubuntu\", \"macos\"]') }}-${{ fromJSON('[\"24.04\", \"15\"]') }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      os:\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}\"]', format('{0}', format('{0}', format('{0}', format('ubuntu-{0}', inputs.os)))))) }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(format('[{\"runner\":\"ubuntu-24.04\",\"cache\":\"{0}\"}]', "
+                + _nest_fmt("'ubuntu-22.04'", 16)
+                + ")) }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: ${{ fromJSON(format('[{\"runner\":\"ubuntu-24.04\",\"cache\":\"{0}\"}]', format("
+                + _nest_fmt("'x'", 16)
+                + ", '22.04'))) }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ fromJSON(format("
+                + _nest_fmt("'[\"macos-{0}\"]'", 5)
+                + ", '15')) }}\n"
+            ),
         )
         for wf_text in clean_workflows:
             with self.subTest(clean_wf=wf_text.strip()):
@@ -7596,6 +9293,140 @@ class TestWorkflowRunners(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         self._assert_no_deprecated_ubuntu_22_04(wf_dir)
 
+        # Two-segment composite overflow emits per-option prefix stubs (catching ubuntu-${{ ... }})
+        # without false positives on non-ubuntu prefixes.
+        ver33_json = json.dumps([f"24.04-{i}" for i in range(32)] + ["22.04"])
+        with tempfile.TemporaryDirectory(prefix="wf_fj_2seg_bad_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                f"jobs:\n  build:\n    runs-on: ${{{{ fromJSON('[\"ubuntu\", \"macos\"]') }}}}-${{{{ fromJSON('{ver33_json}') }}}}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        with tempfile.TemporaryDirectory(prefix="wf_fj_2seg_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                f"jobs:\n  build:\n    runs-on: ${{{{ fromJSON('[\"macos\", \"windows\"]') }}}}-${{{{ fromJSON('{ver33_json}') }}}}\n",
+                encoding="utf-8",
+            )
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # Truncated segment 0 (>64 options with trailing ubuntu) combined with a literal -22.04
+        # suffix must be caught, while -24.04 remains clean, plus the mirrored ubuntu-${{ ... }}.
+        seg0_trunc_ubuntu = json.dumps([f"macos-{i}" for i in range(64)] + ["ubuntu"])
+        with tempfile.TemporaryDirectory(prefix="wf_fj_trunc_lit_bad_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                f"jobs:\n  build:\n    runs-on: ${{{{ fromJSON('{seg0_trunc_ubuntu}') }}}}-22.04\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        with tempfile.TemporaryDirectory(prefix="wf_fj_trunc_lit_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                f"jobs:\n  build:\n    runs-on: ${{{{ fromJSON('{seg0_trunc_ubuntu}') }}}}-24.04\n",
+                encoding="utf-8",
+            )
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        seg1_trunc_ver = json.dumps([str(i) for i in range(64)] + ["22.04"])
+        with tempfile.TemporaryDirectory(prefix="wf_fj_trunc_mirror_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                f"jobs:\n  build:\n    runs-on: ubuntu-${{{{ fromJSON('{seg1_trunc_ver}') }}}}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # 3-segment overflow where middle non-truncated segment precedes literal -22.04 suffix.
+        seg1_mid_33 = json.dumps([f"macos-{i}" for i in range(32)] + ["ubuntu"])
+        with tempfile.TemporaryDirectory(prefix="wf_fj_3seg_lit_bad_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n  build:\n    runs-on: ${{ fromJSON('[\"\", \"self-hosted-\"]') }}${{ fromJSON('"
+                + seg1_mid_33
+                + "') }}-22.04\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        with tempfile.TemporaryDirectory(prefix="wf_fj_3seg_lit_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n  build:\n    runs-on: ${{ fromJSON('[\"\", \"self-hosted-\"]') }}${{ fromJSON('"
+                + seg1_mid_33
+                + "') }}-24.04\n",
+                encoding="utf-8",
+            )
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # 3- and 4-segment overflows with ubuntu + optional empty/dash separator + -22.04/22.04
+        # catch all deprecated variants while keeping safe -24.04 controls clean.
+        ub_a10 = json.dumps(["ubuntu"] + [f"x-{i}" for i in range(9)])
+        sep_b10 = json.dumps(["", "-a"] + [f"-b{i}" for i in range(8)])
+        sep_dash10 = json.dumps(["", "-"] + [f"-b{i}" for i in range(8)])
+        ver_c10_bad = json.dumps(["-22.04"] + [f"-24.{i}" for i in range(9)])
+        ver_c10_num_bad = json.dumps(["22.04"] + [f"24.{i}" for i in range(9)])
+        ver_c10_ok = json.dumps(["-24.04"] + [f"-24.{i}" for i in range(9)])
+        for bad_dyn_wf in (
+            "jobs:\n  b:\n    runs-on: \"${{ fromJSON('" + ub_a10 + "') }}${{ fromJSON('" + sep_b10 + "') }}-22.04\"\n",
+            "jobs:\n  b:\n    runs-on: \"ubuntu${{ fromJSON('" + sep_b10 + "') }}${{ fromJSON('" + ver_c10_bad + "') }}\"\n",
+            "jobs:\n  b:\n    runs-on: \"${{ fromJSON('" + ub_a10 + "') }}${{ fromJSON('" + sep_dash10 + "') }}${{ fromJSON('" + ver_c10_num_bad + "') }}\"\n",
+        ):
+            with self.subTest(bad_dyn_wf=bad_dyn_wf.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_fj_dyn_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(bad_dyn_wf, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        for ok_dyn_wf in (
+            "jobs:\n  b:\n    runs-on: \"${{ fromJSON('" + ub_a10 + "') }}${{ fromJSON('" + sep_b10 + "') }}-24.04\"\n",
+            "jobs:\n  b:\n    runs-on: \"ubuntu${{ fromJSON('" + sep_b10 + "') }}${{ fromJSON('" + ver_c10_ok + "') }}\"\n",
+        ):
+            with self.subTest(ok_dyn_wf=ok_dyn_wf.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_fj_dyn_ok_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(ok_dyn_wf, encoding="utf-8")
+                    self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # Deep 20-level nested format(...) calls terminate rapidly without exponential blowup.
+        for label, wf_deep in (
+            (
+                "tpl_20",
+                "jobs:\n  b:\n    runs-on: ${{ fromJSON("
+                + _nest_tpl("'[\"macos-15\"]'", 20)
+                + ") }}\n",
+            ),
+            (
+                "val_20",
+                "jobs:\n  b:\n    runs-on: ${{ fromJSON(format('[\"{0}\"]', "
+                + _nest_fmt("'macos-15'", 20)
+                + ")) }}\n",
+            ),
+        ):
+            with self.subTest(deep_timing=label):
+                with tempfile.TemporaryDirectory(prefix="wf_fj_20deep_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_deep, encoding="utf-8")
+                    t_start = time.monotonic()
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+                    self.assertLess(time.monotonic() - t_start, 0.5)
+
+        dt_tpl = [False]
+        vals_tpl, spans_tpl = self._expand_gh_expr_format_calls(
+            _nest_tpl("'[\"macos-15\"]'", 18),
+            _depth_truncated=dt_tpl,
+        )
+        self.assertEqual((vals_tpl, spans_tpl, dt_tpl), ([], [], [True]))
+
     def test_predicate_only_inputs_not_collected_as_runners(self):
         """Inputs referenced only inside boolean predicates (startsWith, contains,
         endsWith, ==, !=) are not collected as runner values, while value-position
@@ -7637,6 +9468,95 @@ class TestWorkflowRunners(unittest.TestCase):
             (wf_dir / "ci.yml").write_text(bad_workflow, encoding="utf-8")
             with self.assertRaises(AssertionError):
                 self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_fromjson_format_unquoted_cap_blowup_and_combo_overflow_guards(self):
+        """Unquoted format_depth_cap alongside a fallback fails closed, repeated
+        placeholder expansion stays bounded below depth 16, and >64 combo
+        cross-products prioritize risky runner options without false positives."""
+        def _nest_val(inner: str, depth: int) -> str:
+            expr = inner
+            for _ in range(depth):
+                expr = f"format('{{0}}', {expr})"
+            return expr
+
+        # (a) Unquoted cap_tok alongside valid fallback `|| '"macos-15"'` must
+        # fail closed, while valid JSON containing cap_tok in a sibling key
+        # (matrix.cache) stays isolated.
+        for label, wf_cap in (
+            (
+                "outer_or_fallback",
+                "jobs:\n  b:\n    runs-on: ${{ fromJSON(format('{0}', "
+                + _nest_val("'\"ubuntu-22.04\"'", 17)
+                + ") || '\"macos-15\"') }}\n",
+            ),
+            (
+                "inner_arg_or_fallback",
+                "jobs:\n  b:\n    runs-on: ${{ fromJSON(format('{0}', "
+                + _nest_val("'\"ubuntu-22.04\"'", 17)
+                + " || '\"macos-15\"')) }}\n",
+            ),
+            (
+                "array_or_fallback",
+                "jobs:\n  b:\n    runs-on: ${{ fromJSON(format('{0}', "
+                + _nest_val("'[\"ubuntu-22.04\"]'", 17)
+                + ") || '[\"macos-15\"]') }}\n",
+            ),
+        ):
+            with self.subTest(unquoted_cap=label):
+                with tempfile.TemporaryDirectory(prefix="wf_fj_ucap_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_cap, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # (b) 15-deep repeated-placeholder blowup (8^15) completes fast without
+        # allocating gigabytes and fails closed.
+        blowup_expr = "'ubuntu-22.04'"
+        for _ in range(15):
+            blowup_expr = f"format('{{0}}{{0}}{{0}}{{0}}{{0}}{{0}}{{0}}{{0}}', {blowup_expr})"
+        wf_blowup = f"jobs:\n  b:\n    runs-on: ${{{{ fromJSON({blowup_expr}) }}}}\n"
+        with tempfile.TemporaryDirectory(prefix="wf_fj_blowup_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(wf_blowup, encoding="utf-8")
+            t0 = time.monotonic()
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+            self.assertLess(time.monotonic() - t0, 0.2)
+
+        # (c) 5x16 combo overflow (80 > 64) still catches trailing 'ubuntu' + '22.04',
+        # while 8x10 pure macos overflow (80 > 64) passes cleanly.
+        ver_or = " || ".join([f"'v{i}'" for i in range(15)] + ["'22.04'"])
+        wf_combo_bad = (
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "    inputs:\n"
+            "      os:\n"
+            "        options: [m0, m1, m2, m3, ubuntu]\n"
+            "jobs:\n"
+            "  b:\n"
+            f"    runs-on: ${{{{ fromJSON(format('[\"{{0}}-{{1}}\"]', inputs.os, {ver_or})) }}}}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_fj_combo_bad_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(wf_combo_bad, encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        mac_ver_or = " || ".join(f"'{14 + i}'" for i in range(10))
+        wf_combo_ok = (
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "    inputs:\n"
+            "      os:\n"
+            "        options: [m0, m1, m2, m3, m4, m5, m6, m7]\n"
+            "jobs:\n"
+            "  b:\n"
+            f"    runs-on: ${{{{ fromJSON(format('[\"{{0}}-{{1}}\"]', inputs.os, {mac_ver_or})) }}}}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_fj_combo_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(wf_combo_ok, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
 
 
 class TestDirectFunctions(unittest.TestCase):
