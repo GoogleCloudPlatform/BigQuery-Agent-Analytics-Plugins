@@ -2992,6 +2992,120 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         f"Non-linear nested CLI quote scan: small={w_small} large={w_large}",
     )
 
+  def test_cli_quote_cursor_backslash_escapes_and_escaped_outer_dq(
+      self,
+  ) -> None:
+    cases = (
+        (
+            "json_escaped_dq_inside_sq_value",
+            '{"cmd": "curl --api-key user=\'sec\\"ret\'"}',
+            ("sec", "ret"),
+            '{"cmd": "curl --api-key [REDACTED]"}',
+            True,
+        ),
+        (
+            "shell_escaped_dq_inside_sq_value",
+            'sh -c "curl --api-key user=\'sec\\"ret\'"',
+            ("sec", "ret"),
+            'sh -c "curl --api-key [REDACTED]"',
+            False,
+        ),
+        (
+            "json_odd_triple_backslash_dq_skipped",
+            '{"cmd": "curl --api-key user=\'sec\\\\\\"ret\'"}',
+            ("sec", "ret"),
+            '{"cmd": "curl --api-key [REDACTED]"}',
+            True,
+        ),
+        (
+            "json_even_double_backslash_closes_outer_dq",
+            '{"cmd": "curl --token dXNlcjpwYXNz=\'\\\\", "next": "--api-key \'SECRET_2\'"}',
+            ("dXNlcjpwYXNz", "SECRET_2"),
+            '{"cmd": "curl --token [REDACTED]\'\\\\", "next": "--api-key [REDACTED]"}',
+            True,
+        ),
+        (
+            "shell_even_double_backslash_closes_outer_dq_before_sq_secret",
+            'sh -c "curl --token dXNlcjpwYXNz=\'\\\\" && curl --api-key \'SECRET_2\'',
+            ("dXNlcjpwYXNz", "SECRET_2"),
+            'sh -c "curl --token [REDACTED]\'\\\\" && curl --api-key [REDACTED]',
+            False,
+        ),
+        (
+            "posix_sq_apostrophe_idiom_then_sq_cli_value",
+            "sh -c 'echo don'\\'' ' && curl --api-key user='secret'",
+            ("secret",),
+            "sh -c 'echo don'\\'' ' && curl --api-key [REDACTED]",
+            False,
+        ),
+        (
+            "posix_sq_apostrophe_idiom_with_unclosed_eq_dq_and_second_secret",
+            "sh -c 'echo don'\\''t && curl --token dXNlcjpwYXNz=\"' && curl --api-key \"SECRET_2\"",
+            ("dXNlcjpwYXNz", "SECRET_2"),
+            "sh -c 'echo don'\\''t && curl --token [REDACTED]\"' && curl --api-key [REDACTED]",
+            False,
+        ),
+        (
+            "unquoted_backslash_escaped_dq",
+            'echo \\" && curl --api-key user="secret"',
+            ("secret",),
+            'echo \\" && curl --api-key [REDACTED]',
+            False,
+        ),
+        (
+            "unquoted_backslash_escaped_sq",
+            "echo \\' && curl --api-key user='secret'",
+            ("secret",),
+            "echo \\' && curl --api-key [REDACTED]",
+            False,
+        ),
+        (
+            "line_ending_backslash_lf_resets_dq_state",
+            '"foo\\\n--api-key user="secret"',
+            ("secret",),
+            '"foo\\\n--api-key [REDACTED]',
+            False,
+        ),
+        (
+            "line_ending_backslash_crlf_resets_dq_state",
+            '"foo\\\r\n--api-key user="secret"',
+            ("secret",),
+            '"foo\\\r\n--api-key [REDACTED]',
+            False,
+        ),
+    )
+    for label, raw, forbidden, expected, is_json in cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        if is_json:
+          self.assertIsInstance(json.loads(out), dict)
+        idem = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=idem), out)
+        self.assertEqual(idem.redactions, 0)
+
+    # Repeated single-quoted embedded values containing escaped \" inside one
+    # outer double-quoted shell string MUST scale linearly via cached scan.
+    def _measure_escaped_dq_work(count: int) -> tuple[int, str]:
+      wp = _WorkStr(
+          'sh -c "' + ('curl --api-key a=\'b\\"c\' && ' * count) + 'true"'
+      )
+      out = sanitize.redact_text(wp)
+      return wp.find_calls + wp.find_scanned_chars, out
+
+    w_small, _ = _measure_escaped_dq_work(100)
+    w_large, out_large = _measure_escaped_dq_work(400)
+    self.assertNotIn('b\\"c', out_large)
+    self.assertGreater(w_small, 0)
+    self.assertGreater(w_large, 0)
+    self.assertLessEqual(
+        w_large / w_small,
+        5.5,
+        f"Non-linear escaped outer dq scan: small={w_small} large={w_large}",
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -1768,6 +1768,40 @@ def _is_escaped_assign_break(
   return _SENSITIVE_HEADER_RE.match(text, after) is not None
 
 
+def _find_unescaped_dq_cached(
+    text: str,
+    pos: int,
+    stop: int,
+    cache: dict[str, tuple[int, int]] | None,
+) -> int:
+  """Monotonic per-line cached search for the next unescaped '"' in [pos, stop)."""
+  key = 'u"'
+  if cache is not None:
+    entry = cache.get(key)
+    if entry is not None:
+      cached_idx, cached_stop = entry
+      if cached_idx >= pos:
+        return cached_idx if cached_idx < stop else -1
+      if cached_idx == -1 and cached_stop >= stop:
+        return -1
+  search_pos = pos
+  found = -1
+  while search_pos < stop:
+    idx = text.find('"', search_pos, stop)
+    if idx == -1:
+      break
+    bs = idx - 1
+    while bs >= 0 and text[bs] == "\\":
+      bs -= 1
+    if ((idx - 1 - bs) & 1) == 0:
+      found = idx
+      break
+    search_pos = idx + 1
+  if cache is not None:
+    cache[key] = (found, stop)
+  return found
+
+
 def _advance_cli_quote_cursor(
     text: str, cursor: list[int], target: int
 ) -> tuple[int, int]:
@@ -1781,7 +1815,12 @@ def _advance_cli_quote_cursor(
       sq_open = 0
       pos += 1
       continue
-    if ch == "\\" and dq_open and pos + 1 < n:
+    if (
+        ch == "\\"
+        and not sq_open
+        and pos + 1 < n
+        and text[pos + 1] not in ("\r", "\n")
+    ):
       pos += 2
       continue
     if ch == '"' and not sq_open:
@@ -1904,7 +1943,13 @@ def _scan_assign_val_end(
           else:
             q_limit = min(_line_stop(text, i + 2), n)
           outer_q = "'" if (q == '"' and sq_open) else ('"' if (q == "'" and dq_open) else "")
-          if outer_q:
+          if outer_q == '"':
+            outer_end = _find_unescaped_dq_cached(
+                text, i + 2, q_limit, quote_find_cache
+            )
+            if outer_end != -1:
+              q_limit = outer_end
+          elif outer_q:
             outer_end = _find_cached(
                 text, outer_q, i + 2, q_limit, quote_find_cache
             )
