@@ -17184,6 +17184,530 @@ class TestParityAndTranscript(unittest.TestCase):
         "Legitimate Turn 2 answer",
     )
 
+  def test_replayed_post_invocation_after_stop_preserves_unemitted_late_tool_step(
+      self,
+  ) -> None:
+    # Variant A: PostInvocation replay without executionId after a late
+    # RUN_COMMAND step appended post-Stop MUST rewind so next Stop emits it.
+    env_a = self._hook_env("post_stop_replay_keeps_late_tool_a")
+    tf_a = self.root / "post_stop_replay_keeps_late_tool_a.jsonl"
+    tf_a.write_text("", encoding="utf-8")
+    conv_a = "conv-ps-replay-late-tool-a"
+
+    def fire_a(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_a,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf_a),
+              **kw,
+          },
+          env=env_a,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire_a("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="T1")
+    tf_a.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "T1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Done A",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire_a("PostInvocation", invocationNum=0, modelOutput="Done A")
+    fire_a("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    with tf_a.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 2,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "content": "Exit code: 0\nlate tool output A",
+          })
+          + "\n"
+      )
+    replay_a = fire_a("PostInvocation", invocationNum=0, modelOutput="Done A")
+    self.assertEqual([r for r in replay_a if r["event_type"] == "LLM_RESPONSE"], [])
+
+    stop_a2 = fire_a(
+        "Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True
+    )
+    tool_rows_a = [r for r in stop_a2 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tool_rows_a), 1)
+    self.assertEqual(
+        json.loads(str(tool_rows_a[0]["attributes"])).get("step_index"), 2
+    )
+
+    # Variant B: Turn 1 Stop -> Turn 2 Stop -> late RUN_COMMAND -> delayed Turn 1
+    # PostInvocation(exec-1) -> subsequent Stop MUST still emit the late tool step.
+    env_b = self._hook_env("post_stop_replay_keeps_late_tool_b")
+    tf_b = self.root / "post_stop_replay_keeps_late_tool_b.jsonl"
+    tf_b.write_text("", encoding="utf-8")
+    conv_b = "conv-ps-replay-late-tool-b"
+
+    def fire_b(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_b,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf_b),
+              **kw,
+          },
+          env=env_b,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire_b(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=1,
+        executionId="exec-1",
+        lastUserInput="T1",
+    )
+    tf_b.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "T1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "T1 ans",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire_b(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="T1 ans",
+    )
+    fire_b("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    fire_b(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=3,
+        executionId="exec-2",
+        lastUserInput="T2",
+    )
+    with tf_b.open("a", encoding="utf-8") as fh:
+      fh.write(
+          "\n".join([
+              json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "T2"}),
+              json.dumps({
+                  "step_index": 3,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "T2 ans",
+              }),
+          ])
+          + "\n"
+      )
+    fire_b(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-2",
+        modelOutput="T2 ans",
+    )
+    fire_b("Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+
+    with tf_b.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 4,
+              "type": "RUN_COMMAND",
+              "status": "DONE",
+              "content": "Exit code: 0\nlate tool output B",
+          })
+          + "\n"
+      )
+    delayed_b = fire_b(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="T1 ans",
+    )
+    self.assertEqual(delayed_b, [])
+
+    stop_b3 = fire_b(
+        "Stop", executionNum=3, terminationReason="COMPLETED", fullyIdle=True
+    )
+    tool_rows_b = [r for r in stop_b3 if r["event_type"] == "TOOL_COMPLETED"]
+    self.assertEqual(len(tool_rows_b), 1)
+    self.assertEqual(
+        json.loads(str(tool_rows_b[0]["attributes"])).get("step_index"), 4
+    )
+
+  def test_stop_posttool_and_preinv_flushed_planner_dedups_delayed_prior_turn_post_invocation(
+      self,
+  ) -> None:
+    for flusher in ("Stop", "PostToolUse", "PreInvocation"):
+      with self.subTest(flusher=flusher):
+        env = self._hook_env(f"non_post_flusher_exec_dedup_{flusher}")
+        tfile = self.root / f"non_post_flusher_exec_dedup_{flusher}.jsonl"
+        tfile.write_text("", encoding="utf-8")
+        conv_id = f"conv-non-post-flusher-{flusher}"
+
+        def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": conv_id,
+                  "workspacePaths": [str(self.ws)],
+                  "transcriptPath": str(tfile),
+                  **kw,
+              },
+              env=env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+          )
+          return out
+
+        fire(
+            "PreInvocation",
+            invocationNum=0,
+            initialNumSteps=1,
+            executionId="exec-1",
+            lastUserInput="Turn 1",
+        )
+        tfile.write_text(
+            "\n".join([
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Turn 1"}),
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Turn 1 flushed reply",
+                    "tool_calls": [{"name": "bash", "id": "tc-npf"}],
+                }),
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        if flusher == "PostToolUse":
+          fire(
+              "PostToolUse",
+              stepIdx=2,
+              toolCall={"name": "bash", "id": "tc-npf"},
+              error="",
+          )
+          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        elif flusher == "PreInvocation":
+          fire(
+              "PreInvocation",
+              invocationNum=1,
+              initialNumSteps=3,
+              executionId="exec-1",
+              lastUserInput="Turn 1",
+          )
+          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        else:
+          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+        # Turn 2 starts with exec-2 and sets its own reply text.
+        fire(
+            "PreInvocation",
+            invocationNum=0,
+            executionId="exec-2",
+            lastUserInput="Turn 2",
+        )
+        fire(
+            "PostInvocation",
+            invocationNum=0,
+            executionId="exec-2",
+            modelOutput="Turn 2 real reply",
+        )
+
+        # Delayed Turn 1 PostInvocation(exec-1) arrives during Turn 2 ->
+        # MUST emit [] and MUST NOT clobber Turn 2's last_assistant_text.
+        delayed = fire(
+            "PostInvocation",
+            invocationNum=0,
+            executionId="exec-1",
+            modelOutput="Turn 1 flushed reply",
+        )
+        self.assertEqual(delayed, [])
+        st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        self.assertEqual(st_doc["last_assistant_text"], "Turn 2 real reply")
+
+  def test_stale_sweep_enforces_global_and_symlink_policies_when_workspace_absent_deleted_or_symlinked(
+      self,
+  ) -> None:
+    old_mtime = time.time() - (8 * 86_400)
+
+    # (a) Workspace-less conversation paused in full -> global config switches
+    #     to metadata_only / defaults.enabled=false / malformed JSON -> stripped.
+    for case_name, updated_cfg in (
+        (
+            "wsless_meta",
+            json.dumps({
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-p",
+                    "privacy_mode": "metadata_only",
+                }
+            }),
+        ),
+        (
+            "wsless_disabled",
+            json.dumps({
+                "defaults": {
+                    "enabled": False,
+                    "gcp_project": "demo-p",
+                    "privacy_mode": "full",
+                }
+            }),
+        ),
+        ("wsless_malformed", "{corrupt"),
+    ):
+      with self.subTest(case=case_name):
+        st_dir = self.root / f"st_{case_name}"
+        sp_dir = self.root / f"sp_{case_name}"
+        cfg_file = self.root / f"cfg_{case_name}.json"
+        cfg_file.write_text(
+            json.dumps({
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-p",
+                    "privacy_mode": "full",
+                    "state_dir": str(st_dir),
+                    "spool_dir": str(sp_dir),
+                }
+            }),
+            encoding="utf-8",
+        )
+        conv_id = f"conv-{case_name}"
+        secret = f"Secret for {case_name}"
+        env = {"BQAA_NO_SPAWN_DRAINER": "1"}
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {"conversationId": conv_id, "invocationNum": 0, "lastUserInput": "Hi"},
+            env=env,
+            config_path=str(cfg_file),
+            enqueue_fn=lambda _c, _r: None,
+        )
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            {"conversationId": conv_id, "invocationNum": 0, "modelOutput": secret},
+            env=env,
+            config_path=str(cfg_file),
+            enqueue_fn=lambda _c, _r: None,
+        )
+        cfg_file.write_text(updated_cfg, encoding="utf-8")
+        prefix = state._state_prefix(conv_id)
+        digest = prefix[len("conv-") :]
+        os.utime(st_dir / f"{prefix}.json", (old_mtime, old_mtime))
+        os.utime(st_dir / f"{prefix}.lock", (old_mtime, old_mtime))
+        state.cleanup_stale_states(st_dir)
+        replay_raw = (st_dir / f"replay-{digest}.json").read_text(encoding="utf-8")
+        self.assertNotIn(secret, replay_raw)
+        self.assertNotIn("last_assistant_text", json.loads(replay_raw))
+
+    # (b) Deleted workspace directory: global policy switch still strips reply.
+    del_ws = self.root / "deleted_ws_sweep"
+    del_ws.mkdir(parents=True)
+    st_del = self.root / "st_deleted_ws_sweep"
+    sp_del = self.root / "sp_deleted_ws_sweep"
+    cfg_del = self.root / "cfg_deleted_ws_sweep.json"
+    cfg_del.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-p",
+                "privacy_mode": "full",
+                "state_dir": str(st_del),
+                "spool_dir": str(sp_del),
+            }
+        }),
+        encoding="utf-8",
+    )
+    conv_del = "conv-deleted-ws-sweep"
+    secret_del = "Secret in deleted workspace"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_del,
+            "workspacePaths": [str(del_ws)],
+            "invocationNum": 0,
+            "lastUserInput": "Hi",
+        },
+        env={"BQAA_NO_SPAWN_DRAINER": "1"},
+        config_path=str(cfg_del),
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_del,
+            "workspacePaths": [str(del_ws)],
+            "invocationNum": 0,
+            "modelOutput": secret_del,
+        },
+        env={"BQAA_NO_SPAWN_DRAINER": "1"},
+        config_path=str(cfg_del),
+        enqueue_fn=lambda _c, _r: None,
+    )
+    del_ws.rmdir()
+    cfg_del.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-p",
+                "privacy_mode": "metadata_only",
+            }
+        }),
+        encoding="utf-8",
+    )
+    prefix_del = state._state_prefix(conv_del)
+    digest_del = prefix_del[len("conv-") :]
+    os.utime(st_del / f"{prefix_del}.json", (old_mtime, old_mtime))
+    os.utime(st_del / f"{prefix_del}.lock", (old_mtime, old_mtime))
+    state.cleanup_stale_states(st_del)
+    replay_del_raw = (st_del / f"replay-{digest_del}.json").read_text(encoding="utf-8")
+    self.assertNotIn(secret_del, replay_del_raw)
+    self.assertNotIn("last_assistant_text", json.loads(replay_del_raw))
+
+    # (c) Symlinked saved workspace root: fails closed to metadata_only on sweep
+    #     even when global config is explicitly full + enabled.
+    real_ws = self.root / "real_target_for_symlink_ws"
+    real_ws.mkdir(parents=True)
+    link_ws = self.root / "symlinked_saved_ws"
+    os.symlink(real_ws, link_ws)
+    st_sym = self.root / "st_symlink_ws_sweep"
+    st_sym.mkdir(parents=True, mode=0o700)
+    cfg_sym = self.root / "cfg_symlink_ws_sweep.json"
+    cfg_sym.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-p",
+                "privacy_mode": "full",
+            }
+        }),
+        encoding="utf-8",
+    )
+    conv_sym = "conv-symlink-ws-sweep"
+    prefix_sym = state._state_prefix(conv_sym)
+    digest_sym = prefix_sym[len("conv-") :]
+    doc_sym = state._default_state(conv_sym)
+    doc_sym["invocation_num"] = 1
+    doc_sym["max_invocation_num"] = 1
+    doc_sym["turn_active"] = True
+    doc_sym["privacy_mode"] = "full"
+    doc_sym["workspace_root"] = str(link_ws)
+    doc_sym["workspace_root_hash"] = state.path_hash(str(link_ws))
+    doc_sym["config_path"] = str(cfg_sym)
+    doc_sym["last_assistant_text"] = "Secret behind symlinked workspace"
+    doc_sym["last_assistant_text_bytes"] = len("Secret behind symlinked workspace")
+    (st_sym / f"{prefix_sym}.json").write_text(json.dumps(doc_sym), encoding="utf-8")
+    (st_sym / f"{prefix_sym}.lock").write_text("", encoding="utf-8")
+    os.utime(st_sym / f"{prefix_sym}.json", (old_mtime, old_mtime))
+    os.utime(st_sym / f"{prefix_sym}.lock", (old_mtime, old_mtime))
+    state.cleanup_stale_states(st_sym)
+    replay_sym_raw = (st_sym / f"replay-{digest_sym}.json").read_text(encoding="utf-8")
+    self.assertNotIn("Secret behind symlinked workspace", replay_sym_raw)
+    replay_sym_doc = json.loads(replay_sym_raw)
+    self.assertNotIn("last_assistant_text", replay_sym_doc)
+    self.assertEqual(replay_sym_doc.get("privacy_mode"), "metadata_only")
+
+  def test_rotated_session_start_with_user_indices_clears_completed_exec_and_turn_calls(
+      self,
+  ) -> None:
+    env = self._hook_env("rot_ss_user_indices_clear_exec")
+    tf1 = self.root / "rot_ss_ui_1.jsonl"
+    tf2 = self.root / "rot_ss_ui_2.jsonl"
+    tf1.write_text("", encoding="utf-8")
+    conv_id = "conv-rot-ss-ui-clear"
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "executionId": "exec-1",
+            "lastUserInput": "Old Turn",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    tf1.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Old Turn"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Old answer",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "modelOutput": "Old answer",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf1),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    # Rotate to tf2 with non-empty user_indices while idle (not preserve_live_turn).
+    tf2.write_text(
+        json.dumps({"step_index": 5, "type": "USER_INPUT", "content": "New Turn"})
+        + "\n",
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf2),
+            "lastUserInput": "New Turn",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_doc["completed_exec_calls"], [])
+    self.assertEqual(st_doc["last_turn_completed_calls"], [])
+
 
 if __name__ == "__main__":
   unittest.main()

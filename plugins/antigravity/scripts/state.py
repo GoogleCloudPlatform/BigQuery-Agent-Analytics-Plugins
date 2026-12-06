@@ -1420,22 +1420,19 @@ def _resolve_state_current_policy(
       )
   )
   roots: list[str] = []
+  has_symlink_root = False
   for raw_r in (owner_root, child_root):
     if isinstance(raw_r, str) and raw_r.strip():
       cleaned = raw_r.strip()
-      if (
-          cleaned not in roots
-          and os.path.isdir(cleaned)
-          and not os.path.islink(cleaned)
-      ):
+      if os.path.islink(cleaned):
+        has_symlink_root = True
+      elif cleaned not in roots and os.path.isdir(cleaned):
         roots.append(cleaned)
-  if not roots:
-    return None, False
   try:
     config_mod = importlib.import_module(f"{_pkg}.config" if _pkg else "config")
   except Exception:
-    return None, False
-  live_pm: str | None = None
+    return ("metadata_only" if has_symlink_root else None), False
+  live_pm: str | None = "metadata_only" if has_symlink_root else None
   live_dry_run = False
   base_env = env if env is not None else os.environ
   gpath = (
@@ -1443,8 +1440,9 @@ def _resolve_state_current_policy(
       if eff_cfg_path is not None
       else config_mod.default_global_config_path(base_env)
   )
+  has_global_cfg = os.path.lexists(gpath)
   global_explicitly_disabled = False
-  if os.path.lexists(gpath):
+  if has_global_cfg:
     global_cfg, _global_warn = config_mod._read_json_dict(
         gpath, reject_symlink=False
     )
@@ -1481,16 +1479,17 @@ def _resolve_state_current_policy(
       probe_env["BQAA_TRACE_ENABLED"] = "true"
     probe_env.setdefault("BQAA_PROJECT_ID", "probe-project")
     resolve_env = probe_env
-  for root in roots:
+  resolve_targets: list[list[str] | None] = [[r] for r in roots] if roots else [None]
+  for ws_arg in resolve_targets:
     try:
       rcfg = config_mod.resolve_config(
-          workspace_paths=[root], env=resolve_env, config_path=eff_cfg_path
+          workspace_paths=ws_arg, env=resolve_env, config_path=eff_cfg_path
       )
     except Exception:
       continue
     if rcfg.privacy_mode == "metadata_only" or not rcfg.enabled:
       live_pm = "metadata_only"
-    elif live_pm is None:
+    elif live_pm is None and (ws_arg is not None or has_global_cfg):
       live_pm = _sanitize_privacy_mode(rcfg.privacy_mode)
     if rcfg.dry_run:
       live_dry_run = True
@@ -1936,6 +1935,24 @@ def cleanup_stale_states(
         continue
       groups.setdefault(prefix, {})[kind] = (full, st)
 
+    def _preserve(cur_digest: str, cur_json_path: Path) -> bool:
+      if (
+          privacy_mode is not None
+          or owner_workspace_hash is not None
+          or env is not None
+          or config_path is not None
+      ):
+        return _preserve_replay_checkpoint(
+            directory,
+            cur_digest,
+            cur_json_path,
+            privacy_mode=privacy_mode,
+            owner_workspace_hash=owner_workspace_hash,
+            env=env,
+            config_path=config_path,
+        )
+      return _preserve_replay_checkpoint(directory, cur_digest, cur_json_path)
+
     lock_open_flags = (
         os.O_RDWR
         | getattr(os, "O_NOFOLLOW", 0)
@@ -2015,25 +2032,7 @@ def cleanup_stale_states(
           except FileNotFoundError:
             has_json = False
           if has_json:
-            if (
-                privacy_mode is not None
-                or owner_workspace_hash is not None
-                or env is not None
-                or config_path is not None
-            ):
-              preserved = _preserve_replay_checkpoint(
-                  directory,
-                  digest,
-                  json_path,
-                  privacy_mode=privacy_mode,
-                  owner_workspace_hash=owner_workspace_hash,
-                  env=env,
-                  config_path=config_path,
-              )
-            else:
-              preserved = _preserve_replay_checkpoint(
-                  directory, digest, json_path
-              )
+            preserved = _preserve(digest, json_path)
             if not preserved:
               if created_lock:
                 _unlink_lock_if_same_inode(lock_path, info)
@@ -2069,25 +2068,7 @@ def cleanup_stale_states(
             st = os.lstat(fpath)
             if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
               if fpath == json_path:
-                if (
-                    privacy_mode is not None
-                    or owner_workspace_hash is not None
-                    or env is not None
-                    or config_path is not None
-                ):
-                  preserved = _preserve_replay_checkpoint(
-                      directory,
-                      digest,
-                      json_path,
-                      privacy_mode=privacy_mode,
-                      owner_workspace_hash=owner_workspace_hash,
-                      env=env,
-                      config_path=config_path,
-                  )
-                else:
-                  preserved = _preserve_replay_checkpoint(
-                      directory, digest, json_path
-                  )
+                preserved = _preserve(digest, json_path)
                 if not preserved:
                   break
               os.unlink(fpath)

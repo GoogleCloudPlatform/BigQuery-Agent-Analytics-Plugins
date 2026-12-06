@@ -1111,6 +1111,22 @@ def _has_completed_exec_call(
   return False
 
 
+def _record_completed_exec_calls(
+    completed_exec_calls: list[str],
+    inv_id: str | None,
+    execution_id: str,
+    emitted_meta: list[dict[str, int | None]],
+) -> None:
+  if not inv_id or not execution_id or not emitted_meta:
+    return
+  for meta in emitted_meta:
+    c_idx = meta.get("call_index")
+    if isinstance(c_idx, int) and not isinstance(c_idx, bool) and c_idx >= 0:
+      key = f"{inv_id}|{execution_id}:{c_idx}"
+      if key not in completed_exec_calls:
+        completed_exec_calls.append(key)
+
+
 def _matched_project_prefix(source_chain: list[str]) -> str:
   for entry in source_chain:
     if entry.startswith("global:project:"):
@@ -1497,6 +1513,8 @@ def handle_hook(
         # Unrelated or unowned bare cwd: never overwrite saved owner root or
         # widen a saved metadata_only / dry_run restriction.
         cfg = _apply_saved_roots_policy(cfg)
+        if cfg.config_path and not st.get("config_path"):
+          st["config_path"] = cfg.config_path[:1024]
         if stored_dry_run and not cfg.dry_run:
           cfg = dataclasses.replace(cfg, dry_run=True)
         if cfg.privacy_mode == "metadata_only" and (saved_root or not saved_root_hash):
@@ -1512,6 +1530,8 @@ def handle_hook(
       # Neither workspacePaths nor cwd: re-check saved owner + child workspace
       # roots on disk so tightened privacy/dry_run/opt-out take effect immediately.
       cfg = _apply_saved_roots_policy(cfg)
+      if cfg.config_path and not st.get("config_path"):
+        st["config_path"] = cfg.config_path[:1024]
       if stored_dry_run and not cfg.dry_run:
         cfg = dataclasses.replace(cfg, dry_run=True)
       if cfg.privacy_mode == "metadata_only" and (saved_root or not saved_root_hash):
@@ -1734,6 +1754,12 @@ def handle_hook(
                     extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
                 ),
             )
+            _record_completed_exec_calls(
+                completed_exec_calls,
+                inv_id,
+                str(extra_1p.get("execution_id") or st.get("turn_execution_id") or ""),
+                seg_planner_meta,
+            )
           return seg_rows
 
         def _emit_backlog_turn(
@@ -1913,6 +1939,8 @@ def handle_hook(
             emitted_planner_call_indices.clear()
             emitted_planner_step_calls.clear()
             recent_fallbacks.clear()
+            completed_exec_calls.clear()
+            last_turn_completed_calls.clear()
           first_u = user_indices[0]
           last_u = user_indices[-1]
           had_prefix_rows = False
@@ -2536,6 +2564,12 @@ def handle_hook(
                   extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
               ),
           )
+          _record_completed_exec_calls(
+              completed_exec_calls,
+              inv_id,
+              str(extra_1p.get("execution_id") or st.get("turn_execution_id") or ""),
+              pre_planner_meta,
+          )
           if any(
               r.get("event_type") == "USER_MESSAGE_RECEIVED"
               for r in emitted_pre_rows
@@ -2690,6 +2724,12 @@ def handle_hook(
               execution_id=str(
                   extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
               ),
+          )
+          _record_completed_exec_calls(
+              completed_exec_calls,
+              inv_id,
+              str(extra_1p.get("execution_id") or st.get("turn_execution_id") or ""),
+              pre_else_planner_meta,
           )
           rows.extend(emitted_pre_rows)
 
@@ -2985,6 +3025,12 @@ def handle_hook(
                 extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
             ),
         )
+        _record_completed_exec_calls(
+            completed_exec_calls,
+            inv_id,
+            str(extra_1p.get("execution_id") or st.get("turn_execution_id") or ""),
+            pt_planner_meta,
+        )
         if any(
             r.get("event_type") == "USER_MESSAGE_RECEIVED"
             for r in emitted_other_rows
@@ -3260,7 +3306,14 @@ def handle_hook(
         elif not is_delayed_prior_retry:
           # Check consumed transcript BEFORE allocating a new invocation so a
           # replayed PostInvocation after Stop without stepIdx/executionId does
-          # not inflate model call count or start a phantom turn.
+          # not inflate model call count or start a phantom turn. Snapshot
+          # cursor state so unemitted non-CHECKPOINT steps are never lost if
+          # this delivery turns out to be a retry.
+          pre_tail_path = str(st.get("transcript_path") or "")
+          pre_tail_path_hash = str(st.get("transcript_path_hash") or "")
+          pre_tail_offset = int(st.get("transcript_offset") or 0)
+          pre_tail_inode = int(st.get("transcript_inode") or 0)
+          emitted_pretailed_late = False
           pretailed_post_steps = _tail_transcript_into_state(
               st,
               transcript_path,
@@ -3366,9 +3419,16 @@ def handle_hook(
                     privacy_mode=cfg.privacy_mode,
                     sanitize_mod=state_mod.sanitize_mod,
                     fallback_model=model_name,
-                    execution_id=exec_id_str,
+                    execution_id=exec_id_str or str(st.get("turn_execution_id") or ""),
+                )
+                _record_completed_exec_calls(
+                    completed_exec_calls,
+                    inv_id,
+                    exec_id_str or str(st.get("turn_execution_id") or ""),
+                    late_meta,
                 )
                 rows.extend(late_rows)
+                emitted_pretailed_late = True
                 is_stopped_turn_retry = True
                 matched_consumed_transcript_retry = True
           if (
@@ -3435,6 +3495,19 @@ def handle_hook(
                 is_stopped_turn_retry = True
                 matched_consumed_transcript_retry = True
                 break
+          if (
+              is_stopped_turn_retry
+              and not emitted_pretailed_late
+              and pretailed_post_steps
+              and any(
+                  str(s.get("type") or "").upper() != "CHECKPOINT"
+                  for s in pretailed_post_steps
+              )
+          ):
+            st["transcript_path"] = pre_tail_path
+            st["transcript_path_hash"] = pre_tail_path_hash
+            st["transcript_offset"] = pre_tail_offset
+            st["transcript_inode"] = pre_tail_inode
       elif not is_delayed_prior_retry and (
           (exec_call_key and exec_call_key in completed_exec_calls)
           or (
@@ -3654,7 +3727,13 @@ def handle_hook(
               privacy_mode=cfg.privacy_mode,
               sanitize_mod=state_mod.sanitize_mod,
               fallback_model=model_name,
-              execution_id=exec_id_str,
+              execution_id=exec_id_str or str(st.get("turn_execution_id") or ""),
+          )
+          _record_completed_exec_calls(
+              completed_exec_calls,
+              inv_id,
+              exec_id_str or str(st.get("turn_execution_id") or ""),
+              post_planner_meta,
           )
           if any(
               r.get("event_type") == "USER_MESSAGE_RECEIVED" for r in emitted_rows
@@ -3954,6 +4033,12 @@ def handle_hook(
             execution_id=str(
                 extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
             ),
+        )
+        _record_completed_exec_calls(
+            completed_exec_calls,
+            inv_id,
+            str(extra_1p.get("execution_id") or st.get("turn_execution_id") or ""),
+            stop_planner_meta,
         )
         rows.extend(stop_tx_rows)
 
