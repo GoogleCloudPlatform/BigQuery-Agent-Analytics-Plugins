@@ -1781,7 +1781,7 @@ def _cmd_drain(args: argparse.Namespace) -> int:
             f"dead_lettered={res['rows_dead_lettered']} pending={res['pending_remaining']}"
         ],
     )
-    return 1 if res.get("outcome") == "error" else 0
+    return 1 if res.get("outcome") in ("error", "timeout") else 0
 
 
 def _add_shared_flags(parser: argparse.ArgumentParser, *, is_subparser: bool) -> None:

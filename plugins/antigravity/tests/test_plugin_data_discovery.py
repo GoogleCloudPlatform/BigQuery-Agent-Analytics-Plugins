@@ -995,7 +995,7 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                                             "drain", "--once", "--dest-dir", str(dest),
                                             "--timeout", str(timeout_s), "--json",
                                         ])
-                self.assertEqual(rc, 0)
+                self.assertEqual(rc, 1)
                 payload = json.loads(out_buf.getvalue())
                 self.assertEqual(payload["outcome"], "timeout")
                 self.assertEqual(payload["last_error"], "dry_run_scan_timeout")
@@ -1024,6 +1024,25 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 self.assertEqual(persisted["outcome"], "timeout")
                 self.assertEqual(persisted["last_error"], "dry_run_scan_timeout")
                 self.assertEqual(persisted["pending_remaining"], exp_pending)
+
+        # Direct drainer.main() exit-code contract: non-zero on timeout/error,
+        # zero on ok/idle.
+        for outcome_val, expected_rc in (
+            ("timeout", 1),
+            ("error", 1),
+            ("ok", 0),
+            ("idle", 0),
+        ):
+            with self.subTest(drainer_main_outcome=outcome_val):
+                with mock.patch.object(
+                    drainer,
+                    "drain_destination",
+                    return_value={"outcome": outcome_val, "pending_remaining": 0},
+                ):
+                    self.assertEqual(
+                        drainer.main(["--dest-dir", str(dest), "--once"]),
+                        expected_rc,
+                    )
 
     def test_unreadable_queue_dir_propagates_and_fails_flush(self) -> None:
         import bqaa_agy  # noqa: PLC0415

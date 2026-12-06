@@ -1386,17 +1386,25 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                     raise OSError(errno.EIO, "dir fsync I/O error")
                 real_fsync(fd)
 
-            with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
-                with self.assertRaises(OSError) as dir_cm:
-                    spool.quarantine_corrupt_file(dest, corrupt, "bad json")
-            self.assertTrue(seen_dir_eio[0])
-            self.assertEqual(dir_cm.exception.errno, errno.EIO)
-            self.assertTrue(corrupt.exists())
+            # Pre-rename file fsync EIO must raise, leave zero dead-letter
+            # files, and keep the corrupt original untouched.
+            def _file_eio_fsync(fd: int) -> None:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(errno.EIO, "file fsync I/O error")
+                real_fsync(fd)
 
-            # Retrying quarantine_corrupt_file after a post-rename dir fsync
-            # EIO reuses the deterministic dead-letter copy without duplicates
-            # and removes the corrupt original.
-            dl_written = spool.quarantine_corrupt_file(dest, corrupt, "bad json")
+            with mock.patch.object(spool.os, "fsync", side_effect=_file_eio_fsync):
+                with self.assertRaises(OSError) as file_cm:
+                    spool.quarantine_corrupt_file(dest, corrupt, "bad json")
+            self.assertEqual(file_cm.exception.errno, errno.EIO)
+            self.assertTrue(corrupt.exists())
+            self.assertEqual(spool.list_dead_letter_files(dest), [])
+
+            # Post-rename dir fsync EIO is best-effort once os.replace commits:
+            # dead-letter copy is published and corrupt original is removed.
+            with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
+                dl_written = spool.quarantine_corrupt_file(dest, corrupt, "bad json")
+            self.assertTrue(seen_dir_eio[0])
             self.assertIsNotNone(dl_written)
             self.assertFalse(corrupt.exists())
             self.assertEqual(len(spool.list_dead_letter_files(dest)), 1)
@@ -1442,7 +1450,7 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(self.server.requests, [])
         self.assertEqual(len(spool.list_pending_files(dl_dest)), 1)
 
-    def test_replay_dead_letters_and_backfill_idempotent_on_dir_fsync_failure(
+    def test_post_rename_dir_fsync_failure_never_duplicates_replay_or_partial_insert(
         self,
     ) -> None:
         if os.name != "posix":
@@ -1463,12 +1471,16 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                         ids.append(str(r.get("insertId") or ""))
             return ids
 
-        # (a) Injected EIO on directory fsync AFTER os.replace publishes the
-        # pending copy: retrying replay_dead_letters finishes syncing the
-        # existing pending copy and unlinks the dead letter so evt-1 is
-        # delivered exactly once.
-        dest_eio = self.spool_root / "dest-replay-eio"
-        dest_eio.mkdir(parents=True, mode=0o700)
+        def _dir_eio_fsync(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "dir fsync I/O error")
+            real_fsync(fd)
+
+        def _file_eio_fsync(fd: int) -> None:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "file fsync I/O error")
+            real_fsync(fd)
+
         base_env = {
             "version": 1,
             "destination": {
@@ -1478,50 +1490,57 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             },
             "rows": [make_sample_row("evt-1")],
         }
+
+        # (a) Post-rename dir fsync EIO during replay_dead_letters still unlinks
+        # the dead-letter source once os.replace commits, so a drain running
+        # between two backfill/replay attempts delivers evt-1 exactly once.
+        dest_eio = self.spool_root / "dest-replay-eio"
+        dest_eio.mkdir(parents=True, mode=0o700)
         dl_path = spool.quarantine_rows(dest_eio, base_env, base_env["rows"], "transient")
         self.assertTrue(dl_path.exists())
 
-        def _dir_eio_fsync(fd: int) -> None:
-            if stat.S_ISDIR(os.fstat(fd).st_mode):
-                raise OSError(errno.EIO, "dir fsync I/O error")
-            real_fsync(fd)
-
         with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
-            with self.assertRaises(OSError) as cm:
-                spool.replay_dead_letters(dest_eio)
-        self.assertEqual(cm.exception.errno, errno.EIO)
-        # Pending copy was renamed into place before dir fsync raised, and the
-        # dead-letter source was kept unconfirmed.
-        pending_after_fail = spool.list_pending_files(dest_eio)
-        self.assertEqual(len(pending_after_fail), 1)
-        self.assertTrue(dl_path.exists())
-
-        retry_dir_fsyncs = [0]
-
-        def _track_retry_fsync(fd: int) -> None:
-            if stat.S_ISDIR(os.fstat(fd).st_mode):
-                retry_dir_fsyncs[0] += 1
-            real_fsync(fd)
-
-        with mock.patch.object(spool.os, "fsync", side_effect=_track_retry_fsync):
-            replayed = spool.replay_dead_letters(dest_eio)
-        self.assertEqual(replayed["replayed_files"], 1)
-        self.assertEqual(replayed["replayed_rows"], 1)
-        self.assertGreaterEqual(retry_dir_fsyncs[0], 1)
+            replayed_first = spool.replay_dead_letters(dest_eio)
+        self.assertEqual(replayed_first["replayed_files"], 1)
+        self.assertEqual(replayed_first["replayed_rows"], 1)
         self.assertFalse(dl_path.exists())
-        self.assertEqual(spool.list_dead_letter_files(dest_eio), [])
-        self.assertEqual(spool.list_pending_files(dest_eio), pending_after_fail)
+        self.assertEqual(len(spool.list_pending_files(dest_eio)), 1)
 
-        drain_res = drainer.drain_destination(
+        drain1 = drainer.drain_destination(
             dest_eio, self.cfg, once=True, ignore_backoff=True, client=self.client
         )
-        self.assertEqual(drain_res["outcome"], "ok")
-        self.assertEqual(drain_res["rows_sent"], 1)
+        self.assertEqual(drain1["outcome"], "ok")
+        self.assertEqual(drain1["rows_sent"], 1)
+
+        # Second backfill/replay + drain after the intervening drain sends 0 rows.
+        replayed_second = spool.replay_dead_letters(dest_eio)
+        self.assertEqual(replayed_second["replayed_files"], 0)
+        drain2 = drainer.drain_destination(
+            dest_eio, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(drain2["rows_sent"], 0)
         self.assertEqual(_inserted_ids(), ["evt-1"])
 
-        # (b) Mode-0300 queue directory (EACCES on read-only dir open for
-        # fsync): first replay fails with PermissionError without unlinking the
-        # dead letter; restoring 0700 and retrying delivers evt-2 exactly once.
+        # (b) Pre-rename file fsync EIO during replay_dead_letters still raises
+        # cleanly before os.replace, leaving the dead-letter intact for retry.
+        self.server.requests.clear()
+        dest_pre = self.spool_root / "dest-replay-pre-eio"
+        dest_pre.mkdir(parents=True, mode=0o700)
+        env_pre = {**base_env, "rows": [make_sample_row("evt-pre")]}
+        dl_pre = spool.quarantine_rows(dest_pre, env_pre, env_pre["rows"], "transient")
+        with mock.patch.object(spool.os, "fsync", side_effect=_file_eio_fsync):
+            with self.assertRaises(OSError) as pre_cm:
+                spool.replay_dead_letters(dest_pre)
+        self.assertEqual(pre_cm.exception.errno, errno.EIO)
+        self.assertTrue(dl_pre.exists())
+        self.assertEqual(spool.list_pending_files(dest_pre), [])
+        replayed_pre = spool.replay_dead_letters(dest_pre)
+        self.assertEqual(replayed_pre["replayed_files"], 1)
+        self.assertFalse(dl_pre.exists())
+
+        # (c) Mode-0300 queue directory (write+exec, no read): replay publishes
+        # the pending envelope and unlinks the dead letter without raising on
+        # directory open EACCES.
         if getattr(os, "geteuid", lambda: 0)() != 0:
             self.server.requests.clear()
             dest_perm = self.spool_root / "dest-replay-0300"
@@ -1530,25 +1549,53 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             dl2 = spool.quarantine_rows(dest_perm, env2, env2["rows"], "transient")
             os.chmod(dest_perm, 0o300)
             try:
-                with self.assertRaises(PermissionError):
-                    spool.replay_dead_letters(dest_perm)
-                self.assertTrue(dl2.exists())
+                replayed2 = spool.replay_dead_letters(dest_perm)
+                self.assertEqual(replayed2["replayed_files"], 1)
+                self.assertFalse(dl2.exists())
             finally:
                 os.chmod(dest_perm, 0o700)
-
-            replayed2 = spool.replay_dead_letters(dest_perm)
-            self.assertEqual(replayed2["replayed_files"], 1)
-            self.assertEqual(replayed2["replayed_rows"], 1)
-            self.assertEqual(len(spool.list_pending_files(dest_perm)), 1)
-            self.assertEqual(spool.list_dead_letter_files(dest_perm), [])
             res2 = drainer.drain_destination(
                 dest_perm, self.cfg, once=True, ignore_backoff=True, client=self.client
             )
             self.assertEqual(res2["rows_sent"], 1)
             self.assertEqual(_inserted_ids(), ["evt-2"])
 
-        # (c) End-to-end bqaa_agy._cmd_backfill retry after post-rename dir
-        # fsync EIO delivers evt-backfill-1 exactly once.
+        # (d) Partial insert followed by a post-rename dir fsync EIO in
+        # dead-letter/ must NOT resend the already-accepted row or write a
+        # second dead letter on the next drain.
+        self.server.requests.clear()
+        dest_partial = self.spool_root / "dest-partial-dir-eio"
+        dest_partial.mkdir(parents=True, mode=0o700)
+        partial_env = {
+            **base_env,
+            "rows": [make_sample_row("evt-accepted"), make_sample_row("evt-rejected")],
+        }
+        spool.write_envelope_atomic(dest_partial, partial_env, filename="001-partial.json")
+        self.server.queue_insert(
+            200,
+            {"insertErrors": [{"index": 1, "errors": [{"reason": "invalid", "message": "bad row"}]}]},
+        )
+        with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
+            part_res1 = drainer.drain_destination(
+                dest_partial, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(part_res1["outcome"], "partial")
+        self.assertEqual(part_res1["rows_sent"], 1)
+        self.assertEqual(part_res1["rows_dead_lettered"], 1)
+        self.assertEqual(spool.list_pending_files(dest_partial), [])
+        self.assertEqual(len(spool.list_dead_letter_files(dest_partial)), 1)
+
+        part_res2 = drainer.drain_destination(
+            dest_partial, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(part_res2["outcome"], "idle")
+        self.assertEqual(part_res2["rows_sent"], 0)
+        self.assertEqual(_inserted_ids(), ["evt-accepted", "evt-rejected"])
+        self.assertEqual(len(spool.list_dead_letter_files(dest_partial)), 1)
+
+        # (e) End-to-end bqaa_agy._cmd_backfill under post-rename dir fsync EIO
+        # delivers evt-backfill-1 once even if an intervening drain or second
+        # backfill runs afterwards.
         self.server.requests.clear()
         cfg_bf = FakeConfig(
             spool_dir=str(self.spool_root / "bf-spool"),
@@ -1568,22 +1615,25 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             json=True,
             _resolved_cfg=cfg_bf,
         )
-        with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
-            with self.assertRaises(OSError) as bf_cm:
-                bqaa_agy._cmd_backfill(bf_args)
-        self.assertEqual(bf_cm.exception.errno, errno.EIO)
-        self.assertTrue(bf_dl.exists())
-        self.assertEqual(len(spool.list_pending_files(bf_dest)), 1)
-
         with mock.patch.dict(os.environ, {"BQAA_ACCESS_TOKEN": "tok-bf"}, clear=False):
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                rc = bqaa_agy._cmd_backfill(bf_args)
+            with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = bqaa_agy._cmd_backfill(bf_args)
         self.assertEqual(rc, 0, buf.getvalue())
+        self.assertFalse(bf_dl.exists())
         parsed_bf = json.loads(buf.getvalue())
         self.assertTrue(parsed_bf["ok"])
         self.assertEqual(parsed_bf["replayed"]["replayed_files"], 1)
         self.assertEqual(parsed_bf["drain"]["rows_sent"], 1)
+        self.assertEqual(_inserted_ids(), ["evt-backfill-1"])
+
+        # Running backfill a second time sends nothing.
+        with mock.patch.dict(os.environ, {"BQAA_ACCESS_TOKEN": "tok-bf"}, clear=False):
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = bqaa_agy._cmd_backfill(bf_args)
+        self.assertEqual(rc2, 0, buf2.getvalue())
         self.assertEqual(_inserted_ids(), ["evt-backfill-1"])
 
 

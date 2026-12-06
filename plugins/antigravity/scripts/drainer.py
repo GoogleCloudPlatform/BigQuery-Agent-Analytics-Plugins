@@ -919,7 +919,7 @@ def main(argv: list[str] | None = None) -> int:
         ignore_backoff=args.ignore_backoff,
         idle_exit_s=args.idle_exit,
     )
-    return 1 if res.get("outcome") == "error" else 0
+    return 1 if res.get("outcome") in ("error", "timeout") else 0
 
 
 if __name__ == "__main__":

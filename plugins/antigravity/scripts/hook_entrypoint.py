@@ -20,7 +20,6 @@ import sys
 
 sys.dont_write_bytecode = True
 
-import contextlib
 import importlib
 import json
 import os
@@ -28,7 +27,7 @@ from pathlib import Path
 import socket
 import stat
 import time
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Mapping
 import uuid
 
 
@@ -834,39 +833,14 @@ def _update_last_assistant_from_steps(
     state_mod.remember_reply_text(state, last_text, privacy_mode)
 
 
-class _SpoolEnqueueFailed(Exception):
-  """Internal signal to abort state checkpoint commit when spool enqueue fails."""
-
-
-@contextlib.contextmanager
-def _locked_state_allowing_abort(
-    state_mod: Any,
-    state_dir: str,
-    conversation_id: str,
-    *,
-    lock_timeout_s: float,
-    privacy_mode: str,
-    enqueued_flag: list[bool],
-) -> Iterator[dict[str, Any]]:
-  """Acquires conversation state lock, aborting write-back on enqueue failure."""
-  try:
-    with state_mod.locked_conversation_state(
-        state_dir,
-        conversation_id,
-        lock_timeout_s=lock_timeout_s,
-        privacy_mode=privacy_mode,
-    ) as st:
-      yield st
-  except _SpoolEnqueueFailed:
-    enqueued_flag[0] = False
-
-
-def _enqueue_rows_to_spool(
+def _dispatch_to_spool_and_drainer(
     cfg: Any,
     rows: list[dict[str, Any]],
+    env_map: Mapping[str, str],
     *,
     state_mod: Any,
     enqueue_fn: Callable[[Any, list[dict[str, Any]]], Any] | None = None,
+    drainer_fn: Callable[[Any], Any] | None = None,
 ) -> bool:
   if not rows:
     return True
@@ -876,75 +850,32 @@ def _enqueue_rows_to_spool(
   pkg = __package__ or ""
   if enqueue_fn is not None:
     enqueue_fn(cfg, rows)
-    return True
-  try:
-    spool_mod = importlib.import_module(f"{pkg}.spool" if pkg else "spool")
-    spool_mod.enqueue_rows(cfg, rows)
-  except Exception as exc:
-    state_mod.append_error_log(
-        cfg.state_dir, f"Spool enqueue error ({type(exc).__name__}): {exc}"
-    )
-    return False
-  return True
+  else:
+    try:
+      spool_mod = importlib.import_module(f"{pkg}.spool" if pkg else "spool")
+      spool_mod.enqueue_rows(cfg, rows)
+    except Exception as exc:
+      state_mod.append_error_log(
+          cfg.state_dir, f"Spool enqueue error ({type(exc).__name__}): {exc}"
+      )
+      return False
 
-
-def _spawn_drainer_if_needed(
-    cfg: Any,
-    rows: list[dict[str, Any]],
-    env_map: Mapping[str, str],
-    *,
-    state_mod: Any,
-    drainer_fn: Callable[[Any], Any] | None = None,
-) -> None:
-  if not rows:
-    return
-  if not cfg.dry_run and (not cfg.gcp_project or not cfg.dataset):
-    return
   if cfg.dry_run or (env_map.get("BQAA_NO_SPAWN_DRAINER") or "").strip() == "1":
-    return
+    return True
 
-  pkg = __package__ or ""
   if drainer_fn is not None:
     drainer_fn(cfg)
-    return
-  try:
-    drainer_mod = importlib.import_module(
-        f"{pkg}.drainer" if pkg else "drainer"
-    )
-    drainer_mod.ensure_drainer(cfg)
-  except Exception as exc:
-    state_mod.append_error_log(
-        cfg.state_dir, f"Drainer spawn error ({type(exc).__name__}): {exc}"
-    )
-
-
-def _dispatch_to_spool_and_drainer(
-    cfg: Any,
-    rows: list[dict[str, Any]],
-    env_map: Mapping[str, str],
-    *,
-    state_mod: Any,
-    enqueue_fn: Callable[[Any, list[dict[str, Any]]], Any] | None = None,
-    drainer_fn: Callable[[Any], Any] | None = None,
-    _defer_drainer: list[Callable[[], None]] | None = None,
-    _raise_on_enqueue_error: bool = False,
-) -> None:
-  if not _enqueue_rows_to_spool(
-      cfg, rows, state_mod=state_mod, enqueue_fn=enqueue_fn
-  ):
-    if _raise_on_enqueue_error:
-      raise _SpoolEnqueueFailed()
-    return
-
-  def _spawn() -> None:
-    _spawn_drainer_if_needed(
-        cfg, rows, env_map, state_mod=state_mod, drainer_fn=drainer_fn
-    )
-
-  if _defer_drainer is not None:
-    _defer_drainer.append(_spawn)
   else:
-    _spawn()
+    try:
+      drainer_mod = importlib.import_module(
+          f"{pkg}.drainer" if pkg else "drainer"
+      )
+      drainer_mod.ensure_drainer(cfg)
+    except Exception as exc:
+      state_mod.append_error_log(
+          cfg.state_dir, f"Drainer spawn error ({type(exc).__name__}): {exc}"
+      )
+  return True
 
 
 def handle_hook(
@@ -1027,15 +958,11 @@ def handle_hook(
             min(_POST_TOOL_WAIT_POLL_S, max(0.0, wait_deadline - time.monotonic()))
         )
 
-  enqueued_flag = [True]
-  deferred_drainer: list[Callable[[], None]] = []
-  with _locked_state_allowing_abort(
-      state_mod,
+  with state_mod.locked_conversation_state(
       cfg.state_dir,
       conversation_id,
       lock_timeout_s=lock_timeout_s,
       privacy_mode=cfg.privacy_mode,
-      enqueued_flag=enqueued_flag,
   ) as st:
     emitted_steps: set[int] = {
         int(x) for x in st.get("emitted_steps", []) if isinstance(x, int)
@@ -2702,25 +2629,20 @@ def handle_hook(
     st["emitted_planner_call_indices"] = sorted(emitted_planner_call_indices)[-64:]
     st["emitted_planner_step_calls"] = emitted_planner_step_calls
 
-    # Enqueue durably BEFORE locked_conversation_state commits the updated
-    # transcript checkpoint; abort write-back if enqueue fails so retries
-    # never skip unqueued batches. Defer spawning the drainer subprocess until
-    # after the conversation state lock is released.
-    _dispatch_to_spool_and_drainer(
-        cfg,
-        rows,
-        env_map,
-        state_mod=state_mod,
-        enqueue_fn=enqueue_fn,
-        drainer_fn=drainer_fn,
-        _defer_drainer=deferred_drainer,
-        _raise_on_enqueue_error=True,
-    )
-
-  enqueued = enqueued_flag[0]
-  if enqueued:
-    for spawn in deferred_drainer:
-      spawn()
+  # Keep the conversation state lock short: write/fsync spool batches and spawn
+  # the drainer strictly outside locked_conversation_state so parallel hooks in
+  # the same conversation never time out waiting on disk sync.
+  enqueued = (
+      _dispatch_to_spool_and_drainer(
+          cfg,
+          rows,
+          env_map,
+          state_mod=state_mod,
+          enqueue_fn=enqueue_fn,
+          drainer_fn=drainer_fn,
+      )
+      is not False
+  )
 
   if (
       enqueued

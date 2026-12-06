@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import hashlib
 import importlib
 import json
@@ -327,87 +326,50 @@ def _open_regular_nofollow_read(path: Path) -> bytes:
             os.close(fd)
 
 
-_DIR_FSYNC_IGNORED_ERRNOS = frozenset(
-    e
-    for e in (
-        getattr(errno, "EINVAL", None),
-        getattr(errno, "EBADF", None),
-        getattr(errno, "ENOTSUP", None),
-        getattr(errno, "EOPNOTSUPP", None),
-        getattr(errno, "EROFS", None),
-    )
-    if e is not None
-)
+def _fsync_dir(target_dir: Path) -> None:
+    """Best-effort POSIX directory metadata fsync after an atomic rename.
 
-
-def _open_dir_for_fsync(target_dir: Path) -> int | None:
-    """Open ``target_dir`` read-only for POSIX directory fsync (None if unsupported)."""
+    The file itself has already been fsync'd and published atomically via
+    ``os.replace``. Errors from opening or fsyncing the parent directory (such
+    as unsupported filesystems, mode-0300 write-only dirs, or transient EIO)
+    must not raise and abort callers after the rename has committed.
+    """
     if os.name != "posix":
-        return None
+        return
     flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
+    dir_fd = -1
     try:
-        return os.open(str(target_dir), flags)
-    except OSError as exc:
-        if exc.errno in _DIR_FSYNC_IGNORED_ERRNOS:
-            return None
-        raise
-
-
-def _fsync_dir_fd(dir_fd: int | None) -> None:
-    """Flush an opened directory descriptor, ignoring unsupported errnos."""
-    if dir_fd is None:
-        return
-    try:
+        dir_fd = os.open(str(target_dir), flags)
         os.fsync(dir_fd)
-    except OSError as exc:
-        if exc.errno in _DIR_FSYNC_IGNORED_ERRNOS:
-            return
-        raise
-
-
-def _fsync_dir(target_dir: Path) -> None:
-    """Flush directory entry metadata on POSIX after an atomic rename."""
-    dir_fd = _open_dir_for_fsync(target_dir)
-    if dir_fd is None:
+    except OSError:
         return
-    try:
-        _fsync_dir_fd(dir_fd)
     finally:
-        os.close(dir_fd)
+        if dir_fd >= 0:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
 
-def _write_bytes_atomic(
-    target_dir: Path,
-    filename: str,
-    data: bytes,
-    *,
-    defer_dir_open: bool = False,
-) -> Path:
+def _write_bytes_atomic(target_dir: Path, filename: str, data: bytes) -> Path:
     ensure_secure_dir(target_dir, root_boundary=target_dir)
     final_path = target_dir / filename
     tmp_name = f".{filename}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     tmp_path = target_dir / tmp_name
-    dir_fd = None if defer_dir_open else _open_dir_for_fsync(target_dir)
-    fd = -1
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp_path), flags, 0o600)
     try:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(tmp_path), flags, 0o600)
         with os.fdopen(fd, "wb") as fh:
             fd = -1
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(str(tmp_path), str(final_path))
-        if defer_dir_open:
-            _fsync_dir(target_dir)
-        else:
-            _fsync_dir_fd(dir_fd)
-        return final_path
     except BaseException:
         if fd >= 0:
             os.close(fd)
@@ -416,9 +378,8 @@ def _write_bytes_atomic(
         except OSError:
             pass
         raise
-    finally:
-        if dir_fd is not None:
-            os.close(dir_fd)
+    _fsync_dir(target_dir)
+    return final_path
 
 
 def _new_envelope_filename(prefix: str = "") -> str:
@@ -769,7 +730,7 @@ def write_drain_status(dest_dir: Path, status: Mapping[str, Any]) -> None:
     if sanitized.get("last_error"):
         sanitized["last_error"] = _redact(str(sanitized["last_error"]), max_chars=1000)
     data = json.dumps(sanitized, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    _write_bytes_atomic(dest_dir, STATUS_FILENAME, data, defer_dir_open=True)
+    _write_bytes_atomic(dest_dir, STATUS_FILENAME, data)
 
 
 def read_drain_status(dest_dir: Path) -> dict[str, Any] | None:
