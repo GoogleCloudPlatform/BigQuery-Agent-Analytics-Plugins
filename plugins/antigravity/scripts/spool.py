@@ -492,29 +492,65 @@ def _is_regular_non_symlink(entry: Any) -> bool:
         return False
 
 
+_SCANDIR_SUPPORTS_FD = os.scandir in getattr(os, "supports_fd", ())
+
+
 class _ScopedDirEntry:
-    """Wraps an ``os.scandir(dir_fd)`` DirEntry with a full ``dest_dir/name`` path."""
+    """Wraps an ``os.scandir(dir_fd)`` DirEntry with a full ``dest_dir/name`` path.
 
-    __slots__ = ("_entry", "name", "path")
+    Falls back to path-based ``os.stat``/``os.lstat`` once ``closed_ref[0]`` is
+    set so entries returned out of ``open_dir_entries`` never invoke ``fstatat``
+    on a closed or reused directory file descriptor.
+    """
 
-    def __init__(self, entry: os.DirEntry[str], base_dir: Path) -> None:
+    __slots__ = ("_entry", "_closed_ref", "name", "path")
+
+    def __init__(
+        self,
+        entry: os.DirEntry[str],
+        base_dir: Path,
+        *,
+        closed_ref: list[bool],
+    ) -> None:
         self._entry = entry
+        self._closed_ref = closed_ref
         self.name = entry.name
         self.path = os.path.join(str(base_dir), entry.name)
 
     def is_symlink(self) -> bool:
+        if self._closed_ref[0]:
+            try:
+                return stat.S_ISLNK(os.lstat(self.path).st_mode)
+            except FileNotFoundError:
+                return False
         return self._entry.is_symlink()
 
     def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        if self._closed_ref[0]:
+            try:
+                st = os.stat(self.path) if follow_symlinks else os.lstat(self.path)
+            except FileNotFoundError:
+                return False
+            return stat.S_ISREG(st.st_mode)
         return self._entry.is_file(follow_symlinks=follow_symlinks)
 
     def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        if self._closed_ref[0]:
+            try:
+                st = os.stat(self.path) if follow_symlinks else os.lstat(self.path)
+            except FileNotFoundError:
+                return False
+            return stat.S_ISDIR(st.st_mode)
         return self._entry.is_dir(follow_symlinks=follow_symlinks)
 
     def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self._closed_ref[0]:
+            return os.stat(self.path) if follow_symlinks else os.lstat(self.path)
         return self._entry.stat(follow_symlinks=follow_symlinks)
 
     def inode(self) -> int:
+        if self._closed_ref[0]:
+            return os.lstat(self.path).st_ino
         return self._entry.inode()
 
     def __fspath__(self) -> str:
@@ -539,7 +575,7 @@ def open_dir_entries(dest_dir: Path) -> Iterator[Iterator[Any]]:
 
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
-    if os.name == "posix" and o_nofollow and o_directory:
+    if os.name == "posix" and o_nofollow and o_directory and _SCANDIR_SUPPORTS_FD:
         flags = os.O_RDONLY | o_directory | o_nofollow | getattr(os, "O_CLOEXEC", 0)
         try:
             dir_fd = os.open(dest_dir, flags)
@@ -550,6 +586,7 @@ def open_dir_entries(dest_dir: Path) -> Iterator[Iterator[Any]]:
             if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                 raise SpoolSecurityError(f"Refusing unsafe directory: {dest_dir}") from exc
             raise
+        closed_ref = [False]
         try:
             fst = os.fstat(dir_fd)
             if not stat.S_ISDIR(fst.st_mode):
@@ -560,8 +597,12 @@ def open_dir_entries(dest_dir: Path) -> Iterator[Iterator[Any]]:
                     f"Directory {dest_dir} is owned by uid {fst.st_uid}, expected {euid}"
                 )
             with os.scandir(dir_fd) as it:
-                yield (_ScopedDirEntry(entry, dest_dir) for entry in it)
+                yield (
+                    _ScopedDirEntry(entry, dest_dir, closed_ref=closed_ref)
+                    for entry in it
+                )
         finally:
+            closed_ref[0] = True
             os.close(dir_fd)
         return
 

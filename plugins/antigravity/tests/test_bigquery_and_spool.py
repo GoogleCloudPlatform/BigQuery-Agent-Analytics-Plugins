@@ -1864,6 +1864,37 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(len(spool.list_dead_letter_files(dest)), 1)
         self.assertEqual(self.server.requests, [])
 
+        # Empty string in row_errors must fall back to dl_reason instead of None.
+        spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "gcp_project": self.cfg.gcp_project,
+                    "dataset": self.cfg.dataset,
+                    "table": self.cfg.table,
+                    "auto_create_table": False,
+                },
+                "enqueued_at": time.time(),
+                "attempts": 1,
+                "next_attempt_at": 0.0,
+                "rows": [],
+                "pending_dead_letters": [
+                    {
+                        "reason": "partial_insert_non_retryable",
+                        "row_errors": {"0": ""},
+                        "rows": [make_sample_row("evt-pdl-empty-msg")],
+                    }
+                ],
+            },
+            filename="002-pdl-empty.json",
+        )
+        res_empty = drainer.drain_destination(
+            dest, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(res_empty["outcome"], "rejected")
+        self.assertEqual(res_empty["last_error"], "partial_insert_non_retryable")
+
 
 class RedactDiagnosticTests(unittest.TestCase):
     def test_redact_diagnostic_runs_sanitize_and_fallback_patterns(self) -> None:
@@ -2012,6 +2043,32 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
         with self.assertRaises(spool.SpoolSecurityError):
             spool.list_pending_files(symlink_queue)
         self.assertTrue(victim.exists())
+
+    def test_list_pending_entries_metadata_safe_after_dir_fd_closes(self) -> None:
+        dest = Path(self.tmp.name) / "dest_entries_post_close"
+        dest.mkdir(mode=0o700)
+        f = dest / "001-pending.json"
+        f.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+
+        entries = spool.list_pending_entries(dest)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry.name, "001-pending.json")
+        self.assertEqual(Path(entry.path), f)
+        # Calling stat/is_file/is_symlink/is_dir/inode after open_dir_entries
+        # has closed dir_fd must fall back cleanly instead of raising EBADF.
+        st = entry.stat(follow_symlinks=False)
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertEqual(entry.inode(), st.st_ino)
+        self.assertTrue(entry.is_file(follow_symlinks=False))
+        self.assertFalse(entry.is_symlink())
+        self.assertFalse(entry.is_dir(follow_symlinks=False))
+
+        # After unlink, is_file/is_symlink/is_dir return False cleanly (matching DirEntry).
+        f.unlink()
+        self.assertFalse(entry.is_file(follow_symlinks=False))
+        self.assertFalse(entry.is_symlink())
+        self.assertFalse(entry.is_dir(follow_symlinks=False))
 
 
 class SqlArtifactsTests(unittest.TestCase):

@@ -456,7 +456,7 @@ def _process_envelope_file(
         stats["rows_dead_lettered"] += len(dl_rows)
         stats["files_dead_lettered"] += 1
         dl_detail = (
-            next(iter(dl_row_errors.values()), dl_reason)
+            next((v for v in dl_row_errors.values() if v), dl_reason)
             if dl_row_errors
             else dl_reason
         )
