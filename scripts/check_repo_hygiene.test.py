@@ -892,11 +892,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
         *,
         default_on_unknown: bool,
         path_mode: bool = False,
+        has_external_positive: bool = False,
     ) -> tuple[bool, bool]:
         """Evaluate a Renovate matcher list, returning ``(matched, saw_neg_match)``."""
         if not isinstance(entries, list) or not entries:
             return default_on_unknown, False
-        has_positive = any(
+        has_positive = has_external_positive or any(
             not (isinstance(entry, str) and entry.startswith("!") and not entry.startswith("!("))
             for entry in entries
         )
@@ -979,10 +980,18 @@ class TestRenovateRuntimePins(unittest.TestCase):
         default_on_unknown: bool,
     ) -> bool:
         """Evaluate combined ``match*Names`` + ``match*Patterns`` respecting ``!`` negation."""
+        if patterns_entries is not None and not isinstance(patterns_entries, list):
+            return default_on_unknown
+        has_external_positive = (
+            isinstance(patterns_entries, list) and len(patterns_entries) > 0
+        )
         names_matched = False
         if names_entries is not None:
             names_matched, saw_neg_match = cls._eval_name_list_matches(
-                names_entries, target, default_on_unknown=default_on_unknown
+                names_entries,
+                target,
+                default_on_unknown=default_on_unknown,
+                has_external_positive=has_external_positive,
             )
             if saw_neg_match and not default_on_unknown:
                 return False
@@ -2868,6 +2877,18 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchDepPatterns": ["^ubuntu$"],
                 "enabled": False,
             },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepNames": ["!*/*"],
+                "matchDepPatterns": ["^nonexistent$"],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["!*/*"],
+                "matchPackagePatterns": ["^nonexistent$"],
+                "enabled": False,
+            },
         ):
             with self.subTest(bad_suppression_rule=bad_suppression_rule):
                 mutated = copy.deepcopy(data)
@@ -2878,6 +2899,32 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     self._assert_runtime_pins_disabled(mutated)
                 with self.assertRaises(AssertionError):
                     self._assert_github_actions_soak_and_order(mutated)
+
+        for fail_closed in (False, True):
+            self.assertTrue(
+                self._names_and_patterns_match(
+                    ["!ubuntu"],
+                    ["^python$"],
+                    "python",
+                    default_on_unknown=fail_closed,
+                )
+            )
+            self.assertFalse(
+                self._names_and_patterns_match(
+                    ["!ubuntu"],
+                    ["^python$"],
+                    "node",
+                    default_on_unknown=fail_closed,
+                )
+            )
+            self.assertFalse(
+                self._names_and_patterns_match(
+                    ["!ubuntu"],
+                    ["^python$"],
+                    "ubuntu",
+                    default_on_unknown=fail_closed,
+                )
+            )
 
         for trailing_disable in (
             {"matchPackageNames": [], "enabled": False},
