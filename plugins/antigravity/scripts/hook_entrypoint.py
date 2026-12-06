@@ -1032,9 +1032,15 @@ def _record_completed_turn_calls(
     privacy_mode: str,
     sanitize_mod: Any,
     fallback_model: str = "",
+    execution_id: str = "",
 ) -> None:
   if not steps or not planner_meta:
     return
+  exec_fp = (
+      hashlib.sha256(execution_id.encode("utf-8", errors="replace")).hexdigest()[:12]
+      if execution_id
+      else ""
+  )
   meta_by_step: dict[int, int | None] = {}
   unindexed_calls: list[int | None] = []
   for meta in planner_meta:
@@ -1075,6 +1081,10 @@ def _record_completed_turn_calls(
         sanitize_mod=sanitize_mod,
     )
     entry: dict[str, Any] = {"c": c_val, "f": full_sig, "o": out_sig}
+    if has_int_idx:
+      entry["p"] = s_idx
+    if exec_fp:
+      entry["x"] = exec_fp
     entry.update(_extract_call_telemetry(step, fallback_model=fallback_model))
     if entry not in completed_turn_calls:
       completed_turn_calls.append(entry)
@@ -1139,6 +1149,7 @@ def _rotated_steps_match_live_turn(
     state: Mapping[str, Any],
     emitted_steps: set[int],
     pending_llm_call_indices: list[int],
+    emitted_planner_call_indices: set[int],
     step_tool_meta: Mapping[str, Any],
     open_tool_spans: Mapping[str, Any],
 ) -> bool:
@@ -1163,17 +1174,33 @@ def _rotated_steps_match_live_turn(
         and not isinstance(first_idx, bool)
         and first_idx >= 0
     ):
-      pending_mins = {
+      active_calls = set(pending_llm_call_indices)
+      cur_call = state.get("current_call_index")
+      if (
+          isinstance(cur_call, int)
+          and not isinstance(cur_call, bool)
+          and cur_call >= 0
+          and cur_call not in emitted_planner_call_indices
+      ):
+        active_calls.add(cur_call)
+      active_mins = {
           bounds_map[ci]["min"]
-          for ci in pending_llm_call_indices
+          for ci in active_calls
           if ci in bounds_map
           and isinstance(bounds_map[ci].get("min"), int)
           and not isinstance(bounds_map[ci].get("min"), bool)
           and bounds_map[ci]["min"] > 0
       }
-      if first_idx in pending_mins:
+      if first_idx in active_mins:
         return True
-      if not exact_steps:
+      pending_exact_steps = {
+          b["exact"]
+          for ci, b in bounds_map.items()
+          if ci in active_calls
+          and isinstance(b.get("exact"), int)
+          and not isinstance(b.get("exact"), bool)
+      }
+      if not pending_exact_steps:
         if emitted_steps and first_idx == max(emitted_steps) + 1:
           return True
         baseline = int(state.get("pre_inv_step_baseline") or 0)
@@ -1338,7 +1365,34 @@ def handle_hook(
   ) as st:
     saved_root = str(st.get("workspace_root") or "")
     saved_root_hash = str(st.get("workspace_root_hash") or "")
+    saved_eff_root = str(st.get("effective_workspace_root") or "")
+    saved_cfg_path = str(st.get("config_path") or "")
     stored_pm = state_mod._sanitize_privacy_mode(st.get("privacy_mode"))
+    stored_dry_run = bool(st.get("dry_run") is True)
+    eff_cfg_path = (
+        config_path
+        if isinstance(config_path, str) and config_path.strip()
+        else (saved_cfg_path or None)
+    )
+
+    def _apply_saved_roots_policy(cur_cfg: Any) -> Any:
+      res = cur_cfg
+      for rpath in (saved_root, saved_eff_root):
+        if rpath and os.path.isdir(rpath) and not os.path.islink(rpath):
+          rcfg = config_mod.resolve_config(
+              workspace_paths=[rpath],
+              env=env_map,
+              config_path=eff_cfg_path,
+          )
+          if not rcfg.enabled:
+            res = rcfg
+          else:
+            if rcfg.privacy_mode == "metadata_only" and res.privacy_mode != "metadata_only":
+              res = dataclasses.replace(res, privacy_mode="metadata_only")
+            if rcfg.dry_run and not res.dry_run:
+              res = dataclasses.replace(res, dry_run=True)
+      return res
+
     if has_explicit_ws_paths:
       cand_ws = _canonical_workspace_path(explicit_ws_paths[0], env=env_map)
       matched_anc = (
@@ -1353,18 +1407,28 @@ def handle_hook(
             env=env_map,
             config_path=config_path,
         )
+        has_distinct_child_policy = (
+            has_workspace_policy
+            or _has_more_specific_project_rule(cfg, owner_cfg, env=env_map)
+        )
         cfg = _merge_child_with_owner_policy(
             cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
         )
         auth_root = matched_anc
         auth_root_hash = saved_root_hash
+        eff_root = cand_ws if has_distinct_child_policy else saved_eff_root
       else:
         auth_root = cand_ws
         auth_root_hash = state_mod.path_hash(cand_ws)
+        eff_root = ""
       st["workspace_root"] = auth_root
       st["workspace_root_hash"] = auth_root_hash
+      st["effective_workspace_root"] = eff_root
+      if cfg.config_path:
+        st["config_path"] = cfg.config_path[:1024]
       st["privacy_mode"] = cfg.privacy_mode
-      sweeper_workspace_hash = auth_root_hash
+      st["dry_run"] = bool(cfg.dry_run)
+      sweeper_workspace_hash = state_mod.path_hash(eff_root or auth_root)
     elif cwd_clean:
       cand_cwd = _canonical_workspace_path(cwd_clean, env=env_map)
       matched_anc = (
@@ -1373,6 +1437,7 @@ def handle_hook(
           else ""
       )
       if matched_anc:
+        eff_root = saved_eff_root
         if matched_anc != cand_cwd:
           owner_cfg = config_mod.resolve_config(
               workspace_paths=[matched_anc],
@@ -1380,56 +1445,63 @@ def handle_hook(
               env=env_map,
               config_path=config_path,
           )
+          has_distinct_child_policy = (
+              has_workspace_policy
+              or _has_more_specific_project_rule(cfg, owner_cfg, env=env_map)
+          )
           cfg = _merge_child_with_owner_policy(
               cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
           )
+          if has_distinct_child_policy:
+            eff_root = cand_cwd
         st["workspace_root"] = matched_anc
         st["workspace_root_hash"] = saved_root_hash
+        st["effective_workspace_root"] = eff_root
+        if cfg.config_path:
+          st["config_path"] = cfg.config_path[:1024]
         st["privacy_mode"] = cfg.privacy_mode
-        sweeper_workspace_hash = saved_root_hash
+        st["dry_run"] = bool(cfg.dry_run)
+        sweeper_workspace_hash = state_mod.path_hash(eff_root or matched_anc)
       elif not saved_root_hash and stored_pm != "metadata_only" and has_workspace_policy:
         auth_root_hash = state_mod.path_hash(cand_cwd)
         st["workspace_root"] = cand_cwd
         st["workspace_root_hash"] = auth_root_hash
+        st["effective_workspace_root"] = ""
+        if cfg.config_path:
+          st["config_path"] = cfg.config_path[:1024]
         st["privacy_mode"] = cfg.privacy_mode
+        st["dry_run"] = bool(cfg.dry_run)
         sweeper_workspace_hash = auth_root_hash
       else:
         # Unrelated or unowned bare cwd: never overwrite saved owner root or
-        # widen a saved metadata_only restriction to full.
-        if saved_root and os.path.isdir(saved_root) and not os.path.islink(saved_root):
-          owner_cfg = config_mod.resolve_config(
-              workspace_paths=[saved_root],
-              env=env_map,
-              config_path=config_path,
-          )
-          if not owner_cfg.enabled:
-            cfg = owner_cfg
-          elif owner_cfg.privacy_mode == "metadata_only":
-            cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
-            st["privacy_mode"] = "metadata_only"
-        if stored_pm == "metadata_only" and cfg.privacy_mode != "metadata_only":
-          cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
-        elif cfg.privacy_mode == "metadata_only" and not saved_root_hash:
+        # widen a saved metadata_only / dry_run restriction.
+        cfg = _apply_saved_roots_policy(cfg)
+        if stored_dry_run and not cfg.dry_run:
+          cfg = dataclasses.replace(cfg, dry_run=True)
+        if cfg.privacy_mode == "metadata_only" and (saved_root or not saved_root_hash):
           st["privacy_mode"] = "metadata_only"
-        sweeper_workspace_hash = saved_root_hash
-    else:
-      # Neither workspacePaths nor cwd: re-check saved owner workspace root if
-      # still available on disk so tightened policies take effect immediately,
-      # and never widen a saved metadata_only restriction.
-      if saved_root and os.path.isdir(saved_root) and not os.path.islink(saved_root):
-        owner_cfg = config_mod.resolve_config(
-            workspace_paths=[saved_root],
-            env=env_map,
-            config_path=config_path,
+        if cfg.dry_run:
+          st["dry_run"] = True
+        sweeper_workspace_hash = (
+            state_mod.path_hash(saved_eff_root)
+            if saved_eff_root
+            else saved_root_hash
         )
-        if not owner_cfg.enabled:
-          cfg = owner_cfg
-        elif owner_cfg.privacy_mode == "metadata_only":
-          cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
-          st["privacy_mode"] = "metadata_only"
-      if stored_pm == "metadata_only" and cfg.privacy_mode != "metadata_only":
-        cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
-      sweeper_workspace_hash = saved_root_hash
+    else:
+      # Neither workspacePaths nor cwd: re-check saved owner + child workspace
+      # roots on disk so tightened privacy/dry_run/opt-out take effect immediately.
+      cfg = _apply_saved_roots_policy(cfg)
+      if stored_dry_run and not cfg.dry_run:
+        cfg = dataclasses.replace(cfg, dry_run=True)
+      if cfg.privacy_mode == "metadata_only" and saved_root:
+        st["privacy_mode"] = "metadata_only"
+      if cfg.dry_run:
+        st["dry_run"] = True
+      sweeper_workspace_hash = (
+          state_mod.path_hash(saved_eff_root)
+          if saved_eff_root
+          else saved_root_hash
+      )
     # One-way privacy ratchet: once a conversation has been restricted to
     # metadata_only, never widen it back to full mid-conversation.
     if stored_pm == "metadata_only" and cfg.privacy_mode != "metadata_only":
@@ -1622,6 +1694,9 @@ def handle_hook(
                 privacy_mode=cfg.privacy_mode,
                 sanitize_mod=state_mod.sanitize_mod,
                 fallback_model=model_name,
+                execution_id=str(
+                    extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
+                ),
             )
           return seg_rows
 
@@ -1697,6 +1772,7 @@ def handle_hook(
                     state=st,
                     emitted_steps=emitted_steps,
                     pending_llm_call_indices=pending_llm_call_indices,
+                    emitted_planner_call_indices=emitted_planner_call_indices,
                     step_tool_meta=step_tool_meta,
                     open_tool_spans=st.get("open_tool_spans", {}),
                 )
@@ -1819,6 +1895,7 @@ def handle_hook(
                     state=st,
                     emitted_steps=emitted_steps,
                     pending_llm_call_indices=pending_llm_call_indices,
+                    emitted_planner_call_indices=emitted_planner_call_indices,
                     step_tool_meta=step_tool_meta,
                     open_tool_spans=st.get("open_tool_spans", {}),
                 )
@@ -2419,6 +2496,9 @@ def handle_hook(
               privacy_mode=cfg.privacy_mode,
               sanitize_mod=state_mod.sanitize_mod,
               fallback_model=model_name,
+              execution_id=str(
+                  extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
+              ),
           )
           if any(
               r.get("event_type") == "USER_MESSAGE_RECEIVED"
@@ -2571,6 +2651,9 @@ def handle_hook(
               privacy_mode=cfg.privacy_mode,
               sanitize_mod=state_mod.sanitize_mod,
               fallback_model=model_name,
+              execution_id=str(
+                  extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
+              ),
           )
           rows.extend(emitted_pre_rows)
 
@@ -2862,6 +2945,9 @@ def handle_hook(
             privacy_mode=cfg.privacy_mode,
             sanitize_mod=state_mod.sanitize_mod,
             fallback_model=model_name,
+            execution_id=str(
+                extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
+            ),
         )
         if any(
             r.get("event_type") == "USER_MESSAGE_RECEIVED"
@@ -3097,7 +3183,7 @@ def handle_hook(
             matched_prior_turn_fb = entry
 
       exec_call_key = (
-          f"{exec_id_str}:{eff_call_idx}"
+          f"{inv_id}|{exec_id_str}:{eff_call_idx}"
           if (exec_id_str and eff_call_idx is not None)
           else ""
       )
@@ -3180,6 +3266,14 @@ def handle_hook(
               for p_step in pretailed_post_steps:
                 if str(p_step.get("type") or "").upper() != "PLANNER_RESPONSE":
                   continue
+                p_step_idx = p_step.get("step_index")
+                if (
+                    has_fb_step_idx
+                    and isinstance(p_step_idx, int)
+                    and not isinstance(p_step_idx, bool)
+                    and p_step_idx != fb_step_idx
+                ):
+                  continue
                 p_full, p_out = _content_sigs(
                     str(p_step.get("content") or ""),
                     str(p_step.get("thinking") or ""),
@@ -3235,6 +3329,7 @@ def handle_hook(
                     privacy_mode=cfg.privacy_mode,
                     sanitize_mod=state_mod.sanitize_mod,
                     fallback_model=model_name,
+                    execution_id=exec_id_str,
                 )
                 rows.extend(late_rows)
                 is_stopped_turn_retry = True
@@ -3249,6 +3344,17 @@ def handle_hook(
                   or comp_c == eff_call_idx
               )
               if not call_matches:
+                continue
+              comp_p = comp.get("p")
+              if (
+                  has_fb_step_idx
+                  and isinstance(comp_p, int)
+                  and not isinstance(comp_p, bool)
+                  and comp_p != fb_step_idx
+              ):
+                continue
+              comp_x = str(comp.get("x") or "")
+              if exec_fp and comp_x and comp_x != exec_fp:
                 continue
               if not _telemetry_compatible(comp, cur_telemetry):
                 continue
@@ -3389,9 +3495,15 @@ def handle_hook(
           stop_retry_replies.clear()
           last_turn_completed_calls.clear()
           st["turn_active"] = True
+          st["turn_execution_id"] = exec_id_str[:128]
           matched_same_turn_fb = None
           has_same_turn_other_fb = False
           _clear_reply_text(st)
+          exec_call_key = (
+              f"{inv_id}|{exec_id_str}:{eff_call_idx}"
+              if (exec_id_str and eff_call_idx is not None)
+              else ""
+          )
         if model_call_num is not None:
           st["current_call_index"] = model_call_num
         raw_post_init = payload.get("initialNumSteps")
@@ -3482,6 +3594,7 @@ def handle_hook(
               privacy_mode=cfg.privacy_mode,
               sanitize_mod=state_mod.sanitize_mod,
               fallback_model=model_name,
+              execution_id=exec_id_str,
           )
           if any(
               r.get("event_type") == "USER_MESSAGE_RECEIVED" for r in emitted_rows
@@ -3778,6 +3891,9 @@ def handle_hook(
             privacy_mode=cfg.privacy_mode,
             sanitize_mod=state_mod.sanitize_mod,
             fallback_model=model_name,
+            execution_id=str(
+                extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
+            ),
         )
         rows.extend(stop_tx_rows)
 
@@ -3807,6 +3923,9 @@ def handle_hook(
         backup_truncated = final_truncated
       elif stop_exec_key in stop_retry_replies:
         retry_entry = stop_retry_replies[stop_exec_key]
+        if retry_entry.get("dry_run") is True and not cfg.dry_run:
+          cfg = dataclasses.replace(cfg, dry_run=True)
+          st["dry_run"] = True
         final_text = str(retry_entry.get("text") or "")
         final_bytes = int(retry_entry.get("bytes") or 0)
         if final_text and final_bytes <= 0:
@@ -3977,6 +4096,9 @@ def handle_hook(
                 "bytes": stop_reply_backup[1],
                 "truncated": stop_reply_backup[2],
             }
+          if cfg.dry_run:
+            st_restore["dry_run"] = True
+            restored_entry["dry_run"] = True
           existing_retries = state_mod._sanitize_stop_retry_replies(
               st_restore.get("stop_retry_replies"),
               privacy_mode=effective_pm,
@@ -4007,6 +4129,8 @@ def handle_hook(
           cfg.state_dir,
           privacy_mode=cfg.privacy_mode,
           owner_workspace_hash=sweeper_workspace_hash or None,
+          env=env_map,
+          config_path=config_path,
       )
     except Exception:
       pass

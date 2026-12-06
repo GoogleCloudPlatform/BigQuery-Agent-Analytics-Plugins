@@ -14787,6 +14787,7 @@ class TestParityAndTranscript(unittest.TestCase):
             "in": 50,
             "out": 4,
             "tc": 0,
+            "p": 1,
         }],
     )
 
@@ -16054,6 +16055,602 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(len(t2_llms), 1)
     self.assertEqual(t2_llms[0]["invocation_id"], f"{conv_id}:inv-2")
     self.assertNotEqual(t2_llms[0]["event_id"], t1_fb["event_id"])
+
+  def test_reused_execution_id_after_transcript_completion_does_not_drop_turn2_response(
+      self,
+  ) -> None:
+    env = self._hook_env("reused_exec_id_transcript_comp")
+    tfile = self.root / "reused_exec_id_transcript_comp.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-reused-exec-tx-comp"
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **kw,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    # Turn 1 completes via transcript with executionId="exec-1", call=0.
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=1,
+        executionId="exec-1",
+        lastUserInput="Turn 1",
+    )
+    tfile.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Turn 1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Turn 1 answer",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="Turn 1 answer",
+    )
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Turn 2 reuses executionId="exec-1" and restarts at call=0 BEFORE Turn 2's
+    # transcript flushes -> Turn 2's LLM_RESPONSE and AGENT_RESPONSE MUST emit.
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="Turn 2",
+    )
+    t2_post = fire(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="Turn 2 answer",
+    )
+    t2_llms = [r for r in t2_post if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(t2_llms), 1)
+    self.assertEqual(t2_llms[0]["invocation_id"], f"{conv_id}:inv-2")
+    self.assertEqual(
+        json.loads(str(t2_llms[0]["content"])).get("content"), "Turn 2 answer"
+    )
+    t2_stop = fire(
+        "Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True
+    )
+    t2_ars = [r for r in t2_stop if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(t2_ars), 1)
+    self.assertEqual(t2_ars[0]["invocation_id"], f"{conv_id}:inv-2")
+    self.assertEqual(
+        json.loads(str(t2_ars[0]["content"])).get("response"), "Turn 2 answer"
+    )
+
+  def test_dry_run_stop_retry_without_workspace_fields_never_queues_for_live_upload(
+      self,
+  ) -> None:
+    ws_dry = self.root / "dry_run_stop_retry_ws"
+    ws_dry.mkdir(parents=True)
+    pol = ws_dry / ".bqaa.json"
+    pol.write_text(json.dumps({"dry_run": True}), encoding="utf-8")
+    env = self._hook_env("dry_run_stop_retry")
+    env.pop("BQAA_DRY_RUN", None)
+    conv_id = "conv-dry-run-stop-retry"
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(ws_dry)],
+            "invocationNum": 0,
+            "lastUserInput": "Preview prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(ws_dry)],
+            "invocationNum": 0,
+            "modelOutput": "Dry run preview answer",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    # First Stop hits transient spool failure.
+    with self.assertRaises(OSError):
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(ws_dry)],
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env,
+          enqueue_fn=lambda _c, _r: (_ for _ in ()).throw(
+              OSError("transient spool failure")
+          ),
+      )
+
+    # Redelivered Stop WITHOUT workspacePaths/cwd (even if policy later flips
+    # dry_run->false) MUST remain dry_run=True and never queue for live upload.
+    pol.write_text(json.dumps({"dry_run": False}), encoding="utf-8")
+    retry_cfgs: list[object] = []
+    retry_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (retry_cfgs.append(c), retry_rows.extend(r)),
+    )
+    self.assertEqual(len(retry_cfgs), 1)
+    self.assertTrue(getattr(retry_cfgs[0], "dry_run"))
+    ars = [r for r in retry_rows if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(ars), 1)
+    self.assertEqual(
+        json.loads(str(ars[0]["content"])).get("response"),
+        "Dry run preview answer",
+    )
+
+  def test_cross_workspace_sweep_resolves_current_child_and_parent_disk_policies_independently(
+      self,
+  ) -> None:
+    repo = self.root / "sweep_parent_repo"
+    sub = repo / "packages" / "sub"
+    other = self.root / "sweep_unrelated_ws"
+    sub.mkdir(parents=True)
+    other.mkdir(parents=True)
+    repo_pol = repo / ".bqaa.json"
+    sub_pol = sub / ".bqaa.json"
+    other_pol = other / ".bqaa.json"
+    repo_pol.write_text(json.dumps({"privacy_mode": "full"}), encoding="utf-8")
+    sub_pol.write_text(json.dumps({"privacy_mode": "full"}), encoding="utf-8")
+    other_pol.write_text(json.dumps({"privacy_mode": "full"}), encoding="utf-8")
+
+    # (a) Direction 1: Child subproject starts full (under parent repo), pauses,
+    #     tightens to metadata_only, then an unrelated workspace sweeps ->
+    #     checkpoint MUST strip child's paused reply and resumed Stop emits "".
+    env_d1 = self._hook_env("sweep_child_tighten_other_sweeper")
+    env_d1.pop("BQAA_PRIVACY_MODE", None)
+    conv_child = "conv-sweep-child-tighten"
+    child_secret = "Child paused secret before tighten"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_child,
+            "workspacePaths": [str(repo)],
+            "invocationNum": 0,
+            "lastUserInput": "Start in repo",
+        },
+        env=env_d1,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_child,
+            "workspacePaths": [str(sub)],
+            "invocationNum": 0,
+            "modelOutput": child_secret,
+        },
+        env=env_d1,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    sub_pol.write_text(
+        json.dumps({"privacy_mode": "metadata_only"}), encoding="utf-8"
+    )
+    st_dir_d1 = Path(env_d1["BQAA_STATE_DIR"])
+    prefix_c = state._state_prefix(conv_child)
+    digest_c = prefix_c[len("conv-") :]
+    old_mtime = time.time() - (8 * 86_400)
+    os.utime(st_dir_d1 / f"{prefix_c}.json", (old_mtime, old_mtime))
+    os.utime(st_dir_d1 / f"{prefix_c}.lock", (old_mtime, old_mtime))
+
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": "conv-unrelated-sweeper",
+            "workspacePaths": [str(other)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env_d1,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    replay_c = st_dir_d1 / f"replay-{digest_c}.json"
+    self.assertTrue(replay_c.exists())
+    replay_c_raw = replay_c.read_text(encoding="utf-8")
+    self.assertNotIn(child_secret, replay_c_raw)
+    self.assertEqual(json.loads(replay_c_raw).get("privacy_mode"), "metadata_only")
+
+    resumed_c: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_child,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env_d1,
+        enqueue_fn=lambda _c, r: resumed_c.extend(r),
+    )
+    self.assertNotIn(child_secret, json.dumps(resumed_c))
+
+    # (b) Direction 2: Parent workspace is full and pauses; a metadata_only
+    #     child subproject sweeps -> MUST NOT strip parent's paused reply or
+    #     mark parent as metadata_only.
+    env_d2 = self._hook_env("sweep_parent_full_child_meta")
+    env_d2.pop("BQAA_PRIVACY_MODE", None)
+    conv_parent = "conv-sweep-parent-full"
+    parent_reply = "Parent full paused reply"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_parent,
+            "workspacePaths": [str(repo)],
+            "invocationNum": 0,
+            "lastUserInput": "Parent task",
+        },
+        env=env_d2,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_parent,
+            "workspacePaths": [str(repo)],
+            "invocationNum": 0,
+            "modelOutput": parent_reply,
+        },
+        env=env_d2,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    st_dir_d2 = Path(env_d2["BQAA_STATE_DIR"])
+    prefix_p = state._state_prefix(conv_parent)
+    digest_p = prefix_p[len("conv-") :]
+    os.utime(st_dir_d2 / f"{prefix_p}.json", (old_mtime, old_mtime))
+    os.utime(st_dir_d2 / f"{prefix_p}.lock", (old_mtime, old_mtime))
+
+    # Child conversation started in repo then moved to metadata_only sub sweeps.
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": "conv-child-meta-sweeper",
+            "workspacePaths": [str(repo)],
+            "invocationNum": 0,
+            "lastUserInput": "Child task",
+        },
+        env=env_d2,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": "conv-child-meta-sweeper",
+            "workspacePaths": [str(sub)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env_d2,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    replay_p = st_dir_d2 / f"replay-{digest_p}.json"
+    self.assertTrue(replay_p.exists())
+    replay_p_doc = json.loads(replay_p.read_text(encoding="utf-8"))
+    self.assertEqual(replay_p_doc.get("privacy_mode"), "full")
+    self.assertEqual(replay_p_doc.get("last_assistant_text"), parent_reply)
+
+    resumed_p: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_parent,
+            "workspacePaths": [str(repo)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env_d2,
+        enqueue_fn=lambda _c, r: resumed_p.extend(r),
+    )
+    ars_p = [r for r in resumed_p if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(ars_p), 1)
+    self.assertEqual(json.loads(str(ars_p[0]["content"])).get("response"), parent_reply)
+
+  def test_completed_turn_sig_tracks_execution_id_and_step_index_to_avoid_dropping_new_one_token_answer(
+      self,
+  ) -> None:
+    env = self._hook_env("completed_sig_exec_step_distinct")
+    tfile = self.root / "completed_sig_exec_step.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-comp-sig-exec-step"
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **kw,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=1,
+        executionId="exec-1",
+        lastUserInput="Turn 1",
+    )
+    tfile.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Turn 1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "ok",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        stepIdx=1,
+        modelOutput="ok",
+    )
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Turn 2 missing PreInvocation produces the same one-token "ok" with a
+    # distinct executionId and stepIdx -> MUST NOT be treated as a replay.
+    t2_rows = fire(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-2",
+        stepIdx=3,
+        modelOutput="ok",
+    )
+    t2_llms = [r for r in t2_rows if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(t2_llms), 1)
+    self.assertEqual(t2_llms[0]["invocation_id"], f"{conv_id}:inv-2")
+
+  def test_rotated_session_start_before_second_post_invocation_keeps_call_on_live_turn_without_duplicate(
+      self,
+  ) -> None:
+    env = self._hook_env("rot_ss_before_second_post")
+    tf1 = self.root / "rot_ss_before_2nd_1.jsonl"
+    tf2 = self.root / "rot_ss_before_2nd_2.jsonl"
+    tf1.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Work"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Running tool",
+                "tool_calls": [{"name": "bash", "id": "tc-rot-2nd"}],
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    conv_id = "conv-rot-ss-before-2nd"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "lastUserInput": "Work",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "stepIdx": 1,
+            "modelOutput": "Running tool",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    # Call 1 starts (PreInvocation(1, initialNumSteps=3)), NO PostInvocation(1) yet!
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 1,
+            "initialNumSteps": 3,
+            "lastUserInput": "Work",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    # Transcript rotates to tf2 with Call 1's planner step 3, and SessionStart
+    # reads tf2 BEFORE PostInvocation(1) arrives.
+    tf2.write_text(
+        json.dumps({
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Call 1 rotated answer",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    ss_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf2),
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: ss_rows.extend(r),
+    )
+    ss_llms = [r for r in ss_rows if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(ss_llms), 1)
+    self.assertEqual(ss_llms[0]["invocation_id"], f"{conv_id}:inv-1")
+    self.assertEqual(json.loads(str(ss_llms[0]["attributes"])).get("call_index"), 1)
+
+    # Subsequent PostInvocation(1) MUST NOT emit a duplicate LLM_RESPONSE.
+    post1_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf2),
+            "invocationNum": 1,
+            "modelOutput": "Call 1 rotated answer",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: post1_rows.extend(r),
+    )
+    self.assertEqual([r for r in post1_rows if r["event_type"] == "LLM_RESPONSE"], [])
+
+    # Stop without finalModelOutput still emits Call 1's answer on inv-1.
+    stop_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf2),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: stop_rows.extend(r),
+    )
+    ars = [r for r in stop_rows if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(ars), 1)
+    self.assertEqual(ars[0]["invocation_id"], f"{conv_id}:inv-1")
+    self.assertEqual(
+        json.loads(str(ars[0]["content"])).get("response"),
+        "Call 1 rotated answer",
+    )
+
+    # Also verify when Call 0's exact step 1 is still pending (so pending_exact_steps
+    # is non-empty) and Call 1 has PreInvocation(1, initialNumSteps=3) before
+    # PostInvocation(1): active cur_call=1 min bound (3) still matches tf2!
+    env_p = self._hook_env("rot_ss_before_2nd_post_with_pending_c0")
+    tfp1 = self.root / "rot_ss_p1.jsonl"
+    tfp2 = self.root / "rot_ss_p2.jsonl"
+    tfp1.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Work"}) + "\n",
+        encoding="utf-8",
+    )
+    conv_p = "conv-rot-ss-pending-c0"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_p,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfp1),
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "lastUserInput": "Work",
+        },
+        env=env_p,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_p,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfp1),
+            "invocationNum": 0,
+            "stepIdx": 1,
+            "modelOutput": "Call 0 still pending",
+        },
+        env=env_p,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_p,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfp1),
+            "invocationNum": 1,
+            "initialNumSteps": 3,
+            "lastUserInput": "Work",
+        },
+        env=env_p,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    tfp2.write_text(
+        json.dumps({
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Call 1 active min match",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    ss_p: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_p,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfp2),
+        },
+        env=env_p,
+        enqueue_fn=lambda _c, r: ss_p.extend(r),
+    )
+    ss_p_llms = [r for r in ss_p if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(ss_p_llms), 1)
+    self.assertEqual(ss_p_llms[0]["invocation_id"], f"{conv_p}:inv-1")
+    self.assertEqual(json.loads(str(ss_p_llms[0]["attributes"])).get("call_index"), 1)
 
 
 if __name__ == "__main__":
