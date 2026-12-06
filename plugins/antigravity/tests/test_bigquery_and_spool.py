@@ -1996,6 +1996,105 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(res_empty["outcome"], "rejected")
         self.assertEqual(res_empty["last_error"], "partial_insert_non_retryable")
 
+    def test_empty_envelope_unlink_error_fails_closed_without_spinning(
+        self,
+    ) -> None:
+        base_empty = {
+            "version": 1,
+            "destination": {
+                "project": self.cfg.gcp_project,
+                "dataset": self.cfg.dataset,
+                "table": self.cfg.table,
+                "auto_create_table": False,
+            },
+            "enqueued_at": time.time(),
+            "attempts": 0,
+            "next_attempt_at": 0.0,
+            "rows": [],
+        }
+        real_unlink = Path.unlink
+
+        # (a) once=True with PermissionError on empty-envelope unlink fails
+        # closed with outcome='error', files_drained=0, pending_remaining=1.
+        dest_once = self.spool_root / "dest-empty-unlink-once"
+        dest_once.mkdir(parents=True, mode=0o700)
+        env_once = spool.write_envelope_atomic(
+            dest_once, base_empty, filename="001-empty.json"
+        )
+        once_calls = [0]
+
+        def _deny_once(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == env_once:
+                once_calls[0] += 1
+                raise PermissionError(errno.EACCES, "Permission denied", str(p))
+            return real_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_deny_once):
+            res_once = drainer.drain_destination(
+                dest_once, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(res_once["outcome"], "error")
+        self.assertEqual(res_once["files_drained"], 0)
+        self.assertEqual(res_once["pending_remaining"], 1)
+        self.assertIn("spool_unlink_error", str(res_once.get("last_error") or ""))
+        self.assertEqual(once_calls[0], 1)
+        self.assertTrue(env_once.exists())
+
+        # (b) once=False daemon loop with PermissionError exits immediately
+        # after a single unlink attempt instead of spinning until deadline.
+        dest_daemon = self.spool_root / "dest-empty-unlink-daemon"
+        dest_daemon.mkdir(parents=True, mode=0o700)
+        env_daemon = spool.write_envelope_atomic(
+            dest_daemon, base_empty, filename="001-empty.json"
+        )
+        daemon_calls = [0]
+
+        def _deny_daemon(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == env_daemon:
+                daemon_calls[0] += 1
+                raise PermissionError(errno.EACCES, "Permission denied", str(p))
+            return real_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_deny_daemon):
+            res_daemon = drainer.drain_destination(
+                dest_daemon,
+                self.cfg,
+                once=False,
+                deadline_s=0.1,
+                idle_exit_s=0.01,
+                ignore_backoff=True,
+                client=self.client,
+            )
+        self.assertEqual(res_daemon["outcome"], "error")
+        self.assertEqual(res_daemon["files_drained"], 0)
+        self.assertEqual(res_daemon["pending_remaining"], 1)
+        self.assertIn("spool_unlink_error", str(res_daemon.get("last_error") or ""))
+        self.assertEqual(daemon_calls[0], 1)
+        self.assertTrue(env_daemon.exists())
+
+        # (c) Concurrent FileNotFoundError on empty-envelope unlink still
+        # succeeds cleanly with outcome='ok', files_drained=1, last_error=None.
+        dest_race = self.spool_root / "dest-empty-unlink-enoent"
+        dest_race.mkdir(parents=True, mode=0o700)
+        env_race = spool.write_envelope_atomic(
+            dest_race, base_empty, filename="001-empty.json"
+        )
+
+        def _enoent_race(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == env_race:
+                real_unlink(p)
+                raise FileNotFoundError(errno.ENOENT, "No such file", str(p))
+            return real_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_enoent_race):
+            res_race = drainer.drain_destination(
+                dest_race, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(res_race["outcome"], "ok")
+        self.assertEqual(res_race["files_drained"], 1)
+        self.assertEqual(res_race["pending_remaining"], 0)
+        self.assertIsNone(res_race["last_error"])
+
 
 class RedactDiagnosticTests(unittest.TestCase):
     def test_redact_diagnostic_runs_sanitize_and_fallback_patterns(self) -> None:

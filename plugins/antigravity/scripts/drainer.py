@@ -336,6 +336,19 @@ def _extract_destination(
     return project, dataset, table, auto_create
 
 
+def _unlink_envelope_or_raise(env_path: Path, stats: dict[str, Any]) -> None:
+    """Remove a drained or empty envelope; ignore ENOENT and fail closed on other OSErrors."""
+    try:
+        env_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"spool_unlink_error: {exc}", 1000
+        )
+        raise _SpoolRewriteError(f"spool_unlink_error: {exc}") from exc
+
+
 def _process_envelope_file(
     env_path: Path,
     dest_dir: Path,
@@ -416,10 +429,7 @@ def _process_envelope_file(
             ):
                 pending_dl_entries.append(dict(dl_entry))
     if not rows and not pending_dl_entries:
-        try:
-            env_path.unlink()
-        except OSError:
-            pass
+        _unlink_envelope_or_raise(env_path, stats)
         stats["files_drained"] += 1
         return None
 
@@ -608,15 +618,7 @@ def _process_envelope_file(
         stats["files_retried"] += 1
         return retry_at_mono
 
-    try:
-        env_path.unlink()
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        stats["last_error"] = _bq_rest.redact_diagnostic(
-            f"spool_unlink_error: {exc}", 1000
-        )
-        raise _SpoolRewriteError(f"spool_unlink_error: {exc}") from exc
+    _unlink_envelope_or_raise(env_path, stats)
     stats["files_drained"] += 1
     return None
 
