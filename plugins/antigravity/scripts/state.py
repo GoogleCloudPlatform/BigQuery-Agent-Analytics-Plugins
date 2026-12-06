@@ -505,7 +505,15 @@ def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:
         and isinstance(out_sig, str)
         and 0 < len(out_sig) <= 48
     ):
-      out.append({"c": call_num, "f": full_sig, "o": out_sig})
+      clean: dict[str, Any] = {"c": call_num, "f": full_sig, "o": out_sig}
+      raw_m = item.get("m")
+      if isinstance(raw_m, str) and raw_m.strip():
+        clean["m"] = raw_m.strip()[:64]
+      for tk in ("in", "out", "th", "ca", "tc"):
+        tv = item.get(tk)
+        if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
+          clean[tk] = tv
+      out.append(clean)
   return out
 
 

@@ -14394,6 +14394,423 @@ class TestParityAndTranscript(unittest.TestCase):
         json.loads(str(resps[0]["content"])).get("content"), "Call 1 succeeded"
     )
 
+  def test_global_project_prefix_subdir_inherits_root_metadata_only_and_opt_out(
+      self,
+  ) -> None:
+    repo_root = self.root / "proj_prefix_repo"
+    sub_dir = repo_root / "packages" / "sub"
+    sub_dir.mkdir(parents=True)
+    global_cfg = self.root / "global_proj_prefix.json"
+    st_dir_a = self.root / "st_proj_prefix_meta"
+    sp_dir_a = self.root / "sp_proj_prefix_meta"
+    global_cfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": False,
+                "gcp_project": "demo-p",
+                "state_dir": str(st_dir_a),
+                "spool_dir": str(sp_dir_a),
+            },
+            "projects": {
+                str(repo_root): {
+                    "enabled": True,
+                    "privacy_mode": "full",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    policy_path = repo_root / ".bqaa.json"
+    policy_path.write_text(
+        json.dumps({"privacy_mode": "metadata_only"}), encoding="utf-8"
+    )
+    env_a = {"BQAA_NO_SPAWN_DRAINER": "1"}
+    conv_a = "conv-proj-prefix-meta"
+
+    # (a) Root saves metadata_only; subsequent hook with workspacePaths=[sub_dir]
+    #     matching global:project: prefix MUST NOT widen to full or overwrite root.
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_a,
+            "workspacePaths": [str(repo_root)],
+            "invocationNum": 0,
+            "lastUserInput": "Secret",
+        },
+        env=env_a,
+        config_path=str(global_cfg),
+        enqueue_fn=lambda _c, _r: None,
+    )
+    rows_sub: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_a,
+            "workspacePaths": [str(sub_dir)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Confidential project reply",
+        },
+        env=env_a,
+        config_path=str(global_cfg),
+        enqueue_fn=lambda _c, r: rows_sub.extend(r),
+    )
+    self.assertNotIn("Confidential project reply", json.dumps(rows_sub))
+    st_a = json.loads(
+        (st_dir_a / f"{state._state_prefix(conv_a)}.json").read_text(encoding="utf-8")
+    )
+    self.assertEqual(st_a["privacy_mode"], "metadata_only")
+    self.assertEqual(
+        st_a["workspace_root"], os.path.realpath(str(repo_root))
+    )
+
+    # (b) Root switches to enabled=false; subsequent hook with cwd=sub_dir
+    #     matching global:project: prefix MUST propagate enabled=false and emit nothing.
+    policy_path.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+    rows_optout: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_a,
+            "cwd": str(sub_dir),
+            "executionNum": 2,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "Must not emit when root opted out",
+        },
+        env=env_a,
+        config_path=str(global_cfg),
+        enqueue_fn=lambda _c, r: rows_optout.extend(r),
+    )
+    self.assertEqual(rows_optout, [])
+
+  def test_bare_cwd_in_unrelated_full_workspace_never_relaxes_paused_metadata_only_conversation(
+      self,
+  ) -> None:
+    ws_restricted = self.root / "ws_restricted_owner"
+    ws_other = self.root / "ws_other_full_policy"
+    ws_restricted.mkdir(parents=True)
+    ws_other.mkdir(parents=True)
+    (ws_restricted / ".bqaa.json").write_text(
+        json.dumps({"privacy_mode": "metadata_only"}), encoding="utf-8"
+    )
+    (ws_other / ".bqaa.json").write_text(
+        json.dumps({"privacy_mode": "full"}), encoding="utf-8"
+    )
+    env = self._hook_env("bare_cwd_unrelated_full")
+    env.pop("BQAA_PRIVACY_MODE", None)
+    conv_id = "conv-bare-cwd-unrelated-full"
+    secret = "Restricted workspace secret answer"
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(ws_restricted)],
+            "invocationNum": 0,
+            "lastUserInput": "Handle restricted work",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(ws_restricted)],
+            "invocationNum": 0,
+            "modelOutput": "Restricted draft",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    out_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "cwd": str(ws_other),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": secret,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: out_rows.extend(r),
+    )
+    self.assertNotIn(secret, json.dumps(out_rows))
+    st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_doc["privacy_mode"], "metadata_only")
+    self.assertEqual(
+        st_doc["workspace_root"], os.path.realpath(str(ws_restricted))
+    )
+    self.assertEqual(
+        st_doc["workspace_root_hash"],
+        state.path_hash(os.path.realpath(str(ws_restricted))),
+    )
+
+  def test_legacy_v1_turn2_upgrade_ignores_prior_turn_planner_steps_when_checking_call1(
+      self,
+  ) -> None:
+    # Turn 2 legacy v1 state: Turn 1 emitted step 1; Turn 2 (baseline=4) only
+    # emitted Call 0 at step 5 (no tool step emitted yet). Call 1 MUST NOT count
+    # Turn 1's step 1 as Call 0 proof and swallow Call 1's first delivery.
+    env = self._hook_env("legacy_v1_turn2_prior_step_guard")
+    tfile = self.root / "legacy_v1_turn2_prior_step.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-legacy-v1-t2-guard"
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    st_dir.mkdir(parents=True, mode=0o700)
+    st_path = st_dir / f"{state._state_prefix(conv_id)}.json"
+    st_path.write_text(
+        json.dumps({
+            "version": 1,
+            "conversation_id": conv_id,
+            "invocation_num": 2,
+            "max_invocation_num": 2,
+            "invocation_id": f"{conv_id}:inv-2",
+            "trace_id": "a" * 32,
+            "invocation_span_id": "b" * 16,
+            "turn_active": True,
+            "pre_inv_step_baseline": 4,
+            "emitted_steps": [0, 1, 4, 5],
+            "emitted_planner_steps": [1, 5],
+        }),
+        encoding="utf-8",
+    )
+    out: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 1,
+            "modelOutput": "Turn 2 Call 1 first delivery",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: out.extend(r),
+    )
+    fbs = [
+        r
+        for r in out
+        if r["event_type"] == "LLM_RESPONSE"
+        and json.loads(str(r["attributes"])).get("source") == "hook"
+    ]
+    self.assertEqual(len(fbs), 1)
+    self.assertEqual(json.loads(str(fbs[0]["attributes"])).get("call_index"), 1)
+
+    # Contrast: when Turn 2 ALREADY emitted both Call 0 (step 5) and Call 1
+    # (step 7), a replayed PostInvocation(1) still suppresses duplicate fallback.
+    env_r = self._hook_env("legacy_v1_turn2_both_calls_emitted")
+    conv_r = "conv-legacy-v1-t2-both"
+    st_dir_r = Path(env_r["BQAA_STATE_DIR"])
+    st_dir_r.mkdir(parents=True, mode=0o700)
+    (st_dir_r / f"{state._state_prefix(conv_r)}.json").write_text(
+        json.dumps({
+            "version": 1,
+            "conversation_id": conv_r,
+            "invocation_num": 2,
+            "max_invocation_num": 2,
+            "invocation_id": f"{conv_r}:inv-2",
+            "trace_id": "c" * 32,
+            "invocation_span_id": "d" * 16,
+            "turn_active": True,
+            "pre_inv_step_baseline": 4,
+            "emitted_steps": [0, 1, 4, 5, 6, 7],
+            "emitted_planner_steps": [1, 5, 7],
+        }),
+        encoding="utf-8",
+    )
+    out_r: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_r,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 1,
+            "modelOutput": "Already emitted Turn 2 Call 1",
+        },
+        env=env_r,
+        enqueue_fn=lambda _c, r: out_r.extend(r),
+    )
+    self.assertEqual([r for r in out_r if r["event_type"] == "LLM_RESPONSE"], [])
+
+  def test_rotation_between_prompt_and_planner_response_without_post_step_idx_stays_on_live_invocation(
+      self,
+  ) -> None:
+    env = self._hook_env("rot_pending_no_step_idx")
+    tf1 = self.root / "rot_pending_no_step_idx_1.jsonl"
+    tf2 = self.root / "rot_pending_no_step_idx_2.jsonl"
+    tf1.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Solve it"})
+        + "\n",
+        encoding="utf-8",
+    )
+    conv_id = "conv-rot-pending-no-stepidx"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "lastUserInput": "Solve it",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    # PostInvocation omits stepIdx, leaving Call 0 pending with min=1 and no exact.
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf1),
+            "invocationNum": 0,
+            "modelOutput": "Interim draft",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    tf2.write_text(
+        json.dumps({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Final answer after rotation",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    ss_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf2),
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: ss_rows.extend(r),
+    )
+    ss_llms = [r for r in ss_rows if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(ss_llms), 1)
+    self.assertEqual(ss_llms[0]["invocation_id"], f"{conv_id}:inv-1")
+    self.assertEqual(json.loads(str(ss_llms[0]["attributes"])).get("call_index"), 0)
+
+    stop_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf2),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: stop_rows.extend(r),
+    )
+    ars = [r for r in stop_rows if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(ars), 1)
+    self.assertEqual(ars[0]["invocation_id"], f"{conv_id}:inv-1")
+    self.assertEqual(
+        json.loads(str(ars[0]["content"]))["response"],
+        "Final answer after rotation",
+    )
+
+  def test_metadata_only_consumed_replay_telemetry_distinguishes_same_length_new_turn_without_content_hashes(
+      self,
+  ) -> None:
+    env = self._hook_env("meta_replay_telemetry", BQAA_PRIVACY_MODE="metadata_only")
+    tfile = self.root / "meta_replay_telemetry.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-meta-replay-telemetry"
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **kw,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="T1")
+    tfile.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "T1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Done",
+                "model": "gemini-2.5-flash",
+                "input_tokens": 50,
+                "output_tokens": 4,
+                "tool_calls": [],
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        invocationNum=0,
+        modelName="gemini-2.5-flash",
+        modelOutput="Done",
+    )
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    st_raw = self._state_file(env).read_text(encoding="utf-8")
+    st_doc = json.loads(st_raw)
+    self.assertNotIn("Done", st_raw)
+    self.assertEqual(
+        st_doc["last_turn_completed_calls"],
+        [{
+            "c": 0,
+            "f": "bytes:4:0",
+            "o": "bytes:4:0",
+            "m": "gemini-2.5-flash",
+            "in": 50,
+            "out": 4,
+            "tc": 0,
+        }],
+    )
+
+    # Real replay with matching model (and omitted token counts) is suppressed.
+    replay = fire(
+        "PostInvocation",
+        invocationNum=0,
+        modelName="gemini-2.5-flash",
+        modelOutput="Done",
+    )
+    self.assertEqual([r for r in replay if r["event_type"] == "LLM_RESPONSE"], [])
+
+    # Turn 2 missing PreInvocation with same-length reply "Exit" and distinct
+    # non-text telemetry (different model) is NOT swallowed -> mints inv-2.
+    t2_rows = fire(
+        "PostInvocation",
+        invocationNum=0,
+        modelName="gemini-2.5-pro",
+        modelOutput="Exit",
+    )
+    t2_llms = [r for r in t2_rows if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(t2_llms), 1)
+    self.assertEqual(t2_llms[0]["invocation_id"], f"{conv_id}:inv-2")
+
 
 if __name__ == "__main__":
   unittest.main()

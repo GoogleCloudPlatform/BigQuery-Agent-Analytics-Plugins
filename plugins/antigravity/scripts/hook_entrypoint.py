@@ -954,6 +954,45 @@ def _content_sigs(
   return full_sig, out_sig
 
 
+def _extract_call_telemetry(
+    obj: Mapping[str, Any], *, fallback_model: str = ""
+) -> dict[str, Any]:
+  """Extracts non-text operational telemetry fields permitted under metadata_only."""
+  meta: dict[str, Any] = {}
+  raw_model = str(obj.get("model") or obj.get("modelName") or fallback_model or "").strip()
+  if raw_model:
+    meta["m"] = raw_model[:64]
+  usage = obj.get("usageMetadata")
+  usage_map = usage if isinstance(usage, Mapping) else {}
+  token_sources = (
+      ("in", (obj.get("input_tokens"), obj.get("inputTokens"), usage_map.get("promptTokenCount"))),
+      ("out", (obj.get("output_tokens"), obj.get("outputTokens"), usage_map.get("candidatesTokenCount"))),
+      ("th", (obj.get("thought_tokens"), obj.get("thoughtTokens"), usage_map.get("thoughtsTokenCount"))),
+      ("ca", (obj.get("cache_read_tokens"), obj.get("cachedTokens"), usage_map.get("cachedContentTokenCount"))),
+  )
+  for dst_key, candidates in token_sources:
+    for val in candidates:
+      if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        meta[dst_key] = val
+        break
+  for tc_key in ("tool_calls", "toolCalls"):
+    if tc_key in obj and isinstance(obj.get(tc_key), list):
+      meta["tc"] = len(obj[tc_key])
+      break
+  return meta
+
+
+def _telemetry_compatible(
+    comp: Mapping[str, Any], cur_meta: Mapping[str, Any]
+) -> bool:
+  for key in ("m", "in", "out", "th", "ca", "tc"):
+    cv = comp.get(key)
+    nv = cur_meta.get(key)
+    if cv is not None and nv is not None and cv != nv:
+      return False
+  return True
+
+
 def _record_completed_turn_calls(
     steps: list[dict[str, Any]],
     planner_meta: list[dict[str, int | None]],
@@ -961,6 +1000,7 @@ def _record_completed_turn_calls(
     *,
     privacy_mode: str,
     sanitize_mod: Any,
+    fallback_model: str = "",
 ) -> None:
   if not steps or not planner_meta:
     return
@@ -1003,7 +1043,8 @@ def _record_completed_turn_calls(
         privacy_mode=privacy_mode,
         sanitize_mod=sanitize_mod,
     )
-    entry = {"c": c_val, "f": full_sig, "o": out_sig}
+    entry: dict[str, Any] = {"c": c_val, "f": full_sig, "o": out_sig}
+    entry.update(_extract_call_telemetry(step, fallback_model=fallback_model))
     if entry not in completed_turn_calls:
       completed_turn_calls.append(entry)
 
@@ -1013,7 +1054,6 @@ def _rotated_steps_match_live_turn(
     *,
     state: Mapping[str, Any],
     emitted_steps: set[int],
-    pending_llm_call_indices: list[int],
     step_tool_meta: Mapping[str, Any],
     open_tool_spans: Mapping[str, Any],
 ) -> bool:
@@ -1031,7 +1071,7 @@ def _rotated_steps_match_live_turn(
         continue
       if s_idx in exact_steps or s_idx in tracked_tools:
         return True
-  if not pending_llm_call_indices and steps:
+  if not exact_steps and steps:
     first_idx = steps[0].get("step_index")
     if (
         isinstance(first_idx, int)
@@ -1136,8 +1176,8 @@ def handle_hook(
   )
   if not cfg.enabled:
     return response, []
-  has_policy_source = any(
-      s.startswith(("workspace:", "global:project:")) for s in cfg.source_chain
+  has_workspace_policy = any(
+      s.startswith("workspace:") for s in cfg.source_chain
   )
 
   if cfg.warnings:
@@ -1210,16 +1250,26 @@ def handle_hook(
           if saved_root_hash
           else ""
       )
-      if matched_anc and matched_anc != cand_ws and not has_policy_source:
+      if matched_anc and matched_anc != cand_ws:
         owner_cfg = config_mod.resolve_config(
             workspace_paths=[matched_anc],
             cwd=cwd,
             env=env_map,
             config_path=config_path,
         )
-        cfg = owner_cfg
-        auth_root = matched_anc
-        auth_root_hash = saved_root_hash
+        if not owner_cfg.enabled:
+          cfg = owner_cfg
+          auth_root = matched_anc
+          auth_root_hash = saved_root_hash
+        elif not has_workspace_policy:
+          cfg = owner_cfg
+          auth_root = matched_anc
+          auth_root_hash = saved_root_hash
+        else:
+          if owner_cfg.privacy_mode == "metadata_only":
+            cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
+          auth_root = cand_ws
+          auth_root_hash = state_mod.path_hash(cand_ws)
       else:
         auth_root = cand_ws
         auth_root_hash = state_mod.path_hash(cand_ws)
@@ -1242,7 +1292,9 @@ def handle_hook(
               env=env_map,
               config_path=config_path,
           )
-          if not has_policy_source:
+          if not owner_cfg.enabled:
+            cfg = owner_cfg
+          elif not has_workspace_policy:
             cfg = owner_cfg
           elif owner_cfg.privacy_mode == "metadata_only":
             cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
@@ -1250,18 +1302,29 @@ def handle_hook(
         st["workspace_root_hash"] = saved_root_hash
         st["privacy_mode"] = cfg.privacy_mode
         sweeper_workspace_hash = saved_root_hash
-      elif has_policy_source:
+      elif not saved_root_hash and stored_pm != "metadata_only" and has_workspace_policy:
         auth_root_hash = state_mod.path_hash(cand_cwd)
         st["workspace_root"] = cand_cwd
         st["workspace_root_hash"] = auth_root_hash
         st["privacy_mode"] = cfg.privacy_mode
         sweeper_workspace_hash = auth_root_hash
       else:
-        # Unrecognized bare cwd with no policy file of its own: keep saved
-        # metadata_only and never widen owner privacy policy to full.
+        # Unrelated or unowned bare cwd: never overwrite saved owner root or
+        # widen a saved metadata_only restriction to full.
+        if saved_root and os.path.isdir(saved_root) and not os.path.islink(saved_root):
+          owner_cfg = config_mod.resolve_config(
+              workspace_paths=[saved_root],
+              env=env_map,
+              config_path=config_path,
+          )
+          if not owner_cfg.enabled:
+            cfg = owner_cfg
+          elif owner_cfg.privacy_mode == "metadata_only":
+            cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
+            st["privacy_mode"] = "metadata_only"
         if stored_pm == "metadata_only" and cfg.privacy_mode != "metadata_only":
           cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
-        elif cfg.privacy_mode == "metadata_only":
+        elif cfg.privacy_mode == "metadata_only" and not saved_root_hash:
           st["privacy_mode"] = "metadata_only"
         sweeper_workspace_hash = saved_root_hash
     else:
@@ -1468,6 +1531,7 @@ def handle_hook(
                 last_turn_completed_calls,
                 privacy_mode=cfg.privacy_mode,
                 sanitize_mod=state_mod.sanitize_mod,
+                fallback_model=model_name,
             )
           return seg_rows
 
@@ -1541,7 +1605,6 @@ def handle_hook(
                     new_steps,
                     state=st,
                     emitted_steps=emitted_steps,
-                    pending_llm_call_indices=pending_llm_call_indices,
                     step_tool_meta=step_tool_meta,
                     open_tool_spans=st.get("open_tool_spans", {}),
                 )
@@ -1663,7 +1726,6 @@ def handle_hook(
                     prefix_steps,
                     state=st,
                     emitted_steps=emitted_steps,
-                    pending_llm_call_indices=pending_llm_call_indices,
                     step_tool_meta=step_tool_meta,
                     open_tool_spans=st.get("open_tool_spans", {}),
                 )
@@ -2262,6 +2324,7 @@ def handle_hook(
               last_turn_completed_calls,
               privacy_mode=cfg.privacy_mode,
               sanitize_mod=state_mod.sanitize_mod,
+              fallback_model=model_name,
           )
           if any(
               r.get("event_type") == "USER_MESSAGE_RECEIVED"
@@ -2396,6 +2459,7 @@ def handle_hook(
               last_turn_completed_calls,
               privacy_mode=cfg.privacy_mode,
               sanitize_mod=state_mod.sanitize_mod,
+              fallback_model=model_name,
           )
           rows.extend(emitted_pre_rows)
 
@@ -2686,6 +2750,7 @@ def handle_hook(
             last_turn_completed_calls,
             privacy_mode=cfg.privacy_mode,
             sanitize_mod=state_mod.sanitize_mod,
+            fallback_model=model_name,
         )
         if any(
             r.get("event_type") == "USER_MESSAGE_RECEIVED"
@@ -2932,6 +2997,9 @@ def handle_hook(
                 privacy_mode=cfg.privacy_mode,
                 sanitize_mod=state_mod.sanitize_mod,
             )
+            cur_telemetry = _extract_call_telemetry(
+                payload, fallback_model=str(payload.get("modelName") or "")
+            )
             for comp in last_turn_completed_calls:
               comp_c = comp.get("c")
               call_matches = (
@@ -2941,6 +3009,8 @@ def handle_hook(
                   or comp_c == eff_call_idx
               )
               if not call_matches:
+                continue
+              if not _telemetry_compatible(comp, cur_telemetry):
                 continue
               if (
                   (not model_output and not model_thinking)
@@ -3154,6 +3224,7 @@ def handle_hook(
               last_turn_completed_calls,
               privacy_mode=cfg.privacy_mode,
               sanitize_mod=state_mod.sanitize_mod,
+              fallback_model=model_name,
           )
           if any(
               r.get("event_type") == "USER_MESSAGE_RECEIVED" for r in emitted_rows
@@ -3253,6 +3324,14 @@ def handle_hook(
                   )
               )
               legacy_call_allowed = baseline > 0 and prev_call_valid
+              legacy_prior_floor = (
+                  baseline
+                  if (
+                      int(st.get("invocation_num") or 0) > 1
+                      or int(st.get("max_invocation_num") or 0) > 1
+                  )
+                  else 0
+              )
             unlabeled_candidates = (
                 [
                     idx
@@ -3266,7 +3345,9 @@ def handle_hook(
                             idx >= max_emitted_any
                             and idx >= max_tracked_tool
                             and sum(
-                                1 for p in prev_emitted_planner_steps if p < idx
+                                1
+                                for p in prev_emitted_planner_steps
+                                if legacy_prior_floor <= p < idx
                             )
                             >= eff_call_idx
                         )
@@ -3427,6 +3508,7 @@ def handle_hook(
             last_turn_completed_calls,
             privacy_mode=cfg.privacy_mode,
             sanitize_mod=state_mod.sanitize_mod,
+            fallback_model=model_name,
         )
         rows.extend(stop_tx_rows)
 
