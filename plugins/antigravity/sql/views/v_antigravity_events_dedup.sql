@@ -324,7 +324,7 @@ indexed_events_cte AS (
       ),
       FALSE
     ) AS _is_transcript_llm,
-    NULLIF(JSON_VALUE(attributes, '$.model'), '') AS _model,
+    NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') AS _model,
     NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') AS _execution_id,
     COALESCE(
       NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
@@ -536,8 +536,8 @@ matched_transcript_models_cte AS (
     m.invocation_id,
     m.transcript_row_seq,
     IF(
-      COUNT(DISTINCT h_cand._model) = 1
-      AND MIN(h_cand._model) = MIN(h_win._model),
+      COUNT(DISTINCT COALESCE(h_cand._model, '__NULL__')) = 1
+      AND MIN(COALESCE(h_cand._model, '__NULL__')) = MIN(h_win._model),
       MIN(h_win._model),
       NULL
     ) AS matched_hook_model
@@ -559,13 +559,10 @@ matched_transcript_models_cte AS (
     AND e.invocation_id = h_cand.invocation_id
     AND e.hook_row_seq = h_cand._row_seq
   WHERE h_win._model IS NOT NULL
-    AND h_win._model != '(unknown)'
     AND (
       mh_other.transcript_row_seq IS NULL
       OR mh_other.transcript_row_seq = m.transcript_row_seq
     )
-    AND h_cand._model IS NOT NULL
-    AND h_cand._model != '(unknown)'
   GROUP BY m.session_id, m.invocation_id, m.transcript_row_seq
 ),
 canonical_events_cte AS (

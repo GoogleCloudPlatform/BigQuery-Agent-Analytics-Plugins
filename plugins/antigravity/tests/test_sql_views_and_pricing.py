@@ -3791,7 +3791,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     # 5b. Matched hook model carry-over when transcript omits model:
     # - Unambiguous match fills missing/empty transcript model while preserving
     #   transcript event_id, timestamp, step_index, and token counts.
-    for missing_model in (None, ""):
+    for missing_model in (None, "", "(unknown)"):
       t_attrs: dict[str, object] = {
           "source": "MODEL",
           "step_type": "PLANNER_RESPONSE",
@@ -3846,53 +3846,56 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           [("model-a", 1, 12)],
       )
 
-    # - Transcript with its own non-empty model always keeps its own model.
-    own_model_pair = [
-        schema.make_row(
-            event_type="LLM_RESPONSE",
-            session_id="sess-own-model",
-            invocation_id="sess-own-model:inv-1",
-            event_id="evt-om-transcript",
-            timestamp="2026-12-03T14:01:00.000000Z",
-            content={"content": "Own.", "content_bytes": 4},
-            attributes={
-                "source": "MODEL",
-                "step_type": "PLANNER_RESPONSE",
-                "call_index": 0,
-                "model": "model-own",
-                "agy_project": "proj-own-model",
-                "usage_metadata": {
-                    "prompt_token_count": 10,
-                    "uncached_input_token_count": 10,
-                    "candidates_token_count": 10,
-                    "total_token_count": 20,
-                },
-            },
-        ),
-        schema.make_row(
-            event_type="LLM_RESPONSE",
-            session_id="sess-own-model",
-            invocation_id="sess-own-model:inv-1",
-            event_id="evt-om-hook",
-            timestamp="2026-12-03T14:01:01.000000Z",
-            content={"content": "Own.", "content_bytes": 4},
-            attributes={
-                "source": "hook",
-                "call_index": 0,
-                "agy_project": "proj-own-model",
-            },
-        ),
-    ]
-    om_res = _eval_views_in_sqlite(own_model_pair)
-    self.assertEqual(len(om_res["dedup"]), 1)
-    self.assertEqual(om_res["dedup"][0]["model"], "model-own")
-    self.assertEqual(
-        [
-            (r["model"], r["llm_calls"], r["total_token_count"])
-            for r in om_res["by_model"]
-        ],
-        [("model-own", 1, 20)],
-    )
+    # - Transcript with its own non-empty model always keeps its own model
+    #   even when the hook fallback carries no model or '(unknown)'.
+    for hook_missing_model in (None, "(unknown)"):
+      own_model_pair = [
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-own-model",
+              invocation_id="sess-own-model:inv-1",
+              event_id="evt-om-transcript",
+              timestamp="2026-12-03T14:01:00.000000Z",
+              content={"content": "Own.", "content_bytes": 4},
+              attributes={
+                  "source": "MODEL",
+                  "step_type": "PLANNER_RESPONSE",
+                  "call_index": 0,
+                  "model": "model-own",
+                  "agy_project": "proj-own-model",
+                  "usage_metadata": {
+                      "prompt_token_count": 10,
+                      "uncached_input_token_count": 10,
+                      "candidates_token_count": 10,
+                      "total_token_count": 20,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-own-model",
+              invocation_id="sess-own-model:inv-1",
+              event_id="evt-om-hook",
+              timestamp="2026-12-03T14:01:01.000000Z",
+              content={"content": "Own.", "content_bytes": 4},
+              attributes={
+                  "source": "hook",
+                  "call_index": 0,
+                  "agy_project": "proj-own-model",
+                  **({"model": hook_missing_model} if hook_missing_model is not None else {}),
+              },
+          ),
+      ]
+      om_res = _eval_views_in_sqlite(own_model_pair)
+      self.assertEqual(len(om_res["dedup"]), 1)
+      self.assertEqual(om_res["dedup"][0]["model"], "model-own")
+      self.assertEqual(
+          [
+              (r["model"], r["llm_calls"], r["total_token_count"])
+              for r in om_res["by_model"]
+          ],
+          [("model-own", 1, 20)],
+      )
 
     # - Ambiguous competing hooks with different models must NOT mis-attribute
     #   a model onto a model-less transcript.
@@ -3952,6 +3955,63 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIsNone(am_transcript[0]["model"])
     am_by_model = {r["model"]: r["total_token_count"] for r in am_res["by_model"]}
     self.assertEqual(am_by_model.get("(unknown)"), 12)
+
+    # - Competing unmatched hook with NULL model must also block attribution.
+    ambig_null_hook_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-ambig-null-hook",
+            invocation_id="sess-ambig-null-hook:inv-1",
+            event_id="evt-anh-transcript",
+            timestamp="2026-12-03T14:00:00.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "source": "MODEL",
+                "step_type": "PLANNER_RESPONSE",
+                "call_index": 0,
+                "agy_project": "proj-ambig-null-hook",
+                "usage_metadata": {
+                    "prompt_token_count": 8,
+                    "uncached_input_token_count": 8,
+                    "candidates_token_count": 4,
+                    "total_token_count": 12,
+                },
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-ambig-null-hook",
+            invocation_id="sess-ambig-null-hook:inv-1",
+            event_id="evt-anh-hook-a",
+            timestamp="2026-12-03T14:00:01.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "source": "hook",
+                "model": "model-a",
+                "call_index": 0,
+                "agy_project": "proj-ambig-null-hook",
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-ambig-null-hook",
+            invocation_id="sess-ambig-null-hook:inv-1",
+            event_id="evt-anh-hook-null",
+            timestamp="2026-12-03T14:00:02.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "source": "hook",
+                "call_index": 0,
+                "agy_project": "proj-ambig-null-hook",
+            },
+        ),
+    ]
+    anh_res = _eval_views_in_sqlite(ambig_null_hook_rows)
+    anh_transcript = [r for r in anh_res["dedup"] if r["event_id"] == "evt-anh-transcript"]
+    self.assertEqual(len(anh_transcript), 1)
+    self.assertIsNone(anh_transcript[0]["model"])
+    anh_by_model = {r["model"]: r["total_token_count"] for r in anh_res["by_model"]}
+    self.assertEqual(anh_by_model.get("(unknown)"), 12)
 
     # - Pass 1 + Pass 2 cascade: once hook-b pairs with transcript-b in Pass 1,
     #   hook-a is the sole residual candidate for model-less transcript-a in Pass 2.
