@@ -307,10 +307,21 @@ _SENSITIVE_HEADER_RE = re.compile(
     r"|Set-Cookie|Cookie)"
     rf"({_HORIZ_WS_RE_CLASS}*:{_HORIZ_WS_RE_CLASS}*)"
 )
+_SENSITIVE_HEADER_WRAPPED_RE = re.compile(
+    r"(?i)(?:(?<![A-Za-z0-9_-])|(?<=\\(?-i:[rnt])))"
+    r"(Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|X-Goog-Api-Key"
+    r"|Set-Cookie|Cookie)"
+    rf"([^\S\x0b\x0c\x1c-\x1f\x85\u2028\u2029]*:{_HORIZ_WS_RE_CLASS}*)"
+)
 _SENSITIVE_HEADER_UNBOUNDED_RE = re.compile(
     r"(?i)(Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|X-Goog-Api-Key"
     r"|Set-Cookie|Cookie)"
     rf"({_HORIZ_WS_RE_CLASS}*:{_HORIZ_WS_RE_CLASS}*)"
+)
+_SENSITIVE_HEADER_UNBOUNDED_WRAPPED_RE = re.compile(
+    r"(?i)(Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|X-Goog-Api-Key"
+    r"|Set-Cookie|Cookie)"
+    rf"([^\S\x0b\x0c\x1c-\x1f\x85\u2028\u2029]*:{_HORIZ_WS_RE_CLASS}*)"
 )
 _MAPPING_HEADER_NAMES = (
     r"Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token"
@@ -325,6 +336,14 @@ _MAPPING_HEADER_RE = re.compile(
     r"|(\")(" + _MAPPING_HEADER_NAMES + r")\""
     r"|(')(" + _MAPPING_HEADER_NAMES + r")'"
     r")([ \t]*:[ \t]*)"
+)
+_MAPPING_HEADER_WRAPPED_RE = re.compile(
+    r"(?i)(?:"
+    r"(\\\")(" + _MAPPING_HEADER_NAMES + r")\\\""
+    r"|(\\')(" + _MAPPING_HEADER_NAMES + r")\\'"
+    r"|(\")(" + _MAPPING_HEADER_NAMES + r")\""
+    r"|(')(" + _MAPPING_HEADER_NAMES + r")'"
+    r")([ \t\r\n]*:[ \t]*)"
 )
 _ESCAPED_HTTP_START_RE = re.compile(
     r"(?:(?<![A-Za-z0-9_-])[A-Z]{3,16} [^\s\\]{1,2048} HTTP/\d(?:\.\d)?"
@@ -1621,11 +1640,18 @@ def _collect_sensitive_header_spans(
       if intervals
       else boundaries
   )
-  header_re = (
-      _SENSITIVE_HEADER_UNBOUNDED_RE
-      if header_boundaries
-      else _SENSITIVE_HEADER_RE
-  )
+  if allow_wrapped_value:
+    header_re = (
+        _SENSITIVE_HEADER_UNBOUNDED_WRAPPED_RE
+        if header_boundaries
+        else _SENSITIVE_HEADER_WRAPPED_RE
+    )
+  else:
+    header_re = (
+        _SENSITIVE_HEADER_UNBOUNDED_RE
+        if header_boundaries
+        else _SENSITIVE_HEADER_RE
+    )
   pos = 0
   ctx = _HeaderScanContext(boundaries, earlier_starts, earlier_ends)
   while True:
@@ -1653,6 +1679,8 @@ def _collect_sensitive_header_spans(
     start = m.end()
     colon_idx = text.find(":", m.start() + len(m.group(1)), start)
     after_colon = colon_idx + 1 if colon_idx != -1 else start
+    if allow_wrapped_value and after_colon > ctx.trimmed_line_stop:
+      ctx.advance_to(text, after_colon)
     closer = ctx.quote_stack[-1] if ctx.quote_stack else ""
     outer_closer = (
         ctx.quote_stack[-2]
@@ -2038,6 +2066,8 @@ def _collect_mapping_header_spans(
     earlier_intervals: list[tuple[int, int]] | None = None,
     nul_bounds: tuple[int, ...] = (),
     boundaries: frozenset[int] = frozenset(),
+    *,
+    allow_wrapped_colon: bool = False,
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects O(n) redaction spans for quoted-key header mapping entries."""
   if ":" not in text or ('"' not in text and "'" not in text):
@@ -2051,12 +2081,16 @@ def _collect_mapping_header_spans(
   quote_pos = 0
   quote_stack: list[str] = []
   quote_open_pos: list[int] = []
+  outer_opener_cache: dict[int, bool] = {}
   q_int_idx = 0
   n = len(text)
   pos = 0
   cached_line_stop = -1
+  mapping_re = (
+      _MAPPING_HEADER_WRAPPED_RE if allow_wrapped_colon else _MAPPING_HEADER_RE
+  )
   while pos < n:
-    m = _MAPPING_HEADER_RE.search(text, pos)
+    m = mapping_re.search(text, pos)
     if m is None:
       break
     if m.group(1) is not None:
@@ -2112,12 +2146,16 @@ def _collect_mapping_header_spans(
     if quote_stack:
       top = quote_stack[-1]
       if top in ('"', "'", "`"):
-        if escaped_bs == 1 or (
-            top != key_quote
-            and quote_open_pos
-            and _is_mapping_outer_opener(text, quote_open_pos[-1])
-        ):
+        if escaped_bs == 1:
           outer_quote = top
+        elif top != key_quote and quote_open_pos:
+          open_idx = quote_open_pos[-1]
+          is_opener = outer_opener_cache.get(open_idx)
+          if is_opener is None:
+            is_opener = _is_mapping_outer_opener(text, open_idx)
+            outer_opener_cache[open_idx] = is_opener
+          if is_opener:
+            outer_quote = top
       elif top.endswith('\\"') and escaped_bs == 1:
         outer_quote = '"'
 
@@ -3243,7 +3281,11 @@ def _collect_redaction_spans(
     )
     spans.extend(
         _collect_mapping_header_spans(
-            text, earlier_intervals, nul_bounds, all_bounds
+            text,
+            earlier_intervals,
+            nul_bounds,
+            all_bounds,
+            allow_wrapped_colon=allow_wrapped_header_value,
         )
     )
 

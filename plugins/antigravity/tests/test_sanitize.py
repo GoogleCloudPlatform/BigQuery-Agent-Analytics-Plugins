@@ -3188,6 +3188,48 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "X-Api-Key: [REDACTED] status=401",
             ("my_opaque_secret_12345", "\x00"),
         ),
+        (
+            "wrapped_lf_before_colon_json_mapping",
+            '{"X-Api-Key"\n: "my_opaque_secret_12345"}',
+            '{"X-Api-Key" : "[REDACTED]"}',
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_crlf_before_and_after_colon_json_mapping",
+            '{"X-Api-Key"\r\n  : \n  "my_opaque_secret_12345"}',
+            '{"X-Api-Key" : "[REDACTED]"}',
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_u2028_before_colon_json_mapping",
+            '{"X-Api-Key"\u2028: "my_opaque_secret_12345"}',
+            '{"X-Api-Key" : "[REDACTED]"}',
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_lf_before_colon_clipped_mapping_preserves_status",
+            '{"X-Api-Key"\n: "sample-xxxx\nstatus=401 request_id=req-17',
+            '{"X-Api-Key" : "[REDACTED] status=401 request_id=req-17',
+            ("sample-xxxx",),
+        ),
+        (
+            "wrapped_lf_before_colon_http_header_preserves_status",
+            "X-Api-Key\n: my_opaque_secret_12345\nstatus=401",
+            "X-Api-Key : [REDACTED] status=401",
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_lf_before_and_after_colon_http_header_preserves_status",
+            "X-Api-Key\n:\nmy_opaque_secret_12345\nstatus=401",
+            "X-Api-Key : [REDACTED] status=401",
+            ("my_opaque_secret_12345",),
+        ),
+        (
+            "wrapped_lf_before_colon_cookie_header",
+            "Cookie\n: sid=my_opaque_secret_12345",
+            "Cookie : sid=[REDACTED]",
+            ("my_opaque_secret_12345",),
+        ),
     ]
     for label, raw, expected, forbidden in diag_cases:
       with self.subTest(diag_case=label):
@@ -3244,6 +3286,45 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     elapsed_enc = time.monotonic() - t0
     self.assertNotIn("v1", enclosed_out)
     self.assertLess(elapsed_enc, 1.0, f"Enclosed mapping scan took {elapsed_enc:.3f}s")
+
+    # Memoizing _is_mapping_outer_opener per open_pos keeps leading-whitespace
+    # + repeated-header inputs strictly O(n), even when nested quotes push/pop.
+    orig_outer_opener = sanitize._is_mapping_outer_opener
+    for cache_label, padded_payload in (
+        (
+            "single_outer_quote_leading_spaces",
+            (" " * 20_000) + "'x " + ('{"X-Api-Key": "v1"}, ' * 1000) + "'",
+        ),
+        (
+            "nested_alternating_quotes_leading_spaces",
+            (" " * 20_000)
+            + '"x '
+            + ('\\"a\\" {\'X-Api-Key\': \'v1\'}, ' * 1000)
+            + '"',
+        ),
+    ):
+      with self.subTest(outer_opener_cache=cache_label):
+        opener_calls = [0]
+
+        def _counting_opener(text, open_pos):
+          opener_calls[0] += 1
+          return orig_outer_opener(text, open_pos)
+
+        with mock.patch.object(
+            sanitize, "_is_mapping_outer_opener", side_effect=_counting_opener
+        ):
+          t0 = time.monotonic()
+          padded_out = sanitize.redact_text(padded_payload)
+          elapsed_pad = time.monotonic() - t0
+        self.assertNotIn("v1", padded_out)
+        self.assertEqual(
+            opener_calls[0],
+            1,
+            f"{cache_label}: expected 1 cached opener check, got {opener_calls[0]}",
+        )
+        self.assertLess(
+            elapsed_pad, 0.5, f"{cache_label} took {elapsed_pad:.3f}s"
+        )
 
   def test_nul_interleaved_helper_diagnostics_are_redacted(self) -> None:
     def _utf16le_interleave(s: str) -> str:
