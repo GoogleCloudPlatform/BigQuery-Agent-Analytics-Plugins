@@ -401,6 +401,11 @@ type Rewrite = Outcome &
     seq: number
     wroteDone?: boolean
     useV2?: boolean
+    // Persisted onto the retired done mark when the corroborated-0.1.3 +
+    // matching-v2 shortcut retires a live parent, so `parentFate` keeps any
+    // unlisted retry child arriving from an overlapping older generation for
+    // `/bqaa-backfill force` instead of emptying it as a late copy.
+    preserveUnlistedChildren?: boolean
     stampedIds?: boolean
     layoutsDiffer?: boolean
     deferredByLease?: boolean
@@ -438,6 +443,7 @@ type Journal = Outcome & {
   skippedRowKeys?: string[]
   landedRowKeys?: string[]
   emitRetiredAccountedKeys?: boolean
+  preserveUnlistedChildren?: boolean
   supersedesV1?: SupersededV1
   uncertain?: boolean[]
   stampedIds?: boolean
@@ -7813,7 +7819,15 @@ export class Writer {
       const stored = fitsSizeAndDigest(read) ? read : undefined
       let filed: Partial<Journal> | undefined
       for (const kept of fileCandidates) {
-        if (!ignore(kept) && fitsDigest(kept) && (filed === undefined || seqOf(kept) > seqOf(filed))) filed = kept
+        if (
+          !ignore(kept) &&
+          fitsDigest(kept) &&
+          (filed === undefined ||
+            seqOf(kept) > seqOf(filed) ||
+            (seqOf(kept) === seqOf(filed) && kept.preserveUnlistedChildren === true && filed.preserveUnlistedChildren !== true))
+        ) {
+          filed = kept
+        }
       }
       if (stored === undefined) {
         return {
@@ -7865,6 +7879,9 @@ export class Writer {
             written: a.map((w, i) => w || b[i] === true),
             seq: Math.max(seqOf(stored), seqOf(filed)),
             retired: stored.retired === true || filed.retired === true,
+            ...(stored.preserveUnlistedChildren === true || filed.preserveUnlistedChildren === true
+              ? { preserveUnlistedChildren: true }
+              : {}),
           },
           filed: true,
           ...(v2 ? { v2: true } : {}),
@@ -7976,6 +7993,9 @@ export class Writer {
             written: aw.map((w, i) => w || bw[i] === true),
             seq: Math.max(seqOf(a), seqOf(b)),
             retired: a.retired === true || b.retired === true,
+            ...(a.preserveUnlistedChildren === true || b.preserveUnlistedChildren === true
+              ? { preserveUnlistedChildren: true }
+              : {}),
           },
           filed: v1.found.filed || v2.found.filed,
           v2: true,
@@ -8011,6 +8031,9 @@ export class Writer {
             written: aFiles.map(() => true),
             seq: Math.max(seqOf(a), seqOf(b)),
             retired: true,
+            ...(a.preserveUnlistedChildren === true || b.preserveUnlistedChildren === true
+              ? { preserveUnlistedChildren: true }
+              : {}),
           },
           filed: true,
           v2: true,
@@ -8283,7 +8306,15 @@ export class Writer {
         // mark, over an unverified legacy mark, over a digest-less 0.1.3 mark
         // regardless of filename sort order so equal-size digest checks never
         // skip `strictFnv1a` validation.
-        if (ks > ds || (ks === ds && digestRank(kept) >= digestRank(done))) done = kept
+        if (
+          ks > ds ||
+          (ks === ds &&
+            (digestRank(kept) > digestRank(done) ||
+              (digestRank(kept) === digestRank(done) &&
+                (kept.preserveUnlistedChildren === true || done.preserveUnlistedChildren !== true))))
+        ) {
+          done = kept
+        }
       }
       const markBy = done !== undefined ? markByRec.get(done) : undefined
       return { done, ...(markBy !== undefined ? { markBy } : {}), torn }
@@ -8486,6 +8517,9 @@ export class Writer {
               journal: {
                 ...newest,
                 retired: verifiedStored.retired === true || verifiedFiled.retired === true,
+                ...(verifiedStored.preserveUnlistedChildren === true || verifiedFiled.preserveUnlistedChildren === true
+                  ? { preserveUnlistedChildren: true }
+                  : {}),
               },
               filed: true,
               v2: true,
@@ -8544,6 +8578,9 @@ export class Writer {
                 written: a.map((w, i) => w || b[i] === true),
                 seq: Math.max(seqOf(rawStored), seqOf(rawFiled)),
                 retired: rawStored.retired === true || rawFiled.retired === true,
+                ...(rawStored.preserveUnlistedChildren === true || rawFiled.preserveUnlistedChildren === true
+                  ? { preserveUnlistedChildren: true }
+                  : {}),
               }
               if (rawMergedJournal.retired === true && Writer.matchesAnySuperseded(rawMergedJournal, ignoreSuperseded)) {
                 verifiedV2Found = undefined
@@ -8649,7 +8686,10 @@ export class Writer {
             }))
           ) {
             return {
-              found: verifiedV2Found,
+              found: {
+                ...verifiedV2Found,
+                journal: { ...verifiedV2Found.journal, preserveUnlistedChildren: true },
+              },
               liveDigest,
               strict: true,
               staleHeld: held !== undefined && held.sourceFnv1a !== undefined && held.sourceFnv1a !== liveDigest,
@@ -8848,8 +8888,8 @@ export class Writer {
             typeof parsedMark.sourceFnv1a === 'string' && parsedMark.sourceFnv1a !== '' ? parsedMark.sourceFnv1a : undefined
           if (
             parsedMark.size === parentCtx.size &&
-            (recDigest === undefined || recDigest === parentCtx.liveDigest) &&
-            parsedMark.fates !== parentCtx.chosenDone.fates
+            ((recDigest !== undefined && recDigest !== parentCtx.liveDigest) ||
+              parsedMark.fates !== parentCtx.chosenDone.fates)
           ) {
             return true
           }
@@ -9054,6 +9094,9 @@ export class Writer {
         written: aw.map((w, i) => w || bw[i] === true),
         seq: Math.max(seqOf(a), seqOf(b)),
         retired: a.retired === true || b.retired === true,
+        ...(a.preserveUnlistedChildren === true || b.preserveUnlistedChildren === true
+          ? { preserveUnlistedChildren: true }
+          : {}),
       }
     }
     const mergeSlot = (
@@ -9097,6 +9140,12 @@ export class Writer {
     const resolved: { journal: Partial<Journal>; canAuthorizeDrop: boolean }[] = []
     let hasConflict = false
     const resolveSubGroup = (sub: RawSizeGroup, forceNoDrop = false): void => {
+      const hasPreserveUnlisted =
+        sub.doneRecords.some(r => r.preserveUnlistedChildren === true) ||
+        sub.v1Stored?.preserveUnlistedChildren === true ||
+        sub.v1Filed.some(r => r.preserveUnlistedChildren === true) ||
+        sub.v2Stored?.preserveUnlistedChildren === true ||
+        sub.v2Filed.some(r => r.preserveUnlistedChildren === true)
       let done: Partial<Journal> | undefined
       let doneConflict = false
       for (const d of sub.doneRecords) {
@@ -9239,7 +9288,7 @@ export class Writer {
             resolved.push({ journal: slotRec, canAuthorizeDrop: false })
           }
         }
-        resolved.push({ journal: doneJournal, canAuthorizeDrop: !forceNoDrop && !doneConflict })
+        resolved.push({ journal: doneJournal, canAuthorizeDrop: !forceNoDrop && !doneConflict && !hasPreserveUnlisted })
         return
       }
       const v1Merged =
@@ -9265,6 +9314,7 @@ export class Writer {
             normalizeSupersededV1(v2Merged.supersedesV1) !== undefined
           const canAuthorizeDrop =
             !forceNoDrop &&
+            !hasPreserveUnlisted &&
             (picked.journal.retired === true ||
               (!v2PendingOrSuperseded &&
                 v1Merged.fates === v2Merged.fates &&
@@ -9272,7 +9322,7 @@ export class Writer {
           resolved.push({ journal: picked.journal, canAuthorizeDrop })
         }
       } else if (v1Merged !== undefined) {
-        resolved.push({ journal: v1Merged, canAuthorizeDrop: !forceNoDrop })
+        resolved.push({ journal: v1Merged, canAuthorizeDrop: !forceNoDrop && !hasPreserveUnlisted })
       } else if (v2Merged !== undefined) {
         // A v2 split never empties its parent without writing a retired done
         // mark, so a bare v2 journal beside an emptied parent cannot prove
@@ -9998,6 +10048,7 @@ export class Writer {
       rewrite.landedRowKeys = normalizeSkippedRowKeys([...(rewrite.landedRowKeys ?? []), ...foundLandedRowKeys])
     }
     if (found.journal.emitRetiredAccountedKeys === true) rewrite.emitRetiredAccountedKeys = true
+    if (found.journal.preserveUnlistedChildren === true) rewrite.preserveUnlistedChildren = true
     const foundDeliverables = normalizeStagedRefs(found.journal.deliverableRefs)
     if (foundDeliverables.length > 0 || rewrite.deliverableRefs !== undefined) {
       const mergedDeliverables = new Map<string, StagedFile>()
@@ -10464,6 +10515,7 @@ export class Writer {
       (backupFiles !== undefined && backupFiles.length > 0) ||
       skippedRowKeys.length > 0 ||
       landedRowKeys.length > 0 ||
+      journal.preserveUnlistedChildren === true ||
       supersedesV1 !== undefined
     const rewrite: Rewrite = {
       ...outcome,
@@ -10496,6 +10548,7 @@ export class Writer {
         : {}),
       ...(trigger === 'force' && journal.retired !== true ? { force: true } : {}),
       ...(useV2 ? { useV2: true } : {}),
+      ...(journal.preserveUnlistedChildren === true ? { preserveUnlistedChildren: true } : {}),
       ...(stampedIds !== undefined ? { stampedIds } : {}),
     }
     const needsPendingReconcile = pendingReconcile !== undefined && pendingReconcile.length > 0
@@ -10907,7 +10960,13 @@ export class Writer {
       const inferredJournalStamped = journal.stampedIds ?? (isV2Slot || jHasDigest ? true : false)
       return inferredJournalStamped === (rewrite.stampedIds ?? false)
     }
-    let finished = found !== undefined && found !== 'torn' && found !== 'conflict' && found.journal.retired === true && !initialSupersededMatch
+    let finished =
+      found !== undefined &&
+      found !== 'torn' &&
+      found !== 'conflict' &&
+      found.journal.retired === true &&
+      !initialSupersededMatch &&
+      (!rewrite.preserveUnlistedChildren || found.journal.preserveUnlistedChildren === true)
     let finishedJournal: Partial<Journal> | undefined =
       finished && found !== undefined && found !== 'torn' && found !== 'conflict' ? found.journal : undefined
     let recorded = false
@@ -10936,6 +10995,7 @@ export class Writer {
         recorded =
           finished ||
           ((!rewrite.useV2 || found.v2 === true) &&
+            (!rewrite.preserveUnlistedChildren || found.journal.preserveUnlistedChildren === true) &&
             (rewrite.files.length <= 1 || found.journal.stampedIds === rewrite.stampedIds) &&
             allWritten.length === written.length &&
             allWritten.every((w, i) => w === written[i]) &&
@@ -11984,6 +12044,7 @@ export class Writer {
         ...(rewrite.skippedRowKeys !== undefined && rewrite.skippedRowKeys.length > 0 ? { skippedRowKeys: rewrite.skippedRowKeys } : {}),
         ...(rewrite.landedRowKeys !== undefined && rewrite.landedRowKeys.length > 0 ? { landedRowKeys: rewrite.landedRowKeys } : {}),
         ...(rewrite.emitRetiredAccountedKeys === true ? { emitRetiredAccountedKeys: true } : {}),
+        ...(rewrite.preserveUnlistedChildren === true ? { preserveUnlistedChildren: true } : {}),
         ...(rewrite.supersedesV1 !== undefined ? { supersedesV1: rewrite.supersedesV1 } : {}),
         ...(rewrite.stampedIds !== undefined ? { stampedIds: rewrite.stampedIds } : {}),
         ...(rewrite.files.some(f => f.uncertain === true)
@@ -13257,7 +13318,12 @@ export class Writer {
         }
         return false
       }
-      if (found !== undefined && found.journal.retired === true && !isSupersededMatch) {
+      if (
+        found !== undefined &&
+        found.journal.retired === true &&
+        !isSupersededMatch &&
+        (!rewrite.preserveUnlistedChildren || found.journal.preserveUnlistedChildren === true)
+      ) {
         finished = true
         finishedJournal = found.journal
       }
@@ -14550,7 +14616,12 @@ export class Writer {
         r => Array.isArray(r.files) && currentFiles.every(f => r.files!.some(e => typeof e === 'string' && baseOf(e) === f)),
       )
       safeWithoutDoneMark =
-        !rewrite.useV2 && doneAll.records.length === 0 && !sawTorn && carriedChildren.length === 0 && allPriorListCurrent
+        !rewrite.useV2 &&
+        !rewrite.preserveUnlistedChildren &&
+        doneAll.records.length === 0 &&
+        !sawTorn &&
+        carriedChildren.length === 0 &&
+        allPriorListCurrent
       rewrite.seq = maxSeq + 1
     } catch {
       return 'failed-keep'
@@ -14612,6 +14683,7 @@ export class Writer {
       ...(rewrite.skippedRowKeys !== undefined && rewrite.skippedRowKeys.length > 0 ? { skippedRowKeys: rewrite.skippedRowKeys } : {}),
       ...(rewrite.landedRowKeys !== undefined && rewrite.landedRowKeys.length > 0 ? { landedRowKeys: rewrite.landedRowKeys } : {}),
       ...(retiredDeliverableRefs.length > 0 ? { deliverableRefs: retiredDeliverableRefs } : {}),
+      ...(rewrite.preserveUnlistedChildren === true ? { preserveUnlistedChildren: true } : {}),
       ...(rewrite.stampedIds !== undefined ? { stampedIds: rewrite.stampedIds } : {}),
     }
     try {
@@ -14633,7 +14705,8 @@ export class Writer {
                 if (
                   existing.size === rewrite.size &&
                   existing.fates === rewrite.fates &&
-                  sameNames(Array.isArray(existing.files) ? existing.files : [], allFiles)
+                  sameNames(Array.isArray(existing.files) ? existing.files : [], allFiles) &&
+                  (rewrite.preserveUnlistedChildren !== true || existing.preserveUnlistedChildren === true)
                 ) {
                   return 'shadow-wrote'
                 }
