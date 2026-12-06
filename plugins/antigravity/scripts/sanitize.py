@@ -231,8 +231,19 @@ _BEARER_BASIC_VAL_BODY = (
     rf"|{_BEARER_REDACTED_TAIL}"
     r"|[A-Za-z0-9._~+/=-]{6,}"
 )
+_HORIZ_WS_RE_CLASS = r"[^\S\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]"
+_VERT_WS_CHARS: frozenset[str] = frozenset(
+    "\r\n\x0b\x0c\x1c\x1d\x1e\x1f\x85\u2028\u2029"
+)
+
+
+def _is_horiz_ws(ch: str) -> bool:
+  """Returns True for ASCII/Unicode horizontal whitespace (never line breaks)."""
+  return ch in (" ", "\t") or (ch.isspace() and ch not in _VERT_WS_CHARS)
+
+
 _BEARER_BASIC_RE = re.compile(
-    rf"(?i)\b(Bearer|Basic)([ \t]+)(?:{_BEARER_BASIC_VAL_BODY})"
+    rf"(?i)\b(Bearer|Basic)({_HORIZ_WS_RE_CLASS}+)(?:{_BEARER_BASIC_VAL_BODY})"
 )
 _BEARER_BASIC_SCHEME_RE = re.compile(r"(?i)(?:Bearer|Basic)")
 _BEARER_BASIC_VAL_RE = re.compile(_BEARER_BASIC_VAL_BODY)
@@ -275,12 +286,12 @@ _SENSITIVE_HEADER_RE = re.compile(
     r"(?i)(?:(?<![A-Za-z0-9_-])|(?<=\\(?-i:[rnt])))"
     r"(Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|X-Goog-Api-Key"
     r"|Set-Cookie|Cookie)"
-    r"([ \t]*:[ \t]*)"
+    rf"({_HORIZ_WS_RE_CLASS}*:{_HORIZ_WS_RE_CLASS}*)"
 )
 _SENSITIVE_HEADER_UNBOUNDED_RE = re.compile(
     r"(?i)(Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|X-Goog-Api-Key"
     r"|Set-Cookie|Cookie)"
-    r"([ \t]*:[ \t]*)"
+    rf"({_HORIZ_WS_RE_CLASS}*:{_HORIZ_WS_RE_CLASS}*)"
 )
 _ESCAPED_HTTP_START_RE = re.compile(
     r"(?:(?<![A-Za-z0-9_-])[A-Z]{3,16} [^\s\\]{1,2048} HTTP/\d(?:\.\d)?"
@@ -291,7 +302,8 @@ _ESCAPED_HTTP_START_RE = re.compile(
 # A value that is already nothing but a redaction marker, optionally behind its
 # Bearer/Basic scheme. Only such values are left as they are.
 _REDACTED_VALUE_RE = re.compile(
-    r"(?i)(?:(?:Bearer|Basic)[ \t]+)?(?:\[REDACTED(?::[^\]\r\n]{0,64})?\])+"
+    rf"(?i)(?:(?:Bearer|Basic){_HORIZ_WS_RE_CLASS}+)?"
+    r"(?:\[REDACTED(?::[^\]\r\n]{0,64})?\])+"
 )
 _LINE_BREAK_RE = re.compile(r"[\r\n]")
 _COOKIE_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -1226,7 +1238,7 @@ def _is_windows_drive_prefix(text: str, bs_start: int) -> bool:
   )
 
 
-_ENV_BEARER_AT_EQ_RE = re.compile(r"(?i)(?:Bearer|Basic)[ \t]+")
+_ENV_BEARER_AT_EQ_RE = re.compile(rf"(?i)(?:Bearer|Basic){_HORIZ_WS_RE_CLASS}+")
 
 
 def _escaped_lead_bs_ok(text: str, bs_end: int) -> bool:
@@ -2057,7 +2069,7 @@ def _collect_safe_telemetry_glue_bounds(text: str) -> frozenset[int]:
       if eq == -1:
         break
       key_end = eq
-      while key_end > 0 and text[key_end - 1] in " \t":
+      while key_end > 0 and _is_horiz_ws(text[key_end - 1]):
         key_end -= 1
       key_start = key_end
       min_start = max(0, key_end - 64)
@@ -2080,7 +2092,7 @@ def _collect_safe_telemetry_glue_bounds(text: str) -> frozenset[int]:
         key_start += 1
       if key_end > key_start and _is_safe_telemetry_key(text[key_start:key_end]):
         val_start = eq + 1
-        while val_start < n and text[val_start] in " \t":
+        while val_start < n and _is_horiz_ws(text[val_start]):
           val_start += 1
         safe_floor = _scan_safe_telemetry_val(text, val_start, safe_floor, glue)
       pos = eq + 1
@@ -2094,10 +2106,10 @@ def _collect_safe_telemetry_glue_bounds(text: str) -> frozenset[int]:
       f_start, f_end = fm.start(), fm.end()
       dd = text.find("--", f_start + 2, f_end)
       f_end_eff = dd if dd != -1 else f_end
-      if f_end_eff < n and text[f_end_eff] in " \t":
+      if f_end_eff < n and _is_horiz_ws(text[f_end_eff]):
         if _is_safe_telemetry_key(text[f_start + 2 : f_end_eff]):
           val_start = f_end_eff + 1
-          while val_start < n and text[val_start] in " \t":
+          while val_start < n and _is_horiz_ws(text[val_start]):
             val_start += 1
           cli_safe_floor = _scan_safe_telemetry_val(
               text, val_start, cli_safe_floor, glue
@@ -2305,7 +2317,7 @@ def _collect_redaction_spans(
             while k_end < k_limit and text[k_end] in _ENV_KEY_CHARS:
               k_end += 1
             val_start = k_end
-            while val_start < n and text[val_start] in " \t":
+            while val_start < n and _is_horiz_ws(text[val_start]):
               val_start += 1
             is_assign = val_start < n and text[val_start] == "="
             is_cli_sp = k_start != p_e and val_start > k_end
@@ -2313,7 +2325,7 @@ def _collect_redaction_spans(
                 text[k_start:k_end]
             ):
               rhs = val_start + 1 if is_assign else val_start
-              while rhs < n and text[rhs] in " \t":
+              while rhs < n and _is_horiz_ws(text[rhs]):
                 rhs += 1
               post_floor = _scan_safe_telemetry_val(
                   text, rhs, post_floor, extra_glue
@@ -2351,7 +2363,7 @@ def _collect_redaction_spans(
       cur = sm.end()
       has_sep = cur in boundaries
       hit_empty_nul = False
-      while cur < n and text[cur] in " \t":
+      while cur < n and _is_horiz_ws(text[cur]):
         if cur in nul_bounds_set:
           if cur > sm.end():
             hit_empty_nul = True
@@ -2375,16 +2387,24 @@ def _collect_redaction_spans(
         if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < val_end_limit:
           val_end_limit = nul_bounds[nb_idx]
       vm = _BEARER_BASIC_VAL_RE.match(text, cur, val_end_limit)
-      if vm is None and cur < val_end_limit and text[cur] in ('"', "'"):
-        # If val_end_limit clipped before the closing quote of a quoted
-        # Bearer/Basic token (e.g. 'Bearer "abcdef\x00"'), match the unquoted
-        # token body inside the quote up to the NUL boundary (strictly O(n)).
+      if (
+          vm is None
+          and nul_bounds
+          and val_end_limit < n
+          and cur < val_end_limit
+          and text[cur] in ('"', "'")
+      ):
+        # Only when a NUL boundary clipped inside a quoted Bearer/Basic token
+        # (e.g. 'Bearer "abcdef\x00"') match the unquoted token body up to that
+        # NUL boundary, never partial words inside ordinary multi-word prose.
         inner_limit = n
-        if nul_bounds:
-          nb_inner = bisect_left(nul_bounds, cur + 7)
-          if nb_inner < len(nul_bounds) and nul_bounds[nb_inner] < inner_limit:
-            inner_limit = nul_bounds[nb_inner]
-        vm = _BEARER_BASIC_VAL_RE.match(text, cur + 1, inner_limit)
+        nb_inner = bisect_left(nul_bounds, cur + 7)
+        if nb_inner < len(nul_bounds) and nul_bounds[nb_inner] < inner_limit:
+          inner_limit = nul_bounds[nb_inner]
+        if inner_limit < n:
+          inner_vm = _BEARER_BASIC_VAL_RE.match(text, cur + 1, inner_limit)
+          if inner_vm is not None and inner_vm.end() == inner_limit:
+            vm = inner_vm
       if vm is None:
         pos = cur
         continue
@@ -2513,13 +2533,19 @@ def _collect_redaction_spans(
             and text[f_end_eff] == "="
             and f_end_eff + 1 < n
             and f_end_eff + 1 not in nul_bounds_set
-            and text[f_end_eff + 1] not in ("=", " ", "\t", "\r", "\n")
+            and text[f_end_eff + 1] != "="
+            and not text[f_end_eff + 1].isspace()
             and is_sensitive_key(text[f_start + 2 : f_end_eff])
+            and all(
+                text[ib] == "-"
+                for ib in range(f_start + 4, f_end_eff)
+                if ib in boundaries
+            )
         )
         for b in range(f_start + 4, f_end_eff + 1):
           if b not in boundaries:
             continue
-          if b == f_end_eff and b < n and text[b] in ("=", " ", "\t"):
+          if b == f_end_eff and b < n and (text[b] == "=" or _is_horiz_ws(text[b])):
             continue
           if full_eq_sensitive and b < f_end_eff:
             continue
@@ -2555,16 +2581,15 @@ def _collect_redaction_spans(
           break
       if handled_boundary:
         continue
-      if f_end_eff < n and text[f_end_eff] in ("=", " ", "\t"):
+      if f_end_eff < n and (text[f_end_eff] == "=" or _is_horiz_ws(text[f_end_eff])):
         sep = text[f_end_eff]
         val_start = f_end_eff + 1
-        if sep != "=":
-          while (
-              val_start < n
-              and text[val_start] in " \t"
-              and val_start not in nul_bounds_set
-          ):
-            val_start += 1
+        while (
+            val_start < n
+            and _is_horiz_ws(text[val_start])
+            and val_start not in nul_bounds_set
+        ):
+          val_start += 1
         flag_name = text[f_start + 2 : f_end_eff]
         if not is_sensitive_key(flag_name):
           cli_pos = dd if dd != -1 else val_start
@@ -2639,7 +2664,7 @@ def _collect_redaction_spans(
         pos = eq + 1
         continue
       key_end = eq
-      while key_end > 0 and text[key_end - 1] in " \t":
+      while key_end > 0 and _is_horiz_ws(text[key_end - 1]):
         key_end -= 1
       key_start = key_end
       min_start = max(0, key_end - 64)
@@ -2701,7 +2726,7 @@ def _collect_redaction_spans(
       val_start = eq + 1
       while (
           val_start < n
-          and text[val_start] in " \t"
+          and _is_horiz_ws(text[val_start])
           and val_start not in nul_bounds_set
       ):
         val_start += 1
@@ -2798,27 +2823,35 @@ def _collect_dual_view_spans(
 
 
 def _strip_diagnostic_controls_with_map(text: str) -> tuple[str, list[int]]:
-  """Strips ANSI escapes (to space) and control chars with orig-index map."""
+  """Strips ANSI escapes (to space) and control chars with orig-index map.
+
+  A NUL immediately preceding a long CLI flag (e.g. ``--verbose``) emits a
+  synthetic newline separator so following argv flags are not fused onto the
+  previous flag value as a secret tail.
+  """
   out_chars: list[str] = []
   char_to_orig: list[int] = []
   pos = 0
   n = len(text)
+
+  def _emit_range(start: int, end: int) -> None:
+    for i in range(start, end):
+      ch = text[i]
+      if ch not in _CONTROL_CHAR_SET:
+        out_chars.append(ch)
+        char_to_orig.append(i)
+      elif ch == "\x00" and i + 1 < n and _CLI_FLAG_NAME_RE.match(text, i + 1):
+        out_chars.append("\n")
+        char_to_orig.append(-1)
+
   if "\x1b" in text:
     for m in _ANSI_ESCAPE_RE.finditer(text):
       s, e = m.start(), m.end()
-      for i in range(pos, s):
-        ch = text[i]
-        if ch not in _CONTROL_CHAR_SET:
-          out_chars.append(ch)
-          char_to_orig.append(i)
+      _emit_range(pos, s)
       out_chars.append(" ")
       char_to_orig.append(-1)
       pos = e
-  for i in range(pos, n):
-    ch = text[i]
-    if ch not in _CONTROL_CHAR_SET:
-      out_chars.append(ch)
-      char_to_orig.append(i)
+  _emit_range(pos, n)
   return "".join(out_chars), char_to_orig
 
 
@@ -2926,16 +2959,9 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
           spans.append((o_start, o_end, repl, red_count, prio))
     if spans:
       cleaned = _apply_merged_spans(cleaned, spans, st_diag)
-    stripped = cleaned
-    if "\x1b" in stripped:
-      stripped = _ANSI_ESCAPE_RE.sub(" ", stripped)
-    stripped = _CONTROL_CHARS_RE.sub("", stripped)
-    if stripped != cleaned:
-      # Re-run redaction on the control-stripped diagnostic text so any
-      # residual post-NUL tails rejoined after control removal are also masked.
-      cleaned = redact_text(stripped)
-    else:
-      cleaned = stripped
+    if "\x1b" in cleaned:
+      cleaned = _ANSI_ESCAPE_RE.sub(" ", cleaned)
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
   else:
     cleaned = redact_text(cleaned)
   cleaned = " ".join(cleaned.split())

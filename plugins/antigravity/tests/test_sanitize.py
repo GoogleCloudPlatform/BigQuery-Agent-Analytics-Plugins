@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shlex
 import sys
@@ -2736,7 +2737,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "sys.exit(1)"
         ),
     ]
-    provider = bigquery_rest.TokenProvider(access_token_command=helper_cmd)
+    clean_env = {
+        k: v for k, v in os.environ.items() if k != "BQAA_ACCESS_TOKEN"
+    }
+    provider = bigquery_rest.TokenProvider(
+        access_token_command=helper_cmd, env=clean_env
+    )
     with self.assertRaises(bigquery_rest.TokenError) as exc_ctx:
       provider.get_token()
     err_msg = str(exc_ctx.exception)
@@ -3306,6 +3312,129 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         5.5,
         f"Non-linear Bearer redacted tail scan: small={b_small} large={b_large}",
     )
+
+  def test_unicode_horizontal_padding_before_values_and_nul_ansi_regressions(
+      self,
+  ) -> None:
+    # Leading Unicode horizontal whitespace before unquoted/quoted values MUST
+    # be skipped consistently across ENV, CLI, Bearer/Basic, and HTTP headers.
+    unicode_pad_cases = (
+        ("env_nbsp_unquoted", "API_KEY=\u00a0secret_val", ("secret_val",), "API_KEY=\u00a0[REDACTED]"),
+        ("env_emspace_unquoted", "API_KEY=\u2003secret_val", ("secret_val",), "API_KEY=\u2003[REDACTED]"),
+        ("env_emspace_quoted", 'API_KEY=\u2003"secret_val"', ("secret_val",), "API_KEY=\u2003[REDACTED]"),
+        ("env_nbsp_around_eq", "API_KEY\u00a0=\u00a0secret_val", ("secret_val",), "API_KEY\u00a0=\u00a0[REDACTED]"),
+        (
+            "env_nbsp_before_and_after_value",
+            "API_KEY=\u00a0secret_val\u00a0requests=7",
+            ("secret_val",),
+            "API_KEY=\u00a0[REDACTED]\u00a0requests=7",
+        ),
+        ("cli_eq_nbsp_unquoted", "--api-key=\u00a0secret_val", ("secret_val",), "--api-key=\u00a0[REDACTED]"),
+        ("cli_nbsp_sep_unquoted", "--api-key\u00a0secret_val", ("secret_val",), "--api-key\u00a0[REDACTED]"),
+        ("cli_eq_thinspace_quoted", '--api-key=\u2009"secret_val"', ("secret_val",), "--api-key=\u2009[REDACTED]"),
+        ("bearer_nbsp", "Bearer\u00a0abcdef123", ("abcdef123",), "Bearer\u00a0[REDACTED]"),
+        ("basic_emspace", "Basic\u2003dXNlcjpwYXNz", ("dXNlcjpwYXNz",), "Basic\u2003[REDACTED]"),
+        (
+            "auth_header_nbsp_bearer",
+            "Authorization:\u00a0Bearer\u00a0abcdef123",
+            ("abcdef123",),
+            "Authorization:\u00a0Bearer\u00a0[REDACTED]",
+        ),
+        ("x_api_key_header_nbsp", "X-Api-Key:\u00a0secret_val", ("secret_val",), "X-Api-Key:\u00a0[REDACTED]"),
+    )
+    for label, raw, forbidden, expected in unicode_pad_cases:
+      with self.subTest(unicode_pad=label):
+        out_rt = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out_rt)
+        self.assertEqual(out_rt, expected)
+        idem = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out_rt, stats=idem), out_rt)
+        self.assertEqual(idem.redactions, 0)
+
+        out_rd = sanitize.redact_diagnostic(raw, max_chars=500)
+        for secret in forbidden:
+          self.assertNotIn(secret, out_rd)
+        self.assertIn("[REDACTED]", out_rd)
+
+    # Vertical line breaks and non-value flags MUST NOT be swallowed as
+    # horizontal padding.
+    for untouched in (
+        "API_KEY=\nnext_line",
+        "Bearer\nnext_line",
+        "--api-key\u00a0--verbose",
+    ):
+      with self.subTest(untouched=untouched):
+        st = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(untouched, stats=st), untouched)
+        self.assertEqual(st.redactions, 0)
+
+    # NUL-delimited argv after a sensitive CLI flag MUST NOT bleed into a
+    # following safe assignment argument.
+    for label, raw, expected in (
+        (
+            "nul_argv_safe_assignment_preserved",
+            "--api-key\x00sample\x00requests=7",
+            "--api-key\x00[REDACTED]\x00requests=7",
+        ),
+        (
+            "nul_argv_hyphen_val_safe_assignment_preserved",
+            "--api-key\x00-sample\x00requests=7",
+            "--api-key\x00[REDACTED]\x00requests=7",
+        ),
+    ):
+      with self.subTest(nul_argv=label):
+        out = sanitize.redact_text(raw)
+        self.assertEqual(out, expected)
+        idem = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=idem), out)
+        self.assertEqual(idem.redactions, 0)
+
+    # redact_diagnostic MUST preserve NUL-separated long CLI flags such as
+    # --verbose while redacting preceding and subsequent secrets.
+    diag_flag_cases = (
+        (
+            "diag_cli_eq_then_nul_verbose",
+            "--api-key=sample\x00--verbose",
+            ("sample",),
+            "--api-key=[REDACTED]--verbose",
+        ),
+        (
+            "diag_cli_padded_then_nul_verbose",
+            "--api-key\x00-abc123=\x00--verbose",
+            ("abc123",),
+            "--api-key[REDACTED]--verbose",
+        ),
+        (
+            "diag_cli_eq_nul_verbose_nul_second_secret",
+            "--api-key=sample\x00--verbose\x00--token=secret99",
+            ("sample", "secret99"),
+            "--api-key=[REDACTED]--verbose--token=[REDACTED]",
+        ),
+    )
+    for label, raw, forbidden, expected in diag_flag_cases:
+      with self.subTest(diag_flag=label):
+        out = sanitize.redact_diagnostic(raw, max_chars=500)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+
+    # ANSI-colored or NUL-bearing prose quoting multi-word phrases after
+    # "Basic" MUST NOT be partly redacted.
+    basic_prose_cases = (
+        'Basic "\x1b[32mgetting started\x1b[0m" guide',
+        'Basic "getting\x1b[0m started" guide',
+        'Basic "getting \x1b[32mstarted\x1b[0m" guide',
+        'Basic "\x1b[1mgetting\x1b[0m started" guide',
+        '\x1b[32mBasic "getting started" guide\x1b[0m',
+        'Basic "getting started" guide\x00foo',
+    )
+    for prose in basic_prose_cases:
+      with self.subTest(basic_prose=prose):
+        st = sanitize.SanitizeStats()
+        out = sanitize.redact_text(prose, stats=st)
+        self.assertEqual(out, prose)
+        self.assertEqual(st.redactions, 0)
 
 
 if __name__ == "__main__":
