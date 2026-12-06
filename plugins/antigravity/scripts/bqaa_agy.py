@@ -908,20 +908,65 @@ def _command_parts(cmd: Any) -> list[str]:
     return parts
 
 
-def _has_unclosed_leading_quote(val: str) -> bool:
-    """True when ``val`` opens with a quote that is not closed at the end."""
-    if not val or val[0] not in ('"', "'"):
+def _has_unclosed_quote(val: str) -> bool:
+    """True when ``val`` contains an unclosed POSIX single/double quote."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(val)
+    while i < n:
+        ch = val[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == "\\" and i + 1 < n and val[i + 1] in ('"', "\\"):
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "\\" and i + 1 < n and val[i + 1] in ('"', "'", "\\"):
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+        i += 1
+    return in_single or in_double
+
+
+def _ends_with_unescaped_backslash(val: str) -> bool:
+    """True when ``val`` ends with an unescaped backslash outside quotes."""
+    if not val or not val.endswith("\\"):
         return False
-    quote = val[0]
-    if len(val) < 2 or val[-1] != quote:
-        return True
-    if quote == '"':
-        bs = 0
-        idx = len(val) - 2
-        while idx >= 1 and val[idx] == "\\":
-            bs += 1
-            idx -= 1
-        return (bs & 1) == 1
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(val)
+    while i < n:
+        ch = val[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == "\\" and i + 1 < n and val[i + 1] in ('"', "\\"):
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "\\":
+                if i + 1 == n:
+                    return True
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+        i += 1
     return False
 
 
@@ -1016,13 +1061,15 @@ def _redacted_command(cmd: Any) -> list[str]:
                 clean_key = _sanitize_terminal_text(key)
                 if _ENV_KEY_RE.match(clean_key):
                     out.append(f"{clean_key}=[REDACTED]" if val else f"{clean_key}=")
-                    if from_sequence and _has_unclosed_leading_quote(val):
+                    if from_sequence and (
+                        _has_unclosed_quote(val) or _ends_with_unescaped_backslash(val)
+                    ):
                         seen_executable = True
                         after_double_dash = True
                     continue
             seen_executable = True
             if not part.startswith("-"):
-                if from_sequence and _has_unclosed_leading_quote(part):
+                if from_sequence and _has_unclosed_quote(part):
                     out.append("[REDACTED]")
                     after_double_dash = True
                 else:
@@ -1043,11 +1090,13 @@ def _redacted_command(cmd: Any) -> list[str]:
             allow_next_value = False
             if not _LONG_FLAG_TOKEN_RE.match(part):
                 out.append("[REDACTED]")
+                if from_sequence and _has_unclosed_quote(part):
+                    after_double_dash = True
                 continue
         if allow_next_value:
             allow_next_value = False
             if not part.startswith("-"):
-                if from_sequence and _has_unclosed_leading_quote(part):
+                if from_sequence and _has_unclosed_quote(part):
                     out.append("[REDACTED]")
                     after_double_dash = True
                 else:
@@ -1061,14 +1110,18 @@ def _redacted_command(cmd: Any) -> list[str]:
                 if (
                     clean_flag in _SAFE_VALUE_FLAGS
                     and not _is_sensitive_cli_flag(clean_flag)
-                    and not (from_sequence and _has_unclosed_leading_quote(val))
+                    and not (from_sequence and _has_unclosed_quote(part))
                 ):
                     clean_val = _sanitize_terminal_text(_redact_diag(val, max_chars=1024))
                     out.append(f"{clean_flag}={clean_val}")
                 else:
                     out.append(f"{clean_flag}=[REDACTED]" if val else f"{clean_flag}=")
-                    if from_sequence and _has_unclosed_leading_quote(val):
+                    if from_sequence and _has_unclosed_quote(part):
                         after_double_dash = True
+                continue
+            if from_sequence and _has_unclosed_quote(part):
+                out.append("[REDACTED]")
+                after_double_dash = True
                 continue
             clean_part = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
             if clean_part:
@@ -1082,10 +1135,14 @@ def _redacted_command(cmd: Any) -> list[str]:
             if len(part) >= 3 and part[2] == "=":
                 clean_flag = _sanitize_terminal_text(part[:2])
                 out.append(f"{clean_flag}=[REDACTED]" if part[3:] else f"{clean_flag}=")
-                if from_sequence and _has_unclosed_leading_quote(part[3:]):
+                if from_sequence and _has_unclosed_quote(part):
                     after_double_dash = True
                 continue
             if len(part) == 2:
+                if from_sequence and _has_unclosed_quote(part):
+                    out.append("[REDACTED]")
+                    after_double_dash = True
+                    continue
                 out.append(_sanitize_terminal_text(part))
                 redact_next = True
                 continue
@@ -1094,7 +1151,7 @@ def _redacted_command(cmd: Any) -> list[str]:
             # redact the tail without splitting on '=' inside the value, and
             # also redact a following non-long-flag value.
             out.append(f"{_sanitize_terminal_text(part[:2])}[REDACTED]")
-            if from_sequence and _has_unclosed_leading_quote(part[2:]):
+            if from_sequence and _has_unclosed_quote(part):
                 after_double_dash = True
             else:
                 redact_next = True
@@ -1104,7 +1161,7 @@ def _redacted_command(cmd: Any) -> list[str]:
             clean_key = _sanitize_terminal_text(key)
             if _ENV_KEY_RE.match(clean_key):
                 out.append(f"{clean_key}=[REDACTED]" if val else f"{clean_key}=")
-                if from_sequence and _has_unclosed_leading_quote(val):
+                if from_sequence and _has_unclosed_quote(val):
                     after_double_dash = True
                 continue
         clean_pos = _sanitize_terminal_text(part)
@@ -1112,6 +1169,8 @@ def _redacted_command(cmd: Any) -> list[str]:
             out.append(clean_pos)
         else:
             out.append("[REDACTED]")
+            if from_sequence and _has_unclosed_quote(part):
+                after_double_dash = True
     if malformed:
         out.append("[REDACTED]")
     return out

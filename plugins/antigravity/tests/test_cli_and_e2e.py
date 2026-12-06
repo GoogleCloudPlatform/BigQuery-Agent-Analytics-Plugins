@@ -1038,6 +1038,72 @@ class CliAndE2ETests(unittest.TestCase):
                 ["FOO=[REDACTED]", "--opaque=[REDACTED]"],
                 ("raw_secret", "mysecret"),
             ),
+            (
+                "list_form_redact_next_short_flag_unclosed_quote",
+                ["my-helper", "-t", '"secret1', "--project", "secret2"],
+                ["my-helper", "-t", "[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("secret1", "--project", "secret2"),
+            ),
+            (
+                "list_form_redact_next_sensitive_long_flag_unclosed_quote",
+                ["my-helper", "--api-key", '"secret1', "--project", "secret2"],
+                ["my-helper", "--api-key", "[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("secret1", "--project", "secret2"),
+            ),
+            (
+                "list_form_bare_positional_unclosed_quote",
+                ["my-helper", '"secret1', "--project", "secret2"],
+                ["my-helper", "[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("secret1", "--project", "secret2"),
+            ),
+            (
+                "list_form_mid_token_unclosed_quote_in_leading_env",
+                ['AUTH=Bearer"secret1', "secret2"],
+                ["AUTH=[REDACTED]", "[REDACTED]"],
+                ("Bearer", "secret1", "secret2"),
+            ),
+            (
+                "list_form_odd_quote_ending_with_quote_in_leading_env",
+                ['AUTH="a"b"', "secret2"],
+                ["AUTH=[REDACTED]", "[REDACTED]"],
+                ("secret2",),
+            ),
+            (
+                "list_form_trailing_unescaped_backslash_in_leading_env",
+                ["AUTH=foo\\", "secret2"],
+                ["AUTH=[REDACTED]", "[REDACTED]"],
+                ("foo", "secret2"),
+            ),
+            (
+                "list_form_mid_token_unclosed_quote_in_long_flag_eq",
+                ['--flag=Bearer"secret1', "--project", "secret2"],
+                ["--flag=[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("Bearer", "secret1", "--project", "secret2"),
+            ),
+            (
+                "list_form_unclosed_quote_in_bare_long_flag",
+                ["my-helper", '--flag"secret1', "--project", "secret2"],
+                ["my-helper", "[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("secret1", "--project", "secret2"),
+            ),
+            (
+                "list_form_even_quotes_in_leading_env_preserves_exec_and_project",
+                ['AUTH="a"b"c"', "/usr/bin/cmd", "--project", "my-proj"],
+                ["AUTH=[REDACTED]", "/usr/bin/cmd", "--project", "my-proj"],
+                ("a\"b",),
+            ),
+            (
+                "list_form_windows_executable_path_preserves_project",
+                ["C:\\Users\\me\\tool.exe", "--project", "my-proj"],
+                ["C:\\Users\\me\\tool.exe", "--project", "my-proj"],
+                (),
+            ),
+            (
+                "list_form_windows_dir_arg_with_trailing_backslash_preserves_project",
+                ["C:\\Users\\me\\tool.exe", "--dir", "C:\\Users\\me\\dir\\", "--project", "my-proj"],
+                ["C:\\Users\\me\\tool.exe", "--dir", "[REDACTED]", "--project", "my-proj"],
+                ("dir\\",),
+            ),
         ]
         for label, raw_cmd, expected_cmd, forbidden_tokens in string_and_list_cases:
             with self.subTest(command_case=label):
