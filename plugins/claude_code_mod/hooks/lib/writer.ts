@@ -1088,6 +1088,7 @@ export const mergeStagedRef = (cur: StagedFile, incoming: StagedFile): StagedFil
   const contentCompatible =
     sizesCompatible && incoming.fnv1a !== '' && (canFillEmptyDigest || cur.fnv1a === incoming.fnv1a)
   const needsDigest = canFillEmptyDigest && contentCompatible
+  const needsSize = contentCompatible && cur.size < 0 && incoming.size >= 0
   const needsReplaces = contentCompatible && cur.replaces === undefined && incoming.replaces !== undefined
   const needsRowKeys =
     contentCompatible && cur.rowKeys === undefined && incoming.rowKeys !== undefined && incoming.rowKeys.length > 0
@@ -1097,7 +1098,7 @@ export const mergeStagedRef = (cur: StagedFile, incoming: StagedFile): StagedFil
     incoming.unreadableLines !== undefined &&
     incoming.unreadableLines.length > 0
   const adoptObs = !curHasObs && incHasObs && contentCompatible
-  if (!needsDigest && !needsReplaces && !needsRowKeys && !needsUnreadable && !adoptObs) {
+  if (!needsDigest && !needsSize && !needsReplaces && !needsRowKeys && !needsUnreadable && !adoptObs) {
     return cur
   }
   const mergedReplaces = cur.replaces ?? (contentCompatible ? incoming.replaces : undefined)
@@ -8437,7 +8438,7 @@ export class Writer {
           } else if (verifiedStored !== undefined) {
             verifiedV2Found = { journal: verifiedStored, filed: false, v2: true }
           }
-          let maskedRetiredConflict = false
+          let maskedRetiredJournal: Partial<Journal> | undefined
           if (ignoreSuperseded !== undefined && verifiedV2Found !== undefined && verifiedV2Found.journal.retired !== true) {
             const rawStored =
               v2SlotAll.stored !== undefined &&
@@ -8489,20 +8490,21 @@ export class Writer {
               }
               if (rawMergedJournal.retired === true && Writer.matchesAnySuperseded(rawMergedJournal, ignoreSuperseded)) {
                 verifiedV2Found = undefined
-                maskedRetiredConflict = true
+                maskedRetiredJournal = rawMergedJournal
               }
             }
-            if (
-              verifiedV2Found !== undefined &&
-              v2MatchingDigest.some(
-                r =>
-                  r.retired === true &&
-                  Writer.matchesAnySuperseded(r, ignoreSuperseded) &&
-                  seqOf(r) >= seqOf(verifiedV2Found!.journal),
-              )
-            ) {
+            const matchedSuperseded =
+              verifiedV2Found !== undefined
+                ? v2MatchingDigest.find(
+                    r =>
+                      r.retired === true &&
+                      Writer.matchesAnySuperseded(r, ignoreSuperseded) &&
+                      seqOf(r) >= seqOf(verifiedV2Found!.journal),
+                  )
+                : undefined
+            if (matchedSuperseded !== undefined) {
               verifiedV2Found = undefined
-              maskedRetiredConflict = true
+              maskedRetiredJournal = matchedSuperseded
             }
           }
           const hasUnsupersededDigestlessV2 = v2Records.some(
@@ -8597,7 +8599,7 @@ export class Writer {
             true,
             ignoreSuperseded,
           )
-          let v2Con = maskedRetiredConflict ? (v2Slot.rawFound?.journal ?? v2Slot.found?.journal) : v2Slot.found?.journal
+          let v2Con = maskedRetiredJournal ?? v2Slot.found?.journal
           if (v2Con === undefined) {
             v2Con = v2MatchingDigest[0]!
             for (const r of v2MatchingDigest) {

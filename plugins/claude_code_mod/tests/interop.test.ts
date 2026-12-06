@@ -13748,6 +13748,18 @@ test('interop: mergeStagedRef enforces atomic content-bound observation tuples a
       rowKeys: ['k1'],
       unreadableLines: ['bad'],
     })
+    expect(
+      mergeStagedRef(
+        { name: 'child.jsonl', size: -1, fnv1a: 'bbbb2222' },
+        { name: 'child.jsonl', size: 120, fnv1a: 'bbbb2222' },
+      ),
+    ).toEqual({ name: 'child.jsonl', size: 120, fnv1a: 'bbbb2222' })
+    expect(
+      mergeStagedRef(
+        { name: 'child.jsonl', size: -1, fnv1a: 'bbbb2222' },
+        { name: 'child.jsonl', size: 0, fnv1a: 'bbbb2222' },
+      ),
+    ).toEqual({ name: 'child.jsonl', size: 0, fnv1a: 'bbbb2222' })
   }
 
   // 2. End-to-end `Writer` verification: duplicate `deliverableRefs` with mismatched digest or a
@@ -14321,6 +14333,7 @@ test('interop: rolling-restart shortcut fails closed when ignoreSuperseded suppr
     'file',
     'store-file-merged-seq',
     'companion-pingpong',
+    'equal-seq-tie',
     'newer-live-above-superseded',
   ] as const) {
     const h = makeInteropHarness()
@@ -14363,7 +14376,12 @@ test('interop: rolling-restart shortcut fails closed when ignoreSuperseded suppr
     const unretiredHalf = {
       size: pSize,
       sourceFnv1a: pDigest,
-      seq: retiredIn === 'newer-live-above-superseded' ? 3 : retiredIn === 'store-file-merged-seq' ? 2 : 1,
+      seq:
+        retiredIn === 'newer-live-above-superseded'
+          ? 3
+          : retiredIn === 'store-file-merged-seq' || retiredIn === 'equal-seq-tie'
+            ? 2
+            : 1,
       retired: false,
       fates: 'L',
       reasons: [],
@@ -14384,6 +14402,9 @@ test('interop: rolling-restart shortcut fails closed when ignoreSuperseded suppr
     } else if (retiredIn === 'companion-pingpong') {
       h.files.set(`${PART_DIR}/outcome2-${p}`, sealFile(`${JSON.stringify(retiredV2)}\n`))
       h.files.set(`${PART_DIR}/outcome2-b-${p}`, sealFile(`${JSON.stringify(unretiredHalf)}\n`))
+    } else if (retiredIn === 'equal-seq-tie') {
+      h.files.set(`${PART_DIR}/outcome2-${p}`, sealFile(`${JSON.stringify(unretiredHalf)}\n`))
+      h.files.set(`${PART_DIR}/outcome2-b-${p}`, sealFile(`${JSON.stringify(retiredV2)}\n`))
     } else {
       h.files.set(`${PART_DIR}/outcome2-b-${p}`, sealFile(`${JSON.stringify(retiredV2)}\n`))
       h.files.set(`${PART_DIR}/outcome2-${p}`, sealFile(`${JSON.stringify(unretiredHalf)}\n`))
