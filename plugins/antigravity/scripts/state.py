@@ -526,6 +526,9 @@ def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:
       raw_x = item.get("x")
       if _is_hex_hash(raw_x):
         clean["x"] = str(raw_x)
+      raw_i = item.get("i")
+      if isinstance(raw_i, str) and raw_i.strip():
+        clean["i"] = raw_i.strip()[:128]
       for tk in ("in", "out", "th", "ca", "tc", "p"):
         tv = item.get(tk)
         if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
@@ -1090,10 +1093,22 @@ def remember_reply_text(
 def _drop_text_for_privacy_mode(
     state: dict[str, Any], privacy_mode: str | None
 ) -> None:
-  # metadata_only keeps only the byte count of the last reply.
+  # metadata_only keeps only byte counts and opaque hashes — never plaintext
+  # reply text or filesystem paths on disk.
   if privacy_mode == "metadata_only":
     state["last_assistant_text"] = ""
     state["last_assistant_text_truncated"] = False
+    for path_key, hash_key in (
+        ("workspace_root", "workspace_root_hash"),
+        ("transcript_path", "transcript_path_hash"),
+    ):
+      raw_val = state.get(path_key)
+      if isinstance(raw_val, str) and raw_val.strip():
+        if not _is_hex_hash(state.get(hash_key)):
+          state[hash_key] = path_hash(raw_val.strip())
+      state[path_key] = ""
+    state["effective_workspace_root"] = ""
+    state["config_path"] = ""
     retries = state.get("stop_retry_replies")
     if isinstance(retries, dict):
       for entry in retries.values():
@@ -1400,6 +1415,21 @@ def append_error_log(
     pass
 
 
+_SWEEP_PATH_ENV_KEYS = frozenset({
+    "HOME",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "PATH",
+    "USER",
+    "USERNAME",
+})
+
+
 def _resolve_state_current_policy(
     raw_state: Mapping[str, Any],
     *,
@@ -1434,11 +1464,15 @@ def _resolve_state_current_policy(
     return ("metadata_only" if has_symlink_root else None), False
   live_pm: str | None = "metadata_only" if has_symlink_root else None
   live_dry_run = False
-  base_env = env if env is not None else os.environ
+  # Isolate disk policy evaluation from the sweeping process's BQAA_* shell
+  # overrides so another conversation's sweep never flips this conversation's
+  # privacy_mode or dry_run against its own disk configs.
+  src_env = env if env is not None else os.environ
+  clean_env = {k: v for k, v in src_env.items() if k in _SWEEP_PATH_ENV_KEYS}
   gpath = (
-      config_mod._expand_path(eff_cfg_path, base_env)
+      config_mod._expand_path(eff_cfg_path, clean_env)
       if eff_cfg_path is not None
-      else config_mod.default_global_config_path(base_env)
+      else config_mod.default_global_config_path(clean_env)
   )
   has_global_cfg = os.path.lexists(gpath)
   global_explicitly_disabled = False
@@ -1463,27 +1497,15 @@ def _resolve_state_current_policy(
     global_explicitly_disabled = (defaults_enabled is False) or (
         top_enabled is False
     )
-  resolve_env: Mapping[str, str]
-  if env is not None:
-    resolve_env = env
-  else:
-    probe_env = dict(os.environ)
-    if not global_explicitly_disabled and (
-        probe_env.get("BQAA_TRACE_ENABLED") or ""
-    ).strip().lower() not in (
-        "false",
-        "0",
-        "no",
-        "off",
-    ):
-      probe_env["BQAA_TRACE_ENABLED"] = "true"
-    probe_env.setdefault("BQAA_PROJECT_ID", "probe-project")
-    resolve_env = probe_env
+  probe_env = dict(clean_env)
+  if not global_explicitly_disabled:
+    probe_env["BQAA_TRACE_ENABLED"] = "true"
+  probe_env.setdefault("BQAA_PROJECT_ID", "probe-project")
   resolve_targets: list[list[str] | None] = [[r] for r in roots] if roots else [None]
   for ws_arg in resolve_targets:
     try:
       rcfg = config_mod.resolve_config(
-          workspace_paths=ws_arg, env=resolve_env, config_path=eff_cfg_path
+          workspace_paths=ws_arg, env=probe_env, config_path=eff_cfg_path
       )
     except Exception:
       continue

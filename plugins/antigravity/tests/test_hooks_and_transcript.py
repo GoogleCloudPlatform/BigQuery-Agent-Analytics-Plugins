@@ -14461,8 +14461,10 @@ class TestParityAndTranscript(unittest.TestCase):
         (st_dir_a / f"{state._state_prefix(conv_a)}.json").read_text(encoding="utf-8")
     )
     self.assertEqual(st_a["privacy_mode"], "metadata_only")
+    self.assertEqual(st_a["workspace_root"], "")
     self.assertEqual(
-        st_a["workspace_root"], os.path.realpath(str(repo_root))
+        st_a["workspace_root_hash"],
+        state.path_hash(os.path.realpath(str(repo_root))),
     )
 
     # (b) Root switches to enabled=false; subsequent hook with cwd=sub_dir
@@ -14543,9 +14545,7 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertNotIn(secret, json.dumps(out_rows))
     st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
     self.assertEqual(st_doc["privacy_mode"], "metadata_only")
-    self.assertEqual(
-        st_doc["workspace_root"], os.path.realpath(str(ws_restricted))
-    )
+    self.assertEqual(st_doc["workspace_root"], "")
     self.assertEqual(
         st_doc["workspace_root_hash"],
         state.path_hash(os.path.realpath(str(ws_restricted))),
@@ -14907,8 +14907,10 @@ class TestParityAndTranscript(unittest.TestCase):
     )
     st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
     self.assertEqual(st_after["privacy_mode"], "metadata_only")
+    self.assertEqual(st_after["workspace_root"], "")
     self.assertEqual(
-        st_after["workspace_root"], os.path.realpath(str(repo_root))
+        st_after["workspace_root_hash"],
+        state.path_hash(os.path.realpath(str(repo_root))),
     )
 
     # Later root opt-out (enabled=false) MUST still disable sub_dir hooks.
@@ -14967,7 +14969,11 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertNotIn("Child metadata_only secret", json.dumps(tight_rows))
     st_t = json.loads(self._state_file(env_t).read_text(encoding="utf-8"))
     self.assertEqual(st_t["privacy_mode"], "metadata_only")
-    self.assertEqual(st_t["workspace_root"], os.path.realpath(str(repo_root)))
+    self.assertEqual(st_t["workspace_root"], "")
+    self.assertEqual(
+        st_t["workspace_root_hash"],
+        state.path_hash(os.path.realpath(str(repo_root))),
+    )
 
   def test_usage_metadata_prompt_token_count_normalizes_cached_tokens_for_consumed_replay(
       self,
@@ -17707,6 +17713,445 @@ class TestParityAndTranscript(unittest.TestCase):
     st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
     self.assertEqual(st_doc["completed_exec_calls"], [])
     self.assertEqual(st_doc["last_turn_completed_calls"], [])
+
+  def test_denied_tool_error_message_does_not_consume_planner_call_index(
+      self,
+  ) -> None:
+    env = self._hook_env("denied_tool_err_keeps_planner_call_idx")
+    tfile = self.root / "denied_tool_err_keeps_planner_call_idx.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-denied-tool-call-idx"
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **kw,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire("PreInvocation", invocationNum=0, lastUserInput="Run bash")
+    fire("PostInvocation", invocationNum=0, modelOutput="Use a tool")
+    fire("PreInvocation", invocationNum=1, lastUserInput="Run bash")
+    fire("PostInvocation", invocationNum=1, modelOutput="Finished")
+
+    # Both planner steps and the intervening denied tool ERROR_MESSAGE carrying
+    # call_index=0 flush together at Stop -> denied tool MUST NOT consume 0!
+    tfile.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Run bash"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Use a tool",
+                "tool_calls": [{"name": "bash", "id": "tc-deny"}],
+            }),
+            json.dumps({
+                "step_index": 2,
+                "type": "ERROR_MESSAGE",
+                "call_index": 0,
+                "error": "Tool call denied by user policy",
+            }),
+            json.dumps({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Finished",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    stop_rows = fire(
+        "Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True
+    )
+    pairs = [
+        (
+            json.loads(str(r["content"])).get("content"),
+            json.loads(str(r["attributes"])).get("call_index"),
+        )
+        for r in stop_rows
+        if r["event_type"] == "LLM_RESPONSE"
+    ]
+    self.assertEqual(pairs, [("Use a tool", 0), ("Finished", 1)])
+
+  def test_reused_execution_id_when_turn2_preinvocation_omits_execution_id_emits_both_turn2_responses(
+      self,
+  ) -> None:
+    env = self._hook_env("reused_exec_empty_preinv_t2")
+    tfile = self.root / "reused_exec_empty_preinv_t2.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-reused-exec-empty-pre2"
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **kw,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=1,
+        executionId="shared",
+        lastUserInput="Turn 1",
+    )
+    tfile.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Turn 1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Turn 1 answer",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="shared",
+        modelOutput="Turn 1 answer",
+    )
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Turn 2 PreInvocation omits executionId (st["turn_execution_id"] == "").
+    # Turn 2 PostInvocation reuses executionId="shared", call=0 -> MUST emit
+    # BOTH LLM_RESPONSE and AGENT_RESPONSE on inv-2.
+    fire("PreInvocation", invocationNum=0, lastUserInput="Turn 2")
+    t2_post = fire(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="shared",
+        modelOutput="Turn 2 fresh answer",
+    )
+    t2_llms = [r for r in t2_post if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(t2_llms), 1)
+    self.assertEqual(t2_llms[0]["invocation_id"], f"{conv_id}:inv-2")
+    self.assertEqual(
+        json.loads(str(t2_llms[0]["content"])).get("content"),
+        "Turn 2 fresh answer",
+    )
+    t2_stop = fire(
+        "Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True
+    )
+    t2_ars = [r for r in t2_stop if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(t2_ars), 1)
+    self.assertEqual(t2_ars[0]["invocation_id"], f"{conv_id}:inv-2")
+    self.assertEqual(
+        json.loads(str(t2_ars[0]["content"])).get("response"),
+        "Turn 2 fresh answer",
+    )
+
+  def test_stop_retry_from_cwd_rechecks_child_workspace_tightening_and_sweep_ignores_sweeper_env_overrides(
+      self,
+  ) -> None:
+    # (a) Stop retry from a nested subdir (and parent cwd) MUST re-check
+    #     effective_workspace_root on disk when child tightens full -> metadata_only.
+    repo = self.root / "cwd_retry_child_tighten_repo"
+    sub = repo / "packages" / "sub"
+    nested = sub / "src"
+    nested.mkdir(parents=True)
+    (repo / ".bqaa.json").write_text(
+        json.dumps({"privacy_mode": "full"}), encoding="utf-8"
+    )
+    sub_pol = sub / ".bqaa.json"
+    for retry_cwd_label, retry_cwd in (("nested_child", nested), ("parent_root", repo)):
+      with self.subTest(retry_cwd=retry_cwd_label):
+        sub_pol.write_text(
+            json.dumps({"privacy_mode": "full"}), encoding="utf-8"
+        )
+        env = self._hook_env(f"cwd_retry_child_tight_{retry_cwd_label}")
+        env.pop("BQAA_PRIVACY_MODE", None)
+        conv_id = f"conv-cwd-retry-child-{retry_cwd_label}"
+        secret = "Child full reply before tighten"
+
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(repo)],
+                "invocationNum": 0,
+                "lastUserInput": "Start",
+            },
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+        )
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(sub)],
+                "invocationNum": 0,
+                "modelOutput": secret,
+            },
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+        )
+        with self.assertRaises(OSError):
+          hook_entrypoint.handle_hook(
+              "Stop",
+              {
+                  "conversationId": conv_id,
+                  "workspacePaths": [str(sub)],
+                  "executionNum": 1,
+                  "terminationReason": "COMPLETED",
+                  "fullyIdle": True,
+              },
+              env=env,
+              enqueue_fn=lambda _c, _r: (_ for _ in ()).throw(
+                  OSError("transient spool err")
+              ),
+          )
+        # Child tightens to metadata_only before Stop retries via cwd.
+        sub_pol.write_text(
+            json.dumps({"privacy_mode": "metadata_only"}), encoding="utf-8"
+        )
+        delivered: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            "Stop",
+            {
+                "conversationId": conv_id,
+                "cwd": str(retry_cwd),
+                "executionNum": 1,
+                "terminationReason": "COMPLETED",
+                "fullyIdle": True,
+            },
+            env=env,
+            enqueue_fn=lambda _c, r: delivered.extend(r),
+        )
+        self.assertNotIn(secret, json.dumps(delivered))
+        ars = [r for r in delivered if r["event_type"] == "AGENT_RESPONSE"]
+        self.assertEqual(len(ars), 1)
+        self.assertEqual(json.loads(str(ars[0]["content"])).get("response", ""), "")
+
+    # (b) Sweeper process with BQAA_DRY_RUN=true & BQAA_PRIVACY_MODE=metadata_only
+    #     in its shell env MUST NOT flip another paused full-mode conversation
+    #     to dry_run or strip its reply!
+    ws_full = self.root / "sweep_iso_full_ws"
+    ws_sweeper = self.root / "sweep_iso_sweeper_ws"
+    ws_full.mkdir(parents=True)
+    ws_sweeper.mkdir(parents=True)
+    (ws_full / ".bqaa.json").write_text(
+        json.dumps({"privacy_mode": "full", "dry_run": False}), encoding="utf-8"
+    )
+    env_full = self._hook_env("sweep_env_iso")
+    env_full.pop("BQAA_PRIVACY_MODE", None)
+    env_full.pop("BQAA_DRY_RUN", None)
+    conv_paused = "conv-sweep-env-iso-paused"
+    paused_reply = "Paused full reply must survive dry_run sweeper"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_paused,
+            "workspacePaths": [str(ws_full)],
+            "invocationNum": 0,
+            "lastUserInput": "Pause",
+        },
+        env=env_full,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_paused,
+            "workspacePaths": [str(ws_full)],
+            "invocationNum": 0,
+            "modelOutput": paused_reply,
+        },
+        env=env_full,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    st_dir = Path(env_full["BQAA_STATE_DIR"])
+    prefix = state._state_prefix(conv_paused)
+    digest = prefix[len("conv-") :]
+    old_mtime = time.time() - (8 * 86_400)
+    os.utime(st_dir / f"{prefix}.json", (old_mtime, old_mtime))
+    os.utime(st_dir / f"{prefix}.lock", (old_mtime, old_mtime))
+
+    sweeper_env = {
+        **env_full,
+        "BQAA_DRY_RUN": "true",
+        "BQAA_PRIVACY_MODE": "metadata_only",
+    }
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": "conv-sweeper-shell-overrides",
+            "workspacePaths": [str(ws_sweeper)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=sweeper_env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    replay_doc = json.loads(
+        (st_dir / f"replay-{digest}.json").read_text(encoding="utf-8")
+    )
+    self.assertEqual(replay_doc.get("privacy_mode"), "full")
+    self.assertFalse(bool(replay_doc.get("dry_run", False)))
+    self.assertEqual(replay_doc.get("last_assistant_text"), paused_reply)
+
+  def test_metadata_only_state_file_persists_zero_plaintext_paths(self) -> None:
+    ws = self.root / "meta_zero_paths_secret_ws_name"
+    sub = ws / "packages" / "secret_pkg_name"
+    sub.mkdir(parents=True)
+    (ws / ".bqaa.json").write_text(
+        json.dumps({"privacy_mode": "metadata_only"}), encoding="utf-8"
+    )
+    cfg_file = self.root / "secret_global_cfg_name.json"
+    st_dir = self.root / "st_meta_zero_paths"
+    sp_dir = self.root / "sp_meta_zero_paths"
+    cfg_file.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-p",
+                "state_dir": str(st_dir),
+                "spool_dir": str(sp_dir),
+            }
+        }),
+        encoding="utf-8",
+    )
+    tfile = self.root / "secret_transcript_file_name.jsonl"
+    tfile.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Hi"}) + "\n",
+        encoding="utf-8",
+    )
+    env = {"BQAA_NO_SPAWN_DRAINER": "1"}
+    conv_id = "conv-meta-zero-plaintext-paths"
+
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(ws)],
+            "transcriptPath": str(tfile),
+        },
+        env=env,
+        config_path=str(cfg_file),
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(sub)],
+            "cwd": str(sub),
+            "transcriptPath": str(tfile),
+            "invocationNum": 0,
+            "lastUserInput": "Hi",
+        },
+        env=env,
+        config_path=str(cfg_file),
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(sub)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 0,
+            "modelOutput": "Secret reply",
+        },
+        env=env,
+        config_path=str(cfg_file),
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    state_path = st_dir / f"{state._state_prefix(conv_id)}.json"
+    raw_state = state_path.read_text(encoding="utf-8")
+    for forbidden in (
+        "meta_zero_paths_secret_ws_name",
+        "secret_pkg_name",
+        "secret_global_cfg_name",
+        "secret_transcript_file_name",
+    ):
+      self.assertNotIn(forbidden, raw_state)
+    doc = json.loads(raw_state)
+    self.assertEqual(doc["workspace_root"], "")
+    self.assertEqual(doc["effective_workspace_root"], "")
+    self.assertEqual(doc["config_path"], "")
+    self.assertEqual(doc["transcript_path"], "")
+    self.assertEqual(
+        doc["workspace_root_hash"], state.path_hash(os.path.realpath(str(ws)))
+    )
+    self.assertEqual(doc["transcript_path_hash"], state.path_hash(str(tfile)))
+
+  def test_noop_session_start_on_legacy_state_preserves_call_tracking_v2_false(
+      self,
+  ) -> None:
+    env = self._hook_env("noop_ss_legacy_keeps_v2_false")
+    tfile = self.root / "noop_ss_legacy_keeps_v2_false.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-noop-ss-legacy"
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    st_dir.mkdir(parents=True, mode=0o700)
+    st_path = st_dir / f"{state._state_prefix(conv_id)}.json"
+    st_path.write_text(
+        json.dumps({
+            "version": 1,
+            "conversation_id": conv_id,
+            "invocation_num": 1,
+            "max_invocation_num": 1,
+            "invocation_id": f"{conv_id}:inv-1",
+            "trace_id": "a" * 32,
+            "invocation_span_id": "b" * 16,
+            "turn_active": True,
+            "pre_inv_step_baseline": 3,
+            "emitted_steps": [0, 1, 2, 3],
+            "emitted_planner_steps": [1, 3],
+        }),
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    st_mid = json.loads(st_path.read_text(encoding="utf-8"))
+    self.assertFalse(st_mid["call_tracking_v2"])
+
+    out: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tfile),
+            "invocationNum": 1,
+            "modelOutput": "Already emitted Call 1",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: out.extend(r),
+    )
+    self.assertEqual([r for r in out if r["event_type"] == "LLM_RESPONSE"], [])
 
 
 if __name__ == "__main__":

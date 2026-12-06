@@ -706,10 +706,12 @@ def _planner_call_indices_for_steps(
     emitted_steps: set[int] | None = None,
     emitted_planner_call_indices: set[int] | None = None,
     strict_ambiguous: bool = False,
+    transcript_mod: Any = None,
 ) -> list[int | None]:
   seen_step_indices: set[int] = set()
   explicit_call_indices: list[int] = []
   target_steps: list[int | None] = []
+  tx_mod = transcript_mod
   for s in steps:
     s_idx = s.get("step_index")
     has_int_idx = isinstance(s_idx, int) and not isinstance(s_idx, bool)
@@ -717,6 +719,13 @@ def _planner_call_indices_for_steps(
       continue
     stype_u = str(s.get("type") or "").upper()
     if stype_u == "ERROR_MESSAGE":
+      if tx_mod is None:
+        pkg = __package__ or ""
+        tx_mod = importlib.import_module(
+            f"{pkg}.transcript" if pkg else "transcript"
+        )
+      if tx_mod._is_denied_tool_error(s):
+        continue
       raw_err_call = s.get("call_index")
       if (
           isinstance(raw_err_call, int)
@@ -1033,6 +1042,7 @@ def _record_completed_turn_calls(
     sanitize_mod: Any,
     fallback_model: str = "",
     execution_id: str = "",
+    invocation_id: str = "",
 ) -> None:
   if not steps or not planner_meta:
     return
@@ -1085,6 +1095,8 @@ def _record_completed_turn_calls(
       entry["p"] = s_idx
     if exec_fp:
       entry["x"] = exec_fp
+      if invocation_id:
+        entry["i"] = invocation_id[:128]
     entry.update(_extract_call_telemetry(step, fallback_model=fallback_model))
     if entry not in completed_turn_calls:
       completed_turn_calls.append(entry)
@@ -1400,6 +1412,7 @@ def handle_hook(
       lock_timeout_s=lock_timeout_s,
       privacy_mode=None,
   ) as st:
+    prev_inv_id_at_start = str(st.get("invocation_id") or "")
     saved_root = str(st.get("workspace_root") or "")
     saved_root_hash = str(st.get("workspace_root_hash") or "")
     saved_eff_root = str(st.get("effective_workspace_root") or "")
@@ -1412,10 +1425,18 @@ def handle_hook(
         else (saved_cfg_path or None)
     )
 
-    def _apply_saved_roots_policy(cur_cfg: Any) -> Any:
+    def _apply_saved_roots_policy(
+        cur_cfg: Any, *, roots_to_check: tuple[str, ...] = (saved_root, saved_eff_root)
+    ) -> Any:
       res = cur_cfg
-      for rpath in (saved_root, saved_eff_root):
-        if rpath and os.path.isdir(rpath) and not os.path.islink(rpath):
+      for rpath in roots_to_check:
+        if not rpath:
+          continue
+        if os.path.islink(rpath):
+          if res.privacy_mode != "metadata_only":
+            res = dataclasses.replace(res, privacy_mode="metadata_only")
+          continue
+        if os.path.isdir(rpath):
           rcfg = config_mod.resolve_config(
               workspace_paths=[rpath],
               env=env_map,
@@ -1451,6 +1472,8 @@ def handle_hook(
         cfg = _merge_child_with_owner_policy(
             cfg, owner_cfg, has_workspace_policy=has_workspace_policy, env=env_map
         )
+        if saved_eff_root and saved_eff_root != cand_ws:
+          cfg = _apply_saved_roots_policy(cfg, roots_to_check=(saved_eff_root,))
         auth_root = matched_anc
         auth_root_hash = saved_root_hash
         eff_root = cand_ws if has_distinct_child_policy else saved_eff_root
@@ -1458,6 +1481,8 @@ def handle_hook(
         auth_root = cand_ws
         auth_root_hash = state_mod.path_hash(cand_ws)
         eff_root = ""
+        if matched_anc and saved_eff_root and saved_eff_root != cand_ws:
+          cfg = _apply_saved_roots_policy(cfg, roots_to_check=(saved_eff_root,))
       st["workspace_root"] = auth_root
       st["workspace_root_hash"] = auth_root_hash
       st["effective_workspace_root"] = eff_root
@@ -1491,6 +1516,8 @@ def handle_hook(
           )
           if has_distinct_child_policy:
             eff_root = cand_cwd
+        if saved_eff_root and saved_eff_root != cand_cwd:
+          cfg = _apply_saved_roots_policy(cfg, roots_to_check=(saved_eff_root,))
         st["workspace_root"] = matched_anc
         st["workspace_root_hash"] = saved_root_hash
         st["effective_workspace_root"] = eff_root
@@ -1753,6 +1780,7 @@ def handle_hook(
                 execution_id=str(
                     extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
                 ),
+                invocation_id=str(inv_id or ""),
             )
             _record_completed_exec_calls(
                 completed_exec_calls,
@@ -2563,6 +2591,7 @@ def handle_hook(
               execution_id=str(
                   extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
               ),
+              invocation_id=inv_id,
           )
           _record_completed_exec_calls(
               completed_exec_calls,
@@ -2613,7 +2642,11 @@ def handle_hook(
           emitted_planner_call_indices.clear()
           emitted_planner_step_calls.clear()
           stop_retry_replies.clear()
-          last_turn_completed_calls.clear()
+          # Retain prior-turn exec-tagged entries for cross-turn retry
+          # disambiguation when a new turn's PreInvocation omits executionId.
+          last_turn_completed_calls[:] = [
+              c for c in last_turn_completed_calls if c.get("x") and c.get("i")
+          ]
 
         st["invocation_num"] = inv_num
         st["trace_id"] = trace_id
@@ -2724,6 +2757,7 @@ def handle_hook(
               execution_id=str(
                   extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
               ),
+              invocation_id=inv_id,
           )
           _record_completed_exec_calls(
               completed_exec_calls,
@@ -3024,6 +3058,7 @@ def handle_hook(
             execution_id=str(
                 extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
             ),
+            invocation_id=inv_id,
         )
         _record_completed_exec_calls(
             completed_exec_calls,
@@ -3420,6 +3455,7 @@ def handle_hook(
                     sanitize_mod=state_mod.sanitize_mod,
                     fallback_model=model_name,
                     execution_id=exec_id_str or str(st.get("turn_execution_id") or ""),
+                    invocation_id=inv_id,
                 )
                 _record_completed_exec_calls(
                     completed_exec_calls,
@@ -3448,6 +3484,9 @@ def handle_hook(
               and not has_new_turn_user
           ):
             for comp in last_turn_completed_calls:
+              comp_i = str(comp.get("i") or "")
+              if comp_i and comp_i != inv_id:
+                continue
               comp_c = comp.get("c")
               call_matches = (
                   eff_call_idx is None
@@ -3508,23 +3547,78 @@ def handle_hook(
             st["transcript_path_hash"] = pre_tail_path_hash
             st["transcript_offset"] = pre_tail_offset
             st["transcript_inode"] = pre_tail_inode
-      elif not is_delayed_prior_retry and (
-          (exec_call_key and exec_call_key in completed_exec_calls)
-          or (
-              bool(exec_id_str)
-              and eff_call_idx is not None
-              and exec_id_str != str(st.get("turn_execution_id") or "")
-              and _has_completed_exec_call(
-                  completed_exec_calls, conversation_id, exec_id_str, eff_call_idx
+      elif not is_delayed_prior_retry:
+        turn_exec_id = str(st.get("turn_execution_id") or "")
+        cur_baseline = int(st.get("pre_inv_step_baseline") or 0)
+        if exec_call_key and exec_call_key in completed_exec_calls:
+          is_stopped_turn_retry = True
+        elif (
+            has_fb_step_idx
+            and fb_step_idx in emitted_planner_steps
+            and fb_step_idx < cur_baseline
+        ):
+          is_stopped_turn_retry = True
+        elif (
+            bool(exec_id_str)
+            and eff_call_idx is not None
+            and _has_completed_exec_call(
+                completed_exec_calls, conversation_id, exec_id_str, eff_call_idx
+            )
+        ):
+          if turn_exec_id:
+            if exec_id_str != turn_exec_id:
+              is_stopped_turn_retry = True
+          else:
+            # Turn's PreInvocation omitted executionId: only treat as a delayed
+            # prior-turn retry when step bounds or prior-turn content+exec
+            # signature confirm it is Turn 1's call rather than a fresh Turn 2
+            # reusing the same executionId.
+            if has_fb_step_idx and cur_baseline > 0 and fb_step_idx < cur_baseline:
+              is_stopped_turn_retry = True
+            elif not (has_fb_step_idx and fb_step_idx >= cur_baseline):
+              cur_full_a, cur_out_a = _content_sigs(
+                  model_output,
+                  model_thinking,
+                  privacy_mode=cfg.privacy_mode,
+                  sanitize_mod=state_mod.sanitize_mod,
               )
-          )
-          or (
-              has_fb_step_idx
-              and fb_step_idx in emitted_planner_steps
-              and fb_step_idx < int(st.get("pre_inv_step_baseline") or 0)
-          )
-      ):
-        is_stopped_turn_retry = True
+              raw_pm_a = payload.get("modelName")
+              cur_tel_a = _extract_call_telemetry(
+                  payload,
+                  fallback_model=raw_pm_a if isinstance(raw_pm_a, str) else "",
+              )
+              for comp in last_turn_completed_calls:
+                comp_i = str(comp.get("i") or "")
+                if not comp_i or comp_i == inv_id:
+                  continue
+                if str(comp.get("x") or "") != exec_fp:
+                  continue
+                comp_c = comp.get("c")
+                if comp_c not in (None, -1, eff_call_idx):
+                  continue
+                if not _telemetry_compatible(comp, cur_tel_a):
+                  continue
+                comp_f = str(comp.get("f") or "")
+                is_bytes_a = (
+                    cfg.privacy_mode == "metadata_only"
+                    or comp_f.startswith("bytes:")
+                )
+                if is_bytes_a and (model_output or model_thinking):
+                  has_usage_a = any(
+                      comp.get(uk) is not None
+                      and cur_tel_a.get(uk) is not None
+                      and comp.get(uk) == cur_tel_a.get(uk)
+                      for uk in ("in", "out", "th", "ca")
+                  )
+                  if not has_usage_a:
+                    continue
+                if (
+                    (not model_output and not model_thinking)
+                    or comp_f == cur_full_a
+                    or (not model_thinking and comp.get("o") == cur_out_a)
+                ):
+                  is_stopped_turn_retry = True
+                  break
 
       if is_delayed_prior_retry:
         content_obj = {
@@ -3728,6 +3822,7 @@ def handle_hook(
               sanitize_mod=state_mod.sanitize_mod,
               fallback_model=model_name,
               execution_id=exec_id_str or str(st.get("turn_execution_id") or ""),
+              invocation_id=inv_id,
           )
           _record_completed_exec_calls(
               completed_exec_calls,
@@ -4033,6 +4128,7 @@ def handle_hook(
             execution_id=str(
                 extra_1p.get("execution_id") or st.get("turn_execution_id") or ""
             ),
+            invocation_id=inv_id,
         )
         _record_completed_exec_calls(
             completed_exec_calls,
@@ -4179,7 +4275,16 @@ def handle_hook(
       transcript_emitted_user_hashes.clear()
 
     _sync_pending_hook_turns(pending_hook_turns, pending_hook_user_hashes)
-    st["call_tracking_v2"] = True
+    if (
+        event_name != "SessionStart"
+        or bool(st.get("call_tracking_v2", False))
+        or str(st.get("invocation_id") or "") != prev_inv_id_at_start
+        or bool(pending_llm_call_indices)
+        or bool(llm_call_bounds)
+        or bool(emitted_planner_call_indices)
+        or bool(emitted_planner_step_calls)
+    ):
+      st["call_tracking_v2"] = True
     st["emitted_steps"] = sorted(emitted_steps)
     st["emitted_planner_steps"] = sorted(emitted_planner_steps)[-64:]
     st["awaiting_emitted_steps"] = sorted(awaiting_emitted_steps)[-64:]
