@@ -11592,6 +11592,331 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertFalse(replay_path.exists())
     self.assertTrue((st_dir_rp / f"conv-{digest_rp}.json").exists())
 
+  def test_failed_preinvocation_on_existing_state_never_persists_partial_turn(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX file fsync semantics")
+
+    import spool  # noqa: PLC0415
+
+    env = self._hook_env("preinv_existing_fail")
+    conv_id = "conv-preinv-existing-fail"
+    tf = self.root / "preinv_existing_fail.jsonl"
+    tf.write_text("", encoding="utf-8")
+
+    # Seed existing conv-*.json via SessionStart.
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "hookEventName": "SessionStart",
+            "cwd": str(self.ws),
+        },
+        env=env,
+    )
+    st_file = next(Path(env["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    before_doc = json.loads(st_file.read_text(encoding="utf-8"))
+
+    # Write a USER_INPUT step so PreInvocation advances the transcript checkpoint.
+    tf.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-01T08:00:00Z",
+            "content": "Fix flaky build",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    preinv_payload = {
+        "conversationId": conv_id,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf),
+        "hookEventName": "PreInvocation",
+        "invocationNum": 1,
+        "lastUserInput": "Fix flaky build",
+        "cwd": str(self.ws),
+    }
+
+    real_fsync = spool.os.fsync
+
+    def _file_eio(fd: int) -> None:
+      if stat.S_ISREG(os.fstat(fd).st_mode):
+        raise OSError(errno.EIO, "file fsync error")
+      real_fsync(fd)
+
+    with mock.patch.object(spool.os, "fsync", side_effect=_file_eio):
+      _, rows_fail = hook_entrypoint.handle_hook(
+          "PreInvocation", preinv_payload, env=env
+      )
+    self.assertEqual(rows_fail, [])
+
+    # Disk state must remain completely untouched (no leaked turn_active,
+    # invocation_id, pending_hook_user_hashes, or advanced offset).
+    after_fail_doc = json.loads(st_file.read_text(encoding="utf-8"))
+    self.assertFalse(after_fail_doc.get("turn_active"))
+    self.assertEqual(after_fail_doc.get("invocation_id"), before_doc.get("invocation_id"))
+    self.assertEqual(after_fail_doc.get("pending_hook_user_hashes"), [])
+    self.assertEqual(after_fail_doc.get("transcript_offset"), before_doc.get("transcript_offset"))
+
+    # Retrying after the fault clears emits BOTH USER_MESSAGE_RECEIVED and
+    # INVOCATION_STARTING cleanly.
+    _, rows_retry = hook_entrypoint.handle_hook(
+        "PreInvocation", preinv_payload, env=env
+    )
+    retry_types = [r["event_type"] for r in rows_retry]
+    self.assertIn("USER_MESSAGE_RECEIVED", retry_types)
+    self.assertIn("INVOCATION_STARTING", retry_types)
+
+  def test_concurrent_posttool_and_stop_during_deferred_enqueue_never_resurrect_spans_or_turn(
+      self,
+  ) -> None:
+    env = self._hook_env("concurrent_posttool_stop")
+    conv_id = "conv-concurrent-posttool-stop"
+    tf = self.root / "concurrent_posttool_stop.jsonl"
+    tf.write_text("", encoding="utf-8")
+
+    # Start Turn 1 and open tool span tc-1.
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 1,
+            "lastUserInput": "Run tool",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PreToolUse",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "toolCall": {"id": "tc-1", "name": "read_file", "args": {}},
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    # Append a transcript step so a deferred-commit hook (PostInvocation) runs
+    # Phase 2 AFTER concurrent PostToolUse (closing tc-1) + Stop (turn_active=False).
+    tf.write_text(
+        json.dumps({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-01T08:00:01Z",
+            "model": "gemini-2.5-pro",
+            "content": "Done",
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    ran_concurrent = [False]
+
+    def _enqueue_triggering_posttool_and_stop(_cfg: object, _rows: object) -> None:
+      if ran_concurrent[0]:
+        return
+      ran_concurrent[0] = True
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "toolCall": {"id": "tc-1", "name": "read_file", "args": {}},
+              "result": "ok",
+          },
+          env=env,
+          enqueue_fn=lambda _c, _r: None,
+      )
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env,
+          enqueue_fn=lambda _c, _r: None,
+      )
+
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 1,
+            "modelOutput": "Done",
+            "modelName": "gemini-2.5-pro",
+        },
+        env=env,
+        enqueue_fn=_enqueue_triggering_posttool_and_stop,
+    )
+
+    self.assertTrue(ran_concurrent[0])
+    st_file = next(Path(env["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    final_st = json.loads(st_file.read_text(encoding="utf-8"))
+    self.assertFalse(final_st.get("turn_active"))
+    self.assertNotIn("tc-1", final_st.get("open_tool_spans", {}))
+    self.assertEqual(final_st.get("awaiting_emitted_steps", []), [])
+    self.assertEqual(final_st.get("transcript_emitted_user_hashes", []), [])
+
+  def test_old_turn_stop_phase2_never_clobbers_concurrent_new_turn(
+      self,
+  ) -> None:
+    env = self._hook_env("stop_vs_turn2")
+    conv_id = "conv-stop-vs-turn2"
+    tf = self.root / "stop_vs_turn2.jsonl"
+    tf.write_text("", encoding="utf-8")
+
+    # Start Turn 1 (invocationNum=0 is the first model call of a turn).
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    started_turn2 = [False]
+
+    def _enqueue_starting_turn2(_cfg: object, _rows: object) -> None:
+      if started_turn2[0]:
+        return
+      started_turn2[0] = True
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "invocationNum": 0,
+              "lastUserInput": "Turn 2 prompt",
+          },
+          env=env,
+          enqueue_fn=lambda _c, _r: None,
+      )
+
+    # Stop for Turn 1 commits in Phase 2 AFTER concurrent PreInvocation started Turn 2.
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=_enqueue_starting_turn2,
+    )
+
+    self.assertTrue(started_turn2[0])
+    st_file = next(Path(env["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    final_st = json.loads(st_file.read_text(encoding="utf-8"))
+    self.assertTrue(final_st.get("turn_active"))
+    self.assertEqual(final_st.get("invocation_num"), 2)
+    self.assertEqual(final_st.get("invocation_id"), f"{conv_id}:inv-2")
+
+  def test_merge_staged_state_handles_transcript_rotation_and_post_stop_non_resurrection(
+      self,
+  ) -> None:
+    import copy  # noqa: PLC0415
+
+    # (a) Staged rotated to new file (inode 100 -> 200, /a.jsonl -> /b.jsonl)
+    # while live_st is still on old file: must replace transcript_path and step
+    # sets without poisoning from pre-rotation steps [0, 1, 2].
+    pre = {
+        "updated_at": 1.0,
+        "transcript_inode": 100,
+        "transcript_path_hash": "hash-a",
+        "transcript_path": "/tmp/a.jsonl",
+        "transcript_offset": 500,
+        "emitted_steps": [0, 1, 2],
+        "emitted_planner_steps": [1],
+        "emitted_planner_call_indices": [0],
+        "awaiting_emitted_steps": [0],
+        "transcript_emitted_user_hashes": ["u1"],
+        "turn_active": True,
+        "invocation_num": 1,
+        "invocation_id": "c:inv-1",
+    }
+    live = copy.deepcopy(pre)
+    live["updated_at"] = 2.0
+    staged = copy.deepcopy(pre)
+    staged.update({
+        "transcript_inode": 200,
+        "transcript_path_hash": "hash-b",
+        "transcript_path": "/tmp/b.jsonl",
+        "transcript_offset": 42,
+        "emitted_steps": [0],
+        "emitted_planner_steps": [],
+        "emitted_planner_call_indices": [],
+        "awaiting_emitted_steps": [],
+    })
+    hook_entrypoint._merge_staged_state(live, pre, staged)
+    self.assertEqual(live["transcript_inode"], 200)
+    self.assertEqual(live["transcript_path_hash"], "hash-b")
+    self.assertEqual(live["transcript_path"], "/tmp/b.jsonl")
+    self.assertEqual(live["transcript_offset"], 42)
+    self.assertEqual(live["emitted_steps"], [0])
+    self.assertEqual(live["emitted_planner_steps"], [])
+    self.assertEqual(live["emitted_planner_call_indices"], [])
+
+    # (b) Live already rotated to new file (inode 200) while staged is still on
+    # old file (inode 100): live's new-file identity and step sets stay clean.
+    live_rot = copy.deepcopy(pre)
+    live_rot.update({
+        "updated_at": 3.0,
+        "transcript_inode": 200,
+        "transcript_path_hash": "hash-b",
+        "transcript_path": "/tmp/b.jsonl",
+        "transcript_offset": 42,
+        "emitted_steps": [0],
+    })
+    staged_old = copy.deepcopy(pre)
+    staged_old.update({"transcript_offset": 650, "emitted_steps": [0, 1, 2, 3]})
+    hook_entrypoint._merge_staged_state(live_rot, pre, staged_old)
+    self.assertEqual(live_rot["transcript_inode"], 200)
+    self.assertEqual(live_rot["transcript_path"], "/tmp/b.jsonl")
+    self.assertEqual(live_rot["transcript_offset"], 42)
+    self.assertEqual(live_rot["emitted_steps"], [0])
+
+    # (c) Concurrent Stop closed the turn: Phase 2 must NOT resurrect
+    # awaiting_emitted_steps or transcript_emitted_user_hashes.
+    pre_s = copy.deepcopy(pre)
+    pre_s["awaiting_emitted_steps"] = []
+    pre_s["transcript_emitted_user_hashes"] = []
+    live_s = copy.deepcopy(pre_s)
+    live_s["updated_at"] = 4.0
+    live_s["turn_active"] = False
+    staged_s = copy.deepcopy(pre_s)
+    staged_s["awaiting_emitted_steps"] = [1]
+    staged_s["transcript_emitted_user_hashes"] = ["u-stale"]
+    hook_entrypoint._merge_staged_state(live_s, pre_s, staged_s)
+    self.assertFalse(live_s["turn_active"])
+    self.assertEqual(live_s["awaiting_emitted_steps"], [])
+    self.assertEqual(live_s["transcript_emitted_user_hashes"], [])
+
 
 if __name__ == "__main__":
   unittest.main()

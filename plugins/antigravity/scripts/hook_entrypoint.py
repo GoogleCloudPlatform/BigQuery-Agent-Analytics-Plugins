@@ -838,6 +838,7 @@ _CHECKPOINT_KEYS: tuple[str, ...] = (
     "transcript_offset",
     "transcript_inode",
     "transcript_path_hash",
+    "transcript_path",
     "emitted_steps",
     "emitted_planner_steps",
     "awaiting_emitted_steps",
@@ -845,6 +846,65 @@ _CHECKPOINT_KEYS: tuple[str, ...] = (
     "emitted_planner_step_calls",
     "transcript_emitted_user_hashes",
 )
+
+
+def _tx_identity(st: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+  return (
+      st.get("transcript_inode"),
+      st.get("transcript_path_hash"),
+      st.get("transcript_path"),
+  )
+
+
+def _merge_3way_int_set(
+    live_vals: Any,
+    pre_vals: Any,
+    staged_vals: Any,
+    *,
+    cap: int | None = None,
+) -> list[int]:
+  live_set = {
+      int(x)
+      for x in (live_vals or [])
+      if isinstance(x, int) and not isinstance(x, bool)
+  }
+  pre_set = {
+      int(x)
+      for x in (pre_vals or [])
+      if isinstance(x, int) and not isinstance(x, bool)
+  }
+  staged_set = {
+      int(x)
+      for x in (staged_vals or [])
+      if isinstance(x, int) and not isinstance(x, bool)
+  }
+  merged = sorted((live_set | (staged_set - pre_set)) - (pre_set - staged_set))
+  return merged[-cap:] if cap is not None else merged
+
+
+def _merge_3way_str_list(
+    live_vals: Any,
+    pre_vals: Any,
+    staged_vals: Any,
+    *,
+    cap: int | None = None,
+) -> list[str]:
+  live_list = [str(x) for x in (live_vals or []) if isinstance(x, str) and x]
+  pre_set = {str(x) for x in (pre_vals or []) if isinstance(x, str) and x}
+  staged_list = [str(x) for x in (staged_vals or []) if isinstance(x, str) and x]
+  staged_set = set(staged_list)
+  removed = pre_set - staged_set
+  out: list[str] = []
+  seen: set[str] = set()
+  for item in live_list:
+    if item not in removed and item not in seen:
+      out.append(item)
+      seen.add(item)
+  for item in staged_list:
+    if item not in pre_set and item not in seen:
+      out.append(item)
+      seen.add(item)
+  return out[-cap:] if cap is not None else out
 
 
 def _merge_staged_state(
@@ -859,52 +919,148 @@ def _merge_staged_state(
     return
 
   # A concurrent hook modified live_st between Phase 1 and Phase 2; perform a
-  # monotonic 3-way merge preserving concurrent turn/span updates while
+  # rotation-aware, turn-aware 3-way merge preserving concurrent updates while
   # advancing our committed transcript checkpoint.
-  same_live_file = (
-      staged_st.get("transcript_inode") == live_st.get("transcript_inode")
-      and staged_st.get("transcript_path_hash")
-      == live_st.get("transcript_path_hash")
+  pre_id = _tx_identity(pre_state)
+  live_id = _tx_identity(live_st)
+  staged_id = _tx_identity(staged_st)
+  pre_offset = int(pre_state.get("transcript_offset") or 0)
+  live_offset = int(live_st.get("transcript_offset") or 0)
+  staged_offset = int(staged_st.get("transcript_offset") or 0)
+  staged_rotated = staged_id != pre_id
+  live_rotated = live_id != pre_id
+  staged_truncated = (
+      staged_id == pre_id and pre_offset > 0 and staged_offset < pre_offset
   )
-  staged_rotated = (
-      staged_st.get("transcript_inode") != pre_state.get("transcript_inode")
-      or staged_st.get("transcript_path_hash")
-      != pre_state.get("transcript_path_hash")
+  live_truncated = (
+      live_id == pre_id and pre_offset > 0 and live_offset < pre_offset
   )
-  if same_live_file:
-    live_st["transcript_offset"] = max(
-        int(live_st.get("transcript_offset") or 0),
-        int(staged_st.get("transcript_offset") or 0),
-    )
-  elif staged_rotated and (
-      live_st.get("transcript_inode") == pre_state.get("transcript_inode")
-      and live_st.get("transcript_path_hash")
-      == pre_state.get("transcript_path_hash")
-  ):
+  staged_reset_tx = (staged_rotated and not live_rotated) or (
+      staged_id == live_id and staged_truncated and not live_truncated
+  )
+  live_reset_tx = (live_rotated and staged_id != live_id) or (
+      staged_id == live_id and live_truncated and not staged_truncated
+  )
+
+  if staged_reset_tx:
+    # Staged rotated or truncated to a fresh transcript epoch while live_st is
+    # still on the old epoch: replace transcript identity, offset, and step
+    # sets cleanly rather than unioning pre-rotation step indices.
     live_st["transcript_inode"] = staged_st.get("transcript_inode")
     live_st["transcript_path_hash"] = staged_st.get("transcript_path_hash")
+    live_st["transcript_path"] = staged_st.get("transcript_path")
     live_st["transcript_offset"] = staged_st.get("transcript_offset")
-
-  for set_key, cap in (
-      ("emitted_steps", None),
-      ("emitted_planner_steps", 64),
-      ("emitted_planner_call_indices", 64),
-  ):
-    merged_set = sorted(
-        {
-            int(x)
-            for x in list(live_st.get(set_key) or [])
-            + list(staged_st.get(set_key) or [])
-            if isinstance(x, int) and not isinstance(x, bool)
-        }
+    live_st["emitted_steps"] = copy.deepcopy(
+        list(staged_st.get("emitted_steps") or [])
     )
-    live_st[set_key] = merged_set[-cap:] if cap is not None else merged_set
+    live_st["emitted_planner_steps"] = copy.deepcopy(
+        list(staged_st.get("emitted_planner_steps") or [])
+    )
+    live_st["emitted_planner_call_indices"] = copy.deepcopy(
+        list(staged_st.get("emitted_planner_call_indices") or [])
+    )
+    live_st["emitted_planner_step_calls"] = copy.deepcopy(
+        dict(staged_st.get("emitted_planner_step_calls") or {})
+    )
+  elif staged_id == live_id and not live_reset_tx:
+    live_st["transcript_offset"] = max(live_offset, staged_offset)
+    for set_key, cap in (
+        ("emitted_steps", None),
+        ("emitted_planner_steps", 64),
+        ("emitted_planner_call_indices", 64),
+    ):
+      merged_set = sorted(
+          {
+              int(x)
+              for x in list(live_st.get(set_key) or [])
+              + list(staged_st.get(set_key) or [])
+              if isinstance(x, int) and not isinstance(x, bool)
+          }
+      )
+      live_st[set_key] = merged_set[-cap:] if cap is not None else merged_set
+    pre_sc = pre_state.get("emitted_planner_step_calls")
+    staged_sc = staged_st.get("emitted_planner_step_calls")
+    live_sc = live_st.get("emitted_planner_step_calls")
+    if isinstance(staged_sc, Mapping):
+      base_sc = pre_sc if isinstance(pre_sc, Mapping) else {}
+      out_sc = dict(live_sc) if isinstance(live_sc, Mapping) else {}
+      for mk, mv in staged_sc.items():
+        if mk not in base_sc or base_sc.get(mk) != mv:
+          out_sc[mk] = copy.deepcopy(mv)
+      for mk in base_sc:
+        if mk not in staged_sc and out_sc.get(mk) == base_sc.get(mk):
+          out_sc.pop(mk, None)
+      live_st["emitted_planner_step_calls"] = out_sc
+  # else: live_st already rotated/truncated to a newer transcript epoch; do not
+  # overwrite its new-file identity/offset or poison its step sets.
+
+  live_st["max_invocation_num"] = max(
+      int(live_st.get("max_invocation_num") or 0),
+      int(staged_st.get("max_invocation_num") or 0),
+  )
+
+  pre_inv_num = int(pre_state.get("invocation_num") or 0)
+  live_inv_num = int(live_st.get("invocation_num") or 0)
+  staged_inv_num = int(staged_st.get("invocation_num") or 0)
+  pre_inv_id = pre_state.get("invocation_id")
+  live_inv_id = live_st.get("invocation_id")
+  staged_inv_id = staged_st.get("invocation_id")
+  live_advanced_turn = (
+      live_inv_num > staged_inv_num
+      or (live_inv_num > pre_inv_num and live_inv_id != staged_inv_id)
+      or (
+          bool(live_inv_id)
+          and live_inv_id != pre_inv_id
+          and live_inv_id != staged_inv_id
+      )
+  )
+  live_stopped_turn = bool(pre_state.get("turn_active")) and not bool(
+      live_st.get("turn_active")
+  )
+
+  if live_advanced_turn:
+    # A newer invocation (e.g. Turn 2) already started in live_st; never let an
+    # older turn's commit (such as Turn 1's Stop) overwrite live Turn 2 state.
+    return
+
+  if live_stopped_turn:
+    # A concurrent Stop already closed this turn; never resurrect turn_active,
+    # open_tool_spans, awaiting_emitted_steps, or transcript_emitted_user_hashes.
+    for map_key in ("completed_tool_spans", "step_tool_meta"):
+      pre_map = pre_state.get(map_key)
+      staged_map = staged_st.get(map_key)
+      live_map = live_st.get(map_key)
+      if isinstance(staged_map, Mapping):
+        base_pre = pre_map if isinstance(pre_map, Mapping) else {}
+        out_map = dict(live_map) if isinstance(live_map, Mapping) else {}
+        for mk, mv in staged_map.items():
+          if mk not in base_pre or base_pre.get(mk) != mv:
+            out_map[mk] = copy.deepcopy(mv)
+        live_st[map_key] = out_map
+    return
+
+  if staged_reset_tx:
+    live_st["awaiting_emitted_steps"] = copy.deepcopy(
+        list(staged_st.get("awaiting_emitted_steps") or [])
+    )
+  elif staged_id == live_id and not live_reset_tx:
+    live_st["awaiting_emitted_steps"] = _merge_3way_int_set(
+        live_st.get("awaiting_emitted_steps"),
+        pre_state.get("awaiting_emitted_steps"),
+        staged_st.get("awaiting_emitted_steps"),
+        cap=64,
+    )
+  live_st["transcript_emitted_user_hashes"] = _merge_3way_str_list(
+      live_st.get("transcript_emitted_user_hashes"),
+      pre_state.get("transcript_emitted_user_hashes"),
+      staged_st.get("transcript_emitted_user_hashes"),
+      cap=32,
+  )
 
   for map_key in (
-      "open_tool_spans",
       "completed_tool_spans",
       "step_tool_meta",
-      "emitted_planner_step_calls",
+      "open_tool_spans",
   ):
     pre_map = pre_state.get(map_key)
     staged_map = staged_st.get(map_key)
@@ -912,7 +1068,13 @@ def _merge_staged_state(
     if isinstance(staged_map, Mapping):
       base_pre = pre_map if isinstance(pre_map, Mapping) else {}
       out_map = dict(live_map) if isinstance(live_map, Mapping) else {}
+      live_completed = live_st.get("completed_tool_spans")
+      completed_keys = (
+          live_completed if isinstance(live_completed, Mapping) else {}
+      )
       for mk, mv in staged_map.items():
+        if map_key == "open_tool_spans" and mk in completed_keys:
+          continue
         if mk not in base_pre or base_pre.get(mk) != mv:
           out_map[mk] = copy.deepcopy(mv)
       for mk in base_pre:
@@ -922,16 +1084,20 @@ def _merge_staged_state(
 
   handled = {
       "updated_at",
+      "max_invocation_num",
       "transcript_offset",
       "transcript_inode",
       "transcript_path_hash",
+      "transcript_path",
       "emitted_steps",
       "emitted_planner_steps",
       "emitted_planner_call_indices",
+      "emitted_planner_step_calls",
+      "awaiting_emitted_steps",
+      "transcript_emitted_user_hashes",
       "open_tool_spans",
       "completed_tool_spans",
       "step_tool_meta",
-      "emitted_planner_step_calls",
   }
   for k, v in staged_st.items():
     if k in handled:
@@ -2748,30 +2914,12 @@ def handle_hook(
         bool(cfg.dry_run) or bool(cfg.gcp_project and cfg.dataset)
     )
     if needs_enqueue and (checkpoint_changed or event_name == "Stop"):
-      # Defer committing the advanced transcript checkpoint (and Stop turn
-      # reset / replay-<digest>.json removal) until spool enqueue succeeds
-      # outside the lock, so a pre-rename spool failure never drops rows.
+      # Defer committing all state mutations (checkpoint, turn/span updates,
+      # pending hashes, and replay-<digest>.json removal) until spool enqueue
+      # succeeds outside the lock, so a pre-rename spool failure leaves disk
+      # state completely untouched and concurrent hooks never see stale state.
       deferred_state_commit = True
       staged_state = copy.deepcopy(st)
-      state_file = (
-          Path(cfg.state_dir)
-          / f"conv-{state_mod._conv_digest(conversation_id or 'default')}.json"
-      )
-      if state_file.is_file() and event_name != "Stop":
-        partial_st = copy.deepcopy(st)
-        for k in _CHECKPOINT_KEYS:
-          if k in pre_state_snapshot:
-            partial_st[k] = copy.deepcopy(pre_state_snapshot[k])
-          else:
-            partial_st.pop(k, None)
-        state_mod.commit_locked_state(
-            cfg.state_dir,
-            conversation_id,
-            partial_st,
-            privacy_mode=cfg.privacy_mode,
-            unlink_replay=False,
-        )
-        pre_state_snapshot["updated_at"] = partial_st.get("updated_at")
     else:
       state_mod.commit_locked_state(
           cfg.state_dir,
