@@ -201,7 +201,8 @@ verify that an edit does not accidentally rely on optional hook stdin fields:
    > each `*_STARTING` row before its matching completion, and put
    > `AGENT_RESPONSE` followed by `INVOCATION_COMPLETED` last (`INVOCATION_*`
    > and `AGENT_RESPONSE` have no `step_index`, so an ascending sort would
-   > otherwise place `AGENT_RESPONSE` ahead of `USER_MESSAGE_RECEIVED`).
+   > otherwise place `AGENT_RESPONSE` ahead of indexed steps, such as a
+   > transcript-derived `USER_MESSAGE_RECEIVED`).
 
    > **Note on `attributes.model`**: When the host runs with automatic model
    > selection and does not report a resolved per-call model, rows carry

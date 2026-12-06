@@ -27,6 +27,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -840,7 +841,8 @@ class PluginDataDiscoveryTest(unittest.TestCase):
 
         def _fail_second_host_mkdir(path: Path, *args: Any, **kwargs: Any) -> Any:
             if "app-second" in path.parts:
-                orig_mkdir(path.parent, parents=True, exist_ok=True)
+                os.makedirs(path.parent, exist_ok=True)
+                self.assertTrue((self.home / ".gemini" / "app-second").exists())
                 raise OSError("simulated mkdir failure")
             return orig_mkdir(path, *args, **kwargs)
 
@@ -954,21 +956,17 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             path: Any, *args: Any, dir_fd: int | None = None, **kwargs: Any
         ) -> None:
             if _is_locked_target(path, dir_fd=dir_fd):
-                raise PermissionError(13, "Permission denied", os.fspath(path))
+                raise OSError(errno.EIO, "simulated cleanup I/O error", os.fspath(path))
             if dir_fd is not None:
                 orig_unlink(path, *args, dir_fd=dir_fd, **kwargs)
             else:
                 orig_unlink(path, *args, **kwargs)
 
-        # (a) Real TemporaryDirectory.cleanup() runs (not replaced): denying
-        # os.unlink for one file under the host spool must surface PermissionError
-        # (on Python 3.9, tempfile._rmtree's bpo-43153 handler re-raises
-        # NotADirectoryError chained directly from that PermissionError).
-        expected_exc: Any = (
-            PermissionError
-            if sys.version_info >= (3, 10)
-            else (PermissionError, NotADirectoryError)
-        )
+        # (a) Real TemporaryDirectory.cleanup() runs (not replaced): failing
+        # os.unlink with EIO for one file under the host spool avoids the
+        # PermissionError-only retry branch in tempfile._rmtree (which varies
+        # across Python 3.9-3.15) while still failing real cleanup unless
+        # ignore_cleanup_errors=True or OSError is suppressed.
         try:
             with mock.patch.object(
                 LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
@@ -977,7 +975,7 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                     tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
                 ):
                     with mock.patch("os.unlink", side_effect=_deny_locked_unlink):
-                        with self.assertRaises(expected_exc) as cm:
+                        with self.assertRaises(OSError) as cm:
                             with self._isolated_layer():
                                 host = self._host_dir("app-locked")
                                 locked_file = host / "spool" / "locked-cleanup-sentinel.json"
@@ -986,8 +984,7 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                                 locked_tmp_dir = self.home.parent
                                 layer_server = self.server
 
-            if not isinstance(cm.exception, PermissionError):
-                self.assertIsInstance(cm.exception.__context__, PermissionError)
+            self.assertEqual(cm.exception.errno, errno.EIO)
             self.assertTrue(locked_file.exists())
             self.assertEqual(closed_servers, [layer_server])
             self.assertIsNone(self.server)
