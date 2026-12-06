@@ -16652,6 +16652,298 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(ss_p_llms[0]["invocation_id"], f"{conv_p}:inv-1")
     self.assertEqual(json.loads(str(ss_p_llms[0]["attributes"])).get("call_index"), 1)
 
+  def test_delayed_prior_turn_exec_post_invocation_during_active_turn2_emits_zero_duplicate(
+      self,
+  ) -> None:
+    for turn2_exec in ("exec-2", None):
+      with self.subTest(turn2_exec=turn2_exec):
+        env = self._hook_env(f"delayed_prior_exec_in_t2_{turn2_exec}")
+        tfile = self.root / f"delayed_prior_exec_in_t2_{turn2_exec}.jsonl"
+        tfile.write_text("", encoding="utf-8")
+        conv_id = f"conv-delayed-prior-exec-{turn2_exec}"
+
+        def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": conv_id,
+                  "workspacePaths": [str(self.ws)],
+                  "transcriptPath": str(tfile),
+                  **kw,
+              },
+              env=env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+          )
+          return out
+
+        fire(
+            "PreInvocation",
+            invocationNum=0,
+            initialNumSteps=1,
+            executionId="exec-1",
+            lastUserInput="Turn 1",
+        )
+        tfile.write_text(
+            "\n".join([
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Turn 1"}),
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Turn 1 flushed reply",
+                }),
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        fire(
+            "PostInvocation",
+            invocationNum=0,
+            executionId="exec-1",
+            modelOutput="Turn 1 flushed reply",
+        )
+        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+        pre2_kw: dict[str, object] = {
+            "invocationNum": 0,
+            "lastUserInput": "Turn 2",
+        }
+        if turn2_exec is not None:
+          pre2_kw["executionId"] = turn2_exec
+        fire("PreInvocation", **pre2_kw)
+
+        # Delayed Turn 1 PostInvocation(exec-1) arrives during active Turn 2 ->
+        # MUST NOT emit a duplicate LLM_RESPONSE on inv-2.
+        delayed = fire(
+            "PostInvocation",
+            invocationNum=0,
+            executionId="exec-1",
+            modelOutput="Turn 1 flushed reply",
+        )
+        self.assertEqual(delayed, [])
+
+  def test_child_dry_run_preserved_when_parent_workspace_runs_stop(
+      self,
+  ) -> None:
+    repo = self.root / "parent_live_child_dry_repo"
+    sub = repo / "packages" / "sub"
+    sub.mkdir(parents=True)
+    (repo / ".bqaa.json").write_text(
+        json.dumps({"dry_run": False}), encoding="utf-8"
+    )
+    (sub / ".bqaa.json").write_text(
+        json.dumps({"dry_run": True}), encoding="utf-8"
+    )
+    env = self._hook_env("child_dry_run_parent_stop")
+    env.pop("BQAA_DRY_RUN", None)
+    conv_id = "conv-child-dry-parent-stop"
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(repo)],
+            "invocationNum": 0,
+            "lastUserInput": "Start at parent",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(sub)],
+            "invocationNum": 0,
+            "modelOutput": "Child dry-run answer",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    seen_cfgs: list[object] = []
+    seen_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(repo)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (seen_cfgs.append(c), seen_rows.extend(r)),
+    )
+    self.assertEqual(len(seen_cfgs), 1)
+    self.assertTrue(getattr(seen_cfgs[0], "dry_run"))
+    st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertTrue(st_doc["dry_run"])
+
+  def test_workspaceless_metadata_only_persists_ratchet_across_global_config_switch(
+      self,
+  ) -> None:
+    st_dir = self.root / "st_wsless_meta_ratchet"
+    sp_dir = self.root / "sp_wsless_meta_ratchet"
+    global_cfg = self.root / "global_wsless_meta_ratchet.json"
+    global_cfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-p",
+                "privacy_mode": "metadata_only",
+                "state_dir": str(st_dir),
+                "spool_dir": str(sp_dir),
+            }
+        }),
+        encoding="utf-8",
+    )
+    env = {"BQAA_NO_SPAWN_DRAINER": "1"}
+    conv_id = "conv-wsless-meta-ratchet"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "invocationNum": 0,
+            "lastUserInput": "Secret prompt",
+        },
+        env=env,
+        config_path=str(global_cfg),
+        enqueue_fn=lambda _c, _r: None,
+    )
+    # Switch global config from metadata_only -> full mid-conversation.
+    global_cfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-p",
+                "privacy_mode": "full",
+                "state_dir": str(st_dir),
+                "spool_dir": str(sp_dir),
+            }
+        }),
+        encoding="utf-8",
+    )
+    out: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "invocationNum": 0,
+            "modelOutput": "Secret answer",
+        },
+        env=env,
+        config_path=str(global_cfg),
+        enqueue_fn=lambda _c, r: out.extend(r),
+    )
+    self.assertNotIn("Secret answer", json.dumps(out))
+    st_doc = json.loads(
+        (st_dir / f"{state._state_prefix(conv_id)}.json").read_text(encoding="utf-8")
+    )
+    self.assertEqual(st_doc["privacy_mode"], "metadata_only")
+
+  def test_opted_out_workspace_strips_paused_reply_during_stale_sweep(
+      self,
+  ) -> None:
+    ws = self.root / "ws_optout_sweep_strip"
+    ws.mkdir(parents=True)
+    pol = ws / ".bqaa.json"
+    pol.write_text(json.dumps({"privacy_mode": "full"}), encoding="utf-8")
+    env = self._hook_env("ws_optout_sweep_strip")
+    env.pop("BQAA_PRIVACY_MODE", None)
+    conv_id = "conv-ws-optout-sweep"
+    secret = "Paused secret before workspace opt-out"
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(ws)],
+            "invocationNum": 0,
+            "lastUserInput": "Work",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(ws)],
+            "invocationNum": 0,
+            "modelOutput": secret,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    # Switch workspace to enabled=false (without setting privacy_mode).
+    pol.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    prefix = state._state_prefix(conv_id)
+    digest = prefix[len("conv-") :]
+    old_mtime = time.time() - (8 * 86_400)
+    os.utime(st_dir / f"{prefix}.json", (old_mtime, old_mtime))
+    os.utime(st_dir / f"{prefix}.lock", (old_mtime, old_mtime))
+
+    state.cleanup_stale_states(st_dir)
+    replay_path = st_dir / f"replay-{digest}.json"
+    self.assertTrue(replay_path.exists())
+    replay_raw = replay_path.read_text(encoding="utf-8")
+    self.assertNotIn(secret, replay_raw)
+    self.assertNotIn("last_assistant_text", json.loads(replay_raw))
+
+  def test_trailing_checkpoint_after_stop_still_dedups_replayed_post_invocation(
+      self,
+  ) -> None:
+    env = self._hook_env("trailing_ckpt_after_stop_dedup")
+    tfile = self.root / "trailing_ckpt_after_stop_dedup.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-trailing-ckpt-dedup"
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **kw,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire("PreInvocation", invocationNum=0, initialNumSteps=1, lastUserInput="Hi")
+    tfile.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Hi"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Done",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire("PostInvocation", invocationNum=0, modelOutput="Done")
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Append a non-planner CHECKPOINT step after Stop, then replay PostInvocation.
+    with tfile.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({"step_index": 2, "type": "CHECKPOINT", "content": "ckpt"})
+          + "\n"
+      )
+    replay = fire("PostInvocation", invocationNum=0, modelOutput="Done")
+    self.assertEqual([r for r in replay if r["event_type"] == "LLM_RESPONSE"], [])
+    st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_doc["invocation_id"], f"{conv_id}:inv-1")
+
 
 if __name__ == "__main__":
   unittest.main()

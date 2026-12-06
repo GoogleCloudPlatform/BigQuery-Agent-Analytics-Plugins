@@ -1405,7 +1405,7 @@ def handle_hook(
             workspace_paths=[matched_anc],
             cwd=cwd,
             env=env_map,
-            config_path=config_path,
+            config_path=eff_cfg_path,
         )
         has_distinct_child_policy = (
             has_workspace_policy
@@ -1443,7 +1443,7 @@ def handle_hook(
               workspace_paths=[matched_anc],
               cwd=cwd,
               env=env_map,
-              config_path=config_path,
+              config_path=eff_cfg_path,
           )
           has_distinct_child_policy = (
               has_workspace_policy
@@ -1493,7 +1493,7 @@ def handle_hook(
       cfg = _apply_saved_roots_policy(cfg)
       if stored_dry_run and not cfg.dry_run:
         cfg = dataclasses.replace(cfg, dry_run=True)
-      if cfg.privacy_mode == "metadata_only" and saved_root:
+      if cfg.privacy_mode == "metadata_only" and (saved_root or not saved_root_hash):
         st["privacy_mode"] = "metadata_only"
       if cfg.dry_run:
         st["dry_run"] = True
@@ -1502,11 +1502,26 @@ def handle_hook(
           if saved_eff_root
           else saved_root_hash
       )
-    # One-way privacy ratchet: once a conversation has been restricted to
-    # metadata_only, never widen it back to full mid-conversation.
+    # One-way privacy & active-turn dry_run ratchets: once restricted to
+    # metadata_only, never widen back to full; once dry_run is active on a
+    # conversation (other than an explicit idle SessionStart transition), never
+    # widen back to live uploads mid-conversation.
     if stored_pm == "metadata_only" and cfg.privacy_mode != "metadata_only":
       cfg = dataclasses.replace(cfg, privacy_mode="metadata_only")
       st["privacy_mode"] = "metadata_only"
+    if (
+        stored_dry_run
+        and not cfg.dry_run
+        and (
+            event_name != "SessionStart"
+            or bool(st.get("turn_active", False))
+            or bool(st.get("turn_preseeded", False))
+            or bool(st.get("stop_retry_replies"))
+            or not has_explicit_ws_paths
+        )
+    ):
+      cfg = dataclasses.replace(cfg, dry_run=True)
+      st["dry_run"] = True
     state_mod._drop_text_for_privacy_mode(st, cfg.privacy_mode)
     if not cfg.enabled:
       disabled_by_owner = True
@@ -3245,6 +3260,7 @@ def handle_hook(
               if isinstance(raw_payload_model, str)
               else "",
           )
+          has_new_turn_user = False
           if pretailed_post_steps:
             # If the transcript holds Turn 1's late-flushed PLANNER_RESPONSE
             # (with no new Turn 2 USER_INPUT) matching a pending/fallback call
@@ -3334,7 +3350,11 @@ def handle_hook(
                 rows.extend(late_rows)
                 is_stopped_turn_retry = True
                 matched_consumed_transcript_retry = True
-          elif last_turn_completed_calls:
+          if (
+              not is_stopped_turn_retry
+              and last_turn_completed_calls
+              and not has_new_turn_user
+          ):
             for comp in last_turn_completed_calls:
               comp_c = comp.get("c")
               call_matches = (
@@ -3385,6 +3405,16 @@ def handle_hook(
                 break
       elif not is_delayed_prior_retry and (
           (exec_call_key and exec_call_key in completed_exec_calls)
+          or (
+              bool(exec_id_str)
+              and eff_call_idx is not None
+              and exec_id_str != str(st.get("turn_execution_id") or "")
+              and any(
+                  k == f"{exec_id_str}:{eff_call_idx}"
+                  or k.endswith(f"|{exec_id_str}:{eff_call_idx}")
+                  for k in completed_exec_calls
+              )
+          )
           or (
               has_fb_step_idx
               and fb_step_idx in emitted_planner_steps

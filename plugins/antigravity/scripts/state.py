@@ -1411,11 +1411,11 @@ def _resolve_state_current_policy(
   child_root = raw_state.get("effective_workspace_root")
   saved_cfg = raw_state.get("config_path")
   eff_cfg_path = (
-      config_path
-      if isinstance(config_path, str) and config_path.strip()
+      saved_cfg.strip()
+      if isinstance(saved_cfg, str) and saved_cfg.strip()
       else (
-          saved_cfg.strip()
-          if isinstance(saved_cfg, str) and saved_cfg.strip()
+          config_path.strip()
+          if isinstance(config_path, str) and config_path.strip()
           else None
       )
   )
@@ -1437,14 +1437,28 @@ def _resolve_state_current_policy(
     return None, False
   live_pm: str | None = None
   live_dry_run = False
+  resolve_env: Mapping[str, str]
+  if env is not None:
+    resolve_env = env
+  else:
+    probe_env = dict(os.environ)
+    if (probe_env.get("BQAA_TRACE_ENABLED") or "").strip().lower() not in (
+        "false",
+        "0",
+        "no",
+        "off",
+    ):
+      probe_env["BQAA_TRACE_ENABLED"] = "true"
+    probe_env.setdefault("BQAA_PROJECT_ID", "probe-project")
+    resolve_env = probe_env
   for root in roots:
     try:
       rcfg = config_mod.resolve_config(
-          workspace_paths=[root], env=env, config_path=eff_cfg_path
+          workspace_paths=[root], env=resolve_env, config_path=eff_cfg_path
       )
     except Exception:
       continue
-    if rcfg.privacy_mode == "metadata_only":
+    if rcfg.privacy_mode == "metadata_only" or not rcfg.enabled:
       live_pm = "metadata_only"
     elif live_pm is None:
       live_pm = _sanitize_privacy_mode(rcfg.privacy_mode)
