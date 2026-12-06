@@ -8437,6 +8437,60 @@ export class Writer {
           } else if (verifiedStored !== undefined) {
             verifiedV2Found = { journal: verifiedStored, filed: false, v2: true }
           }
+          if (ignoreSuperseded !== undefined && verifiedV2Found !== undefined && verifiedV2Found.journal.retired !== true) {
+            const rawStored =
+              v2SlotAll.stored !== undefined &&
+              v2SlotAll.stored.size === source.size &&
+              digestOfRec(v2SlotAll.stored) === liveDigest
+                ? v2SlotAll.stored
+                : undefined
+            let rawFiled: Partial<Journal> | undefined
+            for (const f of v2SlotAll.filed) {
+              if (
+                f.size === source.size &&
+                digestOfRec(f) === liveDigest &&
+                (rawFiled === undefined || seqOf(f) > seqOf(rawFiled))
+              ) {
+                rawFiled = f
+              }
+            }
+            if (
+              rawStored !== undefined &&
+              rawFiled !== undefined &&
+              Array.isArray(rawStored.files) &&
+              Array.isArray(rawFiled.files) &&
+              sameNames(rawStored.files, rawFiled.files) &&
+              rawStored.fates === rawFiled.fates
+            ) {
+              const newest = seqOf(rawFiled) >= seqOf(rawStored) ? rawFiled : rawStored
+              const other = newest === rawStored ? rawFiled : rawStored
+              const a = writtenOf(rawStored)
+              const b = writtenOf(rawFiled)
+              const newestWritten = newest === rawStored ? a : b
+              const otherWritten = newest === rawStored ? b : a
+              const { mergedDigest, mergedLegacy, mergedVerified } = Writer.mergeSlotLegacyMeta(
+                newest,
+                other,
+                liveDigest,
+                liveDigest,
+                newestWritten,
+                otherWritten,
+              )
+              const { legacyPartsVerified: _dropNewestVerified, ...newestRest } = newest
+              const rawMergedJournal: Partial<Journal> = {
+                ...newestRest,
+                ...(mergedDigest !== undefined ? { sourceFnv1a: mergedDigest } : {}),
+                ...(mergedLegacy ? { legacyResumed: true } : {}),
+                ...(mergedVerified ? { legacyPartsVerified: true } : {}),
+                written: a.map((w, i) => w || b[i] === true),
+                seq: Math.max(seqOf(rawStored), seqOf(rawFiled)),
+                retired: rawStored.retired === true || rawFiled.retired === true,
+              }
+              if (rawMergedJournal.retired === true && Writer.matchesAnySuperseded(rawMergedJournal, ignoreSuperseded)) {
+                verifiedV2Found = undefined
+              }
+            }
+          }
           const hasUnsupersededDigestlessV2 = v2Records.some(
             r =>
               r !== undefined &&

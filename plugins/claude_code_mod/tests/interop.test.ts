@@ -14294,3 +14294,110 @@ test('interop: rolling-restart shortcut returns single-snapshot verified v2 reco
   expect(res.found?.journal?.waits).toBe(false)
   expect(res.found?.journal?.pendingReconcile).toBeUndefined()
 })
+
+test('interop: rolling-restart shortcut fails closed when ignoreSuperseded suppresses a retired legacyResumed v2 half', async () => {
+  for (const retiredIn of ['store', 'file'] as const) {
+    const h = makeInteropHarness()
+    const tag = `rr-unmask-${retiredIn}`
+    const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const pT = packFiles([dlLine('spill', null, `UNMASK_P_${tag}`, `${p}#0`)])[0]!
+    const pSize = utf8Length(pT)
+    const pDigest = fnv1a(pT)
+    h.files.set(parentPath, pT)
+    const leg = {
+      size: pSize,
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 1,
+      files: [],
+      written: [],
+    }
+    const v1Key = `replayed:${TABLE}/${p}`
+    const v2Key = `replayed:v2:${TABLE}/${p}`
+    const done013 = { ...leg, seq: 2, retired: true, retiredAt: h.io.now() }
+    h.store.set(v1Key, leg)
+    h.files.set(`${PART_DIR}/outcome-done-013-${p}`, sealFile(`${JSON.stringify(done013)}\n`))
+
+    const retiredV2 = {
+      size: pSize,
+      sourceFnv1a: pDigest,
+      seq: 2,
+      retired: true,
+      legacyResumed: true,
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      files: [],
+      written: [],
+    }
+    const unretiredHalf = {
+      size: pSize,
+      sourceFnv1a: pDigest,
+      seq: 1,
+      retired: false,
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      files: [],
+      written: [],
+    }
+    if (retiredIn === 'store') {
+      h.store.set(v2Key, retiredV2)
+      h.files.set(`${PART_DIR}/outcome2-${p}`, sealFile(`${JSON.stringify(unretiredHalf)}\n`))
+    } else {
+      h.store.set(v2Key, unretiredHalf)
+      h.files.set(`${PART_DIR}/outcome2-${p}`, sealFile(`${JSON.stringify(retiredV2)}\n`))
+    }
+
+    const cur = h.newCurrent(`cur-${tag}`)
+    const reader = cur as unknown as {
+      readLiveJournal: (
+        path: string,
+        source: {
+          dir: string
+          name: string
+          kind: 'spill' | 'retry' | 'rejected'
+          size: number
+          recordKey: string
+          recordFiles: readonly string[]
+          v2RecordKey: string
+          v2RecordFiles: readonly string[]
+          live: boolean
+        },
+        held?: undefined,
+        prefetched?: { journal: unknown; filed: boolean },
+        ignoreSuperseded?: unknown,
+      ) => Promise<{
+        found?: unknown
+        supersededConflictDone?: { seq?: number }
+        supersededConflictV2?: { seq?: number; retired?: boolean; legacyResumed?: boolean }
+      }>
+    }
+    const res = await reader.readLiveJournal(
+      parentPath,
+      {
+        dir: PART_DIR,
+        name: p,
+        kind: 'spill',
+        size: pSize,
+        recordKey: v1Key,
+        recordFiles: [`${PART_DIR}/outcome-${p}`, `${PART_DIR}/outcome-b-${p}`],
+        v2RecordKey: v2Key,
+        v2RecordFiles: [`${PART_DIR}/outcome2-${p}`, `${PART_DIR}/outcome2-b-${p}`],
+        live: true,
+      },
+      undefined,
+      { journal: done013, filed: true },
+      retiredV2,
+    )
+    expect(res.found).toBe('conflict')
+    expect(res.supersededConflictDone?.seq).toBe(2)
+    expect(res.supersededConflictV2?.retired).toBe(true)
+    expect(res.supersededConflictV2?.legacyResumed).toBe(true)
+  }
+})
