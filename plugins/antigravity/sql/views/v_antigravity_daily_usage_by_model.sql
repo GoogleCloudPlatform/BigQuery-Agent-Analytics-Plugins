@@ -44,7 +44,7 @@ WITH llm_events_cte AS (
     total_token_count
   FROM `{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`
   WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')
-    AND NOT (COALESCE(is_hook_fallback, FALSE) AND NULLIF(model, '') IS NULL)
+    AND NOT (COALESCE(is_hook_fallback, FALSE) AND NULLIF(NULLIF(model, ''), '(unknown)') IS NULL)
 )
 SELECT
   event_date,

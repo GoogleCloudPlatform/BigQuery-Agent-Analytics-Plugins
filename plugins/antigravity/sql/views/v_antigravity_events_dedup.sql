@@ -206,7 +206,11 @@ event_id_deduped_cte AS (
            IF(_norm_prompt_token_count IS NOT NULL, 0, 1) ASC,
            _norm_prompt_token_count DESC NULLS LAST,
            IF(raw_uncached_input_token_count IS NOT NULL, 0, 1) ASC,
-           IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC,
+           CASE
+             WHEN NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') IS NOT NULL THEN 0
+             WHEN NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL THEN 1
+             ELSE 2
+           END ASC,
            IF(latency_ms IS NOT NULL, 0, 1) ASC,
            CASE
              WHEN user_id IS NOT NULL AND user_id != '' AND user_id != '(unknown)' THEN 0

@@ -18,7 +18,6 @@ Looker Studio blueprint, and configuration examples.
 
 from __future__ import annotations
 
-from datetime import datetime
 import json
 from pathlib import Path
 import re
@@ -884,8 +883,11 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     uncached_present_pos = step1_sql.find(
         "IF(raw_uncached_input_token_count IS NOT NULL, 0, 1) ASC"
     )
-    model_pos = step1_sql.find(
-        "IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC"
+    model_named_pos = step1_sql.find(
+        "WHEN NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') IS NOT NULL THEN 0"
+    )
+    model_sentinel_pos = step1_sql.find(
+        "WHEN NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL THEN 1"
     )
     latency_pos = step1_sql.find("IF(latency_ms IS NOT NULL, 0, 1) ASC")
     user_id_named_pos = step1_sql.find(
@@ -906,7 +908,8 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         ("_norm_prompt_token_count presence", norm_prompt_present_pos),
         ("_norm_prompt_token_count DESC", norm_prompt_desc_pos),
         ("raw_uncached_input_token_count presence", uncached_present_pos),
-        ("model presence", model_pos),
+        ("attributed model branch", model_named_pos),
+        ("sentinel model branch", model_sentinel_pos),
         ("latency presence", latency_pos),
         ("attributed user_id branch", user_id_named_pos),
         ("sentinel user_id branch", user_id_sentinel_pos),
@@ -920,8 +923,9 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     self.assertLess(candidates_desc_pos, norm_prompt_present_pos)
     self.assertLess(norm_prompt_present_pos, norm_prompt_desc_pos)
     self.assertLess(norm_prompt_desc_pos, uncached_present_pos)
-    self.assertLess(uncached_present_pos, model_pos)
-    self.assertLess(model_pos, latency_pos)
+    self.assertLess(uncached_present_pos, model_named_pos)
+    self.assertLess(model_named_pos, model_sentinel_pos)
+    self.assertLess(model_sentinel_pos, latency_pos)
     self.assertLess(latency_pos, user_id_named_pos)
     self.assertLess(user_id_named_pos, user_id_sentinel_pos)
     self.assertLess(user_id_sentinel_pos, attr_len_pos)
@@ -1278,7 +1282,10 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     )
     by_model_code = _strip_sql_comments_preserving_strings(by_model_text)
     self.assertIn("WHERE event_type IN ('LLM_RESPONSE', 'LLM_ERROR')", by_model_code)
-    self.assertIn("NOT (COALESCE(is_hook_fallback, FALSE) AND NULLIF(model, '') IS NULL)", by_model_code)
+    self.assertIn(
+        "NOT (COALESCE(is_hook_fallback, FALSE) AND NULLIF(NULLIF(model, ''), '(unknown)') IS NULL)",
+        by_model_code,
+    )
     self.assertIn("COUNTIF(event_type = 'LLM_RESPONSE') AS llm_calls", by_model_code)
     self.assertIn("COUNTIF(event_type = 'LLM_ERROR') AS llm_errors", by_model_code)
 
@@ -3788,6 +3795,80 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       self.assertEqual(len(h_res["dedup"]), 1)
       self.assertEqual(h_res["dedup"][0]["total_latency_ms"], 250)
 
+    # Pair I: A real model name ('gpt-4o') beats '(unknown)', '', and NULL on
+    # otherwise identical duplicate rows in both row orderings (even though
+    # '(unknown)' is longer than 'gpt-4o').
+    for sentinel_model in (None, "", "(unknown)"):
+      sentinel_attrs: dict[str, object] = {
+          "source": "MODEL",
+          "agy_project": "proj-rank-model",
+          "usage_metadata": {
+              "prompt_token_count": 10,
+              "uncached_input_token_count": 10,
+              "candidates_token_count": 5,
+              "total_token_count": 15,
+          },
+      }
+      if sentinel_model is not None:
+        sentinel_attrs["model"] = sentinel_model
+      sentinel_model_row = schema.make_row(
+          event_type="LLM_RESPONSE",
+          session_id="sess-rank-9",
+          invocation_id="sess-rank-9:inv-1",
+          event_id="evt-rank-model-sentinel",
+          timestamp="2026-12-03T13:08:00.000000Z",
+          user_id="alice@example.com",
+          content={"content": "Ok", "content_bytes": 2},
+          attributes=sentinel_attrs,
+      )
+      real_model_row = schema.make_row(
+          event_type="LLM_RESPONSE",
+          session_id="sess-rank-9",
+          invocation_id="sess-rank-9:inv-1",
+          event_id="evt-rank-model-sentinel",
+          timestamp="2026-12-03T13:08:00.000000Z",
+          user_id="alice@example.com",
+          content={"content": "Ok", "content_bytes": 2},
+          attributes={
+              "source": "MODEL",
+              "model": "gpt-4o",
+              "agy_project": "proj-rank-model",
+              "usage_metadata": {
+                  "prompt_token_count": 10,
+                  "uncached_input_token_count": 10,
+                  "candidates_token_count": 5,
+                  "total_token_count": 15,
+              },
+          },
+      )
+      for ordered_rows in (
+          [sentinel_model_row, real_model_row],
+          [real_model_row, sentinel_model_row],
+      ):
+        i_res = _eval_views_in_sqlite(ordered_rows)
+        self.assertEqual(len(i_res["dedup"]), 1)
+        self.assertEqual(i_res["dedup"][0]["model"], "gpt-4o")
+
+    # Unmatched hook-only fallback with sentinel model='(unknown)' must be
+    # excluded from v_antigravity_daily_usage_by_model just like NULL/''.
+    unknown_fallback_hook = schema.make_row(
+        event_type="LLM_RESPONSE",
+        session_id="sess-unknown-fb",
+        invocation_id="sess-unknown-fb:inv-1",
+        event_id="evt-unknown-fb-hook",
+        timestamp="2026-12-03T13:09:00.000000Z",
+        content={"content": "Fallback only", "content_bytes": 13},
+        attributes={
+            "source": "hook",
+            "model": "(unknown)",
+            "agy_project": "proj-unknown-fb",
+        },
+    )
+    ufb_res = _eval_views_in_sqlite([unknown_fallback_hook])
+    self.assertEqual(len(ufb_res["dedup"]), 1)
+    self.assertEqual(ufb_res["dedup"][0]["is_hook_fallback"], 1)
+    self.assertEqual(ufb_res["by_model"], [])
+
     # 5b. Matched hook model carry-over when transcript omits model:
     # - Unambiguous match fills missing/empty transcript model while preserving
     #   transcript event_id, timestamp, step_index, and token counts.
@@ -4277,7 +4358,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
 
     # 6d. Bypassing is_hook_fallback filter in by_model leaks '(unknown)' spend.
     mutant_by_model = by_model_sql.replace(
-        "AND NOT (COALESCE(is_hook_fallback, FALSE) AND NULLIF(model, '') IS NULL)",
+        "AND NOT (COALESCE(is_hook_fallback, FALSE) AND NULLIF(NULLIF(model, ''), '(unknown)') IS NULL)",
         "",
     )
     self.assertNotEqual(mutant_by_model, by_model_sql)
@@ -4507,7 +4588,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         5,
     )
 
-    # 6g. Dropping >= 0 causal guard pairs H1 forward-in-time with T2.
+    # 6k. Dropping >= 0 causal guard pairs H1 forward-in-time with T2.
     mutant_causal = dedup_sql.replace(
         "      OR TIMESTAMP_DIFF(h.timestamp, t.timestamp, MICROSECOND) >= 0\n",
         "      OR TRUE\n",
@@ -4528,7 +4609,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         ["t2"],
     )
 
-    # 6h. Dropping WHERE h_cand_rn = t_cand_rn in Pass 2 causes 2-stage greedy
+    # 6l. Dropping WHERE h_cand_rn = t_cand_rn in Pass 2 causes 2-stage greedy
     # collision to drop (h2, t2) and leak h2 on same-second shared call_index
     # 2-call turns that fall through to Pass 2.
     mutant_rank_pair = dedup_sql.replace("  WHERE h_cand_rn = t_cand_rn\n", "", 1)
@@ -4550,7 +4631,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         ["t1", "t2", "h2"],
     )
 
-    # 6k. Putting time_diff_us ahead of degree-1 leaf priority and exact
+    # 6m. Putting time_diff_us ahead of degree-1 leaf priority and exact
     # affinity in Pass 1 locks a mismatched closer pair and leaks the
     # incompatible fallback row on CE1 and Counterexample_B_same_model.
     mutant_time_before_affinity_p1 = dedup_sql.replace(
@@ -4589,7 +4670,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         ["t2", "t1", "h1"],
     )
 
-    # 6l. Dropping LLM_ERROR from _is_transcript_llm leaks hook fallback paired
+    # 6n. Dropping LLM_ERROR from _is_transcript_llm leaks hook fallback paired
     # against an LLM_ERROR transcript row with shared call_index.
     mutant_drop_llm_error = dedup_sql.replace(
         "COALESCE(event_type IN ('LLM_RESPONSE', 'LLM_ERROR'), FALSE)",
@@ -4632,7 +4713,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         2,
     )
 
-    # 6i. Dropping invocation_id match or NULLIF(h.invocation_id, '') guard
+    # 6o. Dropping invocation_id match or NULLIF(h.invocation_id, '') guard
     # collapses cross-invocation or empty-invocation_id rows.
     mutant_no_inv_eq = dedup_sql.replace("    AND h.invocation_id = t.invocation_id\n", "", 1)
     self.assertNotEqual(mutant_no_inv_eq, dedup_sql)
@@ -4647,7 +4728,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         ["evt-ei-t1"],
     )
 
-    # 6j. Defaulting missing (NULL) latency to 0 in v_antigravity_tool_health.sql
+    # 6p. Defaulting missing (NULL) latency to 0 in v_antigravity_tool_health.sql
     # corrupts timed_calls and weighted/avg latency.
     tool_health_sql_src = (_VIEWS_DIR / "v_antigravity_tool_health.sql").read_text(encoding="utf-8")
     mutant_zero_latency = tool_health_sql_src.replace(
