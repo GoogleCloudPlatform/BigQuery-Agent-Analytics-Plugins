@@ -170,7 +170,7 @@ normalized_usage_cte AS (
     END AS _norm_total_token_count
   FROM raw_usage_cte
 ),
-event_id_deduped_cte AS (
+event_id_carried_cte AS (
   SELECT
     timestamp,
     event_id,
@@ -197,8 +197,221 @@ event_id_deduped_cte AS (
     raw_total_token_count,
     _norm_prompt_token_count,
     _norm_uncached_input_token_count,
-    _norm_total_token_count
+    _norm_total_token_count,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      FIRST_VALUE(
+        NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)')
+      ) OVER (
+        PARTITION BY event_id
+        ORDER BY
+          IF(
+            NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') IS NOT NULL,
+            0,
+            1
+          ) ASC,
+          timestamp ASC,
+          IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,
+          _norm_total_token_count DESC NULLS LAST,
+          COALESCE(TO_JSON_STRING(attributes), '') DESC
+      ),
+      NULL
+    ) AS _carried_model,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      MAX(
+        CASE
+          WHEN LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false'
+            AND SAFE_CAST(
+              COALESCE(
+                NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+                NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+              ) AS INT64
+            ) >= 0
+          THEN 1
+          ELSE 0
+        END
+      ) OVER (PARTITION BY event_id) = 1,
+      FALSE
+    ) AS _carried_call_index_confirmed,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      FIRST_VALUE(
+        IF(
+          SAFE_CAST(
+            COALESCE(
+              NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+              NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+            ) AS INT64
+          ) >= 0,
+          COALESCE(
+            NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+            NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+          ),
+          NULL
+        )
+      ) OVER (
+        PARTITION BY event_id
+        ORDER BY
+          CASE
+            WHEN LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false'
+              AND SAFE_CAST(
+                COALESCE(
+                  NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+                  NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+                ) AS INT64
+              ) >= 0
+            THEN 0
+            WHEN SAFE_CAST(
+              COALESCE(
+                NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+                NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+              ) AS INT64
+            ) >= 0
+            THEN 1
+            ELSE 2
+          END ASC,
+          timestamp ASC,
+          IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,
+          _norm_total_token_count DESC NULLS LAST,
+          COALESCE(TO_JSON_STRING(attributes), '') DESC
+      ),
+      NULL
+    ) AS _carried_call_index,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      FIRST_VALUE(
+        IF(
+          SAFE_CAST(
+            COALESCE(
+              NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
+              NULLIF(JSON_VALUE(attributes, '$._step_index'), '')
+            ) AS INT64
+          ) >= 0,
+          COALESCE(
+            NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
+            NULLIF(JSON_VALUE(attributes, '$._step_index'), '')
+          ),
+          NULL
+        )
+      ) OVER (
+        PARTITION BY event_id
+        ORDER BY
+          IF(
+            SAFE_CAST(
+              COALESCE(
+                NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
+                NULLIF(JSON_VALUE(attributes, '$._step_index'), '')
+              ) AS INT64
+            ) >= 0,
+            0,
+            1
+          ) ASC,
+          timestamp ASC,
+          IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,
+          _norm_total_token_count DESC NULLS LAST,
+          COALESCE(TO_JSON_STRING(attributes), '') DESC
+      ),
+      NULL
+    ) AS _carried_step_index,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      FIRST_VALUE(
+        NULLIF(JSON_VALUE(attributes, '$.execution_id'), '')
+      ) OVER (
+        PARTITION BY event_id
+        ORDER BY
+          IF(NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') IS NOT NULL, 0, 1) ASC,
+          timestamp ASC,
+          IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,
+          _norm_total_token_count DESC NULLS LAST,
+          COALESCE(TO_JSON_STRING(attributes), '') DESC
+      ),
+      NULL
+    ) AS _carried_execution_id,
+    IF(
+      NULLIF(event_id, '') IS NOT NULL,
+      FIRST_VALUE(
+        IF(
+          LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false'
+          AND SAFE_CAST(
+            COALESCE(
+              NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+              NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+            ) AS INT64
+          ) >= 0,
+          NULLIF(invocation_id, ''),
+          NULL
+        )
+      ) OVER (
+        PARTITION BY event_id
+        ORDER BY
+          IF(
+            LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false'
+            AND SAFE_CAST(
+              COALESCE(
+                NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+                NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+              ) AS INT64
+            ) >= 0
+            AND NULLIF(invocation_id, '') IS NOT NULL,
+            0,
+            1
+          ) ASC,
+          timestamp ASC,
+          IF(_norm_total_token_count IS NOT NULL, 0, 1) ASC,
+          _norm_total_token_count DESC NULLS LAST,
+          COALESCE(TO_JSON_STRING(attributes), '') DESC
+      ),
+      NULL
+    ) AS _carried_confirmed_invocation_id
   FROM normalized_usage_cte
+),
+event_id_deduped_cte AS (
+  SELECT
+    timestamp,
+    event_id,
+    event_type,
+    agent,
+    session_id,
+    IF(
+      LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false'
+      AND SAFE_CAST(
+        COALESCE(
+          NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+          NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+        ) AS INT64
+      ) >= 0
+      AND NULLIF(invocation_id, '') IS NOT NULL,
+      invocation_id,
+      COALESCE(_carried_confirmed_invocation_id, invocation_id)
+    ) AS invocation_id,
+    user_id,
+    trace_id,
+    span_id,
+    parent_span_id,
+    content,
+    content_parts,
+    attributes,
+    latency_ms,
+    status,
+    error_message,
+    is_truncated,
+    raw_prompt_token_count,
+    raw_uncached_input_token_count,
+    raw_cached_content_token_count,
+    raw_cache_creation_input_token_count,
+    raw_candidates_token_count,
+    raw_total_token_count,
+    _norm_prompt_token_count,
+    _norm_uncached_input_token_count,
+    _norm_total_token_count,
+    _carried_model,
+    _carried_call_index_confirmed,
+    _carried_call_index,
+    _carried_step_index,
+    _carried_execution_id
+  FROM event_id_carried_cte
   QUALIFY NULLIF(event_id, '') IS NULL
     OR ROW_NUMBER() OVER (
          PARTITION BY event_id
@@ -259,7 +472,12 @@ tool_deduped_cte AS (
     raw_total_token_count,
     _norm_prompt_token_count,
     _norm_uncached_input_token_count,
-    _norm_total_token_count
+    _norm_total_token_count,
+    _carried_model,
+    _carried_call_index_confirmed,
+    _carried_call_index,
+    _carried_step_index,
+    _carried_execution_id
   FROM event_id_deduped_cte
   QUALIFY event_type IS NULL
     OR event_type != 'TOOL_COMPLETED'
@@ -307,6 +525,8 @@ indexed_events_cte AS (
     _norm_prompt_token_count,
     _norm_uncached_input_token_count,
     _norm_total_token_count,
+    _carried_model,
+    _carried_step_index,
     ROW_NUMBER() OVER (
       PARTITION BY session_id, invocation_id
       ORDER BY
@@ -342,20 +562,54 @@ indexed_events_cte AS (
       JSON_VALUE(attributes, '$.transcript_pending') = 'true',
       FALSE
     ) AS _is_transcript_pending,
-    NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)') AS _model,
-    NULLIF(JSON_VALUE(attributes, '$.execution_id'), '') AS _execution_id,
     COALESCE(
-      NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
-      NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
-    ) AS _call_index,
+      NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
+      _carried_model
+    ) AS _model,
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.execution_id'), ''),
+      _carried_execution_id
+    ) AS _execution_id,
+    CASE
+      WHEN COALESCE(
+        LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false',
+        FALSE
+      )
+        AND SAFE_CAST(
+          COALESCE(
+            NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+            NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+          ) AS INT64
+        ) >= 0
+      THEN COALESCE(
+        NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+        NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+      )
+      WHEN COALESCE(_carried_call_index_confirmed, FALSE)
+      THEN _carried_call_index
+      ELSE COALESCE(
+        NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+        NULLIF(JSON_VALUE(attributes, '$._call_index'), ''),
+        _carried_call_index
+      )
+    END AS _call_index,
     COALESCE(
       NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
-      NULLIF(JSON_VALUE(attributes, '$._step_index'), '')
+      NULLIF(JSON_VALUE(attributes, '$._step_index'), ''),
+      _carried_step_index
     ) AS _step_index,
-    COALESCE(
-      LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false',
-      FALSE
-    ) AS _call_index_confirmed
+    (
+      COALESCE(
+        LOWER(JSON_VALUE(attributes, '$.call_index_inferred')) = 'false',
+        FALSE
+      )
+      AND SAFE_CAST(
+        COALESCE(
+          NULLIF(JSON_VALUE(attributes, '$.call_index'), ''),
+          NULLIF(JSON_VALUE(attributes, '$._call_index'), '')
+        ) AS INT64
+      ) >= 0
+    ) OR COALESCE(_carried_call_index_confirmed, FALSE) AS _call_index_confirmed
   FROM tool_deduped_cte
 ),
 indexed_events_counts_cte AS (
@@ -793,6 +1047,8 @@ canonical_events_cte AS (
     e._norm_prompt_token_count,
     e._norm_uncached_input_token_count,
     e._norm_total_token_count,
+    e._carried_model,
+    e._carried_step_index,
     e._is_hook_fallback,
     tm.matched_hook_model AS _matched_hook_model
   FROM indexed_events_cte AS e
@@ -832,6 +1088,7 @@ SELECT
   ) AS agy_project,
   COALESCE(
     NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
+    _carried_model,
     _matched_hook_model,
     JSON_VALUE(attributes, '$.model')
   ) AS model,
@@ -847,7 +1104,13 @@ SELECT
       JSON_VALUE(attributes, '$.exit_code')
     ) AS INT64
   ) AS exit_code,
-  SAFE_CAST(JSON_VALUE(attributes, '$.step_index') AS INT64) AS step_index,
+  SAFE_CAST(
+    COALESCE(
+      NULLIF(JSON_VALUE(attributes, '$.step_index'), ''),
+      NULLIF(JSON_VALUE(attributes, '$._step_index'), ''),
+      _carried_step_index
+    ) AS INT64
+  ) AS step_index,
   _norm_prompt_token_count AS prompt_token_count,
   _norm_uncached_input_token_count AS uncached_input_token_count,
   raw_cached_content_token_count AS cached_content_token_count,

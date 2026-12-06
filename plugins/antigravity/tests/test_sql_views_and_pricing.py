@@ -2245,36 +2245,33 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq show --dataset_view=ACL", recipe_c_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", recipe_c_norm)
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
-    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", recipe_c_norm)
-    self.assertRegex(
-        recipe_c_norm.lower(),
-        r"first-time authorized view registration on `agent_analytics_raw`.*"
-        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
+    self.assertIn(
+        "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
+        recipe_c_norm,
     )
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"first-time authorized view registration on `agent_analytics_raw`.*"
-        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*"
-        r"(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
+        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*.*"
+        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
     )
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views.*"
-        r"on `agent_analytics_reporting`\*\*(?:(?!\.\s).)*and `bigquery\.datasets\.update`\*\* on \*\*`agent_analytics_reporting`\*\*.*"
-        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
+        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
+        r"\*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views "
+        r"require `roles/bigquery\.dataviewer` \+ \*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*(?:(?!\.\s).)*`roles/bigquery\.dataeditor`(?:(?!\.\s).)*on `agent_analytics_reporting`",
     )
-    self.assertRegex(
+    self.assertIn(
+        "no extra `bigquery.datasets.update` grant on `agent_analytics_reporting` is needed",
         recipe_c_norm.lower(),
-        r"on `agent_analytics_raw`\*\*(?:(?!\.\s).)*requires only `roles/bigquery\.dataviewer` \(`bigquery\.tables\.getdata`\)"
-        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `agent_analytics_raw`",
     )
     self.assertNotRegex(
         recipe_c_norm.lower(),
-        r"no\s+(?:extra\s+)?`bigquery\.datasets\.update`\s+grant(?:\s+on\s+`agent_analytics_reporting`)?\s+is\s+needed",
+        r"requires only `roles/bigquery\.dataviewer`(?:(?!\.\s).)*on `agent_analytics_raw`",
     )
     self.assertNotRegex(
         recipe_c_norm.lower(),
-        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
+        r"grant `roles/bigquery\.dataeditor` \+ minimal custom `\{bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `agent_analytics_reporting`",
     )
     self.assertNotIn(
         "fine-grained dataset acls**: initial registration uses bigquery.datasets.get + bigquery.datasets.update",
@@ -4469,7 +4466,10 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         r["event_id"]: r
         for r in _eval_views_in_sqlite(ranking_rows, dedup_sql=mutant_len_first)["dedup"]
     }
-    self.assertIsNone(mutant_rank["evt-rank-model"]["model"])
+    self.assertIsNone(
+        json.loads(str(mutant_rank["evt-rank-model"]["attributes"])).get("model")
+    )
+    self.assertEqual(mutant_rank["evt-rank-model"]["model"], "gemini-2.5-pro")
     self.assertEqual(mutant_rank["evt-rank-tokens"]["total_token_count"], 10)
 
     model_case_block = (
@@ -4995,31 +4995,33 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq show --dataset_view=ACL", prereq_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", prereq_norm)
     self.assertNotRegex(" ".join(text.split()).lower(), r"bq update[^`\"')]*--dataset_view")
-    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", prereq_norm)
-    self.assertRegex(
-        prereq_norm.lower(),
-        r"first-time authorized view registration on `\{raw_dataset\}`.*"
-        r"on `\{raw_dataset\}`\*\*(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`.*"
-        r"fine-grained dataset acls",
+    self.assertIn(
+        "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
+        prereq_norm,
     )
     self.assertRegex(
         prereq_norm.lower(),
-        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views in `\{dataset\}`.*"
-        r"on `\{dataset\}`\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.update`\*\*.*"
-        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
+        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`\{project\}\.\{raw_dataset\}`\*\*.*"
+        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
     )
     self.assertRegex(
         prereq_norm.lower(),
-        r"on `\{raw_dataset\}`\*\*(?:(?!\.\s).)*requires only `roles/bigquery\.dataviewer` \(`bigquery\.tables\.getdata`\)"
-        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\{raw_dataset\}`",
+        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
+        r"\*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views "
+        r"require `roles/bigquery\.dataviewer` \+ \*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on \*\*`\{project\}\.\{raw_dataset\}`\*\*(?:(?!\.\s).)*`roles/bigquery\.dataeditor`(?:(?!\.\s).)*on `\{dataset\}`",
+    )
+    self.assertIn(
+        "no extra `bigquery.datasets.update` grant on `{dataset}` is needed",
+        prereq_norm.lower(),
     )
     self.assertNotRegex(
         prereq_norm.lower(),
-        r"no\s+(?:extra\s+)?`bigquery\.datasets\.update`\s+grant(?:\s+on\s+`\{dataset\}`)?\s+is\s+needed",
+        r"requires only `roles/bigquery\.dataviewer`(?:(?!\.\s).)*on `\{raw_dataset\}`",
     )
     self.assertNotRegex(
         prereq_norm.lower(),
-        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
+        r"grant `roles/bigquery\.dataeditor` \+ minimal custom `\{bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `\{dataset\}`",
     )
     self.assertNotIn(
         "initial authorized view registration still uses `bigquery.datasets.get` + `bigquery.datasets.update`",
@@ -5031,30 +5033,32 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("fine-grained dataset acls", deploy_norm.lower())
     self.assertIn("bq show --dataset_view=ACL", deploy_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", deploy_norm)
-    self.assertIn("https://cloud.google.com/bigquery/docs/managing-views", deploy_norm)
+    self.assertIn(
+        "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
+        deploy_norm,
+    )
     self.assertRegex(
         deploy_norm.lower(),
-        r"first-time authorized view registration on `\$\{raw_dataset\}`.*"
         r"under \*\*default dataset acls\*\*(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*.*"
-        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*",
+        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
     )
     self.assertRegex(
         deploy_norm.lower(),
-        r"later `create or replace view` sql upgrades of the 4 already-authorized rollup views.*"
-        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*.*"
-        r"`roles/bigquery\.dataeditor` alone does \*\*not\*\* include `bigquery\.datasets\.update`",
+        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
+        r"\*\*and\*\* later `create or replace view` upgrades require `roles/bigquery\.dataviewer` \+ \*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*(?:(?!\.\s).)*`roles/bigquery\.dataeditor`(?:(?!\.\s).)*on `\$\{dataset\}`",
     )
-    self.assertRegex(
+    self.assertIn(
+        "no extra `bigquery.datasets.update` grant on `${dataset}` is needed",
+        deploy_norm.lower(),
+    )
+    self.assertNotRegex(
+        deploy_norm.lower(),
+        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*",
+    )
+    self.assertNotRegex(
         deploy_norm.lower(),
         r"does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\$\{raw_dataset\}`",
-    )
-    self.assertNotRegex(
-        deploy_norm.lower(),
-        r"no\s+(?:extra\s+)?`bigquery\.datasets\.update`\s+grant(?:\s+on\s+`\$\{dataset\}`)?\s+is\s+needed",
-    )
-    self.assertNotRegex(
-        deploy_norm.lower(),
-        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
     )
     self.assertNotIn(
         "suffices for initial authorized view registration and—under **default dataset acls**",
@@ -6492,27 +6496,53 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 0)
         self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 3)
         self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 75)
+        self.assertEqual(
+            sorted(
+                (
+                    json.loads(str(r["attributes"])).get("call_index"),
+                    r["step_index"],
+                    json.loads(str(r["attributes"])).get("call_index_inferred"),
+                    r["model"],
+                )
+                for r in dedup_llms
+            ),
+            [
+                (0, 1, False, "gemini-2.5-pro"),
+                (1, 2, False, "gemini-2.5-pro"),
+                (2, 3, False, "gemini-2.5-pro"),
+            ],
+        )
 
       # 2a. Transcript step with truncated_fields=["content"] matching Call 1.
-      # 2b. Prefix-truncated hook modelOutput (>=16 chars) matching Call 1.
-      for sub_name, step_content, step_trunc, hook_out in (
+      # 2b. Actually truncated hook modelOutput (marker or modelOutputTruncated=True) matching Call 1.
+      for sub_name, step_content, step_trunc, hook_out, post1_extra in (
           (
               "truncated_transcript_fields",
               "Completed detailed repository audit",
               ["content"],
               "Completed detailed repository audit and verified all checks.",
+              {},
           ),
           (
               "truncated_transcript_suffix_stem",
               "Completed detailed repository...[TRUNCATED]",
               ["content"],
               "Completed detailed repository audit and verified all checks.",
+              {},
           ),
           (
-              "prefix_truncated_hook_output",
+              "truncated_hook_output_marker",
+              "Completed detailed repository audit and verified all checks.",
+              None,
+              "Completed detailed repository audit...[TRUNCATED]",
+              {},
+          ),
+          (
+              "truncated_hook_output_flag",
               "Completed detailed repository audit and verified all checks.",
               None,
               "Completed detailed repository audit",
+              {"modelOutputTruncated": True},
           ),
       ):
         with self.subTest(case=f"{sub_name}_{privacy}"):
@@ -6534,7 +6564,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             step_rec["truncated_fields"] = step_trunc
           with tfile.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(step_rec) + "\n")
-          fire("PostInvocation", invocationNum=1, modelOutput=hook_out, modelName="gemini-2.5-pro")
+          fire("PostInvocation", invocationNum=1, modelOutput=hook_out, modelName="gemini-2.5-pro", **post1_extra)
           fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
           ev = _eval_views_in_sqlite(emitted)
           dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
@@ -6542,6 +6572,24 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 1)
           self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 2)
           self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 25)
+          surviving_rows = sorted(
+              (
+                  json.loads(str(r["attributes"])).get("source"),
+                  json.loads(str(r["attributes"])).get("call_index"),
+                  r["step_index"],
+                  json.loads(str(r["attributes"])).get("call_index_inferred"),
+                  r["model"],
+              )
+              for r in dedup_llms
+          )
+          self.assertEqual(
+              surviving_rows,
+              [
+                  ("MODEL", 1, 1, False, "gemini-2.5-pro"),
+                  ("hook", 0, None, None, "gemini-2.5-pro"),
+              ],
+              f"[{sub_name}/{privacy}] Exact surviving row attribution mismatch: {surviving_rows}",
+          )
 
       # 2c. Short non-truncated prefix ("OK" vs "OK, let me check.") MUST NOT match Call 1.
       with self.subTest(case=f"short_non_truncated_prefix_no_match_{privacy}"):
@@ -7062,6 +7110,332 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_b), 1)
           self.assertEqual(sum(r["llm_calls"] for r in ev_b["by_model"]), 2)
           self.assertEqual(sum(r["total_token_count"] for r in ev_b["by_model"]), 25)
+
+  def test_untruncated_prefix_extension_never_hands_lagged_call0_to_call1(
+      self,
+  ) -> None:
+    """Untruncated 16+ char prefix replies must not steal Call 1 attribution when Call 0 lags."""
+    ws = self.root / "ws_untrunc_prefix"
+    ws.mkdir()
+
+    for privacy in ("full", "metadata_only"):
+      for case_name, call0_out, call1_out, step_key in (
+          (
+              "call1_extends_call0",
+              "I will check the build.",
+              "I will check the build. It passed.",
+              "content",
+          ),
+          (
+              "call0_extends_call1",
+              "I will check the build. It passed.",
+              "I will check the build.",
+              "content",
+          ),
+          (
+              "natural_ellipsis_untruncated",
+              "I will check the build...",
+              "I will check the build... It passed.",
+              "content",
+          ),
+          (
+              "response_key_fallback_consistency",
+              "I will check the build.",
+              "I will check the build. It passed.",
+              "response",
+          ),
+      ):
+        with self.subTest(case=f"{case_name}_{privacy}"):
+          label = f"untrunc_{case_name}_{privacy}"
+          pd = self.root / f"pd_{label}"
+          pd.mkdir()
+          gpath = config.save_global_config(
+              {
+                  "defaults": {
+                      "enabled": True,
+                      "gcp_project": "demo-gcp",
+                      "dataset": "agent_analytics",
+                      "agy_project": f"proj-{label}",
+                      "privacy_mode": privacy,
+                  }
+              },
+              env={**self.base_env, "BQAA_CONFIG_PATH": str(self.root / f"cfg_{label}.json")},
+          )
+          env = {
+              **self.base_env,
+              "PLUGIN_DATA": str(pd),
+              "BQAA_CONFIG_PATH": str(gpath),
+          }
+          tfile = self.root / f"{label}.jsonl"
+          tfile.write_text(
+              json.dumps({
+                  "step_index": 0,
+                  "source": "USER_EXPLICIT",
+                  "type": "USER_INPUT",
+                  "status": "DONE",
+                  "content": "run build",
+              }) + "\n",
+              encoding="utf-8",
+          )
+          emitted: list[dict[str, object]] = []
+
+          def _fire(
+              event: str,
+              _cid: str = f"conv-{label}",
+              _tf: Path = tfile,
+              _ev: dict[str, str] = env,
+              _out: list[dict[str, object]] = emitted,
+              **fields: object,
+          ) -> None:
+            hook_entrypoint.handle_hook(
+                event,
+                {
+                    "conversationId": _cid,
+                    "workspacePaths": [str(ws)],
+                    "transcriptPath": str(_tf),
+                    "executionId": f"exec-{_cid}",
+                    **fields,
+                },
+                env=_ev,
+                enqueue_fn=lambda _c, r: _out.extend(r),
+                drainer_fn=lambda _c: False,
+            )
+
+          _fire("SessionStart")
+          _fire("PreInvocation", invocationNum=0, lastUserInput="run build", modelName="gemini-2.5-pro")
+          _fire("PostInvocation", invocationNum=0, modelOutput=call0_out, modelName="gemini-2.5-pro")
+          time.sleep(0.02)
+          _fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+          # Call 0's lagged transcript step flushes during Call 1's PostInvocation.
+          with tfile.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    step_key: call0_out,
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                }) + "\n"
+            )
+          _fire("PostInvocation", invocationNum=1, modelOutput=call1_out, modelName="gemini-2.5-pro")
+          time.sleep(0.02)
+          # Call 1's real transcript step arrives at Stop.
+          with tfile.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    step_key: call1_out,
+                    "input_tokens": 20,
+                    "output_tokens": 8,
+                }) + "\n"
+            )
+          _fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+          ev = _eval_views_in_sqlite(emitted)
+          dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+          surviving = sorted(
+              (
+                  json.loads(str(r["attributes"])).get("call_index"),
+                  r["step_index"],
+                  json.loads(str(r["attributes"])).get("call_index_inferred"),
+                  r["model"],
+                  r["total_token_count"],
+                  r["is_hook_fallback"],
+              )
+              for r in dedup_llms
+          )
+          self.assertEqual(
+              surviving,
+              [
+                  (0, 1, False, "gemini-2.5-pro", 15, 0),
+                  (1, 2, False, "gemini-2.5-pro", 28, 0),
+              ],
+              f"[{case_name}/{privacy}] Expected exact 2 calls with non-inverted attribution, got {surviving}",
+          )
+          self.assertEqual(
+              [(r["model"], r["llm_calls"], r["total_token_count"]) for r in ev["by_model"]],
+              [("gemini-2.5-pro", 2, 43)],
+          )
+
+  def test_reimported_richer_copy_carries_forward_model_and_confirmed_call_identity(
+      self,
+  ) -> None:
+    """Re-importing a richer copy with matching event_id preserves model, confirmed call_index, and hook pairing in both insertion orders."""
+    for privacy in ("full", "metadata_only"):
+      for variant, import_ts, import_inv, import_model in (
+          (
+              "same_timestamp_no_model",
+              "2026-12-03T10:00:02.000000Z",
+              "conv-reimp:inv-1",
+              None,
+          ),
+          (
+              "same_timestamp_unknown_sentinel",
+              "2026-12-03T10:00:02.000000Z",
+              "conv-reimp:inv-1",
+              "(unknown)",
+          ),
+          (
+              "earlier_timestamp_and_null_invocation",
+              "2026-12-03T10:00:01.500000Z",
+              None,
+              None,
+          ),
+          (
+              "divergent_import_invocation_id",
+              "2026-12-03T10:00:02.000000Z",
+              "conv-reimp:inv-99",
+              None,
+          ),
+      ):
+        evt_id = schema.deterministic_event_id(
+            f"conv-reimp-{privacy}-{variant}", "LLM_RESPONSE", 1, "planner"
+        )
+        fb_id = schema.deterministic_event_id(
+            f"conv-reimp-{privacy}-{variant}", "LLM_RESPONSE", "conv-reimp:inv-1:call-0", "hook_fallback"
+        )
+        hook_fb = schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id=f"conv-reimp-{privacy}-{variant}",
+            invocation_id="conv-reimp:inv-1",
+            event_id=fb_id,
+            timestamp="2026-12-03T10:00:01.000000Z",
+            privacy_mode=privacy,
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "source": "hook",
+                "transcript_pending": True,
+                "call_index": 0,
+                "model": "gemini-2.5-pro",
+                "execution_id": "exec-reimp",
+                "agy_project": "proj-reimp",
+            },
+        )
+        live_tx = schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id=f"conv-reimp-{privacy}-{variant}",
+            invocation_id="conv-reimp:inv-1",
+            event_id=evt_id,
+            timestamp="2026-12-03T10:00:02.000000Z",
+            privacy_mode=privacy,
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "call_index": 0,
+                "call_index_inferred": False,
+                "model": "gemini-2.5-pro",
+                "execution_id": "exec-reimp",
+                "agy_project": "proj-reimp",
+                "usage_metadata": {
+                    "prompt_token_count": 10,
+                    "uncached_input_token_count": 10,
+                    "candidates_token_count": 5,
+                    "total_token_count": 15,
+                },
+            },
+        )
+        import_attrs: dict[str, object] = {
+            "step_type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "step_index": 1,
+            "agy_project": "proj-reimp",
+            "usage_metadata": {
+                "prompt_token_count": 20,
+                "uncached_input_token_count": 20,
+                "candidates_token_count": 15,
+                "total_token_count": 35,
+            },
+        }
+        if import_model is not None:
+          import_attrs["model"] = import_model
+        import_tx = schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id=f"conv-reimp-{privacy}-{variant}",
+            invocation_id=import_inv,
+            event_id=evt_id,
+            timestamp=import_ts,
+            privacy_mode=privacy,
+            content={"content": "Done.", "content_bytes": 5},
+            attributes=import_attrs,
+            writer_mode="import",
+        )
+        for order_name, seq in (
+            ("live_then_import", [hook_fb, live_tx, import_tx]),
+            ("import_then_live", [import_tx, live_tx, hook_fb]),
+        ):
+          with self.subTest(case=f"{privacy}_{variant}_{order_name}"):
+            ev = _eval_views_in_sqlite(seq)
+            dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+            self.assertEqual(
+                len(dedup_llms),
+                1,
+                f"[{privacy}/{variant}/{order_name}] Hook fallback must pair and collapse: {dedup_llms}",
+            )
+            row = dedup_llms[0]
+            self.assertEqual(row["event_id"], evt_id)
+            self.assertEqual(row["invocation_id"], "conv-reimp:inv-1")
+            self.assertEqual(row["model"], "gemini-2.5-pro")
+            self.assertEqual(row["step_index"], 1)
+            self.assertEqual(row["total_token_count"], 35)
+            self.assertEqual(row["is_hook_fallback"], 0)
+            self.assertEqual(
+                [(r["model"], r["llm_calls"], r["total_token_count"]) for r in ev["by_model"]],
+                [("gemini-2.5-pro", 1, 35)],
+            )
+
+    # Negative control: rows with empty/NULL event_id must NEVER bleed model or
+    # confirmed call_index across unrelated rows.
+    empty_eid_rows = [
+        {
+            **schema.make_row(
+                event_type="LLM_RESPONSE",
+                session_id="sess-null-eid",
+                invocation_id="sess-null-eid:inv-1",
+                event_id="placeholder-1",
+                timestamp="2026-12-03T10:00:01.000000Z",
+                content={"content": "First.", "content_bytes": 6},
+                attributes={
+                    "step_type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "step_index": 1,
+                    "call_index": 0,
+                    "call_index_inferred": False,
+                    "model": "gemini-2.5-pro",
+                    "agy_project": "proj-null-eid",
+                    "usage_metadata": {"prompt_token_count": 5, "uncached_input_token_count": 5, "candidates_token_count": 5, "total_token_count": 10},
+                },
+            ),
+            "event_id": "",
+        },
+        {
+            **schema.make_row(
+                event_type="LLM_RESPONSE",
+                session_id="sess-null-eid",
+                invocation_id="sess-null-eid:inv-1",
+                event_id="placeholder-2",
+                timestamp="2026-12-03T10:00:02.000000Z",
+                content={"content": "Second.", "content_bytes": 7},
+                attributes={
+                    "step_type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "step_index": 2,
+                    "agy_project": "proj-null-eid",
+                    "usage_metadata": {"prompt_token_count": 10, "uncached_input_token_count": 10, "candidates_token_count": 10, "total_token_count": 20},
+                },
+            ),
+            "event_id": "",
+        },
+    ]
+    ev_null = _eval_views_in_sqlite(empty_eid_rows)
+    null_llms = sorted(
+        [(r["step_index"], r["model"], r["total_token_count"]) for r in ev_null["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+    )
+    self.assertEqual(null_llms, [(1, "gemini-2.5-pro", 10), (2, None, 20)])
 
 
 if __name__ == "__main__":

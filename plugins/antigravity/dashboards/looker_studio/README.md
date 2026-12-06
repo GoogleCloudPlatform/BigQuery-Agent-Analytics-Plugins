@@ -37,79 +37,75 @@ configurable pricing view in [`sql/model_pricing.sql`](../../sql/model_pricing.s
      `antigravity_model_pricing` and `v_antigravity_daily_estimated_cost` in
      `{DATASET}` (reading the already-authorized
      `v_antigravity_daily_usage_by_model`).
-   - **Separate first-time Authorized View registration (`{RAW_DATASET}`) from
-     later `CREATE OR REPLACE VIEW` SQL upgrades (`{DATASET}`):** Per
-     [Managing BigQuery views](https://cloud.google.com/bigquery/docs/managing-views),
-     updating an already-authorized view's SQL requires
-     `bigquery.datasets.update` on the dataset that **contains** the view
-     (`{DATASET}`), not on the datasets it reads from (`{RAW_DATASET}`), and
-     preserves the view's existing authorization on `{RAW_DATASET}`:
-     * **First-time Authorized View registration on `{RAW_DATASET}`** (adding or
-       changing which views in `{DATASET}` appear in `{RAW_DATASET}`'s
-       Authorized Views ACL):
-       - **On `{RAW_DATASET}`**: Requires `{bigquery.datasets.get,
-         bigquery.datasets.update}` (or `roles/bigquery.dataOwner`) under
-         **default dataset ACLs**, or **`bigquery.datasets.setIamPolicy`** (or
-         `roles/bigquery.dataOwner`) under **fine-grained dataset ACLs** or
-         Dataplex-managed datasets (`roles/bigquery.dataViewer` already includes
-         `bigquery.datasets.getIamPolicy`). For CLI ACL-only reads/updates under
-         fine-grained dataset ACLs, use `bq show --dataset_view=ACL`
-         (`datasets.get` with `datasetView=ACL`) and `bq update
-         --update_mode=UPDATE_ACL` (`datasets.patch` with
-         `updateMode=UPDATE_ACL`); full-resource `datasets.update` (unlike
-         `datasets.patch` with `updateMode=UPDATE_ACL`), as well as
-         Dataplex-managed datasets when fine-grained ACLs are disabled, still
-         checks `bigquery.datasets.update` alongside
-         `bigquery.datasets.setIamPolicy`.
-       - **On `{DATASET}`**: Creating the 4 rollup views requires
-         `roles/bigquery.dataEditor` (`bigquery.tables.create`,
-         `bigquery.tables.update`, `bigquery.datasets.get`) plus
-         `roles/bigquery.dataViewer` (`bigquery.tables.getData`) on
-         `{RAW_DATASET}` so BigQuery can validate the view query.
-     * **Later `CREATE OR REPLACE VIEW` SQL upgrades of the 4 already-authorized
-       rollup views in `{DATASET}`** (when `v_antigravity_events_dedup` and the
-       Authorized View list on `{RAW_DATASET}` are unchanged):
-       - **On `{DATASET}`** (the reporting dataset **containing** the views):
-         Requires **`bigquery.datasets.update`** alongside
-         `bigquery.tables.update` and `bigquery.tables.get`. Because
-         `roles/bigquery.dataEditor` does **not** include
-         `bigquery.datasets.update`, grant `roles/bigquery.dataEditor` + minimal
-         custom `{bigquery.datasets.update}` (or `roles/bigquery.dataOwner`) on
-         `{DATASET}`. Replacing the view SQL keeps its existing authorization on
-         `{RAW_DATASET}`.
-       - **On `{RAW_DATASET}`** (the restricted raw dataset the views read
-         from): Requires only `roles/bigquery.dataViewer`
-         (`bigquery.tables.getData`) to validate the view query—it does **not**
-         require `bigquery.datasets.update` or `bigquery.datasets.setIamPolicy`
-         on `{RAW_DATASET}`.
+   - **Individually authorized rollup view permissions (`{RAW_DATASET}` vs.
+     `{DATASET}`):** Because the 4 rollup views are registered individually as
+     Authorized Views on `{PROJECT}.{RAW_DATASET}`, updating their query via
+     `CREATE OR REPLACE VIEW` requires **`bigquery.datasets.update`** on the
+     source dataset **`{RAW_DATASET}`** under default dataset ACLs—or
+     **`bigquery.datasets.setIamPolicy`** on `{RAW_DATASET}` under fine-grained
+     dataset ACLs or Dataplex-managed datasets—**even though the existing
+     Authorized View entry on `{RAW_DATASET}` survives `CREATE OR REPLACE VIEW`**
+     (see [BigQuery Authorized Views required permissions](https://cloud.google.com/bigquery/docs/authorized-views#required_permissions)):
+     * **On `{DATASET}`** (the reporting dataset containing the views):
+       `roles/bigquery.dataEditor` (`bigquery.tables.create`,
+       `bigquery.tables.update`, `bigquery.datasets.get`) already covers
+       creating and replacing the views there—no extra
+       `bigquery.datasets.update` grant on `{DATASET}` is needed for routine
+       view SQL upgrades.
+     * **On `{RAW_DATASET}`** (the restricted source dataset the views read
+       from): Even a deployer who holds `roles/bigquery.dataViewer`
+       (`bigquery.tables.getData`) on `{RAW_DATASET}` (enough to `CREATE` the 4
+       rollup views *before* authorization) still cannot run
+       `CREATE OR REPLACE VIEW` on any of the 4 individually authorized rollup
+       views *after* authorization without `bigquery.datasets.update` (default
+       dataset ACLs) or `bigquery.datasets.setIamPolicy` (fine-grained dataset
+       ACLs / Dataplex-managed datasets) plus `bigquery.datasets.get` on
+       `{PROJECT}.{RAW_DATASET}`.
    - **Who runs view upgrades:**
      * **Full §2 deploy / upgrading both `v_antigravity_events_dedup` (in
-       `{RAW_DATASET}`) and the 4 already-authorized rollup views (in
-       `{DATASET}`):** Requires `roles/bigquery.dataEditor` on `{RAW_DATASET}`
-       (covers `datasets.get`, `tables.getData`, `tables.create`, and
-       `tables.update` to replace `v_antigravity_events_dedup`; add ACL update
-       permission—`bigquery.datasets.update` under default dataset ACLs or
-       `bigquery.datasets.setIamPolicy` under fine-grained dataset ACLs /
-       Dataplex-managed datasets, all covered by `roles/bigquery.dataOwner`—only
-       for first-time Authorized View registration or when changing
-       `{RAW_DATASET}`'s Authorized View list) **plus**
-       `roles/bigquery.dataEditor` + minimal custom `{bigquery.datasets.update}`
-       (or `roles/bigquery.dataOwner`) on `{DATASET}` to run
-       `CREATE OR REPLACE VIEW` on the 4 already-authorized rollup views (prefer
-       these scoped roles over broad `roles/bigquery.admin`).
-     * **Replacing only the 4 already-authorized rollup views** (when
-       `v_antigravity_events_dedup` and `{RAW_DATASET}`'s Authorized View list
-       are unchanged): `roles/bigquery.dataViewer` (`bigquery.tables.getData`)
-       on `{RAW_DATASET}` **plus** `roles/bigquery.dataEditor` + minimal custom
-       `{bigquery.datasets.update}` (or `roles/bigquery.dataOwner`) on
-       `{DATASET}` suffices—no `{RAW_DATASET}` ACL-modification permission
-       (`bigquery.datasets.update` or `bigquery.datasets.setIamPolicy`) is
-       needed.
-     * Do not instruct a delegated `{DATASET}` deployer lacking
-       `roles/bigquery.dataViewer` on `{RAW_DATASET}` (or holding only
-       `roles/bigquery.dataEditor` without `bigquery.datasets.update` on
-       `{DATASET}`) to run `CREATE OR REPLACE VIEW` on the 4 authorized rollup
-       views on their own.
+       `{RAW_DATASET}`) and the 4 authorized rollup views (in `{DATASET}`):**
+       Must be run by the `{RAW_DATASET}` owner—or owner-scoped Terraform/CI
+       automation holding `roles/bigquery.dataOwner` on `{RAW_DATASET}` (or
+       under **default dataset ACLs**, `roles/bigquery.dataEditor` + minimal
+       custom `{bigquery.datasets.update}`, since `roles/bigquery.dataEditor`
+       already includes `datasets.get`, `tables.getData`, `tables.create`, and
+       `tables.update`; under **fine-grained dataset ACLs** or Dataplex
+       management, also add `bigquery.datasets.setIamPolicy`, which
+       `roles/bigquery.dataOwner` covers) **plus** `roles/bigquery.dataEditor`
+       on `{DATASET}` (prefer these scoped roles over broad
+       `roles/bigquery.admin`).
+     * **Authorized View registration or replacing only the 4 individually
+       authorized rollup views** (when `v_antigravity_events_dedup` is
+       unchanged):
+       - **Default dataset ACLs:** `roles/bigquery.dataViewer` + minimal custom
+         `{bigquery.datasets.get, bigquery.datasets.update}` (or
+         `roles/bigquery.dataOwner`) on **`{PROJECT}.{RAW_DATASET}`** **plus**
+         `roles/bigquery.dataEditor` on `{DATASET}` suffices for **both**
+         initial Authorized View registration and later `CREATE OR REPLACE VIEW`
+         upgrades of the 4 authorized rollup views (`roles/bigquery.dataViewer`
+         alone on `{RAW_DATASET}` is not enough once authorized, and no extra
+         `bigquery.datasets.update` grant on `{DATASET}` is needed).
+       - **Fine-grained dataset ACLs (or Dataplex-managed datasets):** **Both**
+         initial Authorized View registration **and** later
+         `CREATE OR REPLACE VIEW` upgrades of the 4 authorized rollup views
+         require `roles/bigquery.dataViewer` + **`bigquery.datasets.setIamPolicy`**
+         (or `roles/bigquery.dataOwner`) on **`{PROJECT}.{RAW_DATASET}`**
+         (`roles/bigquery.dataViewer` already includes `bigquery.datasets.get`,
+         `bigquery.tables.getData`, and `bigquery.datasets.getIamPolicy`) **plus**
+         `roles/bigquery.dataEditor` (`bigquery.tables.create`,
+         `bigquery.tables.update`, `bigquery.datasets.get`) on `{DATASET}` (add
+         `roles/bigquery.dataEditor` on `{RAW_DATASET}` as well if also
+         deploying or updating `v_antigravity_events_dedup`). For CLI ACL-only reads/updates under fine-grained
+         dataset ACLs, use `bq show --dataset_view=ACL` (`datasets.get` with
+         `datasetView=ACL`) and `bq update --update_mode=UPDATE_ACL`
+         (`datasets.patch` with `updateMode=UPDATE_ACL`); full-resource
+         `datasets.update` (unlike `datasets.patch` with
+         `updateMode=UPDATE_ACL`), as well as Dataplex-managed datasets when
+         fine-grained ACLs are disabled, still checks `bigquery.datasets.update`
+         alongside `bigquery.datasets.setIamPolicy`.
+     * Do not instruct a delegated `{DATASET}` deployer lacking the
+       `{RAW_DATASET}` permissions above to run `CREATE OR REPLACE VIEW` on the
+       4 authorized rollup views on their own.
 3. **Looker Studio viewer access**: Dashboard builders and viewers need
    `roles/bigquery.jobUser` on the querying project and
    `roles/bigquery.dataViewer` on the reporting dataset `{DATASET}` (see §2
@@ -204,52 +200,52 @@ at creation time—even *before* Authorized View registration. A delegated
 authorizes the 4 rollup views on `${RAW_DATASET}` (required before granting
 viewers `roles/bigquery.dataViewer` on `${DATASET}`), that delegated deployer
 *can* create and update `antigravity_model_pricing` and
-`v_antigravity_daily_estimated_cost` in `${DATASET}`. Separate **first-time
-Authorized View registration** on `${RAW_DATASET}` from **later
-`CREATE OR REPLACE VIEW` SQL upgrades** in `${DATASET}` (per
-[Managing BigQuery views](https://cloud.google.com/bigquery/docs/managing-views),
-updating an authorized view's SQL requires `bigquery.datasets.update` on the
-dataset containing the view, not on the dataset it reads from, and preserves its
-existing authorization):
-- **First-time Authorized View registration on `${RAW_DATASET}`** (adding or
-  updating Authorized View entries on `${RAW_DATASET}`):
-  - Under **default dataset ACLs**, requires `{bigquery.datasets.get,
-    bigquery.datasets.update}` (or `roles/bigquery.dataOwner`) on
-    **`${RAW_DATASET}`**.
-  - Under **fine-grained dataset ACLs** (or Dataplex-managed datasets),
-    requires **`bigquery.datasets.setIamPolicy`** (or
-    `roles/bigquery.dataOwner`) on **`${RAW_DATASET}`**
-    (`roles/bigquery.dataViewer` already includes
-    `bigquery.datasets.getIamPolicy`). Use `bq show --dataset_view=ACL`
-    (`datasets.get` with `datasetView=ACL`) and `bq update
-    --update_mode=UPDATE_ACL` (`datasets.patch` with `updateMode=UPDATE_ACL`)
-    for CLI ACL-only operations under fine-grained dataset ACLs; full-resource
-    `datasets.update` (unlike `datasets.patch` with `updateMode=UPDATE_ACL`),
-    as well as Dataplex-managed datasets when fine-grained ACLs are disabled,
-    still checks `bigquery.datasets.update` alongside
-    `bigquery.datasets.setIamPolicy`.
-- **Later `CREATE OR REPLACE VIEW` SQL upgrades of the 4 already-authorized
-  rollup views** (when `v_antigravity_events_dedup` and `${RAW_DATASET}`'s
-  Authorized View list are unchanged):
-  - Requires `bigquery.tables.update`, `bigquery.tables.get`, **and
-    `bigquery.datasets.update`** on **`${DATASET}`** (the reporting dataset
-    containing the views; `roles/bigquery.dataEditor` alone does **not** include
-    `bigquery.datasets.update`, so grant `roles/bigquery.dataEditor` + minimal
-    custom `{bigquery.datasets.update}` or `roles/bigquery.dataOwner` on
-    `${DATASET}`), plus only `roles/bigquery.dataViewer`
-    (`bigquery.tables.getData`) on `${RAW_DATASET}`. Replacing an
-    already-authorized view's SQL preserves its authorization and does **not**
-    require `bigquery.datasets.update` or `bigquery.datasets.setIamPolicy` on
-    `${RAW_DATASET}`.
+`v_antigravity_daily_estimated_cost` in `${DATASET}`. Because the 4 rollup views
+are registered individually as Authorized Views on `${RAW_DATASET}`, running
+`CREATE OR REPLACE VIEW` on any of them after authorization requires
+`bigquery.tables.getData` **and** `bigquery.datasets.update` under default
+dataset ACLs—or **`bigquery.datasets.setIamPolicy`** under **fine-grained
+dataset ACLs** or Dataplex-managed datasets—on the source dataset
+**`${RAW_DATASET}`**, even though the existing Authorized View entry survives
+the replace (see
+[BigQuery Authorized Views required permissions](https://cloud.google.com/bigquery/docs/authorized-views#required_permissions)).
+On `${DATASET}`, `roles/bigquery.dataEditor` already covers creating and
+replacing views—no extra `bigquery.datasets.update` grant on `${DATASET}` is
+needed for routine view SQL upgrades:
 - **Full deploy / upgrading both `v_antigravity_events_dedup` and the 4
-  authorized rollup views**: Requires `roles/bigquery.dataEditor` on
-  `${RAW_DATASET}` (plus ACL update permission—`bigquery.datasets.update` under
-  default dataset ACLs or `bigquery.datasets.setIamPolicy` under fine-grained
-  dataset ACLs / Dataplex-managed datasets, all covered by
-  `roles/bigquery.dataOwner`—only for first-time registration or changing
-  Authorized Views on `${RAW_DATASET}`) **and** `roles/bigquery.dataEditor` +
-  minimal custom `{bigquery.datasets.update}` (or `roles/bigquery.dataOwner`) on
-  `${DATASET}` (preferred over broad `roles/bigquery.admin`); see [`examples/README.md`](../../examples/README.md) Recipe C.
+  authorized rollup views**: Must be run by the `${RAW_DATASET}` owner (or
+  automation holding `roles/bigquery.dataOwner` on `${RAW_DATASET}`, or under
+  **default dataset ACLs** `roles/bigquery.dataEditor` + minimal custom
+  `{bigquery.datasets.update}`, adding `bigquery.datasets.setIamPolicy` if
+  fine-grained dataset ACLs or Dataplex-managed datasets are enabled) **plus**
+  `roles/bigquery.dataEditor` on `${DATASET}` (preferred over broad
+  `roles/bigquery.admin`).
+- **Authorized View registration or replacing only the 4 individually authorized
+  rollup views** (when `v_antigravity_events_dedup` is unchanged):
+  - Under **default dataset ACLs**, `roles/bigquery.dataViewer` + minimal custom
+    `{bigquery.datasets.get, bigquery.datasets.update}` (or
+    `roles/bigquery.dataOwner`) on **`${RAW_DATASET}`** +
+    `roles/bigquery.dataEditor` on `${DATASET}` suffices for **both** initial
+    Authorized View registration and later `CREATE OR REPLACE VIEW` upgrades
+    (`roles/bigquery.dataViewer` alone on `${RAW_DATASET}` is not enough once
+    authorized).
+  - Under **fine-grained dataset ACLs** (or Dataplex-managed datasets),
+    **both** initial Authorized View registration **and** later
+    `CREATE OR REPLACE VIEW` upgrades require `roles/bigquery.dataViewer` +
+    **`bigquery.datasets.setIamPolicy`** (or `roles/bigquery.dataOwner`) on
+    **`${RAW_DATASET}`** (`roles/bigquery.dataViewer` already includes
+    `bigquery.datasets.get`, `bigquery.tables.getData`, and
+    `bigquery.datasets.getIamPolicy`) + `roles/bigquery.dataEditor`
+    (`bigquery.tables.create`, `bigquery.tables.update`,
+    `bigquery.datasets.get`) on `${DATASET}` (add `roles/bigquery.dataEditor`
+    on `${RAW_DATASET}` as well if also deploying or updating
+    `v_antigravity_events_dedup`). Use `bq show --dataset_view=ACL` (`datasets.get` with
+    `datasetView=ACL`) and `bq update --update_mode=UPDATE_ACL`
+    (`datasets.patch` with `updateMode=UPDATE_ACL`) for CLI ACL-only operations
+    under fine-grained dataset ACLs; full-resource `datasets.update` (unlike
+    `datasets.patch` with `updateMode=UPDATE_ACL`), as well as Dataplex-managed
+    datasets when fine-grained ACLs are disabled, still checks
+    `bigquery.datasets.update` alongside `bigquery.datasets.setIamPolicy`; see [`examples/README.md`](../../examples/README.md) Recipe C.
 
 ### Verify Model Pricing Coverage Before Sharing
 

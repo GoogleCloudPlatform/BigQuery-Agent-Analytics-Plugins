@@ -668,6 +668,8 @@ def _planner_call_indices_for_steps(
     explicit_call_thinking: str = "",
     explicit_call_model: str = "",
     min_explicit_step: int | None = None,
+    explicit_call_output_truncated: bool = False,
+    explicit_call_thinking_truncated: bool = False,
 ) -> list[int | None]:
   seen_step_indices: set[int] = set()
   explicit_call_indices: list[int] = []
@@ -869,20 +871,53 @@ def _planner_call_indices_for_steps(
           return raw_trunc.strip().lower() in names
         return bool(raw_trunc)
 
-      def _prefix_truncated(a: str, b: str) -> bool:
-        return min(len(a), len(b)) >= 16 and (a.startswith(b) or b.startswith(a))
+      def _step_text_field(step_obj: Mapping[str, Any]) -> str:
+        for key in ("content", "response", "text"):
+          val = str(step_obj.get(key) or "")
+          if val:
+            return val
+        return ""
+
+      def _strip_trunc_marker(
+          text: str, *, field_truncated: bool
+      ) -> tuple[str, bool]:
+        if text.endswith("...[TRUNCATED]"):
+          return text[: -len("...[TRUNCATED]")].rstrip(), True
+        if field_truncated:
+          if text.endswith("..."):
+            return text[:-3].rstrip(), True
+          return text, True
+        return text, False
 
       def _text_matches(
-          step_text: str, exp_text: str, *, truncated: bool
+          step_text: str,
+          exp_text: str,
+          *,
+          step_truncated: bool,
+          exp_truncated: bool = False,
       ) -> bool:
-        if step_text == exp_text or _prefix_truncated(step_text, exp_text):
+        if step_text == exp_text:
           return True
-        if truncated and step_text and exp_text:
-          for suffix in ("...[TRUNCATED]", "..."):
-            if step_text.endswith(suffix):
-              stem = step_text[: -len(suffix)].rstrip()
-              if _prefix_truncated(stem, exp_text):
-                return True
+        if not step_text or not exp_text:
+          return False
+        step_stem, step_is_trunc = _strip_trunc_marker(
+            step_text, field_truncated=step_truncated
+        )
+        exp_stem, exp_is_trunc = _strip_trunc_marker(
+            exp_text, field_truncated=exp_truncated
+        )
+        if (
+            step_is_trunc
+            and len(step_stem) >= 16
+            and exp_stem.startswith(step_stem)
+        ):
+          return True
+        if (
+            exp_is_trunc
+            and len(exp_stem) >= 16
+            and step_stem.startswith(exp_stem)
+        ):
+          return True
         return False
 
       def _matches_explicit(pos: int) -> bool:
@@ -904,25 +939,34 @@ def _planner_call_indices_for_steps(
             raw_trunc, ("content", "response", "text")
         )
         thinking_trunc = _field_is_truncated(raw_trunc, ("thinking",))
-        s_content = str(step_obj.get("content") or "")
+        s_content = _step_text_field(step_obj)
         s_thinking = str(step_obj.get("thinking") or "")
         if exp_out:
           if not _text_matches(
-              s_content.strip(), exp_out, truncated=content_trunc
+              s_content.strip(),
+              exp_out,
+              step_truncated=content_trunc,
+              exp_truncated=explicit_call_output_truncated,
           ):
             return False
           if (
               exp_think
               and s_thinking.strip()
               and not _text_matches(
-                  s_thinking.strip(), exp_think, truncated=thinking_trunc
+                  s_thinking.strip(),
+                  exp_think,
+                  step_truncated=thinking_trunc,
+                  exp_truncated=explicit_call_thinking_truncated,
               )
           ):
             return False
           return True
         if exp_think:
           return not s_content.strip() and _text_matches(
-              s_thinking.strip(), exp_think, truncated=thinking_trunc
+              s_thinking.strip(),
+              exp_think,
+              step_truncated=thinking_trunc,
+              exp_truncated=explicit_call_thinking_truncated,
           )
         if explicit_call_output:
           return s_content == explicit_call_output
@@ -949,19 +993,28 @@ def _planner_call_indices_for_steps(
             raw_trunc, ("content", "response", "text")
         )
         thinking_trunc = _field_is_truncated(raw_trunc, ("thinking",))
-        s_content = str(step_obj.get("content") or "")
+        s_content = _step_text_field(step_obj)
         s_thinking = str(step_obj.get("thinking") or "")
         if exp_out:
           if not content_trunc:
             sc = s_content.strip()
-            if sc != exp_out and not _prefix_truncated(sc, exp_out):
+            if not _text_matches(
+                sc,
+                exp_out,
+                step_truncated=False,
+                exp_truncated=explicit_call_output_truncated,
+            ):
               return True
           if (
               not thinking_trunc
               and exp_think
               and s_thinking.strip()
-              and s_thinking.strip() != exp_think
-              and not _prefix_truncated(s_thinking.strip(), exp_think)
+              and not _text_matches(
+                  s_thinking.strip(),
+                  exp_think,
+                  step_truncated=False,
+                  exp_truncated=explicit_call_thinking_truncated,
+              )
           ):
             return True
           return False
@@ -970,7 +1023,12 @@ def _planner_call_indices_for_steps(
             return True
           if not thinking_trunc:
             st_s = s_thinking.strip()
-            if st_s != exp_think and not _prefix_truncated(st_s, exp_think):
+            if not _text_matches(
+                st_s,
+                exp_think,
+                step_truncated=False,
+                exp_truncated=explicit_call_thinking_truncated,
+            ):
               return True
           return False
         if explicit_call_output:
@@ -2574,6 +2632,32 @@ def handle_hook(
       prev_emitted_planner_step_calls = dict(emitted_planner_step_calls)
       model_output = str(payload.get("modelOutput") or "")
       model_thinking = str(payload.get("modelThinking") or "")
+      raw_hook_trunc = (
+          payload.get("truncatedFields")
+          if payload.get("truncatedFields") is not None
+          else payload.get("truncated_fields")
+      )
+      hook_trunc_set: set[str] = set()
+      if isinstance(raw_hook_trunc, (list, tuple, set, frozenset)):
+        hook_trunc_set = {
+            item.strip().lower()
+            for item in raw_hook_trunc
+            if isinstance(item, str)
+        }
+      elif isinstance(raw_hook_trunc, Mapping):
+        hook_trunc_set = {
+            k.strip().lower()
+            for k, v in raw_hook_trunc.items()
+            if isinstance(k, str) and bool(v)
+        }
+      elif isinstance(raw_hook_trunc, str) and raw_hook_trunc.strip():
+        hook_trunc_set = {raw_hook_trunc.strip().lower()}
+      model_output_truncated = bool(payload.get("modelOutputTruncated")) or bool(
+          hook_trunc_set & {"modeloutput", "model_output", "content", "response", "text"}
+      )
+      model_thinking_truncated = bool(payload.get("modelThinkingTruncated")) or bool(
+          hook_trunc_set & {"modelthinking", "model_thinking", "thinking"}
+      )
       emitted_rows: list[dict[str, Any]] = []
       if new_steps:
         prev_emitted_before_post = set(emitted_steps)
@@ -2591,6 +2675,8 @@ def handle_hook(
             explicit_call_thinking=model_thinking,
             explicit_call_model=model_name,
             min_explicit_step=baseline,
+            explicit_call_output_truncated=model_output_truncated,
+            explicit_call_thinking_truncated=model_thinking_truncated,
         )
         emitted_rows = transcript_mod.steps_to_rows(
             new_steps,
