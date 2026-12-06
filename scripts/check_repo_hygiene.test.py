@@ -891,11 +891,25 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 and entry.startswith("!")
                 and not entry.startswith("!(")
             ):
-                if entry.startswith("!!"):
+                neg_body = entry[1:]
+                norm_body = neg_body
+                if path_mode:
+                    while norm_body.startswith("./") or norm_body.startswith("/"):
+                        norm_body = (
+                            norm_body[2:]
+                            if norm_body.startswith("./")
+                            else norm_body[1:]
+                        )
+                    norm_body = norm_body.rstrip("/")
+                if (
+                    not neg_body
+                    or entry.startswith("!!")
+                    or (path_mode and norm_body in ("", "."))
+                ):
                     neg_match = None
                 else:
                     neg_match = cls._name_entry_matches(
-                        entry[1:], target, path_mode=path_mode
+                        neg_body, target, path_mode=path_mode
                     )
                 if neg_match is True:
                     saw_neg_match = True
@@ -1246,6 +1260,19 @@ class TestRenovateRuntimePins(unittest.TestCase):
                         f"{block_ctx} must not nest {nested_key!r} overrides"
                     )
 
+    def _assert_enabled_managers_safe(
+        self, container: dict, *, context: str
+    ) -> None:
+        """Fail closed if *container* sets ``enabledManagers`` omitting ``github-actions``."""
+        if "enabledManagers" not in container:
+            return
+        em = container["enabledManagers"]
+        if not isinstance(em, list) or "github-actions" not in em:
+            self.fail(
+                f"{context}.enabledManagers must include 'github-actions' "
+                f"when specified, got {em!r}"
+            )
+
     def _assert_force_block_safe(
         self, container: dict, *, context: str
     ) -> None:
@@ -1270,6 +1297,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
             self.fail(f"{force_ctx} must not define nested packageRules")
         if "allowedVersions" in force_block:
             self.fail(f"{force_ctx} must not set allowedVersions")
+        self._assert_enabled_managers_safe(force_block, context=force_ctx)
         if "enabled" in force_block:
             enabled = force_block["enabled"]
             if context != "packageRule" or enabled is True or not isinstance(enabled, bool):
@@ -1385,13 +1413,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
             False,
             "renovate.json must not disable Renovate at top level",
         )
-        if "enabledManagers" in data:
-            em = data["enabledManagers"]
-            if not isinstance(em, list) or "github-actions" not in em:
-                self.fail(
-                    "renovate.json enabledManagers must include 'github-actions' "
-                    f"when specified, got {em!r}"
-                )
+        self._assert_enabled_managers_safe(data, context="renovate.json")
         if self._has_non_empty_list_or_invalid(data, "ignorePresets"):
             self.fail(
                 "renovate.json must not set non-empty ignorePresets "
@@ -2225,7 +2247,23 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "minimumReleaseAge": "0 days",
             },
             {
-                "matchFileNames": [".github/workflows/"],
+                "matchFileNames": [".github/workflows/", "!."],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!."],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!/"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!./"],
                 "minimumReleaseAge": "0 days",
             },
             {
@@ -2235,6 +2273,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
             {
                 "matchManagers": ["github-actions"],
                 "force": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "force": {"enabledManagers": ["npm"]},
             },
             {
                 "matchManagers": ["github-actions"],
@@ -2268,6 +2310,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
             {"minimumReleaseAge": "0 days"},
             {"enabled": True},
             {"enabled": False},
+            {"enabledManagers": ["npm"]},
+            {"enabledManagers": []},
+            {"enabledManagers": None},
             {"extends": [":enableRenovate"]},
             {"github-actions": {"minimumReleaseAge": "0 days"}},
             {"github-actions": {"enabled": True}},
@@ -2423,6 +2468,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
             {"matchManagers": ["github-actions"], "excludePackagePatterns": [".*", "!ubuntu"], "enabled": True},
             {"matchManagers": ["github-actions"], "excludePackageNames": ["python", "node", "u**/buntu", "a**"], "enabled": True},
             {"matchManagers": ["github-actions"], "excludePackageNames": ["*", "!ubuntu", "ubuntu"], "enabled": True},
+            {"matchManagers": ["github-actions"], "matchPackageNames": ["ubuntu", "!"], "enabled": True},
+            {"matchFileNames": [".github/workflows/**", "!."], "enabled": True},
             {"matchDepTypes": ["uses-with"], "enabled": True},
             {"matchPackageNames": ["**/ubuntu"], "enabled": True},
             {"matchManagers": ["github-actions"], "matchPackageNames": ["[[:alpha:]]*"], "enabled": True},
@@ -3261,6 +3308,63 @@ class TestWorkflowRunners(unittest.TestCase):
                 idx += 1
         return stack
 
+    @staticmethod
+    def _slice_yaml_flow_value_tail(code_part: str, start_idx: int) -> str:
+        """Slice one flow-mapping value from *start_idx* up to depth-0 ``,`` or ``}``."""
+        rel_depth = 0
+        quote: str | None = None
+        at_node_start = True
+        idx = start_idx
+        length = len(code_part)
+        while idx < length:
+            ch = code_part[idx]
+            if quote == '"':
+                if ch == "\\" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                    at_node_start = False
+                idx += 1
+            elif quote == "'":
+                if ch == "'":
+                    if idx + 1 < length and code_part[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    quote = None
+                    at_node_start = False
+                idx += 1
+            else:
+                if ch in (" ", "\t"):
+                    idx += 1
+                    continue
+                if ch in ('"', "'") and at_node_start:
+                    quote = ch
+                elif ch in ("[", "{"):
+                    if at_node_start or rel_depth > 0:
+                        rel_depth += 1
+                        at_node_start = True
+                    else:
+                        at_node_start = False
+                elif ch in ("]", "}"):
+                    if rel_depth == 0:
+                        if ch == "}":
+                            return code_part[start_idx:idx]
+                        at_node_start = False
+                    else:
+                        rel_depth -= 1
+                        at_node_start = False
+                elif ch == ",":
+                    if rel_depth == 0:
+                        return code_part[start_idx:idx]
+                    at_node_start = True
+                elif ch == ":":
+                    at_node_start = True
+                else:
+                    at_node_start = False
+                idx += 1
+        return code_part[start_idx:]
+
     @classmethod
     def _extract_yaml_mapping_tails(
         cls,
@@ -3325,7 +3429,14 @@ class TestWorkflowRunners(unittest.TestCase):
                         if after < length and code_part[after] == ":":
                             key_lower = "".join(key_chars).lower()
                             if key_lower in key_names:
-                                found.append((key_lower, code_part[after + 1 :]))
+                                tail = (
+                                    cls._slice_yaml_flow_value_tail(
+                                        code_part, after + 1
+                                    )
+                                    if stack
+                                    else code_part[after + 1 :]
+                                )
+                                found.append((key_lower, tail))
                             idx = after + 1
                             at_node_start = True
                             can_read_key = False
@@ -3347,7 +3458,14 @@ class TestWorkflowRunners(unittest.TestCase):
                         ):
                             key_lower = code_part[idx:scan].strip().lower()
                             if key_lower in key_names:
-                                found.append((key_lower, code_part[scan + 1 :]))
+                                tail = (
+                                    cls._slice_yaml_flow_value_tail(
+                                        code_part, scan + 1
+                                    )
+                                    if stack
+                                    else code_part[scan + 1 :]
+                                )
+                                found.append((key_lower, tail))
                             idx = scan + 1
                             at_node_start = True
                             can_read_key = False
@@ -3357,7 +3475,7 @@ class TestWorkflowRunners(unittest.TestCase):
                         break
                     if code_part[idx - 1 : idx] == ":" and scan < length and code_part[scan] == ":":
                         continue
-            if ch == '"':
+            if ch == '"' and at_node_start:
                 idx += 1
                 while idx < length:
                     if code_part[idx] == "\\" and idx + 1 < length:
@@ -3370,7 +3488,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 at_node_start = False
                 can_read_key = False
                 continue
-            if ch == "'":
+            if ch == "'" and at_node_start:
                 idx += 1
                 while idx < length:
                     if code_part[idx] == "'":
@@ -3736,7 +3854,17 @@ class TestWorkflowRunners(unittest.TestCase):
                 "    steps:\n"
                 "      - uses: actions/cache@ccc\n"
                 "        with:\n"
-                "          key: ubuntu-${{ hashFiles('**/package-lock.json') }}\n",
+                "          key: ubuntu-${{ hashFiles('**/package-lock.json') }}\n"
+                "  flow_safe:\n"
+                '    {runs-on: ubuntu-24.04, env: {NOTE: "ubuntu-22.04"}}\n'
+                "    strategy:\n"
+                '      matrix: {os: [ubuntu-24.04], legacy_note: ["ubuntu-22.04"]}\n'
+                "    steps:\n"
+                "      - run: echo ok\n"
+                "  flow_matrix_safe:\n"
+                "    runs-on: ${{ matrix.os }}\n"
+                "    strategy:\n"
+                '      matrix: {os: [ubuntu-24.04], legacy_note: ["ubuntu-22.04"]}\n',
                 encoding="utf-8",
             )
             self._assert_no_deprecated_ubuntu_22_04(wf_dir)
@@ -3809,6 +3937,10 @@ class TestWorkflowRunners(unittest.TestCase):
             '    env: {"a": "line 1\n      # still inside quote", "runs-on": "ubuntu-22.04"}\n',
             '    env: {"a":"val #1", "runs-on":"ubuntu-22.04"}\n',
             "    env: {'a':'val #1', 'runs-on':'ubuntu-22.04'}\n",
+            "    steps:\n      - {name: Bob's build, runs-on: ubuntu-22.04}\n",
+            "    strategy:\n      matrix: {note: Bob's matrix, os: [ubuntu-22.04]}\n    runs-on: ${{ matrix.os }}\n",
+            '    runs-on: ubuntu-24.04\n    steps:\n      - env: {runs-on: ubuntu-22.04, note: "ok"}\n',
+            '    strategy:\n      matrix: {os: [ubuntu-22.04], note: "ok"}\n    runs-on: ${{ matrix.os }}\n',
             '    name: Fix a, \'90s build\n    runs-on: "\\x75buntu-22.04"\n',
             '    name: CI - \'90s mode\n    runs-on: "\\x75buntu-22.04"\n',
         ):
