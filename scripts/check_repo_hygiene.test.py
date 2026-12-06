@@ -526,9 +526,6 @@ class TestRenovateRuntimePins(unittest.TestCase):
         "wks": 7.0 * 24.0,
         "week": 7.0 * 24.0,
         "weeks": 7.0 * 24.0,
-        "M": 30.0 * 24.0,
-        "month": 30.0 * 24.0,
-        "months": 30.0 * 24.0,
         "y": 365.0 * 24.0,
         "yr": 365.0 * 24.0,
         "yrs": 365.0 * 24.0,
@@ -536,6 +533,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         "years": 365.0 * 24.0,
     }
     _DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([A-Za-z]+)")
+    _DURATION_MONTH_RE = re.compile(r"(\d+)\s*(?:M|months?)")
     _DURATION_SEP_RE = re.compile(r"\s+")
     _EXTGLOB_RE = re.compile(r"[!@+*?]\(")
 
@@ -543,8 +541,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
     def _parse_release_age_hours(cls, age: object) -> float | None:
         """Parse a Renovate minimumReleaseAge duration string into hours.
 
-        Supports standard (``'3 days'``), compact (``'72h'``, ``'3d'``, ``'1M'``),
-        and space-separated composite durations (``'3 days 1 hour'``, ``'2d 24h'``),
+        Supports whole-number months (``'1M'``, ``'1 month'``), standard and
+        compact durations (``'3 days'``, ``'72h'``, ``'72H'``, ``'3d'``), and
+        space-separated non-month composite durations (``'3 days 1 hour'``),
         matching Renovate's case-sensitive ``M`` (month) vs ``m`` (minute) units.
         """
         if not isinstance(age, str):
@@ -552,6 +551,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
         text = age.strip()
         if not text:
             return None
+        month_match = cls._DURATION_MONTH_RE.fullmatch(text)
+        if month_match:
+            return float(int(month_match.group(1)) * 30 * 24)
         total = 0.0
         pos = 0
         length = len(text)
@@ -560,7 +562,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
             if not match:
                 return None
             raw_unit = match.group(2)
-            unit_key = raw_unit if len(raw_unit) == 1 else raw_unit.lower()
+            unit_key = raw_unit if raw_unit in ("m", "M") else raw_unit.lower()
             unit_hours = cls._DURATION_UNIT_HOURS.get(unit_key)
             if unit_hours is None:
                 return None
@@ -993,7 +995,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 default_on_unknown=default_on_unknown,
                 has_external_positive=has_external_positive,
             )
-            if saw_neg_match and not default_on_unknown:
+            if saw_neg_match and (not default_on_unknown or not names_matched):
                 return False
         patterns_matched = (
             patterns_entries is not None
@@ -1007,7 +1009,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
     def _pattern_list_matches(
         cls, patterns: object, target: str, *, default_on_unknown: bool
     ) -> bool:
-        """Evaluate a Renovate regex pattern list against *target*."""
+        """Evaluate a Renovate legacy regex pattern list against *target*."""
         if not isinstance(patterns, list) or not patterns:
             return default_on_unknown
         matched = False
@@ -1016,18 +1018,11 @@ class TestRenovateRuntimePins(unittest.TestCase):
             if not isinstance(pat, str) or pat.startswith("!"):
                 saw_unknown = True
                 continue
-            is_regex, regex = cls._compile_regex_literal(pat)
-            if is_regex:
-                if regex is None:
-                    saw_unknown = True
-                elif regex.search(target) is not None:
+            try:
+                if re.search(pat, target) is not None:
                     matched = True
-            else:
-                try:
-                    if re.search(pat, target) is not None:
-                        matched = True
-                except re.error:
-                    saw_unknown = True
+            except re.error:
+                saw_unknown = True
         return default_on_unknown if saw_unknown else matched
 
     @classmethod
@@ -1071,11 +1066,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
         return False
 
     @classmethod
-    def _workflow_paths(cls) -> tuple[str, ...]:
-        """Return repo-relative workflow paths under ``.github/workflows``."""
+    def _workflow_paths(cls, workflows_dir: Path | None = None) -> tuple[str, ...]:
+        """Return repo-relative workflow paths under *workflows_dir*."""
+        target_dir = workflows_dir or cls._WORKFLOWS_DIR
         paths = tuple(
             f".github/workflows/{p.name}"
-            for p in sorted(cls._WORKFLOWS_DIR.iterdir())
+            for p in sorted(target_dir.iterdir())
             if p.is_file() and p.suffix in (".yml", ".yaml")
         )
         return paths or (".github/workflows/ci.yml",)
@@ -1549,15 +1545,13 @@ class TestRenovateRuntimePins(unittest.TestCase):
 
     @staticmethod
     def _coerce_bool(val: object) -> bool | None:
-        """Coerce Renovate booleans including ``'true'``/``'false'`` strings."""
+        """Coerce Renovate booleans including exact ``'true'``/``'false'`` strings."""
         if isinstance(val, bool):
             return val
-        if isinstance(val, str):
-            lowered = val.strip().lower()
-            if lowered == "true":
-                return True
-            if lowered == "false":
-                return False
+        if val == "true":
+            return True
+        if val == "false":
+            return False
         return None
 
     @classmethod
@@ -1568,14 +1562,17 @@ class TestRenovateRuntimePins(unittest.TestCase):
             return cls._coerce_bool(force_block["enabled"])
         return cls._coerce_bool(rule.get("enabled"))
 
-    def _assert_runtime_pins_disabled(self, data: dict) -> None:
+    def _assert_runtime_pins_disabled(
+        self, data: dict, workflows_dir: Path | None = None
+    ) -> None:
         """Assert every pinned (depName, packageName) runtime stays effectively enabled:false
-        while ordinary workflow actions remain enabled:true."""
+        while ordinary workflow actions/runners remain enabled:true."""
         self._assert_top_level_presets_safe(data)
         rules = data.get("packageRules", [])
         self.assertIsInstance(rules, list, "packageRules must be a list")
         self.assertTrue(rules, "renovate.json must define packageRules")
-        workflow_paths = self._workflow_paths()
+        target_workflows_dir = workflows_dir or self._WORKFLOWS_DIR
+        workflow_paths = self._workflow_paths(target_workflows_dir)
 
         found_rule = False
         for rule in rules:
@@ -1615,16 +1612,16 @@ class TestRenovateRuntimePins(unittest.TestCase):
 
         action_occurrences, runtime_occurrences = (
             TestWorkflowRunners._collect_workflow_dep_occurrences(
-                self._WORKFLOWS_DIR
+                target_workflows_dir
             )
         )
         self.assertTrue(
             action_occurrences,
-            f"Expected pinned GitHub Actions under {self._WORKFLOWS_DIR}",
+            f"Expected pinned GitHub Actions under {target_workflows_dir}",
         )
         self.assertTrue(
             runtime_occurrences,
-            f"Expected runtime occurrences under {self._WORKFLOWS_DIR}",
+            f"Expected runtime occurrences under {target_workflows_dir}",
         )
 
         # Evaluate Renovate's last-matching-rule enabled state per real
@@ -1716,28 +1713,17 @@ class TestRenovateRuntimePins(unittest.TestCase):
         for rule in rules:
             matches_actions = self._rule_matches_github_actions(
                 rule, fail_closed_match=True
-            ) and (
-                any(
-                    self._rule_matches_record(
-                        rule,
-                        occ[1],
-                        occ[1],
-                        (occ[3],),
-                        dep_types=(occ[2],),
-                        file_paths=(occ[0],),
-                        fail_closed_match=True,
-                    )
-                    for occ in action_occurrences
-                )
-                or self._rule_matches_record(
+            ) and any(
+                self._rule_matches_record(
                     rule,
-                    "GoogleCloudPlatform/reusable-workflow",
-                    "GoogleCloudPlatform/reusable-workflow",
-                    self._GITHUB_ACTIONS_DATASOURCES,
-                    dep_types=("workflow",),
-                    file_paths=workflow_paths,
+                    occ[1],
+                    occ[1],
+                    (occ[3],),
+                    dep_types=(occ[2],),
+                    file_paths=(occ[0],),
                     fail_closed_match=True,
                 )
+                for occ in action_occurrences
             )
             if matches_actions:
                 self._assert_update_type_blocks_safe(
@@ -1827,7 +1813,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
             f"packageRules apply, but these were disabled: {disabled_actions}",
         )
 
-    def _assert_github_actions_soak_and_order(self, data: dict) -> None:
+    def _assert_github_actions_soak_and_order(
+        self, data: dict, workflows_dir: Path | None = None
+    ) -> None:
         """Assert the general 3-day soak rule, rule order, and no soak bypasses."""
         self._assert_top_level_presets_safe(data)
         rules = data.get("packageRules", [])
@@ -1847,20 +1835,21 @@ class TestRenovateRuntimePins(unittest.TestCase):
         soak_index = None
         runtime_pin_index = None
         effective_behaviour_at_soak = top_behaviour
-        workflow_paths = self._workflow_paths()
+        target_workflows_dir = workflows_dir or self._WORKFLOWS_DIR
+        workflow_paths = self._workflow_paths(target_workflows_dir)
 
         action_occurrences, runtime_occurrences = (
             TestWorkflowRunners._collect_workflow_dep_occurrences(
-                self._WORKFLOWS_DIR
+                target_workflows_dir
             )
         )
         self.assertTrue(
             action_occurrences,
-            f"Expected pinned GitHub Actions under {self._WORKFLOWS_DIR}",
+            f"Expected pinned GitHub Actions under {target_workflows_dir}",
         )
         self.assertTrue(
             runtime_occurrences,
-            f"Expected runtime occurrences under {self._WORKFLOWS_DIR}",
+            f"Expected runtime occurrences under {target_workflows_dir}",
         )
         all_occ_specs = [
             (occ[0], occ[1], occ[1], (occ[3],), (occ[2],))
@@ -1875,7 +1864,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 rule_obj, fail_closed_match=True
             ):
                 return False
-            if any(
+            return any(
                 self._rule_matches_record(
                     rule_obj,
                     dep,
@@ -1886,20 +1875,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     fail_closed_match=True,
                 )
                 for wf_path, dep, pkg, _dss, dts in all_occ_specs
-            ):
-                return True
-            return self._rule_matches_record(
-                rule_obj,
-                "GoogleCloudPlatform/reusable-workflow",
-                "GoogleCloudPlatform/reusable-workflow",
-                self._GITHUB_ACTIONS_DATASOURCES,
-                dep_types=("workflow",),
-                file_paths=workflow_paths,
-                fail_closed_match=True,
             )
 
         # Fail closed on any github-actions rule using rule-local extends,
-        # invalid isVulnerabilityAlert, or weakening nested update-type blocks.
+        # invalid isVulnerabilityAlert, invalid enabled string, or weakening blocks.
         for rule in rules:
             self.assertIsInstance(rule, dict, "Each packageRule must be an object")
             if _rule_hits_workflow_scope(rule):
@@ -1908,6 +1887,11 @@ class TestRenovateRuntimePins(unittest.TestCase):
                         "No packageRule matching github-actions may set "
                         f"isVulnerabilityAlert ({rule.get('isVulnerabilityAlert')!r}); "
                         "use top-level vulnerabilityAlerts instead"
+                    )
+                if "enabled" in rule and self._coerce_bool(rule["enabled"]) is None:
+                    self.fail(
+                        f"Invalid non-boolean enabled={rule['enabled']!r} on "
+                        "rule matching workflow dependencies"
                     )
                 if self._has_rule_extends(rule):
                     self.fail(
@@ -2141,13 +2125,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self.assertEqual(self._parse_release_age_hours("3 days 1 hour"), 73.0)
         self.assertEqual(self._parse_release_age_hours("2d 24h"), 72.0)
         self.assertEqual(self._parse_release_age_hours("1 week"), 168.0)
+        self.assertEqual(self._parse_release_age_hours("72H"), 72.0)
         self.assertEqual(self._parse_release_age_hours("1M"), 720.0)
         self.assertEqual(self._parse_release_age_hours("2M"), 1440.0)
+        self.assertEqual(self._parse_release_age_hours("1 month"), 720.0)
         self.assertAlmostEqual(
             self._parse_release_age_hours("1m"), 1.0 / 60.0, places=6
-        )
-        self.assertAlmostEqual(
-            self._parse_release_age_hours("1M 1m"), 720.0 + 1.0 / 60.0, places=6
         )
         self.assertEqual(self._parse_release_age_hours("0 days"), 0.0)
         for bad in (
@@ -2158,6 +2141,9 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "2 days, 24 hours",
             "2 days and 24 hours",
             "2 days and 23 hours",
+            "0.5M",
+            "1M 1m",
+            "1 month 1 day",
             "1mo",
             "1MO",
             "-3 days",
@@ -2185,6 +2171,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "71h",
             "2d",
             "1m",
+            "0.5M",
+            "1M 1m",
             "1mo",
             "71 hours 59 minutes",
             "2 days 23 hours",
@@ -2198,7 +2186,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._assert_github_actions_soak_and_order(mutated)
 
-        for ok_age in ("3 days 1 hour", "72h", "3d", "2d 24h", "1M", "2d 1440m"):
+        for ok_age in ("3 days 1 hour", "72h", "72H", "3d", "2d 24h", "1M", "2d 1440m"):
             with self.subTest(ok_age=ok_age):
                 mutated = copy.deepcopy(data)
                 self._find_soak_rule(mutated)["minimumReleaseAge"] = ok_age
@@ -2434,10 +2422,6 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "minimumReleaseAge": "0 days",
             },
             {
-                "matchDepTypes": ["workflow"],
-                "minimumReleaseAge": "1 day",
-            },
-            {
                 "matchFileNames": [".github/workflows/**"],
                 "minimumReleaseAge": "0 days",
             },
@@ -2455,6 +2439,22 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchManagers": ["github-actions"],
                 "isVulnerabilityAlert": True,
                 "automerge": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["macos"],
+                "major": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["macos"],
+                "isVulnerabilityAlert": True,
+                "automerge": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["macos"],
+                "minimumReleaseAge": "1 day",
             },
         ):
             with self.subTest(extra_rule=extra_rule):
@@ -2604,8 +2604,8 @@ class TestRenovateRuntimePins(unittest.TestCase):
             },
             {
                 "matchManagers": ["github-actions"],
-                "matchFileNames": [".github/workflows/tracing-ci.yml"],
-                "matchPackageNames": ["actions/setup-node"],
+                "matchDepTypes": ["workflow"],
+                "matchFileNames": [".github/workflows/repo-ci.yml"],
                 "minimumReleaseAge": "1 day",
             },
             {
@@ -2711,6 +2711,16 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchManagers": ["github-actions"],
                 "matchPackageNames": ["ubuntu"],
                 "enabled": "yes",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["ubuntu"],
+                "enabled": "False",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["ubuntu"],
+                "enabled": "TRUE",
             },
             {
                 "matchManagers": ["github-actions"],
@@ -2907,6 +2917,29 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchPackagePatterns": ["^nonexistent$"],
                 "enabled": False,
             },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "matchPackagePatterns": ["/^ubuntu$/"],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": [
+                    "!ubuntu",
+                    "python",
+                    "node",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "matchPackagePatterns": ["^ubuntu$"],
+                "enabled": False,
+            },
         ):
             with self.subTest(bad_suppression_rule=bad_suppression_rule):
                 mutated = copy.deepcopy(data)
@@ -2918,7 +2951,20 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._assert_github_actions_soak_and_order(mutated)
 
+        self.assertFalse(
+            self._pattern_list_matches(
+                ["/^ubuntu$/"], "ubuntu", default_on_unknown=False
+            )
+        )
         for fail_closed in (False, True):
+            self.assertFalse(
+                self._names_and_patterns_match(
+                    ["!ubuntu"],
+                    ["^ubuntu$"],
+                    "ubuntu",
+                    default_on_unknown=fail_closed,
+                )
+            )
             self.assertTrue(
                 self._names_and_patterns_match(
                     ["!ubuntu"],
@@ -2969,7 +3015,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self._assert_github_actions_soak_and_order(unrelated_dep)
 
         # Top-level enabled must fail closed on false, "false", or unrecognized values.
-        for bad_top_enabled in (False, "false", "yes", 0, None):
+        for bad_top_enabled in (False, "false", "False", "TRUE", "yes", 0, None):
             with self.subTest(bad_top_enabled=bad_top_enabled):
                 top_bad = copy.deepcopy(data)
                 top_bad["enabled"] = bad_top_enabled
@@ -2982,23 +3028,11 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self._assert_runtime_pins_disabled(top_str_true)
         self._assert_github_actions_soak_and_order(top_str_true)
 
-        # Occurrence-accurate positive rules: action-only enable, absent dep
-        # in tracing-ci.yml, negated directory glob exclusion, and string "false"
-        # on an already-disabled runtime pin must not fail.
+        # Occurrence-accurate positive rules: action-only enable, negated
+        # directory glob exclusion, and exact "false" on an already-disabled
+        # runtime pin must not fail.
         for ok_extra in (
             {"matchManagers": ["github-actions"], "matchDepTypes": ["action"], "enabled": True},
-            {
-                "matchManagers": ["github-actions"],
-                "matchFileNames": [".github/workflows/tracing-ci.yml"],
-                "matchPackageNames": ["node"],
-                "enabled": True,
-            },
-            {
-                "matchManagers": ["github-actions"],
-                "matchFileNames": [".github/workflows/tracing-ci.yml"],
-                "matchPackageNames": ["actions/setup-node"],
-                "enabled": False,
-            },
             {
                 "matchManagers": ["github-actions"],
                 "matchFileNames": [".github/workflows/**", "!.github/workflows/**"],
@@ -3094,7 +3128,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
             },
             {
                 "matchManagers": ["github-actions"],
-                "matchDepTypes": ["workflow"],
+                "matchPackageNames": ["macos"],
                 "major": {"enabled": False},
             },
         ):
@@ -3171,6 +3205,153 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self._assert_helpers_pinGitHubActionDigests_active(ok_empty_ignore)
         self._assert_github_actions_soak_and_order(ok_empty_ignore)
         self._assert_runtime_pins_disabled(ok_empty_ignore)
+
+    def test_occurrence_scoping_and_hosted_runner_families_with_fixtures(self):
+        """Reusable workflow occurrences, step-action-only files, Node-absent
+        vs Node-present fixtures, and GitHub-hosted runner families (ubuntu,
+        macos, windows) are scoped and guarded strictly from extracted workflow
+        occurrences."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+
+        # 1. Fixture A: reusable workflow call vs step-action-only file.
+        with tempfile.TemporaryDirectory(prefix="wf_reusable_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "call.yml").write_text(
+                "jobs:\n"
+                "  call:\n"
+                "    uses: org/repo/.github/workflows/ci.yml@0123456789abcdef0123456789abcdef01234567\n",
+                encoding="utf-8",
+            )
+            (wf_dir / "base.yml").write_text(
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n"
+                "        with:\n"
+                "          python-version: '3.13'\n",
+                encoding="utf-8",
+            )
+            for bad_wf_rule in (
+                {"matchDepTypes": ["workflow"], "minimumReleaseAge": "1 day"},
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchDepTypes": ["workflow"],
+                    "matchFileNames": [".github/workflows/call.yml"],
+                    "minimumReleaseAge": "1 day",
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchDepTypes": ["workflow"],
+                    "major": {"enabled": False},
+                },
+            ):
+                with self.subTest(bad_wf_rule=bad_wf_rule):
+                    mutated = copy.deepcopy(data)
+                    mutated["packageRules"].append(bad_wf_rule)
+                    if "major" in bad_wf_rule:
+                        with self.assertRaises(AssertionError):
+                            self._assert_runtime_pins_disabled(mutated, wf_dir)
+                    with self.assertRaises(AssertionError):
+                        self._assert_github_actions_soak_and_order(mutated, wf_dir)
+
+            # call.yml has ONLY a reusable workflow (depType=workflow), not step actions;
+            # base.yml has ONLY step actions, not reusable workflows.
+            for ok_wf_rule in (
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchDepTypes": ["action"],
+                    "matchFileNames": [".github/workflows/call.yml"],
+                    "minimumReleaseAge": "1 day",
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchDepTypes": ["workflow"],
+                    "matchFileNames": [".github/workflows/base.yml"],
+                    "minimumReleaseAge": "1 day",
+                },
+            ):
+                with self.subTest(ok_wf_rule=ok_wf_rule):
+                    ok_mutated = copy.deepcopy(data)
+                    ok_mutated["packageRules"].append(ok_wf_rule)
+                    self._assert_github_actions_soak_and_order(ok_mutated, wf_dir)
+                    self._assert_runtime_pins_disabled(ok_mutated, wf_dir)
+
+        # 2. Fixture B: Node-absent vs Node-present workflows + windows runner.
+        with tempfile.TemporaryDirectory(prefix="wf_node_win_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "py-only.yml").write_text(
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n"
+                "        with:\n"
+                "          python-version: '3.13'\n",
+                encoding="utf-8",
+            )
+            (wf_dir / "node-win.yml").write_text(
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: windows-2025\n"
+                "    steps:\n"
+                "      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce\n"
+                "        with:\n"
+                "          node-version: '24'\n",
+                encoding="utf-8",
+            )
+            for ok_py_only in (
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchFileNames": [".github/workflows/py-only.yml"],
+                    "matchPackageNames": ["actions/setup-node"],
+                    "minimumReleaseAge": "1 day",
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchFileNames": [".github/workflows/py-only.yml"],
+                    "matchPackageNames": ["node"],
+                    "enabled": True,
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchFileNames": [".github/workflows/py-only.yml"],
+                    "matchPackageNames": ["actions/setup-node"],
+                    "enabled": False,
+                },
+            ):
+                with self.subTest(ok_py_only=ok_py_only):
+                    ok_mutated = copy.deepcopy(data)
+                    ok_mutated["packageRules"].append(ok_py_only)
+                    self._assert_github_actions_soak_and_order(ok_mutated, wf_dir)
+                    self._assert_runtime_pins_disabled(ok_mutated, wf_dir)
+
+            for bad_node_win in (
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchFileNames": [".github/workflows/node-win.yml"],
+                    "matchPackageNames": ["actions/setup-node"],
+                    "minimumReleaseAge": "1 day",
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchPackageNames": ["windows"],
+                    "major": {"minimumReleaseAge": "0 days"},
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchPackageNames": ["windows"],
+                    "isVulnerabilityAlert": True,
+                    "automerge": True,
+                },
+            ):
+                with self.subTest(bad_node_win=bad_node_win):
+                    mutated = copy.deepcopy(data)
+                    mutated["packageRules"].append(bad_node_win)
+                    with self.assertRaises(AssertionError):
+                        self._assert_github_actions_soak_and_order(mutated, wf_dir)
 
     def test_suppression_guard_rejects_narrowing_matchers(self):
         """Adding narrowing matchers (e.g. matchDatasources or matchUpdateTypes)
@@ -4553,6 +4734,162 @@ class TestWorkflowRunners(unittest.TestCase):
                 out.extend(cls._traverse_yaml_matrix_path(val, path, anchors))
         return out
 
+    _GITHUB_HOSTED_RUNNER_RE = re.compile(
+        r"(?<![A-Za-z0-9_-])(ubuntu|macos|windows)(?:-[A-Za-z0-9._-]+)?(?![A-Za-z0-9_-])",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _strip_expr_comparison_operands(cls, val_text: str) -> str:
+        """Strip ``==`` / ``!=`` operand tokens inside ``${{ ... }}`` expressions."""
+        if "${{" not in val_text:
+            return val_text
+        out: list[str] = []
+        idx = 0
+        length = len(val_text)
+        while idx < length:
+            expr_start = val_text.find("${{", idx)
+            if expr_start == -1:
+                out.append(val_text[idx:])
+                break
+            out.append(val_text[idx:expr_start])
+            pos = expr_start + 3
+            quote: str | None = None
+            while pos < length:
+                ch = val_text[pos]
+                if quote is not None:
+                    if quote == '"' and ch == "\\" and pos + 1 < length:
+                        pos += 2
+                        continue
+                    if ch == quote:
+                        if (
+                            quote == "'"
+                            and pos + 1 < length
+                            and val_text[pos + 1] == "'"
+                        ):
+                            pos += 2
+                            continue
+                        quote = None
+                    pos += 1
+                else:
+                    if ch in ("'", '"'):
+                        quote = ch
+                        pos += 1
+                    elif val_text[pos : pos + 2] == "}}":
+                        break
+                    else:
+                        pos += 1
+            if pos >= length:
+                out.append(val_text[expr_start:])
+                break
+
+            expr = val_text[expr_start + 3 : pos]
+            tokens: list[tuple[str, str]] = []
+            ti = 0
+            tlen = len(expr)
+            while ti < tlen:
+                tch = expr[ti]
+                if tch in (" ", "\t", "\r", "\n"):
+                    start_ws = ti
+                    while ti < tlen and expr[ti] in (" ", "\t", "\r", "\n"):
+                        ti += 1
+                    tokens.append(("WS", expr[start_ws:ti]))
+                elif tch in ("'", '"'):
+                    q = tch
+                    start_s = ti
+                    ti += 1
+                    while ti < tlen:
+                        sch = expr[ti]
+                        if q == '"' and sch == "\\" and ti + 1 < tlen:
+                            ti += 2
+                            continue
+                        if sch == q:
+                            if q == "'" and ti + 1 < tlen and expr[ti + 1] == "'":
+                                ti += 2
+                                continue
+                            ti += 1
+                            break
+                        ti += 1
+                    tokens.append(("STR", expr[start_s:ti]))
+                elif expr[ti : ti + 2] in ("==", "!="):
+                    tokens.append(("CMP", expr[ti : ti + 2]))
+                    ti += 2
+                elif expr[ti : ti + 2] in ("&&", "||", "<=", ">="):
+                    tokens.append(("OP", expr[ti : ti + 2]))
+                    ti += 2
+                elif tch in ("<", ">", "!", "(", ")", ","):
+                    tokens.append(("OP", tch))
+                    ti += 1
+                elif tch.isalnum() or tch in ("_", "-"):
+                    start_r = ti
+                    while ti < tlen:
+                        rch = expr[ti]
+                        if rch.isalnum() or rch in ("_", "-", "."):
+                            ti += 1
+                        elif rch == "[":
+                            ti += 1
+                            bquote: str | None = None
+                            while ti < tlen:
+                                bch = expr[ti]
+                                if bquote is not None:
+                                    if (
+                                        bquote == '"'
+                                        and bch == "\\"
+                                        and ti + 1 < tlen
+                                    ):
+                                        ti += 2
+                                        continue
+                                    if bch == bquote:
+                                        if (
+                                            bquote == "'"
+                                            and ti + 1 < tlen
+                                            and expr[ti + 1] == "'"
+                                        ):
+                                            ti += 2
+                                            continue
+                                        bquote = None
+                                    ti += 1
+                                else:
+                                    if bch in ("'", '"'):
+                                        bquote = bch
+                                        ti += 1
+                                    elif bch == "]":
+                                        ti += 1
+                                        break
+                                    else:
+                                        ti += 1
+                        else:
+                            break
+                    tokens.append(("REF", expr[start_r:ti]))
+                else:
+                    tokens.append(("OP", tch))
+                    ti += 1
+
+            non_ws_indices = [i for i, (kind, _raw) in enumerate(tokens) if kind != "WS"]
+            stripped_indices: set[int] = set()
+            for pos_in_nws, tok_idx in enumerate(non_ws_indices):
+                kind = tokens[tok_idx][0]
+                if kind not in ("STR", "REF"):
+                    continue
+                prev_is_cmp = (
+                    pos_in_nws > 0
+                    and tokens[non_ws_indices[pos_in_nws - 1]][0] == "CMP"
+                )
+                next_is_cmp = (
+                    pos_in_nws + 1 < len(non_ws_indices)
+                    and tokens[non_ws_indices[pos_in_nws + 1]][0] == "CMP"
+                )
+                if prev_is_cmp or next_is_cmp:
+                    stripped_indices.add(tok_idx)
+
+            rebuilt = "".join(
+                "" if i in stripped_indices else raw
+                for i, (_kind, raw) in enumerate(tokens)
+            )
+            out.append("${{" + rebuilt + "}}")
+            idx = pos + 2
+        return "".join(out)
+
     @classmethod
     def _collect_workflow_runs_on_scalars(
         cls, text: str
@@ -4598,8 +4935,9 @@ class TestWorkflowRunners(unittest.TestCase):
             seen_inputs: set[str] = set()
 
             def _record_scalar(lineno: int, val_text: str) -> None:
-                collected.append((lineno, val_text))
-                for suffix in matrix_expr_re.findall(val_text):
+                cleaned = cls._strip_expr_comparison_operands(val_text)
+                collected.append((lineno, cleaned))
+                for suffix in matrix_expr_re.findall(cleaned):
                     segs = tuple(
                         (dot_s or br_s).lower()
                         for dot_s, br_s in matrix_seg_re.findall(suffix)
@@ -4608,7 +4946,7 @@ class TestWorkflowRunners(unittest.TestCase):
                     if segs and segs not in seen_matrix_paths:
                         seen_matrix_paths.add(segs)
                         pending_matrix_paths.append(segs)
-                for dot_in, _q, br_in in input_ref_re.findall(val_text):
+                for dot_in, _q, br_in in input_ref_re.findall(cleaned):
                     inp_name = (dot_in or br_in).lower()
                     if inp_name and inp_name not in seen_inputs:
                         seen_inputs.add(inp_name)
@@ -4759,23 +5097,40 @@ class TestWorkflowRunners(unittest.TestCase):
                 )
 
             runs_on_scalars = cls._collect_workflow_runs_on_scalars(text)
-            if any("ubuntu" in txt.lower() for _ln, txt in runs_on_scalars):
-                runtime_occs.add(
-                    (
-                        wf_path,
-                        "ubuntu",
-                        "ubuntu",
-                        ("github-runners", "docker"),
-                        ("github-runner",),
+            runner_families = {
+                fam.lower()
+                for _ln, txt in runs_on_scalars
+                for fam in cls._GITHUB_HOSTED_RUNNER_RE.findall(txt)
+            }
+            for runner_family in sorted(runner_families):
+                if runner_family == "ubuntu":
+                    runtime_occs.add(
+                        (
+                            wf_path,
+                            "ubuntu",
+                            "ubuntu",
+                            ("github-runners", "docker"),
+                            ("github-runner",),
+                        )
                     )
-                )
+                else:
+                    action_occs.add(
+                        (
+                            wf_path,
+                            runner_family,
+                            "github-runner",
+                            "github-runners",
+                        )
+                    )
         return sorted(action_occs), sorted(runtime_occs)
 
     @classmethod
     def _collect_workflow_pinned_actions(cls, workflows_dir: Path) -> set[str]:
         """Extract owner/repo GitHub Actions referenced via ``uses:`` outside comments/block scalars."""
         action_occs, _ = cls._collect_workflow_dep_occurrences(workflows_dir)
-        return {occ[1] for occ in action_occs}
+        return {
+            occ[1] for occ in action_occs if occ[2] in ("action", "workflow")
+        }
 
     @classmethod
     def _step_yaml_flow_delta(
@@ -5579,6 +5934,99 @@ class TestWorkflowRunners(unittest.TestCase):
                 self._collect_workflow_pinned_actions(wf_dir),
                 {"actions/checkout"},
             )
+
+    def test_conditional_runs_on_comparison_operands_ignored_and_results_enforced(self):
+        """String/input comparison operands in == / != conditions must not trigger
+        false positives, while result branches returning ubuntu-22.04 fail."""
+        safe_workflows = (
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      os:\n"
+                "        default: ubuntu-24.04\n"
+                "        options: [ubuntu-24.04, ubuntu-22.04]\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.os == 'ubuntu-22.04' && 'ubuntu-24.04' || 'macos-15' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.runner != 'ubuntu-22.04' && 'macos-15' || 'ubuntu-24.04' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ 'ubuntu-22.04' == inputs.os && 'ubuntu-24.04' || 'macos-15' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: \"${{ inputs.os == 'ubuntu-22.04' && 'ubuntu-24.04' || 'macos-15' }}\"\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: self-hosted\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: my-custom-macos-runner\n"
+            ),
+        )
+        for wf_text in safe_workflows:
+            with self.subTest(safe_wf=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_cmp_ok_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        bad_workflows = (
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.legacy && 'ubuntu-22.04' || 'ubuntu-24.04' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ matrix.os || 'ubuntu-22.04' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ 'ubuntu-22.04' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.os == 'ubuntu-22.04' && 'ubuntu-22.04' || 'ubuntu-24.04' }}\n"
+            ),
+        )
+        for wf_text in bad_workflows:
+            with self.subTest(bad_wf=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_cmp_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # Custom non-hosted runner label and comparison-only 'macos-15' do not emit macos runner dep.
+        with tempfile.TemporaryDirectory(prefix="wf_runner_scope_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.os == 'macos-15' && 'my-custom-macos-runner' || 'self-hosted' }}\n",
+                encoding="utf-8",
+            )
+            action_occs, runtime_occs = self._collect_workflow_dep_occurrences(
+                wf_dir
+            )
+            self.assertEqual(action_occs, [])
+            self.assertEqual(runtime_occs, [])
 
 
 class TestDirectFunctions(unittest.TestCase):
