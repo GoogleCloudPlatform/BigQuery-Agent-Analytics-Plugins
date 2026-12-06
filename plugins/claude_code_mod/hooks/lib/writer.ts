@@ -6120,24 +6120,74 @@ export class Writer {
                       waitForHeldParent = true
                     } else {
                       replayUnverifiedRetired = pSlotJournals.some(hasUnverifiedAdoption)
-                      hasDifferentChildGen = pSlotJournals.some(hasDiffGenAdoption)
                       let liveEntries: readonly DirEntry[] | undefined
                       let pDoneRecords: Partial<Journal>[] = []
+                      let pDoneTorn = false
                       const needsHoldCheck = trigger !== 'force' || emptiedInRun.has(parentName)
-                      if (!replayUnverifiedRetired || (needsHoldCheck && !hasDifferentChildGen)) {
+                      if (!replayUnverifiedRetired || needsHoldCheck) {
                         liveEntries = await this.io.listDir(dir)
                         const pDoneAll = await this.doneMarksAll(pSource, liveEntries)
                         pDoneRecords = pDoneAll.records
+                        if (pDoneAll.torn) pDoneTorn = true
                         if (!replayUnverifiedRetired) {
                           replayUnverifiedRetired = pDoneAll.records.some(hasUnverifiedAdoption)
-                        }
-                        if (!hasDifferentChildGen) {
-                          hasDifferentChildGen = pDoneAll.records.some(hasDiffGenAdoption)
                         }
                         if (!replayUnverifiedRetired && pDoneAll.torn) {
                           holdParentLookupError = `cannot inspect parent record for unverified child ${name}: torn completion mark for ${parentName}`
                         }
                       }
+                      const foundRecord = found.journal
+                      const foundMarkBy = found.markBy
+                      const foundFates = typeof foundRecord.fates === 'string' ? foundRecord.fates : ''
+                      const foundRetiredAt =
+                        typeof foundRecord.retiredAt === 'number' && Number.isFinite(foundRecord.retiredAt)
+                          ? foundRecord.retiredAt
+                          : undefined
+                      const allParentRecs = [...pSlotJournals, ...pDoneRecords].filter((r): r is Partial<Journal> => r !== undefined)
+                      const isValidDiffGenAdoption = (j: Partial<Journal>): boolean => {
+                        if (pDoneTorn || !hasDiffGenAdoption(j)) return false
+                        const jSeq = seqOf(j)
+                        const jRetiredAt = typeof j.retiredAt === 'number' && Number.isFinite(j.retiredAt) ? j.retiredAt : undefined
+                        if (
+                          allParentRecs.some(other => {
+                            if (other === j || other.retired !== true || hasDiffGenAdoption(other)) return false
+                            const otherRetiredAt =
+                              typeof other.retiredAt === 'number' && Number.isFinite(other.retiredAt) ? other.retiredAt : undefined
+                            return (
+                              seqOf(other) > jSeq ||
+                              j.retired !== true ||
+                              jRetiredAt === undefined ||
+                              otherRetiredAt === undefined ||
+                              otherRetiredAt >= jRetiredAt
+                            )
+                          })
+                        ) {
+                          return false
+                        }
+                        if (
+                          jRetiredAt !== undefined &&
+                          (foundRetiredAt === undefined || foundRetiredAt > jRetiredAt)
+                        ) {
+                          return false
+                        }
+                        const ref = normalizeStagedRefs(j.deliverableRefs).find(r => r.name === name)
+                        if (ref === undefined) return false
+                        const hasAnyObserved =
+                          ref.observedRetiredSeq !== undefined ||
+                          ref.observedRetiredAt !== undefined ||
+                          ref.observedRetiredFates !== undefined ||
+                          ref.observedMarkBy !== undefined
+                        if (hasAnyObserved) {
+                          if (ref.observedRetiredSeq === undefined || ref.observedRetiredFates === undefined) return false
+                          if (seqOf(foundRecord) !== ref.observedRetiredSeq) return false
+                          if (ref.observedRetiredAt !== foundRetiredAt) return false
+                          if (foundFates !== ref.observedRetiredFates) return false
+                          if (ref.observedMarkBy !== undefined && foundMarkBy !== ref.observedMarkBy) return false
+                          if (ref.observedMarkBy === undefined && foundMarkBy !== undefined) return false
+                        }
+                        return true
+                      }
+                      hasDifferentChildGen = allParentRecs.some(isValidDiffGenAdoption)
                       if (replayUnverifiedRetired && needsHoldCheck && !hasDifferentChildGen) {
                         hasDifferentChildGen = await this.childHasDifferentGenEvidence(
                           dir,
@@ -8665,13 +8715,62 @@ export class Writer {
   private async hasLiveChildReferencingParent(dir: string, parentName: string): Promise<boolean> {
     try {
       const entries = await this.io.listDir(dir)
+      const companionsBySource = groupCompanions(entries)
+      const liveFiles = new Map<string, number>()
+      const referencesParentInComp = async (compName: string): Promise<boolean> => {
+        const rawMark = await this.io.readFile(joinPath(dir, compName))
+        if (rawMark === '') return true
+        const parsedMark = journalOf(rawMark) as {
+          retired?: unknown
+          stagedFor?: unknown
+          replaces?: unknown
+        } | 'torn' | undefined
+        if (parsedMark === 'torn') return true
+        if (parsedMark === undefined || parsedMark.retired === true) return false
+        return (
+          (typeof parsedMark.stagedFor === 'string' && parsedMark.stagedFor !== '' && baseOf(parsedMark.stagedFor) === parentName) ||
+          (typeof parsedMark.replaces === 'string' && parsedMark.replaces !== '' && baseOf(parsedMark.replaces) === parentName)
+        )
+      }
       for (const entry of entries) {
-        if ((entry.kind !== undefined && entry.kind !== 'file') || entry.size <= 0) continue
+        if (entry.kind !== undefined && entry.kind !== 'file') continue
+        liveFiles.set(entry.name, entry.size)
+        if (entry.size <= 0) {
+          const compOf = recordOf(entry.name)
+          if (
+            compOf !== null &&
+            compOf !== parentName &&
+            kindOf(compOf) !== null &&
+            markerOf(entry.name, compOf) !== null &&
+            this.io.now() - this.writtenSince(joinPath(dir, entry.name), entry.mtimeMs) < WRITE_PENDING_MS
+          ) {
+            return true
+          }
+        }
         if (entry.name === parentName || kindOf(entry.name) === null) continue
+        if (entry.size <= 0) {
+          if (this.io.now() - this.writtenSince(joinPath(dir, entry.name), entry.mtimeMs) < WRITE_PENDING_MS) {
+            return true
+          }
+          continue
+        }
         if (entry.size > HOST_FILE_BYTES) return true
         const info = await this.readParentInfo(dir, entry.name, entry.size)
-        if (info.state === 'error' || info.state === 'oversized') return true
+        if (info.state === 'error' || info.state === 'oversized' || info.state === 'empty') return true
         if (info.state === 'ok' && (!info.complete || info.parent === parentName)) return true
+        for (const comp of companionsBySource.get(entry.name) ?? []) {
+          if (markerOf(comp.name, entry.name) === null || comp.size <= 0) continue
+          if (await referencesParentInComp(comp.name)) return true
+        }
+      }
+      for (const [ofName, compList] of companionsBySource) {
+        if (ofName === parentName || kindOf(ofName) === null) continue
+        if ((liveFiles.get(ofName) ?? 0) > 0) continue
+        for (const comp of compList) {
+          if (markerOf(comp.name, ofName) === null || comp.size <= 0) continue
+          if (this.io.now() - this.writtenSince(joinPath(dir, comp.name), comp.mtimeMs) >= WRITE_PENDING_MS) continue
+          if (await referencesParentInComp(comp.name)) return true
+        }
       }
       return false
     } catch {
@@ -11421,6 +11520,10 @@ export class Writer {
             continue
           }
           const info = await this.readParentInfo(rewrite.dir, n, sz, parentIndex)
+          if (info.state === 'error' || info.state === 'empty') {
+            this.recordError(`could not inspect parent header for sibling ${n} of ${path}; retrying later`)
+            return false
+          }
           if (info.state === 'ok' && info.complete && info.parent === rewrite.name) {
             await inspectCandidate(n, sz)
           }
@@ -11510,7 +11613,7 @@ export class Writer {
       for (const [n, sz] of listed) {
         if (sz <= 0 || n === rewrite.name || isOwnedOrTracked(n) || kindOf(n) === null) continue
         const info = await this.readParentInfo(rewrite.dir, n, sz, parentIndex)
-        if (info.state === 'oversized' || info.state === 'error') return true
+        if (info.state === 'oversized' || info.state === 'error' || info.state === 'empty') return true
         if (info.state === 'ok' && (!info.complete || info.parent === rewrite.name)) {
           if (info.complete && info.parent === rewrite.name) {
             try {
@@ -12477,7 +12580,7 @@ export class Writer {
           let hasParentHeader = false
           if (childSize <= HOST_FILE_BYTES) {
             const info = await this.readParentInfo(rewrite.dir, childName, childSize, parentIndex)
-            if (info.state === 'error') {
+            if (info.state === 'error' || info.state === 'empty') {
               this.recordError(`could not inspect parent header for child ${childName} of ${path}; retrying later`)
               return false
             }
@@ -13086,7 +13189,7 @@ export class Writer {
             continue
           }
           const info = await this.readParentInfo(rewrite.dir, adoptedName, sz, parentIndex)
-          if (info.state === 'error') {
+          if (info.state === 'error' || info.state === 'empty') {
             this.recordError(`could not inspect parent header for adopted child ${adoptedName} of ${path}; retrying later`)
             rewrite.waits = true
             return false
@@ -14277,7 +14380,7 @@ export class Writer {
         for (const [n, sz] of liveSizes) {
           if (n === rewrite.name || seenFiles.has(n) || kindOf(n) === null) continue
           const info = await this.readParentInfo(rewrite.dir, n, sz, parentIndex)
-          if (info.state === 'oversized' || info.state === 'error') return 'failed-keep'
+          if (info.state === 'oversized' || info.state === 'error' || info.state === 'empty') return 'failed-keep'
           if (info.state === 'ok' && info.complete && info.parent === rewrite.name) {
             const m = await this.marksDetailed({ ...rewrite, name: n, size: sz, live: true }, tornCompanions.get(n) ?? [])
             if (m.backup === true && m.replaces === rewrite.name) continue
@@ -14800,7 +14903,7 @@ export class Writer {
       for (const [n, sz] of listed) {
         if (sz <= 0 || n === source.name || candidateNames.has(n) || stagedNames.has(n) || backupNames.has(n) || kindOf(n) === null || sz > HOST_FILE_BYTES) continue
         const info = await this.readParentInfo(source.dir, n, sz, parentIndex)
-        if (info.state === 'error') return null
+        if (info.state === 'error' || info.state === 'empty') return null
         if (info.state === 'ok' && info.complete && info.parent === source.name) candidateNames.add(n)
       }
     }
@@ -14813,7 +14916,7 @@ export class Writer {
       let hasParentHeader = false
       if (childSize <= HOST_FILE_BYTES) {
         const info = await this.readParentInfo(source.dir, childName, childSize, parentIndex)
-        if (info.state === 'error') return null
+        if (info.state === 'error' || info.state === 'empty') return null
         if (info.state === 'ok' && info.complete && info.parent !== null && info.parent !== source.name) continue
         if (info.state === 'ok' && info.complete && info.parent === source.name) hasParentHeader = true
       }
