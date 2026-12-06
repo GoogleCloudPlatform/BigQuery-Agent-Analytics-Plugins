@@ -1296,6 +1296,42 @@ class CliAndE2ETests(unittest.TestCase):
                 ("secret1", "--project", "secret2"),
             ),
             (
+                "list_form_padded_b64_single_eq_trailing_space",
+                ["token-helper", "dXNlcjpwYXNz= "],
+                ["token-helper", "[REDACTED]"],
+                ("dXNlcjpwYXNz",),
+            ),
+            (
+                "list_form_padded_b64_double_eq_trailing_space",
+                ["token-helper", "dXNlcjpwYXNz== "],
+                ["token-helper", "[REDACTED]"],
+                ("dXNlcjpwYXNz",),
+            ),
+            (
+                "list_form_padded_b64_single_eq_trailing_tab",
+                ["token-helper", "dXNlcjpwYXNz=\t"],
+                ["token-helper", "[REDACTED]"],
+                ("dXNlcjpwYXNz",),
+            ),
+            (
+                "list_form_padded_b64_eq_with_internal_whitespace",
+                ["token-helper", "dXNlcjpwYXNz== ="],
+                ["token-helper", "[REDACTED]"],
+                ("dXNlcjpwYXNz",),
+            ),
+            (
+                "list_form_padded_b64_eq_with_internal_newline",
+                ["token-helper", "dXNlcjpwYXNz==\n="],
+                ["token-helper", "[REDACTED]"],
+                ("dXNlcjpwYXNz",),
+            ),
+            (
+                "list_form_post_exec_double_eq_non_padding_assignment",
+                ["token-helper", "FOO==bar"],
+                ["token-helper", "FOO=[REDACTED]"],
+                ("bar",),
+            ),
+            (
                 "list_form_windows_dir_arg_with_trailing_backslash_preserves_project",
                 ["C:\\Users\\me\\tool.exe", "--dir", "C:\\Users\\me\\dir\\", "--project", "my-proj"],
                 ["C:\\Users\\me\\tool.exe", "--dir", "[REDACTED]", "--project", "my-proj"],
@@ -1309,6 +1345,28 @@ class CliAndE2ETests(unittest.TestCase):
                 joined = " ".join(red)
                 for tok in forbidden_tokens:
                     self.assertNotIn(tok, joined)
+
+        # Standalone fallback parity when sanitize module is unavailable:
+        # hyphenated '-api-key' and '-bearer' still win over a prior short switch.
+        orig_sanitize = bqaa_agy._sanitize
+        try:
+            bqaa_agy._sanitize = None
+            for label, raw_cmd, expected_cmd in (
+                (
+                    "standalone_fallback_bearer",
+                    ["token-helper", "-v", "-bearer", "auth"],
+                    ["token-helper", "-v", "-b[REDACTED]", "[REDACTED]"],
+                ),
+                (
+                    "standalone_fallback_hyphenated_api_key",
+                    ["token-helper", "-v", "-api-key", "auth"],
+                    ["token-helper", "-v", "-a[REDACTED]", "[REDACTED]"],
+                ),
+            ):
+                with self.subTest(standalone_case=label):
+                    self.assertEqual(bqaa_agy._redacted_command(raw_cmd), expected_cmd)
+        finally:
+            bqaa_agy._sanitize = orig_sanitize
 
         # End-to-end projects CLI with malformed quoted string in global config.
         cfg_data = json.loads(self.config_path.read_text(encoding="utf-8"))

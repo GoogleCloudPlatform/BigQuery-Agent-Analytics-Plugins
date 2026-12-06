@@ -1001,7 +1001,7 @@ def _is_sensitive_arg_key(name: str) -> bool:
     if _sanitize is not None and callable(getattr(_sanitize, "is_sensitive_key", None)):
         if _sanitize.is_sensitive_key(name):
             return True
-    low = name.strip().lower()
+    low = name.strip().lower().replace("-", "_")
     return low in _SENSITIVE_EXTRA_FLAG_NAMES or any(
         tok in low
         for tok in (
@@ -1012,6 +1012,7 @@ def _is_sensitive_arg_key(name: str) -> bool:
             "api_key",
             "apikey",
             "auth",
+            "bearer",
             "cookie",
             "credential",
         )
@@ -1178,10 +1179,13 @@ def _redacted_command(cmd: Any) -> list[str]:
         if "=" in part:
             key, _, val = part.partition("=")
             clean_key = _sanitize_terminal_text(key)
-            # Require non-padding content after '=' so opaque Base64 tokens
-            # ending in '=' or '==' are masked completely rather than echoed
-            # as empty 'KEY=' assignments.
-            if _ENV_KEY_RE.match(clean_key) and _sanitize_terminal_text(val).strip("="):
+            # Require non-padding, non-whitespace content after '=' so opaque
+            # Base64 tokens ending in '=' or '==' (even with trailing space)
+            # are masked completely rather than echoed as empty 'KEY=' assignments.
+            if (
+                _ENV_KEY_RE.match(clean_key)
+                and _sanitize_terminal_text(val).replace("=", "").strip()
+            ):
                 out.append(f"{clean_key}=[REDACTED]")
                 if from_sequence and _has_unclosed_quote(val):
                     after_double_dash = True
