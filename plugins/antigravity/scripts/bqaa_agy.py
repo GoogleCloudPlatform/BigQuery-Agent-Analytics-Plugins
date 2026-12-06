@@ -972,6 +972,7 @@ def _ends_with_unescaped_backslash(val: str) -> bool:
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 _LONG_FLAG_TOKEN_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]*(?:=.*)?$")
+_SINGLE_DASH_OPTION_RE = re.compile(r"^-[A-Za-z][A-Za-z0-9_-]*(?:=.*)?$")
 _SENSITIVE_SHORT_FLAGS = frozenset({"-H"})
 _SENSITIVE_EXTRA_FLAG_NAMES = frozenset({"header", "headers"})
 _SAFE_COMMAND_SUBCOMMANDS = frozenset({
@@ -1035,6 +1036,18 @@ def _is_sensitive_cli_flag(flag: str) -> bool:
     return False
 
 
+def _is_recognized_sensitive_option(part: str) -> bool:
+    """True when ``part`` is a recognized sensitive CLI option (-H, -token, --api-key, ...)."""
+    if not part.startswith("-"):
+        return False
+    if part in _SENSITIVE_SHORT_FLAGS:
+        return True
+    if _LONG_FLAG_TOKEN_RE.match(part) or _SINGLE_DASH_OPTION_RE.match(part):
+        flag_name, _, _ = part.partition("=")
+        return _is_sensitive_cli_flag(flag_name)
+    return False
+
+
 def _redact_diag(text: str, *, max_chars: int = 1024) -> str:
     if _sanitize is not None and callable(getattr(_sanitize, "redact_diagnostic", None)):
         return _sanitize.redact_diagnostic(text, max_chars=max_chars)
@@ -1088,7 +1101,11 @@ def _redacted_command(cmd: Any) -> list[str]:
         if redact_next:
             redact_next = False
             allow_next_value = False
-            if not _LONG_FLAG_TOKEN_RE.match(part):
+            if not (
+                _LONG_FLAG_TOKEN_RE.match(part)
+                or _is_recognized_sensitive_option(part)
+                or (len(part) == 2 and part[0] == "-" and part[1].isalpha())
+            ):
                 out.append("[REDACTED]")
                 if from_sequence and _has_unclosed_quote(part):
                     after_double_dash = True
@@ -1161,8 +1178,11 @@ def _redacted_command(cmd: Any) -> list[str]:
         if "=" in part:
             key, _, val = part.partition("=")
             clean_key = _sanitize_terminal_text(key)
-            if _ENV_KEY_RE.match(clean_key):
-                out.append(f"{clean_key}=[REDACTED]" if val else f"{clean_key}=")
+            # Require non-padding content after '=' so opaque Base64 tokens
+            # ending in '=' or '==' are masked completely rather than echoed
+            # as empty 'KEY=' assignments.
+            if _ENV_KEY_RE.match(clean_key) and _sanitize_terminal_text(val).strip("="):
+                out.append(f"{clean_key}=[REDACTED]")
                 if from_sequence and _has_unclosed_quote(val):
                     after_double_dash = True
                 continue

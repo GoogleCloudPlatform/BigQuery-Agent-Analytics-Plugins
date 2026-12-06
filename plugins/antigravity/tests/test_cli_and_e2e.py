@@ -764,6 +764,16 @@ class CliAndE2ETests(unittest.TestCase):
     def test_projects_and_status_never_print_token_command_unredacted(self) -> None:
         secret = "FAKE_CMD_" + "SECRET_31337"
         spaced_secret = "FAKE_CMD_" + "SPACED_42"
+        padded_b64_token = "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY="
+
+        def _token_source_value(stdout: str) -> str:
+            matches = [
+                line for line in stdout.splitlines()
+                if line.lstrip().startswith("token source")
+            ]
+            self.assertEqual(len(matches), 1, stdout)
+            return matches[0].split(":", 1)[1].strip()
+
         r_en = self._run_cli([
             "enable",
             "--config", str(self.config_path),
@@ -778,14 +788,24 @@ class CliAndE2ETests(unittest.TestCase):
         redacted = ["token-helper", "--api-key=[REDACTED]", "--client-secret", "[REDACTED]"]
         for args in (["projects", "--json"], ["projects"], ["status", "--json"], ["status"]):
             with self.subTest(args=args):
-                proc = self._run_cli([
-                    *args,
-                    "--config", str(self.config_path),
-                    "--workspace", str(self.workspace),
-                ])
+                proc = self._run_cli(
+                    [
+                        *args,
+                        "--config", str(self.config_path),
+                        "--workspace", str(self.workspace),
+                    ],
+                    extra_env={"BQAA_ACCESS_TOKEN": ""},
+                )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertNotIn(secret, proc.stdout)
                 self.assertNotIn(spaced_secret, proc.stdout)
+                if args == ["status"]:
+                    ts_val = _token_source_value(proc.stdout)
+                    self.assertEqual(
+                        ts_val,
+                        "access_token_command (" + " ".join(redacted) + ")",
+                    )
+                    self.assertNotIn("built-in", ts_val)
         projects = json.loads(self._run_cli([
             "projects", "--json", "--config", str(self.config_path),
         ]).stdout)
@@ -802,9 +822,48 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(status["access_token_command"], redacted)
         self.assertEqual(status["access_token_source"], "access_token_command")
 
+        # Compound short-switch + single-dash credential flag with a 32-byte
+        # padded Base64 token must never leak in status text, status --json, or
+        # projects --json.
+        self._set_global_token_command(
+            ["token-helper", "-v", "-token", padded_b64_token]
+        )
+        expected_compound = ["token-helper", "-v", "-t[REDACTED]", "[REDACTED]"]
+        for args in (["status"], ["status", "--json"], ["projects", "--json"]):
+            with self.subTest(compound_args=args):
+                proc_cmp = self._run_cli(
+                    [
+                        *args,
+                        "--config", str(self.config_path),
+                        "--workspace", str(self.workspace),
+                    ],
+                    extra_env={"BQAA_ACCESS_TOKEN": ""},
+                )
+                self.assertEqual(proc_cmp.returncode, 0, proc_cmp.stderr)
+                self.assertNotIn(padded_b64_token, proc_cmp.stdout)
+                self.assertNotIn(padded_b64_token.rstrip("="), proc_cmp.stdout)
+                if "--json" in args:
+                    parsed_cmp = json.loads(proc_cmp.stdout)
+                    actual_cmp = (
+                        parsed_cmp["access_token_command"]
+                        if args[0] == "status"
+                        else parsed_cmp["defaults"]["access_token_command"]
+                    )
+                    self.assertEqual(actual_cmp, expected_compound)
+                else:
+                    self.assertEqual(
+                        _token_source_value(proc_cmp.stdout),
+                        "access_token_command (" + " ".join(expected_compound) + ")",
+                    )
+
+        # Restore original command before verifying BQAA_ACCESS_TOKEN precedence.
+        self._set_global_token_command(
+            ["token-helper", f"--api-key={secret}", "--client-secret", spaced_secret]
+        )
+
         # When BOTH BQAA_ACCESS_TOKEN and access_token_command are set,
         # status mirrors TokenProvider precedence and reports BQAA_ACCESS_TOKEN
-        # without ever printing the token value.
+        # on the token source line without ever printing the token value.
         env_secret = "FAKE_ENV_TOKEN_987654321"
         for extra_args in (["status", "--json"], ["status"]):
             with self.subTest(status_env_override=extra_args):
@@ -824,7 +883,10 @@ class CliAndE2ETests(unittest.TestCase):
                     self.assertEqual(parsed_env["access_token_source"], "BQAA_ACCESS_TOKEN")
                     self.assertEqual(parsed_env["access_token_command"], redacted)
                 else:
-                    self.assertIn("BQAA_ACCESS_TOKEN", proc_env.stdout)
+                    ts_val = _token_source_value(proc_env.stdout)
+                    self.assertEqual(ts_val, "BQAA_ACCESS_TOKEN (environment variable)")
+                    self.assertNotIn("built-in", ts_val)
+                    self.assertNotIn("access_token_command", ts_val)
 
         # Without BQAA_ACCESS_TOKEN or an explicit command, status reports built-in.
         self._set_global_token_command(None)
@@ -838,9 +900,23 @@ class CliAndE2ETests(unittest.TestCase):
         ).stdout)
         self.assertEqual(default_status["access_token_command"], [])
         self.assertEqual(default_status["access_token_source"], "built-in")
+        default_text = self._run_cli(
+            [
+                "status",
+                "--config", str(self.config_path),
+                "--workspace", str(self.workspace),
+            ],
+            extra_env={"BQAA_ACCESS_TOKEN": ""},
+        )
+        self.assertEqual(default_text.returncode, 0, default_text.stderr)
+        default_ts_val = _token_source_value(default_text.stdout)
+        self.assertEqual(default_ts_val, "built-in (ADC file, gcloud)")
+        self.assertNotIn("BQAA_ACCESS_TOKEN", default_ts_val)
 
     def test_redacted_command_redacts_short_flags_and_bare_positionals(self) -> None:
         raw_sec = "my-raw-opaque-secret-value"
+        padded_b64 = "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY="
+        double_padded_b64 = "dXNlcjpwYXNzMTIzNDU2=="
         r_en = self._run_cli([
             "enable",
             "--config", str(self.config_path),
@@ -854,6 +930,46 @@ class CliAndE2ETests(unittest.TestCase):
             ("short_flag_separate", ["my-helper", "-t", raw_sec], ["my-helper", "-t", "[REDACTED]"]),
             ("short_flag_equals", ["my-helper", f"-t={raw_sec}"], ["my-helper", "-t=[REDACTED]"]),
             ("short_flag_attached", ["my-helper", f"-t{raw_sec}"], ["my-helper", "-t[REDACTED]"]),
+            (
+                "short_switch_before_single_dash_token_padded_b64",
+                ["token-helper", "-v", "-token", padded_b64],
+                ["token-helper", "-v", "-t[REDACTED]", "[REDACTED]"],
+            ),
+            (
+                "short_switch_before_single_dash_token_unpadded",
+                ["token-helper", "-v", "-token", raw_sec],
+                ["token-helper", "-v", "-t[REDACTED]", "[REDACTED]"],
+            ),
+            (
+                "short_switch_before_single_dash_token_equals_padded_b64",
+                ["token-helper", "-v", f"-token={padded_b64}"],
+                ["token-helper", "-v", "-t[REDACTED]"],
+            ),
+            (
+                "short_switch_before_short_token_flag_padded_b64",
+                ["token-helper", "-v", "-t", padded_b64],
+                ["token-helper", "-v", "-t", "[REDACTED]"],
+            ),
+            (
+                "short_switch_before_header_flag",
+                ["token-helper", "-v", "-H", f"Authorization: Basic {padded_b64}"],
+                ["token-helper", "-v", "-H", "[REDACTED]"],
+            ),
+            (
+                "short_switch_chain_before_token_preserves_safe_project",
+                ["token-helper", "-v", "-s", "-token", padded_b64, "--project", "my-proj"],
+                ["token-helper", "-v", "-s", "-t[REDACTED]", "[REDACTED]", "--project", "my-proj"],
+            ),
+            (
+                "bare_positional_padded_b64_single_eq",
+                ["token-helper", padded_b64],
+                ["token-helper", "[REDACTED]"],
+            ),
+            (
+                "bare_positional_padded_b64_double_eq",
+                ["token-helper", double_padded_b64],
+                ["token-helper", "[REDACTED]"],
+            ),
             (
                 "short_flag_attached_basic_base64_padding",
                 ["curl", "-HAuthorization: Basic dXNlcjpwYXNz=="],
@@ -922,7 +1038,7 @@ class CliAndE2ETests(unittest.TestCase):
         for label, cmd, expected in redaction_cases:
             with self.subTest(case=label):
                 self._set_global_token_command(cmd)
-                for args in (["status", "--json"], ["projects", "--json"]):
+                for args in (["status"], ["status", "--json"], ["projects", "--json"]):
                     proc = self._run_cli(
                         [
                             *args,
@@ -938,15 +1054,30 @@ class CliAndE2ETests(unittest.TestCase):
                         "ZGVhZGJlZWY",
                         "supersecret",
                         "secret-positional",
+                        padded_b64,
+                        padded_b64.rstrip("="),
+                        double_padded_b64,
+                        double_padded_b64.rstrip("="),
                     ):
                         self.assertNotIn(leaked, proc.stdout)
-                    parsed = json.loads(proc.stdout)
-                    actual = (
-                        parsed["access_token_command"]
-                        if args[0] == "status"
-                        else parsed["defaults"]["access_token_command"]
-                    )
-                    self.assertEqual(actual, expected)
+                    if "--json" in args:
+                        parsed = json.loads(proc.stdout)
+                        actual = (
+                            parsed["access_token_command"]
+                            if args[0] == "status"
+                            else parsed["defaults"]["access_token_command"]
+                        )
+                        self.assertEqual(actual, expected)
+                    else:
+                        ts_lines = [
+                            line for line in proc.stdout.splitlines()
+                            if line.lstrip().startswith("token source")
+                        ]
+                        self.assertEqual(len(ts_lines), 1, proc.stdout)
+                        self.assertEqual(
+                            ts_lines[0].split(":", 1)[1].strip(),
+                            "access_token_command (" + " ".join(expected) + ")",
+                        )
 
         # String-form and list-form leading env assignments and malformed
         # unclosed quotes must never promote quoted continuation tokens into
@@ -1127,6 +1258,42 @@ class CliAndE2ETests(unittest.TestCase):
                 ["C:\\Users\\me\\tool.exe", "--project", "my-proj"],
                 ["C:\\Users\\me\\tool.exe", "--project", "my-proj"],
                 (),
+            ),
+            (
+                "string_form_short_switch_before_token_padded_b64",
+                f"token-helper -v -token {padded_b64}",
+                ["token-helper", "-v", "-t[REDACTED]", "[REDACTED]"],
+                (padded_b64, padded_b64.rstrip("=")),
+            ),
+            (
+                "string_form_short_switch_before_token_double_padded_b64",
+                f"token-helper -v -token {double_padded_b64}",
+                ["token-helper", "-v", "-t[REDACTED]", "[REDACTED]"],
+                (double_padded_b64, double_padded_b64.rstrip("=")),
+            ),
+            (
+                "list_form_leading_env_equals_value_preserves_exec_and_project",
+                ["FOO==", "token-helper", "--project", "my-proj"],
+                ["FOO=[REDACTED]", "token-helper", "--project", "my-proj"],
+                (),
+            ),
+            (
+                "list_form_short_switch_before_token_and_safe_subcommand_value",
+                ["token-helper", "-v", "-token", "auth"],
+                ["token-helper", "-v", "-t[REDACTED]", "[REDACTED]"],
+                ("auth",),
+            ),
+            (
+                "list_form_short_switch_before_header_and_safe_subcommand_value",
+                ["token-helper", "-v", "-H", "auth"],
+                ["token-helper", "-v", "-H", "[REDACTED]"],
+                ("auth",),
+            ),
+            (
+                "list_form_short_switch_before_token_unclosed_quote",
+                ["token-helper", "-v", "-token", '"secret1', "--project", "secret2"],
+                ["token-helper", "-v", "-t[REDACTED]", "[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("secret1", "--project", "secret2"),
             ),
             (
                 "list_form_windows_dir_arg_with_trailing_backslash_preserves_project",
