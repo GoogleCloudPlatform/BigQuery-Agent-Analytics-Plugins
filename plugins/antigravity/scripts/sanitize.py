@@ -218,13 +218,20 @@ _SK_GENERIC_UNBOUNDED_RE = re.compile(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}
 _SK_GENERIC_PREFIX_RE = re.compile(r"sk-(?:proj-|svcacct-)?")
 
 # Bearer / Basic auth headers (zero backreferences -> strictly O(n)).
+# Also matches a glued `[REDACTED...]<tail>` so Pass 2 in redact_diagnostic
+# masks secret tails left behind after NUL clamping while remaining idempotent
+# on standalone `[REDACTED]`.
 _BEARER_BASIC_RE = re.compile(
     r"(?i)\b(Bearer|Basic)([ \t]+)"
-    r"(?:\"[A-Za-z0-9._~+/=-]{6,}\"|'[A-Za-z0-9._~+/=-]{6,}'|[A-Za-z0-9._~+/=-]{6,})"
+    r"(?:\"[A-Za-z0-9._~+/=-]{6,}\"|'[A-Za-z0-9._~+/=-]{6,}'"
+    r"|\[REDACTED(?::[a-z0-9-]+)?\][A-Za-z0-9._~+/=-]+"
+    r"|[A-Za-z0-9._~+/=-]{6,})"
 )
 _BEARER_BASIC_SCHEME_RE = re.compile(r"(?i)(?:Bearer|Basic)")
 _BEARER_BASIC_VAL_RE = re.compile(
-    r"\"[A-Za-z0-9._~+/=-]{6,}\"|'[A-Za-z0-9._~+/=-]{6,}'|[A-Za-z0-9._~+/=-]{6,}"
+    r"\"[A-Za-z0-9._~+/=-]{6,}\"|'[A-Za-z0-9._~+/=-]{6,}'"
+    r"|\[REDACTED(?::[a-z0-9-]+)?\][A-Za-z0-9._~+/=-]+"
+    r"|[A-Za-z0-9._~+/=-]{6,}"
 )
 
 # URL userinfo credentials: scheme://user:pass@host.
@@ -1747,7 +1754,7 @@ def _is_escaped_assign_break(
   n = len(text)
   if after >= n or text[after] in stop_chars:
     return True
-  if text.startswith(("\\r", "\\n", "\\t", '\\"', "\\'", "--"), after):
+  if text.startswith(("\\r", "\\n", "\\t", '\\"', "\\'", "--", "[REDACTED"), after):
     return True
   if text.startswith(_ESCAPE_SECRET_PREFIXES, after) or (
       text[after : after + 17]
@@ -1756,6 +1763,33 @@ def _is_escaped_assign_break(
   ):
     return True
   return _SENSITIVE_HEADER_RE.match(text, after) is not None
+
+
+def _advance_cli_quote_cursor(
+    text: str, cursor: list[int], target: int
+) -> tuple[int, int]:
+  """Advances a monotonic per-line [pos, dq_open, sq_open] cursor to target in O(n) total."""
+  pos, dq_open, sq_open = cursor[0], cursor[1], cursor[2]
+  n = min(target, len(text))
+  while pos < n:
+    ch = text[pos]
+    if ch in ("\r", "\n"):
+      dq_open = 0
+      sq_open = 0
+      pos += 1
+      continue
+    if ch == "\\" and dq_open and pos + 1 < n:
+      pos += 2
+      continue
+    if ch == '"' and not sq_open:
+      dq_open ^= 1
+    elif ch == "'" and not dq_open:
+      sq_open ^= 1
+    pos += 1
+  cursor[0] = pos
+  cursor[1] = dq_open
+  cursor[2] = sq_open
+  return dq_open, sq_open
 
 
 def _scan_assign_val_end(
@@ -1767,6 +1801,7 @@ def _scan_assign_val_end(
     nul_bounds: tuple[int, ...] = (),
     *,
     stop_at_start_nul: bool = False,
+    quote_cursor: list[int] | None = None,
 ) -> int:
   """Scans quoted or unquoted assignment value end monotonically in O(value_len)."""
   n = len(text)
@@ -1807,6 +1842,11 @@ def _scan_assign_val_end(
   i = val_start
   while i < n:
     ch = text[i]
+    if ch == "[":
+      rm = _REDACTED_VALUE_RE.match(text, i, n)
+      if rm is not None:
+        i = rm.end()
+        continue
     if ch in stop_chars or ch.isspace():
       break
     if ch == "\\":
@@ -1832,17 +1872,33 @@ def _scan_assign_val_end(
           or _SENSITIVE_HEADER_RE.match(text, i + 1)
       ):
         return i + 1
-      if i + 1 < n and text[i + 1] in ('"', "'") and stop_chars is _CLI_STOP_CHARS:
+      if (
+          i + 1 < n
+          and text[i + 1] in ('"', "'")
+          and stop_chars is _CLI_STOP_CHARS
+          and text[i - 1] != "="
+      ):
         q = text[i + 1]
-        if line_cache is not None:
-          if line_cache[0] <= i + 1:
-            line_cache[0] = _line_stop(text, i + 2)
-          q_limit = min(line_cache[0], n)
+        if quote_cursor is not None:
+          dq_open, sq_open = _advance_cli_quote_cursor(text, quote_cursor, i + 1)
         else:
-          q_limit = min(_line_stop(text, i + 2), n)
-        q_end = text.find(q, i + 2, q_limit)
-        if q_end != -1:
-          return q_end + 1
+          dq_open, sq_open = 0, 0
+        # Never treat a closing quote of an enclosing JSON string or shell
+        # command as opening an embedded quoted assignment value.
+        can_open_embedded = (
+            (q == '"' and not dq_open and not sq_open)
+            or (q == "'" and not sq_open)
+        )
+        if can_open_embedded:
+          if line_cache is not None:
+            if line_cache[0] <= i + 1:
+              line_cache[0] = _line_stop(text, i + 2)
+            q_limit = min(line_cache[0], n)
+          else:
+            q_limit = min(_line_stop(text, i + 2), n)
+          q_end = text.find(q, i + 2, q_limit)
+          if q_end != -1:
+            return q_end + 1
     i += 1
   return i
 
@@ -2241,6 +2297,16 @@ def _collect_redaction_spans(
         if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < val_end_limit:
           val_end_limit = nul_bounds[nb_idx]
       vm = _BEARER_BASIC_VAL_RE.match(text, cur, val_end_limit)
+      if vm is None and cur < val_end_limit and text[cur] in ('"', "'"):
+        # If val_end_limit clipped before the closing quote of a quoted
+        # Bearer/Basic token (e.g. 'Bearer "abcdef\x00"'), match the unquoted
+        # token body inside the quote up to the NUL boundary (strictly O(n)).
+        inner_limit = n
+        if nul_bounds:
+          nb_inner = bisect_left(nul_bounds, cur + 7)
+          if nb_inner < len(nul_bounds) and nul_bounds[nb_inner] < inner_limit:
+            inner_limit = nul_bounds[nb_inner]
+        vm = _BEARER_BASIC_VAL_RE.match(text, cur + 1, inner_limit)
       if vm is None:
         pos = cur
         continue
@@ -2348,6 +2414,7 @@ def _collect_redaction_spans(
 
   cli_line_cache = [-1]
   cli_no_quote: dict[str, int] = {}
+  cli_quote_cursor = [0, 0, 0]
   if "--" in text:
     cli_pos = 0
     while cli_pos < n:
@@ -2380,18 +2447,22 @@ def _collect_redaction_spans(
             cli_pos = b
             handled_boundary = True
             break
-          if text.startswith("[REDACTED", b):
-            continue
           if not is_sensitive_key(text[f_start + 2 : b]):
             continue
           val_end = _scan_assign_val_end(
-              text, b, _CLI_STOP_CHARS, cli_line_cache, cli_no_quote, nul_bounds
+              text,
+              b,
+              _CLI_STOP_CHARS,
+              cli_line_cache,
+              cli_no_quote,
+              nul_bounds,
+              quote_cursor=cli_quote_cursor,
           )
           if val_end <= b:
             continue
           val = text[b:val_end]
           if (
-              val.startswith("[REDACTED")
+              _REDACTED_VALUE_RE.fullmatch(val)
               or val in ('""', "''")
               or val.startswith("--")
               or (val == "-" and val_end < f_end_eff)
@@ -2428,6 +2499,7 @@ def _collect_redaction_spans(
             cli_no_quote,
             nul_bounds,
             stop_at_start_nul=True,
+            quote_cursor=cli_quote_cursor,
         )
         if val_end <= val_start:
           cli_pos = dd if dd != -1 else val_start
@@ -2441,10 +2513,14 @@ def _collect_redaction_spans(
             and is_sensitive_key(flag_name + val.rstrip("="))
         ):
           if val.endswith("="):
+            after_eq = val_end
+            while after_eq < n and after_eq in nul_bounds_set:
+              after_eq += 1
             if (
                 not val.endswith("==")
-                and val_end < n
-                and text[val_end] not in ("=", " ", "\t", "\r", "\n")
+                and after_eq < n
+                and text[after_eq] not in ("=", " ", "\t", "\r", "\n")
+                and not text.startswith("--", after_eq)
             ):
               followed_by_eq = True
           elif (
@@ -2453,15 +2529,16 @@ def _collect_redaction_spans(
               and text[val_end + 1] == "="
           ):
             after_eq = val_end + 2
-            if after_eq in nul_bounds_set:
+            while after_eq < n and after_eq in nul_bounds_set:
               after_eq += 1
             if (
                 after_eq < n
                 and text[after_eq] not in ("=", " ", "\t", "\r", "\n")
+                and not text.startswith("--", after_eq)
             ):
               followed_by_eq = True
         if (
-            val.startswith("[REDACTED")
+            _REDACTED_VALUE_RE.fullmatch(val)
             or val in ('""', "''")
             or (sep != "=" and val == "=")
             or followed_by_eq
@@ -2578,7 +2655,7 @@ def _collect_redaction_spans(
         pos = eq + 1
         continue
       val = text[val_start:val_end]
-      if val in ('""', "''") or val.startswith("[REDACTED"):
+      if val in ('""', "''") or _REDACTED_VALUE_RE.fullmatch(val):
         pos = val_end
         continue
       if p_idx < n_prior and prior_starts[p_idx] <= val_start and prior_ends[p_idx] >= val_end:

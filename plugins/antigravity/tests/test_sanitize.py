@@ -305,8 +305,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
 
     w_5k, _ = measure_work(adv_5k)
     w_20k, _ = measure_work(adv_20k)
+    self.assertGreater(w_5k, 0)
+    self.assertGreater(w_20k, 0)
     self.assertLessEqual(
-        w_20k / max(w_5k, 1),
+        w_20k / w_5k,
         5.5,
         f"Non-linear scaling: w5k={w_5k} w20k={w_20k}",
     )
@@ -331,8 +333,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       with self.subTest(header_payload=label):
         w_small, _ = measure_work(build(500))
         w_large, _ = measure_work(build(2_000))
+        self.assertGreater(w_small, 0, f"{label}: vacuous small work=0")
+        self.assertGreater(w_large, 0, f"{label}: vacuous large work=0")
         self.assertLessEqual(
-            w_large / max(w_small, 1),
+            w_large / w_small,
             5.5,
             f"{label}: non-linear work small={w_small} large={w_large}",
         )
@@ -1427,12 +1431,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       c_bearer = _CountingRegex(sanitize._BEARER_BASIC_VAL_RE)
       c_hdr = _CountingRegex(sanitize._SENSITIVE_HEADER_UNBOUNDED_RE)
       c_cli = _CountingRegex(sanitize._CLI_FLAG_NAME_RE)
+      st = sanitize.SanitizeStats()
       with mock.patch.object(sanitize, "_build_views", side_effect=_counting_views), \
           mock.patch.object(sanitize, "_scan_assign_val_end", side_effect=_counting_assign), \
           mock.patch.object(sanitize, "_BEARER_BASIC_VAL_RE", c_bearer), \
           mock.patch.object(sanitize, "_SENSITIVE_HEADER_UNBOUNDED_RE", c_hdr), \
           mock.patch.object(sanitize, "_CLI_FLAG_NAME_RE", c_cli):
-        out = sanitize.redact_text(payload)
+        out = sanitize.redact_text(payload, stats=st)
       find_work = sum(
           wc.find_calls + wc.find_scanned_chars + wsp.find_calls + wsp.find_scanned_chars
           for wc, wsp in views
@@ -1446,6 +1451,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           + c_hdr.matched_chars
           + c_cli.calls
           + c_cli.matched_chars
+          + st.redactions
       )
       return work, out
 
@@ -1490,7 +1496,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             ["x" * 20],
         ),
         "ghp_tokens_linear": (
-            lambda n: ("ghp_" + ("A" * 36) + " ") * n,
+            lambda n: ("ghp_" + ("A" * 36) + "\x1b[0m ") * n,
             500,
             2_000,
             ["AAAA" * 4],
@@ -1502,13 +1508,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             ["BBBB" * 4],
         ),
         "cli_quoted_values": (
-            lambda n: ('--api-key "' + ("x" * 20) + '" ') * n,
+            lambda n: ('--api-key\x1b[0m "' + ("x" * 20) + '" ') * n,
             250,
             1_000,
             ["x" * 20],
         ),
         "env_quoted_values": (
-            lambda n: ('token="' + ("x" * 20) + '" ') * n,
+            lambda n: ('token\x1b[0m="' + ("x" * 20) + '" ') * n,
             250,
             1_000,
             ["x" * 20],
@@ -1527,8 +1533,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         for secret in forbidden:
           self.assertNotIn(secret, out_small)
           self.assertNotIn(secret, out_large)
+        self.assertGreater(w_small, 0, f"{label}: vacuous small work=0")
+        self.assertGreater(w_large, 0, f"{label}: vacuous large work=0")
         self.assertLessEqual(
-            w_large / max(w_small, 1),
+            w_large / w_small,
             5.5,
             f"{label}: non-linear ANSI work small={w_small} large={w_large}",
         )
@@ -2497,15 +2505,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
 
       c_temp = _CountingRegex(sanitize._TEMP_PREFIX_RE)
       c_temp_tail = _CountingRegex(sanitize._TEMP_TAIL_UNBOUNDED_RE)
+      st = sanitize.SanitizeStats()
       with mock.patch.object(sanitize, "_build_views", side_effect=_counting_views), \
           mock.patch.object(sanitize, "_TEMP_PREFIX_RE", c_temp), \
           mock.patch.object(sanitize, "_TEMP_TAIL_UNBOUNDED_RE", c_temp_tail):
-        res = sanitize.redact_text(payload)
+        res = sanitize.redact_text(payload, stats=st)
       find_work = sum(
           wc.find_calls + wc.find_scanned_chars + wsp.find_calls + wsp.find_scanned_chars
           for wc, wsp in views
       )
-      return find_work + c_temp.matched_chars + c_temp_tail.matched_chars, res
+      return find_work + c_temp.matched_chars + c_temp_tail.matched_chars + st.redactions, res
 
     for name, builder, n_small, n_large in (
         ("straddle_ghp", lambda n: f"{ghp}\x1b[0mfoo\x1b[0m" * n, 100, 400),
@@ -2516,8 +2525,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       with self.subTest(scaling=name):
         w_small, _ = _measure_straddle_work(builder(n_small))
         w_large, res = _measure_straddle_work(builder(n_large))
+        self.assertGreater(w_small, 0, f"{name}: vacuous small work=0")
+        self.assertGreater(w_large, 0, f"{name}: vacuous large work=0")
         self.assertLessEqual(
-            w_large / max(w_small, 1),
+            w_large / w_small,
             5.5,
             f"{name}: non-linear work small={w_small} large={w_large}",
         )
@@ -2640,6 +2651,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("ansi_mid_only", '--api-key\x1b[31m-foo="secret_val"', True),
         ("nul_mid_eq_unq", "--api-key\x00-foo\x00=secret_val", True),
         ("nul_mid_eq_nul_val", '--api-key\x00-foo\x00=\x00"secret_val"', False),
+        ("nul_mid_attached_eq_nul_q", '--api-key\x00-foo=\x00"secret_val"', False),
+        ("nul_mid_attached_eq_nul_unq", "--api-key\x00-foo=\x00secret_val", False),
     )
     for label, raw_sub, check_redact_text in subflag_cases:
       with self.subTest(subflag=label):
@@ -2651,6 +2664,65 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertNotIn("secret_val", out_rd)
         self.assertNotIn("\x00", out_rd)
         self.assertIn("[REDACTED]", out_rd)
+
+    # Trailing '=' base64 padding before a closing quote in JSON or a quoted
+    # shell command MUST NOT swallow the closing quote or leak following secrets.
+    json_padded = '{"cmd": "--api-key dXNlcjpwYXNz=", "status": "ok"}'
+    out_json_padded = sanitize.redact_text(json_padded)
+    self.assertEqual(
+        out_json_padded,
+        '{"cmd": "--api-key [REDACTED]", "status": "ok"}',
+    )
+    self.assertEqual(
+        json.loads(out_json_padded),
+        {"cmd": "--api-key [REDACTED]", "status": "ok"},
+    )
+    shell_padded = 'sh -c "curl --token dXNlcjpwYXNz=" && curl --api-key "SECRET_2"'
+    out_shell_padded = sanitize.redact_text(shell_padded)
+    self.assertNotIn("dXNlcjpwYXNz", out_shell_padded)
+    self.assertNotIn("SECRET_2", out_shell_padded)
+    self.assertEqual(
+        out_shell_padded,
+        'sh -c "curl --token [REDACTED]" && curl --api-key [REDACTED]',
+    )
+    self.assertEqual(
+        sanitize.redact_text("--api-key\x00-abc123=\x00--verbose"),
+        "--api-key\x00[REDACTED]\x00--verbose",
+    )
+
+    # Sporadic or short (<4 char) NUL-interleaved values in diagnostics MUST
+    # NOT leak secret tails after control stripping and MUST stay idempotent.
+    sporadic_tail_cases = (
+        ("env_nul", "api_key=sec\x00ret_value_99", ("sec", "ret_value_99"), "api_key=[REDACTED]"),
+        ("cli_eq_nul", "--api-key=sec\x00ret_value_99", ("sec", "ret_value_99"), "--api-key=[REDACTED]"),
+        ("cli_sp_nul", "--api-key sec\x00ret_value_99", ("sec", "ret_value_99"), "--api-key [REDACTED]"),
+        ("bearer_nul", "Bearer abcdef\x00ghijkl99", ("abcdef", "ghijkl99"), "Bearer [REDACTED]"),
+        ("basic_nul", "Basic dXNlcjp\x00wYXNzOTk=", ("dXNlcjp", "wYXNzOTk"), "Basic [REDACTED]"),
+        ("auth_bearer_nul", "Authorization: Bearer abc\x00def123", ("abc", "def123"), "Authorization: [REDACTED]"),
+        ("env_short_u16", "api_key=a\x00b\x00c", ("bc",), "api_key=[REDACTED]"),
+        ("env_quoted_nul", 'api_key="sec\x00ret_value_99"', ("sec", "ret_value_99"), "api_key=[REDACTED]"),
+    )
+    for label, raw_sp, forbidden_parts, expected_sp in sporadic_tail_cases:
+      with self.subTest(sporadic_tail=label):
+        out_sp = sanitize.redact_diagnostic(raw_sp, max_chars=500)
+        for part in forbidden_parts:
+          self.assertNotIn(part, out_sp)
+        self.assertEqual(out_sp, expected_sp)
+        self.assertEqual(sanitize.redact_diagnostic(out_sp, max_chars=500), out_sp)
+        idem_st = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out_sp, stats=idem_st), out_sp)
+        self.assertEqual(idem_st.redactions, 0)
+
+    # Quoted Bearer/Basic tokens containing NUL before the closing quote MUST
+    # still be redacted cleanly in redact_text().
+    for label, raw_qb, expected_qb in (
+        ("quoted_bearer_dq", 'Bearer "abcdef\x00"', 'Bearer "[REDACTED]\x00"'),
+        ("quoted_bearer_sq", "Bearer 'abcdef\x00'", "Bearer '[REDACTED]\x00'"),
+        ("quoted_basic_dq", 'Basic "dXNlcjpwYXNz\x00"', 'Basic "[REDACTED]\x00"'),
+    ):
+      with self.subTest(quoted_bearer_nul=label):
+        out_qb = sanitize.redact_text(raw_qb)
+        self.assertEqual(out_qb, expected_qb)
 
     # End-to-end: failing access_token_command writing UTF-16LE stderr MUST be
     # redacted in both the raised TokenError and state.append_error_log().
