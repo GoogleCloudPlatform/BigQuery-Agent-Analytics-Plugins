@@ -715,7 +715,7 @@ class _HeaderScanContext:
     self.line_start = 0
     self.line_stop = -1
     self.trimmed_line_stop = -1
-    self.char_cache: dict[str, int] = {}
+    self.char_cache: dict[str, tuple[int, int]] = {}
     self.line_has_http = False
     self.http_search_pos = 0
     self.http_blank_pos = 0
@@ -821,16 +821,24 @@ class _HeaderScanContext:
 
 
 def _find_cached(
-    text: str, ch: str, pos: int, stop: int, cache: dict[str, int] | None
+    text: str,
+    ch: str,
+    pos: int,
+    stop: int,
+    cache: dict[str, tuple[int, int]] | None,
 ) -> int:
   """Monotonic per-line cached ``text.find(ch, pos, stop)`` for O(n) scans."""
   if cache is None:
     return text.find(ch, pos, stop)
-  cached = cache.get(ch, -2)
-  if cached == -1 or cached >= pos:
-    return cached
+  entry = cache.get(ch)
+  if entry is not None:
+    cached_idx, cached_stop = entry
+    if cached_idx >= pos:
+      return cached_idx if cached_idx < stop else -1
+    if cached_idx == -1 and cached_stop >= stop:
+      return -1
   found = text.find(ch, pos, stop)
-  cache[ch] = found
+  cache[ch] = (found, stop)
   return found
 
 
@@ -840,7 +848,7 @@ def _header_value_stop(
     stop: int,
     closer: str,
     outer_closer: str = "",
-    char_cache: dict[str, int] | None = None,
+    char_cache: dict[str, tuple[int, int]] | None = None,
     http_block_eol: str = "",
 ) -> int:
   """Returns the exclusive end of a header value starting at `start`.
@@ -1769,7 +1777,7 @@ def _scan_assign_val_end(
   i = val_start
   while i < n:
     ch = text[i]
-    if ch in stop_chars:
+    if ch in stop_chars or ch.isspace():
       break
     if ch == "\\":
       j = i + 1
@@ -1806,16 +1814,25 @@ def _scan_safe_telemetry_val(
 ) -> int:
   """Records numeric glue end and interior token/header glue anchors in O(1) amortized."""
   n = len(text)
-  if val_start >= n or text[val_start] in _ENV_STOP_CHARS:
+  if val_start >= n or text[val_start] in _ENV_STOP_CHARS or text[val_start].isspace():
     return safe_floor
   if text[val_start].isdigit():
     gpos = val_start
     while gpos < n and text[gpos].isdigit():
       gpos += 1
-    if gpos < n and text[gpos] not in _ENV_STOP_CHARS and text[gpos] != "\\":
+    if (
+        gpos < n
+        and text[gpos] not in _ENV_STOP_CHARS
+        and not text[gpos].isspace()
+        and text[gpos] != "\\"
+    ):
       out_bounds.add(gpos)
   scan_limit = val_start
-  while scan_limit < n and text[scan_limit] not in _ENV_STOP_CHARS:
+  while (
+      scan_limit < n
+      and text[scan_limit] not in _ENV_STOP_CHARS
+      and not text[scan_limit].isspace()
+  ):
     if text[scan_limit] == "=" or text[scan_limit] == "\\":
       break
     scan_limit += 1
@@ -2177,15 +2194,16 @@ def _collect_redaction_spans(
       if not has_sep:
         pos = sm.end()
         continue
-      vm = _BEARER_BASIC_VAL_RE.match(text, cur)
+      val_end_limit = n
+      if nul_bounds:
+        nb_idx = bisect_left(nul_bounds, cur + 6)
+        if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < val_end_limit:
+          val_end_limit = nul_bounds[nb_idx]
+      vm = _BEARER_BASIC_VAL_RE.match(text, cur, val_end_limit)
       if vm is None:
         pos = cur
         continue
       v_start, v_end = vm.start(), vm.end()
-      if nul_bounds:
-        nb_idx = bisect_left(nul_bounds, v_start + 6)
-        if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < v_end:
-          v_end = nul_bounds[nb_idx]
       c_s, c_e = _covering_interval(pre_starts, pre_ends, v_start)
       if c_e != -1 and c_e < v_end and _BEARER_BASIC_SCHEME_RE.match(text, c_e):
         pos = c_e
@@ -2612,9 +2630,17 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
   # remaining ANSI escape sequences and control characters.
   cleaned = _DIAGNOSTIC_WS_RE.sub(" ", window)
   cleaned = redact_text(cleaned)
-  if "\x1b" in cleaned:
-    cleaned = _ANSI_ESCAPE_RE.sub(" ", cleaned)
-  cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
+  stripped = cleaned
+  if "\x1b" in stripped:
+    stripped = _ANSI_ESCAPE_RE.sub(" ", stripped)
+  stripped = _CONTROL_CHARS_RE.sub("", stripped)
+  if stripped != cleaned:
+    # Re-run redaction on the control-stripped diagnostic text so UTF-16LE /
+    # NUL-interleaved stderr headers or quoted assignments rejoined when
+    # control chars are removed are still masked before logging.
+    cleaned = redact_text(stripped)
+  else:
+    cleaned = stripped
   cleaned = " ".join(cleaned.split())
   if max_chars > 0 and (len(cleaned) > max_chars or pre_cut):
     if pre_cut:

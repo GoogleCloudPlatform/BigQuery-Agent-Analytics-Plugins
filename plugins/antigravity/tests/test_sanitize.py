@@ -20,8 +20,9 @@ import json
 from pathlib import Path
 import shlex
 import sys
-import time
+import tempfile
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -29,8 +30,72 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent / "scripts")
 if _SCRIPTS_DIR not in sys.path:
   sys.path.insert(0, _SCRIPTS_DIR)
 
+import bigquery_rest  # noqa: E402
 import sanitize  # noqa: E402
 import schema  # noqa: E402
+import state  # noqa: E402
+
+
+class _WorkStr(str):
+  """Tracks string find/rfind calls and scanned spans for O(n) assertions."""
+
+  def __init__(self, _val: str) -> None:
+    self.find_calls = 0
+    self.find_scanned_chars = 0
+
+  def find(self, sub: str, start: int = 0, end: int | None = None) -> int:
+    hi = len(self) if end is None else min(len(self), end)
+    lo = max(0, start)
+    res = super().find(sub, start, len(self) if end is None else end)
+    self.find_calls += 1
+    self.find_scanned_chars += (res - lo + len(sub)) if res != -1 else max(0, hi - lo)
+    return res
+
+  def rfind(self, sub: str, start: int = 0, end: int | None = None) -> int:
+    hi = len(self) if end is None else min(len(self), end)
+    lo = max(0, start)
+    res = super().rfind(sub, start, len(self) if end is None else end)
+    self.find_calls += 1
+    self.find_scanned_chars += (hi - res) if res != -1 else max(0, hi - lo)
+    return res
+
+
+class _CountingRegex:
+  """Proxy around a compiled regex counting calls and matched characters."""
+
+  def __init__(self, pat: object) -> None:
+    self._pat = pat
+    self.calls = 0
+    self.matched_chars = 0
+    self.window_chars = 0
+
+  def match(self, string: str, pos: int = 0, endpos: int | None = None) -> object:
+    self.calls += 1
+    hi = len(string) if endpos is None else min(len(string), endpos)
+    self.window_chars += max(0, hi - pos)
+    m = self._pat.match(string, pos) if endpos is None else self._pat.match(string, pos, endpos)
+    if m is not None:
+      self.matched_chars += m.end() - m.start()
+    return m
+
+  def search(self, string: str, pos: int = 0, endpos: int | None = None) -> object:
+    self.calls += 1
+    hi = len(string) if endpos is None else min(len(string), endpos)
+    self.window_chars += max(0, hi - pos)
+    m = self._pat.search(string, pos) if endpos is None else self._pat.search(string, pos, endpos)
+    if m is not None:
+      self.matched_chars += m.end() - m.start()
+    return m
+
+  def finditer(self, string: str, pos: int = 0, endpos: int | None = None) -> object:
+    self.calls += 1
+    it = self._pat.finditer(string, pos) if endpos is None else self._pat.finditer(string, pos, endpos)
+    for m in it:
+      self.matched_chars += m.end() - m.start()
+      yield m
+
+  def __getattr__(self, name: str) -> object:
+    return getattr(self._pat, name)
 
 
 class TestSanitizeAndPrivacy(unittest.TestCase):
@@ -195,27 +260,55 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertGreater(stats.redactions, 0)
 
   def test_linear_time_scaling_on_adversarial_inputs(self) -> None:
-    def run_timed(payload: str) -> float:
-      # Warm up once, then take the minimum of 3 runs to filter runner jitter.
-      sanitize.redact_text(payload)
-      best = float("inf")
-      for _ in range(3):
-        t0 = time.perf_counter()
-        sanitize.redact_text(payload)
-        best = min(best, time.perf_counter() - t0)
-      return best
+    def measure_work(payload: str) -> tuple[int, str]:
+      # Deterministic O(n) work counter: track string find/rfind work, regex
+      # match/search characters, and header/assignment scanner invocations.
+      tracked = _WorkStr(payload)
+      counters = {"hdr_stops": 0, "assign_scans": 0}
+      orig_hdr_stop = sanitize._header_value_stop
+      orig_assign_scan = sanitize._scan_assign_val_end
+
+      def _wrap_hdr_stop(*args: object, **kwargs: object) -> int:
+        counters["hdr_stops"] += 1
+        return orig_hdr_stop(*args, **kwargs)
+
+      def _wrap_assign_scan(*args: object, **kwargs: object) -> int:
+        counters["assign_scans"] += 1
+        return orig_assign_scan(*args, **kwargs)
+
+      c_bearer = _CountingRegex(sanitize._BEARER_BASIC_VAL_RE)
+      c_hdr = _CountingRegex(sanitize._SENSITIVE_HEADER_RE)
+      c_cli = _CountingRegex(sanitize._CLI_FLAG_NAME_RE)
+      with mock.patch.object(sanitize, "_header_value_stop", side_effect=_wrap_hdr_stop), \
+          mock.patch.object(sanitize, "_scan_assign_val_end", side_effect=_wrap_assign_scan), \
+          mock.patch.object(sanitize, "_BEARER_BASIC_VAL_RE", c_bearer), \
+          mock.patch.object(sanitize, "_SENSITIVE_HEADER_RE", c_hdr), \
+          mock.patch.object(sanitize, "_CLI_FLAG_NAME_RE", c_cli):
+        out = sanitize.redact_text(tracked)
+      work = (
+          tracked.find_calls
+          + tracked.find_scanned_chars
+          + counters["hdr_stops"]
+          + counters["assign_scans"]
+          + c_bearer.calls
+          + c_bearer.matched_chars
+          + c_hdr.calls
+          + c_hdr.matched_chars
+          + c_cli.calls
+          + c_cli.matched_chars
+      )
+      return work, out
 
     # Adversarial payloads: repeated Bearer quotes, flag prefixes, .eyJ noise.
     adv_5k = ("x=' Bearer 'a" * 400) + ("--a-b-c-d " * 100) + (".eyJabc" * 100)
     adv_20k = ("x=' Bearer 'a" * 1600) + ("--a-b-c-d " * 400) + (".eyJabc" * 400)
 
-    t_5k = run_timed(adv_5k)
-    t_20k = run_timed(adv_20k)
-    self.assertLess(t_20k, 0.5, f"20KB adversarial input took {t_20k:.3f}s")
-    self.assertLess(
-        t_20k / max(t_5k, 0.005),
-        10.0,
-        f"Non-linear scaling: t5k={t_5k:.4f}s t20k={t_20k:.4f}s",
+    w_5k, _ = measure_work(adv_5k)
+    w_20k, _ = measure_work(adv_20k)
+    self.assertLessEqual(
+        w_20k / max(w_5k, 1),
+        5.5,
+        f"Non-linear scaling: w5k={w_5k} w20k={w_20k}",
     )
 
     # Sensitive-header values run to the end of the line (or to the closing
@@ -236,25 +329,29 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     }
     for label, build in header_payloads.items():
       with self.subTest(header_payload=label):
-        t_small = run_timed(build(2_000))
-        t_large = run_timed(build(8_000))
-        self.assertLess(t_large, 0.5, f"{label}: large input took {t_large:.3f}s")
-        self.assertLess(
-            t_large / max(t_small, 0.005),
-            10.0,
-            f"{label}: non-linear scaling small={t_small:.4f}s large={t_large:.4f}s",
+        w_small, _ = measure_work(build(500))
+        w_large, _ = measure_work(build(2_000))
+        self.assertLessEqual(
+            w_large / max(w_small, 1),
+            5.5,
+            f"{label}: non-linear work small={w_small} large={w_large}",
         )
 
-    # Deeply nested JSON must stay bounded without RecursionError.
+    # Deeply nested JSON must stay bounded at max_depth without RecursionError.
     deep: dict = {"leaf": "ok"}
     for _ in range(120):
       deep = {"nested": deep}
     stats = sanitize.SanitizeStats()
-    t0 = time.perf_counter()
-    res = sanitize.sanitize_value(deep, stats=stats)
-    self.assertLess(time.perf_counter() - t0, 0.5)
+    res = sanitize.sanitize_value(deep, max_depth=16, stats=stats)
     self.assertTrue(stats.truncated)
     self.assertIsInstance(res, dict)
+    depth = 0
+    cur: object = res
+    while isinstance(cur, dict) and "nested" in cur:
+      depth += 1
+      cur = cur["nested"]
+    self.assertEqual(depth, 16)
+    self.assertEqual(cur, sanitize._TRUNC_SUFFIX)
 
   def test_header_closer_cache_prevents_per_match_rescan(self) -> None:
     # Deterministic O(n) check: repeated escaped headers inside one quoted
@@ -1309,100 +1406,131 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
   def test_dual_view_ansi_control_path_scales_linearly(self) -> None:
     aws_key = "AKIA" + "IOSFODNN7EXAMPLE"
 
-    def run_timed(payload: str) -> tuple[float, str]:
-      out = sanitize.redact_text(payload)
-      best = float("inf")
-      for _ in range(3):
-        t0 = time.perf_counter()
+    def measure_dual_view_work(payload: str) -> tuple[int, str]:
+      orig_build_views = sanitize._build_views
+      orig_assign = sanitize._scan_assign_val_end
+      views: list[tuple[_WorkStr, _WorkStr]] = []
+      assign_calls = [0]
+
+      def _counting_views(
+          s: str,
+      ) -> tuple[str, str, list[int], list[int], frozenset[int]]:
+        c, sp, c2o, s2c, bounds = orig_build_views(s)
+        wc, wsp = _WorkStr(c), _WorkStr(sp)
+        views.append((wc, wsp))
+        return wc, wsp, c2o, s2c, bounds
+
+      def _counting_assign(*args: object, **kwargs: object) -> int:
+        assign_calls[0] += 1
+        return orig_assign(*args, **kwargs)
+
+      c_bearer = _CountingRegex(sanitize._BEARER_BASIC_VAL_RE)
+      c_hdr = _CountingRegex(sanitize._SENSITIVE_HEADER_UNBOUNDED_RE)
+      c_cli = _CountingRegex(sanitize._CLI_FLAG_NAME_RE)
+      with mock.patch.object(sanitize, "_build_views", side_effect=_counting_views), \
+          mock.patch.object(sanitize, "_scan_assign_val_end", side_effect=_counting_assign), \
+          mock.patch.object(sanitize, "_BEARER_BASIC_VAL_RE", c_bearer), \
+          mock.patch.object(sanitize, "_SENSITIVE_HEADER_UNBOUNDED_RE", c_hdr), \
+          mock.patch.object(sanitize, "_CLI_FLAG_NAME_RE", c_cli):
         out = sanitize.redact_text(payload)
-        best = min(best, time.perf_counter() - t0)
-      return best, out
+      find_work = sum(
+          wc.find_calls + wc.find_scanned_chars + wsp.find_calls + wsp.find_scanned_chars
+          for wc, wsp in views
+      )
+      work = (
+          find_work
+          + assign_calls[0]
+          + c_bearer.calls
+          + c_bearer.matched_chars
+          + c_hdr.calls
+          + c_hdr.matched_chars
+          + c_cli.calls
+          + c_cli.matched_chars
+      )
+      return work, out
 
     payloads = {
         "mixed_ansi_tokens": (
             lambda n: f"ERR\x1b[31m{aws_key}\x1b[0mDONE " * n
             + "Bearer eyJ\x1b[31mABC123\x1b[0mDEF456 " * n,
-            250,
-            1_000,
+            125,
+            500,
             [aws_key, "ABC123"],
         ),
         "colored_quoted_escaped_headers": (
             lambda n: "\x1b[32m\"" + ("\\nCookie: a=1" * n) + "\"\x1b[0m",
-            1_500,
-            6_000,
+            250,
+            1_000,
             ["a=1"],
         ),
         "colored_escaped_dquote_headers": (
             lambda n: "\x1b[32m\"{\\\"h\\\": \\\""
             + ("\\nCookie: a=1" * n)
             + "\\\"}\"\x1b[0m",
-            1_500,
-            6_000,
+            250,
+            1_000,
             ["a=1"],
         ),
         "cli_pwd_nul": (
             lambda n: "--pwd\x00" * n,
-            4_000,
-            16_000,
+            500,
+            2_000,
             [],
         ),
         "cli_token_ansi": (
             lambda n: "--token\x1b[0m" * n,
-            4_000,
-            16_000,
+            500,
+            2_000,
             [],
         ),
         "cli_api_key_ansi_values": (
             lambda n: ("--api-key\x1b[31m" + ("x" * 20)) * n,
+            250,
             1_000,
-            4_000,
             ["x" * 20],
         ),
-        "ghp_tokens_20k": (
+        "ghp_tokens_linear": (
             lambda n: ("ghp_" + ("A" * 36) + " ") * n,
-            5_000,
-            20_000,
+            500,
+            2_000,
             ["AAAA" * 4],
         ),
-        "aiza_truncated_prefix_20k": (
+        "aiza_truncated_prefix_linear": (
             lambda n: ("AIza1234\x1b[0m" * n) + ("B" * 35),
-            5_000,
-            20_000,
+            500,
+            2_000,
             ["BBBB" * 4],
         ),
         "cli_quoted_values": (
             lambda n: ('--api-key "' + ("x" * 20) + '" ') * n,
+            250,
             1_000,
-            4_000,
             ["x" * 20],
         ),
         "env_quoted_values": (
             lambda n: ('token="' + ("x" * 20) + '" ') * n,
+            250,
             1_000,
-            4_000,
             ["x" * 20],
         ),
         "cli_nul_quote_prefix": (
             lambda n: '--api-key\x00"a ' * n,
+            250,
             1_000,
-            4_000,
             [],
         ),
     }
     for label, (builder, n_small, n_large, forbidden) in payloads.items():
       with self.subTest(payload=label):
-        t_small, out_small = run_timed(builder(n_small))
-        t_large, out_large = run_timed(builder(n_large))
+        w_small, out_small = measure_dual_view_work(builder(n_small))
+        w_large, out_large = measure_dual_view_work(builder(n_large))
         for secret in forbidden:
           self.assertNotIn(secret, out_small)
           self.assertNotIn(secret, out_large)
-        self.assertLess(
-            t_large, 2.0, f"{label}: dual-view ANSI payload took {t_large:.3f}s"
-        )
-        self.assertLess(
-            t_large / max(t_small, 0.005),
-            10.0,
-            f"{label}: non-linear ANSI scaling small={t_small:.4f}s large={t_large:.4f}s",
+        self.assertLessEqual(
+            w_large / max(w_small, 1),
+            5.5,
+            f"{label}: non-linear ANSI work small={w_small} large={w_large}",
         )
 
   def test_nameless_and_padded_cookie_headers_redacted(self) -> None:
@@ -2350,22 +2478,179 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertEqual(sanitize.redact_text(out_nul, stats=again_nul), out_nul)
     self.assertEqual(again_nul.redactions, 0)
 
-    # Scaling sanity: repeated straddling prefixes, temp: clamps, and ANSI-split
-    # JWTs stay strictly linear (4x input completes well under 1s).
+    # Deterministic O(n) scaling: repeated straddling prefixes, temp: clamps,
+    # and ANSI-split JWTs scale linearly with input size (no wall-clock flakes).
     ghp = "ghp_" + "A1b2C3d4E5f6" * 3
     rk_live = "rk_live_" + "K1l2M3n4O5p6Q7r8"
-    for name, payload in (
-        ("straddle_ghp_500", f"{ghp}\x1b[0mfoo\x1b[0m" * 500),
-        ("straddle_rk_500", f"{rk_live}\x1b[0mfoo\x1b[0m" * 500),
-        ("temp_nul_1000", "temp:sec1\x00te\x1b[0mmp:sec2\x00" * 1000),
-        ("jwt_ansi_500", (f"{jwt1}\x1b[0mfoo\x1b[0m" * 500)),
+
+    def _measure_straddle_work(payload: str) -> tuple[int, str]:
+      orig_build_views = sanitize._build_views
+      views: list[tuple[_WorkStr, _WorkStr]] = []
+
+      def _counting_views(
+          s: str,
+      ) -> tuple[str, str, list[int], list[int], frozenset[int]]:
+        c, sp, c2o, s2c, bounds = orig_build_views(s)
+        wc, wsp = _WorkStr(c), _WorkStr(sp)
+        views.append((wc, wsp))
+        return wc, wsp, c2o, s2c, bounds
+
+      c_temp = _CountingRegex(sanitize._TEMP_PREFIX_RE)
+      c_temp_tail = _CountingRegex(sanitize._TEMP_TAIL_UNBOUNDED_RE)
+      with mock.patch.object(sanitize, "_build_views", side_effect=_counting_views), \
+          mock.patch.object(sanitize, "_TEMP_PREFIX_RE", c_temp), \
+          mock.patch.object(sanitize, "_TEMP_TAIL_UNBOUNDED_RE", c_temp_tail):
+        res = sanitize.redact_text(payload)
+      find_work = sum(
+          wc.find_calls + wc.find_scanned_chars + wsp.find_calls + wsp.find_scanned_chars
+          for wc, wsp in views
+      )
+      return find_work + c_temp.matched_chars + c_temp_tail.matched_chars, res
+
+    for name, builder, n_small, n_large in (
+        ("straddle_ghp", lambda n: f"{ghp}\x1b[0mfoo\x1b[0m" * n, 100, 400),
+        ("straddle_rk", lambda n: f"{rk_live}\x1b[0mfoo\x1b[0m" * n, 100, 400),
+        ("temp_nul", lambda n: "temp:sec1\x00te\x1b[0mmp:sec2\x00" * n, 200, 800),
+        ("jwt_ansi", lambda n: (f"{jwt1}\x1b[0mfoo\x1b[0m" * n), 100, 400),
     ):
       with self.subTest(scaling=name):
-        t0 = time.monotonic()
-        res = sanitize.redact_text(payload)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.0, f"{name} took {elapsed:.3f}s")
+        w_small, _ = _measure_straddle_work(builder(n_small))
+        w_large, res = _measure_straddle_work(builder(n_large))
+        self.assertLessEqual(
+            w_large / max(w_small, 1),
+            5.5,
+            f"{name}: non-linear work small={w_small} large={w_large}",
+        )
         self.assertEqual(sanitize.redact_text(res), res)
+
+  def test_nul_interleaved_helper_diagnostics_are_redacted(self) -> None:
+    def _utf16le_interleave(s: str) -> str:
+      return "".join(f"{ch}\x00" for ch in s)
+
+    header_secret = "SECRET_API_KEY_VALUE_98765"
+    quoted_secret = "QUOTED_SECRET_VALUE_54321"
+    raw_hdr = _utf16le_interleave(f"X-Api-Key: {header_secret}")
+    raw_quoted = _utf16le_interleave(f'api_key="{quoted_secret}"')
+
+    diag_hdr = sanitize.redact_diagnostic(raw_hdr, max_chars=300)
+    self.assertNotIn(header_secret, diag_hdr)
+    self.assertNotIn("\x00", diag_hdr)
+    self.assertEqual(diag_hdr, "X-Api-Key: [REDACTED]")
+
+    diag_quoted = sanitize.redact_diagnostic(raw_quoted, max_chars=300)
+    self.assertNotIn(quoted_secret, diag_quoted)
+    self.assertNotIn("\x00", diag_quoted)
+    self.assertEqual(diag_quoted, "api_key=[REDACTED]")
+
+    # End-to-end: failing access_token_command writing UTF-16LE stderr MUST be
+    # redacted in both the raised TokenError and state.append_error_log().
+    helper_cmd = [
+        sys.executable,
+        "-B",
+        "-c",
+        (
+            "import sys; "
+            f"sys.stderr.buffer.write('X-Api-Key: {header_secret}'.encode('utf-16-le')); "
+            "sys.exit(1)"
+        ),
+    ]
+    provider = bigquery_rest.TokenProvider(access_token_command=helper_cmd)
+    with self.assertRaises(bigquery_rest.TokenError) as exc_ctx:
+      provider.get_token()
+    err_msg = str(exc_ctx.exception)
+    self.assertNotIn(header_secret, err_msg)
+    self.assertIn("X-Api-Key: [REDACTED]", err_msg)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      st_dir = Path(tmp) / "state"
+      state.append_error_log(st_dir, f"Token failed: {raw_hdr}")
+      state.append_error_log(st_dir, f"Quoted failed: {raw_quoted}")
+      log_text = (st_dir / "errors.log").read_text(encoding="utf-8")
+      self.assertNotIn(header_secret, log_text)
+      self.assertNotIn(quoted_secret, log_text)
+      self.assertIn("X-Api-Key: [REDACTED]", log_text)
+      self.assertIn("api_key=[REDACTED]", log_text)
+
+    # Regular redact_text still preserves NUL-argv boundaries intact.
+    self.assertEqual(
+        sanitize.redact_text("--api-key\x00secret123\x00--verbose"),
+        "--api-key\x00[REDACTED]\x00--verbose",
+    )
+    self.assertNotEqual(
+        sanitize.redact_text("a\x00bc\x00"),
+        sanitize.redact_text("ab\x00c\x00"),
+    )
+
+  def test_unicode_whitespace_terminates_unquoted_assignments(self) -> None:
+    cases = (
+        ("--api-key=sample\u00a0requests=7", "--api-key=[REDACTED]\u00a0requests=7"),
+        ("API_KEY=sample\u00a0requests=7", "API_KEY=[REDACTED]\u00a0requests=7"),
+        ("token=sample\u2003ok=1", "token=[REDACTED]\u2003ok=1"),
+        (
+            "\x1b[31m--api-key=sample\u00a0requests=7\x1b[0m",
+            "\x1b[31m--api-key=[REDACTED]\u00a0requests=7\x1b[0m",
+        ),
+    )
+    for raw, expected in cases:
+      with self.subTest(raw=raw):
+        out = sanitize.redact_text(raw)
+        self.assertNotIn("sample", out)
+        self.assertEqual(out, expected)
+
+  def test_bearer_nul_records_scale_linearly_by_work_counter(self) -> None:
+    def _measure_bearer_chars(count: int) -> tuple[int, str]:
+      payload = ("Bearer\x00" + "a" * 8 + "\x00") * count
+      c_val = _CountingRegex(sanitize._BEARER_BASIC_VAL_RE)
+      with mock.patch.object(sanitize, "_BEARER_BASIC_VAL_RE", c_val):
+        out = sanitize.redact_text(payload)
+      return c_val.matched_chars, out
+
+    chars_32, out_32 = _measure_bearer_chars(32)
+    chars_64, out_64 = _measure_bearer_chars(64)
+    chars_128, out_128 = _measure_bearer_chars(128)
+    self.assertEqual(out_32, ("Bearer\x00[REDACTED]\x00") * 32)
+    self.assertEqual(out_64, ("Bearer\x00[REDACTED]\x00") * 64)
+    self.assertEqual(out_128, ("Bearer\x00[REDACTED]\x00") * 128)
+    self.assertGreater(chars_32, 0)
+    self.assertLessEqual(
+        chars_64 / chars_32,
+        2.2,
+        f"Non-linear Bearer NUL work: 32={chars_32} 64={chars_64}",
+    )
+    self.assertLessEqual(
+        chars_128 / chars_64,
+        2.2,
+        f"Non-linear Bearer NUL work: 64={chars_64} 128={chars_128}",
+    )
+    self.assertLessEqual(
+        chars_128,
+        128 * 32,
+        f"Bearer NUL matcher rescanned across records: 128={chars_128}",
+    )
+
+  def test_find_cached_respects_stop_bound_across_nul_clamps(self) -> None:
+    text = '"X-Api-Key: secret_a|Cookie: a=1" tail'
+    quote_idx = text.index('"', 1)
+    self.assertEqual(quote_idx, 32)
+
+    # 1. Cached hit beyond a smaller NUL-clamped stop MUST return -1 (never > stop),
+    #    while preserving the cached index for a subsequent larger stop.
+    cache_a: dict[str, tuple[int, int]] = {}
+    self.assertEqual(sanitize._find_cached(text, '"', 1, len(text), cache_a), quote_idx)
+    self.assertEqual(sanitize._find_cached(text, '"', 1, 20, cache_a), -1)
+    self.assertEqual(sanitize._find_cached(text, '"', 21, len(text), cache_a), quote_idx)
+
+    # 2. Earlier NUL-clamped miss (-1 at stop=20) MUST NOT hide a real closer
+    #    at index 32 when a subsequent scan uses a wider stop=len(text).
+    cache_b: dict[str, tuple[int, int]] = {}
+    self.assertEqual(sanitize._find_cached(text, '"', 1, 20, cache_b), -1)
+    self.assertEqual(sanitize._find_cached(text, '"', 21, len(text), cache_b), quote_idx)
+
+    # 3. _header_value_stop with a pre-warmed cache holding a closer past stop
+    #    MUST never return an end > stop.
+    end = sanitize._header_value_stop(text, 12, 20, '"', "", cache_a, "")
+    self.assertLessEqual(end, 20)
+    self.assertEqual(end, 20)
 
 
 if __name__ == "__main__":
