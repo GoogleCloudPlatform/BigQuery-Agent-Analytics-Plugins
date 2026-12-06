@@ -222,7 +222,7 @@ _SK_GENERIC_PREFIX_RE = re.compile(r"sk-(?:proj-|svcacct-)?")
 # trailing sentence '.') so Pass 2 in redact_diagnostic masks secret tails left
 # behind after NUL clamping while remaining strictly idempotent.
 _BEARER_REDACTED_TAIL = (
-    r"\[REDACTED(?::[a-z0-9-]+)?\]"
+    r"(?:\[REDACTED(?::[a-z0-9-]+)?\])+"
     r"(?:[A-Za-z0-9_~+/=-]|\.[A-Za-z0-9._~+/=-])[A-Za-z0-9._~+/=-]*"
 )
 _BEARER_BASIC_VAL_BODY = (
@@ -334,7 +334,21 @@ _ANSI_ESCAPE_RE = re.compile(
 )
 _OSC_ESCAPE_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CONTROL_CHAR_SET: frozenset[str] = frozenset(
+    chr(c) for c in (*range(0x00, 0x20), *range(0x7F, 0xA0))
+)
 _INLINE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _is_already_redacted_val(val: str) -> bool:
+  """Returns True when val is only [REDACTED...] (optionally + sentence '.')."""
+  if _REDACTED_VALUE_RE.fullmatch(val) is not None:
+    return True
+  return (
+      val.endswith(".")
+      and not val.endswith("..")
+      and _REDACTED_VALUE_RE.fullmatch(val[:-1]) is not None
+  )
 _ANSI_OR_INLINE_CTRL_RE = re.compile(
     r"(?:\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\^_])"
     r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f])+"
@@ -1955,7 +1969,12 @@ def _scan_assign_val_end(
             )
             if outer_end != -1:
               q_limit = outer_end
-          q_end = _find_cached(text, q, i + 2, q_limit, quote_find_cache)
+          if q == '"':
+            q_end = _find_unescaped_dq_cached(
+                text, i + 2, q_limit, quote_find_cache
+            )
+          else:
+            q_end = _find_cached(text, q, i + 2, q_limit, quote_find_cache)
           if q_end != -1:
             return q_end + 1
     i += 1
@@ -2493,6 +2512,7 @@ def _collect_redaction_spans(
             f_end_eff < n
             and text[f_end_eff] == "="
             and f_end_eff + 1 < n
+            and f_end_eff + 1 not in nul_bounds_set
             and text[f_end_eff + 1] not in ("=", " ", "\t", "\r", "\n")
             and is_sensitive_key(text[f_start + 2 : f_end_eff])
         )
@@ -2523,7 +2543,7 @@ def _collect_redaction_spans(
             continue
           val = text[b:val_end]
           if (
-              _REDACTED_VALUE_RE.fullmatch(val)
+              _is_already_redacted_val(val)
               or val in ('""', "''")
               or val.startswith("--")
               or (val == "-" and val_end < f_end_eff)
@@ -2567,40 +2587,21 @@ def _collect_redaction_spans(
           cli_pos = dd if dd != -1 else val_start
           continue
         val = text[val_start:val_end]
-        followed_by_eq = False
-        if (
+        followed_by_eq = (
             sep != "="
             and f_end_eff in nul_bounds_set
             and val.startswith("-")
-            and is_sensitive_key(flag_name + val.rstrip("="))
-        ):
-          if val.endswith("="):
-            after_eq = val_end
-            while after_eq < n and after_eq in nul_bounds_set:
-              after_eq += 1
-            if (
-                not val.endswith("==")
-                and after_eq < n
-                and text[after_eq] not in ("=", " ", "\t", "\r", "\n")
-                and not text.startswith("--", after_eq)
-            ):
-              followed_by_eq = True
-          elif (
-              val_end in nul_bounds_set
-              and val_end + 1 < n
-              and text[val_end + 1] == "="
-          ):
-            after_eq = val_end + 2
-            while after_eq < n and after_eq in nul_bounds_set:
-              after_eq += 1
-            if (
-                after_eq < n
-                and text[after_eq] not in ("=", " ", "\t", "\r", "\n")
-                and not text.startswith("--", after_eq)
-            ):
-              followed_by_eq = True
+            and val_end in nul_bounds_set
+            and val_end + 1 < n
+            and text[val_end + 1] == "="
+            and val_end + 2 < n
+            and val_end + 2 not in nul_bounds_set
+            and text[val_end + 2] not in ("=", " ", "\t", "\r", "\n")
+            and not text.startswith("--", val_end + 2)
+            and is_sensitive_key(flag_name + val)
+        )
         if (
-            _REDACTED_VALUE_RE.fullmatch(val)
+            _is_already_redacted_val(val)
             or val in ('""', "''")
             or (sep != "=" and val == "=")
             or followed_by_eq
@@ -2717,7 +2718,7 @@ def _collect_redaction_spans(
         pos = eq + 1
         continue
       val = text[val_start:val_end]
-      if val in ('""', "''") or _REDACTED_VALUE_RE.fullmatch(val):
+      if val in ('""', "''") or _is_already_redacted_val(val):
         pos = val_end
         continue
       if p_idx < n_prior and prior_starts[p_idx] <= val_start and prior_ends[p_idx] >= val_end:
@@ -2739,21 +2740,17 @@ def _redact_text_core(text: str, st: SanitizeStats) -> str:
   return _apply_merged_spans(text, spans, st, trunc, dropped)
 
 
-def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
-  """Single-pass linear-time redaction of known credentials in free text."""
-  if not text:
-    return text
-  st = stats if stats is not None else SanitizeStats()
-
-  # Fast path: zero overhead when no ANSI escape or inline control char exists.
+def _collect_dual_view_spans(
+    text: str, st: SanitizeStats
+) -> list[tuple[int, int, str, int, int]]:
+  """Collects redaction spans across collapsed/spaced views in original coordinates."""
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
-    return _redact_text_core(text, st)
+    spans, trunc, dropped = _collect_redaction_spans(text)
+    if trunc:
+      st.truncated = True
+      st.dropped_chars += dropped
+    return spans
 
-  # Dual-view O(n) path: collect spans on both the collapsed view (with
-  # stripped ANSI/control boundary awareness for mid-token + prefix-adjacent
-  # splits) and the spaced view (word/header boundaries), map every span back
-  # into original `text` coordinates, and splice only masked spans so original
-  # separators (e.g. NUL-delimited file lists) survive intact outside secrets.
   collapsed, spaced, c2o, s2c, boundaries = _build_views(text)
   c_nul_bounds, s_nul_bounds = (
       _extract_nul_bounds(text) if "\x00" in text else ((), ())
@@ -2797,7 +2794,50 @@ def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
   if "\x1b]" in text:
     for om in _OSC_ESCAPE_RE.finditer(text):
       all_spans.append((om.start(), om.end(), "", 0, 20))
+  return all_spans
 
+
+def _strip_diagnostic_controls_with_map(text: str) -> tuple[str, list[int]]:
+  """Strips ANSI escapes (to space) and control chars with orig-index map."""
+  out_chars: list[str] = []
+  char_to_orig: list[int] = []
+  pos = 0
+  n = len(text)
+  if "\x1b" in text:
+    for m in _ANSI_ESCAPE_RE.finditer(text):
+      s, e = m.start(), m.end()
+      for i in range(pos, s):
+        ch = text[i]
+        if ch not in _CONTROL_CHAR_SET:
+          out_chars.append(ch)
+          char_to_orig.append(i)
+      out_chars.append(" ")
+      char_to_orig.append(-1)
+      pos = e
+  for i in range(pos, n):
+    ch = text[i]
+    if ch not in _CONTROL_CHAR_SET:
+      out_chars.append(ch)
+      char_to_orig.append(i)
+  return "".join(out_chars), char_to_orig
+
+
+def redact_text(text: str, stats: SanitizeStats | None = None) -> str:
+  """Single-pass linear-time redaction of known credentials in free text."""
+  if not text:
+    return text
+  st = stats if stats is not None else SanitizeStats()
+
+  # Fast path: zero overhead when no ANSI escape or inline control char exists.
+  if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
+    return _redact_text_core(text, st)
+
+  # Dual-view O(n) path: collect spans on both the collapsed view (with
+  # stripped ANSI/control boundary awareness for mid-token + prefix-adjacent
+  # splits) and the spaced view (word/header boundaries), map every span back
+  # into original `text` coordinates, and splice only masked spans so original
+  # separators (e.g. NUL-delimited file lists) survive intact outside secrets.
+  all_spans = _collect_dual_view_spans(text, st)
   if all_spans:
     return _apply_merged_spans(text, all_spans, st)
   return text
@@ -2861,18 +2901,43 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
     # Collapse contiguous UTF-16LE/BE NUL-interleaved runs before redaction
     # while preserving NUL boundaries around multi-character argv tokens.
     cleaned = _collapse_nul_interleaved(cleaned)
-  cleaned = redact_text(cleaned)
-  stripped = cleaned
-  if "\x1b" in stripped:
-    stripped = _ANSI_ESCAPE_RE.sub(" ", stripped)
-  stripped = _CONTROL_CHARS_RE.sub("", stripped)
-  if stripped != cleaned:
-    # Re-run redaction on the control-stripped diagnostic text so sporadic
-    # NUL-interleaved stderr headers or quoted assignments rejoined when
-    # control chars are removed are still masked before logging.
-    cleaned = redact_text(stripped)
+  if "\x1b" in cleaned or _CONTROL_CHARS_RE.search(cleaned) is not None:
+    st_diag = SanitizeStats()
+    spans = _collect_dual_view_spans(cleaned, st_diag)
+    raw_stripped, raw_s2o = _strip_diagnostic_controls_with_map(cleaned)
+    if raw_stripped != cleaned:
+      raw_spans, _, _ = _collect_redaction_spans(raw_stripped, priority_offset=5)
+      for rs, re_, repl, red_count, prio in raw_spans:
+        if rs >= re_:
+          continue
+        o_start = -1
+        o_end = -1
+        for k in range(rs, re_):
+          oi = raw_s2o[k]
+          if oi != -1:
+            o_start = oi
+            break
+        for k in range(re_ - 1, rs - 1, -1):
+          oi = raw_s2o[k]
+          if oi != -1:
+            o_end = oi + 1
+            break
+        if o_start != -1 and o_end > o_start:
+          spans.append((o_start, o_end, repl, red_count, prio))
+    if spans:
+      cleaned = _apply_merged_spans(cleaned, spans, st_diag)
+    stripped = cleaned
+    if "\x1b" in stripped:
+      stripped = _ANSI_ESCAPE_RE.sub(" ", stripped)
+    stripped = _CONTROL_CHARS_RE.sub("", stripped)
+    if stripped != cleaned:
+      # Re-run redaction on the control-stripped diagnostic text so any
+      # residual post-NUL tails rejoined after control removal are also masked.
+      cleaned = redact_text(stripped)
+    else:
+      cleaned = stripped
   else:
-    cleaned = stripped
+    cleaned = redact_text(cleaned)
   cleaned = " ".join(cleaned.split())
   if max_chars > 0 and (len(cleaned) > max_chars or pre_cut):
     if pre_cut:

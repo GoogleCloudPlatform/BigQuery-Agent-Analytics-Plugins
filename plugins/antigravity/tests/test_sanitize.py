@@ -2866,7 +2866,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "dq_bearer_trailing_nul",
             'Bearer "abcdef\x00"',
             ("abcdef",),
-            'Bearer "[REDACTED]"',
+            "Bearer [REDACTED]",
         ),
         (
             "unquoted_bearer_nul_dot_tail",
@@ -3104,6 +3104,207 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         w_large / w_small,
         5.5,
         f"Non-linear escaped outer dq scan: small={w_small} large={w_large}",
+    )
+
+  def test_nul_delimited_padded_cli_secrets_and_embedded_dq_escapes(
+      self,
+  ) -> None:
+    # NUL-delimited hyphen-prefixed '='-padded CLI secrets followed by another
+    # argument MUST be redacted in both redact_text and redact_diagnostic while
+    # preserving non-regression on sub-flag assignments.
+    rt_cases = (
+        (
+            "nul_padded_b64_followed_by_arg",
+            "--api-key\x00-dXNlcjpwYXNz=\x00next_arg",
+            ("dXNlcjpwYXNz",),
+            "--api-key\x00[REDACTED]\x00next_arg",
+        ),
+        (
+            "nul_split_eq_followed_by_arg",
+            "--api-key\x00-dXNlcjpwYXNz\x00=\x00next_arg",
+            ("dXNlcjpwYXNz",),
+            "--api-key\x00[REDACTED]\x00=\x00next_arg",
+        ),
+        (
+            "nul_padded_b64_followed_by_flag",
+            "--api-key\x00-abc123=\x00--verbose",
+            ("abc123",),
+            "--api-key\x00[REDACTED]\x00--verbose",
+        ),
+        (
+            "nul_subflag_glued_quoted_val",
+            '--api-key\x00-foo="secret_val"',
+            ("secret_val",),
+            "--api-key\x00[REDACTED]",
+        ),
+        (
+            "nul_subflag_sep_eq_quoted_val",
+            '--api-key\x00-foo\x00="secret_val"',
+            ("secret_val",),
+            "--api-key\x00-foo\x00=[REDACTED]",
+        ),
+        (
+            "embedded_dq_escaped_quote_redacts_tail",
+            'curl --api-key user="abc\\"SUPER_SECRET_TAIL"',
+            ("abc", "SUPER_SECRET_TAIL"),
+            "curl --api-key [REDACTED]",
+        ),
+        (
+            "embedded_dq_inside_sq_shell_escaped_quote",
+            'sh -c \'curl --api-key user="abc\\"SUPER_SECRET_TAIL" && echo ok\'',
+            ("abc", "SUPER_SECRET_TAIL"),
+            "sh -c 'curl --api-key [REDACTED] && echo ok'",
+        ),
+        (
+            "embedded_dq_even_backslashes_closes_cleanly",
+            'curl --api-key user="abc\\\\" && echo ok',
+            ("abc",),
+            "curl --api-key [REDACTED] && echo ok",
+        ),
+    )
+    for label, raw, forbidden, expected in rt_cases:
+      with self.subTest(rt_case=label):
+        out = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertEqual(out, expected)
+        idem = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=idem), out)
+        self.assertEqual(idem.redactions, 0)
+
+    rd_cases = (
+        (
+            "diag_nul_padded_b64_next_arg",
+            "--api-key\x00-dXNlcjpwYXNz=\x00next_arg",
+            ("dXNlcjpwYXNz",),
+        ),
+        (
+            "diag_nul_split_eq_next_arg",
+            "--api-key\x00-dXNlcjpwYXNz\x00=\x00next_arg",
+            ("dXNlcjpwYXNz",),
+        ),
+        (
+            "diag_nul_subflag_eq_nul_quoted_val",
+            '--api-key\x00-foo=\x00"secret_val"',
+            ("secret_val",),
+        ),
+        (
+            "diag_nul_subflag_nul_eq_nul_quoted_val",
+            '--api-key\x00-foo\x00=\x00"secret_val"',
+            ("secret_val",),
+        ),
+    )
+    for label, raw, forbidden in rd_cases:
+      with self.subTest(rd_case=label):
+        out = sanitize.redact_diagnostic(raw, max_chars=500)
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        self.assertNotIn("\x00", out)
+        self.assertIn("[REDACTED]", out)
+        self.assertEqual(sanitize.redact_diagnostic(out, max_chars=500), out)
+
+    # Repeated embedded double-quoted values containing escaped \" MUST scale
+    # linearly via _find_unescaped_dq_cached.
+    def _measure_embedded_dq_work(count: int) -> tuple[int, str]:
+      wp = _WorkStr(('curl --api-key user="abc\\"def" && ' * count) + "true")
+      out = sanitize.redact_text(wp)
+      return wp.find_calls + wp.find_scanned_chars, out
+
+    w_small, _ = _measure_embedded_dq_work(100)
+    w_large, out_large = _measure_embedded_dq_work(400)
+    self.assertNotIn("def", out_large)
+    self.assertGreater(w_small, 0)
+    self.assertGreater(w_large, 0)
+    self.assertLessEqual(
+        w_large / w_small,
+        5.5,
+        f"Non-linear embedded dq escape scan: small={w_small} large={w_large}",
+    )
+
+  def test_cli_env_sentence_period_and_adjacent_bearer_redacted_tails(
+      self,
+  ) -> None:
+    # Already-redacted CLI and ENV values followed only by a lone sentence '.'
+    # MUST preserve typed tags and punctuation with zero extra redactions.
+    preserved = (
+        "Auth failed: api_key=[REDACTED:google-oauth-token].",
+        "Error: --api-key=[REDACTED].",
+        "Error: --api-key [REDACTED:api-key].",
+        "Error: --api-key\x00[REDACTED:api-key].",
+        "Bearer [REDACTED:google-oauth-token][REDACTED:google-oauth-token].",
+    )
+    for text in preserved:
+      with self.subTest(preserved=text):
+        st = sanitize.SanitizeStats()
+        out = sanitize.redact_text(text, stats=st)
+        self.assertEqual(out, text)
+        self.assertEqual(st.redactions, 0)
+
+    # Non-sentence tails after [REDACTED] MUST still be redacted.
+    redacted_tail_cases = (
+        ("env_double_dot", "api_key=[REDACTED]..", "api_key=[REDACTED]"),
+        ("env_dot_tail", "api_key=[REDACTED].def", "api_key=[REDACTED]"),
+        ("env_plain_tail", "api_key=[REDACTED]tail", "api_key=[REDACTED]"),
+        ("cli_dot_tail", "--api-key=[REDACTED].def", "--api-key=[REDACTED]"),
+        (
+            "bearer_adjacent_typed_tags_tail",
+            "Bearer [REDACTED:google-oauth-token][REDACTED:google-oauth-token]tail",
+            "Bearer [REDACTED]",
+        ),
+        (
+            "bearer_quoted_adjacent_typed_tags_tail",
+            'Bearer "[REDACTED:google-oauth-token][REDACTED:google-oauth-token]tail"',
+            "Bearer [REDACTED]",
+        ),
+    )
+    for label, raw, expected in redacted_tail_cases:
+      with self.subTest(tail_case=label):
+        out = sanitize.redact_text(raw)
+        self.assertEqual(out, expected)
+        idem = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=idem), out)
+        self.assertEqual(idem.redactions, 0)
+
+    oauth1 = "ya29" + ".abcdefghijklmnopqrst"
+    oauth2 = "ya29" + ".uvwxyzabcdefghijklmn"
+    diag_adj = sanitize.redact_diagnostic(
+        f"Bearer {oauth1}\x00{oauth2}\x00tail", max_chars=500
+    )
+    self.assertNotIn("tail", diag_adj)
+    self.assertNotIn("abcdefghijklmnopqrst", diag_adj)
+    self.assertNotIn("uvwxyzabcdefghijklmn", diag_adj)
+    self.assertIn("[REDACTED", diag_adj)
+
+    diag_pre_redacted = sanitize.redact_diagnostic(
+        "Bearer [REDACTED:google-oauth-token]\x00[REDACTED:google-oauth-token]\x00tail",
+        max_chars=500,
+    )
+    self.assertNotIn("tail", diag_pre_redacted)
+    self.assertEqual(diag_pre_redacted, "Bearer [REDACTED]")
+
+    diag_env_dot = sanitize.redact_diagnostic("api_key=abc\x00.def", max_chars=500)
+    self.assertNotIn("abc", diag_env_dot)
+    self.assertNotIn("def", diag_env_dot)
+    self.assertEqual(diag_env_dot, "api_key=[REDACTED]")
+
+    # Quantified _BEARER_REDACTED_TAIL MUST scale linearly on repeated
+    # [REDACTED] markers followed by a tail or space.
+    def _measure_bearer_redacted_work(count: int) -> tuple[int, str]:
+      payload = "Bearer " + ("[REDACTED]" * count) + "tail"
+      c_re = _CountingRegex(sanitize._BEARER_BASIC_RE)
+      with mock.patch.object(sanitize, "_BEARER_BASIC_RE", c_re):
+        out = sanitize.redact_text(payload)
+      return c_re.matched_chars, out
+
+    b_small, _ = _measure_bearer_redacted_work(100)
+    b_large, b_out = _measure_bearer_redacted_work(400)
+    self.assertEqual(b_out, "Bearer [REDACTED]")
+    self.assertGreater(b_small, 0)
+    self.assertGreater(b_large, 0)
+    self.assertLessEqual(
+        b_large / b_small,
+        5.5,
+        f"Non-linear Bearer redacted tail scan: small={b_small} large={b_large}",
     )
 
 
