@@ -561,14 +561,28 @@ def _record_llm_call_bound(
       and not isinstance(min_step, bool)
       and min_step >= 0
   ):
-    entry["min"] = min_step
+    existing_min = entry.get("min")
+    if (
+        isinstance(existing_min, int)
+        and not isinstance(existing_min, bool)
+        and existing_min >= 0
+    ):
+      entry["min"] = max(existing_min, min_step)
+    else:
+      entry["min"] = min_step
   if (
       isinstance(exact_step, int)
       and not isinstance(exact_step, bool)
       and exact_step >= 0
   ):
     entry["exact"] = exact_step
-    entry.setdefault("min", exact_step)
+    existing_min = entry.get("min")
+    if (
+        not isinstance(existing_min, int)
+        or isinstance(existing_min, bool)
+        or exact_step > existing_min
+    ):
+      entry["min"] = exact_step
   if entry:
     llm_call_bounds[key] = entry
 
@@ -846,6 +860,22 @@ def _update_last_assistant_from_steps(
     state_mod.remember_reply_text(state, last_text, privacy_mode)
 
 
+def _steps_repeat_prompt_hash(
+    steps: list[dict[str, Any]], target_hash: str, transcript_mod: Any
+) -> bool:
+  if not target_hash:
+    return False
+  for step in steps:
+    if str(step.get("type") or "").upper() != "USER_INPUT":
+      continue
+    u_text = transcript_mod.extract_user_request_text(
+        str(step.get("content") or "")
+    )
+    if u_text and transcript_mod.user_input_hash(u_text) == target_hash:
+      return True
+  return False
+
+
 def _dispatch_to_spool_and_drainer(
     cfg: Any,
     rows: list[dict[str, Any]],
@@ -854,6 +884,7 @@ def _dispatch_to_spool_and_drainer(
     state_mod: Any,
     enqueue_fn: Callable[[Any, list[dict[str, Any]]], Any] | None = None,
     drainer_fn: Callable[[Any], Any] | None = None,
+    on_enqueue_failure: Callable[[], None] | None = None,
 ) -> bool:
   if not rows:
     return True
@@ -862,7 +893,12 @@ def _dispatch_to_spool_and_drainer(
 
   pkg = __package__ or ""
   if enqueue_fn is not None:
-    enqueue_fn(cfg, rows)
+    try:
+      enqueue_fn(cfg, rows)
+    except BaseException:
+      if on_enqueue_failure is not None:
+        on_enqueue_failure()
+      raise
   else:
     try:
       spool_mod = importlib.import_module(f"{pkg}.spool" if pkg else "spool")
@@ -871,6 +907,8 @@ def _dispatch_to_spool_and_drainer(
       state_mod.append_error_log(
           cfg.state_dir, f"Spool enqueue error ({type(exc).__name__}): {exc}"
       )
+      if on_enqueue_failure is not None:
+        on_enqueue_failure()
       return False
 
   if cfg.dry_run or (env_map.get("BQAA_NO_SPAWN_DRAINER") or "").strip() == "1":
@@ -936,6 +974,7 @@ def handle_hook(
   now_ms = _now_ms()
   rows: list[dict[str, Any]] = []
   stop_reply_backup: tuple[str, int, bool] | None = None
+  stop_inv_id = ""
 
   lock_timeout_s = (
       state_mod.PRE_TOOL_LOCK_TIMEOUT_S
@@ -1027,6 +1066,9 @@ def handle_hook(
     }
     emitted_planner_step_calls: dict[str, int] = state_mod._sanitize_step_call_map(
         st.get("emitted_planner_step_calls")
+    )
+    recent_fallbacks: list[dict[str, Any]] = state_mod._sanitize_recent_fallbacks(
+        st.get("recent_fallbacks")
     )
     model_name = str(payload.get("modelName") or st.get("last_model") or "")
     if model_name:
@@ -1180,14 +1222,49 @@ def handle_hook(
 
         if not user_indices:
           if transcript_rotated:
-            awaiting_emitted_steps.clear()
-            pending_llm_call_indices.clear()
-            llm_call_bounds.clear()
-            emitted_planner_call_indices.clear()
-            emitted_planner_step_calls.clear()
-            if preserve_live_turn:
+            repeats_live_prompt = bool(
+                preserve_live_turn
+                and active_hash
+                and session_last_user_hash == active_hash
+                and _steps_repeat_prompt_hash(
+                    new_steps, active_hash, transcript_mod
+                )
+            )
+            if repeats_live_prompt:
+              _update_last_assistant_from_steps(
+                  st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
+              )
+              seg_call_indices = (
+                  _planner_call_indices_for_steps(
+                      st,
+                      new_steps,
+                      pending_llm_call_indices,
+                      emitted_steps=emitted_steps,
+                      emitted_planner_call_indices=emitted_planner_call_indices,
+                  )
+                  if has_existing_ids
+                  else []
+              )
+              seg_rows = _emit_segment(
+                  new_steps,
+                  inv_id=str(st["invocation_id"]) if has_existing_ids else None,
+                  t_id=str(st["trace_id"]) if has_existing_ids else None,
+                  p_span=str(st["invocation_span_id"]) if has_existing_ids else None,
+                  record_transcript_hashes=False,
+                  planner_call_indices=seg_call_indices,
+                  track_emitted_calls=has_existing_ids,
+              )
+              rows.extend(seg_rows)
+            elif preserve_live_turn:
+              awaiting_emitted_steps.clear()
               _emit_backlog_turn(new_steps)
             else:
+              awaiting_emitted_steps.clear()
+              st["current_call_index"] = None
+              pending_llm_call_indices.clear()
+              llm_call_bounds.clear()
+              emitted_planner_call_indices.clear()
+              emitted_planner_step_calls.clear()
               _update_last_assistant_from_steps(
                   st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
               )
@@ -1217,6 +1294,7 @@ def handle_hook(
                     pending_llm_call_indices,
                     emitted_steps=emitted_steps,
                     emitted_planner_call_indices=emitted_planner_call_indices,
+                    strict_ambiguous=not bool(st.get("turn_active", False)),
                 )
                 if has_existing_ids
                 else []
@@ -1242,7 +1320,8 @@ def handle_hook(
               )
             rows.extend(seg_rows)
         else:
-          if transcript_rotated:
+          if transcript_rotated and not preserve_live_turn:
+            st["current_call_index"] = None
             pending_llm_call_indices.clear()
             llm_call_bounds.clear()
             emitted_planner_call_indices.clear()
@@ -1270,8 +1349,9 @@ def handle_hook(
                       pending_llm_call_indices,
                       emitted_steps=emitted_steps,
                       emitted_planner_call_indices=emitted_planner_call_indices,
+                      strict_ambiguous=not bool(st.get("turn_active", False)),
                   )
-                  if has_existing_ids
+                  if has_existing_ids and not transcript_rotated
                   else []
               )
               prev_emitted_before_prefix = set(emitted_steps)
@@ -2356,6 +2436,17 @@ def handle_hook(
           and eff_call_idx_raw >= 0
           else None
       )
+      prev_turn_active = bool(st.get("turn_active", False))
+      is_post_stop_missing_preinv = (
+          not prev_turn_active
+          and not bool(st.get("turn_preseeded", False))
+          and not bool(st.get("turn_user_hash"))
+      )
+      if is_post_stop_missing_preinv:
+        pending_llm_call_indices.clear()
+        llm_call_bounds.clear()
+        emitted_planner_call_indices.clear()
+        emitted_planner_step_calls.clear()
       if model_call_num is not None:
         st["current_call_index"] = model_call_num
       raw_post_init = payload.get("initialNumSteps")
@@ -2383,6 +2474,9 @@ def handle_hook(
         _record_llm_call_bound(
             llm_call_bounds, eff_call_idx, exact_step=fb_step_idx
         )
+      prior_emitted_floor = (
+          (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0
+      )
       new_steps = _tail_transcript_into_state(
           st,
           transcript_path,
@@ -2397,8 +2491,8 @@ def handle_hook(
       baseline = max(
           int(st.get("pre_inv_step_baseline") or 0),
           post_init_steps or 0,
+          prior_emitted_floor if is_post_stop_missing_preinv else 0,
       )
-      prev_turn_active = bool(st.get("turn_active", False))
       prev_emitted_planner_steps = set(emitted_planner_steps)
       prev_emitted_planner_call_indices = set(emitted_planner_call_indices)
       prev_emitted_planner_step_calls = dict(emitted_planner_step_calls)
@@ -2468,7 +2562,8 @@ def handle_hook(
             eff_call_idx in prev_emitted_planner_call_indices
         )
         is_legacy_untracked_state = (
-            not prev_emitted_planner_call_indices
+            not bool(st.get("call_tracking_v2", False))
+            and not prev_emitted_planner_call_indices
             and not prev_emitted_planner_step_calls
             and not pending_llm_call_indices
             and not had_prev_call_bounds
@@ -2502,11 +2597,56 @@ def handle_hook(
 
       model_output = str(payload.get("modelOutput") or "")
       model_thinking = str(payload.get("modelThinking") or "")
-      if model_output:
+      fb_step_idx = payload.get("stepIdx")
+      fb_fp = ""
+      matched_same_turn_fb: dict[str, Any] | None = None
+      matched_prior_turn_fb: dict[str, Any] | None = None
+      has_same_turn_other_fb = False
+      if not saw_planner and (model_output or model_thinking) and model_call_num is not None:
+        if cfg.privacy_mode == "metadata_only":
+          content_sig = (
+              f"bytes:{len(model_output.encode('utf-8', errors='replace'))}:"
+              f"{len(model_thinking.encode('utf-8', errors='replace'))}"
+          )
+        else:
+          red_out = state_mod.sanitize_mod.redact_text(model_output)
+          red_think = state_mod.sanitize_mod.redact_text(model_thinking)
+          content_sig = hashlib.sha256(
+              f"{red_out}\0{red_think}".encode("utf-8", errors="replace")
+          ).hexdigest()[:16]
+        fb_fp_parts = (
+            str(extra_1p.get("execution_id") or ""),
+            (
+                str(fb_step_idx)
+                if isinstance(fb_step_idx, int)
+                and not isinstance(fb_step_idx, bool)
+                else ""
+            ),
+            content_sig,
+        )
+        fb_fp = hashlib.sha256(
+            "|".join(fb_fp_parts).encode("utf-8", errors="replace")
+        ).hexdigest()[:12]
+        for entry in reversed(recent_fallbacks):
+          if entry.get("c") != model_call_num:
+            continue
+          if entry.get("i") == inv_id:
+            if entry.get("f") == fb_fp:
+              matched_same_turn_fb = entry
+              break
+            has_same_turn_other_fb = True
+          elif matched_prior_turn_fb is None and entry.get("f") == fb_fp:
+            matched_prior_turn_fb = entry
+
+      is_delayed_prior_retry = (
+          matched_same_turn_fb is None and matched_prior_turn_fb is not None
+      )
+      if model_output and not is_delayed_prior_retry:
         state_mod.remember_reply_text(st, model_output, cfg.privacy_mode)
 
       if (
           not saw_planner
+          and not is_delayed_prior_retry
           and eff_call_idx is not None
           and (
               not pending_llm_call_indices
@@ -2534,45 +2674,54 @@ def handle_hook(
         }
         if model_name:
           attrs["model"] = model_name
-        fb_step_idx = payload.get("stepIdx")
         if isinstance(fb_step_idx, int) and not isinstance(fb_step_idx, bool):
           attrs["step_index"] = fb_step_idx
         if eff_call_idx is not None:
           attrs["call_index"] = eff_call_idx
+        fb_inv_id, fb_trace_id, fb_inv_span = inv_id, trace_id, inv_span
         if model_call_num is not None:
-          fb_fp_parts = (
-              str(extra_1p.get("execution_id") or ""),
-              (
-                  str(fb_step_idx)
-                  if isinstance(fb_step_idx, int)
-                  and not isinstance(fb_step_idx, bool)
-                  else ""
-              ),
-              hashlib.sha256(
-                  f"{model_output}\0{model_thinking}".encode(
-                      "utf-8", errors="replace"
-                  )
-              ).hexdigest()[:16],
-          )
-          fb_fp = hashlib.sha256(
-              "|".join(fb_fp_parts).encode("utf-8", errors="replace")
-          ).hexdigest()[:12]
-          fallback_step_key = f"{inv_id}:call-{model_call_num}:{fb_fp}"
+          if matched_same_turn_fb is not None:
+            fallback_event_id = str(matched_same_turn_fb["e"])
+          elif matched_prior_turn_fb is not None:
+            fb_inv_id = str(matched_prior_turn_fb["i"])
+            fb_trace_id = str(matched_prior_turn_fb["t"])
+            fb_inv_span = str(matched_prior_turn_fb["s"])
+            fallback_event_id = str(matched_prior_turn_fb["e"])
+          else:
+            fallback_step_key = (
+                f"{inv_id}:call-{model_call_num}:{fb_fp}"
+                if has_same_turn_other_fb
+                else f"{inv_id}:call-{model_call_num}"
+            )
+            fallback_event_id = schema_mod.deterministic_event_id(
+                conversation_id,
+                "LLM_RESPONSE",
+                fallback_step_key,
+                "hook_fallback",
+            )
+            recent_fallbacks.append({
+                "c": model_call_num,
+                "i": inv_id,
+                "t": trace_id,
+                "s": inv_span,
+                "f": fb_fp,
+                "e": fallback_event_id,
+            })
         else:
           fallback_seq = int(st.get("fallback_seq") or 0) + 1
           st["fallback_seq"] = fallback_seq
           fallback_step_key = f"{inv_id}:baseline-{baseline}:seq-{fallback_seq}"
-        fallback_event_id = schema_mod.deterministic_event_id(
-            conversation_id, "LLM_RESPONSE", fallback_step_key, "hook_fallback"
-        )
+          fallback_event_id = schema_mod.deterministic_event_id(
+              conversation_id, "LLM_RESPONSE", fallback_step_key, "hook_fallback"
+          )
         rows.append(
             schema_mod.make_row(
                 event_type="LLM_RESPONSE",
                 session_id=conversation_id,
-                invocation_id=inv_id,
-                trace_id=trace_id,
+                invocation_id=fb_inv_id,
+                trace_id=fb_trace_id,
                 span_id=uuid.uuid4().hex[:16],
-                parent_span_id=inv_span,
+                parent_span_id=fb_inv_span,
                 content=content_obj,
                 attributes=attrs,
                 status="OK",
@@ -2639,6 +2788,7 @@ def handle_hook(
       final_truncated = False
       if final_text:
         final_bytes = len(final_text.encode("utf-8", errors="replace"))
+        state_mod.remember_reply_text(st, final_text, cfg.privacy_mode)
       else:
         # Fall back to the reply kept in state: redacted and capped text, or
         # just its byte count under metadata_only.
@@ -2659,6 +2809,9 @@ def handle_hook(
                 content={"response": final_text, "response_bytes": final_bytes},
                 attributes={**extra_1p},
                 status="OK",
+                event_id=schema_mod.deterministic_event_id(
+                    conversation_id, "AGENT_RESPONSE", inv_id, "stop"
+                ),
                 is_truncated=final_truncated,
                 cfg=cfg,
             )
@@ -2700,9 +2853,16 @@ def handle_hook(
               latency_ms=lat_ms,
               status="ERROR" if is_err else "OK",
               error_message=stop_err or None,
+              event_id=schema_mod.deterministic_event_id(
+                  conversation_id,
+                  "INVOCATION_COMPLETED",
+                  f"{inv_id}:exec-{stop_content['execution_num']}",
+                  "stop",
+              ),
               cfg=cfg,
           )
       )
+      stop_inv_id = inv_id
       if (
           st.get("last_assistant_text")
           or int(st.get("last_assistant_text_bytes") or 0) > 0
@@ -2724,14 +2884,17 @@ def handle_hook(
       st["fallback_seq"] = 0
       st["current_call_index"] = None
       _clear_reply_text(st)
-      # Preserve unresolved pending_llm_call_indices / llm_call_bounds /
-      # emitted_planner_* maps across Stop so a later SessionStart flushing the
-      # turn's final PLANNER_RESPONSE still pairs call_index with the fallback
-      # row; these maps clear on the next turn allocation or transcript rotation.
+      # Keep unresolved pending call indices and bounds across Stop ONLY when
+      # pending calls remain; clear all call maps immediately when none remain.
+      if not pending_llm_call_indices:
+        llm_call_bounds.clear()
+        emitted_planner_call_indices.clear()
+        emitted_planner_step_calls.clear()
       pending_planner_tool_names.clear()
       transcript_emitted_user_hashes.clear()
 
     _sync_pending_hook_turns(pending_hook_turns, pending_hook_user_hashes)
+    st["call_tracking_v2"] = True
     st["emitted_steps"] = sorted(emitted_steps)
     st["emitted_planner_steps"] = sorted(emitted_planner_steps)[-64:]
     st["awaiting_emitted_steps"] = sorted(awaiting_emitted_steps)[-64:]
@@ -2744,43 +2907,52 @@ def handle_hook(
     st["llm_call_bounds"] = llm_call_bounds
     st["emitted_planner_call_indices"] = sorted(emitted_planner_call_indices)[-64:]
     st["emitted_planner_step_calls"] = emitted_planner_step_calls
+    st["recent_fallbacks"] = recent_fallbacks[-16:]
 
   def _restore_stop_reply() -> None:
-    if event_name != "Stop" or stop_reply_backup is None:
+    if event_name != "Stop" or stop_reply_backup is None or not stop_inv_id:
       return
     try:
       with state_mod.locked_conversation_state(
           cfg.state_dir,
           conversation_id,
           lock_timeout_s=lock_timeout_s,
-          privacy_mode=cfg.privacy_mode,
+          privacy_mode=None,
       ) as st_restore:
         if (
             not bool(st_restore.get("turn_active", False))
+            and not bool(st_restore.get("turn_preseeded", False))
+            and str(st_restore.get("invocation_id") or "") == stop_inv_id
             and not st_restore.get("last_assistant_text")
             and int(st_restore.get("last_assistant_text_bytes") or 0) == 0
         ):
-          st_restore["last_assistant_text"] = stop_reply_backup[0]
-          st_restore["last_assistant_text_bytes"] = stop_reply_backup[1]
-          st_restore["last_assistant_text_truncated"] = stop_reply_backup[2]
+          stored_pm = str(st_restore.get("privacy_mode") or "")
+          effective_pm = (
+              "metadata_only"
+              if (stored_pm == "metadata_only" or cfg.privacy_mode == "metadata_only")
+              else (stored_pm or cfg.privacy_mode)
+          )
+          if effective_pm == "metadata_only":
+            st_restore["privacy_mode"] = "metadata_only"
+            st_restore["last_assistant_text"] = ""
+            st_restore["last_assistant_text_bytes"] = stop_reply_backup[1]
+            st_restore["last_assistant_text_truncated"] = False
+          else:
+            st_restore["last_assistant_text"] = stop_reply_backup[0]
+            st_restore["last_assistant_text_bytes"] = stop_reply_backup[1]
+            st_restore["last_assistant_text_truncated"] = stop_reply_backup[2]
     except Exception:
       pass
 
-  spooled_ok = True
-  try:
-    spooled_ok = _dispatch_to_spool_and_drainer(
-        cfg,
-        rows,
-        env_map,
-        state_mod=state_mod,
-        enqueue_fn=enqueue_fn,
-        drainer_fn=drainer_fn,
-    )
-  except BaseException:
-    _restore_stop_reply()
-    raise
-  if not spooled_ok:
-    _restore_stop_reply()
+  _dispatch_to_spool_and_drainer(
+      cfg,
+      rows,
+      env_map,
+      state_mod=state_mod,
+      enqueue_fn=enqueue_fn,
+      drainer_fn=drainer_fn,
+      on_enqueue_failure=_restore_stop_reply,
+  )
 
   if (
       event_name == "Stop"

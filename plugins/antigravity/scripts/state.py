@@ -46,6 +46,7 @@ _MAX_PENDING_LLM_CALLS = 64
 _MAX_PLANNER_STEPS = 64
 _MAX_STEP_TOOL_META = 64
 _MAX_PLANNER_TOOL_NAMES = 64
+_MAX_RECENT_FALLBACKS = 16
 PRE_TOOL_LOCK_TIMEOUT_S = 0.1
 DEFAULT_LOCK_TIMEOUT_S = 0.5
 # Version 2: last_assistant_text holds only redacted, capped text (or nothing
@@ -178,6 +179,7 @@ def _sanitize_privacy_mode(raw: Any) -> str | None:
 def _default_state(conversation_id: str) -> dict[str, Any]:
   return {
       "version": _STATE_VERSION,
+      "call_tracking_v2": True,
       "conversation_id": conversation_id,
       "privacy_mode": "",
       "updated_at": time.time(),
@@ -202,6 +204,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "llm_call_bounds": {},
       "emitted_planner_call_indices": [],
       "emitted_planner_step_calls": {},
+      "recent_fallbacks": [],
       "last_assistant_text": "",
       "last_assistant_text_bytes": 0,
       "last_assistant_text_truncated": False,
@@ -417,6 +420,41 @@ def _sanitize_planner_tool_names(raw: Any) -> list[str]:
   ]
 
 
+def _sanitize_recent_fallbacks(raw: Any) -> list[dict[str, Any]]:
+  if not isinstance(raw, list):
+    return []
+  out: list[dict[str, Any]] = []
+  for item in raw[-_MAX_RECENT_FALLBACKS:]:
+    if not isinstance(item, dict):
+      continue
+    call_num = item.get("c")
+    inv_id = item.get("i")
+    trace_id = item.get("t")
+    span_id = item.get("s")
+    fp = item.get("f")
+    ev_id = item.get("e")
+    if (
+        isinstance(call_num, int)
+        and not isinstance(call_num, bool)
+        and call_num >= 0
+        and isinstance(inv_id, str)
+        and inv_id
+        and _is_hex_hash(trace_id)
+        and _is_hex_hash(span_id)
+        and _is_hex_hash(fp)
+        and _is_hex_hash(ev_id)
+    ):
+      out.append({
+          "c": call_num,
+          "i": inv_id[:128],
+          "t": trace_id,
+          "s": span_id,
+          "f": fp,
+          "e": ev_id,
+      })
+  return out
+
+
 def _read_json_nofollow(
     path: Path,
     *,
@@ -599,6 +637,10 @@ def _read_replay_file(
   merged["emitted_planner_step_calls"] = _sanitize_step_call_map(
       parsed.get("emitted_planner_step_calls")
   )
+  merged["call_tracking_v2"] = bool(parsed.get("call_tracking_v2") is True)
+  merged["recent_fallbacks"] = _sanitize_recent_fallbacks(
+      parsed.get("recent_fallbacks")
+  )
   replay_pm = _sanitize_privacy_mode(parsed.get("privacy_mode"))
   if replay_pm is not None:
     merged["privacy_mode"] = replay_pm
@@ -671,6 +713,10 @@ def _read_state_file(
     return _default_state(conversation_id)
   merged = _default_state(conversation_id)
   merged.update(parsed)
+  merged["call_tracking_v2"] = bool(parsed.get("call_tracking_v2") is True)
+  merged["recent_fallbacks"] = _sanitize_recent_fallbacks(
+      merged.get("recent_fallbacks")
+  )
   merged["privacy_mode"] = _sanitize_privacy_mode(merged.get("privacy_mode")) or ""
   if not isinstance(merged.get("open_tool_spans"), dict):
     merged["open_tool_spans"] = {}
@@ -915,6 +961,10 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
   if isinstance(step_calls, dict) and len(step_calls) > _MAX_PLANNER_STEPS:
     keys = list(step_calls.keys())[-_MAX_PLANNER_STEPS:]
     state["emitted_planner_step_calls"] = {k: step_calls[k] for k in keys}
+
+  rec_fbs = state.get("recent_fallbacks")
+  if isinstance(rec_fbs, list) and len(rec_fbs) > _MAX_RECENT_FALLBACKS:
+    state["recent_fallbacks"] = rec_fbs[-_MAX_RECENT_FALLBACKS:]
 
   await_steps = state.get("awaiting_emitted_steps")
   if isinstance(await_steps, list) and len(await_steps) > _MAX_PLANNER_STEPS:
@@ -1253,6 +1303,10 @@ def _build_replay_checkpoint(
   emitted_planner_step_calls = _sanitize_step_call_map(
       raw_state.get("emitted_planner_step_calls")
   )
+  call_tracking_v2 = bool(raw_state.get("call_tracking_v2") is True)
+  recent_fallbacks = _sanitize_recent_fallbacks(
+      raw_state.get("recent_fallbacks")
+  )
   emitted_raw = raw_state.get("emitted_steps")
   emitted_steps = (
       [x for x in emitted_raw if isinstance(x, int) and not isinstance(x, bool)][-_MAX_EMITTED_STEPS:]
@@ -1312,6 +1366,7 @@ def _build_replay_checkpoint(
       and not llm_call_bounds
       and not emitted_planner_calls
       and not emitted_planner_step_calls
+      and not recent_fallbacks
       and not emitted_steps
       and not emitted_planner_steps
       and not awaiting_emitted_steps
@@ -1349,6 +1404,8 @@ def _build_replay_checkpoint(
       "llm_call_bounds": llm_call_bounds,
       "emitted_planner_call_indices": emitted_planner_calls,
       "emitted_planner_step_calls": emitted_planner_step_calls,
+      "call_tracking_v2": call_tracking_v2,
+      "recent_fallbacks": recent_fallbacks,
       "emitted_steps": emitted_steps,
       "emitted_planner_steps": emitted_planner_steps,
       "awaiting_emitted_steps": awaiting_emitted_steps,
