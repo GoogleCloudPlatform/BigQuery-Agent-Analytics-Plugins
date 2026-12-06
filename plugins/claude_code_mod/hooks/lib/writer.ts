@@ -1077,7 +1077,7 @@ const normalizeSkippedRowKeys = (raw: unknown): string[] =>
   Array.isArray(raw) ? [...new Set(raw.filter((k): k is string => typeof k === 'string' && k !== ''))].sort() : []
 
 export const mergeStagedRef = (cur: StagedFile, incoming: StagedFile): StagedFile => {
-  const sizesCompatible = cur.size <= 0 || incoming.size <= 0 || cur.size === incoming.size
+  const sizesCompatible = cur.size < 0 || incoming.size < 0 || cur.size === incoming.size
   const curHasObs =
     cur.observedRetiredSeq !== undefined ||
     cur.observedRetiredFates !== undefined ||
@@ -1114,7 +1114,7 @@ export const mergeStagedRef = (cur: StagedFile, incoming: StagedFile): StagedFil
   const mergedObsBy = adoptObs ? incoming.observedMarkBy : cur.observedMarkBy
   return {
     name: cur.name,
-    size: cur.size > 0 ? cur.size : needsDigest || adoptObs ? (incoming.size >= 0 ? incoming.size : cur.size) : cur.size,
+    size: cur.size >= 0 ? cur.size : incoming.size >= 0 ? incoming.size : cur.size,
     fnv1a: needsDigest ? incoming.fnv1a : cur.fnv1a,
     ...(mergedReplaces !== undefined ? { replaces: mergedReplaces } : {}),
     ...(mergedRowKeys !== undefined && mergedRowKeys.length > 0 ? { rowKeys: mergedRowKeys } : {}),
@@ -8437,6 +8437,7 @@ export class Writer {
           } else if (verifiedStored !== undefined) {
             verifiedV2Found = { journal: verifiedStored, filed: false, v2: true }
           }
+          let maskedRetiredConflict = false
           if (ignoreSuperseded !== undefined && verifiedV2Found !== undefined && verifiedV2Found.journal.retired !== true) {
             const rawStored =
               v2SlotAll.stored !== undefined &&
@@ -8488,7 +8489,20 @@ export class Writer {
               }
               if (rawMergedJournal.retired === true && Writer.matchesAnySuperseded(rawMergedJournal, ignoreSuperseded)) {
                 verifiedV2Found = undefined
+                maskedRetiredConflict = true
               }
+            }
+            if (
+              verifiedV2Found !== undefined &&
+              v2MatchingDigest.some(
+                r =>
+                  r.retired === true &&
+                  Writer.matchesAnySuperseded(r, ignoreSuperseded) &&
+                  seqOf(r) >= seqOf(verifiedV2Found!.journal),
+              )
+            ) {
+              verifiedV2Found = undefined
+              maskedRetiredConflict = true
             }
           }
           const hasUnsupersededDigestlessV2 = v2Records.some(
@@ -8583,7 +8597,7 @@ export class Writer {
             true,
             ignoreSuperseded,
           )
-          let v2Con = v2Slot.found?.journal
+          let v2Con = maskedRetiredConflict ? (v2Slot.rawFound?.journal ?? v2Slot.found?.journal) : v2Slot.found?.journal
           if (v2Con === undefined) {
             v2Con = v2MatchingDigest[0]!
             for (const r of v2MatchingDigest) {
@@ -9336,7 +9350,7 @@ export class Writer {
       if (!pjObservedLegacyChild) continue
       for (const sRef of normalizeStagedRefs(pj.deliverableRefs)) {
         if (sRef.name !== childName || sRef.fnv1a === '' || sRef.fnv1a === actualDigest) continue
-        if (actualSize >= 0 && sRef.size !== actualSize) continue
+        if (actualSize < 0 || sRef.size !== actualSize) continue
         if (sRef.observedRetiredSeq === undefined || sRef.observedRetiredFates === undefined) continue
         if (sRef.observedRetiredSeq !== seqOf(retiredJournal)) continue
         if (sRef.observedRetiredAt !== retiredAtNum) continue

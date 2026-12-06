@@ -13728,6 +13728,26 @@ test('interop: mergeStagedRef enforces atomic content-bound observation tuples a
         { name: 'child.jsonl', size: 100, fnv1a: 'cccc3333', replaces: 'old.jsonl' },
       ),
     ).toEqual({ name: 'child.jsonl', size: 100, fnv1a: 'bbbb2222' })
+    expect(
+      mergeStagedRef(
+        { name: 'child.jsonl', size: -1, fnv1a: 'bbbb2222' },
+        {
+          name: 'child.jsonl',
+          size: 120,
+          fnv1a: 'bbbb2222',
+          replaces: 'old.jsonl',
+          rowKeys: ['k1'],
+          unreadableLines: ['bad'],
+        },
+      ),
+    ).toEqual({
+      name: 'child.jsonl',
+      size: 120,
+      fnv1a: 'bbbb2222',
+      replaces: 'old.jsonl',
+      rowKeys: ['k1'],
+      unreadableLines: ['bad'],
+    })
   }
 
   // 2. End-to-end `Writer` verification: duplicate `deliverableRefs` with mismatched digest or a
@@ -14296,7 +14316,13 @@ test('interop: rolling-restart shortcut returns single-snapshot verified v2 reco
 })
 
 test('interop: rolling-restart shortcut fails closed when ignoreSuperseded suppresses a retired legacyResumed v2 half', async () => {
-  for (const retiredIn of ['store', 'file'] as const) {
+  for (const retiredIn of [
+    'store',
+    'file',
+    'store-file-merged-seq',
+    'companion-pingpong',
+    'newer-live-above-superseded',
+  ] as const) {
     const h = makeInteropHarness()
     const tag = `rr-unmask-${retiredIn}`
     const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
@@ -14337,7 +14363,7 @@ test('interop: rolling-restart shortcut fails closed when ignoreSuperseded suppr
     const unretiredHalf = {
       size: pSize,
       sourceFnv1a: pDigest,
-      seq: 1,
+      seq: retiredIn === 'newer-live-above-superseded' ? 3 : retiredIn === 'store-file-merged-seq' ? 2 : 1,
       retired: false,
       fates: 'L',
       reasons: [],
@@ -14349,9 +14375,18 @@ test('interop: rolling-restart shortcut fails closed when ignoreSuperseded suppr
     if (retiredIn === 'store') {
       h.store.set(v2Key, retiredV2)
       h.files.set(`${PART_DIR}/outcome2-${p}`, sealFile(`${JSON.stringify(unretiredHalf)}\n`))
-    } else {
+    } else if (retiredIn === 'file') {
       h.store.set(v2Key, unretiredHalf)
       h.files.set(`${PART_DIR}/outcome2-${p}`, sealFile(`${JSON.stringify(retiredV2)}\n`))
+    } else if (retiredIn === 'store-file-merged-seq') {
+      h.store.set(v2Key, { ...retiredV2, seq: 1 })
+      h.files.set(`${PART_DIR}/outcome2-${p}`, sealFile(`${JSON.stringify(unretiredHalf)}\n`))
+    } else if (retiredIn === 'companion-pingpong') {
+      h.files.set(`${PART_DIR}/outcome2-${p}`, sealFile(`${JSON.stringify(retiredV2)}\n`))
+      h.files.set(`${PART_DIR}/outcome2-b-${p}`, sealFile(`${JSON.stringify(unretiredHalf)}\n`))
+    } else {
+      h.files.set(`${PART_DIR}/outcome2-b-${p}`, sealFile(`${JSON.stringify(retiredV2)}\n`))
+      h.files.set(`${PART_DIR}/outcome2-${p}`, sealFile(`${JSON.stringify(unretiredHalf)}\n`))
     }
 
     const cur = h.newCurrent(`cur-${tag}`)
@@ -14373,7 +14408,7 @@ test('interop: rolling-restart shortcut fails closed when ignoreSuperseded suppr
         prefetched?: { journal: unknown; filed: boolean },
         ignoreSuperseded?: unknown,
       ) => Promise<{
-        found?: unknown
+        found?: { journal?: { seq?: number; retired?: boolean }; v2?: boolean } | 'conflict'
         supersededConflictDone?: { seq?: number }
         supersededConflictV2?: { seq?: number; retired?: boolean; legacyResumed?: boolean }
       }>
@@ -14395,9 +14430,17 @@ test('interop: rolling-restart shortcut fails closed when ignoreSuperseded suppr
       { journal: done013, filed: true },
       retiredV2,
     )
-    expect(res.found).toBe('conflict')
-    expect(res.supersededConflictDone?.seq).toBe(2)
-    expect(res.supersededConflictV2?.retired).toBe(true)
-    expect(res.supersededConflictV2?.legacyResumed).toBe(true)
+    if (retiredIn === 'newer-live-above-superseded') {
+      expect(typeof res.found === 'object' && res.found !== null).toBe(true)
+      const f = res.found as { journal?: { seq?: number; retired?: boolean }; v2?: boolean }
+      expect(f.v2).toBe(true)
+      expect(f.journal?.seq).toBe(3)
+      expect(f.journal?.retired).toBe(false)
+    } else {
+      expect(res.found).toBe('conflict')
+      expect(res.supersededConflictDone?.seq).toBe(2)
+      expect(res.supersededConflictV2?.retired).toBe(true)
+      expect(res.supersededConflictV2?.legacyResumed).toBe(true)
+    }
   }
 })
