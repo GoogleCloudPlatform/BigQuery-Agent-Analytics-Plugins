@@ -1231,7 +1231,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     spool_root = _spool._spool_root(cfg)
     sp_root_ok, sp_root_msg = _spool.check_dir_security(spool_root)
     dest_dir = _spool.destination_dir(cfg)
-    sp_dest_ok, sp_dest_msg = _spool.check_dir_security(dest_dir)
+    sp_dest_ok, sp_dest_msg = _spool.check_dir_security(
+        dest_dir, root_boundary=spool_root
+    )
     if not sp_root_ok:
         _record("spool_permissions", False, f"{spool_root}: {sp_root_msg}")
     elif not sp_dest_ok:

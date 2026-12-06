@@ -62,8 +62,9 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   `usage_metadata.prompt_token_count = input_tokens + cache_read_tokens`,
   `uncached_input_token_count = input_tokens`,
   `cached_content_token_count = cache_read_tokens`,
+  `cache_creation_input_token_count = cache_write_tokens` (when present),
   `candidates_token_count = output_tokens`, and
-  `total_token_count = input_tokens + cache_read_tokens + output_tokens`—along
+  `total_token_count = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens`—along
   with `model`, `content`, `thinking`, `tool_calls`, and tool/command
   `exit_code` (including generic tool steps and `"Command exited with code <N>."`
   diagnostics).
@@ -266,9 +267,10 @@ being written to spool or BigQuery:
   `X-Api-Key`, `X-Auth-Token`, and `X-Goog-Api-Key` values are redacted up to
   the end of the line (or the closing quote of an enclosing string), so
   multi-part values such as Digest, OAuth 1.0, or AWS SigV4 parameters never
-  leak. Every `Cookie` / `Set-Cookie` pair value is redacted; cookie names and
-  ordinary `Set-Cookie` attributes (`Path`, `Domain`, `Expires`, `Max-Age`,
-  `SameSite`, `Secure`, `HttpOnly`) stay readable.
+  leak. Every `Cookie` / `Set-Cookie` pair value is redacted (including
+  comma-folded `Set-Cookie` entries); cookie names and ordinary `Set-Cookie`
+  attributes (`Path`, `Domain`, `Expires`, `Max-Age`, `SameSite`, `Priority`,
+  `Version`, `Secure`, `HttpOnly`, `Partitioned`) stay readable.
 - **Redact before truncate**: Redaction runs before field truncation and row
   byte capping (`512 KiB` default), ensuring secrets straddling a size limit
   never leak a prefix.
@@ -280,11 +282,15 @@ being written to spool or BigQuery:
   POSIX/Windows absolute paths while keeping event types, timestamps, latency,
   token counts, model name, tool name, byte lengths, `status`, `exit_code`,
   `error_code`, `agy_project`, and `tags`.
-- **Local hook state**: the per-conversation state file under `state_dir`
-  keeps the agent's latest reply only for the `Stop`-time `AGENT_RESPONSE`
-  fallback: redacted and capped like row content, or just its byte count
-  under `metadata_only`. Prompts are kept only as short hashes for
-  deduplication.
+- **Local hook state & spool directory safety**: the per-conversation state
+  file under `state_dir` keeps the agent's latest reply only for the `Stop`-time
+  `AGENT_RESPONSE` fallback: redacted and capped like row content, or just its
+  byte count under `metadata_only`. Prompts are kept only as short hashes for
+  deduplication. Spool and per-UID temp base directories are created `0700`;
+  user-owned legacy `0755`/`0775` directories are automatically self-healed to
+  `0700`, while symlinks, foreign-owned directories, and world-writable
+  (`0777`) spool or base directories are refused with a `chmod 700` recovery
+  hint.
 
 ## Operator CLI (`scripts/bqaa_agy.py`)
 
@@ -390,7 +396,10 @@ ORDER BY agy_project, tool_calls DESC;
 ## Testing
 
 See [`TESTING.md`](TESTING.md) for offline unit test commands, manifest/hook
-validation, loopback HTTP tests, and live BigQuery verification steps.
+validation, loopback HTTP tests, and live BigQuery verification steps. Targeted
+regression tests for transcript exit-code/queue handling, spool directory
+hardening, drainer wakeup/Windows spawn, and CI schema validation live in
+[`tests/test_wave1b_fixes.py`](tests/test_wave1b_fixes.py).
 
 ## Troubleshooting
 

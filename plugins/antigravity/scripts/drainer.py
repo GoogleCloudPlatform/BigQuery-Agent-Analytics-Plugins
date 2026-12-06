@@ -580,7 +580,7 @@ def drain_destination(
             if not acquired:
                 if pass_num == 0:
                     stats["outcome"] = "locked"
-                    stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
+                stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
                 return stats
 
             initial_pending: list[Path] | None = None
@@ -712,8 +712,10 @@ def drain_destination(
         # check once whether a producer enqueued a new envelope while we still
         # held the lock (causing ensure_drainer to skip spawning). If so, try a
         # non-blocking re-acquire; if another drainer already owns the lock, exit.
+        # Skip when fcntl is unavailable (no exclusive lock to coordinate peers).
         if (
-            once
+            fcntl is None
+            or once
             or dry_run_aborted
             or not exited_idle
             or time.monotonic() >= overall_deadline

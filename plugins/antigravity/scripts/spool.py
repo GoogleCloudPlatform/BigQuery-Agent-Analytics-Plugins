@@ -20,9 +20,9 @@ import hashlib
 import importlib
 import json
 import os
-import re
 import secrets
 import stat
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -92,10 +92,10 @@ def _spool_root(cfg: Any) -> Path:
     raw = str(getattr(cfg, "spool_dir", "") or "").strip()
     if raw:
         return Path(raw).expanduser()
-    tmp = os.environ.get("TMPDIR") or "/tmp"
+    tmp = (os.environ.get("TMPDIR") or "").strip() or tempfile.gettempdir()
     uid = _euid()
     uid_suffix = uid if uid is not None else 0
-    return Path(tmp) / f"bqaa-antigravity-{uid_suffix}" / "spool"
+    return Path(tmp).expanduser() / f"bqaa-antigravity-{uid_suffix}" / "spool"
 
 
 def destination_dir(cfg: Any) -> Path:
@@ -119,14 +119,41 @@ def lock_file(dest_dir: Path) -> Path:
     return dest_dir / LOCK_FILENAME
 
 
-_PLUGIN_BASE_DIR_RE = re.compile(r"^bqaa-antigravity-\d+$")
+def _temp_roots() -> set[Path]:
+    """Return raw and resolved OS temp roots (handling macOS /var -> /private/var)."""
+    raw_roots: list[Path] = []
+    for env_key in ("TMPDIR", "TEMP", "TMP"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            raw_roots.append(Path(val).expanduser())
+    raw_roots.append(Path(tempfile.gettempdir()))
+    roots: set[Path] = set()
+    for root in raw_roots:
+        roots.add(root)
+        try:
+            roots.add(root.resolve())
+        except OSError:
+            pass
+    return roots
 
 
 def _find_plugin_base_dir(path: Path) -> Path | None:
-    """Return the nearest ancestor named ``bqaa-antigravity-<uid>``, if any."""
+    """Return ``<temp_root>/bqaa-antigravity-<euid>`` when ``path`` sits inside it."""
+    uid = _euid()
+    uid_suffix = uid if uid is not None else 0
+    expected_name = f"bqaa-antigravity-{uid_suffix}"
+    allowed_parents = _temp_roots()
     for candidate in (path, *path.parents):
-        if _PLUGIN_BASE_DIR_RE.fullmatch(candidate.name):
+        if candidate.name != expected_name:
+            continue
+        parent = candidate.parent
+        if parent in allowed_parents:
             return candidate
+        try:
+            if parent.resolve() in allowed_parents:
+                return candidate
+        except OSError:
+            pass
     return None
 
 
@@ -205,9 +232,18 @@ def ensure_secure_dir(path: Path, *, root_boundary: Path | None = None) -> Path:
             in_plugin_base = plugin_base is not None and (
                 seg == plugin_base or plugin_base in seg.parents
             )
-            if in_plugin_base and (mode & stat.S_IWOTH):
+            enforce_not_world_writable = (
+                in_plugin_base
+                or seg == path
+                or (
+                    root_boundary is not None
+                    and (seg == root_boundary or root_boundary in seg.parents)
+                )
+            )
+            if enforce_not_world_writable and (mode & stat.S_IWOTH):
                 raise SpoolSecurityError(
-                    f"Plugin directory {seg} is world-writable ({oct(mode)}); refusing to use"
+                    f"Spool directory {seg} is world-writable ({oct(mode)}); refusing to use. "
+                    f"Fix permissions with `chmod 700 {seg}` or remove and recreate the directory."
                 )
             if mode & 0o077:
                 os.chmod(seg, 0o700)
@@ -220,26 +256,38 @@ def ensure_secure_dir(path: Path, *, root_boundary: Path | None = None) -> Path:
     return path
 
 
-def check_dir_security(path: Path) -> tuple[bool, str]:
+def check_dir_security(
+    path: Path, *, root_boundary: Path | None = None
+) -> tuple[bool, str]:
     """Non-mutating security audit of a spool/state directory (used by doctor)."""
+    boundary: Path | None = None
+    if root_boundary is not None and (
+        root_boundary == path or root_boundary in path.parents
+    ):
+        boundary = root_boundary
     plugin_base = _find_plugin_base_dir(path)
+    if plugin_base is not None and (
+        boundary is None
+        or plugin_base == boundary
+        or plugin_base in boundary.parents
+    ):
+        boundary = plugin_base
+
     segments: list[Path] = []
-    if plugin_base is not None:
+    if boundary is not None:
         cur = path
         while True:
             segments.append(cur)
-            if cur == plugin_base or cur.parent == cur:
+            if cur == boundary or cur.parent == cur:
                 break
             cur = cur.parent
         segments.reverse()
     else:
         segments = [path]
 
-    any_exists = False
     for seg in segments:
         if not os.path.lexists(seg):
             continue
-        any_exists = True
         try:
             st = _validate_dir_no_symlink(seg)
         except SpoolSecurityError as exc:
@@ -251,8 +299,8 @@ def check_dir_security(path: Path) -> tuple[bool, str]:
                     False,
                     f"{seg} mode {oct(mode)} is too permissive (expected 0o700)",
                 )
-    if not any_exists:
-        return True, "not yet created"
+    if not os.path.lexists(path):
+        return True, "ok (not yet created)"
     return True, "ok (0700)"
 
 
