@@ -11208,6 +11208,252 @@ class TestParityAndTranscript(unittest.TestCase):
         lock_path.exists(), "cleanup_stale_states leaked probe .lock on EACCES"
     )
 
+  def test_hook_keeps_transcript_checkpoint_uncommitted_until_spool_enqueue_succeeds(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX mode-0300 / directory fsync semantics")
+
+    import spool  # noqa: PLC0415
+
+    def _write_201_step_transcript(path: Path, start_idx: int = 0) -> None:
+      lines: list[str] = []
+      lines.append(json.dumps({
+          "step_index": start_idx,
+          "source": "USER_EXPLICIT",
+          "type": "USER_INPUT",
+          "status": "DONE",
+          "created_at": "2026-12-01T08:00:00Z",
+          "content": "Run full build",
+      }))
+      for offset in range(1, 200):
+        lines.append(json.dumps({
+            "step_index": start_idx + offset,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-01T08:00:01Z",
+            "model": "gemini-2.5-pro",
+            "content": f"step-{offset}",
+        }))
+      lines.append(json.dumps({
+          "step_index": start_idx + 200,
+          "source": "MODEL",
+          "type": "RUN_COMMAND",
+          "status": "DONE",
+          "created_at": "2026-12-01T08:00:02Z",
+          "content": "Command exited with code 0",
+      }))
+      path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _collect_pending_rows(dest_dir: Path) -> list[dict]:
+      collected: list[dict] = []
+      for p in spool.list_pending_files(dest_dir):
+        env_doc = spool.read_envelope(p)
+        collected.extend(env_doc.get("rows") or [])
+      return collected
+
+    # (a) Mode-0300 queue directory + resumed 201-step transcript (202 rows,
+    # crossing the 200-row batch limit): enqueue fails on directory sync open
+    # with EACCES, checkpoint stays uncommitted, and restoring 0700 + rerunning
+    # lands all 202 events including TOOL_COMPLETED and STATE_DELTA.
+    if getattr(os, "geteuid", lambda: 0)() != 0:
+      env_perm = self._hook_env("resumed_0300_201")
+      conv_perm = "conv-resumed-0300-201"
+      tf_perm = self.root / "resumed_0300_201.jsonl"
+      _write_201_step_transcript(tf_perm)
+      cfg_perm = config.resolve_config(
+          workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_perm
+      )
+      dest_perm = spool.destination_dir(cfg_perm)
+      dest_perm.mkdir(parents=True, mode=0o700)
+      payload_perm = {
+          "conversationId": conv_perm,
+          "workspacePaths": [str(self.ws)],
+          "transcriptPath": str(tf_perm),
+          "hookEventName": "SessionStart",
+          "cwd": str(self.ws),
+      }
+      os.chmod(dest_perm, 0o300)
+      try:
+        resp1, rows1 = hook_entrypoint.handle_hook(
+            "SessionStart", payload_perm, env=env_perm
+        )
+      finally:
+        os.chmod(dest_perm, 0o700)
+
+      self.assertEqual(resp1, {})
+      self.assertEqual(rows1, [])
+      # Checkpoint must not have been saved when enqueue failed.
+      self.assertEqual(list(Path(env_perm["BQAA_STATE_DIR"]).glob("conv-*.json")), [])
+      err_log = Path(env_perm["BQAA_STATE_DIR"]) / "errors.log"
+      self.assertTrue(err_log.is_file())
+      self.assertIn("Spool enqueue error", err_log.read_text(encoding="utf-8"))
+
+      resp2, rows2 = hook_entrypoint.handle_hook(
+          "SessionStart", payload_perm, env=env_perm
+      )
+      self.assertEqual(resp2, {})
+      self.assertEqual(len(rows2), 202)
+      all_rows = _collect_pending_rows(dest_perm)
+      self.assertEqual(len(all_rows), 202)
+      unique_ids = {r["event_id"] for r in all_rows}
+      self.assertEqual(len(unique_ids), 202)
+      event_types = [r["event_type"] for r in all_rows]
+      self.assertIn("TOOL_COMPLETED", event_types)
+      self.assertIn("STATE_DELTA", event_types)
+
+      # Checkpoint is now committed: a subsequent hook run does not re-emit the
+      # 201 transcript steps.
+      _, rows3 = hook_entrypoint.handle_hook(
+          "SessionStart", payload_perm, env=env_perm
+      )
+      self.assertEqual([r["event_type"] for r in rows3], ["STATE_DELTA"])
+
+    # (b) Post-rename directory fsync EIO on Batch 1 of a 202-row SessionStart:
+    # Batch 1 is already renamed into dest when EIO fires, yet the checkpoint
+    # remains uncommitted so retrying lands TOOL_COMPLETED and STATE_DELTA.
+    env_eio = self._hook_env("resumed_eio_201")
+    conv_eio = "conv-resumed-eio-201"
+    tf_eio = self.root / "resumed_eio_201.jsonl"
+    _write_201_step_transcript(tf_eio)
+    cfg_eio = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_eio
+    )
+    dest_eio = spool.destination_dir(cfg_eio)
+    dest_eio.mkdir(parents=True, mode=0o700)
+    payload_eio = {
+        "conversationId": conv_eio,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_eio),
+        "hookEventName": "SessionStart",
+        "cwd": str(self.ws),
+    }
+    real_fsync = spool.os.fsync
+
+    def _dir_eio_fsync(fd: int) -> None:
+      if stat.S_ISDIR(os.fstat(fd).st_mode):
+        raise OSError(errno.EIO, "dir fsync I/O error")
+      real_fsync(fd)
+
+    with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
+      resp_fail, rows_fail = hook_entrypoint.handle_hook(
+          "SessionStart", payload_eio, env=env_eio
+      )
+    self.assertEqual(resp_fail, {})
+    self.assertEqual(rows_fail, [])
+    # Batch 1 (200 rows) landed before dir fsync raised; Batch 2 did not.
+    partial_rows = _collect_pending_rows(dest_eio)
+    self.assertEqual(len(partial_rows), 200)
+    self.assertNotIn("TOOL_COMPLETED", [r["event_type"] for r in partial_rows])
+    self.assertNotIn("STATE_DELTA", [r["event_type"] for r in partial_rows])
+    self.assertEqual(list(Path(env_eio["BQAA_STATE_DIR"]).glob("conv-*.json")), [])
+
+    resp_ok, rows_ok = hook_entrypoint.handle_hook(
+        "SessionStart", payload_eio, env=env_eio
+    )
+    self.assertEqual(resp_ok, {})
+    self.assertEqual(len(rows_ok), 202)
+    after_rows = _collect_pending_rows(dest_eio)
+    by_id = {r["event_id"]: r for r in after_rows}
+    self.assertEqual(len(by_id), 202)
+    dedup_types = [r["event_type"] for r in by_id.values()]
+    self.assertIn("TOOL_COMPLETED", dedup_types)
+    self.assertIn("STATE_DELTA", dedup_types)
+    self.assertEqual(len(list(Path(env_eio["BQAA_STATE_DIR"]).glob("conv-*.json"))), 1)
+
+    # (c) Resumed session loaded from a replay-<digest>.json checkpoint must
+    # preserve replay-<digest>.json intact when spool enqueue fails, then
+    # consume it once retry succeeds.
+    env_rp = self._hook_env("resumed_replay_ckpt")
+    conv_rp = "conv-resumed-replay-ckpt"
+    tf_rp = self.root / "resumed_replay_ckpt.jsonl"
+    prior_line = json.dumps({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-12-01T07:59:00Z",
+        "content": "Earlier turn",
+    }) + "\n"
+    tf_rp.write_text(prior_line, encoding="utf-8")
+    prior_offset = len(prior_line.encode("utf-8"))
+    prior_inode = int(os.stat(tf_rp).st_ino)
+    # Append 201 new steps after the earlier checkpoint.
+    extra_lines: list[str] = []
+    extra_lines.append(json.dumps({
+        "step_index": 1,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-12-01T08:00:00Z",
+        "content": "Resumed prompt",
+    }))
+    for offset in range(1, 200):
+      extra_lines.append(json.dumps({
+          "step_index": 1 + offset,
+          "source": "MODEL",
+          "type": "PLANNER_RESPONSE",
+          "status": "DONE",
+          "created_at": "2026-12-01T08:00:01Z",
+          "model": "gemini-2.5-pro",
+          "content": f"resumed-{offset}",
+      }))
+    extra_lines.append(json.dumps({
+        "step_index": 201,
+        "source": "MODEL",
+        "type": "RUN_COMMAND",
+        "status": "DONE",
+        "created_at": "2026-12-01T08:00:02Z",
+        "content": "Command exited with code 0",
+    }))
+    with open(tf_rp, "a", encoding="utf-8") as fh:
+      fh.write("\n".join(extra_lines) + "\n")
+
+    st_dir_rp = Path(env_rp["BQAA_STATE_DIR"])
+    st_dir_rp.mkdir(parents=True, mode=0o700)
+    digest_rp = state._conv_digest(conv_rp)
+    replay_path = st_dir_rp / f"replay-{digest_rp}.json"
+    replay_doc = {
+        "version": 1,
+        "transcript_offset": prior_offset,
+        "transcript_inode": prior_inode,
+        "transcript_path_hash": state.path_hash(str(tf_rp)),
+        "invocation_num": 1,
+        "max_invocation_num": 1,
+        "emitted_steps": [0],
+    }
+    replay_path.write_text(json.dumps(replay_doc), encoding="utf-8")
+    cfg_rp = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_rp
+    )
+    dest_rp = spool.destination_dir(cfg_rp)
+    dest_rp.mkdir(parents=True, mode=0o700)
+    payload_rp = {
+        "conversationId": conv_rp,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_rp),
+        "hookEventName": "SessionStart",
+        "cwd": str(self.ws),
+    }
+
+    with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
+      hook_entrypoint.handle_hook("SessionStart", payload_rp, env=env_rp)
+    self.assertTrue(replay_path.exists())
+    self.assertFalse((st_dir_rp / f"conv-{digest_rp}.json").exists())
+
+    _, rows_rp = hook_entrypoint.handle_hook(
+        "SessionStart", payload_rp, env=env_rp
+    )
+    self.assertEqual(len(rows_rp), 202)
+    self.assertFalse(replay_path.exists())
+    self.assertTrue((st_dir_rp / f"conv-{digest_rp}.json").exists())
+    rp_by_id = {r["event_id"]: r for r in _collect_pending_rows(dest_rp)}
+    self.assertEqual(len(rp_by_id), 202)
+    rp_types = [r["event_type"] for r in rp_by_id.values()]
+    self.assertIn("TOOL_COMPLETED", rp_types)
+    self.assertIn("STATE_DELTA", rp_types)
+
 
 if __name__ == "__main__":
   unittest.main()

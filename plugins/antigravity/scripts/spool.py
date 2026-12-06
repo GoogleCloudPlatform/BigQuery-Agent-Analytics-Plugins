@@ -340,43 +340,73 @@ _DIR_FSYNC_IGNORED_ERRNOS = frozenset(
 )
 
 
-def _fsync_dir(target_dir: Path) -> None:
-    """Flush directory entry metadata on POSIX after an atomic rename."""
+def _open_dir_for_fsync(target_dir: Path) -> int | None:
+    """Open ``target_dir`` read-only for POSIX directory fsync (None if unsupported)."""
     if os.name != "posix":
-        return
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        dir_fd = os.open(str(target_dir), flags)
+        return os.open(str(target_dir), flags)
+    except OSError as exc:
+        if exc.errno in _DIR_FSYNC_IGNORED_ERRNOS:
+            return None
+        raise
+
+
+def _fsync_dir_fd(dir_fd: int | None) -> None:
+    """Flush an opened directory descriptor, ignoring unsupported errnos."""
+    if dir_fd is None:
+        return
+    try:
+        os.fsync(dir_fd)
     except OSError as exc:
         if exc.errno in _DIR_FSYNC_IGNORED_ERRNOS:
             return
         raise
+
+
+def _fsync_dir(target_dir: Path) -> None:
+    """Flush directory entry metadata on POSIX after an atomic rename."""
+    dir_fd = _open_dir_for_fsync(target_dir)
+    if dir_fd is None:
+        return
     try:
-        try:
-            os.fsync(dir_fd)
-        except OSError as exc:
-            if exc.errno in _DIR_FSYNC_IGNORED_ERRNOS:
-                return
-            raise
+        _fsync_dir_fd(dir_fd)
     finally:
         os.close(dir_fd)
 
 
-def _write_bytes_atomic(target_dir: Path, filename: str, data: bytes) -> Path:
+def _write_bytes_atomic(
+    target_dir: Path,
+    filename: str,
+    data: bytes,
+    *,
+    defer_dir_open: bool = False,
+) -> Path:
     ensure_secure_dir(target_dir, root_boundary=target_dir)
     final_path = target_dir / filename
     tmp_name = f".{filename}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     tmp_path = target_dir / tmp_name
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(tmp_path), flags, 0o600)
+    dir_fd = None if defer_dir_open else _open_dir_for_fsync(target_dir)
+    fd = -1
     try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(tmp_path), flags, 0o600)
         with os.fdopen(fd, "wb") as fh:
             fd = -1
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(str(tmp_path), str(final_path))
-        _fsync_dir(target_dir)
+        if defer_dir_open:
+            _fsync_dir(target_dir)
+        else:
+            _fsync_dir_fd(dir_fd)
         return final_path
     except BaseException:
         if fd >= 0:
@@ -386,6 +416,9 @@ def _write_bytes_atomic(target_dir: Path, filename: str, data: bytes) -> Path:
         except OSError:
             pass
         raise
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def _new_envelope_filename(prefix: str = "") -> str:
@@ -589,29 +622,79 @@ def quarantine_rows(
     return write_envelope_atomic(dl_dir, dl_envelope, filename=_new_envelope_filename("dl-"))
 
 
+def _deterministic_handoff_filename(
+    prefix: str, source_name: str, raw_bytes: bytes
+) -> str:
+    """Derive a collision-free, retry-idempotent envelope filename for a handoff."""
+    digest = hashlib.sha256(
+        source_name.encode("utf-8", errors="surrogatepass") + b"\x00" + raw_bytes
+    ).hexdigest()[:32]
+    return f"{prefix}-{digest}.json"
+
+
+def _has_valid_handoff_copy(
+    target_path: Path,
+    *,
+    expected_key: str,
+    expected_val: str,
+    expected_dry_run: bool | None = None,
+    expected_row_count: int | None = None,
+) -> bool:
+    """Return True if ``target_path`` already holds a valid regular handoff copy."""
+    try:
+        st = os.lstat(target_path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f"Refusing non-regular handoff target: {target_path}")
+    try:
+        existing = read_envelope(target_path)
+    except Exception:
+        return False
+    if existing.get(expected_key) != expected_val:
+        return False
+    if expected_dry_run is not None and bool(existing.get("dry_run")) != expected_dry_run:
+        return False
+    if expected_row_count is not None:
+        existing_rows = existing.get("rows")
+        if not isinstance(existing_rows, list) or len(existing_rows) != expected_row_count:
+            return False
+    return True
+
+
 def quarantine_corrupt_file(dest_dir: Path, corrupt_path: Path, error: str) -> Path | None:
     """Move a corrupt spool file into dead-letter storage so it cannot block later batches.
 
     If the original file cannot be safely opened or read (for example due to a
     permission or I/O error), leaves the original untouched in place and raises
     OSError rather than writing an empty stub and unlinking unread data.
+    Uses a deterministic target name so retries after a post-rename directory
+    sync failure complete durability without writing duplicate stubs.
     """
     dl_dir = dead_letter_dir(dest_dir)
     ensure_secure_dir(dl_dir, root_boundary=dest_dir)
     raw = _open_regular_nofollow_read(corrupt_path)
-    preview = _redact(raw[:2048].decode("utf-8", errors="replace"), max_chars=500)
-    dl_envelope = {
-        "version": SPOOL_VERSION,
-        "destination": {},
-        "quarantined_at": time.time(),
-        "reason": _redact(f"corrupt_envelope: {error}", 1000),
-        "original_file": corrupt_path.name,
-        "preview": preview,
-        "rows": [],
-    }
-    written = write_envelope_atomic(
-        dl_dir, dl_envelope, filename=_new_envelope_filename("corrupt-")
-    )
+    target_name = _deterministic_handoff_filename("corrupt", corrupt_path.name, raw)
+    target_path = dl_dir / target_name
+    if _has_valid_handoff_copy(
+        target_path,
+        expected_key="original_file",
+        expected_val=corrupt_path.name,
+    ):
+        _fsync_dir(dl_dir)
+        written = target_path
+    else:
+        preview = _redact(raw[:2048].decode("utf-8", errors="replace"), max_chars=500)
+        dl_envelope = {
+            "version": SPOOL_VERSION,
+            "destination": {},
+            "quarantined_at": time.time(),
+            "reason": _redact(f"corrupt_envelope: {error}", 1000),
+            "original_file": corrupt_path.name,
+            "preview": preview,
+            "rows": [],
+        }
+        written = write_envelope_atomic(dl_dir, dl_envelope, filename=target_name)
     try:
         corrupt_path.unlink()
     except OSError:
@@ -620,14 +703,22 @@ def quarantine_corrupt_file(dest_dir: Path, corrupt_path: Path, error: str) -> P
 
 
 def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
-    """Move replayable dead-letter envelopes back into pending spool for retry."""
+    """Move replayable dead-letter envelopes back into pending spool for retry.
+
+    Uses a deterministic pending filename per dead-letter file so retrying after
+    a post-rename directory sync failure finishes syncing the existing pending
+    copy and unlinks the dead-letter source without queueing duplicate rows.
+    """
     ensure_secure_dir(dest_dir, root_boundary=dest_dir)
     replayed_files = 0
     replayed_rows = 0
     skipped_files = 0
     for dl_path in list_dead_letter_files(dest_dir):
         try:
-            env = read_envelope(dl_path)
+            raw = _open_regular_nofollow_read(dl_path)
+            env = json.loads(raw.decode("utf-8"))
+            if not isinstance(env, dict):
+                raise ValueError(f"Envelope {dl_path.name} is not a JSON object")
         except Exception:
             skipped_files += 1
             continue
@@ -635,18 +726,30 @@ def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
         if not isinstance(rows, list) or not rows:
             skipped_files += 1
             continue
-        new_env: dict[str, Any] = {
-            "version": SPOOL_VERSION,
-            "destination": dict(env.get("destination") or {}),
-            "enqueued_at": time.time(),
-            "attempts": 0,
-            "next_attempt_at": 0.0,
-            "replayed_from": dl_path.name,
-            "rows": rows,
-        }
-        if bool(env.get("dry_run")):
-            new_env["dry_run"] = True
-        write_envelope_atomic(dest_dir, new_env)
+        is_dry_run = bool(env.get("dry_run"))
+        target_name = _deterministic_handoff_filename("replay", dl_path.name, raw)
+        target_path = dest_dir / target_name
+        if _has_valid_handoff_copy(
+            target_path,
+            expected_key="replayed_from",
+            expected_val=dl_path.name,
+            expected_dry_run=is_dry_run,
+            expected_row_count=len(rows),
+        ):
+            _fsync_dir(dest_dir)
+        else:
+            new_env: dict[str, Any] = {
+                "version": SPOOL_VERSION,
+                "destination": dict(env.get("destination") or {}),
+                "enqueued_at": time.time(),
+                "attempts": 0,
+                "next_attempt_at": 0.0,
+                "replayed_from": dl_path.name,
+                "rows": rows,
+            }
+            if is_dry_run:
+                new_env["dry_run"] = True
+            write_envelope_atomic(dest_dir, new_env, filename=target_name)
         try:
             dl_path.unlink()
         except OSError:
@@ -666,7 +769,7 @@ def write_drain_status(dest_dir: Path, status: Mapping[str, Any]) -> None:
     if sanitized.get("last_error"):
         sanitized["last_error"] = _redact(str(sanitized["last_error"]), max_chars=1000)
     data = json.dumps(sanitized, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    _write_bytes_atomic(dest_dir, STATUS_FILENAME, data)
+    _write_bytes_atomic(dest_dir, STATUS_FILENAME, data, defer_dir_open=True)
 
 
 def read_drain_status(dest_dir: Path) -> dict[str, Any] | None:
