@@ -2389,6 +2389,100 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             ["secret1", "secret2"],
         ),
         (
+            "json_set_cookie_array_leading_null",
+            '{"Set-Cookie": [null, "sid=supersecret; Path=/"]}',
+            '{"Set-Cookie": [null, "sid=[REDACTED]; Path=/"]}',
+            ["supersecret"],
+        ),
+        (
+            "json_set_cookie_array_mixed_scalars",
+            '{"Set-Cookie": [None, True, False, true, false, 0, -42, 3.14, 1.5e-3, NaN, Infinity, -Infinity, "a=secret1; Path=/", null, "b=secret2"]}',
+            '{"Set-Cookie": [None, True, False, true, false, 0, -42, 3.14, 1.5e-3, NaN, Infinity, -Infinity, "a=[REDACTED]; Path=/", null, "b=[REDACTED]"]}',
+            ["secret1", "secret2"],
+        ),
+        (
+            "double_encoded_pretty_json_set_cookie_array",
+            json.dumps(json.dumps({"Set-Cookie": ["a=secret1", "b=secret2"]}, indent=2)),
+            json.dumps(json.dumps({"Set-Cookie": ["a=[REDACTED]", "b=[REDACTED]"]}, indent=2)),
+            ["secret1", "secret2"],
+        ),
+        (
+            "double_encoded_pretty_json_set_cookie_array_with_scalars",
+            json.dumps(
+                json.dumps(
+                    {"Set-Cookie": [None, "a=secret1", 42, True, False, -3.5, "b=secret2"]},
+                    indent=2,
+                )
+            ),
+            json.dumps(
+                json.dumps(
+                    {"Set-Cookie": [None, "a=[REDACTED]", 42, True, False, -3.5, "b=[REDACTED]"]},
+                    indent=2,
+                )
+            ),
+            ["secret1", "secret2"],
+        ),
+        (
+            "repr_pretty_json_set_cookie_array",
+            repr(json.dumps({"Set-Cookie": ["a=secret1", "b=secret2"]}, indent=2)),
+            repr(json.dumps({"Set-Cookie": ["a=[REDACTED]", "b=[REDACTED]"]}, indent=2)),
+            ["secret1", "secret2"],
+        ),
+        (
+            "double_escaped_ws_in_escaped_list",
+            r'{\"Set-Cookie\": [\\n  null,\\r\\n\\t  \"a=secret1\",\\n  \"b=secret2\"\\n]}',
+            r'{\"Set-Cookie\": [\\n  null,\\r\\n\\t  \"a=[REDACTED]\",\\n  \"b=[REDACTED]\"\\n]}',
+            ["secret1", "secret2"],
+        ),
+        (
+            "escaped_newline_after_colon_scalar_and_list",
+            json.dumps('{\n  "X-Api-Key":\n    "nested-ml-sec",\n  "Set-Cookie":\n    [\n      null,\n      "a=secret1"\n    ]\n}'),
+            json.dumps('{\n  "X-Api-Key":\n    "[REDACTED]",\n  "Set-Cookie":\n    [\n      null,\n      "a=[REDACTED]"\n    ]\n}'),
+            ["nested-ml-sec", "secret1"],
+        ),
+        (
+            "python_bytes_literal_cookie_single_quote",
+            "{'Cookie': b'sid=supersecret'}",
+            "{'Cookie': b'sid=[REDACTED]'}",
+            ["supersecret"],
+        ),
+        (
+            "python_bytes_literal_prefix_variants",
+            "{'Cookie': B'sid=sec1', 'X-Api-Key': rb'key-sec2', 'X-Auth-Token': br'tok-sec3', \"X-Goog-Api-Key\": b\"gkey-sec4\"}",
+            "{'Cookie': B'sid=[REDACTED]', 'X-Api-Key': rb'[REDACTED]', 'X-Auth-Token': br'[REDACTED]', \"X-Goog-Api-Key\": b\"[REDACTED]\"}",
+            ["sec1", "key-sec2", "tok-sec3", "gkey-sec4"],
+        ),
+        (
+            "python_bytes_literal_in_list_with_scalars",
+            '{"Set-Cookie": [None, b"a=secret1; Path=/", rb\'b=secret2; HttpOnly\', BR"c=secret3"]}',
+            '{"Set-Cookie": [None, b"a=[REDACTED]; Path=/", rb\'b=[REDACTED]; HttpOnly\', BR"c=[REDACTED]"]}',
+            ["secret1", "secret2", "secret3"],
+        ),
+        (
+            "python_bytes_keys_and_values",
+            "{b'Cookie': b'sid=supersecret', b\"Authorization\": b\"Bearer tok123456\", b'X-Api-Key': br'api-secret-99'}",
+            "{b'Cookie': b'sid=[REDACTED]', b\"Authorization\": b\"Bearer [REDACTED]\", b'X-Api-Key': br'[REDACTED]'}",
+            ["supersecret", "tok123456", "api-secret-99"],
+        ),
+        (
+            "escaped_bytes_literal_mapping",
+            r'{\"Cookie\": b\"sid=supersecret\", \"X-Api-Key\": rb\"api-secret-99\"}',
+            r'{\"Cookie\": b\"sid=[REDACTED]\", \"X-Api-Key\": rb\"[REDACTED]\"}',
+            ["supersecret", "api-secret-99"],
+        ),
+        (
+            "repr_bytes_literal_mixed_quotes",
+            repr({"Cookie": b"sid=it's-secret"}),
+            "{'Cookie': b\"sid=[REDACTED]\"}",
+            ["it's-secret"],
+        ),
+        (
+            "nested_repr_bytes_literal_mixed_quotes",
+            repr(repr({"Cookie": b"sid=it's-secret"})),
+            repr("{'Cookie': b\"sid=[REDACTED]\"}"),
+            ["it's-secret", "secret"],
+        ),
+        (
             "json_authorization_bearer",
             '{"Authorization": "Bearer tok123456"}',
             '{"Authorization": "Bearer [REDACTED]"}',
@@ -2481,10 +2575,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         colored = f"\x1b[32m{raw}\x1b[0m"
         self.assertEqual(sanitize.redact_text(colored), f"\x1b[32m{out}\x1b[0m")
 
-    # Negative controls: non-sensitive mapping keys and empty values stay untouched.
+    # Negative controls: non-sensitive mapping keys, empty values, and ordinary
+    # non-prefix words immediately before quotes stay untouched.
     for clean_label, clean_raw in (
         ("non_sensitive_headers", '{"User-Agent": "curl/8.0", "Content-Type": "application/json", "X-Request-Id": "req-123"}'),
-        ("empty_sensitive_values", '{"X-Api-Key": "", "Cookie": ""}'),
+        ("non_sensitive_bytes_value", "{'User-Agent': b'curl/8.0', b'Accept': b'*/*'}"),
+        ("empty_sensitive_values", '{"X-Api-Key": "", "Cookie": "", "X-Auth-Token": b""}'),
+        ("non_prefix_words_before_quote", "{'X-Api-Key': bar'keep-me', 'X-Auth-Token': foo\"keep-me\"}"),
+        ("malformed_scalar_token_stops_list", '{"Set-Cookie": [nullfoo, "keep=unmatched"], "X-Api-Key": [123abc, "keep"]}'),
     ):
       with self.subTest(negative=clean_label):
         st = sanitize.SanitizeStats()
@@ -2562,6 +2660,64 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             scanned[1000],
             max(1, scanned[250]) * 5.5,
             f"{kind}: _line_stop work scaled super-linearly: {scanned}",
+        )
+
+    # O(n) linearity on huge scalar lists, repeated commas, invalid oversized
+    # numeric runs, and escaped whitespace lists.
+    for list_kind, make_payload, expect_secret in (
+        (
+            "huge_null_scalar_list",
+            lambda k: '{"Set-Cookie": [' + ("null, 42, true, " * k) + '"sid=tailsecret"]}',
+            True,
+        ),
+        (
+            "huge_escaped_ws_scalar_list",
+            lambda k: '{\\"Set-Cookie\\": [' + ('\\n  null,' * k) + '\\n  \\"sid=tailsecret\\"\\n]}',
+            True,
+        ),
+        (
+            "huge_bare_commas_list",
+            lambda k: '{"Set-Cookie": [' + ("," * (k * 4)) + '"sid=keep"]}',
+            False,
+        ),
+        (
+            "huge_invalid_numeric_runs",
+            lambda k: '{"Set-Cookie": [' + ("9" * (k * 4)) + 'x, "sid=keep"]}',
+            False,
+        ),
+    ):
+      with self.subTest(list_scaling=list_kind):
+        times = {}
+        ls_counts = {}
+        for mult in (500, 2000):
+          payload = make_payload(mult)
+          ls_calls = [0]
+
+          def _count_ls(text, pos):
+            ls_calls[0] += 1
+            return orig_line_stop(text, pos)
+
+          with unittest.mock.patch.object(sanitize, "_line_stop", side_effect=_count_ls):
+            t0 = time.monotonic()
+            out = sanitize.redact_text(payload)
+            elapsed = time.monotonic() - t0
+          times[mult] = elapsed
+          ls_counts[mult] = ls_calls[0]
+          self.assertLess(elapsed, 0.5, f"{list_kind}*{mult} took {elapsed:.3f}s")
+          self.assertLessEqual(
+              ls_calls[0],
+              2,
+              f"{list_kind}*{mult}: expected O(1) _line_stop calls, got {ls_calls[0]}",
+          )
+          if expect_secret:
+            self.assertNotIn("tailsecret", out)
+            self.assertIn("sid=[REDACTED]", out)
+            self.assertEqual(sanitize.redact_text(out), out)
+        # Ensure 4x input scales linearly (generous floor for fast sub-ms runs).
+        self.assertLessEqual(
+            times[2000],
+            max(times[500] * 6.0, 0.05),
+            f"{list_kind}: non-linear scaling {times}",
         )
 
 

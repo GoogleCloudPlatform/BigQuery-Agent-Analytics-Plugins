@@ -871,16 +871,58 @@ def _sanitize_terminal_text(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def _split_command_parts(cmd: Any) -> tuple[list[str], bool]:
+    """Splits an access_token_command into valid argv parts plus a malformed flag.
+
+    For shell-style strings, parses token-by-token with POSIX ``shlex`` so valid
+    prefix tokens stay intact while any unclosed quote or trailing escape halts
+    splitting and signals ``malformed=True`` instead of re-splitting raw quote
+    contents on whitespace.
+    """
+    if isinstance(cmd, str):
+        if not cmd.strip():
+            return [], False
+        lex = shlex.shlex(cmd, posix=True)
+        lex.whitespace_split = True
+        lex.commenters = ""
+        parts: list[str] = []
+        while True:
+            try:
+                tok = lex.get_token()
+            except ValueError:
+                return parts, True
+            if tok == lex.eof:
+                break
+            parts.append(tok)
+        return parts, False
+    if isinstance(cmd, (list, tuple)):
+        return [str(part) for part in cmd if str(part)], False
+    return [], False
+
+
 def _command_parts(cmd: Any) -> list[str]:
     """Returns an access_token_command as argv parts (list or shell-style string)."""
-    if isinstance(cmd, str):
-        try:
-            return shlex.split(cmd)
-        except ValueError:
-            return cmd.split() if cmd.strip() else []
-    if isinstance(cmd, (list, tuple)):
-        return [str(part) for part in cmd if str(part)]
-    return []
+    parts, malformed = _split_command_parts(cmd)
+    if malformed and isinstance(cmd, str):
+        return cmd.split() if cmd.strip() else []
+    return parts
+
+
+def _has_unclosed_leading_quote(val: str) -> bool:
+    """True when ``val`` opens with a quote that is not closed at the end."""
+    if not val or val[0] not in ('"', "'"):
+        return False
+    quote = val[0]
+    if len(val) < 2 or val[-1] != quote:
+        return True
+    if quote == '"':
+        bs = 0
+        idx = len(val) - 2
+        while idx >= 1 and val[idx] == "\\":
+            bs += 1
+            idx -= 1
+        return (bs & 1) == 1
+    return False
 
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
@@ -958,8 +1000,9 @@ _MAX_ADC_FILE_BYTES = 65_536
 
 
 def _redacted_command(cmd: Any) -> list[str]:
-    parts = _command_parts(cmd)
-    if not parts:
+    from_sequence = isinstance(cmd, (list, tuple))
+    parts, malformed = _split_command_parts(cmd)
+    if not parts and not malformed:
         return []
     out: list[str] = []
     seen_executable = False
@@ -973,13 +1016,27 @@ def _redacted_command(cmd: Any) -> list[str]:
                 clean_key = _sanitize_terminal_text(key)
                 if _ENV_KEY_RE.match(clean_key):
                     out.append(f"{clean_key}=[REDACTED]" if val else f"{clean_key}=")
+                    if from_sequence and _has_unclosed_leading_quote(val):
+                        seen_executable = True
+                        after_double_dash = True
                     continue
             seen_executable = True
-            cleaned = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
-            out.append(cleaned or "[REDACTED]")
-            continue
+            if not part.startswith("-"):
+                if from_sequence and _has_unclosed_leading_quote(part):
+                    out.append("[REDACTED]")
+                    after_double_dash = True
+                else:
+                    cleaned = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
+                    out.append(cleaned or "[REDACTED]")
+                continue
         if after_double_dash:
             out.append("[REDACTED]")
+            continue
+        if part == "--":
+            redact_next = False
+            allow_next_value = False
+            out.append("--")
+            after_double_dash = True
             continue
         if redact_next:
             redact_next = False
@@ -990,22 +1047,28 @@ def _redacted_command(cmd: Any) -> list[str]:
         if allow_next_value:
             allow_next_value = False
             if not part.startswith("-"):
-                cleaned = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
-                out.append(cleaned or "[REDACTED]")
+                if from_sequence and _has_unclosed_leading_quote(part):
+                    out.append("[REDACTED]")
+                    after_double_dash = True
+                else:
+                    cleaned = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
+                    out.append(cleaned or "[REDACTED]")
                 continue
-        if part == "--":
-            out.append("--")
-            after_double_dash = True
-            continue
         if part.startswith("--"):
             flag_name, eq, val = part.partition("=")
             clean_flag = _sanitize_terminal_text(flag_name)
             if eq:
-                if clean_flag in _SAFE_VALUE_FLAGS and not _is_sensitive_cli_flag(clean_flag):
+                if (
+                    clean_flag in _SAFE_VALUE_FLAGS
+                    and not _is_sensitive_cli_flag(clean_flag)
+                    and not (from_sequence and _has_unclosed_leading_quote(val))
+                ):
                     clean_val = _sanitize_terminal_text(_redact_diag(val, max_chars=1024))
                     out.append(f"{clean_flag}={clean_val}")
                 else:
                     out.append(f"{clean_flag}=[REDACTED]" if val else f"{clean_flag}=")
+                    if from_sequence and _has_unclosed_leading_quote(val):
+                        after_double_dash = True
                 continue
             clean_part = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
             if clean_part:
@@ -1019,6 +1082,8 @@ def _redacted_command(cmd: Any) -> list[str]:
             if len(part) >= 3 and part[2] == "=":
                 clean_flag = _sanitize_terminal_text(part[:2])
                 out.append(f"{clean_flag}=[REDACTED]" if part[3:] else f"{clean_flag}=")
+                if from_sequence and _has_unclosed_leading_quote(part[3:]):
+                    after_double_dash = True
                 continue
             if len(part) == 2:
                 out.append(_sanitize_terminal_text(part))
@@ -1029,19 +1094,26 @@ def _redacted_command(cmd: Any) -> list[str]:
             # redact the tail without splitting on '=' inside the value, and
             # also redact a following non-long-flag value.
             out.append(f"{_sanitize_terminal_text(part[:2])}[REDACTED]")
-            redact_next = True
+            if from_sequence and _has_unclosed_leading_quote(part[2:]):
+                after_double_dash = True
+            else:
+                redact_next = True
             continue
         if "=" in part:
             key, _, val = part.partition("=")
             clean_key = _sanitize_terminal_text(key)
             if _ENV_KEY_RE.match(clean_key):
                 out.append(f"{clean_key}=[REDACTED]" if val else f"{clean_key}=")
+                if from_sequence and _has_unclosed_leading_quote(val):
+                    after_double_dash = True
                 continue
         clean_pos = _sanitize_terminal_text(part)
         if clean_pos in _SAFE_COMMAND_SUBCOMMANDS:
             out.append(clean_pos)
         else:
             out.append("[REDACTED]")
+    if malformed:
+        out.append("[REDACTED]")
     return out
 
 
@@ -1073,8 +1145,8 @@ def _inspect_adc_file(adc_path: Path | None) -> tuple[bool, str | None]:
     if not isinstance(raw, dict):
         return False, "ADC file is not a JSON object"
     raw_type = raw.get("type")
-    if raw_type != "authorized_user":
-        raw_label = str(raw_type) if raw_type is not None else ""
+    if not isinstance(raw_type, str) or raw_type != "authorized_user":
+        raw_label = raw_type if isinstance(raw_type, str) else ""
         label = _sanitize_terminal_text(raw_label[:64]) or "unknown"
         return (
             False,
@@ -1083,7 +1155,7 @@ def _inspect_adc_file(adc_path: Path | None) -> tuple[bool, str | None]:
         )
     missing = [
         k for k in ("client_id", "client_secret", "refresh_token")
-        if not str(raw.get(k) or "").strip()
+        if not isinstance(raw.get(k), str) or not raw[k].strip()
     ]
     if missing:
         return (

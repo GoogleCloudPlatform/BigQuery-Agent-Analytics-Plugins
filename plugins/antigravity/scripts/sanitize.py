@@ -1663,28 +1663,137 @@ def _emit_mapping_header_value_spans(
   out_spans.append((val_start, val_end, REDACTED, 1, 2))
 
 
+_PY_STR_PREFIXES_1 = frozenset("bBrRuUfF")
+_PY_STR_PREFIXES_2 = frozenset({
+    "rb", "rB", "Rb", "RB",
+    "br", "bR", "Br", "BR",
+    "rf", "rF", "Rf", "RF",
+    "fr", "fR", "Fr", "FR",
+})
+_MAPPING_LIST_SCALAR_KW = (
+    "null", "None", "true", "false", "True", "False", "NaN", "Infinity",
+)
+_MAX_SCALAR_TOKEN_LEN = 64
+
+
 def _match_mapping_val_opener(
     text: str, pos: int, stop: int, escaped_bs: int, key_quote: str = ""
-) -> tuple[str, int] | None:
-  """Returns ``(quote_char, val_bs)`` if a matching quote opens at ``pos``.
+) -> tuple[str, int, int] | None:
+  """Returns ``(quote_char, val_bs, quote_open)`` if a matching quote opens at ``pos``.
 
   Supports matching quote depths (JSON ``"k": "v"``, Python ``'k': 'v'``,
-  escaped ``\\"k\\": \\"v\\"``) as well as mixed-escape ``repr()`` strings where
-  key and value use different quote characters (e.g. ``repr('{"X-Api-Key": \\'s\\'}')``
-  or ``repr("{'X-Api-Key': \\"s\\"}")``).
+  escaped ``\\"k\\": \\"v\\"``), mixed-escape ``repr()`` strings where key and
+  value use different quote characters (e.g. ``repr('{"X-Api-Key": \\'s\\'}')``
+  or ``repr("{'X-Api-Key': \\"s\\"}")``), and Python bytes/string literal
+  prefixes (``b``, ``B``, ``rb``, ``br``, ``r``, ``u``, ``f``, etc.).
   """
   if pos >= stop:
     return None
-  ch = text[pos]
+  quote_pos = pos
+  ch = text[quote_pos]
+  if ch not in ('"', "'", "\\"):
+    if (
+        quote_pos + 2 < stop
+        and text[quote_pos : quote_pos + 2] in _PY_STR_PREFIXES_2
+    ):
+      nxt = text[quote_pos + 2]
+      if nxt in ('"', "'", "\\"):
+        quote_pos += 2
+        ch = nxt
+      else:
+        return None
+    elif quote_pos + 1 < stop and ch in _PY_STR_PREFIXES_1:
+      nxt = text[quote_pos + 1]
+      if nxt in ('"', "'", "\\"):
+        quote_pos += 1
+        ch = nxt
+      else:
+        return None
+    else:
+      return None
   if ch in ('"', "'"):
     if escaped_bs == 0 or (key_quote and ch != key_quote):
-      return ch, 0
+      return ch, 0, quote_pos
     return None
-  if ch == "\\" and pos + 1 < stop and text[pos + 1] in ('"', "'"):
-    q = text[pos + 1]
+  if ch == "\\" and quote_pos + 1 < stop and text[quote_pos + 1] in ('"', "'"):
+    q = text[quote_pos + 1]
     if escaped_bs == 1 or (key_quote and q != key_quote):
-      return q, 1
+      return q, 1, quote_pos
   return None
+
+
+def _skip_mapping_ws(text: str, pos: int, stop: int) -> int:
+  """Advances ``pos`` monotonically past raw and escaped (\\r/\\n/\\t) whitespace."""
+  i = pos
+  while i < stop:
+    ch = text[i]
+    if ch in " \t\r\n":
+      i += 1
+      continue
+    if ch == "\\":
+      if i + 1 < stop and text[i + 1] in "rnt":
+        i += 2
+        continue
+      if i + 2 < stop and text[i + 1] == "\\" and text[i + 2] in "rnt":
+        i += 3
+        continue
+    break
+  return i
+
+
+def _scan_mapping_list_scalar(text: str, pos: int, stop: int) -> int:
+  """Scans one bounded non-string list scalar at ``pos`` in strictly O(1) time.
+
+  Handles JSON/Python ``null``/``None``/booleans/``NaN``/``Infinity`` and
+  bounded numeric literals. Returns the end index on match, or ``-1`` if
+  ``pos`` does not start a valid scalar terminated by whitespace, ``,``, ``]``,
+  an escaped-whitespace lead ``\\``, or ``stop``.
+  """
+  if pos >= stop:
+    return -1
+  ch = text[pos]
+  if ch in "nNtTfFI":
+    for kw in _MAPPING_LIST_SCALAR_KW:
+      end = pos + len(kw)
+      if end <= stop and text.startswith(kw, pos):
+        if end == stop or text[end] in " \t\r\n,]\\":
+          return end
+        return -1
+    return -1
+  if ch == "-" and pos + 9 <= stop and text.startswith("-Infinity", pos):
+    end = pos + 9
+    return end if (end == stop or text[end] in " \t\r\n,]\\") else -1
+  if ch not in "+-.0123456789":
+    return -1
+  limit = min(stop, pos + _MAX_SCALAR_TOKEN_LEN)
+  i = pos
+  if text[i] in "+-":
+    i += 1
+  int_start = i
+  while i < limit and "0" <= text[i] <= "9":
+    i += 1
+  has_int = i > int_start
+  has_frac = False
+  if i < limit and text[i] == ".":
+    i += 1
+    frac_start = i
+    while i < limit and "0" <= text[i] <= "9":
+      i += 1
+    has_frac = i > frac_start
+  if not (has_int or has_frac):
+    return -1
+  if i < limit and text[i] in "eE":
+    i += 1
+    if i < limit and text[i] in "+-":
+      i += 1
+    exp_start = i
+    while i < limit and "0" <= text[i] <= "9":
+      i += 1
+    if i == exp_start:
+      return -1
+  if i < stop and text[i] not in " \t\r\n,]\\":
+    return -1
+  return i
 
 
 def _collect_mapping_header_spans(
@@ -1731,14 +1840,51 @@ def _collect_mapping_header_spans(
       continue
 
     val_open = m.end()
-    # Allow a single newline + indentation between ':' and value in pretty JSON.
-    if val_open < n and text[val_open] in "\r\n":
-      if text[val_open] == "\r" and val_open + 1 < n and text[val_open + 1] == "\n":
+    # Allow horizontal whitespace (raw or escaped \t / \\t) plus at most a
+    # single newline (raw or escaped) and following indentation between ':' and
+    # value in pretty-printed (or nested-encoded) JSON.
+    while val_open < n:
+      if text[val_open] in " \t":
+        val_open += 1
+      elif text[val_open : val_open + 2] == "\\t":
         val_open += 2
+      elif text[val_open : val_open + 3] == "\\\\t":
+        val_open += 3
       else:
+        break
+    if val_open < n:
+      if text[val_open] == "\r":
+        val_open += (
+            2 if (val_open + 1 < n and text[val_open + 1] == "\n") else 1
+        )
+      elif text[val_open] == "\n":
         val_open += 1
-      while val_open < n and text[val_open] in " \t":
-        val_open += 1
+      elif text[val_open] == "\\":
+        if val_open + 1 < n and text[val_open + 1] == "r":
+          val_open += 4 if text[val_open + 2 : val_open + 4] == "\\n" else 2
+        elif val_open + 1 < n and text[val_open + 1] == "n":
+          val_open += 2
+        elif (
+            val_open + 2 < n
+            and text[val_open + 1] == "\\"
+            and text[val_open + 2] == "r"
+        ):
+          val_open += 6 if text[val_open + 3 : val_open + 6] == "\\\\n" else 3
+        elif (
+            val_open + 2 < n
+            and text[val_open + 1] == "\\"
+            and text[val_open + 2] == "n"
+        ):
+          val_open += 3
+      while val_open < n:
+        if text[val_open] in " \t":
+          val_open += 1
+        elif text[val_open : val_open + 2] == "\\t":
+          val_open += 2
+        elif text[val_open : val_open + 3] == "\\\\t":
+          val_open += 3
+        else:
+          break
     if val_open >= n:
       break
 
@@ -1757,9 +1903,9 @@ def _collect_mapping_header_spans(
         text, val_open, hdr_stop, escaped_bs, key_quote
     )
     if opener is not None:
-      quote_char, val_bs = opener
+      quote_char, val_bs, quote_open = opener
       val_start, val_end, next_pos, _ = _scan_mapping_quoted_value(
-          text, val_open, hdr_stop, quote_char, val_bs
+          text, quote_open, hdr_stop, quote_char, val_bs
       )
       _emit_mapping_header_value_spans(
           text, header, val_start, val_end, intervals, earlier_cursor, spans
@@ -1776,8 +1922,7 @@ def _collect_mapping_header_spans(
         if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < list_limit:
           list_limit = nul_bounds[nb_idx]
       while cur < list_limit:
-        while cur < list_limit and text[cur] in " \t\r\n":
-          cur += 1
+        cur = _skip_mapping_ws(text, cur, list_limit)
         if cur >= list_limit:
           break
         if text[cur] == "]":
@@ -1789,20 +1934,23 @@ def _collect_mapping_header_spans(
         elem_opener = _match_mapping_val_opener(
             text, cur, elem_stop, escaped_bs, key_quote
         )
-        if elem_opener is None:
-          break
-        quote_char, val_bs = elem_opener
-        val_start, val_end, next_pos, closed = _scan_mapping_quoted_value(
-            text, cur, elem_stop, quote_char, val_bs
-        )
-        _emit_mapping_header_value_spans(
-            text, header, val_start, val_end, intervals, earlier_cursor, spans
-        )
-        cur = next_pos
-        if not closed:
-          break
-        while cur < list_limit and text[cur] in " \t\r\n":
-          cur += 1
+        if elem_opener is not None:
+          quote_char, val_bs, quote_open = elem_opener
+          val_start, val_end, next_pos, closed = _scan_mapping_quoted_value(
+              text, quote_open, elem_stop, quote_char, val_bs
+          )
+          _emit_mapping_header_value_spans(
+              text, header, val_start, val_end, intervals, earlier_cursor, spans
+          )
+          cur = next_pos
+          if not closed:
+            break
+        else:
+          scalar_end = _scan_mapping_list_scalar(text, cur, elem_stop)
+          if scalar_end == -1:
+            break
+          cur = scalar_end
+        cur = _skip_mapping_ws(text, cur, list_limit)
         if cur < list_limit and text[cur] == ",":
           cur += 1
           continue

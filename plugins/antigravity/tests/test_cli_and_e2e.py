@@ -647,6 +647,36 @@ class CliAndE2ETests(unittest.TestCase):
             }),
             encoding="utf-8",
         )
+        adc_nonstring_fields = self.root / "adc_nonstring_fields.json"
+        adc_nonstring_fields.write_text(
+            json.dumps({
+                "type": "authorized_user",
+                "client_id": 12345,
+                "client_secret": True,
+                "refresh_token": ["tok-in-list"],
+            }),
+            encoding="utf-8",
+        )
+        adc_whitespace_fields = self.root / "adc_whitespace_fields.json"
+        adc_whitespace_fields.write_text(
+            json.dumps({
+                "type": "authorized_user",
+                "client_id": "   ",
+                "client_secret": "test-client-secret",
+                "refresh_token": "\t\n",
+            }),
+            encoding="utf-8",
+        )
+        adc_nonstring_type = self.root / "adc_nonstring_type.json"
+        adc_nonstring_type.write_text(
+            json.dumps({
+                "type": {"secret": "adc_type_obj_leak_99"},
+                "client_id": "test-client-id",
+                "client_secret": "test-client-secret",
+                "refresh_token": "test-refresh-token",
+            }),
+            encoding="utf-8",
+        )
 
         cases = [
             ("nothing", None, {}, False),
@@ -664,6 +694,9 @@ class CliAndE2ETests(unittest.TestCase):
             ("adc_oversized", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_oversized)}, False),
             ("adc_crafted_type", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_crafted_type)}, False),
             ("adc_padded_type", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_padded_type)}, False),
+            ("adc_nonstring_fields", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_nonstring_fields)}, False),
+            ("adc_whitespace_fields", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_whitespace_fields)}, False),
+            ("adc_nonstring_type", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_nonstring_type)}, False),
             ("gcloud_on_path", None, {"PATH": str(gcloud_bin)}, True),
             ("command_absolute_path", [sys.executable, "-c", "print(1)"], {}, True),
             ("command_on_path", ["token-helper"], {"PATH": str(helper_bin)}, True),
@@ -715,6 +748,16 @@ class CliAndE2ETests(unittest.TestCase):
                 elif label == "adc_padded_type":
                     self.assertIn("adc=False", cred["detail"])
                     self.assertIn("cannot be refreshed in-process", cred["detail"])
+                elif label == "adc_nonstring_fields":
+                    self.assertIn("adc=False", cred["detail"])
+                    self.assertIn("missing required fields: client_id, client_secret, refresh_token", cred["detail"])
+                elif label == "adc_whitespace_fields":
+                    self.assertIn("adc=False", cred["detail"])
+                    self.assertIn("missing required fields: client_id, refresh_token", cred["detail"])
+                elif label == "adc_nonstring_type":
+                    self.assertIn("adc=False", cred["detail"])
+                    self.assertIn("type=unknown", cred["detail"])
+                    self.assertNotIn("adc_type_obj_leak_99", cred["detail"])
                 if cmd:
                     self.assertNotIn(" ".join(cmd), proc.stdout)
 
@@ -829,6 +872,31 @@ class CliAndE2ETests(unittest.TestCase):
             ("bare_positional", ["my-helper", raw_sec], ["my-helper", "[REDACTED]"]),
             ("after_bool_long_flag", ["my-helper", "--quiet", raw_sec], ["my-helper", "--quiet", "[REDACTED]"]),
             ("after_double_dash", ["my-helper", "--", "auth"], ["my-helper", "--", "[REDACTED]"]),
+            (
+                "short_flag_before_double_dash",
+                ["helper", "-v", "--", "--project", "secret-positional"],
+                ["helper", "-v", "--", "[REDACTED]", "[REDACTED]"],
+            ),
+            (
+                "sensitive_long_flag_before_double_dash",
+                ["helper", "--api-key", "--", "--project", "secret-positional"],
+                ["helper", "--api-key", "--", "[REDACTED]", "[REDACTED]"],
+            ),
+            (
+                "safe_long_flag_before_double_dash",
+                ["helper", "--project", "--", "secret-positional"],
+                ["helper", "--project", "--", "[REDACTED]"],
+            ),
+            (
+                "attached_short_flag_before_double_dash",
+                ["helper", "-Hsecret", "--", "--project", "secret-positional"],
+                ["helper", "-H[REDACTED]", "--", "[REDACTED]", "[REDACTED]"],
+            ),
+            (
+                "repeated_double_dash",
+                ["helper", "--", "--", "secret-positional"],
+                ["helper", "--", "[REDACTED]", "[REDACTED]"],
+            ),
             ("env_style_arbitrary_key", ["my-helper", f"FOO={raw_sec}"], ["my-helper", "FOO=[REDACTED]"]),
             (
                 "gcloud_default_preserved",
@@ -864,7 +932,13 @@ class CliAndE2ETests(unittest.TestCase):
                         extra_env={"BQAA_ACCESS_TOKEN": ""},
                     )
                     self.assertEqual(proc.returncode, 0, proc.stderr)
-                    for leaked in (raw_sec, "dXNlcjpwYXNz", "ZGVhZGJlZWY", "supersecret"):
+                    for leaked in (
+                        raw_sec,
+                        "dXNlcjpwYXNz",
+                        "ZGVhZGJlZWY",
+                        "supersecret",
+                        "secret-positional",
+                    ):
                         self.assertNotIn(leaked, proc.stdout)
                     parsed = json.loads(proc.stdout)
                     actual = (
@@ -874,18 +948,123 @@ class CliAndE2ETests(unittest.TestCase):
                     )
                     self.assertEqual(actual, expected)
 
-        # String-form leading env assignment and malformed unclosed quotes must
-        # never leak raw secrets through idx == 0 fallback.
+        # String-form and list-form leading env assignments and malformed
+        # unclosed quotes must never promote quoted continuation tokens into
+        # the executable slot or leak trailing secrets.
         import bqaa_agy  # noqa: PLC0415
 
-        env_red = bqaa_agy._redacted_command("FOO=raw_secret my-helper -t extra_secret")
-        self.assertEqual(env_red, ["FOO=[REDACTED]", "my-helper", "-t", "[REDACTED]"])
-        self.assertNotIn("raw_secret", " ".join(env_red))
-        self.assertNotIn("extra_secret", " ".join(env_red))
+        string_and_list_cases = [
+            (
+                "leading_env_valid_unquoted",
+                "FOO=raw_secret my-helper -t extra_secret",
+                ["FOO=[REDACTED]", "my-helper", "-t", "[REDACTED]"],
+                ("raw_secret", "extra_secret"),
+            ),
+            (
+                "leading_env_valid_quoted",
+                'AUTH="Basic secret" /usr/bin/cmd --flag val',
+                ["AUTH=[REDACTED]", "/usr/bin/cmd", "--flag", "[REDACTED]"],
+                ("Basic", "secret", "val"),
+            ),
+            (
+                "unclosed_quote_after_short_flag",
+                "my-helper -t 'raw_unclosed_secret",
+                ["my-helper", "-t", "[REDACTED]"],
+                ("raw_unclosed_secret",),
+            ),
+            (
+                "unclosed_quote_in_leading_env_var",
+                'AUTH="Basic dXNlcjpwYXNzMTIzNDU2',
+                ["[REDACTED]"],
+                ("Basic", "dXNlcjpwYXNzMTIzNDU2"),
+            ),
+            (
+                "unclosed_quote_in_second_env_var",
+                'AUTH="val1 val2" OTHER="unclosed secret',
+                ["AUTH=[REDACTED]", "[REDACTED]"],
+                ("val1", "val2", "unclosed", "secret"),
+            ),
+            (
+                "unclosed_quote_after_executable",
+                'FOO=bar /usr/bin/cmd "unclosed secret',
+                ["FOO=[REDACTED]", "/usr/bin/cmd", "[REDACTED]"],
+                ("bar", "unclosed", "secret"),
+            ),
+            (
+                "unclosed_quote_hiding_safe_flag_in_env",
+                'AUTH="Basic --project supersecret',
+                ["[REDACTED]"],
+                ("Basic", "--project", "supersecret"),
+            ),
+            (
+                "unclosed_quote_hiding_safe_flag_in_flag_val",
+                'my-helper --api-key="val1 --project supersecret',
+                ["my-helper", "[REDACTED]"],
+                ("val1", "--project", "supersecret"),
+            ),
+            (
+                "unclosed_quote_after_safe_flag",
+                'my-helper --project "unclosed secret',
+                ["my-helper", "--project", "[REDACTED]"],
+                ("unclosed", "secret"),
+            ),
+            (
+                "trailing_backslash_in_leading_env",
+                "FOO=raw_secret\\",
+                ["[REDACTED]"],
+                ("raw_secret",),
+            ),
+            (
+                "list_form_unclosed_quote_in_leading_env",
+                ['AUTH="Basic', "dXNlcjpwYXNzMTIzNDU2"],
+                ["AUTH=[REDACTED]", "[REDACTED]"],
+                ("Basic", "dXNlcjpwYXNzMTIzNDU2"),
+            ),
+            (
+                "list_form_unclosed_quote_in_leading_env_before_safe_flag",
+                ['AUTH="Basic', "--project", "dXNlcjpwYXNzMTIzNDU2"],
+                ["AUTH=[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("Basic", "--project", "dXNlcjpwYXNzMTIzNDU2"),
+            ),
+            (
+                "list_form_balanced_quote_in_leading_env",
+                ['AUTH="Basic secret"', "/usr/bin/cmd", "--flag", "val"],
+                ["AUTH=[REDACTED]", "/usr/bin/cmd", "--flag", "[REDACTED]"],
+                ("Basic", "secret", "val"),
+            ),
+            (
+                "list_form_leading_env_followed_by_opaque_flag",
+                ["FOO=raw_secret", "--opaque=mysecret"],
+                ["FOO=[REDACTED]", "--opaque=[REDACTED]"],
+                ("raw_secret", "mysecret"),
+            ),
+        ]
+        for label, raw_cmd, expected_cmd, forbidden_tokens in string_and_list_cases:
+            with self.subTest(command_case=label):
+                red = bqaa_agy._redacted_command(raw_cmd)
+                self.assertEqual(red, expected_cmd)
+                joined = " ".join(red)
+                for tok in forbidden_tokens:
+                    self.assertNotIn(tok, joined)
 
-        unclosed_red = bqaa_agy._redacted_command("my-helper -t 'raw_unclosed_secret")
-        self.assertEqual(unclosed_red, ["my-helper", "-t", "[REDACTED]"])
-        self.assertNotIn("raw_unclosed_secret", " ".join(unclosed_red))
+        # End-to-end projects CLI with malformed quoted string in global config.
+        cfg_data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        cfg_data.setdefault("defaults", {})["access_token_command"] = (
+            'AUTH="Basic dXNlcjpwYXNzMTIzNDU2'
+        )
+        self.config_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+        proc_proj = self._run_cli([
+            "projects", "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ])
+        self.assertEqual(proc_proj.returncode, 0, proc_proj.stderr)
+        self.assertNotIn("dXNlcjpwYXNzMTIzNDU2", proc_proj.stdout)
+        self.assertNotIn("Basic", proc_proj.stdout)
+        self.assertEqual(
+            json.loads(proc_proj.stdout)["defaults"]["access_token_command"],
+            ["[REDACTED]"],
+        )
 
     def test_redacted_command_handles_special_chars_and_long_commands(self) -> None:
         sec_spaced = "FAKE_" + "SEC; 'quoted' tail"
