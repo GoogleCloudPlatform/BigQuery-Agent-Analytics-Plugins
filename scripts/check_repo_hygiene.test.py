@@ -885,17 +885,17 @@ class TestRenovateRuntimePins(unittest.TestCase):
         return matched
 
     @classmethod
-    def _name_list_matches(
+    def _eval_name_list_matches(
         cls,
         entries: object,
         target: str,
         *,
         default_on_unknown: bool,
         path_mode: bool = False,
-    ) -> bool:
-        """Evaluate a Renovate matcher list with ``!`` negation, globs, braces, and regex."""
+    ) -> tuple[bool, bool]:
+        """Evaluate a Renovate matcher list, returning ``(matched, saw_neg_match)``."""
         if not isinstance(entries, list) or not entries:
-            return default_on_unknown
+            return default_on_unknown, False
         has_positive = any(
             not (isinstance(entry, str) and entry.startswith("!") and not entry.startswith("!("))
             for entry in entries
@@ -946,10 +946,53 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 elif pos_match is None:
                     saw_unknown = True
         if saw_unknown:
-            return default_on_unknown
+            return default_on_unknown, saw_neg_match
         if saw_neg_match:
-            return False
-        return True if not has_positive else saw_pos_match
+            return False, True
+        return (True if not has_positive else saw_pos_match), False
+
+    @classmethod
+    def _name_list_matches(
+        cls,
+        entries: object,
+        target: str,
+        *,
+        default_on_unknown: bool,
+        path_mode: bool = False,
+    ) -> bool:
+        """Evaluate a Renovate matcher list with ``!`` negation, globs, braces, and regex."""
+        matched, _ = cls._eval_name_list_matches(
+            entries,
+            target,
+            default_on_unknown=default_on_unknown,
+            path_mode=path_mode,
+        )
+        return matched
+
+    @classmethod
+    def _names_and_patterns_match(
+        cls,
+        names_entries: object,
+        patterns_entries: object,
+        target: str,
+        *,
+        default_on_unknown: bool,
+    ) -> bool:
+        """Evaluate combined ``match*Names`` + ``match*Patterns`` respecting ``!`` negation."""
+        names_matched = False
+        if names_entries is not None:
+            names_matched, saw_neg_match = cls._eval_name_list_matches(
+                names_entries, target, default_on_unknown=default_on_unknown
+            )
+            if saw_neg_match and not default_on_unknown:
+                return False
+        patterns_matched = (
+            patterns_entries is not None
+            and cls._pattern_list_matches(
+                patterns_entries, target, default_on_unknown=default_on_unknown
+            )
+        )
+        return names_matched or patterns_matched
 
     @classmethod
     def _pattern_list_matches(
@@ -1127,35 +1170,23 @@ class TestRenovateRuntimePins(unittest.TestCase):
         match_dep_names = rule.get("matchDepNames")
         match_dep_patterns = rule.get("matchDepPatterns")
         if match_dep_names is not None or match_dep_patterns is not None:
-            dep_matched = (
-                match_dep_names is not None
-                and cls._name_list_matches(
-                    match_dep_names, dep_name, default_on_unknown=fail_closed_match
-                )
-            ) or (
-                match_dep_patterns is not None
-                and cls._pattern_list_matches(
-                    match_dep_patterns, dep_name, default_on_unknown=fail_closed_match
-                )
-            )
-            if not dep_matched:
+            if not cls._names_and_patterns_match(
+                match_dep_names,
+                match_dep_patterns,
+                dep_name,
+                default_on_unknown=fail_closed_match,
+            ):
                 return False
 
         match_pkg_names = rule.get("matchPackageNames")
         match_pkg_patterns = rule.get("matchPackagePatterns")
         if match_pkg_names is not None or match_pkg_patterns is not None:
-            pkg_matched = (
-                match_pkg_names is not None
-                and cls._name_list_matches(
-                    match_pkg_names, pkg_name, default_on_unknown=fail_closed_match
-                )
-            ) or (
-                match_pkg_patterns is not None
-                and cls._pattern_list_matches(
-                    match_pkg_patterns, pkg_name, default_on_unknown=fail_closed_match
-                )
-            )
-            if not pkg_matched:
+            if not cls._names_and_patterns_match(
+                match_pkg_names,
+                match_pkg_patterns,
+                pkg_name,
+                default_on_unknown=fail_closed_match,
+            ):
                 return False
         return True
 
@@ -1442,11 +1473,11 @@ class TestRenovateRuntimePins(unittest.TestCase):
     def _assert_top_level_presets_safe(self, data: dict) -> None:
         """Fail closed if top-level presets, ignorePresets, manager blocks, or
         update-type / vulnerabilityAlerts blocks weaken policy."""
-        self.assertNotEqual(
-            self._coerce_bool(data.get("enabled")),
-            False,
-            "renovate.json must not disable Renovate at top level",
-        )
+        if "enabled" in data and self._coerce_bool(data["enabled"]) is not True:
+            self.fail(
+                "renovate.json top-level enabled must be true when specified "
+                f"(got {data['enabled']!r})"
+            )
         self._assert_enabled_managers_safe(data, context="renovate.json")
         if self._has_non_empty_list_or_invalid(data, "ignorePresets"):
             self.fail(
@@ -2813,6 +2844,30 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 ],
                 "enabled": False,
             },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": [
+                    "!ubuntu",
+                    "python",
+                    "node",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "matchPackagePatterns": ["^ubuntu$"],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepNames": [
+                    "!ubuntu",
+                    "python",
+                    "node",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "matchDepPatterns": ["^ubuntu$"],
+                "enabled": False,
+            },
         ):
             with self.subTest(bad_suppression_rule=bad_suppression_rule):
                 mutated = copy.deepcopy(data)
@@ -2848,13 +2903,19 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self._assert_runtime_pins_disabled(unrelated_dep)
         self._assert_github_actions_soak_and_order(unrelated_dep)
 
-        # Top-level string "enabled": "false" must fail closed.
-        top_str_disabled = copy.deepcopy(data)
-        top_str_disabled["enabled"] = "false"
-        with self.assertRaises(AssertionError):
-            self._assert_runtime_pins_disabled(top_str_disabled)
-        with self.assertRaises(AssertionError):
-            self._assert_github_actions_soak_and_order(top_str_disabled)
+        # Top-level enabled must fail closed on false, "false", or unrecognized values.
+        for bad_top_enabled in (False, "false", "yes", 0, None):
+            with self.subTest(bad_top_enabled=bad_top_enabled):
+                top_bad = copy.deepcopy(data)
+                top_bad["enabled"] = bad_top_enabled
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(top_bad)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(top_bad)
+        top_str_true = copy.deepcopy(data)
+        top_str_true["enabled"] = "true"
+        self._assert_runtime_pins_disabled(top_str_true)
+        self._assert_github_actions_soak_and_order(top_str_true)
 
         # Occurrence-accurate positive rules: action-only enable, absent dep
         # in tracing-ci.yml, negated directory glob exclusion, and string "false"
@@ -3349,6 +3410,22 @@ class TestWorkflowRunners(unittest.TestCase):
                         continue
                     if ch == "#" and (idx == 0 or line[idx - 1] in (" ", "\t")):
                         break
+                    if ch in ("&", "!") and at_node_start:
+                        prop_match = (
+                            re.match(
+                                r"^&[^\s#,\[\]{}]+(?=[ \t,\[\]{}]|$)",
+                                line[idx:],
+                            )
+                            if ch == "&"
+                            else re.match(
+                                r"^!(?:<[^>]+>|[^\s#,\[\]{}]*)(?=[ \t,\[\]{}]|$)",
+                                line[idx:],
+                            )
+                        )
+                        if prop_match:
+                            out_chars.append(prop_match.group(0))
+                            idx += prop_match.end()
+                            continue
                     if ch in ('"', "'") and at_node_start:
                         quote = ch
                         quote_buf.clear()
@@ -3733,6 +3810,8 @@ class TestWorkflowRunners(unittest.TestCase):
         scanned: list[tuple[int, str, bool]],
         pos: int,
         anchors: dict[str, tuple],
+        *,
+        parent_indent: int | None = None,
     ) -> tuple[tuple, int]:
         """Parse a non-empty inline tail (block scalar, multiline flow, alias, or scalar)."""
         if cls._parse_block_scalar_header(raw_tail)[0]:
@@ -3757,7 +3836,44 @@ class TestWorkflowRunners(unittest.TestCase):
         alias_match = re.fullmatch(r"\*([A-Za-z0-9_-]+)", rem)
         if alias_match:
             return ("alias", lineno, alias_match.group(1)), pos + 1
-        return ("scalar", lineno, cls._decode_yaml_scalar_token(rem)), pos + 1
+        is_quoted = (
+            len(rem) >= 2
+            and ((rem[0] == '"' and rem[-1] == '"') or (rem[0] == "'" and rem[-1] == "'"))
+        )
+        if is_quoted or parent_indent is None:
+            return ("scalar", lineno, cls._decode_yaml_scalar_token(rem)), pos + 1
+
+        plain_parts = [rem]
+        cur = pos + 1
+        while cur < len(scanned):
+            next_cur = cls._skip_yaml_blanks(scanned, cur)
+            if next_cur >= len(scanned):
+                break
+            _ln2, cp2, ib2 = scanned[next_cur]
+            if ib2:
+                break
+            s2 = cp2.lstrip(" ")
+            ind2 = len(cp2) - len(s2)
+            if ind2 > parent_indent:
+                plain_parts.append(s2)
+                cur = next_cur + 1
+                continue
+            folded_so_far = " ".join(plain_parts)
+            has_open_expr = folded_so_far.count("${{") > folded_so_far.count("}}")
+            if (
+                ind2 == parent_indent
+                and has_open_expr
+                and not (s2 == "-" or s2.startswith("- "))
+                and cls._split_first_yaml_mapping_kv(s2) is None
+            ):
+                plain_parts.append(s2)
+                cur = next_cur + 1
+                updated = " ".join(plain_parts)
+                if updated.count("${{") <= updated.count("}}"):
+                    break
+                continue
+            break
+        return ("scalar", lineno, " ".join(plain_parts)), cur
 
     @classmethod
     def _parse_yaml_block_seq(
@@ -3851,7 +3967,13 @@ class TestWorkflowRunners(unittest.TestCase):
                     pos = before_map_pos + 1
             else:
                 item_node, pos = cls._parse_yaml_scalar_or_flow_tail(
-                    rem, after_stripped, lineno, scanned, pos, anchors
+                    rem,
+                    after_stripped,
+                    lineno,
+                    scanned,
+                    pos,
+                    anchors,
+                    parent_indent=seq_indent,
                 )
             for anchor_name in prop_anchors:
                 anchors[anchor_name] = item_node
@@ -3935,7 +4057,13 @@ class TestWorkflowRunners(unittest.TestCase):
                         val_node = ("scalar", lineno, "")
             else:
                 val_node, pos = cls._parse_yaml_scalar_or_flow_tail(
-                    rem, tail, lineno, scanned, pos, anchors
+                    rem,
+                    tail,
+                    lineno,
+                    scanned,
+                    pos,
+                    anchors,
+                    parent_indent=map_indent,
                 )
             for anchor_name in prop_anchors:
                 anchors[anchor_name] = val_node
@@ -3981,7 +4109,13 @@ class TestWorkflowRunners(unittest.TestCase):
                     pos += 1
                 else:
                     val_node, pos = cls._parse_yaml_scalar_or_flow_tail(
-                        rem, stripped, lineno, scanned, pos, anchors
+                        rem,
+                        stripped,
+                        lineno,
+                        scanned,
+                        pos,
+                        anchors,
+                        parent_indent=indent,
                     )
                 for anchor_name in prop_anchors:
                     anchors[anchor_name] = val_node
@@ -4000,6 +4134,24 @@ class TestWorkflowRunners(unittest.TestCase):
         return root, anchors
 
     @classmethod
+    def _resolve_yaml_alias_with_seen(
+        cls,
+        node: tuple,
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+    ) -> tuple[tuple | None, frozenset[str]]:
+        """Resolve a YAML ``*alias`` chain and return ``(resolved_node, visited_anchors)``."""
+        cur: tuple | None = node
+        visited = set(seen)
+        while cur is not None and cur[0] == "alias":
+            name = cur[2]
+            if name in visited or name not in anchors:
+                return None, frozenset(visited)
+            visited.add(name)
+            cur = anchors[name]
+        return cur, frozenset(visited)
+
+    @classmethod
     def _resolve_yaml_alias(
         cls,
         node: tuple,
@@ -4007,15 +4159,8 @@ class TestWorkflowRunners(unittest.TestCase):
         seen: frozenset[str] = frozenset(),
     ) -> tuple | None:
         """Resolve a YAML ``*alias`` chain safely without infinite loops."""
-        cur: tuple | None = node
-        visited = set(seen)
-        while cur is not None and cur[0] == "alias":
-            name = cur[2]
-            if name in visited or name not in anchors:
-                return None
-            visited.add(name)
-            cur = anchors[name]
-        return cur
+        resolved, _ = cls._resolve_yaml_alias_with_seen(node, anchors, seen)
+        return resolved
 
     @classmethod
     def _iter_yaml_map_entries(
@@ -4023,22 +4168,43 @@ class TestWorkflowRunners(unittest.TestCase):
         map_node: tuple,
         anchors: dict[str, tuple],
         seen: frozenset[str] = frozenset(),
+        active_maps: frozenset[int] = frozenset(),
     ) -> list[tuple[str, int, tuple]]:
         """Yield ``(key_lower, lineno, val_node)`` entries including ``<<`` merges."""
+        node_id = id(map_node)
+        if node_id in active_maps:
+            return []
+        next_maps = active_maps | {node_id}
         entries: list[tuple[str, int, tuple]] = []
         for k, ln, v in map_node[2]:
             if k == "<<":
-                target = cls._resolve_yaml_alias(v, anchors, seen)
-                if target is not None and target[0] == "map":
+                target, seen_after = cls._resolve_yaml_alias_with_seen(
+                    v, anchors, seen
+                )
+                if (
+                    target is not None
+                    and target[0] == "map"
+                    and id(target) not in next_maps
+                ):
                     entries.extend(
-                        cls._iter_yaml_map_entries(target, anchors, seen)
+                        cls._iter_yaml_map_entries(
+                            target, anchors, seen_after, next_maps
+                        )
                     )
                 elif target is not None and target[0] == "seq":
                     for item in target[2]:
-                        sub = cls._resolve_yaml_alias(item, anchors, seen)
-                        if sub is not None and sub[0] == "map":
+                        sub, sub_seen = cls._resolve_yaml_alias_with_seen(
+                            item, anchors, seen_after
+                        )
+                        if (
+                            sub is not None
+                            and sub[0] == "map"
+                            and id(sub) not in next_maps
+                        ):
                             entries.extend(
-                                cls._iter_yaml_map_entries(sub, anchors, seen)
+                                cls._iter_yaml_map_entries(
+                                    sub, anchors, sub_seen, next_maps
+                                )
                             )
             else:
                 entries.append((k, ln, v))
@@ -4961,6 +5127,109 @@ class TestWorkflowRunners(unittest.TestCase):
                     (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
                     with self.assertRaises(AssertionError):
                         self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_cyclic_yaml_merges_quoted_anchored_tags_and_multiline_plain_scalars(self):
+        """Cyclic YAML merge keys terminate cleanly, &anchor/!tag quoted
+        multiline scalars preserve node start, and multiline plain scalars
+        in runs-on keep subsequent job keys intact."""
+        bad_workflows = (
+            (
+                "x: &m\n"
+                "  <<: *m\n"
+                "  runs-on: ubuntu-22.04\n"
+                "jobs:\n"
+                "  t: *m\n"
+            ),
+            (
+                "x: &m1\n"
+                "  <<: *m2\n"
+                "y: &m2\n"
+                "  <<: *m1\n"
+                "  runs-on: ubuntu-22.04\n"
+                "jobs:\n"
+                "  t: *m1\n"
+            ),
+            (
+                "x: &m\n"
+                "  <<: [*m]\n"
+                "  runs-on: ubuntu-22.04\n"
+                "jobs:\n"
+                "  t: *m\n"
+            ),
+            (
+                'x-runner: &linux "ubuntu-\\\n'
+                '  22.04"\n'
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *linux\n"
+            ),
+            (
+                'x-runner: &linux "foo # ubuntu-22.04"\n'
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *linux\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                '    runs-on: !!str "foo # ubuntu-22.04"\n'
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{\n"
+                "      matrix.os\n"
+                "    }}\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu-22.04]\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{\n"
+                "      matrix.os\n"
+                "      }}\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu-22.04]\n"
+            ),
+        )
+        for wf_text in bad_workflows:
+            with self.subTest(bad_wf=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_yaml_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        clean_workflow = (
+            "base: &b\n"
+            "  env:\n"
+            "    NOTE: ok\n"
+            "left: &l\n"
+            "  <<: *b\n"
+            "right: &r\n"
+            "  <<: *b\n"
+            "x-safe: &safe\n"
+            "  <<: [*l, *r]\n"
+            "  runs-on: ubuntu-24.04\n"
+            "jobs:\n"
+            "  clean_diamond: *safe\n"
+            "  clean_multiline:\n"
+            "    runs-on: ${{\n"
+            "      matrix.os\n"
+            "    }}\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        os: [ubuntu-24.04]\n"
+            '    env:\n'
+            '      TAGGED: !!str "safe # ubuntu-22.04"\n'
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_yaml_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(clean_workflow, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
 
 
 class TestDirectFunctions(unittest.TestCase):
