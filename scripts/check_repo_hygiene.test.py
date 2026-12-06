@@ -36,6 +36,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -1705,10 +1706,40 @@ class TestRenovateRuntimePins(unittest.TestCase):
             ("github-runners", "docker"),
             ("github-runner",),
         ),
+        (
+            "ubuntu-slim",
+            "ubuntu-slim",
+            ("github-runners", "docker"),
+            ("github-runner",),
+        ),
+        (
+            "ubuntu-24.04-arm",
+            "ubuntu-24.04-arm",
+            ("github-runners", "docker"),
+            ("github-runner",),
+        ),
         ("macos", "macos", ("github-runners",), ("github-runner",)),
         ("macos-14", "macos-14", ("github-runners",), ("github-runner",)),
         ("macos-15", "macos-15", ("github-runners",), ("github-runner",)),
+        (
+            "macos-15-intel",
+            "macos-15-intel",
+            ("github-runners",),
+            ("github-runner",),
+        ),
+        (
+            "macos-latest",
+            "macos-latest",
+            ("github-runners",),
+            ("github-runner",),
+        ),
         ("windows", "windows", ("github-runners",), ("github-runner",)),
+        (
+            "windows-11-arm",
+            "windows-11-arm",
+            ("github-runners",),
+            ("github-runner",),
+        ),
         (
             "windows-2022",
             "windows-2022",
@@ -1764,10 +1795,57 @@ class TestRenovateRuntimePins(unittest.TestCase):
         "macos",
         "windows",
     )
+    _HOSTED_RUNNER_LITERAL_RE = re.compile(
+        r"^(?:"
+        r"ubuntu(?:-(?:latest|slim|\d+(?:\.\d+)*)(?:-[a-z0-9._-]+)?)?"
+        r"|macos(?:-(?:latest|\d+(?:\.\d+)*)(?:-[a-z0-9._-]+)?)?"
+        r"|windows(?:-(?:latest|\d+(?:\.\d+)*)(?:-[a-z0-9._-]+)?)?"
+        r")$",
+        re.IGNORECASE,
+    )
     _BARE_RUNTIME_NAMES = (
         "python",
         "node",
     )
+
+    @classmethod
+    def _is_hosted_runner_literal(cls, name: str) -> bool:
+        """Return True if literal *name* matches a GitHub-hosted runner label."""
+        return cls._HOSTED_RUNNER_LITERAL_RE.match(name.strip()) is not None
+
+    @classmethod
+    def _is_hosted_runner_glob(cls, pattern: str) -> bool:
+        """Return True if literal or glob *pattern* can match a GitHub-hosted runner label."""
+        lower = pattern.strip().lower()
+        if not lower:
+            return False
+        if not any(c in lower for c in "*?["):
+            return cls._is_hosted_runner_literal(lower)
+        lit_prefix = re.split(r"[*?\[]", lower, maxsplit=1)[0]
+        if not lit_prefix:
+            return False
+        for fam in cls._HOSTED_RUNNER_PREFIXES:
+            if lit_prefix == fam:
+                return True
+            if lit_prefix.startswith(f"{fam}-"):
+                suffix = lit_prefix[len(fam) + 1 :]
+                if not suffix:
+                    return True
+                keywords = ("latest", "slim") if fam == "ubuntu" else ("latest",)
+                if any(
+                    kw.startswith(suffix)
+                    or suffix == kw
+                    or suffix.startswith(f"{kw}-")
+                    for kw in keywords
+                ):
+                    return True
+                if re.fullmatch(
+                    r"(?:\d+(?:\.\d+)*(?:-[a-z0-9._-]*)?|\d+(?:\.\d+)*\.)",
+                    suffix,
+                ):
+                    return True
+                return False
+        return False
 
     @staticmethod
     def _expand_regex_start_branches(
@@ -1927,19 +2005,121 @@ class TestRenovateRuntimePins(unittest.TestCase):
         return False
 
     @classmethod
+    def _regex_branch_targets_hosted_runner_suffix(
+        cls,
+        fam: str,
+        rest: str,
+        leading_prefix_re: re.Pattern[str],
+    ) -> bool:
+        """Return True when regex tail *rest* after *fam* can match a hosted runner label."""
+        if not rest:
+            return True
+        ch0 = rest[0]
+        if ch0 in ("$", "|", ")", ".", "[", "*", "+", "?", "{"):
+            return True
+        if ch0 == "\\":
+            if rest.startswith(r"\-"):
+                after_dash = rest[2:]
+            else:
+                return True
+        elif ch0 == "-":
+            after_dash = rest[1:]
+        else:
+            return False
+
+        sub_branches, truncated = cls._expand_regex_start_branches(
+            after_dash, leading_prefix_re
+        )
+        if truncated:
+            return True
+        keywords = ("latest", "slim") if fam == "ubuntu" else ("latest",)
+        opt_quant_re = re.compile(r"^(?:[?*]|{0+(?:,\d*)?})")
+        for sb in sub_branches:
+            if not sb:
+                return True
+            if sb[0] in ("$", "|", ")", ".", "[", "*", "+", "?", "{", "("):
+                return True
+            if sb[0] == "\\":
+                if len(sb) >= 2 and (
+                    sb[1]
+                    in ("d", "w", "S", "b", "B", "A", "Z", "z", "x", "u", "U", "p", "P")
+                    or sb[1].isdigit()
+                ):
+                    return True
+                continue
+            m_num = re.match(r"^(\d+)(.*)", sb, re.DOTALL)
+            if m_num is not None:
+                after_num = m_num.group(2)
+                if not after_num or after_num[0] in (
+                    "-",
+                    ".",
+                    "$",
+                    "|",
+                    ")",
+                    "(",
+                    "[",
+                    "*",
+                    "+",
+                    "?",
+                    "{",
+                    "\\",
+                ):
+                    return True
+                continue
+            m_word = re.match(r"^([a-z]+)(.*)", sb, re.IGNORECASE | re.DOTALL)
+            if m_word is not None:
+                word = m_word.group(1).lower()
+                after_word = m_word.group(2)
+                if len(word) == 1 and opt_quant_re.match(after_word):
+                    return True
+                for kw in keywords:
+                    if word == kw:
+                        if not after_word or after_word[0] in (
+                            "-",
+                            "$",
+                            "|",
+                            ")",
+                            "(",
+                            "[",
+                            ".",
+                            "*",
+                            "+",
+                            "?",
+                            "{",
+                            "\\",
+                        ):
+                            return True
+                    elif kw.startswith(word):
+                        if not after_word or after_word[0] in (
+                            "(",
+                            "[",
+                            ".",
+                            "*",
+                            "+",
+                            "?",
+                            "{",
+                            "\\",
+                        ):
+                            return True
+        return False
+
+    @classmethod
     def _regex_targets_hosted_runner(cls, pattern: str) -> bool:
-        """Return True if *pattern* targets a hosted GitHub runner family."""
+        """Return True if *pattern* targets a hosted GitHub runner label."""
         leading_prefix_re = re.compile(r"^(?:\^|\\A|\\b|\(\?[imsxU-]+\))+")
         branches, truncated = cls._expand_regex_start_branches(
             pattern, leading_prefix_re
         )
         if truncated:
             return True
-        runner_head_re = re.compile(
-            r"^(?:ubuntu|macos|windows)(?:$|[-_.|()\[*+?{$\\])",
-            re.IGNORECASE,
-        )
-        return any(runner_head_re.match(branch) is not None for branch in branches)
+        fam_re = re.compile(r"^(ubuntu|macos|windows)(.*)", re.IGNORECASE | re.DOTALL)
+        for branch in branches:
+            m_fam = fam_re.match(branch)
+            if m_fam is not None and cls._regex_branch_targets_hosted_runner_suffix(
+                m_fam.group(1).lower(), m_fam.group(2), leading_prefix_re
+            ):
+                return True
+        return False
 
     @classmethod
     def _is_potential_ga_owner_repo_string(cls, entry: str) -> bool:
@@ -1972,10 +2152,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
             for rt in cls._BARE_RUNTIME_NAMES
         ):
             return True
-        return any(
-            lower == pref or lower.startswith((f"{pref}-", f"{pref}@", f"{pref}*"))
-            for pref in cls._HOSTED_RUNNER_PREFIXES
-        )
+        return cls._is_hosted_runner_glob(lower)
 
     def _rule_can_target_github_actions(
         self,
@@ -2089,16 +2266,17 @@ class TestRenovateRuntimePins(unittest.TestCase):
                                 ("action", "workflow"),
                             )
                         )
-                    elif any(
-                        clean.lower() == pref
-                        or clean.lower().startswith(f"{pref}-")
-                        for pref in self._HOSTED_RUNNER_PREFIXES
-                    ):
+                    elif self._is_hosted_runner_literal(clean):
+                        runner_dss = (
+                            ("github-runners", "docker")
+                            if clean.lower().startswith("ubuntu")
+                            else ("github-runners",)
+                        )
                         probes.append(
                             (
                                 entry,
                                 entry,
-                                ("github-runners",),
+                                runner_dss,
                                 ("github-runner",),
                             )
                         )
@@ -4714,6 +4892,103 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 self._assert_github_actions_soak_and_order(ok_mutated)
                 self._assert_runtime_pins_disabled(ok_mutated)
 
+    def test_hosted_runner_label_matching_vs_non_runner_packages(self):
+        """Package names sharing runner prefixes (e.g. macos-release, windows-release)
+        pass soak and pin checks while genuine hosted-runner labels remain enforced."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+
+        for non_runner in (
+            "macos-release",
+            "windows-release",
+            "ubuntu-archive-keyring",
+            "windows-build-tools",
+            "macos-version",
+            "ubuntu-mono",
+        ):
+            self.assertFalse(self._is_hosted_runner_literal(non_runner))
+            self.assertFalse(self._is_hosted_runner_glob(non_runner))
+            self.assertFalse(self._is_hosted_runner_glob(f"{non_runner}*"))
+            self.assertFalse(self._regex_targets_hosted_runner(f"^{non_runner}$"))
+
+        for real_runner in (
+            "ubuntu",
+            "ubuntu-24.04",
+            "ubuntu-latest",
+            "ubuntu-slim",
+            "ubuntu-24.04-arm",
+            "macos",
+            "macos-14",
+            "macos-15-intel",
+            "macos-latest",
+            "macos-latest-xl",
+            "windows",
+            "windows-2025",
+            "windows-11-arm",
+            "windows-latest",
+            "windows-latest-8-cores",
+        ):
+            self.assertTrue(self._is_hosted_runner_literal(real_runner))
+            self.assertTrue(self._is_hosted_runner_glob(real_runner))
+
+        for runner_glob in ("macos-*", "windows-*", "ubuntu-*", "macos-1*", "ubuntu-2*", "windows-2*"):
+            self.assertTrue(self._is_hosted_runner_glob(runner_glob))
+
+        ok_non_runner_rules = (
+            {"matchPackageNames": ["macos-release"], "extends": ["schedule:weekly"]},
+            {"matchDepNames": ["macos-release"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["windows-release"], "extends": ["schedule:weekly"]},
+            {"matchDepNames": ["windows-release"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["ubuntu-archive-keyring"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["windows-build-tools"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["macos-release*"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["windows-release*"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["macos-{release,version}"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["/^macos-release$/"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["/^windows-release$/"], "extends": ["schedule:weekly"]},
+            {"matchPackagePatterns": ["^macos-release$"], "extends": ["schedule:weekly"]},
+            {"matchPackagePatterns": ["^windows-release$"], "extends": ["schedule:weekly"]},
+            {"matchPackagePatterns": ["^ubuntu-archive-keyring$"], "extends": ["schedule:weekly"]},
+            {"matchPackagePatterns": ["^windows-build-tools$"], "extends": ["schedule:weekly"]},
+            {"matchPackagePatterns": ["^(?:macos|windows)-release$"], "extends": ["schedule:weekly"]},
+            {"matchPackagePatterns": ["^macos-(?:release|version)$"], "extends": ["schedule:weekly"]},
+        )
+        for ok_rule in ok_non_runner_rules:
+            with self.subTest(ok_non_runner_rule=ok_rule):
+                ok_mutated = copy.deepcopy(data)
+                ok_mutated["packageRules"].append(ok_rule)
+                self._assert_github_actions_soak_and_order(ok_mutated)
+                self._assert_runtime_pins_disabled(ok_mutated)
+
+        bad_runner_rules = (
+            {"matchPackageNames": ["ubuntu-24.04"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["ubuntu-latest"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["ubuntu-slim"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["macos-14"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["macos-15-intel"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["macos-latest"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["windows-2025"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["windows-11-arm"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["macos-*"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["windows-*"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["macos-{14,15}"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["macos"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["windows"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["ubuntu"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": ["/^macos-14$/"], "extends": ["schedule:weekly"]},
+            {"matchPackageNames": [r"/^windows-20\d\d$/"], "extends": ["schedule:weekly"]},
+            {"matchPackagePatterns": ["^macos-(?:release|14)$"], "extends": ["schedule:weekly"]},
+            {"matchPackagePatterns": ["^ubuntu-slim$"], "extends": ["schedule:weekly"]},
+            {"matchPackagePatterns": ["^macos-latest$"], "extends": ["schedule:weekly"]},
+        )
+        for bad_rule in bad_runner_rules:
+            with self.subTest(bad_runner_rule=bad_rule):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(bad_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+
     def test_empty_pattern_lists_do_not_broaden_unrelated_rules(self):
         """Empty matchPackagePatterns: [] or matchPackageNames: [] alongside a
         non-empty sibling selector must not broaden an unrelated rule to match-all."""
@@ -6290,6 +6565,26 @@ class TestWorkflowRunners(unittest.TestCase):
 
     _FORMAT_MAX_DEPTH = 16
     _FORMAT_MAX_RESULT_LEN = 16384
+    _MATRIX_REF_RE = re.compile(
+        r"\bmatrix((?:\.[A-Za-z0-9_-]+|\[\s*(?:'(?:[^']|'')*'|\"(?:\\.|[^\"\\])*\")\s*\])+)",
+        re.IGNORECASE,
+    )
+    _MATRIX_SEG_RE = re.compile(
+        r"\.([A-Za-z0-9_-]+)|\[\s*('(?:[^']|'')*'|\"(?:\\.|[^\"\\])*\")\s*\]"
+    )
+
+    @classmethod
+    def _parse_gh_expr_matrix_path(cls, suffix: str) -> tuple[str, ...]:
+        """Parse a ``matrix`` property/bracket suffix into lowercase path segments."""
+        segs: list[str] = []
+        for dot_s, br_raw in cls._MATRIX_SEG_RE.findall(suffix):
+            if dot_s:
+                segs.append(dot_s.lower())
+            elif br_raw:
+                dec = cls._decode_gh_expr_str_lit(br_raw)
+                if dec is not None:
+                    segs.append(dec.lower())
+        return tuple(segs)
 
     @staticmethod
     def _decode_gh_expr_str_lit(raw_token: str) -> str | None:
@@ -6331,11 +6626,12 @@ class TestWorkflowRunners(unittest.TestCase):
         workflow_inputs: dict[str, list[tuple[str, tuple]]] | None = None,
         anchors: dict[str, tuple] | None = None,
         *,
+        matrix_resolver: Callable[[tuple[str, ...]], list[str]] | None = None,
         _depth: int = 0,
         _depth_truncated: list[bool] | None = None,
         _in_template: bool = False,
     ) -> tuple[list[str], list[tuple[int, int]]]:
-        """Expand ``format('...', arg0, ...)`` calls using string literals or known inputs."""
+        """Expand ``format('...', arg0, ...)`` calls using literals, inputs, or matrix values."""
         if _depth >= cls._FORMAT_MAX_DEPTH:
             if _depth_truncated is not None:
                 l_txt = arg_text.lower()
@@ -6373,26 +6669,46 @@ class TestWorkflowRunners(unittest.TestCase):
             return [], []
 
         cap_tok = "ubuntu-${{ format_depth_cap }}"
+        trunc_tok = "${{ candidate_cap }}"
         fmt_tok_re = re.compile(r"\{\{|\}\}|\{(\d+)\}")
 
         def _is_risky_runner_cand(val: str) -> bool:
             lv = val.lower()
             return "ubuntu" in lv or "22.04" in lv or "${{" in lv
 
-        def _cap_arg_candidates(cands: list[str], limit: int = 16) -> list[str]:
+        def _cap_arg_candidates(
+            cands: list[str], limit: int = 16, *, is_template: bool = False
+        ) -> list[str]:
             uniq = list(dict.fromkeys(cands))
             if len(uniq) <= limit:
                 return uniq
             risky = [v for v in uniq if _is_risky_runner_cand(v)]
             safe = [v for v in uniq if not _is_risky_runner_cand(v)]
-            if len(risky) > limit:
+            if is_template:
+                if _depth_truncated is not None:
+                    _depth_truncated[0] = True
+                if len(risky) >= limit:
+                    kept = risky[: limit - 1]
+                    if cap_tok not in kept:
+                        kept.append(cap_tok)
+                    else:
+                        kept = risky[:limit]
+                    return kept
+                kept = (risky + safe)[: limit - 1]
+                if cap_tok not in kept:
+                    kept.append(cap_tok)
+                return kept
+            if len(risky) >= limit:
                 kept = risky[: limit - 1]
                 if cap_tok not in kept:
                     kept.append(cap_tok)
                 else:
                     kept = risky[:limit]
                 return kept
-            return (risky + safe)[:limit]
+            kept = (risky + safe)[: limit - 1]
+            if trunc_tok not in kept:
+                kept.append(trunc_tok)
+            return kept
 
         input_ref_re = re.compile(
             r"\b(?:github\.event\.)?inputs(?:\.([A-Za-z0-9_-]+)|\[\s*(['\"])([A-Za-z0-9_-]+)\2\s*\])",
@@ -6417,7 +6733,14 @@ class TestWorkflowRunners(unittest.TestCase):
                 ]
                 uniq = list(dict.fromkeys(vals))
                 if uniq:
-                    return _cap_arg_candidates(uniq, 16), False
+                    return _cap_arg_candidates(uniq, 16, is_template=is_template), False
+            m_mat = cls._MATRIX_REF_RE.fullmatch(stripped)
+            if m_mat and matrix_resolver is not None:
+                m_segs = cls._parse_gh_expr_matrix_path(m_mat.group(1))
+                if m_segs:
+                    mat_vals = matrix_resolver(m_segs)
+                    if mat_vals:
+                        return _cap_arg_candidates(mat_vals, 16, is_template=is_template), False
             expr_cleaned = cls._strip_expr_comparison_operands(
                 "${{ " + stripped + " }}"
             )
@@ -6431,6 +6754,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 stripped,
                 workflow_inputs,
                 anchors,
+                matrix_resolver=matrix_resolver,
                 _depth=_depth + 1,
                 _depth_truncated=arg_truncated,
                 _in_template=in_tpl_subtree,
@@ -6449,9 +6773,12 @@ class TestWorkflowRunners(unittest.TestCase):
 
             if nested_spans == [(0, len(stripped))]:
                 candidates = _apply_truncation(list(nested_vals))
-                return _cap_arg_candidates(candidates, 16), arg_truncated[0]
+                return (
+                    _cap_arg_candidates(candidates, 16, is_template=is_template),
+                    arg_truncated[0],
+                )
 
-            candidates = _cap_arg_candidates(list(nested_vals), 16)
+            candidates = _cap_arg_candidates(list(nested_vals), 16, is_template=is_template)
             outside_rem_parts: list[str] = []
             idx = 0
             slen = len(stripped)
@@ -6537,7 +6864,20 @@ class TestWorkflowRunners(unittest.TestCase):
                     ]
                     if vals:
                         resolved_inps.add(inp_name)
-                        for v in _cap_arg_candidates(vals, 16):
+                        for v in _cap_arg_candidates(vals, 16, is_template=is_template):
+                            if v not in candidates:
+                                candidates.append(v)
+
+            resolved_mats: set[tuple[str, ...]] = set()
+            if matrix_resolver is not None:
+                for m_suffix in cls._MATRIX_REF_RE.findall(outside_rem):
+                    m_segs = cls._parse_gh_expr_matrix_path(m_suffix)
+                    if not m_segs:
+                        continue
+                    mat_vals = matrix_resolver(m_segs)
+                    if mat_vals:
+                        resolved_mats.add(m_segs)
+                        for v in _cap_arg_candidates(mat_vals, 16, is_template=is_template):
                             if v not in candidates:
                                 candidates.append(v)
 
@@ -6547,14 +6887,25 @@ class TestWorkflowRunners(unittest.TestCase):
                 nm = (m.group(1) or m.group(3) or "").lower()
                 return "" if nm in resolved_inps else m.group(0)
 
+            def _drop_resolved_mat(m: re.Match[str]) -> str:
+                segs = cls._parse_gh_expr_matrix_path(m.group(1))
+                return "" if segs in resolved_mats else m.group(0)
+
             leftover = input_ref_re.sub(_drop_resolved, outside_rem)
+            leftover = cls._MATRIX_REF_RE.sub(_drop_resolved_mat, leftover)
             if re.search(r"[A-Za-z0-9_]", leftover):
                 if is_template:
-                    return _cap_arg_candidates(candidates, 16), arg_truncated[0]
+                    return (
+                        _cap_arg_candidates(candidates, 16, is_template=True),
+                        arg_truncated[0],
+                    )
                 fb = "${{ " + stripped + " }}"
                 if fb not in candidates:
                     candidates.append(fb)
-            return _cap_arg_candidates(candidates, 16), arg_truncated[0]
+            return (
+                _cap_arg_candidates(candidates, 16, is_template=is_template),
+                arg_truncated[0],
+            )
 
         lower = arg_text.lower()
         length = len(arg_text)
@@ -6677,9 +7028,12 @@ class TestWorkflowRunners(unittest.TestCase):
                 combos = next_combos
                 combos_overflow = combos_overflow or step_overflow
 
-            if combos_overflow and any(
-                any(_is_risky_runner_cand(v) for v in vals)
-                for vals in arg_val_lists
+            if combos_overflow and (
+                any(_is_risky_runner_cand(t) for t in fmt_candidates)
+                or any(
+                    any(_is_risky_runner_cand(v) for v in vals)
+                    for vals in arg_val_lists
+                )
             ):
                 prioritized_lists = [
                     [v for v in vals if _is_risky_runner_cand(v)] or vals
@@ -6705,7 +7059,10 @@ class TestWorkflowRunners(unittest.TestCase):
                     if pc not in seen_combos:
                         combos.append(pc)
                         seen_combos.add(pc)
-                if p_overflow:
+                if p_overflow or any(
+                    len(p) < len(o)
+                    for p, o in zip(prioritized_lists, arg_val_lists)
+                ):
                     if _in_template:
                         if _depth_truncated is not None:
                             _depth_truncated[0] = True
@@ -6763,6 +7120,7 @@ class TestWorkflowRunners(unittest.TestCase):
         anchors: dict[str, tuple] | None = None,
         *,
         for_path_traversal: bool = False,
+        matrix_resolver: Callable[[tuple[str, ...]], list[str]] | None = None,
     ) -> tuple[list[tuple], list[str]]:
         """Evaluate one ``${{ ... }}`` expression containing ``fromJSON(...)``."""
         calls = cls._scan_gh_expr_fromjson_calls(expr_body)
@@ -6808,11 +7166,151 @@ class TestWorkflowRunners(unittest.TestCase):
                     indexed.append(node)
             return indexed
 
-        rem_parts: list[str] = []
-        rem_cursor = 0
-        for call_start, call_end, arg_text, lits, outside_text in calls:
-            rem_parts.append(expr_body[rem_cursor:call_start])
-            rem_cursor = call_end
+        eb_len = len(expr_body)
+        prop_re = re.compile(r"\.([A-Za-z0-9_-]+)")
+
+        def _consume_index_chain(
+            nodes: list[tuple], start_pos: int
+        ) -> tuple[list[tuple], int]:
+            idx_pos = start_pos
+            cur_nodes = nodes
+            while idx_pos < eb_len:
+                ws_end = idx_pos
+                while ws_end < eb_len and expr_body[ws_end] in (" ", "\t", "\r", "\n"):
+                    ws_end += 1
+                if ws_end >= eb_len:
+                    break
+                if expr_body[ws_end] == ".":
+                    m_prop = prop_re.match(expr_body, ws_end)
+                    if m_prop is None:
+                        break
+                    cur_nodes = _apply_fromjson_index(
+                        cur_nodes, f"'{m_prop.group(1)}'"
+                    )
+                    idx_pos = m_prop.end()
+                    continue
+                if expr_body[ws_end] != "[":
+                    break
+                b_scan = ws_end + 1
+                b_depth = 1
+                b_quote: str | None = None
+                while b_scan < eb_len and b_depth > 0:
+                    bch = expr_body[b_scan]
+                    if b_quote is not None:
+                        if b_quote == '"' and bch == "\\" and b_scan + 1 < eb_len:
+                            b_scan += 2
+                            continue
+                        if bch == b_quote:
+                            if (
+                                b_quote == "'"
+                                and b_scan + 1 < eb_len
+                                and expr_body[b_scan + 1] == "'"
+                            ):
+                                b_scan += 2
+                                continue
+                            b_quote = None
+                        b_scan += 1
+                    else:
+                        if bch in ("'", '"'):
+                            b_quote = bch
+                        elif bch == "[":
+                            b_depth += 1
+                        elif bch == "]":
+                            b_depth -= 1
+                        b_scan += 1
+                if b_depth != 0:
+                    break
+                raw_idx = expr_body[ws_end + 1 : b_scan - 1].strip()
+                cur_nodes = _apply_fromjson_index(cur_nodes, raw_idx)
+                idx_pos = b_scan
+            return cur_nodes, idx_pos
+
+        # Precompute enclosing `(` / `[` delimiter tree in one O(n) quote-aware
+        # pass so grouped fallback expressions like `(override || fromJSON(...))[1]`
+        # propagate trailing `[...]` / `.prop` accessors across grouping parens
+        # without crossing enclosing function calls or brackets.
+        delim_open: list[int] = []
+        delim_close: list[int] = []
+        delim_is_group: list[bool] = []
+        delim_parent: list[int] = []
+        delim_stack: list[int] = []
+        call_enclosing: list[int] = [-1] * len(calls)
+        call_ptr = 0
+        n_calls = len(calls)
+        scan_i = 0
+        scan_q: str | None = None
+        while scan_i < eb_len:
+            while call_ptr < n_calls and calls[call_ptr][0] <= scan_i:
+                call_enclosing[call_ptr] = delim_stack[-1] if delim_stack else -1
+                call_ptr += 1
+            ch = expr_body[scan_i]
+            if scan_q is not None:
+                if scan_q == '"' and ch == "\\" and scan_i + 1 < eb_len:
+                    scan_i += 2
+                    continue
+                if ch == scan_q:
+                    if (
+                        scan_q == "'"
+                        and scan_i + 1 < eb_len
+                        and expr_body[scan_i + 1] == "'"
+                    ):
+                        scan_i += 2
+                        continue
+                    scan_q = None
+                scan_i += 1
+                continue
+            if ch in ("'", '"'):
+                scan_q = ch
+                scan_i += 1
+                continue
+            if ch in ("(", "["):
+                if ch == "(":
+                    prev_i = scan_i - 1
+                    while prev_i >= 0 and expr_body[prev_i] in (" ", "\t", "\r", "\n"):
+                        prev_i -= 1
+                    is_grp = prev_i < 0 or not (
+                        expr_body[prev_i].isalnum()
+                        or expr_body[prev_i] in ("_", "]", ")")
+                    )
+                else:
+                    is_grp = False
+                parent_id = delim_stack[-1] if delim_stack else -1
+                nid = len(delim_open)
+                delim_open.append(scan_i)
+                delim_close.append(-1)
+                delim_is_group.append(is_grp)
+                delim_parent.append(parent_id)
+                delim_stack.append(nid)
+            elif ch in (")", "]"):
+                expected_open = "(" if ch == ")" else "["
+                if delim_stack and expr_body[delim_open[delim_stack[-1]]] == expected_open:
+                    closed_id = delim_stack.pop()
+                    delim_close[closed_id] = scan_i
+            scan_i += 1
+
+        # Path-compress suffixless closed grouping parens so walking enclosing
+        # delimiters stays strictly O(n) even on deeply nested `((...))`.
+        eff_target: list[int] = [-1] * len(delim_open)
+        for nid in range(len(delim_open)):
+            c_pos = delim_close[nid]
+            is_grp = delim_is_group[nid]
+            p_id = delim_parent[nid]
+            has_sfx = False
+            if is_grp and c_pos >= 0:
+                nxt_ws = c_pos + 1
+                while nxt_ws < eb_len and expr_body[nxt_ws] in (" ", "\t", "\r", "\n"):
+                    nxt_ws += 1
+                if nxt_ws < eb_len and expr_body[nxt_ws] in (".", "["):
+                    has_sfx = True
+            if is_grp and c_pos >= 0 and not has_sfx:
+                eff_target[nid] = eff_target[p_id] if p_id >= 0 else -1
+            else:
+                eff_target[nid] = nid
+
+        excluded_spans: list[tuple[int, int]] = []
+        for call_idx, (call_start, call_end, arg_text, lits, outside_text) in enumerate(
+            calls
+        ):
             parsed_any_for_call = False
             call_nodes: list[tuple] = []
             depth_truncated = [False]
@@ -6820,6 +7318,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 arg_text,
                 workflow_inputs,
                 anchors,
+                matrix_resolver=matrix_resolver,
                 _depth_truncated=depth_truncated,
             )
             extra_lits = [
@@ -6880,65 +7379,36 @@ class TestWorkflowRunners(unittest.TestCase):
                         parsed_input_names.add(inp_name)
 
             # Attach any trailing `[...]` index or `.prop` property operations
-            # (e.g. `[1]`, `[inputs.idx]`, `.r[1]`, `.a.b`) directly to this
+            # (e.g. `[1]`, `[inputs.idx]`, `.r[1]`, `.a.b`, and grouped
+            # fallbacks like `(override || fromJSON(...))[1]`) directly to this
             # call's decoded array/object so indexing into
             # `["self-hosted", "windows-2025"]` preserves the hosted element
             # instead of detaching the suffix.
+            direct_end = call_end
             if call_nodes:
-                idx_pos = rem_cursor
-                eb_len = len(expr_body)
-                prop_re = re.compile(r"\.([A-Za-z0-9_-]+)")
-                while idx_pos < eb_len:
-                    ws_end = idx_pos
-                    while ws_end < eb_len and expr_body[ws_end] in (" ", "\t", "\r", "\n"):
-                        ws_end += 1
-                    if ws_end >= eb_len:
+                call_nodes, direct_end = _consume_index_chain(call_nodes, call_end)
+            excluded_spans.append((call_start, direct_end))
+
+            if call_nodes:
+                cur_end = direct_end
+                raw_enc = call_enclosing[call_idx]
+                node_id = eff_target[raw_enc] if raw_enc >= 0 else -1
+                while node_id >= 0:
+                    if not delim_is_group[node_id]:
                         break
-                    if expr_body[ws_end] == ".":
-                        m_prop = prop_re.match(expr_body, ws_end)
-                        if m_prop is None:
-                            break
-                        call_nodes = _apply_fromjson_index(
-                            call_nodes, f"'{m_prop.group(1)}'"
-                        )
-                        idx_pos = m_prop.end()
-                        rem_cursor = idx_pos
-                        continue
-                    if expr_body[ws_end] != "[":
+                    c_pos = delim_close[node_id]
+                    if c_pos < cur_end:
                         break
-                    b_scan = ws_end + 1
-                    b_depth = 1
-                    b_quote: str | None = None
-                    while b_scan < eb_len and b_depth > 0:
-                        bch = expr_body[b_scan]
-                        if b_quote is not None:
-                            if b_quote == '"' and bch == "\\" and b_scan + 1 < eb_len:
-                                b_scan += 2
-                                continue
-                            if bch == b_quote:
-                                if (
-                                    b_quote == "'"
-                                    and b_scan + 1 < eb_len
-                                    and expr_body[b_scan + 1] == "'"
-                                ):
-                                    b_scan += 2
-                                    continue
-                                b_quote = None
-                            b_scan += 1
-                        else:
-                            if bch in ("'", '"'):
-                                b_quote = bch
-                            elif bch == "[":
-                                b_depth += 1
-                            elif bch == "]":
-                                b_depth -= 1
-                            b_scan += 1
-                    if b_depth != 0:
-                        break
-                    raw_idx = expr_body[ws_end + 1 : b_scan - 1].strip()
-                    call_nodes = _apply_fromjson_index(call_nodes, raw_idx)
-                    idx_pos = b_scan
-                    rem_cursor = idx_pos
+                    call_nodes, suffix_end = _consume_index_chain(
+                        call_nodes, c_pos + 1
+                    )
+                    if suffix_end > c_pos + 1:
+                        excluded_spans.append((c_pos + 1, suffix_end))
+                        cur_end = suffix_end
+                    else:
+                        cur_end = c_pos + 1
+                    p_id = delim_parent[node_id]
+                    node_id = eff_target[p_id] if p_id >= 0 else -1
 
             parsed_nodes.extend(call_nodes)
             if parsed_any_for_call:
@@ -6954,6 +7424,14 @@ class TestWorkflowRunners(unittest.TestCase):
             elif re.search(r"[A-Za-z0-9_'\"]", arg_text):
                 residuals.append("${{ " + arg_text.strip() + " }}")
 
+        excluded_spans.sort()
+        rem_parts: list[str] = []
+        rem_cursor = 0
+        for sp_start, sp_end in excluded_spans:
+            if sp_start > rem_cursor:
+                rem_parts.append(expr_body[rem_cursor:sp_start])
+            if sp_end > rem_cursor:
+                rem_cursor = sp_end
         rem_parts.append(expr_body[rem_cursor:])
         outer_rem = "".join(rem_parts).strip()
         if re.search(r"[A-Za-z0-9_'\"]", outer_rem):
@@ -6969,6 +7447,7 @@ class TestWorkflowRunners(unittest.TestCase):
         anchors: dict[str, tuple] | None = None,
         *,
         for_path_traversal: bool = False,
+        matrix_resolver: Callable[[tuple[str, ...]], list[str]] | None = None,
     ) -> tuple[list[tuple], list[tuple[int, str]]]:
         """Parse ``fromJSON(...)`` payloads into AST nodes plus fallback scalars."""
         val_text = cls._strip_expr_comparison_operands(val_text)
@@ -6982,6 +7461,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 workflow_inputs,
                 anchors,
                 for_path_traversal=for_path_traversal,
+                matrix_resolver=matrix_resolver,
             )
             return parsed_nodes, [(lineno, res) for res in residuals]
 
@@ -7013,6 +7493,7 @@ class TestWorkflowRunners(unittest.TestCase):
                     workflow_inputs,
                     anchors,
                     for_path_traversal=for_path_traversal,
+                    matrix_resolver=matrix_resolver,
                 )
                 scalar_vals = [
                     s_txt
@@ -7174,6 +7655,7 @@ class TestWorkflowRunners(unittest.TestCase):
         skip_self_hosted_arrays: bool = False,
         skip_top_self_hosted_seq: bool = True,
         workflow_inputs: dict[str, list[tuple[str, tuple]]] | None = None,
+        matrix_resolver: Callable[[tuple[str, ...]], list[str]] | None = None,
     ) -> list[tuple[int, str]]:
         """Recursively collect ``(lineno, text)`` scalars under *node*, resolving aliases."""
         if node[0] == "alias":
@@ -7187,10 +7669,15 @@ class TestWorkflowRunners(unittest.TestCase):
                 skip_self_hosted_arrays=skip_self_hosted_arrays,
                 skip_top_self_hosted_seq=skip_top_self_hosted_seq,
                 workflow_inputs=workflow_inputs,
+                matrix_resolver=matrix_resolver,
             )
         if node[0] == "scalar":
             fj_nodes, fj_fallbacks = cls._expand_fromjson_scalar_to_nodes(
-                node[1], node[2], workflow_inputs, anchors
+                node[1],
+                node[2],
+                workflow_inputs,
+                anchors,
+                matrix_resolver=matrix_resolver,
             )
             if fj_nodes or fj_fallbacks:
                 out_fj: list[tuple[int, str]] = list(fj_fallbacks)
@@ -7203,6 +7690,7 @@ class TestWorkflowRunners(unittest.TestCase):
                             skip_self_hosted_arrays=skip_self_hosted_arrays,
                             skip_top_self_hosted_seq=skip_top_self_hosted_seq,
                             workflow_inputs=workflow_inputs,
+                            matrix_resolver=matrix_resolver,
                         )
                     )
                 return out_fj
@@ -7227,6 +7715,7 @@ class TestWorkflowRunners(unittest.TestCase):
                         skip_self_hosted_arrays=skip_self_hosted_arrays,
                         skip_top_self_hosted_seq=child_skip_top,
                         workflow_inputs=workflow_inputs,
+                        matrix_resolver=matrix_resolver,
                     )
                 )
         elif node[0] == "map":
@@ -7239,6 +7728,7 @@ class TestWorkflowRunners(unittest.TestCase):
                         skip_self_hosted_arrays=skip_self_hosted_arrays,
                         skip_top_self_hosted_seq=True,
                         workflow_inputs=workflow_inputs,
+                        matrix_resolver=matrix_resolver,
                     )
                 )
         return out
@@ -7768,13 +8258,6 @@ class TestWorkflowRunners(unittest.TestCase):
         cls, text: str, *, skip_self_hosted_arrays: bool = False
     ) -> list[tuple[int, str]]:
         """Resolve all effective ``runs-on`` scalars (incl. aliases, inputs, matrix paths) in a workflow."""
-        matrix_expr_re = re.compile(
-            r"\bmatrix((?:\.[A-Za-z0-9_-]+|\[\s*(?:'[^']*'|\"[^\"]*\")\s*\])+)",
-            re.IGNORECASE,
-        )
-        matrix_seg_re = re.compile(
-            r"\.([A-Za-z0-9_-]+)|\[\s*(['\"])([^'\"]+)\2\s*\]"
-        )
         input_ref_re = re.compile(
             r"\b(?:github\.event\.)?inputs(?:\.([A-Za-z0-9_-]+)|\[\s*(['\"])([A-Za-z0-9_-]+)\2\s*\])",
             re.IGNORECASE,
@@ -7806,31 +8289,351 @@ class TestWorkflowRunners(unittest.TestCase):
             seen_matrix_paths: set[tuple[str, ...]] = set()
             pending_inputs: list[str] = []
             seen_inputs: set[str] = set()
+            matrix_path_cache: dict[tuple[str, ...], list[str]] = {}
+            resolving_matrix_paths: set[tuple[str, ...]] = set()
+            max_matrix_depth = 8
+
+            def _resolve_matrix_path(
+                m_path: tuple[str, ...], _depth: int = 0
+            ) -> list[str]:
+                if not resolving_matrix_paths and m_path in matrix_path_cache:
+                    return matrix_path_cache[m_path]
+                if m_path in resolving_matrix_paths or _depth >= max_matrix_depth:
+                    return []
+                resolving_matrix_paths.add(m_path)
+                try:
+                    def _nested_matrix_resolver(
+                        sub_path: tuple[str, ...],
+                    ) -> list[str]:
+                        return _resolve_matrix_path(sub_path, _depth + 1)
+
+                    vals: list[str] = []
+                    for m_node in matrix_nodes:
+                        for _s_ln, s_txt in cls._collect_matrix_path_scalars(
+                            m_node,
+                            m_path,
+                            anchors,
+                            skip_self_hosted_arrays=skip_self_hosted_arrays,
+                            workflow_inputs=workflow_inputs,
+                        ):
+                            c_txt = cls._strip_expr_comparison_operands(s_txt)
+                            c_segs = cls._split_gh_expr_segments(c_txt)
+                            if len(c_segs) > 1:
+                                exp_vals = _expand_interpolated_matrix_scalar(
+                                    c_txt, _depth=_depth + 1
+                                )
+                                if exp_vals is not None:
+                                    vals.extend(exp_vals)
+                                    continue
+                            elif len(c_segs) == 1 and c_segs[0][0]:
+                                c_inner = c_segs[0][1].strip()
+                                if "format" in c_inner.lower():
+                                    f_dt = [False]
+                                    f_vals, f_spans = cls._expand_gh_expr_format_calls(
+                                        c_inner,
+                                        workflow_inputs,
+                                        anchors,
+                                        matrix_resolver=_nested_matrix_resolver,
+                                        _depth_truncated=f_dt,
+                                    )
+                                    if f_spans == [(0, len(c_inner))]:
+                                        vals.extend(f_vals)
+                                        if f_dt[0]:
+                                            vals.append(
+                                                "ubuntu-${{ format_depth_cap }}"
+                                            )
+                                        continue
+                                m_nested = cls._MATRIX_REF_RE.fullmatch(c_inner)
+                                if m_nested is not None:
+                                    n_segs = cls._parse_gh_expr_matrix_path(
+                                        m_nested.group(1)
+                                    )
+                                    if n_segs:
+                                        n_vals = _resolve_matrix_path(
+                                            n_segs, _depth + 1
+                                        )
+                                        if n_vals:
+                                            vals.extend(n_vals)
+                                            continue
+                            vals.append(c_txt)
+                    uniq = list(dict.fromkeys(vals))
+                finally:
+                    resolving_matrix_paths.discard(m_path)
+                if not resolving_matrix_paths:
+                    matrix_path_cache[m_path] = uniq
+                return uniq
+
+            def _is_risky_seg_cand(val: str) -> bool:
+                lv = val.lower()
+                return "ubuntu" in lv or "22.04" in lv or "${{" in lv
+
+            def _cap_seg_cands(cands: list[str], limit: int = 16) -> list[str]:
+                uniq = list(dict.fromkeys(cands))
+                if len(uniq) <= limit:
+                    return uniq
+                risky = [v for v in uniq if _is_risky_seg_cand(v)]
+                safe = [v for v in uniq if not _is_risky_seg_cand(v)]
+                cap_s = "ubuntu-${{ format_depth_cap }}"
+                trunc_s = "${{ candidate_cap }}"
+                if len(risky) >= limit:
+                    kept = risky[: limit - 1]
+                    if cap_s not in kept:
+                        kept.append(cap_s)
+                    else:
+                        kept = risky[:limit]
+                    return kept
+                kept = (risky + safe)[: limit - 1]
+                if trunc_s not in kept:
+                    kept.append(trunc_s)
+                return kept
+
+            def _resolve_matrix_interp_segment(
+                seg_text: str, *, _depth: int = 0
+            ) -> tuple[list[str], bool]:
+                stripped = seg_text.strip()
+                raw_expr = "${{" + seg_text + "}}"
+                lit_val = cls._decode_gh_expr_str_lit(stripped)
+                if lit_val is not None:
+                    return [lit_val], True
+                m_mat = cls._MATRIX_REF_RE.fullmatch(stripped)
+                if m_mat is not None:
+                    m_segs = cls._parse_gh_expr_matrix_path(m_mat.group(1))
+                    if m_segs:
+                        mat_vals = _resolve_matrix_path(m_segs, _depth)
+                        if mat_vals:
+                            return _cap_seg_cands(mat_vals, 16), True
+                    return [raw_expr], False
+
+                fmt_dt = [False]
+                fmt_vals: list[str] = []
+                fmt_spans: list[tuple[int, int]] = []
+                if "format" in stripped.lower():
+                    def _seg_matrix_resolver(
+                        sub_path: tuple[str, ...],
+                    ) -> list[str]:
+                        return _resolve_matrix_path(sub_path, _depth)
+
+                    fmt_vals, fmt_spans = cls._expand_gh_expr_format_calls(
+                        stripped,
+                        workflow_inputs,
+                        anchors,
+                        matrix_resolver=_seg_matrix_resolver,
+                        _depth_truncated=fmt_dt,
+                    )
+                    if fmt_spans == [(0, len(stripped))]:
+                        out_f = list(fmt_vals)
+                        if fmt_dt[0]:
+                            out_f.append("ubuntu-${{ format_depth_cap }}")
+                        if out_f:
+                            return _cap_seg_cands(out_f, 16), True
+
+                if cls._MATRIX_REF_RE.search(stripped) is None and not fmt_vals:
+                    return [raw_expr], False
+
+                cands: list[str] = list(fmt_vals)
+                if fmt_dt[0]:
+                    cands.append("ubuntu-${{ format_depth_cap }}")
+                outside_parts: list[str] = []
+                idx = 0
+                slen = len(stripped)
+                paren_is_call: list[bool] = []
+                call_depth = 0
+                while idx < slen:
+                    in_fmt = False
+                    for fs, fe in fmt_spans:
+                        if fs <= idx < fe:
+                            idx = fe
+                            in_fmt = True
+                            break
+                    if in_fmt:
+                        continue
+                    c = stripped[idx]
+                    if c == "(":
+                        prev_s = idx - 1
+                        while prev_s >= 0 and stripped[prev_s] in (" ", "\t", "\r", "\n"):
+                            prev_s -= 1
+                        is_call = prev_s >= 0 and (
+                            stripped[prev_s].isalnum() or stripped[prev_s] in ("_", "]")
+                        )
+                        paren_is_call.append(is_call)
+                        if is_call:
+                            call_depth += 1
+                        outside_parts.append(c)
+                        idx += 1
+                        continue
+                    if c == ")":
+                        if paren_is_call:
+                            if paren_is_call.pop() and call_depth > 0:
+                                call_depth -= 1
+                        outside_parts.append(c)
+                        idx += 1
+                        continue
+                    if c in ("'", '"'):
+                        prev_s = idx - 1
+                        while prev_s >= 0 and stripped[prev_s] in (" ", "\t", "\r", "\n"):
+                            prev_s -= 1
+                        is_br = prev_s >= 0 and stripped[prev_s] == "["
+                        q_end = idx + 1
+                        while q_end < slen:
+                            qc = stripped[q_end]
+                            if c == '"' and qc == "\\" and q_end + 1 < slen:
+                                q_end += 2
+                                continue
+                            if qc == c:
+                                if (
+                                    c == "'"
+                                    and q_end + 1 < slen
+                                    and stripped[q_end + 1] == "'"
+                                ):
+                                    q_end += 2
+                                    continue
+                                break
+                            q_end += 1
+                        after_s = q_end + 1
+                        while after_s < slen and stripped[after_s] in (" ", "\t", "\r", "\n"):
+                            after_s += 1
+                        if (
+                            is_br
+                            and q_end < slen
+                            and after_s < slen
+                            and stripped[after_s] == "]"
+                        ):
+                            outside_parts.append(stripped[idx : after_s + 1])
+                            idx = after_s + 1
+                            continue
+                        if q_end < slen:
+                            if call_depth == 0:
+                                dec = cls._decode_gh_expr_str_lit(
+                                    stripped[idx : q_end + 1]
+                                )
+                                if dec is not None and dec not in cands:
+                                    cands.append(dec)
+                            idx = q_end + 1
+                            continue
+                    outside_parts.append(c)
+                    idx += 1
+
+                outside_rem = "".join(outside_parts)
+                resolved_mats: set[tuple[str, ...]] = set()
+                for m_suffix in cls._MATRIX_REF_RE.findall(outside_rem):
+                    m_segs = cls._parse_gh_expr_matrix_path(m_suffix)
+                    if not m_segs:
+                        continue
+                    mat_vals = _resolve_matrix_path(m_segs, _depth)
+                    if mat_vals:
+                        resolved_mats.add(m_segs)
+                        for mv in _cap_seg_cands(mat_vals, 16):
+                            if mv not in cands:
+                                cands.append(mv)
+                if not cands:
+                    return [raw_expr], False
+
+                def _drop_mat(m: re.Match[str]) -> str:
+                    segs = cls._parse_gh_expr_matrix_path(m.group(1))
+                    return "" if segs in resolved_mats else m.group(0)
+
+                leftover = cls._MATRIX_REF_RE.sub(_drop_mat, outside_rem)
+                if re.search(r"[A-Za-z0-9_]", leftover) and raw_expr not in cands:
+                    cands.append(raw_expr)
+                return _cap_seg_cands(cands, 16), True
+
+            def _expand_interpolated_matrix_scalar(
+                cleaned: str, *, _depth: int = 0
+            ) -> list[str] | None:
+                segs = cls._split_gh_expr_segments(cleaned)
+                if len(segs) <= 1:
+                    return None
+                seg_opts: list[list[str]] = []
+                any_expanded = False
+                for is_expr, seg_text in segs:
+                    if not is_expr:
+                        seg_opts.append([seg_text])
+                    else:
+                        opts, changed = _resolve_matrix_interp_segment(
+                            seg_text, _depth=_depth
+                        )
+                        seg_opts.append(opts)
+                        any_expanded = any_expanded or changed
+                if not any_expanded:
+                    return None
+                combos: list[str] = [""]
+                combos_overflow = False
+                for opts in seg_opts:
+                    next_c: list[str] = []
+                    step_ov = False
+                    for pref in combos:
+                        for opt in opts:
+                            if len(next_c) >= 64:
+                                step_ov = True
+                                break
+                            next_c.append(pref + opt)
+                        if step_ov:
+                            break
+                    combos = next_c
+                    combos_overflow = combos_overflow or step_ov
+                if combos_overflow and any(
+                    any(_is_risky_seg_cand(v) for v in opts) for opts in seg_opts
+                ):
+                    prio_opts = [
+                        [v for v in opts if _is_risky_seg_cand(v)] or opts
+                        for opts in seg_opts
+                    ]
+                    p_combos: list[str] = [""]
+                    p_ov = False
+                    for opts in prio_opts:
+                        next_p: list[str] = []
+                        p_step_ov = False
+                        for pref in p_combos:
+                            for opt in opts:
+                                if len(next_p) >= 64:
+                                    p_step_ov = True
+                                    break
+                                next_p.append(pref + opt)
+                            if p_step_ov:
+                                break
+                        p_combos = next_p
+                        p_ov = p_ov or p_step_ov
+                    seen_c = set(combos)
+                    for pc in p_combos:
+                        if pc not in seen_c:
+                            combos.append(pc)
+                            seen_c.add(pc)
+                    if p_ov or any(
+                        len(p) < len(o) for p, o in zip(prio_opts, seg_opts)
+                    ):
+                        cap_s = "ubuntu-${{ format_depth_cap }}"
+                        if cap_s not in seen_c:
+                            combos.append(cap_s)
+                return combos
 
             def _record_scalar(lineno: int, val_text: str) -> None:
                 cleaned = cls._strip_expr_comparison_operands(val_text)
-                collected.append((lineno, cleaned))
-                if "format" in cleaned.lower():
-                    for is_expr, seg_text in cls._split_gh_expr_segments(cleaned):
-                        if not is_expr or "format" not in seg_text.lower():
-                            continue
-                        fmt_dt = [False]
-                        fmt_vals, _ = cls._expand_gh_expr_format_calls(
-                            seg_text,
-                            workflow_inputs,
-                            anchors,
-                            _depth_truncated=fmt_dt,
-                        )
-                        for fv in fmt_vals:
-                            collected.append((lineno, fv))
-                        if fmt_dt[0]:
-                            collected.append((lineno, "ubuntu-${{ format_depth_cap }}"))
-                for suffix in matrix_expr_re.findall(cleaned):
-                    segs = tuple(
-                        (dot_s or br_s).lower()
-                        for dot_s, _mq, br_s in matrix_seg_re.findall(suffix)
-                        if (dot_s or br_s)
-                    )
+                expanded_interp = _expand_interpolated_matrix_scalar(cleaned)
+                if expanded_interp is not None:
+                    for ev in expanded_interp:
+                        collected.append((lineno, ev))
+                else:
+                    collected.append((lineno, cleaned))
+                    if "format" in cleaned.lower():
+                        for is_expr, seg_text in cls._split_gh_expr_segments(cleaned):
+                            if not is_expr or "format" not in seg_text.lower():
+                                continue
+                            fmt_dt = [False]
+                            fmt_vals, _ = cls._expand_gh_expr_format_calls(
+                                seg_text,
+                                workflow_inputs,
+                                anchors,
+                                matrix_resolver=_resolve_matrix_path,
+                                _depth_truncated=fmt_dt,
+                            )
+                            for fv in fmt_vals:
+                                collected.append((lineno, fv))
+                            if fmt_dt[0]:
+                                collected.append(
+                                    (lineno, "ubuntu-${{ format_depth_cap }}")
+                                )
+                for suffix in cls._MATRIX_REF_RE.findall(cleaned):
+                    segs = cls._parse_gh_expr_matrix_path(suffix)
                     if segs and segs not in seen_matrix_paths:
                         seen_matrix_paths.add(segs)
                         pending_matrix_paths.append(segs)
@@ -7846,6 +8649,7 @@ class TestWorkflowRunners(unittest.TestCase):
                     anchors,
                     skip_self_hosted_arrays=skip_self_hosted_arrays,
                     workflow_inputs=workflow_inputs,
+                    matrix_resolver=_resolve_matrix_path,
                 ):
                     _record_scalar(s_ln, s_txt)
 
@@ -8283,9 +9087,10 @@ class TestWorkflowRunners(unittest.TestCase):
             text = wf.read_text(encoding="utf-8")
             raw_lines = text.splitlines()
             flagged_lines: set[int] = set()
+            dynamic_ubuntu_re = re.compile(r"ubuntu-(?:2(?:2(?:\.0?)?)?)?\$\{\{")
             for lineno, val_text in self._collect_workflow_runs_on_scalars(text):
                 lower_val = val_text.lower()
-                if "ubuntu-22.04" in lower_val or "ubuntu-${{" in lower_val:
+                if "ubuntu-22.04" in lower_val or dynamic_ubuntu_re.search(lower_val):
                     flagged_lines.add(lineno)
 
             for lineno in sorted(flagged_lines):
@@ -10429,6 +11234,647 @@ class TestWorkflowRunners(unittest.TestCase):
                     wf_dir = Path(tmp)
                     (wf_dir / "ci.yml").write_text(yml, encoding="utf-8")
                     self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_matrix_context_in_format_and_interpolated_runs_on(self) -> None:
+        """Fixed matrix values resolve inside format(...) and interpolated runs-on
+        labels while deprecated split family+version and dynamic values fail closed."""
+        clean_workflows = (
+            (
+                "fixed_scalar_ver_format",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: '24.04'\n"
+                "    runs-on: ${{ format('ubuntu-{0}', matrix.ver) }}\n",
+            ),
+            (
+                "fixed_list_ver_format",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: ['24.04']\n"
+                "    runs-on: ${{ format('ubuntu-{0}', matrix.ver) }}\n",
+            ),
+            (
+                "fixed_list_ver_interp",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: ['24.04']\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "split_family_ver_format_safe",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: ['ubuntu']\n"
+                "        ver: ['24.04']\n"
+                "    runs-on: ${{ format('{0}-{1}', matrix.os, matrix.ver) }}\n",
+            ),
+            (
+                "split_family_ver_interp_safe",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: ['ubuntu']\n"
+                "        ver: ['24.04']\n"
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+            (
+                "nested_include_format_safe",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        include:\n"
+                "          - target:\n"
+                "              os: ubuntu\n"
+                "              ver: '24.04'\n"
+                "    runs-on: ${{ format('{0}-{1}', matrix.target.os, matrix.target.ver) }}\n",
+            ),
+            (
+                "bracket_key_format_safe",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os-ver: ['24.04']\n"
+                "    runs-on: ${{ format('ubuntu-{0}', matrix['os-ver']) }}\n",
+            ),
+            (
+                "bracket_key_interp_safe",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os-ver: ['24.04']\n"
+                "    runs-on: ubuntu-${{ matrix['os-ver'] }}\n",
+            ),
+            (
+                "static_fromjson_matrix_format_safe",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: ${{ fromJSON('[\"24.04\"]') }}\n"
+                "    runs-on: ${{ format('ubuntu-{0}', matrix.ver) }}\n",
+            ),
+            (
+                "fromjson_format_matrix_safe",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: ['24.04']\n"
+                "    runs-on: ${{ fromJSON(format('[\"ubuntu-{0}\"]', matrix.ver)) }}\n",
+            ),
+            (
+                "mixed_matrix_format_minor_24_safe",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: 24.${{ format('{0}', '04') }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "mixed_matrix_nested_minor_24_safe",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        minor: ['04']\n"
+                "        ver: 24.${{ matrix.minor }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "gt16_non_ubuntu_macos_interp_safe",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        major: ['10','11','12','13','14','15','16','17','18','19','20','21','23','24','25','26','22']\n"
+                "    runs-on: macos-${{ matrix.major }}\n",
+            ),
+            (
+                "gt16_non_ubuntu_macos_format_safe",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        major: ['10','11','12','13','14','15','16','17','18','19','20','21','23','24','25','26','22']\n"
+                "    runs-on: ${{ format('macos-{0}', matrix.major) }}\n",
+            ),
+            (
+                "benign_9x9_macos_interp_overflow_safe",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        a: ['10','11','12','13','14','15','16','17','18']\n"
+                "        b: ['01','02','03','04','05','06','07','08','09']\n"
+                "    runs-on: macos-${{ matrix.a }}.${{ matrix.b }}\n",
+            ),
+        )
+        for label, yml in clean_workflows:
+            with self.subTest(clean_matrix_case=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_mat_ok_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(yml, encoding="utf-8")
+                    self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        overflow_os = ", ".join([f"'m{i}'" for i in range(8)] + ["'ubuntu'"])
+        overflow_ver = ", ".join([f"'v{i}'" for i in range(8)] + ["'22.04'"])
+        gt16_majors = "['10','11','12','13','14','15','16','17','18','19','20','21','23','24','25','26','22']"
+        nine_majors = "['10','11','12','13','14','15','16','17','22']"
+        nine_minors = "['01','02','03','05','06','07','08','09','04']"
+        decoy_majors = "['18','19','20','21','23','24','25','ubuntu-24.04','22']"
+        decoy_minors = "['01','02','03','05','06','07','08-ubuntu','09','04']"
+        bad_workflows = (
+            (
+                "fixed_ver_22_04_format",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: ['22.04']\n"
+                "    runs-on: ${{ format('ubuntu-{0}', matrix.ver) }}\n",
+            ),
+            (
+                "fixed_ver_22_04_interp",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: ['22.04']\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "split_family_ver_format_bad",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: ['ubuntu']\n"
+                "        ver: ['22.04']\n"
+                "    runs-on: ${{ format('{0}-{1}', matrix.os, matrix.ver) }}\n",
+            ),
+            (
+                "split_family_ver_interp_bad",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: ['ubuntu']\n"
+                "        ver: ['22.04']\n"
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+            (
+                "include_adds_22_04_format",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: ['24.04']\n"
+                "        include:\n"
+                "          - ver: '22.04'\n"
+                "    runs-on: ${{ format('ubuntu-{0}', matrix.ver) }}\n",
+            ),
+            (
+                "include_adds_22_04_interp",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: ['24.04']\n"
+                "        include:\n"
+                "          - ver: '22.04'\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "dynamic_input_inside_matrix_format",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: ['24.04', '${{ inputs.ver }}']\n"
+                "    runs-on: ${{ format('ubuntu-{0}', matrix.ver) }}\n",
+            ),
+            (
+                "dynamic_fromjson_inputs_matrix_format",
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      vers:\n"
+                "        default: '[\"24.04\"]'\n"
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: ${{ fromJSON(inputs.vers) }}\n"
+                "    runs-on: ${{ format('ubuntu-{0}', matrix.ver) }}\n",
+            ),
+            (
+                "undefined_matrix_ver_format",
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ format('ubuntu-{0}', matrix.ver) }}\n",
+            ),
+            (
+                "split_matrix_os_with_runtime_input_ver",
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: ['ubuntu']\n"
+                "    runs-on: ${{ matrix.os }}-${{ inputs.ver }}\n",
+            ),
+            (
+                "matrix_self_cycle_fails_closed",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: ['${{ matrix.ver }}']\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "interp_combo_overflow_catches_trailing_22_04",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                f"        os: [{overflow_os}]\n"
+                f"        ver: [{overflow_ver}]\n"
+                "    runs-on: ${{ matrix.os }}-${{ matrix.ver }}\n",
+            ),
+            (
+                "gt16_split_major_interp_fails_closed",
+                "jobs:\n"
+                "  j:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                f"        major: {gt16_majors}\n"
+                "    runs-on: ubuntu-${{ matrix.major }}.04\n",
+            ),
+            (
+                "gt16_split_major_format_fails_closed",
+                "jobs:\n"
+                "  j:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                f"        major: {gt16_majors}\n"
+                "    runs-on: ${{ format('ubuntu-{0}.04', matrix.major) }}\n",
+            ),
+            (
+                "gt16_split_major_fromjson_format_fails_closed",
+                "jobs:\n"
+                "  j:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                f"        major: {gt16_majors}\n"
+                "    runs-on: ${{ fromJSON(format('[\"ubuntu-{0}.04\"]', matrix.major)) }}\n",
+            ),
+            (
+                "format_combo_overflow_ubuntu_template_fails_closed",
+                "jobs:\n"
+                "  j:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                f"        major: {nine_majors}\n"
+                f"        minor: {nine_minors}\n"
+                "    runs-on: ${{ format('ubuntu-{0}.{1}', matrix.major, matrix.minor) }}\n",
+            ),
+            (
+                "decoy_9x9_interp_overflow_fails_closed",
+                "jobs:\n"
+                "  j:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                f"        major: {decoy_majors}\n"
+                f"        minor: {nine_minors}\n"
+                "    runs-on: ubuntu-${{ matrix.major }}.${{ matrix.minor }}\n",
+            ),
+            (
+                "decoy_9x9_format_overflow_fails_closed",
+                "jobs:\n"
+                "  j:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                f"        major: {decoy_majors}\n"
+                f"        minor: {nine_minors}\n"
+                "    runs-on: ${{ format('ubuntu-{0}.{1}', matrix.major, matrix.minor) }}\n",
+            ),
+            (
+                "decoy_9x9_fromjson_format_overflow_fails_closed",
+                "jobs:\n"
+                "  j:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                f"        major: {decoy_majors}\n"
+                f"        minor: {nine_minors}\n"
+                "    runs-on: ${{ fromJSON(format('[\"ubuntu-{0}.{1}\"]', matrix.major, matrix.minor)) }}\n",
+            ),
+            (
+                "decoy_minor_9x9_interp_overflow_fails_closed",
+                "jobs:\n"
+                "  j:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                f"        major: {nine_majors}\n"
+                f"        minor: {decoy_minors}\n"
+                "    runs-on: ubuntu-${{ matrix.major }}.${{ matrix.minor }}\n",
+            ),
+            (
+                "mixed_matrix_inputs_minor_fails_closed",
+                "jobs:\n"
+                "  j:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: 22.${{ inputs.minor }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "mixed_matrix_nested_minor_22_04_caught",
+                "jobs:\n"
+                "  j:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        minor: ['04']\n"
+                "        ver: 22.${{ matrix.minor }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "mixed_matrix_format_minor_22_04_caught",
+                "jobs:\n"
+                "  j:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        ver: 22.${{ format('{0}', '04') }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "mixed_matrix_mutual_cycle_fails_closed",
+                "jobs:\n"
+                "  j:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        a: 22.${{ matrix.b }}\n"
+                "        b: ${{ matrix.a }}\n"
+                "    runs-on: ubuntu-${{ matrix.a }}\n",
+            ),
+        )
+        for label, yml in bad_workflows:
+            with self.subTest(bad_matrix_case=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_mat_bad_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(yml, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # Verify nested matrix and format values expand directly to concrete ubuntu-22.04.
+        for label, nested_yml in (
+            (
+                "nested_matrix_minor",
+                "jobs:\n  j:\n    strategy:\n      matrix:\n"
+                "        minor: ['04']\n        ver: 22.${{ matrix.minor }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+            (
+                "nested_format_minor",
+                "jobs:\n  j:\n    strategy:\n      matrix:\n"
+                "        ver: 22.${{ format('{0}', '04') }}\n"
+                "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            ),
+        ):
+            with self.subTest(concrete_nested=label):
+                vals = [s for _ln, s in self._collect_workflow_runs_on_scalars(nested_yml)]
+                self.assertIn("ubuntu-22.04", vals)
+
+        # Split matrix format also surfaces hosted windows runners to Renovate checks.
+        renovate_data = json.loads(
+            TestRenovateRuntimePins._RENOVATE_PATH.read_text(encoding="utf-8")
+        )
+        ren_tester = TestRenovateRuntimePins()
+        wf_win = (
+            "jobs:\n"
+            "  build:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        os: ['windows']\n"
+            "        ver: ['2025']\n"
+            "    runs-on: ${{ format('{0}-{1}', matrix.os, matrix.ver) }}\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd\n"
+            "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n"
+            "        with:\n"
+            "          python-version: '3.13'\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_mat_win_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(wf_win, encoding="utf-8")
+            ren_tester._assert_runtime_pins_disabled(renovate_data, workflows_dir=wf_dir)
+            mutated = copy.deepcopy(renovate_data)
+            mutated["packageRules"].append(
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchPackageNames": ["windows"],
+                    "enabled": False,
+                }
+            )
+            with self.assertRaisesRegex(AssertionError, r"windows"):
+                ren_tester._assert_runtime_pins_disabled(mutated, workflows_dir=wf_dir)
+
+    def test_grouped_fallback_fromjson_indexing_preserves_hosted_runner(self) -> None:
+        """Grouped fallback expressions like (override || fromJSON(...))[1] propagate
+        trailing index/.prop accessors across grouping parens without dropping hosted slots."""
+        renovate_data = json.loads(
+            TestRenovateRuntimePins._RENOVATE_PATH.read_text(encoding="utf-8")
+        )
+        ren_tester = TestRenovateRuntimePins()
+        disable_win_rule = {
+            "matchManagers": ["github-actions"],
+            "matchPackageNames": ["windows"],
+            "enabled": False,
+        }
+        baseline_steps = (
+            "    steps:\n"
+            "      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd\n"
+            "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n"
+            "        with:\n"
+            "          python-version: '3.13'\n"
+        )
+
+        grouped_win_cases = (
+            (
+                "grouped_or_index_1",
+                "(inputs.override || fromJSON('[\"self-hosted\", \"windows-2025\"]'))[1]",
+            ),
+            (
+                "grouped_or_dynamic_index",
+                "(inputs.override || fromJSON('[\"self-hosted\", \"windows-2025\"]'))[inputs.idx]",
+            ),
+            (
+                "double_grouped_or_index_1",
+                "((inputs.override || fromJSON('[\"self-hosted\", \"windows-2025\"]')))[1]",
+            ),
+            (
+                "grouped_fromjson_first_index_1",
+                "(fromJSON('[\"self-hosted\", \"windows-2025\"]') || inputs.fallback)[1]",
+            ),
+            (
+                "grouped_dot_prop_and_index_1",
+                "(inputs.override || fromJSON('{\"r\": [\"self-hosted\", \"windows-2025\"]}')).r[1]",
+            ),
+            (
+                "nested_grouped_dot_prop_then_index_1",
+                "((inputs.override || fromJSON('{\"r\": [\"self-hosted\", \"windows-2025\"]}')).r || inputs.fallback)[1]",
+            ),
+            (
+                "two_grouped_fromjson_calls_index_1",
+                "(fromJSON('[\"self-hosted\", \"windows-2025\"]') || fromJSON('[\"self-hosted\", \"macos-15\"]'))[1]",
+            ),
+        )
+        for label, expr in grouped_win_cases:
+            wf = (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      override:\n"
+                "        default: ''\n"
+                "      fallback:\n"
+                "        default: ''\n"
+                "      idx:\n"
+                "        default: '0'\n"
+                "jobs:\n"
+                "  build:\n"
+                f"    runs-on: ${{{{ {expr} }}}}\n"
+                + baseline_steps
+            )
+            with self.subTest(grouped_case=label):
+                scalars = [
+                    s
+                    for _ln, s in self._collect_workflow_runs_on_scalars(
+                        wf, skip_self_hosted_arrays=True
+                    )
+                ]
+                self.assertIn("windows-2025", scalars)
+                if label == "two_grouped_fromjson_calls_index_1":
+                    self.assertIn("macos-15", scalars)
+                with tempfile.TemporaryDirectory(prefix=f"wf_grp_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf, encoding="utf-8")
+                    ren_tester._assert_runtime_pins_disabled(
+                        renovate_data, workflows_dir=wf_dir
+                    )
+                    mutated = copy.deepcopy(renovate_data)
+                    mutated["packageRules"].append(disable_win_rule)
+                    with self.assertRaisesRegex(AssertionError, r"windows"):
+                        ren_tester._assert_runtime_pins_disabled(
+                            mutated, workflows_dir=wf_dir
+                        )
+
+        # Index [0] resolves strictly to self-hosted (windows-2025 not counted).
+        wf_sh_0 = (
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "    inputs:\n"
+            "      override:\n"
+            "        default: ''\n"
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ${{ (inputs.override || fromJSON('[\"self-hosted\", \"windows-2025\"]'))[0] }}\n"
+            + baseline_steps
+        )
+        scalars_0 = [
+            s
+            for _ln, s in self._collect_workflow_runs_on_scalars(
+                wf_sh_0, skip_self_hosted_arrays=True
+            )
+        ]
+        self.assertNotIn("windows-2025", scalars_0)
+        with tempfile.TemporaryDirectory(prefix="wf_grp_sh0_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(wf_sh_0, encoding="utf-8")
+            mutated = copy.deepcopy(renovate_data)
+            mutated["packageRules"].append(disable_win_rule)
+            ren_tester._assert_runtime_pins_disabled(mutated, workflows_dir=wf_dir)
+
+        # Grouped fallback also catches deprecated ubuntu-22.04 at [1] while [0]
+        # and consumed outer bracket keys do not false-positive.
+        wf_bad_u22 = (
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ${{ (inputs.override || fromJSON('[\"self-hosted\", \"ubuntu-22.04\"]'))[1] }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_grp_u22_bad_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(wf_bad_u22, encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        for label, clean_wf in (
+            (
+                "grouped_u22_slot0_safe",
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ (inputs.override || fromJSON('[\"self-hosted\", \"ubuntu-22.04\"]'))[0] }}\n",
+            ),
+            (
+                "grouped_consumed_u22_key_safe",
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ${{ (fromJSON('{\"ubuntu-22.04\": \"ubuntu-24.04\"}'))['ubuntu-22.04'] }}\n",
+            ),
+        ):
+            with self.subTest(grouped_clean=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(clean_wf, encoding="utf-8")
+                    self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # Enclosing function calls are barriers (outer [1] does not apply to arg).
+        wf_fn_barrier = (
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ${{ join(fromJSON('[\"self-hosted\", \"windows-2025\"]'), ',')[1] }}\n"
+        )
+        scalars_barrier = [
+            s
+            for _ln, s in self._collect_workflow_runs_on_scalars(
+                wf_fn_barrier, skip_self_hosted_arrays=True
+            )
+        ]
+        self.assertNotIn("windows-2025", scalars_barrier)
+
+        # Path-compressed delimiter scan stays strictly O(n) on deeply nested parens.
+        deep_expr = (
+            "(" * 2000
+            + "inputs.override || fromJSON('[\"self-hosted\", \"windows-2025\"]')"
+            + ")" * 2000
+            + "[1]"
+        )
+        wf_deep = f"jobs:\n  build:\n    runs-on: ${{{{ {deep_expr} }}}}\n"
+        t0 = time.monotonic()
+        scalars_deep = [
+            s
+            for _ln, s in self._collect_workflow_runs_on_scalars(
+                wf_deep, skip_self_hosted_arrays=True
+            )
+        ]
+        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertIn("windows-2025", scalars_deep)
 
 
 class TestDirectFunctions(unittest.TestCase):
