@@ -597,12 +597,44 @@ class CliAndE2ETests(unittest.TestCase):
         gcloud_bin = _exe(self.root / "gcloud_bin", "gcloud").parent
         helper_bin = _exe(self.root / "helper_bin", "token-helper").parent
         adc_file = self.root / "adc.json"
-        adc_file.write_text(json.dumps({"type": "authorized_user"}), encoding="utf-8")
+        adc_file.write_text(
+            json.dumps({
+                "type": "authorized_user",
+                "client_id": "test-client-id.apps.googleusercontent.com",
+                "client_secret": "test-client-secret-placeholder",
+                "refresh_token": "test-refresh-token-placeholder",
+            }),
+            encoding="utf-8",
+        )
+        adc_incomplete = self.root / "adc_incomplete.json"
+        adc_incomplete.write_text(
+            json.dumps({"type": "authorized_user"}),
+            encoding="utf-8",
+        )
+        adc_sa = self.root / "adc_service_account.json"
+        adc_sa.write_text(
+            json.dumps({
+                "type": "service_account",
+                "client_email": "bqaa-writer@demo-gcp.iam.gserviceaccount.com",
+            }),
+            encoding="utf-8",
+        )
+        adc_bad = self.root / "adc_bad.json"
+        adc_bad.write_text("{not-valid-json", encoding="utf-8")
 
         cases = [
             ("nothing", None, {}, False),
             ("env_token", None, {"BQAA_ACCESS_TOKEN": "tok"}, True),
             ("adc_file", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_file)}, True),
+            ("adc_missing_fields", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_incomplete)}, False),
+            ("adc_service_account_no_gcloud", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_sa)}, False),
+            (
+                "adc_service_account_with_gcloud",
+                None,
+                {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_sa), "PATH": str(gcloud_bin)},
+                True,
+            ),
+            ("adc_malformed_json", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_bad)}, False),
             ("gcloud_on_path", None, {"PATH": str(gcloud_bin)}, True),
             ("command_absolute_path", [sys.executable, "-c", "print(1)"], {}, True),
             ("command_on_path", ["token-helper"], {"PATH": str(helper_bin)}, True),
@@ -634,6 +666,15 @@ class CliAndE2ETests(unittest.TestCase):
                 cred = checks["credentials_detected"]
                 self.assertIs(cred["ok"], expected, cred)
                 self.assertEqual(proc.returncode, 0 if expected else 1, proc.stdout)
+                if label == "adc_service_account_no_gcloud":
+                    self.assertIn("type=service_account", cred["detail"])
+                    self.assertIn("adc=False", cred["detail"])
+                elif label == "adc_malformed_json":
+                    self.assertIn("invalid JSON", cred["detail"])
+                    self.assertIn("adc=False", cred["detail"])
+                elif label == "adc_missing_fields":
+                    self.assertIn("missing required fields", cred["detail"])
+                    self.assertIn("adc=False", cred["detail"])
                 if cmd:
                     self.assertNotIn(" ".join(cmd), proc.stdout)
 
@@ -666,23 +707,116 @@ class CliAndE2ETests(unittest.TestCase):
             "projects", "--json", "--config", str(self.config_path),
         ]).stdout)
         self.assertEqual(projects["defaults"]["access_token_command"], redacted)
-        status = json.loads(self._run_cli([
-            "status", "--json",
-            "--config", str(self.config_path),
-            "--workspace", str(self.workspace),
-        ]).stdout)
+        # With BQAA_ACCESS_TOKEN unset, status reports access_token_command.
+        status = json.loads(self._run_cli(
+            [
+                "status", "--json",
+                "--config", str(self.config_path),
+                "--workspace", str(self.workspace),
+            ],
+            extra_env={"BQAA_ACCESS_TOKEN": ""},
+        ).stdout)
         self.assertEqual(status["access_token_command"], redacted)
         self.assertEqual(status["access_token_source"], "access_token_command")
 
-        # Without an explicit command, status reports the built-in chain.
+        # When BOTH BQAA_ACCESS_TOKEN and access_token_command are set,
+        # status mirrors TokenProvider precedence and reports BQAA_ACCESS_TOKEN
+        # without ever printing the token value.
+        env_secret = "FAKE_ENV_TOKEN_987654321"
+        for extra_args in (["status", "--json"], ["status"]):
+            with self.subTest(status_env_override=extra_args):
+                proc_env = self._run_cli(
+                    [
+                        *extra_args,
+                        "--config", str(self.config_path),
+                        "--workspace", str(self.workspace),
+                    ],
+                    extra_env={"BQAA_ACCESS_TOKEN": env_secret},
+                )
+                self.assertEqual(proc_env.returncode, 0, proc_env.stderr)
+                self.assertNotIn(env_secret, proc_env.stdout)
+                self.assertNotIn(secret, proc_env.stdout)
+                if "--json" in extra_args:
+                    parsed_env = json.loads(proc_env.stdout)
+                    self.assertEqual(parsed_env["access_token_source"], "BQAA_ACCESS_TOKEN")
+                    self.assertEqual(parsed_env["access_token_command"], redacted)
+                else:
+                    self.assertIn("BQAA_ACCESS_TOKEN", proc_env.stdout)
+
+        # Without BQAA_ACCESS_TOKEN or an explicit command, status reports built-in.
         self._set_global_token_command(None)
-        default_status = json.loads(self._run_cli([
-            "status", "--json",
-            "--config", str(self.config_path),
-            "--workspace", str(self.workspace),
-        ]).stdout)
+        default_status = json.loads(self._run_cli(
+            [
+                "status", "--json",
+                "--config", str(self.config_path),
+                "--workspace", str(self.workspace),
+            ],
+            extra_env={"BQAA_ACCESS_TOKEN": ""},
+        ).stdout)
         self.assertEqual(default_status["access_token_command"], [])
         self.assertEqual(default_status["access_token_source"], "built-in")
+
+    def test_redacted_command_redacts_short_flags_and_bare_positionals(self) -> None:
+        raw_sec = "my-raw-opaque-secret-value"
+        r_en = self._run_cli([
+            "enable",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--gcp-project", "demo-gcp",
+            "--dataset", "agent_analytics",
+        ])
+        self.assertEqual(r_en.returncode, 0, r_en.stderr)
+
+        redaction_cases = [
+            ("short_flag_separate", ["my-helper", "-t", raw_sec], ["my-helper", "-t", "[REDACTED]"]),
+            ("short_flag_equals", ["my-helper", f"-t={raw_sec}"], ["my-helper", "-t=[REDACTED]"]),
+            ("short_flag_attached", ["my-helper", f"-t{raw_sec}"], ["my-helper", "-t[REDACTED]"]),
+            ("bare_positional", ["my-helper", raw_sec], ["my-helper", "[REDACTED]"]),
+            ("after_bool_long_flag", ["my-helper", "--quiet", raw_sec], ["my-helper", "--quiet", "[REDACTED]"]),
+            ("after_double_dash", ["my-helper", "--", "auth"], ["my-helper", "--", "[REDACTED]"]),
+            ("env_style_arbitrary_key", ["my-helper", f"FOO={raw_sec}"], ["my-helper", "FOO=[REDACTED]"]),
+            (
+                "gcloud_default_preserved",
+                ["gcloud", "auth", "application-default", "print-access-token"],
+                ["gcloud", "auth", "application-default", "print-access-token"],
+            ),
+            (
+                "gcloud_impersonation_preserved",
+                [
+                    "gcloud",
+                    "auth",
+                    "print-access-token",
+                    "--impersonate-service-account=bqaa-writer@demo-gcp.iam.gserviceaccount.com",
+                ],
+                [
+                    "gcloud",
+                    "auth",
+                    "print-access-token",
+                    "--impersonate-service-account=bqaa-writer@demo-gcp.iam.gserviceaccount.com",
+                ],
+            ),
+        ]
+        for label, cmd, expected in redaction_cases:
+            with self.subTest(case=label):
+                self._set_global_token_command(cmd)
+                for args in (["status", "--json"], ["projects", "--json"]):
+                    proc = self._run_cli(
+                        [
+                            *args,
+                            "--config", str(self.config_path),
+                            "--workspace", str(self.workspace),
+                        ],
+                        extra_env={"BQAA_ACCESS_TOKEN": ""},
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertNotIn(raw_sec, proc.stdout)
+                    parsed = json.loads(proc.stdout)
+                    actual = (
+                        parsed["access_token_command"]
+                        if args[0] == "status"
+                        else parsed["defaults"]["access_token_command"]
+                    )
+                    self.assertEqual(actual, expected)
 
     def test_redacted_command_handles_special_chars_and_long_commands(self) -> None:
         sec_spaced = "FAKE_" + "SEC; 'quoted' tail"

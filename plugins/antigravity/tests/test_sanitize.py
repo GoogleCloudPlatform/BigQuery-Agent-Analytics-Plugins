@@ -22,6 +22,7 @@ import shlex
 import sys
 import time
 import unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True
 
@@ -2366,6 +2367,135 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 1.0, f"{name} took {elapsed:.3f}s")
         self.assertEqual(sanitize.redact_text(res), res)
+
+  def test_mapping_form_headers_in_free_text_and_linear_scaling(self) -> None:
+    cases = [
+        (
+            "json_cookie_pairs",
+            '{"User-Agent": "curl/8.0", "Cookie": "sid=supersecret123; theme=dark", "Accept": "*/*"}',
+            '{"User-Agent": "curl/8.0", "Cookie": "sid=[REDACTED]; theme=[REDACTED]", "Accept": "*/*"}',
+            ["supersecret123", "theme=dark"],
+        ),
+        (
+            "json_set_cookie_folded",
+            '{"Set-Cookie": "a=secret1; Path=/; HttpOnly, b=secret2; Secure"}',
+            '{"Set-Cookie": "a=[REDACTED]; Path=/; HttpOnly, b=[REDACTED]; Secure"}',
+            ["secret1", "secret2"],
+        ),
+        (
+            "json_set_cookie_array",
+            '{"Set-Cookie": ["a=secret1; Path=/", "b=secret2; HttpOnly"]}',
+            '{"Set-Cookie": ["a=[REDACTED]; Path=/", "b=[REDACTED]; HttpOnly"]}',
+            ["secret1", "secret2"],
+        ),
+        (
+            "json_authorization_bearer",
+            '{"Authorization": "Bearer tok123456"}',
+            '{"Authorization": "Bearer [REDACTED]"}',
+            ["tok123456"],
+        ),
+        (
+            "json_authorization_digest_escaped_quotes",
+            r'{"Authorization": "Digest username=\"alice\", response=\"deadbeef\"", "Host": "example.com"}',
+            '{"Authorization": "[REDACTED]", "Host": "example.com"}',
+            ["deadbeef", "alice"],
+        ),
+        (
+            "json_proxy_auth_basic",
+            '{"Proxy-Authorization": "Basic dXNlcjpwYXNz"}',
+            '{"Proxy-Authorization": "Basic [REDACTED]"}',
+            ["dXNlcjpwYXNz"],
+        ),
+        (
+            "json_x_api_key_escaped_quote",
+            r'{"X-Api-Key": "sec\"ret123", "X-Auth-Token": "tok-xyz", "X-Goog-Api-Key": "gkey-99"}',
+            '{"X-Api-Key": "[REDACTED]", "X-Auth-Token": "[REDACTED]", "X-Goog-Api-Key": "[REDACTED]"}',
+            ["ret123", "tok-xyz", "gkey-99"],
+        ),
+        (
+            "python_dict_single_quotes_and_escaped_apostrophe",
+            r"{'Cookie': 'sid=pysecret1; pref=light', 'X-Api-Key': 'it\'s-secret', 'User-Agent': 'bot/1.0'}",
+            "{'Cookie': 'sid=[REDACTED]; pref=[REDACTED]', 'X-Api-Key': '[REDACTED]', 'User-Agent': 'bot/1.0'}",
+            ["pysecret1", "pref=light", "s-secret"],
+        ),
+        (
+            "python_dict_mixed_quotes",
+            "{'Authorization': \"Custom sig=xyz999\", 'Set-Cookie': \"a=sec'ret; Path=/\"}",
+            "{'Authorization': \"[REDACTED]\", 'Set-Cookie': \"a=[REDACTED]; Path=/\"}",
+            ["xyz999", "sec'ret"],
+        ),
+        (
+            "json_in_json_escaped_quotes",
+            r'{\"Cookie\": \"sid=nestedsec1; theme=dark\", \"X-Api-Key\": \"nestedkey2\"}',
+            r'{\"Cookie\": \"sid=[REDACTED]; theme=[REDACTED]\", \"X-Api-Key\": \"[REDACTED]\"}',
+            ["nestedsec1", "theme=dark", "nestedkey2"],
+        ),
+        (
+            "pretty_printed_multiline_json",
+            '{\n  "X-Api-Key":\n    "multiline-secret-42"\n}',
+            '{\n  "X-Api-Key":\n    "[REDACTED]"\n}',
+            ["multiline-secret-42"],
+        ),
+        (
+            "truncated_unclosed_mapping_value",
+            '{"Cookie": "sid=truncatedsecret99',
+            '{"Cookie": "sid=[REDACTED]',
+            ["truncatedsecret99"],
+        ),
+    ]
+    for label, raw, expected, forbidden in cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        self.assertEqual(out, expected)
+        for sec in forbidden:
+          self.assertNotIn(sec, out)
+        # Idempotency: second pass leaves text unchanged with 0 redactions.
+        again = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=again), out)
+        self.assertEqual(again.redactions, 0)
+        # Dual-view ANSI path parity.
+        colored = f"\x1b[32m{raw}\x1b[0m"
+        self.assertEqual(sanitize.redact_text(colored), f"\x1b[32m{out}\x1b[0m")
+
+    # Negative controls: non-sensitive mapping keys and empty values stay untouched.
+    for clean_label, clean_raw in (
+        ("non_sensitive_headers", '{"User-Agent": "curl/8.0", "Content-Type": "application/json", "X-Request-Id": "req-123"}'),
+        ("empty_sensitive_values", '{"X-Api-Key": "", "Cookie": ""}'),
+    ):
+      with self.subTest(negative=clean_label):
+        st = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(clean_raw, stats=st), clean_raw)
+        self.assertEqual(st.redactions, 0)
+
+    # Linear O(n) scaling & bounded work counter on adversarial unclosed quotes
+    # and repeated mapping entries.
+    orig_scan = sanitize._scan_mapping_quoted_value
+    for adv_label, payload in (
+        ("unclosed_nested_20k", '{"X-Api-Key": \'{"X-Api-Key": \' ' + ("a" * 20000)),
+        ("repeated_unclosed_500", '{"Cookie": "sid=abc' * 500),
+        ("escaped_bs_20k", '{"X-Api-Key": "' + ('\\"' * 5000) + 'secret"}'),
+    ):
+      with self.subTest(scaling=adv_label):
+        scanned_chars = [0]
+        calls = [0]
+
+        def _counting_scan(text, open_pos, stop, quote_char, escaped_bs):
+          calls[0] += 1
+          res = orig_scan(text, open_pos, stop, quote_char, escaped_bs)
+          scanned_chars[0] += max(0, res[2] - open_pos)
+          return res
+
+        t0 = time.monotonic()
+        with unittest.mock.patch.object(sanitize, "_scan_mapping_quoted_value", side_effect=_counting_scan):
+          out = sanitize.redact_text(payload)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.5, f"{adv_label} took {elapsed:.3f}s")
+        self.assertLessEqual(
+            scanned_chars[0],
+            len(payload) + 16,
+            f"{adv_label} scanned {scanned_chars[0]} chars for len {len(payload)}",
+        )
+        self.assertEqual(sanitize.redact_text(out), out)
 
 
 if __name__ == "__main__":

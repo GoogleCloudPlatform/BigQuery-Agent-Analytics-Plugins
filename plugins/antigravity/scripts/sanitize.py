@@ -272,6 +272,20 @@ _SENSITIVE_HEADER_UNBOUNDED_RE = re.compile(
     r"|Set-Cookie|Cookie)"
     r"([ \t]*:[ \t]*)"
 )
+_MAPPING_HEADER_NAMES = (
+    r"Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token"
+    r"|X-Goog-Api-Key|Set-Cookie|Cookie"
+)
+# Quoted-key mapping entries embedded in free text (JSON dumps, Python dict
+# reprs, or JSON-in-JSON escaped dumps such as {"Cookie": "sid=..."}).
+_MAPPING_HEADER_RE = re.compile(
+    r"(?i)(?:"
+    r"(\\\")(" + _MAPPING_HEADER_NAMES + r")\\\""
+    r"|(\\')(" + _MAPPING_HEADER_NAMES + r")\\'"
+    r"|(\")(" + _MAPPING_HEADER_NAMES + r")\""
+    r"|(')(" + _MAPPING_HEADER_NAMES + r")'"
+    r")([ \t]*:[ \t]*)"
+)
 _ESCAPED_HTTP_START_RE = re.compile(
     r"(?:(?<![A-Za-z0-9_-])[A-Z]{3,16} [^\s\\]{1,2048} HTTP/\d(?:\.\d)?"
     r"|(?<![A-Za-z0-9_-])HTTP/\d(?:\.\d)? [1-5]\d\d(?: [^\r\n\\]{0,64})?)"
@@ -1578,6 +1592,209 @@ def _collect_sensitive_header_spans(
   return spans
 
 
+def _leading_backslashes(text: str, pos: int) -> int:
+  k = pos
+  while k > 0 and text[k - 1] == "\\":
+    k -= 1
+  return pos - k
+
+
+def _scan_mapping_quoted_value(
+    text: str,
+    open_pos: int,
+    stop: int,
+    quote_char: str,
+    escaped_bs: int,
+) -> tuple[int, int, int, bool]:
+  """Scans a quoted mapping value monotonically to its matching close quote.
+
+  Returns ``(val_start, val_end, next_pos, closed)``. Never backtracks and
+  respects backslash parity via ``_matches_bs_quote_count`` so escaped inner
+  quotes (``\\"`` / ``\\'``) stay inside the value and unclosed values terminate
+  at ``stop`` in strictly O(value_len) time.
+  """
+  val_start = open_pos + escaped_bs + 1
+  i = val_start
+  while i < stop:
+    q = text.find(quote_char, i, stop)
+    if q == -1:
+      return val_start, stop, stop, False
+    bs_start = q
+    while bs_start > val_start and text[bs_start - 1] == "\\":
+      bs_start -= 1
+    bs_cnt = q - bs_start
+    if _matches_bs_quote_count(bs_cnt, escaped_bs):
+      return val_start, q - escaped_bs, q + 1, True
+    i = q + 1
+  return val_start, stop, stop, False
+
+
+def _emit_mapping_header_value_spans(
+    text: str,
+    header: str,
+    val_start: int,
+    val_end: int,
+    intervals: list[tuple[int, int]],
+    earlier_cursor: list[int],
+    out_spans: list[tuple[int, int, str, int, int]],
+) -> None:
+  """Emits cookie-pair or whole-value redaction spans for one mapping value."""
+  if val_start >= val_end:
+    return
+  if header in ("cookie", "set-cookie"):
+    _collect_cookie_list_spans(
+        text,
+        val_start,
+        val_end,
+        header == "set-cookie",
+        intervals,
+        earlier_cursor,
+        out_spans,
+    )
+    return
+  val_stripped = text[val_start:val_end].strip(" \t")
+  if not val_stripped or _REDACTED_VALUE_RE.fullmatch(val_stripped):
+    return
+  if header in ("authorization", "proxy-authorization") and (
+      _BEARER_BASIC_RE.fullmatch(val_stripped)
+      or _BEARER_BASIC_SCHEME_RE.fullmatch(val_stripped)
+  ):
+    return
+  out_spans.append((val_start, val_end, REDACTED, 1, 2))
+
+
+def _match_mapping_val_opener(
+    text: str, pos: int, stop: int, escaped_bs: int
+) -> tuple[str, int] | None:
+  """Returns ``(quote_char, escaped_bs)`` if a matching quote opens at ``pos``."""
+  if pos >= stop:
+    return None
+  if escaped_bs == 0:
+    ch = text[pos]
+    if ch in ('"', "'"):
+      return ch, 0
+    return None
+  if pos + 1 < stop and text[pos] == "\\" and text[pos + 1] in ('"', "'"):
+    return text[pos + 1], 1
+  return None
+
+
+def _collect_mapping_header_spans(
+    text: str,
+    earlier_intervals: list[tuple[int, int]] | None = None,
+    nul_bounds: tuple[int, ...] = (),
+) -> list[tuple[int, int, str, int, int]]:
+  """Collects O(n) redaction spans for quoted-key header mapping entries."""
+  if ":" not in text or ('"' not in text and "'" not in text):
+    return []
+  spans: list[tuple[int, int, str, int, int]] = []
+  intervals = earlier_intervals or []
+  earlier_cursor = [0]
+  n = len(text)
+  pos = 0
+  while pos < n:
+    m = _MAPPING_HEADER_RE.search(text, pos)
+    if m is None:
+      break
+    if m.group(1) is not None:
+      escaped_bs = 1
+      header = m.group(2).lower()
+      q_pos = m.start() + 1
+    elif m.group(3) is not None:
+      escaped_bs = 1
+      header = m.group(4).lower()
+      q_pos = m.start() + 1
+    elif m.group(5) is not None:
+      escaped_bs = 0
+      header = m.group(6).lower()
+      q_pos = m.start()
+    else:
+      escaped_bs = 0
+      header = m.group(8).lower()
+      q_pos = m.start()
+    bs_before = _leading_backslashes(text, q_pos)
+    if (bs_before & 1) != escaped_bs:
+      pos = q_pos + 1
+      continue
+
+    val_open = m.end()
+    # Allow a single newline + indentation between ':' and value in pretty JSON.
+    if val_open < n and text[val_open] in "\r\n":
+      if text[val_open] == "\r" and val_open + 1 < n and text[val_open + 1] == "\n":
+        val_open += 2
+      else:
+        val_open += 1
+      while val_open < n and text[val_open] in " \t":
+        val_open += 1
+    if val_open >= n:
+      break
+
+    hdr_stop = _line_stop(text, val_open)
+    if nul_bounds:
+      nb_idx = bisect_left(nul_bounds, m.end())
+      if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < hdr_stop:
+        hdr_stop = nul_bounds[nb_idx]
+    if val_open >= hdr_stop:
+      pos = max(m.end(), val_open)
+      continue
+
+    opener = _match_mapping_val_opener(text, val_open, hdr_stop, escaped_bs)
+    if opener is not None:
+      quote_char, val_bs = opener
+      val_start, val_end, next_pos, _ = _scan_mapping_quoted_value(
+          text, val_open, hdr_stop, quote_char, val_bs
+      )
+      _emit_mapping_header_value_spans(
+          text, header, val_start, val_end, intervals, earlier_cursor, spans
+      )
+      pos = max(next_pos, m.end())
+      continue
+
+    # Support JSON / Python list-valued headers, e.g. {"Set-Cookie": ["a=1", "b=2"]}.
+    if text[val_open] == "[":
+      cur = val_open + 1
+      list_limit = n
+      if nul_bounds:
+        nb_idx = bisect_left(nul_bounds, val_open)
+        if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < list_limit:
+          list_limit = nul_bounds[nb_idx]
+      while cur < list_limit:
+        while cur < list_limit and text[cur] in " \t\r\n":
+          cur += 1
+        if cur >= list_limit:
+          break
+        if text[cur] == "]":
+          cur += 1
+          break
+        elem_stop = min(_line_stop(text, cur), list_limit)
+        elem_opener = _match_mapping_val_opener(text, cur, elem_stop, escaped_bs)
+        if elem_opener is None:
+          break
+        quote_char, val_bs = elem_opener
+        val_start, val_end, next_pos, closed = _scan_mapping_quoted_value(
+            text, cur, elem_stop, quote_char, val_bs
+        )
+        _emit_mapping_header_value_spans(
+            text, header, val_start, val_end, intervals, earlier_cursor, spans
+        )
+        cur = next_pos
+        if not closed:
+          break
+        while cur < list_limit and text[cur] in " \t\r\n":
+          cur += 1
+        if cur < list_limit and text[cur] == ",":
+          cur += 1
+          continue
+        if cur < list_limit and text[cur] == "]":
+          cur += 1
+        break
+      pos = max(cur, m.end())
+      continue
+
+    pos = m.end()
+  return spans
+
+
 def _collect_boundary_token_spans(
     text: str,
     pat_no_b: re.Pattern[str],
@@ -2371,6 +2588,9 @@ def _collect_redaction_spans(
       _collect_sensitive_header_spans(
           text, earlier_intervals, all_bounds, nul_bounds
       )
+  )
+  spans.extend(
+      _collect_mapping_header_spans(text, earlier_intervals, nul_bounds)
   )
 
   if "=" in text:
