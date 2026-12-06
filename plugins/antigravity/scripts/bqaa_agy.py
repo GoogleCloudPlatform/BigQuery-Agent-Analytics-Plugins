@@ -877,7 +877,7 @@ def _command_parts(cmd: Any) -> list[str]:
         try:
             return shlex.split(cmd)
         except ValueError:
-            return [cmd] if cmd.strip() else []
+            return cmd.split() if cmd.strip() else []
     if isinstance(cmd, (list, tuple)):
         return [str(part) for part in cmd if str(part)]
     return []
@@ -954,16 +954,27 @@ def _redact_diag(text: str, *, max_chars: int = 1024) -> str:
     return _bq_rest.redact_diagnostic(text, max_chars=max_chars)
 
 
+_MAX_ADC_FILE_BYTES = 65_536
+
+
 def _redacted_command(cmd: Any) -> list[str]:
     parts = _command_parts(cmd)
     if not parts:
         return []
     out: list[str] = []
+    seen_executable = False
     redact_next = False
     allow_next_value = False
     after_double_dash = False
-    for idx, part in enumerate(parts):
-        if idx == 0:
+    for part in parts:
+        if not seen_executable:
+            if "=" in part and not part.startswith("-"):
+                key, _, val = part.partition("=")
+                clean_key = _sanitize_terminal_text(key)
+                if _ENV_KEY_RE.match(clean_key):
+                    out.append(f"{clean_key}=[REDACTED]" if val else f"{clean_key}=")
+                    continue
+            seen_executable = True
             cleaned = _sanitize_terminal_text(_redact_diag(part, max_chars=1024))
             out.append(cleaned or "[REDACTED]")
             continue
@@ -1005,17 +1016,17 @@ def _redacted_command(cmd: Any) -> list[str]:
                 redact_next = True
             continue
         if part.startswith("-") and len(part) >= 2:
-            flag_name, eq, val = part.partition("=")
-            clean_flag = _sanitize_terminal_text(flag_name)
-            if eq:
-                out.append(f"{clean_flag}=[REDACTED]" if val else f"{clean_flag}=")
+            if len(part) >= 3 and part[2] == "=":
+                clean_flag = _sanitize_terminal_text(part[:2])
+                out.append(f"{clean_flag}=[REDACTED]" if part[3:] else f"{clean_flag}=")
                 continue
             if len(part) == 2:
-                out.append(clean_flag)
+                out.append(_sanitize_terminal_text(part))
                 redact_next = True
                 continue
-            # Attached short-flag value (e.g. -HAuthorization:... or -tsecret)
-            # or single-dash long flag (e.g. -token secret): redact tail and
+            # Attached short-flag value (e.g. -HAuthorization: Basic dXNlcj==,
+            # -tZGVhZGJlZWY=, -HCookie: sid=secret) or single-dash long flag:
+            # redact the tail without splitting on '=' inside the value, and
             # also redact a following non-long-flag value.
             out.append(f"{_sanitize_terminal_text(part[:2])}[REDACTED]")
             redact_next = True
@@ -1040,18 +1051,31 @@ def _inspect_adc_file(adc_path: Path | None) -> tuple[bool, str | None]:
     Mirrors ``bigquery_rest.TokenProvider._refresh_authorized_user_adc``:
     only an ``authorized_user`` JSON object with non-empty ``client_id``,
     ``client_secret``, and ``refresh_token`` can be refreshed without ``gcloud``.
+    Reads at most ``_MAX_ADC_FILE_BYTES`` bytes so oversized files cannot OOM
+    offline ``doctor``.
     """
     if adc_path is None:
         return False, None
     try:
-        raw = json.loads(adc_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        with adc_path.open("rb") as fh:
+            raw_bytes = fh.read(_MAX_ADC_FILE_BYTES + 1)
+    except OSError:
+        return False, "ADC file is unreadable or invalid JSON"
+    if len(raw_bytes) > _MAX_ADC_FILE_BYTES:
+        return (
+            False,
+            f"ADC file exceeds {_MAX_ADC_FILE_BYTES} bytes; cannot inspect safely",
+        )
+    try:
+        raw = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return False, "ADC file is unreadable or invalid JSON"
     if not isinstance(raw, dict):
         return False, "ADC file is not a JSON object"
-    adc_type = str(raw.get("type") or "").strip()
-    if adc_type != "authorized_user":
-        label = adc_type or "unknown"
+    raw_type = raw.get("type")
+    if raw_type != "authorized_user":
+        raw_label = str(raw_type) if raw_type is not None else ""
+        label = _sanitize_terminal_text(raw_label[:64]) or "unknown"
         return (
             False,
             f"ADC file type={label} cannot be refreshed in-process; "

@@ -621,6 +621,32 @@ class CliAndE2ETests(unittest.TestCase):
         )
         adc_bad = self.root / "adc_bad.json"
         adc_bad.write_text("{not-valid-json", encoding="utf-8")
+        adc_oversized = self.root / "adc_oversized.json"
+        adc_oversized.write_text(
+            json.dumps({
+                "type": "authorized_user",
+                "client_id": "test-client-id",
+                "client_secret": "test-client-secret",
+                "refresh_token": "test-refresh-token",
+                "padding": "x" * 70_000,
+            }),
+            encoding="utf-8",
+        )
+        adc_crafted_type = self.root / "adc_crafted_type.json"
+        adc_crafted_type.write_text(
+            json.dumps({"type": "evil\x1b[31m\n" + ("Z" * 200)}),
+            encoding="utf-8",
+        )
+        adc_padded_type = self.root / "adc_padded_type.json"
+        adc_padded_type.write_text(
+            json.dumps({
+                "type": " authorized_user ",
+                "client_id": "test-client-id",
+                "client_secret": "test-client-secret",
+                "refresh_token": "test-refresh-token",
+            }),
+            encoding="utf-8",
+        )
 
         cases = [
             ("nothing", None, {}, False),
@@ -635,6 +661,9 @@ class CliAndE2ETests(unittest.TestCase):
                 True,
             ),
             ("adc_malformed_json", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_bad)}, False),
+            ("adc_oversized", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_oversized)}, False),
+            ("adc_crafted_type", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_crafted_type)}, False),
+            ("adc_padded_type", None, {"GOOGLE_APPLICATION_CREDENTIALS": str(adc_padded_type)}, False),
             ("gcloud_on_path", None, {"PATH": str(gcloud_bin)}, True),
             ("command_absolute_path", [sys.executable, "-c", "print(1)"], {}, True),
             ("command_on_path", ["token-helper"], {"PATH": str(helper_bin)}, True),
@@ -675,6 +704,17 @@ class CliAndE2ETests(unittest.TestCase):
                 elif label == "adc_missing_fields":
                     self.assertIn("missing required fields", cred["detail"])
                     self.assertIn("adc=False", cred["detail"])
+                elif label == "adc_oversized":
+                    self.assertIn("exceeds 65536 bytes", cred["detail"])
+                    self.assertIn("adc=False", cred["detail"])
+                elif label == "adc_crafted_type":
+                    self.assertNotIn("\x1b", cred["detail"])
+                    self.assertNotIn("\n", cred["detail"])
+                    self.assertLess(len(cred["detail"]), 200)
+                    self.assertIn("adc=False", cred["detail"])
+                elif label == "adc_padded_type":
+                    self.assertIn("adc=False", cred["detail"])
+                    self.assertIn("cannot be refreshed in-process", cred["detail"])
                 if cmd:
                     self.assertNotIn(" ".join(cmd), proc.stdout)
 
@@ -771,6 +811,21 @@ class CliAndE2ETests(unittest.TestCase):
             ("short_flag_separate", ["my-helper", "-t", raw_sec], ["my-helper", "-t", "[REDACTED]"]),
             ("short_flag_equals", ["my-helper", f"-t={raw_sec}"], ["my-helper", "-t=[REDACTED]"]),
             ("short_flag_attached", ["my-helper", f"-t{raw_sec}"], ["my-helper", "-t[REDACTED]"]),
+            (
+                "short_flag_attached_basic_base64_padding",
+                ["curl", "-HAuthorization: Basic dXNlcjpwYXNz=="],
+                ["curl", "-H[REDACTED]"],
+            ),
+            (
+                "short_flag_attached_base64_eq",
+                ["helper", "-tZGVhZGJlZWY="],
+                ["helper", "-t[REDACTED]"],
+            ),
+            (
+                "short_flag_attached_cookie_eq",
+                ["curl", "-HCookie: sid=supersecret"],
+                ["curl", "-H[REDACTED]"],
+            ),
             ("bare_positional", ["my-helper", raw_sec], ["my-helper", "[REDACTED]"]),
             ("after_bool_long_flag", ["my-helper", "--quiet", raw_sec], ["my-helper", "--quiet", "[REDACTED]"]),
             ("after_double_dash", ["my-helper", "--", "auth"], ["my-helper", "--", "[REDACTED]"]),
@@ -809,7 +864,8 @@ class CliAndE2ETests(unittest.TestCase):
                         extra_env={"BQAA_ACCESS_TOKEN": ""},
                     )
                     self.assertEqual(proc.returncode, 0, proc.stderr)
-                    self.assertNotIn(raw_sec, proc.stdout)
+                    for leaked in (raw_sec, "dXNlcjpwYXNz", "ZGVhZGJlZWY", "supersecret"):
+                        self.assertNotIn(leaked, proc.stdout)
                     parsed = json.loads(proc.stdout)
                     actual = (
                         parsed["access_token_command"]
@@ -817,6 +873,19 @@ class CliAndE2ETests(unittest.TestCase):
                         else parsed["defaults"]["access_token_command"]
                     )
                     self.assertEqual(actual, expected)
+
+        # String-form leading env assignment and malformed unclosed quotes must
+        # never leak raw secrets through idx == 0 fallback.
+        import bqaa_agy  # noqa: PLC0415
+
+        env_red = bqaa_agy._redacted_command("FOO=raw_secret my-helper -t extra_secret")
+        self.assertEqual(env_red, ["FOO=[REDACTED]", "my-helper", "-t", "[REDACTED]"])
+        self.assertNotIn("raw_secret", " ".join(env_red))
+        self.assertNotIn("extra_secret", " ".join(env_red))
+
+        unclosed_red = bqaa_agy._redacted_command("my-helper -t 'raw_unclosed_secret")
+        self.assertEqual(unclosed_red, ["my-helper", "-t", "[REDACTED]"])
+        self.assertNotIn("raw_unclosed_secret", " ".join(unclosed_red))
 
     def test_redacted_command_handles_special_chars_and_long_commands(self) -> None:
         sec_spaced = "FAKE_" + "SEC; 'quoted' tail"

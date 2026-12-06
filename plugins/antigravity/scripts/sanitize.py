@@ -1664,18 +1664,26 @@ def _emit_mapping_header_value_spans(
 
 
 def _match_mapping_val_opener(
-    text: str, pos: int, stop: int, escaped_bs: int
+    text: str, pos: int, stop: int, escaped_bs: int, key_quote: str = ""
 ) -> tuple[str, int] | None:
-  """Returns ``(quote_char, escaped_bs)`` if a matching quote opens at ``pos``."""
+  """Returns ``(quote_char, val_bs)`` if a matching quote opens at ``pos``.
+
+  Supports matching quote depths (JSON ``"k": "v"``, Python ``'k': 'v'``,
+  escaped ``\\"k\\": \\"v\\"``) as well as mixed-escape ``repr()`` strings where
+  key and value use different quote characters (e.g. ``repr('{"X-Api-Key": \\'s\\'}')``
+  or ``repr("{'X-Api-Key': \\"s\\"}")``).
+  """
   if pos >= stop:
     return None
-  if escaped_bs == 0:
-    ch = text[pos]
-    if ch in ('"', "'"):
+  ch = text[pos]
+  if ch in ('"', "'"):
+    if escaped_bs == 0 or (key_quote and ch != key_quote):
       return ch, 0
     return None
-  if pos + 1 < stop and text[pos] == "\\" and text[pos + 1] in ('"', "'"):
-    return text[pos + 1], 1
+  if ch == "\\" and pos + 1 < stop and text[pos + 1] in ('"', "'"):
+    q = text[pos + 1]
+    if escaped_bs == 1 or (key_quote and q != key_quote):
+      return q, 1
   return None
 
 
@@ -1692,24 +1700,29 @@ def _collect_mapping_header_spans(
   earlier_cursor = [0]
   n = len(text)
   pos = 0
+  cached_line_stop = -1
   while pos < n:
     m = _MAPPING_HEADER_RE.search(text, pos)
     if m is None:
       break
     if m.group(1) is not None:
       escaped_bs = 1
+      key_quote = '"'
       header = m.group(2).lower()
       q_pos = m.start() + 1
     elif m.group(3) is not None:
       escaped_bs = 1
+      key_quote = "'"
       header = m.group(4).lower()
       q_pos = m.start() + 1
     elif m.group(5) is not None:
       escaped_bs = 0
+      key_quote = '"'
       header = m.group(6).lower()
       q_pos = m.start()
     else:
       escaped_bs = 0
+      key_quote = "'"
       header = m.group(8).lower()
       q_pos = m.start()
     bs_before = _leading_backslashes(text, q_pos)
@@ -1729,7 +1742,9 @@ def _collect_mapping_header_spans(
     if val_open >= n:
       break
 
-    hdr_stop = _line_stop(text, val_open)
+    if val_open >= cached_line_stop:
+      cached_line_stop = _line_stop(text, val_open)
+    hdr_stop = cached_line_stop
     if nul_bounds:
       nb_idx = bisect_left(nul_bounds, m.end())
       if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < hdr_stop:
@@ -1738,7 +1753,9 @@ def _collect_mapping_header_spans(
       pos = max(m.end(), val_open)
       continue
 
-    opener = _match_mapping_val_opener(text, val_open, hdr_stop, escaped_bs)
+    opener = _match_mapping_val_opener(
+        text, val_open, hdr_stop, escaped_bs, key_quote
+    )
     if opener is not None:
       quote_char, val_bs = opener
       val_start, val_end, next_pos, _ = _scan_mapping_quoted_value(
@@ -1766,8 +1783,12 @@ def _collect_mapping_header_spans(
         if text[cur] == "]":
           cur += 1
           break
-        elem_stop = min(_line_stop(text, cur), list_limit)
-        elem_opener = _match_mapping_val_opener(text, cur, elem_stop, escaped_bs)
+        if cur >= cached_line_stop:
+          cached_line_stop = _line_stop(text, cur)
+        elem_stop = min(cached_line_stop, list_limit)
+        elem_opener = _match_mapping_val_opener(
+            text, cur, elem_stop, escaped_bs, key_quote
+        )
         if elem_opener is None:
           break
         quote_char, val_bs = elem_opener

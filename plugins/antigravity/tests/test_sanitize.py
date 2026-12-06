@@ -2431,6 +2431,30 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             ["nestedsec1", "theme=dark", "nestedkey2"],
         ),
         (
+            "repr_double_key_escaped_single_val",
+            repr('{"X-Api-Key": \'sec123\'}'),
+            repr('{"X-Api-Key": \'[REDACTED]\'}'),
+            ["sec123"],
+        ),
+        (
+            "repr_single_key_escaped_double_val",
+            repr("{'X-Api-Key': \"sec123\"}"),
+            repr("{'X-Api-Key': \"[REDACTED]\"}"),
+            ["sec123"],
+        ),
+        (
+            "repr_escaped_single_key_double_val",
+            repr('{\'X-Api-Key\': "sec123"}'),
+            repr('{\'X-Api-Key\': "[REDACTED]"}'),
+            ["sec123"],
+        ),
+        (
+            "repr_escaped_double_key_single_val",
+            repr("{\"X-Api-Key\": 'sec123'}"),
+            repr("{\"X-Api-Key\": '[REDACTED]'}"),
+            ["sec123"],
+        ),
+        (
             "pretty_printed_multiline_json",
             '{\n  "X-Api-Key":\n    "multiline-secret-42"\n}',
             '{\n  "X-Api-Key":\n    "[REDACTED]"\n}',
@@ -2496,6 +2520,49 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"{adv_label} scanned {scanned_chars[0]} chars for len {len(payload)}",
         )
         self.assertEqual(sanitize.redact_text(out), out)
+
+    # Single-line _line_stop caching: repeated non-quoted and quoted mapping
+    # entries on one line must call _line_stop O(1) times (not O(K)) and scale
+    # linearly (4x input <= 5.5x work/time).
+    orig_line_stop = sanitize._line_stop
+    for kind, unit in (
+        ("numeric_values", '"X-Api-Key": 123, '),
+        ("cookie_entries", '{"Cookie": "sid=abc"}, '),
+    ):
+      with self.subTest(line_stop_scaling=kind):
+        counts = {}
+        scanned = {}
+        for mult in (250, 1000):
+          payload = unit * mult
+          ls_calls = [0]
+          ls_chars = [0]
+
+          def _counting_line_stop(text, pos):
+            ls_calls[0] += 1
+            res = orig_line_stop(text, pos)
+            ls_chars[0] += max(0, res - pos)
+            return res
+
+          with unittest.mock.patch.object(sanitize, "_line_stop", side_effect=_counting_line_stop):
+            t0 = time.monotonic()
+            out = sanitize.redact_text(payload)
+            elapsed = time.monotonic() - t0
+          self.assertLess(elapsed, 0.5, f"{kind}*{mult} took {elapsed:.3f}s")
+          counts[mult] = ls_calls[0]
+          scanned[mult] = ls_chars[0]
+          if kind == "cookie_entries":
+            self.assertNotIn("sid=abc", out)
+            self.assertIn("sid=[REDACTED]", out)
+        self.assertLessEqual(
+            counts[1000],
+            2,
+            f"{kind}: expected O(1) _line_stop calls on single line, got {counts[1000]}",
+        )
+        self.assertLessEqual(
+            scanned[1000],
+            max(1, scanned[250]) * 5.5,
+            f"{kind}: _line_stop work scaled super-linearly: {scanned}",
+        )
 
 
 if __name__ == "__main__":
