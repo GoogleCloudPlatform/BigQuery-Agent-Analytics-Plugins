@@ -13954,7 +13954,6 @@ test('interop: rolling-restart all-landed shortcut inspects all v2 store and bot
     }
     const exact = { ...legacy, sourceFnv1a: fnv1a(parent) }
     h.files.set(parentPath, parent)
-    h.files.set(childPath, newChild)
     h.store.set(v1Key, legacy)
     const put = (name: string, value: unknown) =>
       h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
@@ -14046,6 +14045,11 @@ test('interop: rolling-restart all-landed shortcut inspects all v2 store and bot
       })
     }
 
+    const rAlone = await h.newCurrent(`cur-${tag}-alone`).backfill(['spill'], 'auto')
+    expect(rAlone.skippedFiles).toBe(1)
+    expect(h.files.get(parentPath)).toBe(parent)
+
+    h.files.set(childPath, newChild)
     const r1 = await h.newCurrent(`cur-${tag}-restart`).backfill(['spill'], 'auto')
     const r2 = await h.newCurrent(`cur-${tag}-next`).backfill(['spill', 'retry'], 'auto')
     expect(r1.skippedFiles).toBe(1)
@@ -14140,7 +14144,13 @@ test('interop: rolling-restart shortcut holds when an earlier parent generation 
       put(`outcome2-${p}`, { ...exact2, seq: 1 })
     }
 
-    // Subsequent `0.1.4` `auto` scans MUST keep `'conflict'` on `p` and NEVER emit duplicate `LANDED` or `EXTRA`.
+    // Subsequent `0.1.4` `auto` scans MUST keep `'conflict'` on `p` (both alone and with `c` on disk)
+    // and NEVER emit duplicate `LANDED` or `EXTRA`.
+    h.files.delete(childPath)
+    const rAlone = await h.newCurrent(`cur-${tag}-alone`).backfill(['spill'], 'auto')
+    expect(rAlone.skippedFiles).toBe(1)
+    expect(h.files.get(parentPath)).toBe(gen2P)
+    h.files.set(childPath, cT)
     const r1 = await h.newCurrent(`cur-${tag}-auto1`).backfill(['spill'], 'auto')
     const r2 = await h.newCurrent(`cur-${tag}-auto2`).backfill(['spill', 'retry'], 'auto')
     expect(r1.skippedFiles).toBe(1)
@@ -14163,7 +14173,6 @@ test('interop: rolling-restart shortcut holds when a corroborating v1 record coe
     const pT = packFiles([dlLine('spill', null, `V1C_P_${tag}`, `${p}#0`)])[0]!
     const cT = packFiles([dlLine('retry', null, 'LANDED_ONCE', `${p}#1`)], p)[0]!
     h.files.set(parentPath, pT)
-    h.files.set(childPath, cT)
     const put = (name: string, value: unknown) =>
       h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
     const legL = {
@@ -14192,6 +14201,11 @@ test('interop: rolling-restart shortcut holds when a corroborating v1 record coe
     put(`outcome-done-013-${p}`, { ...legL, seq: 2, retired: true, retiredAt: h.io.now() })
     h.store.set(`replayed:v2:${TABLE}/${p}`, { ...legL, sourceFnv1a: fnv1a(pT), seq: 1 })
 
+    const rAlone = await h.newCurrent(`cur-${tag}-alone`).backfill(['spill'], 'auto')
+    expect(rAlone.skippedFiles).toBe(1)
+    expect(h.files.get(parentPath)).toBe(pT)
+
+    h.files.set(childPath, cT)
     const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['spill', 'retry'], 'auto')
     expect(rAuto.skippedFiles).toBe(2)
     expect(h.files.get(parentPath)).toBe(pT)
@@ -14211,7 +14225,6 @@ test('interop: rolling-restart shortcut fails closed on 0-byte torn v1 and v2 co
     const pT = packFiles([dlLine('spill', null, `ZT_P_${tag}`, `${p}#0`)])[0]!
     const cT = packFiles([dlLine('retry', null, `ZT_UNSENT_${tag}`, `${p}#1`)], p)[0]!
     h.files.set(parentPath, pT)
-    h.files.set(childPath, cT)
     const put = (name: string, value: unknown) =>
       h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
     const leg = {
@@ -14235,6 +14248,11 @@ test('interop: rolling-restart shortcut fails closed on 0-byte torn v1 and v2 co
       h.files.set(`${PART_DIR}/${companionPrefix}-${p}`, '')
     }
 
+    const rAlone = await h.newCurrent(`cur-${tag}-alone`).backfill(['spill'], 'auto')
+    expect(rAlone.skippedFiles).toBe(1)
+    expect(h.files.get(parentPath)).toBe(pT)
+
+    h.files.set(childPath, cT)
     const r1 = await h.newCurrent(`cur-${tag}-auto1`).backfill(['spill'], 'auto')
     const r2 = await h.newCurrent(`cur-${tag}-auto2`).backfill(['spill', 'retry'], 'auto')
     expect(r1.skippedFiles).toBe(1)
@@ -14254,7 +14272,6 @@ test('interop: rolling-restart shortcut returns single-snapshot verified v2 reco
   const pT = packFiles([dlLine('spill', null, `TCT_P_${tag}`, `${p}#0`)])[0]!
   const cT = packFiles([dlLine('retry', null, `TCT_C_${tag}`, `${p}#1`)], p)[0]!
   h.files.set(parentPath, pT)
-  h.files.set(`${PART_DIR}/${c}`, cT)
   const leg = {
     size: utf8Length(pT),
     fates: 'L',
@@ -14463,5 +14480,216 @@ test('interop: rolling-restart shortcut fails closed when ignoreSuperseded suppr
       expect(res.supersededConflictV2?.retired).toBe(true)
       expect(res.supersededConflictV2?.legacyResumed).toBe(true)
     }
+  }
+})
+
+test('interop: rolling-restart shortcut blocks retirement and parentFate go when a live sealed child references the parent, and fails closed on torn child or listDir error', async () => {
+  // 1. Parent processed first with an unlisted live sealed child: must hold in conflict
+  // (never truncate unsent child), then force delivers the unsent row once.
+  {
+    const h = makeInteropHarness()
+    const tag = 'rr-livechild-fm1'
+    const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+    const c = `retry-20200101T000000002Z-${tag}-child.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const childPath = `${PART_DIR}/${c}`
+    const pT = packFiles([dlLine('spill', null, `LC1_LANDED_${tag}`, `${p}#0`)])[0]!
+    const cT = packFiles([dlLine('retry', null, `LC1_UNSENT_${tag}`, `${p}#1`)], p)[0]!
+    h.files.set(parentPath, pT)
+    h.files.set(childPath, cT)
+    const leg = {
+      size: utf8Length(pT),
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 1,
+      files: [],
+      written: [],
+    }
+    h.store.set(`replayed:${TABLE}/${p}`, leg)
+    h.files.set(`${PART_DIR}/outcome-done-013-${p}`, sealFile(`${JSON.stringify({ ...leg, seq: 2, retired: true, retiredAt: h.io.now() })}\n`))
+    h.store.set(`replayed:v2:${TABLE}/${p}`, { ...leg, sourceFnv1a: fnv1a(pT), seq: 1 })
+
+    const r1 = await h.newCurrent(`cur-${tag}-auto1`).backfill(['spill'], 'auto')
+    const r2 = await h.newCurrent(`cur-${tag}-auto2`).backfill(['spill', 'retry'], 'auto')
+    expect(r1.skippedFiles).toBe(1)
+    expect(r2.skippedFiles).toBe(2)
+    expect(h.files.get(parentPath)).toBe(pT)
+    expect(h.files.get(childPath)).toBe(cT)
+    expect(h.count(`LC1_UNSENT_${tag}`)).toBe(0)
+
+    await h.newCurrent(`cur-${tag}-force`).backfill(['spill', 'retry'], 'force')
+    expect(h.count(`LC1_UNSENT_${tag}`)).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+
+  // 2. Peer holds parent lease with an unlisted leftover child: parentFate must wait
+  // rather than returning 'go' and re-delivering an already-landed row.
+  {
+    const h = makeInteropHarness()
+    const tag = 'rr-livechild-fm2'
+    const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+    const c = `retry-20200101T000000002Z-${tag}-child.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const childPath = `${PART_DIR}/${c}`
+    const pT = packFiles([dlLine('spill', null, `LC2_ALREADY_${tag}`, `${p}#0`)])[0]!
+    const cT = packFiles([dlLine('retry', null, `LC2_ALREADY_${tag}`, `${p}#0`)], p)[0]!
+    h.files.set(parentPath, pT)
+    h.files.set(childPath, cT)
+    const leg = {
+      size: utf8Length(pT),
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 1,
+      files: [],
+      written: [],
+    }
+    h.store.set(`replayed:${TABLE}/${p}`, leg)
+    h.files.set(`${PART_DIR}/outcome-done-013-${p}`, sealFile(`${JSON.stringify({ ...leg, seq: 2, retired: true, retiredAt: h.io.now() })}\n`))
+    h.store.set(`replayed:v2:${TABLE}/${p}`, { ...leg, sourceFnv1a: fnv1a(pT), seq: 1 })
+    h.store.set(`lease:${TABLE}/${p}`, { by: 'peer', holder: 'peerMark', until: h.io.now() + 60_000 })
+
+    await h.newCurrent(`cur-${tag}-auto`).backfill(['spill', 'retry'], 'auto')
+    expect(h.files.get(parentPath)).toBe(pT)
+    expect(h.files.get(childPath)).toBe(cT)
+    expect(h.count(`LC2_ALREADY_${tag}`)).toBe(0)
+  }
+
+  // 3. Torn/unreadable candidate sibling or listDir failure fails closed; unrelated live siblings still allow clean retirement.
+  for (const variant of ['torn-sibling', 'read-error', 'listdir-error', 'unrelated-siblings'] as const) {
+    const h = makeInteropHarness()
+    const tag = `rr-livechild-${variant}`
+    const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+    const sibSpill = `spill-20200101T000000000Z-${tag}-other.jsonl`
+    const otherParent = `spill-20200101T000000000Z-${tag}-unrelated-p.jsonl`
+    const sibChild = `retry-20200101T000000002Z-${tag}-other-child.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const sibPath = `${PART_DIR}/${sibChild}`
+    const pT = packFiles([dlLine('spill', null, `LC3_P_${tag}`, `${p}#0`)])[0]!
+    h.files.set(parentPath, pT)
+    const leg = {
+      size: utf8Length(pT),
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 1,
+      files: [],
+      written: [],
+    }
+    h.store.set(`replayed:${TABLE}/${p}`, leg)
+    h.files.set(`${PART_DIR}/outcome-done-013-${p}`, sealFile(`${JSON.stringify({ ...leg, seq: 2, retired: true, retiredAt: h.io.now() })}\n`))
+    h.store.set(`replayed:v2:${TABLE}/${p}`, { ...leg, sourceFnv1a: fnv1a(pT), seq: 1 })
+
+    if (variant === 'torn-sibling') {
+      h.files.set(sibPath, '{"partial":true\n')
+    } else if (variant === 'read-error') {
+      h.files.set(sibPath, packFiles([dlLine('retry', null, `LC3_READERR_${tag}`, `${otherParent}#0`)], otherParent)[0]!)
+      h.setRead(async path => {
+        if (path === sibPath) throw new Error('EIO reading sibling seal')
+        return undefined
+      })
+    } else if (variant === 'listdir-error') {
+      let calls = 0
+      h.setListDir(async () => {
+        calls += 1
+        if (calls >= 2) throw new Error('EIO listing dir in readLiveJournal')
+      })
+    } else {
+      h.files.set(`${PART_DIR}/${sibSpill}`, packFiles([dlLine('spill', null, `LC3_OTHER_${tag}`, `${sibSpill}#0`)])[0]!)
+      h.files.set(sibPath, packFiles([dlLine('retry', null, `LC3_OTHER_C_${tag}`, `${otherParent}#0`)], otherParent)[0]!)
+    }
+
+    const cur = h.newCurrent(`cur-${tag}`)
+    const reader = cur as unknown as {
+      readLiveJournal: (
+        path: string,
+        source: {
+          dir: string
+          name: string
+          kind: 'spill' | 'retry' | 'rejected'
+          size: number
+          recordKey: string
+          recordFiles: readonly string[]
+          v2RecordKey: string
+          v2RecordFiles: readonly string[]
+          live: boolean
+        },
+      ) => Promise<{ found?: { journal?: { seq?: number }; v2?: boolean } | 'conflict' }>
+    }
+    const res = await reader.readLiveJournal(parentPath, {
+      dir: PART_DIR,
+      name: p,
+      kind: 'spill',
+      size: utf8Length(pT),
+      recordKey: `replayed:${TABLE}/${p}`,
+      recordFiles: [`${PART_DIR}/outcome-${p}`, `${PART_DIR}/outcome-b-${p}`],
+      v2RecordKey: `replayed:v2:${TABLE}/${p}`,
+      v2RecordFiles: [`${PART_DIR}/outcome2-${p}`, `${PART_DIR}/outcome2-b-${p}`],
+      live: true,
+    })
+    if (variant === 'unrelated-siblings') {
+      expect(typeof res.found === 'object' && res.found !== null).toBe(true)
+      expect((res.found as { v2?: boolean }).v2).toBe(true)
+    } else {
+      expect(res.found).toBe('conflict')
+    }
+  }
+})
+
+test('interop: zero-byte companion detection still fails closed when io.exists is omitted', async () => {
+  for (const companionPrefix of ['outcome', 'outcome2'] as const) {
+    const h = makeInteropHarness()
+    const tag = `rr-noexists-${companionPrefix}`
+    const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+    const c = `retry-20200101T000000002Z-${tag}-child.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const childPath = `${PART_DIR}/${c}`
+    const pT = packFiles([dlLine('spill', null, `NE_P_${tag}`, `${p}#0`)])[0]!
+    const cT = packFiles([dlLine('retry', null, `NE_UNSENT_${tag}`, `${p}#1`)], p)[0]!
+    h.files.set(parentPath, pT)
+    const put = (name: string, value: unknown) =>
+      h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+    const leg = {
+      size: utf8Length(pT),
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 1,
+      files: [],
+      written: [],
+    }
+    const exact = { ...leg, sourceFnv1a: fnv1a(pT) }
+    h.store.set(`replayed:${TABLE}/${p}`, leg)
+    put(`outcome-done-013-${p}`, { ...leg, seq: 2, retired: true, retiredAt: h.io.now() })
+    h.store.set(`replayed:v2:${TABLE}/${p}`, { ...exact, seq: 1 })
+    if (companionPrefix === 'outcome') {
+      put(`outcome2-${p}`, { ...exact, seq: 1 })
+    }
+    h.files.set(`${PART_DIR}/${companionPrefix}-${p}`, '')
+
+    const { exists: _dropExists, ...baseNoExists } = h.io
+    const ioWithoutExists: Io = {
+      ...baseNoExists,
+      readFile: async path => {
+        if (!h.files.has(path)) return ''
+        return h.files.get(path) as string
+      },
+    }
+    const writer = new CurrentWriter(ioWithoutExists, () => currentCfg, () => `cur-${tag}`)
+    const rAlone = await writer.backfill(['spill'], 'auto')
+    expect(rAlone.skippedFiles).toBe(1)
+    expect(h.files.get(parentPath)).toBe(pT)
+
+    h.files.set(childPath, cT)
+    const rAuto = await writer.backfill(['spill', 'retry'], 'auto')
+    expect(rAuto.skippedFiles).toBe(2)
+    expect(h.files.get(parentPath)).toBe(pT)
+    expect(h.files.get(childPath)).toBe(cT)
+    expect(h.count(`NE_UNSENT_${tag}`)).toBe(0)
   }
 })

@@ -7719,13 +7719,16 @@ export class Writer {
     const read = isClearedSlot(rawRead) ? undefined : (rawRead as Partial<Journal>)
     const fileCandidates: Partial<Journal>[] = []
     let slotTorn = false
+    const listedByDir = new Map<string, Set<string>>()
     for (const file of recordFiles) {
       if (this.io.exists !== undefined && !(await this.io.exists(file))) continue
       const text = await this.io.readFile(file)
       // There but empty beside a file that still holds its rows: a write cut
       // off before its first byte (a record let go is emptied only with its
       // file, or before the file is replayed afresh).
-      const kept = text === '' && this.io.exists !== undefined && source.live ? 'torn' : journalOf(text)
+      const emptyExists =
+        text === '' && source.live && (await this.companionExistsWhenOmitted(file, listedByDir))
+      const kept = emptyExists ? 'torn' : journalOf(text)
       if (kept === 'torn') slotTorn = true
       else if (kept !== undefined && (source.size < 0 || kept.size === source.size)) {
         fileCandidates.push(kept)
@@ -8578,7 +8581,8 @@ export class Writer {
             verifiedV2Found.journal.fates === foundRec.journal.fates &&
             unsupersededV2.every(
               r => r.legacyResumed !== true && allLandedNothingPending(r) && r.fates === foundRec.journal.fates,
-            )
+            ) &&
+            !(await this.hasLiveChildReferencingParent(source.dir, source.name))
           ) {
             return {
               found: verifiedV2Found,
@@ -8642,6 +8646,39 @@ export class Writer {
     return { matched: Writer.matchingDoneMarks(nonSentinels, digest, strictDigest, trust).length > 0, torn: false }
   }
 
+  private async companionExistsWhenOmitted(file: string, listedByDir: Map<string, Set<string>>): Promise<boolean> {
+    if (this.io.exists !== undefined) return true
+    try {
+      const dir = dirOf(file)
+      let names = listedByDir.get(dir)
+      if (names === undefined) {
+        const entries = await this.io.listDir(dir)
+        names = new Set(entries.filter(e => e.kind === undefined || e.kind === 'file').map(e => e.name))
+        listedByDir.set(dir, names)
+      }
+      return names.has(baseOf(file))
+    } catch {
+      return true
+    }
+  }
+
+  private async hasLiveChildReferencingParent(dir: string, parentName: string): Promise<boolean> {
+    try {
+      const entries = await this.io.listDir(dir)
+      for (const entry of entries) {
+        if ((entry.kind !== undefined && entry.kind !== 'file') || entry.size <= 0) continue
+        if (entry.name === parentName || kindOf(entry.name) === null) continue
+        if (entry.size > HOST_FILE_BYTES) return true
+        const info = await this.readParentInfo(dir, entry.name, entry.size)
+        if (info.state === 'error' || info.state === 'oversized') return true
+        if (info.state === 'ok' && (!info.complete || info.parent === parentName)) return true
+      }
+      return false
+    } catch {
+      return true
+    }
+  }
+
   private async readJournalSlotAll(
     recordKey: string,
     recordFiles: readonly string[],
@@ -8651,12 +8688,14 @@ export class Writer {
     const read = isClearedSlot(rawRead) ? undefined : (rawRead as Partial<Journal>)
     const filed: Partial<Journal>[] = []
     const tornSizes: (number | null)[] = []
+    const listedByDir = new Map<string, Set<string>>()
     for (const file of recordFiles) {
       if (this.io.exists !== undefined && !(await this.io.exists(file))) continue
       const text = await this.io.readFile(file)
       // An existing empty companion beside a live source file is a torn write
       // interrupted before its first byte (matches `readJournalSlot`).
-      const kept = text === '' && this.io.exists !== undefined && live ? 'torn' : journalOf(text)
+      const emptyExists = text === '' && live && (await this.companionExistsWhenOmitted(file, listedByDir))
+      const kept = emptyExists ? 'torn' : journalOf(text)
       if (kept === 'torn') {
         const matched = /(?<!\\)"size"\s*:\s*(\d+)\s*[,}]/.exec(text)
         tornSizes.push(matched ? Number(matched[1]) : null)
