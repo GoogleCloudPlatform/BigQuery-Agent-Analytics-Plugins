@@ -6291,6 +6291,39 @@ class TestWorkflowRunners(unittest.TestCase):
     _FORMAT_MAX_DEPTH = 16
     _FORMAT_MAX_RESULT_LEN = 16384
 
+    @staticmethod
+    def _decode_gh_expr_str_lit(raw_token: str) -> str | None:
+        """Decode one GitHub Actions string literal, or None if compound/invalid."""
+        s = raw_token.strip()
+        if len(s) < 2 or s[0] not in ("'", '"'):
+            return None
+        q = s[0]
+        pos = 1
+        slen = len(s)
+        chars: list[str] = []
+        while pos < slen:
+            c = s[pos]
+            if q == '"' and c == "\\" and pos + 1 < slen:
+                nxt = s[pos + 1]
+                if nxt in ('"', "\\"):
+                    chars.append(nxt)
+                else:
+                    chars.append(c)
+                    chars.append(nxt)
+                pos += 2
+                continue
+            if c == q:
+                if q == "'" and pos + 1 < slen and s[pos + 1] == "'":
+                    chars.append("'")
+                    pos += 2
+                    continue
+                if pos == slen - 1:
+                    return "".join(chars)
+                return None
+            chars.append(c)
+            pos += 1
+        return None
+
     @classmethod
     def _expand_gh_expr_format_calls(
         cls,
@@ -6339,31 +6372,6 @@ class TestWorkflowRunners(unittest.TestCase):
                         p += 1
             return [], []
 
-        def _decode_expr_str_lit(raw_token: str) -> str | None:
-            s = raw_token.strip()
-            if len(s) < 2 or s[0] not in ("'", '"'):
-                return None
-            q = s[0]
-            pos = 1
-            slen = len(s)
-            while pos < slen:
-                c = s[pos]
-                if q == '"' and c == "\\" and pos + 1 < slen:
-                    pos += 2
-                    continue
-                if c == q:
-                    if q == "'" and pos + 1 < slen and s[pos + 1] == "'":
-                        pos += 2
-                        continue
-                    if pos == slen - 1:
-                        inner = s[1:pos]
-                        if q == "'":
-                            return inner.replace("''", "'")
-                        return inner.replace('\\"', '"').replace("\\\\", "\\")
-                    return None
-                pos += 1
-            return None
-
         cap_tok = "ubuntu-${{ format_depth_cap }}"
         fmt_tok_re = re.compile(r"\{\{|\}\}|\{(\d+)\}")
 
@@ -6394,7 +6402,7 @@ class TestWorkflowRunners(unittest.TestCase):
             raw_arg: str, *, is_template: bool
         ) -> tuple[list[str], bool]:
             stripped = raw_arg.strip()
-            lit_val = _decode_expr_str_lit(stripped)
+            lit_val = cls._decode_gh_expr_str_lit(stripped)
             if lit_val is not None:
                 return [lit_val], False
             m_inp = input_ref_re.fullmatch(stripped)
@@ -6505,7 +6513,9 @@ class TestWorkflowRunners(unittest.TestCase):
                         continue
                     if q_end < slen:
                         if call_depth == 0:
-                            dec = _decode_expr_str_lit(stripped[idx : q_end + 1])
+                            dec = cls._decode_gh_expr_str_lit(
+                                stripped[idx : q_end + 1]
+                            )
                             if dec is not None and dec not in candidates:
                                 candidates.append(dec)
                         idx = q_end + 1
@@ -6769,14 +6779,10 @@ class TestWorkflowRunners(unittest.TestCase):
         ) -> list[tuple]:
             indexed: list[tuple] = []
             lit_int = re.fullmatch(r"\d+", raw_idx)
-            lit_key: str | None = None
-            if len(raw_idx) >= 2 and raw_idx[0] == raw_idx[-1] and raw_idx[0] in ("'", '"'):
-                inner_k = raw_idx[1:-1]
-                lit_key = (
-                    inner_k.replace("''", "'")
-                    if raw_idx[0] == "'"
-                    else inner_k.replace('\\"', '"').replace("\\\\", "\\")
-                ).lower()
+            decoded_key = cls._decode_gh_expr_str_lit(raw_idx)
+            lit_key: str | None = (
+                decoded_key.lower() if decoded_key is not None else None
+            )
             for node in nodes:
                 if node[0] == "seq":
                     elems = node[2]
@@ -10283,6 +10289,146 @@ class TestWorkflowRunners(unittest.TestCase):
             ),
             64,
         )
+
+    def test_fromjson_bracket_index_strict_single_literal_decoding(self) -> None:
+        """Compound quoted bracket indexes fail closed while single literals narrow."""
+        self.assertEqual(self._decode_gh_expr_str_lit("'s'"), "s")
+        self.assertEqual(self._decode_gh_expr_str_lit('"s"'), "s")
+        self.assertEqual(self._decode_gh_expr_str_lit("''"), "")
+        self.assertEqual(self._decode_gh_expr_str_lit('""'), "")
+        self.assertEqual(self._decode_gh_expr_str_lit("'a''b'"), "a'b")
+        self.assertEqual(self._decode_gh_expr_str_lit('"a\\"b"'), 'a"b')
+        for compound in (
+            "'x' && 'a'",
+            "'' || 'a'",
+            "'a''' && 'a'",
+            '"x" && "a"',
+            '"a\\\\" && "a"',
+        ):
+            self.assertIsNone(self._decode_gh_expr_str_lit(compound))
+
+        # Compound quoted indexes MUST fall back fail-closed to all map values.
+        bad_workflows = (
+            (
+                "matrix_single_quote_and_index",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        cfg: ${{ fromJSON('{\"a\": {\"r\": \"ubuntu-22.04\"}}')['x' && 'a'] }}\n"
+                "    runs-on: ${{ matrix.cfg.r }}\n",
+            ),
+            (
+                "runs_on_format_or_index",
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ fromJSON(format('{{\"a\": \"ubuntu-{0}\", \"b\": \"ubuntu-24.04\"}}', '22.04'))['' || 'a'] }}\n",
+            ),
+            (
+                "matrix_double_quote_and_index",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        cfg: ${{ fromJSON('{\"a\": {\"r\": \"ubuntu-22.04\"}}')[\"x\" && \"a\"] }}\n"
+                "    runs-on: ${{ matrix.cfg.r }}\n",
+            ),
+            (
+                "matrix_escaped_squote_compound_and_index",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        cfg: ${{ fromJSON('{\"a\": {\"r\": \"ubuntu-22.04\"}}')['a''' && 'a'] }}\n"
+                "    runs-on: ${{ matrix.cfg.r }}\n",
+            ),
+            (
+                "matrix_escaped_dquote_backslash_compound",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        cfg: ${{ fromJSON('{\"a\": {\"r\": \"ubuntu-22.04\"}}')[\"a\\\\\" && \"a\"] }}\n"
+                "    runs-on: ${{ matrix.cfg.r }}\n",
+            ),
+            (
+                "matrix_escaped_squote_literal_bad_target",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        cfg: ${{ fromJSON('{\"a''b\": {\"r\": \"ubuntu-22.04\"}, \"ok\": {\"r\": \"ubuntu-24.04\"}}')['a''b'] }}\n"
+                "    runs-on: ${{ matrix.cfg.r }}\n",
+            ),
+            (
+                "matrix_escaped_dquote_literal_bad_target",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        cfg: ${{ fromJSON('{\"a\\\"b\": {\"r\": \"ubuntu-22.04\"}, \"ok\": {\"r\": \"ubuntu-24.04\"}}')[\"a\\\"b\"] }}\n"
+                "    runs-on: ${{ matrix.cfg.r }}\n",
+            ),
+        )
+        for label, yml in bad_workflows:
+            with self.subTest(bad_case=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(yml, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # Single valid literals (including escaped quotes) still narrow cleanly.
+        safe_workflows = (
+            (
+                "single_quote_literal_narrows",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        cfg: ${{ fromJSON('{\"s\": {\"r\": \"ubuntu-24.04\"}, \"bad\": {\"r\": \"ubuntu-22.04\"}}')['s'] }}\n"
+                "    runs-on: ${{ matrix.cfg.r }}\n",
+            ),
+            (
+                "runs_on_format_single_literal_narrows",
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ fromJSON(format('{{\"a\": \"ubuntu-{0}\", \"b\": \"ubuntu-24.04\"}}', '22.04'))['b'] }}\n",
+            ),
+            (
+                "double_quote_literal_narrows",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        cfg: ${{ fromJSON('{\"s\": {\"r\": \"ubuntu-24.04\"}, \"bad\": {\"r\": \"ubuntu-22.04\"}}')[\"s\"] }}\n"
+                "    runs-on: ${{ matrix.cfg.r }}\n",
+            ),
+            (
+                "escaped_squote_literal_narrows",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        cfg: ${{ fromJSON('{\"a''b\": {\"r\": \"ubuntu-24.04\"}, \"bad\": {\"r\": \"ubuntu-22.04\"}}')['a''b'] }}\n"
+                "    runs-on: ${{ matrix.cfg.r }}\n",
+            ),
+            (
+                "escaped_dquote_literal_narrows",
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        cfg: ${{ fromJSON('{\"a\\\"b\": {\"r\": \"ubuntu-24.04\"}, \"bad\": {\"r\": \"ubuntu-22.04\"}}')[\"a\\\"b\"] }}\n"
+                "    runs-on: ${{ matrix.cfg.r }}\n",
+            ),
+        )
+        for label, yml in safe_workflows:
+            with self.subTest(safe_case=label):
+                with tempfile.TemporaryDirectory(prefix=f"wf_{label}_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(yml, encoding="utf-8")
+                    self._assert_no_deprecated_ubuntu_22_04(wf_dir)
 
 
 class TestDirectFunctions(unittest.TestCase):
