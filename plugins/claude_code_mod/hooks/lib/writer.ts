@@ -8414,6 +8414,10 @@ export class Writer {
             true,
             ignoreSuperseded,
           )
+          const unsupersededV2 =
+            ignoreSuperseded !== undefined
+              ? v2MatchingDigest.filter(r => !Writer.matchesAnySuperseded(r, ignoreSuperseded))
+              : v2MatchingDigest
           const allLandedNothingPending = (j: Partial<Journal> | undefined): j is Partial<Journal> =>
             j !== undefined &&
             typeof j.fates === 'string' &&
@@ -8421,22 +8425,36 @@ export class Writer {
             [...j.fates].every(ch => ch === 'L') &&
             j.waits !== true &&
             (!Array.isArray(j.files) || j.files.length === 0) &&
+            (!Array.isArray(j.written) || j.written.length === 0) &&
+            (!Array.isArray(j.reconciled) || j.reconciled.length === 0) &&
             normalizeReconciled(j.reconciled).length === 0 &&
+            (!Array.isArray(j.pendingReconcile) || j.pendingReconcile.length === 0) &&
             normalizeReconciled(j.pendingReconcile, true).length === 0 &&
+            (!Array.isArray(j.stagedFiles) || j.stagedFiles.length === 0) &&
             normalizeStagedRefs(j.stagedFiles).length === 0 &&
+            (!Array.isArray(j.backupFiles) || j.backupFiles.length === 0) &&
             normalizeBackups(j.backupFiles).length === 0 &&
+            (!Array.isArray(j.deliverableRefs) || j.deliverableRefs.length === 0) &&
             normalizeStagedRefs(j.deliverableRefs).length === 0 &&
             (!Array.isArray(j.adopted) || j.adopted.length === 0) &&
             (!Array.isArray(j.unverifiedAdopted) || j.unverifiedAdopted.length === 0) &&
+            (!Array.isArray(j.diffGenAdopted) || j.diffGenAdopted.length === 0) &&
             (!Array.isArray(j.uncertainLines) || j.uncertainLines.length === 0) &&
-            (!Array.isArray(j.refusals) || j.refusals.length === 0)
+            (!Array.isArray(j.uncertain) || !j.uncertain.some(Boolean)) &&
+            (!Array.isArray(j.refusals) || j.refusals.length === 0) &&
+            (!Array.isArray(j.reasons) || j.reasons.length === 0)
           if (
             !v2Slot.torn &&
             v2Slot.found !== undefined &&
-            v2Slot.found.journal.legacyResumed !== true &&
+            v2SlotAll.tornSizes.every(sz => sz !== null && sz !== source.size) &&
+            unsupersededV2.length > 0 &&
             allLandedNothingPending(foundRec.journal) &&
+            v2Slot.found.journal.legacyResumed !== true &&
             allLandedNothingPending(v2Slot.found.journal) &&
-            v2Slot.found.journal.fates === foundRec.journal.fates
+            v2Slot.found.journal.fates === foundRec.journal.fates &&
+            unsupersededV2.every(
+              r => r.legacyResumed !== true && allLandedNothingPending(r) && r.fates === foundRec.journal.fates,
+            )
           ) {
             return {
               found: v2Slot.found,

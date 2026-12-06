@@ -13807,3 +13807,125 @@ test('interop: mergeStagedRef enforces atomic content-bound observation tuples a
     }
   }
 })
+
+test('rolling restart preserves a replaced child while a v2 companion is pending', async () => {
+  const h = makeInteropHarness()
+  const p = 'spill-20200101T000000001Z-parent.jsonl'
+  const c = 'retry-20200101T000000002Z-child.jsonl'
+  const parentPath = PART_DIR + '/' + p
+  const childPath = PART_DIR + '/' + c
+  const v1Key = 'replayed:' + TABLE + '/' + p
+  const v2Key = 'replayed:v2:' + TABLE + '/' + p
+  const row = dlLine('spill', null, 'PARENT', p + '#0')
+  const parent = packFiles([row])[0]!
+  const oldChild = packFiles([row, dlLine('retry', null, 'OLD', p + '#1')], p)[0]!
+  const newChild = packFiles([dlLine('retry', null, 'NEW_ONLY', p + '#2')], p)[0]!
+  const legacy = {size: utf8Length(parent), fates: 'L', reasons: [], refusals: [],
+    waits: false, seq: 1, files: [], written: []}
+  const exact = {...legacy, sourceFnv1a: fnv1a(parent)}
+  h.files.set(parentPath, parent)
+  h.files.set(childPath, oldChild)
+  h.store.set(v1Key, exact)
+  h.setRead(async path => {
+    if (path === childPath && h.store.has(v2Key)) throw new Error('child read interrupted')
+    return undefined
+  })
+  await h.newCurrent('interrupted').backfill(['spill'], 'force')
+  h.setRead(null)
+  const pending = h.store.get(v2Key) as {seq: number; pendingReconcile: {name: string}[]}
+  expect(pending.pendingReconcile.map(ref => ref.name)).toEqual([c])
+  h.advance(700_000)
+  h.files.set(childPath, newChild)
+  const put = (name: string, value: unknown) =>
+    h.files.set(PART_DIR + '/' + name, sealFile(JSON.stringify(value) + '\n'))
+  h.store.set(v1Key, legacy)
+  put('outcome-done-013-' + p, {...legacy, seq: 2, retired: true, retiredAt: h.io.now()})
+  put('outcome2-' + p, {...exact, seq: pending.seq})
+  await h.newCurrent('restart').backfill(['spill'], 'auto')
+  await h.newCurrent('next').backfill(['spill', 'retry'], 'auto')
+  const sent = h.count('NEW_ONLY')
+  const recoverable = h.liveDataFiles().some(path => h.files.get(path)?.includes('NEW_ONLY'))
+  expect(sent === 1 || recoverable).toBe(true)
+})
+
+test('interop: rolling-restart all-landed shortcut inspects all v2 store and both companion files and fails closed on unresolved work, fate disagreement, or I/O errors', async () => {
+  for (const variant of ['companion1-pending', 'companion2-pending', 'companion2-backup', 'companion2-fates-mismatch', 'companion2-io-error'] as const) {
+    const h = makeInteropHarness()
+    const tag = `rr-allv2-${variant}`
+    const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
+    const c = `retry-20200101T000000002Z-${tag}-child.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const childPath = `${PART_DIR}/${c}`
+    const v1Key = `replayed:${TABLE}/${p}`
+    const v2Key = `replayed:v2:${TABLE}/${p}`
+    const pRow = dlLine('spill', null, `P_${tag}`, `${p}#0`)
+    const parent = packFiles([pRow])[0]!
+    const newChild = packFiles([dlLine('retry', null, `C_NEW_${tag}`, `${p}#2`)], p)[0]!
+    const legacy = {
+      size: utf8Length(parent),
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 1,
+      files: [],
+      written: [],
+    }
+    const exact = { ...legacy, sourceFnv1a: fnv1a(parent) }
+    h.files.set(parentPath, parent)
+    h.files.set(childPath, newChild)
+    h.store.set(v1Key, legacy)
+    const put = (name: string, value: unknown) =>
+      h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+    put(`outcome-done-013-${p}`, { ...legacy, seq: 2, retired: true, retiredAt: h.io.now() })
+
+    // Store slot holds the empty all-landed v2 plan at `seq: 4`, while one of the two v2
+    // companion files (`outcome2-` or `outcome2-b-`) carries unresolved work / backups /
+    // disagreeing fates or fails to read.
+    h.store.set(v2Key, { ...exact, seq: 4 })
+    if (variant === 'companion1-pending') {
+      put(`outcome2-${p}`, {
+        ...exact,
+        seq: 3,
+        waits: true,
+        pendingReconcile: [{ name: c, size: utf8Length(newChild), fnv1a: fnv1a(newChild) }],
+      })
+    } else if (variant === 'companion2-pending') {
+      put(`outcome2-${p}`, { ...exact, seq: 4 })
+      put(`outcome2-b-${p}`, {
+        ...exact,
+        seq: 3,
+        waits: true,
+        pendingReconcile: [{ name: c, size: utf8Length(newChild), fnv1a: fnv1a(newChild) }],
+      })
+    } else if (variant === 'companion2-backup') {
+      put(`outcome2-b-${p}`, {
+        ...exact,
+        seq: 4,
+        backupFiles: [{ name: c, size: utf8Length(newChild), fnv1a: fnv1a(newChild), replaces: c, replacesSize: utf8Length(newChild) }],
+      })
+    } else if (variant === 'companion2-fates-mismatch') {
+      put(`outcome2-b-${p}`, {
+        ...exact,
+        fates: 'W',
+        waits: true,
+        seq: 4,
+      })
+    } else {
+      put(`outcome2-b-${p}`, { ...exact, seq: 4 })
+      h.setRead(async path => {
+        if (path === `${PART_DIR}/outcome2-b-${p}`) throw new Error('EIO reading second v2 companion')
+        return undefined
+      })
+    }
+
+    const r1 = await h.newCurrent(`cur-${tag}-restart`).backfill(['spill'], 'auto')
+    const r2 = await h.newCurrent(`cur-${tag}-next`).backfill(['spill', 'retry'], 'auto')
+    expect(r1.skippedFiles).toBe(1)
+    expect(r2.skippedFiles > 0).toBe(true)
+    expect(h.files.get(parentPath)).toBe(parent)
+    const sent = h.count(`C_NEW_${tag}`)
+    const recoverable = h.liveDataFiles().some(path => h.files.get(path)?.includes(`C_NEW_${tag}`))
+    expect(sent === 1 || recoverable).toBe(true)
+  }
+})
