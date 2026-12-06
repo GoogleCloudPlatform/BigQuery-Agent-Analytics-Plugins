@@ -219,6 +219,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "turn_preseed_user_step_index": None,
       "backlog_post_inv_seen": False,
       "turn_had_post_inv": False,
+      "turn_had_tx_planner": False,
       "turn_user_hash": "",
       "turn_execution_id": "",
       "pre_inv_step_baseline": 0,
@@ -252,6 +253,56 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "pending_hook_turns": [],
       "transcript_emitted_user_hashes": [],
   }
+
+
+def _split_inv_num(inv_id: Any) -> int | None:
+  if not isinstance(inv_id, str) or ":inv-" not in inv_id:
+    return None
+  tail = inv_id.rsplit(":inv-", 1)[1]
+  if tail.isdigit():
+    val = int(tail)
+    if val > 0:
+      return val
+  return None
+
+
+def _scrub_stopped_turn_for_checkpoint(lst: dict[str, Any]) -> dict[str, Any]:
+  if not lst:
+    return {}
+  inv_n = _split_inv_num(lst.get("i"))
+  if inv_n is None:
+    return {}
+  out = dict(lst)
+  out.pop("i", None)
+  out["inv_n"] = inv_n
+  return out
+
+
+def _scrub_inv_field_for_checkpoint(
+    item: dict[str, Any], *, key: str = "i"
+) -> dict[str, Any]:
+  out = dict(item)
+  if key not in out:
+    return out
+  inv_n = _split_inv_num(out.pop(key, None))
+  if inv_n is not None:
+    out["inv_n"] = inv_n
+  return out
+
+
+def _scrub_completed_exec_entry(entry: str, conv_id: Any = None) -> str:
+  if isinstance(conv_id, str) and conv_id:
+    prefix = f"{conv_id}:inv-"
+    if entry.startswith(prefix):
+      tail = entry[len(conv_id) + 1 :]
+      if "|" in tail and tail.split("|", 1)[0][4:].isdigit():
+        return tail
+  if "|" in entry:
+    head, tail = entry.rsplit("|", 1)
+    inv_n = _split_inv_num(head)
+    if inv_n is not None:
+      return f"inv-{inv_n}|{tail}"
+  return entry
 
 
 def _sanitize_last_stopped_turn(
@@ -309,8 +360,21 @@ def _sanitize_last_stopped_turn(
             privacy_mode != "metadata_only" and _is_hex_hash(u_rh_raw)
         ):
           u_rh = u_rh_raw[:64]
-      clean_unidx.append({"rh": u_rh, "rb": u_rb, "e": str(u_e)})
-  return {
+      clean_unidx_entry: dict[str, Any] = {"rh": u_rh, "rb": u_rb, "e": str(u_e)}
+      u_p = entry.get("p")
+      if isinstance(u_p, int) and not isinstance(u_p, bool) and u_p >= 0:
+        clean_unidx_entry["p"] = u_p
+      if entry.get("dr") is True:
+        clean_unidx_entry["dr"] = True
+      u_m = entry.get("m")
+      if isinstance(u_m, str) and u_m.strip():
+        clean_unidx_entry["m"] = u_m.strip()[:64]
+      for tk in ("in", "out", "th", "ca", "tc"):
+        tv = entry.get(tk)
+        if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
+          clean_unidx_entry[tk] = tv
+      clean_unidx.append(clean_unidx_entry)
+  clean_lst: dict[str, Any] = {
       "i": inv_id[:128],
       "t": str(trace_id),
       "s": str(span_id),
@@ -324,6 +388,9 @@ def _sanitize_last_stopped_turn(
       "fb_event_id": str(raw_fb_eid) if _is_hex_hash(raw_fb_eid) else "",
       "unindexed_fbs": clean_unidx,
   }
+  if raw.get("dr") is True:
+    clean_lst["dr"] = True
+  return clean_lst
 
 
 def _sanitize_open_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
@@ -561,6 +628,15 @@ def _sanitize_recent_fallbacks(raw: Any) -> list[dict[str, Any]]:
       raw_o = item.get("o")
       if isinstance(raw_o, str) and 0 < len(raw_o) <= 48:
         clean_fb["o"] = raw_o
+      if item.get("dr") is True:
+        clean_fb["dr"] = True
+      raw_m = item.get("m")
+      if isinstance(raw_m, str) and raw_m.strip():
+        clean_fb["m"] = raw_m.strip()[:64]
+      for tk in ("in", "out", "th", "ca", "tc"):
+        tv = item.get(tk)
+        if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
+          clean_fb[tk] = tv
       out.append(clean_fb)
   return out
 
@@ -608,6 +684,8 @@ def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:
         tv = item.get(tk)
         if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
           clean[tk] = tv
+      if item.get("dr") is True:
+        clean["dr"] = True
       out.append(clean)
   return out
 
@@ -796,6 +874,12 @@ def _read_replay_file(
   backlog_post = parsed.get("backlog_post_inv_seen")
   if isinstance(backlog_post, bool):
     merged["backlog_post_inv_seen"] = backlog_post
+  turn_had_post = parsed.get("turn_had_post_inv")
+  if isinstance(turn_had_post, bool):
+    merged["turn_had_post_inv"] = turn_had_post
+  turn_had_tx = parsed.get("turn_had_tx_planner")
+  if isinstance(turn_had_tx, bool):
+    merged["turn_had_tx_planner"] = turn_had_tx
   turn_user_hash = parsed.get("turn_user_hash")
   if _is_hex_hash(turn_user_hash):
     merged["turn_user_hash"] = turn_user_hash
@@ -848,15 +932,64 @@ def _read_replay_file(
       parsed.get("emitted_planner_step_calls")
   )
   merged["call_tracking_v2"] = _has_call_tracking_schema(parsed)
-  merged["recent_fallbacks"] = _sanitize_recent_fallbacks(
-      parsed.get("recent_fallbacks")
-  )
-  merged["completed_exec_calls"] = _sanitize_completed_exec_calls(
-      parsed.get("completed_exec_calls")
-  )
-  merged["last_turn_completed_calls"] = _sanitize_completed_turn_calls(
-      parsed.get("last_turn_completed_calls")
-  )
+  raw_recent_fb = parsed.get("recent_fallbacks")
+  if isinstance(raw_recent_fb, list):
+    expanded_fb: list[Any] = []
+    for item in raw_recent_fb:
+      if isinstance(item, Mapping) and not item.get("i"):
+        raw_inv_n = item.get("inv_n")
+        if (
+            isinstance(raw_inv_n, int)
+            and not isinstance(raw_inv_n, bool)
+            and raw_inv_n > 0
+        ):
+          item_copy = dict(item)
+          item_copy["i"] = f"{conversation_id}:inv-{raw_inv_n}"
+          expanded_fb.append(item_copy)
+          continue
+      expanded_fb.append(item)
+    merged["recent_fallbacks"] = _sanitize_recent_fallbacks(expanded_fb)
+  else:
+    merged["recent_fallbacks"] = []
+  raw_completed_exec = parsed.get("completed_exec_calls")
+  if isinstance(raw_completed_exec, list):
+    expanded_exec: list[Any] = []
+    for item in raw_completed_exec:
+      if (
+          isinstance(item, str)
+          and item.startswith("inv-")
+          and "|" in item
+          and item.split("|", 1)[0][4:].isdigit()
+      ):
+        expanded_exec.append(f"{conversation_id}:{item}")
+      else:
+        expanded_exec.append(item)
+    merged["completed_exec_calls"] = _sanitize_completed_exec_calls(
+        expanded_exec
+    )
+  else:
+    merged["completed_exec_calls"] = []
+  raw_completed_turn = parsed.get("last_turn_completed_calls")
+  if isinstance(raw_completed_turn, list):
+    expanded_turn: list[Any] = []
+    for item in raw_completed_turn:
+      if isinstance(item, Mapping) and not item.get("i"):
+        raw_inv_n = item.get("inv_n")
+        if (
+            isinstance(raw_inv_n, int)
+            and not isinstance(raw_inv_n, bool)
+            and raw_inv_n > 0
+        ):
+          item_copy = dict(item)
+          item_copy["i"] = f"{conversation_id}:inv-{raw_inv_n}"
+          expanded_turn.append(item_copy)
+          continue
+      expanded_turn.append(item)
+    merged["last_turn_completed_calls"] = _sanitize_completed_turn_calls(
+        expanded_turn
+    )
+  else:
+    merged["last_turn_completed_calls"] = []
   replay_pm = _sanitize_privacy_mode(parsed.get("privacy_mode"))
   if replay_pm is not None:
     merged["privacy_mode"] = replay_pm
@@ -891,6 +1024,20 @@ def _read_replay_file(
       merged["config_path"] = replay_cfg_path.strip()[:1024]
   merged["stop_retry_replies"] = _sanitize_stop_retry_replies(
       parsed.get("stop_retry_replies"),
+      privacy_mode=effective_replay_pm,
+  )
+  raw_lst = parsed.get("last_stopped_turn")
+  if isinstance(raw_lst, Mapping) and not raw_lst.get("i"):
+    raw_inv_n = raw_lst.get("inv_n")
+    if (
+        isinstance(raw_inv_n, int)
+        and not isinstance(raw_inv_n, bool)
+        and raw_inv_n > 0
+    ):
+      raw_lst = dict(raw_lst)
+      raw_lst["i"] = f"{conversation_id}:inv-{raw_inv_n}"
+  merged["last_stopped_turn"] = _sanitize_last_stopped_turn(
+      raw_lst,
       privacy_mode=effective_replay_pm,
   )
   if effective_replay_pm == "metadata_only":
@@ -929,9 +1076,27 @@ def _read_replay_file(
   merged["open_tool_spans"] = _sanitize_open_tool_spans(
       parsed.get("open_tool_spans")
   )
-  merged["completed_tool_spans"] = _sanitize_completed_tool_spans(
-      parsed.get("completed_tool_spans")
-  )
+  raw_cts = parsed.get("completed_tool_spans")
+  if isinstance(raw_cts, Mapping):
+    expanded_cts: dict[str, Any] = {}
+    for k, v in raw_cts.items():
+      if isinstance(v, Mapping) and not v.get("invocation_id"):
+        raw_inv_n = v.get("inv_n")
+        if (
+            isinstance(raw_inv_n, int)
+            and not isinstance(raw_inv_n, bool)
+            and raw_inv_n > 0
+        ):
+          v_copy = dict(v)
+          v_copy["invocation_id"] = f"{conversation_id}:inv-{raw_inv_n}"
+          expanded_cts[k] = v_copy
+          continue
+      expanded_cts[k] = v
+    merged["completed_tool_spans"] = _sanitize_completed_tool_spans(
+        expanded_cts
+    )
+  else:
+    merged["completed_tool_spans"] = {}
   merged["step_tool_meta"] = _sanitize_step_tool_meta(
       parsed.get("step_tool_meta")
   )
@@ -1073,6 +1238,9 @@ def _read_state_file(
       merged.get("turn_preseed_user_step_index")
   )
   merged["turn_had_post_inv"] = bool(merged.get("turn_had_post_inv") is True)
+  merged["turn_had_tx_planner"] = bool(
+      merged.get("turn_had_tx_planner") is True
+  )
   raw_inv_num = merged.get("invocation_num")
   inv_num_loaded = (
       int(raw_inv_num)
@@ -1865,15 +2033,23 @@ def _build_replay_checkpoint(
       raw_state.get("emitted_planner_step_calls")
   )
   call_tracking_v2 = _has_call_tracking_schema(raw_state)
-  recent_fallbacks = _sanitize_recent_fallbacks(
-      raw_state.get("recent_fallbacks")
-  )
-  completed_exec_calls = _sanitize_completed_exec_calls(
-      raw_state.get("completed_exec_calls")
-  )
-  completed_turn_calls = _sanitize_completed_turn_calls(
-      raw_state.get("last_turn_completed_calls")
-  )
+  raw_conv_id = raw_state.get("conversation_id")
+  recent_fallbacks = [
+      _scrub_inv_field_for_checkpoint(fb, key="i")
+      for fb in _sanitize_recent_fallbacks(raw_state.get("recent_fallbacks"))
+  ]
+  completed_exec_calls = [
+      _scrub_completed_exec_entry(entry, conv_id=raw_conv_id)
+      for entry in _sanitize_completed_exec_calls(
+          raw_state.get("completed_exec_calls")
+      )
+  ]
+  completed_turn_calls = [
+      _scrub_inv_field_for_checkpoint(c_item, key="i")
+      for c_item in _sanitize_completed_turn_calls(
+          raw_state.get("last_turn_completed_calls")
+      )
+  ]
   stop_retry_replies = _sanitize_stop_retry_replies(
       raw_state.get("stop_retry_replies"),
       privacy_mode=effective_privacy_mode,
@@ -1915,12 +2091,23 @@ def _build_replay_checkpoint(
       else []
   )
   open_spans = _sanitize_open_tool_spans(raw_state.get("open_tool_spans"))
-  completed_spans = _sanitize_completed_tool_spans(
-      raw_state.get("completed_tool_spans")
-  )
+  completed_spans = {
+      k: _scrub_inv_field_for_checkpoint(v, key="invocation_id")
+      for k, v in _sanitize_completed_tool_spans(
+          raw_state.get("completed_tool_spans")
+      ).items()
+  }
   tool_meta = _sanitize_step_tool_meta(raw_state.get("step_tool_meta"))
   planner_tool_names = _sanitize_planner_tool_names(
       raw_state.get("pending_planner_tool_names")
+  )
+  turn_had_post_inv = bool(raw_state.get("turn_had_post_inv") is True)
+  turn_had_tx_planner = bool(raw_state.get("turn_had_tx_planner") is True)
+  last_stopped_turn = _scrub_stopped_turn_for_checkpoint(
+      _sanitize_last_stopped_turn(
+          raw_state.get("last_stopped_turn"),
+          privacy_mode=effective_privacy_mode,
+      )
   )
   if (
       offset == 0
@@ -1929,6 +2116,9 @@ def _build_replay_checkpoint(
       and not turn_active
       and not turn_preseeded
       and not backlog_post
+      and not turn_had_post_inv
+      and not turn_had_tx_planner
+      and not last_stopped_turn
       and reply_bytes == 0
       and not replay_reply_text
       and not last_model
@@ -1969,6 +2159,8 @@ def _build_replay_checkpoint(
       "turn_preseed_textless": turn_preseed_textless,
       "turn_preseed_user_step_index": turn_preseed_user_step_index,
       "backlog_post_inv_seen": backlog_post,
+      "turn_had_post_inv": turn_had_post_inv,
+      "turn_had_tx_planner": turn_had_tx_planner,
       "turn_user_hash": turn_user_hash,
       "turn_execution_id": turn_execution_id,
       "last_assistant_text_bytes": reply_bytes,
@@ -1984,6 +2176,7 @@ def _build_replay_checkpoint(
       "recent_fallbacks": recent_fallbacks,
       "completed_exec_calls": completed_exec_calls,
       "last_turn_completed_calls": completed_turn_calls,
+      "last_stopped_turn": last_stopped_turn,
       "stop_retry_replies": stop_retry_replies,
       "emitted_steps": emitted_steps,
       "emitted_planner_steps": emitted_planner_steps,
