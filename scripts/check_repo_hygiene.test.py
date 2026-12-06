@@ -380,14 +380,6 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "the Dependency Dashboard auto-closes when no updates are pending",
         )
 
-    _REQUIRED_RUNTIME_PIN_NAMES = {
-        "python",
-        "node",
-        "ubuntu",
-        "actions/python-versions",
-        "actions/node-versions",
-    }
-
     # Renovate records workflow runtime pins as (depName, packageName, datasources).
     # Evaluating dep matchers against depName and package matchers against
     # packageName ensures combined rules such as
@@ -1255,13 +1247,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 self.fail(
                     f"{block_ctx} must not define nested packageRules"
                 )
-            if "enabled" in block and (
-                block["enabled"] is True
-                or not isinstance(block["enabled"], bool)
-            ):
+            if "enabled" in block:
                 self.fail(
-                    f"{block_ctx} must not set enabled={block['enabled']!r} "
-                    "(could re-enable pinned runtimes)"
+                    f"{block_ctx} must not toggle enabled={block['enabled']!r} "
+                    "(could re-enable pinned runtimes or suppress action updates)"
                 )
             self._assert_soak_overrides_not_weakened(block, context=block_ctx)
             for nested_key in (
@@ -2719,6 +2708,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 {"internalChecksFilter": None},
                 {"minimumReleaseAgeBehaviour": "timestamp-optional"},
                 {"enabled": True},
+                {"enabled": False},
                 {"extends": [":enableRenovate"]},
                 {"packageRules": [{"matchPackageNames": ["ubuntu"], "enabled": True}]},
                 {"github-actions": {"minimumReleaseAge": "0 days"}},
@@ -2732,14 +2722,17 @@ class TestRenovateRuntimePins(unittest.TestCase):
                         self._assert_runtime_pins_disabled(mutated)
 
         # Rule-nested update-type block inside packageRules must also fail.
-        nested_ut = copy.deepcopy(data)
-        nested_ut["packageRules"].append(
-            {"matchManagers": ["github-actions"], "minor": {"minimumReleaseAge": "0 days"}}
-        )
-        with self.assertRaises(AssertionError):
-            self._assert_github_actions_soak_and_order(nested_ut)
-        with self.assertRaises(AssertionError):
-            self._assert_runtime_pins_disabled(nested_ut)
+        for bad_nested in (
+            {"matchManagers": ["github-actions"], "minor": {"minimumReleaseAge": "0 days"}},
+            {"matchManagers": ["github-actions"], "pinDigest": {"enabled": False}},
+        ):
+            with self.subTest(bad_nested=bad_nested):
+                nested_ut = copy.deepcopy(data)
+                nested_ut["packageRules"].append(bad_nested)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(nested_ut)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(nested_ut)
 
         # Benign update-type config that does not weaken soak or set enabled:True passes.
         ok_ut = copy.deepcopy(data)
@@ -2971,20 +2964,60 @@ class TestWorkflowRunners(unittest.TestCase):
         digit = match.group(1) or match.group(2)
         return True, (int(digit) if digit else None)
 
+    @staticmethod
+    def _decode_yaml_single_quoted(raw: str) -> str:
+        """Decode YAML single-quoted escapes (``''`` -> ``'``) and line folding."""
+        out: list[str] = []
+        idx = 0
+        length = len(raw)
+        while idx < length:
+            ch = raw[idx]
+            if ch == "'" and idx + 1 < length and raw[idx + 1] == "'":
+                out.append("'")
+                idx += 2
+            elif ch == "\n":
+                idx += 1
+                while idx < length and raw[idx] in (" ", "\t"):
+                    idx += 1
+                out.append(" ")
+            elif ch == "\r":
+                idx += 1
+            else:
+                out.append(ch)
+                idx += 1
+        return "".join(out)
+
+    @classmethod
+    def _emit_quoted_yaml_token(cls, quote: str, raw: str) -> str:
+        """Decode and re-escape a YAML quoted scalar into a single-line literal."""
+        if quote == '"':
+            decoded = cls._decode_yaml_double_quoted_escapes(raw)
+            safe = (
+                decoded.replace("\\", "\\\\")
+                .replace('"', '\\"')
+                .replace("\n", "\\n")
+                .replace("\r", "\\r")
+            )
+            return f'"{safe}"'
+        decoded = cls._decode_yaml_single_quoted(raw)
+        safe = decoded.replace("'", "''").replace("\n", " ").replace("\r", " ")
+        return f"'{safe}'"
+
     @classmethod
     def _scan_yaml_lines(cls, text: str) -> list[tuple[int, str, bool]]:
         """Return ``(lineno, code_without_comments_and_decoded, in_block_scalar)`` per line.
 
         Tracks quote and flow-collection depth across lines so multiline quoted
-        flow mappings, JSON-style mappings without spaces after ``:``, plain-scalar
-        apostrophes after whitespace (``Build '90s app  # ...``), block scalars,
-        multiline double-quoted continuations, and hex/unicode escapes are handled.
+        scalars/keys, multiline flow mappings, JSON-style mappings without
+        spaces after ``:``, plain-scalar apostrophes (``Build '90s app``),
+        block scalars, and hex/unicode escapes are handled.
         """
         results: list[tuple[int, str, bool]] = []
         quote: str | None = None
-        double_buf: list[str] = []
-        double_start_line = 1
-        double_result_idx = 0
+        quote_buf: list[str] = []
+        quote_start_line = 1
+        quote_result_idx = 0
+        quote_node_indent = 0
         block_parent_indent: int | None = None
         block_indent: int | None = None
         flow_depth = 0
@@ -3017,52 +3050,48 @@ class TestWorkflowRunners(unittest.TestCase):
             length = len(line)
             at_node_start = True
             node_indent = indent
+            active_splice_idx: int | None = None
 
             while idx < length:
                 ch = line[idx]
                 if quote == '"':
                     if ch == "\\" and idx + 1 < length:
-                        double_buf.append(ch)
-                        double_buf.append(line[idx + 1])
+                        quote_buf.append(ch)
+                        quote_buf.append(line[idx + 1])
                         idx += 2
                         continue
                     if ch == '"':
-                        decoded = cls._decode_yaml_double_quoted_escapes(
-                            "".join(double_buf)
-                        )
-                        safe_decoded = (
-                            decoded.replace("\\", "\\\\")
-                            .replace('"', '\\"')
-                            .replace("\n", "\\n")
-                            .replace("\r", "\\r")
-                        )
-                        if lineno == double_start_line:
-                            out_chars.append(f'"{safe_decoded}"')
-                        else:
-                            start_ln, start_text, start_blk = results[
-                                double_result_idx
-                            ]
-                            results[double_result_idx] = (
-                                start_ln,
-                                f'{start_text}"{safe_decoded}"',
-                                start_blk,
-                            )
-                        double_buf.clear()
+                        token = cls._emit_quoted_yaml_token('"', "".join(quote_buf))
+                        out_chars.append(token)
+                        if lineno > quote_start_line:
+                            if active_splice_idx is None:
+                                active_splice_idx = quote_result_idx
+                            node_indent = quote_node_indent
+                        quote_buf.clear()
                         quote = None
                         at_node_start = False
                         idx += 1
                         continue
-                    double_buf.append(ch)
+                    quote_buf.append(ch)
                     idx += 1
                 elif quote == "'":
-                    out_chars.append(ch)
                     if ch == "'":
                         if idx + 1 < length and line[idx + 1] == "'":
-                            out_chars.append("'")
+                            quote_buf.append("''")
                             idx += 2
                             continue
+                        token = cls._emit_quoted_yaml_token("'", "".join(quote_buf))
+                        out_chars.append(token)
+                        if lineno > quote_start_line:
+                            if active_splice_idx is None:
+                                active_splice_idx = quote_result_idx
+                            node_indent = quote_node_indent
+                        quote_buf.clear()
                         quote = None
                         at_node_start = False
+                        idx += 1
+                        continue
+                    quote_buf.append(ch)
                     idx += 1
                 else:
                     if ch in (" ", "\t"):
@@ -3071,16 +3100,12 @@ class TestWorkflowRunners(unittest.TestCase):
                         continue
                     if ch == "#" and (idx == 0 or line[idx - 1] in (" ", "\t")):
                         break
-                    if ch == '"' and at_node_start:
-                        quote = '"'
-                        double_buf.clear()
-                        double_start_line = lineno
-                        double_result_idx = len(results)
-                        idx += 1
-                        continue
-                    if ch == "'" and at_node_start:
-                        quote = "'"
-                        out_chars.append(ch)
+                    if ch in ('"', "'") and at_node_start:
+                        quote = ch
+                        quote_buf.clear()
+                        quote_start_line = lineno
+                        quote_result_idx = len(results)
+                        quote_node_indent = node_indent
                         idx += 1
                         continue
                     out_chars.append(ch)
@@ -3127,23 +3152,26 @@ class TestWorkflowRunners(unittest.TestCase):
                         at_node_start = False
                     idx += 1
 
-            if quote == '"':
-                double_buf.append("\n")
+            if quote is not None:
+                quote_buf.append("\n")
 
-            results.append((lineno, "".join(out_chars), False))
+            if active_splice_idx is not None:
+                start_ln, start_text, start_blk = results[active_splice_idx]
+                results[active_splice_idx] = (
+                    start_ln,
+                    f"{start_text}{''.join(out_chars)}",
+                    start_blk,
+                )
+                results.append((lineno, "", False))
+            else:
+                results.append((lineno, "".join(out_chars), False))
 
-        if quote == '"' and double_buf:
-            decoded = cls._decode_yaml_double_quoted_escapes("".join(double_buf))
-            safe_decoded = (
-                decoded.replace("\\", "\\\\")
-                .replace('"', '\\"')
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
-            )
-            start_ln, start_text, start_blk = results[double_result_idx]
-            results[double_result_idx] = (
+        if quote is not None and quote_buf:
+            token = cls._emit_quoted_yaml_token(quote, "".join(quote_buf))
+            start_ln, start_text, start_blk = results[quote_result_idx]
+            results[quote_result_idx] = (
                 start_ln,
-                f'{start_text}"{safe_decoded}"',
+                f"{start_text}{token}",
                 start_blk,
             )
         return results
@@ -3155,30 +3183,72 @@ class TestWorkflowRunners(unittest.TestCase):
         return scanned[0][1] if scanned else line
 
     @classmethod
+    def _extract_action_repo_from_value(cls, raw_val: str) -> str | None:
+        """Extract ``owner/repo`` from a YAML ``uses:`` scalar value, or None."""
+        text = raw_val.strip()
+        if not text:
+            return None
+        if text[0] == '"' and len(text) >= 2 and text.endswith('"'):
+            text = cls._decode_yaml_double_quoted_escapes(text[1:-1]).strip()
+        elif text[0] == "'" and len(text) >= 2 and text.endswith("'"):
+            text = cls._decode_yaml_single_quoted(text[1:-1]).strip()
+        if not text:
+            return None
+        token = text.split()[0]
+        if token.startswith("./") or token.startswith("docker://"):
+            return None
+        repo = token.split("@", 1)[0]
+        parts = repo.split("/")
+        if len(parts) >= 2 and parts[0] and parts[1]:
+            return f"{parts[0]}/{parts[1]}"
+        return None
+
+    @classmethod
     def _collect_workflow_pinned_actions(cls, workflows_dir: Path) -> set[str]:
         """Extract owner/repo GitHub Actions referenced via ``uses:`` outside comments/block scalars."""
         actions: set[str] = set()
-        uses_re = re.compile(
-            r'(?:(?:^|\n)[ \t]*(?:-[ \t]*)?|\{[ \t]*|,[ \t]*)["\']?uses["\']?[ \t]*:[ \t]*(?:\n+[ \t]*(?=["\']))?["\']?([^"\'\s@#},]+)'
-        )
         for wf in sorted(workflows_dir.iterdir()):
             if not (wf.is_file() and wf.suffix in (".yml", ".yaml")):
                 continue
             text = wf.read_text(encoding="utf-8")
-            logical_lines: list[str] = []
-            for _lineno, code_line, in_block in cls._scan_yaml_lines(text):
+            flow_stack: list[str] = []
+            uses_indent: int | None = None
+            for _lineno, code_part, in_block in cls._scan_yaml_lines(text):
                 if in_block:
-                    logical_lines.append("")
-                else:
-                    logical_lines.append(code_line)
-            joined = "\n".join(logical_lines)
-            for match in uses_re.finditer(joined):
-                ref = match.group(1)
-                if ref.startswith("./") or ref.startswith("docker://"):
+                    if uses_indent is not None and code_part.strip():
+                        b_indent = len(code_part) - len(code_part.lstrip(" "))
+                        if b_indent > uses_indent:
+                            repo = cls._extract_action_repo_from_value(code_part)
+                            if repo:
+                                actions.add(repo)
+                            uses_indent = None
                     continue
-                parts = ref.split("/")
-                if len(parts) >= 2:
-                    actions.add(f"{parts[0]}/{parts[1]}")
+                stripped = code_part.lstrip(" ")
+                indent = len(code_part) - len(stripped)
+                if uses_indent is not None:
+                    if not stripped:
+                        continue
+                    if indent > uses_indent:
+                        repo = cls._extract_action_repo_from_value(stripped)
+                        if repo:
+                            actions.add(repo)
+                        uses_indent = None
+                        continue
+                    uses_indent = None
+                prev_stack = flow_stack
+                flow_stack = cls._update_yaml_flow_stack(code_part, prev_stack)
+                for _key, raw_tail in cls._extract_yaml_mapping_tails(
+                    code_part,
+                    frozenset({"uses"}),
+                    flow_stack=prev_stack,
+                ):
+                    tail = raw_tail.strip()
+                    if not tail or cls._parse_block_scalar_header(tail)[0]:
+                        uses_indent = indent
+                    else:
+                        repo = cls._extract_action_repo_from_value(tail)
+                        if repo:
+                            actions.add(repo)
         return actions
 
     @staticmethod
@@ -3871,6 +3941,10 @@ class TestWorkflowRunners(unittest.TestCase):
                 '      G: "escaped \\" # quote"  # old: ubuntu-22.04\n'
                 '      H: {"a":"val #1", "runs-on":"ubuntu-24.04"}  # old: ubuntu-22.04\n'
                 '      NOTE: "runs-on: ubuntu-22.04"\n'
+                "      SQ_RUNS_ON: 'line 1\n"
+                "        runs-on: ubuntu-22.04'\n"
+                "      SQ_BRACKET: 'line 1\n"
+                "        [literal text'\n"
                 "    steps:\n"
                 "      - name: Script\n"
                 "        run: |\n"
@@ -3924,6 +3998,8 @@ class TestWorkflowRunners(unittest.TestCase):
                 "    runs-on: ubuntu-24.04\n"
                 "    steps:\n"
                 "      - name: Check uses: fake/ignored\n"
+                '      - name: "Describe { uses: fake/action@v1 }"\n'
+                "      - name: 'Check { uses: fake/sq@v1 }'\n"
                 "        run: |2\n"
                 "            echo deeper first line\n"
                 "          uses: fake/block-scalar@v1\n"
@@ -3935,6 +4011,10 @@ class TestWorkflowRunners(unittest.TestCase):
                 "      - steps: [{uses: actions/upload-artifact@aaa}, {uses: actions/download-artifact@bbb}]\n"
                 '      - uses: "actions/\\\n'
                 '          setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"\n'
+                "      - uses:\n"
+                "          actions/labeler@v5\n"
+                "      - uses: >-\n"
+                "          actions/github-script@v7\n"
                 "      - uses: ./local/action\n",
                 encoding="utf-8",
             )
@@ -3947,6 +4027,8 @@ class TestWorkflowRunners(unittest.TestCase):
                     "actions/upload-artifact",
                     "actions/download-artifact",
                     "actions/setup-node",
+                    "actions/labeler",
+                    "actions/github-script",
                 },
             )
 
@@ -3960,6 +4042,8 @@ class TestWorkflowRunners(unittest.TestCase):
             '    runs-on: "ubuntu-22.04 # inside quotes"\n',
             "    runs-on: 'it''s # ubuntu-22.04'\n",
             '    runs-on: "ubuntu-\\\n      22.04"\n',
+            '    "runs-\\\n      on": ubuntu-22.04\n',
+            "    env:\n      NOTE: 'line 1\n        [literal text'\n    runs-on: ubuntu-22.04\n",
             "    runs-on: >-\n      ubuntu-22.04\n",
             "    runs-on: |-\n      ubuntu-${{ matrix.ver }}\n",
             '    runs-on: "\\x75buntu-\\u00322.04"\n',
