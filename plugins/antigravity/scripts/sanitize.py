@@ -218,21 +218,24 @@ _SK_GENERIC_UNBOUNDED_RE = re.compile(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}
 _SK_GENERIC_PREFIX_RE = re.compile(r"sk-(?:proj-|svcacct-)?")
 
 # Bearer / Basic auth headers (zero backreferences -> strictly O(n)).
-# Also matches a glued `[REDACTED...]<tail>` so Pass 2 in redact_diagnostic
-# masks secret tails left behind after NUL clamping while remaining idempotent
-# on standalone `[REDACTED]`.
-_BEARER_BASIC_RE = re.compile(
-    r"(?i)\b(Bearer|Basic)([ \t]+)"
-    r"(?:\"[A-Za-z0-9._~+/=-]{6,}\"|'[A-Za-z0-9._~+/=-]{6,}'"
-    r"|\[REDACTED(?::[a-z0-9-]+)?\][A-Za-z0-9._~+/=-]+"
-    r"|[A-Za-z0-9._~+/=-]{6,})"
+# Also matches a glued `[REDACTED...]<tail>` (quoted or unquoted, never a lone
+# trailing sentence '.') so Pass 2 in redact_diagnostic masks secret tails left
+# behind after NUL clamping while remaining strictly idempotent.
+_BEARER_REDACTED_TAIL = (
+    r"\[REDACTED(?::[a-z0-9-]+)?\]"
+    r"(?:[A-Za-z0-9_~+/=-]|\.[A-Za-z0-9._~+/=-])[A-Za-z0-9._~+/=-]*"
 )
-_BEARER_BASIC_SCHEME_RE = re.compile(r"(?i)(?:Bearer|Basic)")
-_BEARER_BASIC_VAL_RE = re.compile(
-    r"\"[A-Za-z0-9._~+/=-]{6,}\"|'[A-Za-z0-9._~+/=-]{6,}'"
-    r"|\[REDACTED(?::[a-z0-9-]+)?\][A-Za-z0-9._~+/=-]+"
+_BEARER_BASIC_VAL_BODY = (
+    rf"\"(?:[A-Za-z0-9._~+/=-]{{6,}}|{_BEARER_REDACTED_TAIL})\""
+    rf"|'(?:[A-Za-z0-9._~+/=-]{{6,}}|{_BEARER_REDACTED_TAIL})'"
+    rf"|{_BEARER_REDACTED_TAIL}"
     r"|[A-Za-z0-9._~+/=-]{6,}"
 )
+_BEARER_BASIC_RE = re.compile(
+    rf"(?i)\b(Bearer|Basic)([ \t]+)(?:{_BEARER_BASIC_VAL_BODY})"
+)
+_BEARER_BASIC_SCHEME_RE = re.compile(r"(?i)(?:Bearer|Basic)")
+_BEARER_BASIC_VAL_RE = re.compile(_BEARER_BASIC_VAL_BODY)
 
 # URL userinfo credentials: scheme://user:pass@host.
 _URL_USERINFO_RE = re.compile(
@@ -1784,7 +1787,10 @@ def _advance_cli_quote_cursor(
     if ch == '"' and not sq_open:
       dq_open ^= 1
     elif ch == "'" and not dq_open:
-      sq_open ^= 1
+      if sq_open:
+        sq_open = 0
+      elif _is_single_quote_opener(text, pos):
+        sq_open = 1
     pos += 1
   cursor[0] = pos
   cursor[1] = dq_open
@@ -1802,6 +1808,7 @@ def _scan_assign_val_end(
     *,
     stop_at_start_nul: bool = False,
     quote_cursor: list[int] | None = None,
+    quote_find_cache: dict[str, tuple[int, int]] | None = None,
 ) -> int:
   """Scans quoted or unquoted assignment value end monotonically in O(value_len)."""
   n = len(text)
@@ -1886,7 +1893,7 @@ def _scan_assign_val_end(
         # Never treat a closing quote of an enclosing JSON string or shell
         # command as opening an embedded quoted assignment value.
         can_open_embedded = (
-            (q == '"' and not dq_open and not sq_open)
+            (q == '"' and not dq_open)
             or (q == "'" and not sq_open)
         )
         if can_open_embedded:
@@ -1896,7 +1903,14 @@ def _scan_assign_val_end(
             q_limit = min(line_cache[0], n)
           else:
             q_limit = min(_line_stop(text, i + 2), n)
-          q_end = text.find(q, i + 2, q_limit)
+          outer_q = "'" if (q == '"' and sq_open) else ('"' if (q == "'" and dq_open) else "")
+          if outer_q:
+            outer_end = _find_cached(
+                text, outer_q, i + 2, q_limit, quote_find_cache
+            )
+            if outer_end != -1:
+              q_limit = outer_end
+          q_end = _find_cached(text, q, i + 2, q_limit, quote_find_cache)
           if q_end != -1:
             return q_end + 1
     i += 1
@@ -2415,6 +2429,7 @@ def _collect_redaction_spans(
   cli_line_cache = [-1]
   cli_no_quote: dict[str, int] = {}
   cli_quote_cursor = [0, 0, 0]
+  cli_quote_find_cache: dict[str, tuple[int, int]] = {}
   if "--" in text:
     cli_pos = 0
     while cli_pos < n:
@@ -2457,6 +2472,7 @@ def _collect_redaction_spans(
               cli_no_quote,
               nul_bounds,
               quote_cursor=cli_quote_cursor,
+              quote_find_cache=cli_quote_find_cache,
           )
           if val_end <= b:
             continue
@@ -2500,6 +2516,7 @@ def _collect_redaction_spans(
             nul_bounds,
             stop_at_start_nul=True,
             quote_cursor=cli_quote_cursor,
+            quote_find_cache=cli_quote_find_cache,
         )
         if val_end <= val_start:
           cli_pos = dd if dd != -1 else val_start

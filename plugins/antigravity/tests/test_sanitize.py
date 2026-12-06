@@ -2834,6 +2834,164 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertLessEqual(end, 20)
     self.assertEqual(end, 20)
 
+  def test_quoted_bearer_basic_nul_diagnostics_and_sentence_period_idempotency(
+      self,
+  ) -> None:
+    quoted_nul_cases = (
+        (
+            "dq_bearer_interior_nul",
+            'Bearer "abcdef\x00ghijkl99"',
+            ("abcdef", "ghijkl99"),
+            "Bearer [REDACTED]",
+        ),
+        (
+            "sq_bearer_interior_nul",
+            "Bearer 'abcdef\x00ghijkl99'",
+            ("abcdef", "ghijkl99"),
+            "Bearer [REDACTED]",
+        ),
+        (
+            "dq_basic_interior_nul",
+            'Basic "dXNlcjp\x00wYXNzOTk="',
+            ("dXNlcjp", "wYXNzOTk"),
+            "Basic [REDACTED]",
+        ),
+        (
+            "sq_basic_interior_nul",
+            "Basic 'dXNlcjp\x00wYXNzOTk='",
+            ("dXNlcjp", "wYXNzOTk"),
+            "Basic [REDACTED]",
+        ),
+        (
+            "dq_bearer_trailing_nul",
+            'Bearer "abcdef\x00"',
+            ("abcdef",),
+            'Bearer "[REDACTED]"',
+        ),
+        (
+            "unquoted_bearer_nul_dot_tail",
+            "Bearer abcdef\x00.ghijkl99",
+            ("abcdef", "ghijkl99"),
+            "Bearer [REDACTED]",
+        ),
+    )
+    for label, raw, forbidden, expected in quoted_nul_cases:
+      with self.subTest(case=label):
+        out = sanitize.redact_diagnostic(raw, max_chars=500)
+        for part in forbidden:
+          self.assertNotIn(part, out)
+        self.assertNotIn("\x00", out)
+        self.assertEqual(out, expected)
+        self.assertEqual(sanitize.redact_diagnostic(out, max_chars=500), out)
+        idem = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=idem), out)
+        self.assertEqual(idem.redactions, 0)
+
+    # Already-redacted Bearer/Basic tokens followed by sentence punctuation
+    # MUST NOT be re-redacted or lose the trailing period.
+    for prose in (
+        "Auth failed: Bearer [REDACTED].",
+        "Auth failed: Basic [REDACTED].",
+        "Auth failed: Bearer [REDACTED:google-oauth-token].",
+    ):
+      with self.subTest(prose=prose):
+        st = sanitize.SanitizeStats()
+        out = sanitize.redact_text(prose, stats=st)
+        self.assertEqual(out, prose)
+        self.assertEqual(st.redactions, 0)
+
+  def test_cli_embedded_quotes_after_apostrophes_and_outer_shell_quotes(
+      self,
+  ) -> None:
+    cases = (
+        (
+            "prose_apostrophe_then_dq_embedded_cli",
+            "don't fail: --api-key -foo=\"secret_val\" --token=bar",
+            ("secret_val", "bar"),
+            "don't fail: --api-key [REDACTED] --token=[REDACTED]",
+        ),
+        (
+            "prose_apostrophe_then_sq_embedded_cli",
+            "don't run curl --api-key user='secret token'",
+            ("secret token", "secret", "token"),
+            "don't run curl --api-key [REDACTED]",
+        ),
+        (
+            "outer_sq_shell_with_dq_embedded_cli",
+            "sh -c 'curl --api-key user=\"secret token\"'",
+            ("secret token", "secret", "token"),
+            "sh -c 'curl --api-key [REDACTED]'",
+        ),
+        (
+            "outer_dq_shell_with_sq_embedded_cli",
+            'sh -c "curl --api-key user=\'secret token\'"',
+            ("secret token", "secret", "token"),
+            'sh -c "curl --api-key [REDACTED]"',
+        ),
+        (
+            "outer_sq_shell_with_dq_embedded_cli_and_second_flag",
+            "sh -c 'curl --api-key user=\"secret\" && curl --token SECRET2'",
+            ("secret", "SECRET2"),
+            "sh -c 'curl --api-key [REDACTED] && curl --token [REDACTED]'",
+        ),
+        (
+            "outer_sq_shell_with_unclosed_eq_dq_does_not_cross_outer_sq",
+            'sh -c \'curl --token dXNlcjpwYXNz="\' && curl --api-key "SECRET_2"',
+            ("dXNlcjpwYXNz", "SECRET_2"),
+            'sh -c \'curl --token [REDACTED]"\' && curl --api-key [REDACTED]',
+        ),
+        (
+            "outer_dq_shell_with_unclosed_eq_sq_does_not_cross_outer_dq",
+            "sh -c \"curl --token dXNlcjpwYXNz='\" && curl --api-key 'SECRET_2'",
+            ("dXNlcjpwYXNz", "SECRET_2"),
+            "sh -c \"curl --token [REDACTED]'\" && curl --api-key [REDACTED]",
+        ),
+        (
+            "json_padded_b64_preserves_json_structure",
+            '{"cmd": "--api-key dXNlcjpwYXNz=", "status": "ok"}',
+            ("dXNlcjpwYXNz",),
+            '{"cmd": "--api-key [REDACTED]", "status": "ok"}',
+        ),
+        (
+            "shell_dq_padded_b64_preserves_subsequent_secret_redaction",
+            'sh -c "curl --token dXNlcjpwYXNz=" && curl --api-key "SECRET_2"',
+            ("dXNlcjpwYXNz", "SECRET_2"),
+            'sh -c "curl --token [REDACTED]" && curl --api-key [REDACTED]',
+        ),
+    )
+    for label, raw, forbidden, expected in cases:
+      with self.subTest(case=label):
+        out_rt = sanitize.redact_text(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, out_rt)
+        self.assertEqual(out_rt, expected)
+        idem = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out_rt, stats=idem), out_rt)
+        self.assertEqual(idem.redactions, 0)
+
+        out_rd = sanitize.redact_diagnostic(raw, max_chars=500)
+        for secret in forbidden:
+          self.assertNotIn(secret, out_rd)
+        self.assertEqual(out_rd, expected)
+
+    # Repeated embedded quoted CLI values inside one outer single-quoted shell
+    # string MUST scale linearly (no quadratic rescan for the outer closer).
+    def _measure_nested_cli_work(count: int) -> tuple[int, str]:
+      wp = _WorkStr("sh -c '" + ("curl --api-key a=\"sec\" && " * count) + "true'")
+      out = sanitize.redact_text(wp)
+      return wp.find_calls + wp.find_scanned_chars, out
+
+    w_small, _ = _measure_nested_cli_work(100)
+    w_large, out_large = _measure_nested_cli_work(400)
+    self.assertNotIn("sec", out_large)
+    self.assertGreater(w_small, 0)
+    self.assertGreater(w_large, 0)
+    self.assertLessEqual(
+        w_large / w_small,
+        5.5,
+        f"Non-linear nested CLI quote scan: small={w_small} large={w_large}",
+    )
+
 
 if __name__ == "__main__":
   unittest.main()
