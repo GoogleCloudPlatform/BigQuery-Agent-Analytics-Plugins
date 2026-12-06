@@ -887,7 +887,13 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     model_pos = step1_sql.find(
         "IF(NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL, 0, 1) ASC"
     )
-    user_id_pos = step1_sql.find("WHEN user_id IS NOT NULL AND user_id != ''")
+    latency_pos = step1_sql.find("IF(latency_ms IS NOT NULL, 0, 1) ASC")
+    user_id_named_pos = step1_sql.find(
+        "WHEN user_id IS NOT NULL AND user_id != '' AND user_id != '(unknown)' THEN 0"
+    )
+    user_id_sentinel_pos = step1_sql.find(
+        "WHEN user_id IS NOT NULL AND user_id != '' THEN 1"
+    )
     attr_len_pos = step1_sql.find(
         "LENGTH(COALESCE(TO_JSON_STRING(attributes), '')) DESC"
     )
@@ -901,7 +907,9 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         ("_norm_prompt_token_count DESC", norm_prompt_desc_pos),
         ("raw_uncached_input_token_count presence", uncached_present_pos),
         ("model presence", model_pos),
-        ("user_id presence", user_id_pos),
+        ("latency presence", latency_pos),
+        ("attributed user_id branch", user_id_named_pos),
+        ("sentinel user_id branch", user_id_sentinel_pos),
         ("attributes length", attr_len_pos),
     ):
       self.assertGreaterEqual(pos, 0, f"Missing {label} tie-breaker in Step 1")
@@ -913,8 +921,10 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     self.assertLess(norm_prompt_present_pos, norm_prompt_desc_pos)
     self.assertLess(norm_prompt_desc_pos, uncached_present_pos)
     self.assertLess(uncached_present_pos, model_pos)
-    self.assertLess(model_pos, user_id_pos)
-    self.assertLess(user_id_pos, attr_len_pos)
+    self.assertLess(model_pos, latency_pos)
+    self.assertLess(latency_pos, user_id_named_pos)
+    self.assertLess(user_id_named_pos, user_id_sentinel_pos)
+    self.assertLess(user_id_sentinel_pos, attr_len_pos)
     self.assertIn("COALESCE(TO_JSON_STRING(attributes), '') DESC", step1_sql)
     self.assertIn("COALESCE(TO_JSON_STRING(content), '') DESC", step1_sql)
     self.assertNotRegex(step1_sql, r"\bevent_id\s+ASC\b")
@@ -2190,24 +2200,26 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"one-time authorized view registration on `agent_analytics_raw`.*"
-        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*"
-        r"(?:(?!\.\s).)*on `agent_analytics_raw`",
+        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*.*"
+        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
     )
     self.assertRegex(
         recipe_c_norm.lower(),
-        r"later `create or replace view` updates of the 4 already-authorized rollup views.*"
-        r"on \*\*`agent_analytics_reporting`\*\*(?:(?!\.\s).)*`bigquery\.datasets\.update`\*\* on `agent_analytics_reporting`.*"
-        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
+        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
+        r"\*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views "
+        r"require \*\*`bigquery\.datasets\.setiampolicy`\*\*(?:(?!\.\s).)*on \*\*`agent_analytics_raw`\*\*",
     )
-    self.assertRegex(
+    self.assertIn(
+        "no `bigquery.datasets.update` grant is needed on `agent_analytics_reporting`",
         recipe_c_norm.lower(),
-        r"on \*\*`agent_analytics_raw`\*\*(?:(?!\.\s).)*requires only `roles/bigquery\.dataviewer` \(`bigquery\.tables\.getdata`\)"
-        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `agent_analytics_raw`",
     )
     self.assertNotRegex(
         recipe_c_norm.lower(),
-        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
+        r"requires only `roles/bigquery\.dataviewer`(?:(?!\.\s).)*on `agent_analytics_raw`",
+    )
+    self.assertNotRegex(
+        recipe_c_norm.lower(),
+        r"grant `roles/bigquery\.dataeditor` \+ minimal custom `\{bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `agent_analytics_reporting`",
     )
     self.assertNotIn(
         "fine-grained dataset acls**: initial registration uses bigquery.datasets.get + bigquery.datasets.update",
@@ -3676,9 +3688,9 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       self.assertEqual(f_res["by_model"][0]["total_token_count"], 1015)
       self.assertEqual(f_res["by_model"][0]["cached_content_token_count"], 1000)
 
-    # Pair G: Non-empty attributed user_id beats NULL / '(unknown)' on
+    # Pair G: Non-empty attributed user_id beats NULL / "" / '(unknown)' on
     # otherwise identical duplicate rows in both row orderings.
-    for anon_uid in (None, "(unknown)"):
+    for anon_uid in (None, "", "(unknown)"):
       anon_row = schema.make_row(
           event_type="LLM_RESPONSE",
           session_id="sess-rank-7",
@@ -3723,6 +3735,362 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         g_res = _eval_views_in_sqlite(ordered_rows)
         self.assertEqual(len(g_res["dedup"]), 1)
         self.assertEqual(g_res["dedup"][0]["user_id"], "alice@example.com")
+
+    # Pair H: Measured latency beats NULL latency on otherwise identical
+    # duplicate rows in both row orderings.
+    no_lat_row = schema.make_row(
+        event_type="LLM_RESPONSE",
+        session_id="sess-rank-8",
+        invocation_id="sess-rank-8:inv-1",
+        event_id="evt-rank-latency",
+        timestamp="2026-12-03T13:07:00.000000Z",
+        user_id="alice@example.com",
+        latency_ms=None,
+        content={"content": "Ok", "content_bytes": 2},
+        attributes={
+            "source": "MODEL",
+            "model": "gemini-2.5-pro",
+            "agy_project": "proj-rank-latency",
+            "usage_metadata": {
+                "prompt_token_count": 10,
+                "uncached_input_token_count": 10,
+                "candidates_token_count": 5,
+                "total_token_count": 15,
+            },
+        },
+    )
+    measured_lat_row = schema.make_row(
+        event_type="LLM_RESPONSE",
+        session_id="sess-rank-8",
+        invocation_id="sess-rank-8:inv-1",
+        event_id="evt-rank-latency",
+        timestamp="2026-12-03T13:07:00.000000Z",
+        user_id="alice@example.com",
+        latency_ms={"total_ms": 250},
+        content={"content": "Ok", "content_bytes": 2},
+        attributes={
+            "source": "MODEL",
+            "model": "gemini-2.5-pro",
+            "agy_project": "proj-rank-latency",
+            "usage_metadata": {
+                "prompt_token_count": 10,
+                "uncached_input_token_count": 10,
+                "candidates_token_count": 5,
+                "total_token_count": 15,
+            },
+        },
+    )
+    for ordered_rows in (
+        [no_lat_row, measured_lat_row],
+        [measured_lat_row, no_lat_row],
+    ):
+      h_res = _eval_views_in_sqlite(ordered_rows)
+      self.assertEqual(len(h_res["dedup"]), 1)
+      self.assertEqual(h_res["dedup"][0]["total_latency_ms"], 250)
+
+    # 5b. Matched hook model carry-over when transcript omits model:
+    # - Unambiguous match fills missing/empty transcript model while preserving
+    #   transcript event_id, timestamp, step_index, and token counts.
+    for missing_model in (None, ""):
+      t_attrs: dict[str, object] = {
+          "source": "MODEL",
+          "step_type": "PLANNER_RESPONSE",
+          "step_index": 7,
+          "call_index": 0,
+          "agy_project": "proj-model-fill",
+          "usage_metadata": {
+              "prompt_token_count": 8,
+              "uncached_input_token_count": 8,
+              "candidates_token_count": 4,
+              "total_token_count": 12,
+          },
+      }
+      if missing_model is not None:
+        t_attrs["model"] = missing_model
+      model_fill_pair = [
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-model-fill",
+              invocation_id="sess-model-fill:inv-1",
+              event_id="evt-mf-transcript",
+              timestamp="2026-12-03T14:00:00.000000Z",
+              content={"content": "Done.", "content_bytes": 5},
+              attributes=t_attrs,
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-model-fill",
+              invocation_id="sess-model-fill:inv-1",
+              event_id="evt-mf-hook",
+              timestamp="2026-12-03T14:00:01.000000Z",
+              content={"content": "Done.", "content_bytes": 5},
+              attributes={
+                  "source": "hook",
+                  "model": "model-a",
+                  "call_index": 0,
+                  "agy_project": "proj-model-fill",
+              },
+          ),
+      ]
+      mf_res = _eval_views_in_sqlite(model_fill_pair)
+      self.assertEqual(len(mf_res["dedup"]), 1)
+      self.assertEqual(mf_res["dedup"][0]["event_id"], "evt-mf-transcript")
+      self.assertEqual(mf_res["dedup"][0]["step_index"], 7)
+      self.assertEqual(mf_res["dedup"][0]["model"], "model-a")
+      self.assertEqual(mf_res["dedup"][0]["total_token_count"], 12)
+      self.assertEqual(
+          [
+              (r["model"], r["llm_calls"], r["total_token_count"])
+              for r in mf_res["by_model"]
+          ],
+          [("model-a", 1, 12)],
+      )
+
+    # - Transcript with its own non-empty model always keeps its own model.
+    own_model_pair = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-own-model",
+            invocation_id="sess-own-model:inv-1",
+            event_id="evt-om-transcript",
+            timestamp="2026-12-03T14:01:00.000000Z",
+            content={"content": "Own.", "content_bytes": 4},
+            attributes={
+                "source": "MODEL",
+                "step_type": "PLANNER_RESPONSE",
+                "call_index": 0,
+                "model": "model-own",
+                "agy_project": "proj-own-model",
+                "usage_metadata": {
+                    "prompt_token_count": 10,
+                    "uncached_input_token_count": 10,
+                    "candidates_token_count": 10,
+                    "total_token_count": 20,
+                },
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-own-model",
+            invocation_id="sess-own-model:inv-1",
+            event_id="evt-om-hook",
+            timestamp="2026-12-03T14:01:01.000000Z",
+            content={"content": "Own.", "content_bytes": 4},
+            attributes={
+                "source": "hook",
+                "call_index": 0,
+                "agy_project": "proj-own-model",
+            },
+        ),
+    ]
+    om_res = _eval_views_in_sqlite(own_model_pair)
+    self.assertEqual(len(om_res["dedup"]), 1)
+    self.assertEqual(om_res["dedup"][0]["model"], "model-own")
+    self.assertEqual(
+        [
+            (r["model"], r["llm_calls"], r["total_token_count"])
+            for r in om_res["by_model"]
+        ],
+        [("model-own", 1, 20)],
+    )
+
+    # - Ambiguous competing hooks with different models must NOT mis-attribute
+    #   a model onto a model-less transcript.
+    ambig_model_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-ambig-model",
+            invocation_id="sess-ambig-model:inv-1",
+            event_id="evt-am-transcript",
+            timestamp="2026-12-03T14:02:00.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "source": "MODEL",
+                "step_type": "PLANNER_RESPONSE",
+                "call_index": 0,
+                "agy_project": "proj-ambig-model",
+                "usage_metadata": {
+                    "prompt_token_count": 8,
+                    "uncached_input_token_count": 8,
+                    "candidates_token_count": 4,
+                    "total_token_count": 12,
+                },
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-ambig-model",
+            invocation_id="sess-ambig-model:inv-1",
+            event_id="evt-am-hook-a",
+            timestamp="2026-12-03T14:02:01.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "source": "hook",
+                "model": "model-a",
+                "call_index": 0,
+                "agy_project": "proj-ambig-model",
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-ambig-model",
+            invocation_id="sess-ambig-model:inv-1",
+            event_id="evt-am-hook-b",
+            timestamp="2026-12-03T14:02:02.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "source": "hook",
+                "model": "model-b",
+                "call_index": 0,
+                "agy_project": "proj-ambig-model",
+            },
+        ),
+    ]
+    am_res = _eval_views_in_sqlite(ambig_model_rows)
+    am_transcript = [r for r in am_res["dedup"] if r["event_id"] == "evt-am-transcript"]
+    self.assertEqual(len(am_transcript), 1)
+    self.assertIsNone(am_transcript[0]["model"])
+    am_by_model = {r["model"]: r["total_token_count"] for r in am_res["by_model"]}
+    self.assertEqual(am_by_model.get("(unknown)"), 12)
+
+    # - Pass 1 + Pass 2 cascade: once hook-b pairs with transcript-b in Pass 1,
+    #   hook-a is the sole residual candidate for model-less transcript-a in Pass 2.
+    cascade_model_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-cascade-model",
+            invocation_id="sess-cascade-model:inv-1",
+            event_id="evt-cm-t1",
+            timestamp="2026-12-03T14:03:00.000000Z",
+            content={"content": "One.", "content_bytes": 4},
+            attributes={
+                "source": "MODEL",
+                "step_type": "PLANNER_RESPONSE",
+                "call_index": 0,
+                "agy_project": "proj-cascade-model",
+                "usage_metadata": {
+                    "prompt_token_count": 8,
+                    "uncached_input_token_count": 8,
+                    "candidates_token_count": 4,
+                    "total_token_count": 12,
+                },
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-cascade-model",
+            invocation_id="sess-cascade-model:inv-1",
+            event_id="evt-cm-t2",
+            timestamp="2026-12-03T14:03:00.500000Z",
+            content={"content": "Two.", "content_bytes": 4},
+            attributes={
+                "source": "MODEL",
+                "step_type": "PLANNER_RESPONSE",
+                "call_index": 0,
+                "model": "model-b",
+                "agy_project": "proj-cascade-model",
+                "usage_metadata": {
+                    "prompt_token_count": 20,
+                    "uncached_input_token_count": 20,
+                    "candidates_token_count": 10,
+                    "total_token_count": 30,
+                },
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-cascade-model",
+            invocation_id="sess-cascade-model:inv-1",
+            event_id="evt-cm-h1",
+            timestamp="2026-12-03T14:03:01.000000Z",
+            content={"content": "One.", "content_bytes": 4},
+            attributes={
+                "source": "hook",
+                "model": "model-a",
+                "call_index": 0,
+                "agy_project": "proj-cascade-model",
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-cascade-model",
+            invocation_id="sess-cascade-model:inv-1",
+            event_id="evt-cm-h2",
+            timestamp="2026-12-03T14:03:02.000000Z",
+            content={"content": "Two.", "content_bytes": 4},
+            attributes={
+                "source": "hook",
+                "model": "model-b",
+                "call_index": 0,
+                "agy_project": "proj-cascade-model",
+            },
+        ),
+    ]
+    cm_res = _eval_views_in_sqlite(cascade_model_rows)
+    self.assertEqual(len(cm_res["dedup"]), 2)
+    self.assertEqual(
+        sorted(
+            (r["model"], r["llm_calls"], r["total_token_count"])
+            for r in cm_res["by_model"]
+        ),
+        [("model-a", 1, 12), ("model-b", 1, 30)],
+    )
+
+    # - Unmatched hook's model must not leak when the winning matched hook has
+    #   no model.
+    unmatched_hook_model_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-no-leak-model",
+            invocation_id="sess-no-leak-model:inv-1",
+            event_id="evt-nlm-t1",
+            timestamp="2026-12-03T14:04:00.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "source": "MODEL",
+                "step_type": "PLANNER_RESPONSE",
+                "call_index": 0,
+                "agy_project": "proj-no-leak-model",
+                "usage_metadata": {
+                    "prompt_token_count": 8,
+                    "uncached_input_token_count": 8,
+                    "candidates_token_count": 4,
+                    "total_token_count": 12,
+                },
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-no-leak-model",
+            invocation_id="sess-no-leak-model:inv-1",
+            event_id="evt-nlm-h-null",
+            timestamp="2026-12-03T14:04:01.000000Z",
+            content={"content": "Done.", "content_bytes": 5},
+            attributes={
+                "source": "hook",
+                "call_index": 0,
+                "agy_project": "proj-no-leak-model",
+            },
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-no-leak-model",
+            invocation_id="sess-no-leak-model:inv-1",
+            event_id="evt-nlm-h-other",
+            timestamp="2026-12-03T14:04:05.000000Z",
+            content={"content": "Other.", "content_bytes": 6},
+            attributes={
+                "source": "hook",
+                "model": "model-other",
+                "call_index": 0,
+                "agy_project": "proj-no-leak-model",
+            },
+        ),
+    ]
+    nlm_res = _eval_views_in_sqlite(unmatched_hook_model_rows)
+    nlm_transcript = [r for r in nlm_res["dedup"] if r["event_id"] == "evt-nlm-t1"]
+    self.assertEqual(len(nlm_transcript), 1)
+    self.assertIsNone(nlm_transcript[0]["model"])
 
     # 6. Negative / mutation checks: bypassing any dedup predicate or restoring
     # the old coarse/length-first clauses MUST fail.
@@ -4305,24 +4673,26 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertNotRegex(" ".join(text.split()).lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertRegex(
         prereq_norm.lower(),
-        r"one-time authorized view registration on `\{raw_dataset\}`.*"
-        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*"
-        r"(?:(?!\.\s).)*on `\{project\}\.\{raw_dataset\}`",
+        r"default dataset acls(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `\{project\}\.\{raw_dataset\}`.*"
+        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
     )
     self.assertRegex(
         prereq_norm.lower(),
-        r"later `create or replace view` updates of the 4 already-authorized rollup views in `\{dataset\}`.*"
-        r"on \*\*`\{dataset\}`\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.update`\*\* on `\{dataset\}`.*"
-        r"`roles/bigquery\.dataeditor` does \*\*not\*\* include `bigquery\.datasets\.update`",
+        r"fine-grained dataset acls(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
+        r"\*\*and\*\* later `create or replace view` upgrades of the 4 authorized rollup views "
+        r"require \*\*`bigquery\.datasets\.setiampolicy`\*\*(?:(?!\.\s).)*on `\{project\}\.\{raw_dataset\}`",
     )
-    self.assertRegex(
+    self.assertIn(
+        "no `bigquery.datasets.update` grant is needed on `{dataset}`",
         prereq_norm.lower(),
-        r"on \*\*`\{raw_dataset\}`\*\*(?:(?!\.\s).)*requires only `bigquery\.tables\.getdata` \(`roles/bigquery\.dataviewer`\)"
-        r"(?:(?!\.\s).)*does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\{raw_dataset\}`",
     )
     self.assertNotRegex(
         prereq_norm.lower(),
-        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
+        r"requires only `bigquery\.tables\.getdata`(?:(?!\.\s).)*on `\{raw_dataset\}`",
+    )
+    self.assertNotRegex(
+        prereq_norm.lower(),
+        r"grant `roles/bigquery\.dataeditor` \+ minimal custom `\{bigquery\.datasets\.update\}`(?:(?!\.\s).)*on `\{dataset\}`",
     )
     self.assertNotIn(
         "initial authorized view registration still uses `bigquery.datasets.get` + `bigquery.datasets.update`",
@@ -4336,24 +4706,26 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq update --update_mode=UPDATE_ACL", deploy_norm)
     self.assertRegex(
         deploy_norm.lower(),
-        r"one-time authorized view registration on `\$\{raw_dataset\}`.*"
-        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*`bigquery\.datasets\.setiampolicy`\*\*"
-        r"(?:(?!\.\s).)*on `\$\{raw_dataset\}`",
+        r"under \*\*default dataset acls\*\*(?:(?!\.\s).)*`\{bigquery\.datasets\.get, bigquery\.datasets\.update\}`(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*.*"
+        r"\*\*both\*\* initial authorized view registration and later `create or replace view` upgrades",
     )
     self.assertRegex(
         deploy_norm.lower(),
-        r"later `create or replace view` updates of the 4 already-authorized rollup views.*"
-        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*.*"
-        r"`roles/bigquery\.dataeditor` alone does \*\*not\*\* include `bigquery\.datasets\.update`",
+        r"under \*\*fine-grained dataset acls\*\*(?:(?!\.\s).)*\*\*both\*\* initial authorized view registration "
+        r"\*\*and\*\* later `create or replace view` upgrades require \*\*`bigquery\.datasets\.setiampolicy`\*\*"
+        r"(?:(?!\.\s).)*on \*\*`\$\{raw_dataset\}`\*\*",
     )
-    self.assertRegex(
+    self.assertIn(
+        "no `bigquery.datasets.update` grant is needed on `${dataset}`",
         deploy_norm.lower(),
-        r"updating an already-authorized view's sql does \*\*not\*\* require "
-        r"`bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\$\{raw_dataset\}`",
     )
     self.assertNotRegex(
         deploy_norm.lower(),
-        r"both\*\* initial authorized view registration \*\*and\*\* later `create or replace view` upgrades.*`bigquery\.datasets\.setiampolicy`",
+        r"and `bigquery\.datasets\.update`\*\* on \*\*`\$\{dataset\}`\*\*",
+    )
+    self.assertNotRegex(
+        deploy_norm.lower(),
+        r"does \*\*not\*\* require `bigquery\.datasets\.update` or `bigquery\.datasets\.setiampolicy` on `\$\{raw_dataset\}`",
     )
     self.assertNotIn(
         "suffices for initial authorized view registration and—under **default dataset acls**",

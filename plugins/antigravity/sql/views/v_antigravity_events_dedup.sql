@@ -50,11 +50,14 @@
 --      are kept rather than collapsed on equal reply text or byte counts so
 --      continuation calls with identical replies stay visible.
 --      Unsuppressed hook-only fallback rows are flagged with
---      `is_hook_fallback = TRUE`. Current `v0.1.0` hook writers do not yet
---      stamp `call_index`/`step_index` on `PostInvocation` fallback rows, so
---      model-less fallbacks are filtered from `v_antigravity_daily_usage_by_model`
---      via `is_hook_fallback` today while model-bearing late-flush pairs
---      collapse once writer-side `call_index` is present.
+--      `is_hook_fallback = TRUE`. Current hook writers populate
+--      `call_index`/`step_index` on `PostInvocation` fallback and
+--      `PLANNER_RESPONSE` rows so late-flush pairs collapse cleanly (and when
+--      a matched transcript omits `model`, `model` is filled from the
+--      unambiguous matched hook while keeping the transcript's identity and
+--      tokens); older rows that omit correlation IDs stay visible, with
+--      model-less fallbacks filtered from `v_antigravity_daily_usage_by_model`
+--      via `is_hook_fallback`.
 --
 -- Legacy token normalization:
 --   Current writer rows populate `usage_metadata.uncached_input_token_count`
@@ -498,7 +501,8 @@ hook_fallback_pass2_matched_cte AS (
   SELECT
     session_id,
     invocation_id,
-    hook_row_seq
+    hook_row_seq,
+    transcript_row_seq
   FROM hook_fallback_pass2_candidates_cte
   QUALIFY ROW_NUMBER() OVER (
     PARTITION BY session_id, invocation_id, transcript_row_seq
@@ -515,14 +519,54 @@ matched_hook_fallbacks_cte AS (
   SELECT
     session_id,
     invocation_id,
-    hook_row_seq
+    hook_row_seq,
+    transcript_row_seq
   FROM hook_fallback_pass1_matched_cte
   UNION ALL
   SELECT
     session_id,
     invocation_id,
-    hook_row_seq
+    hook_row_seq,
+    transcript_row_seq
   FROM hook_fallback_pass2_matched_cte
+),
+matched_transcript_models_cte AS (
+  SELECT
+    m.session_id,
+    m.invocation_id,
+    m.transcript_row_seq,
+    IF(
+      COUNT(DISTINCT h_cand._model) = 1
+      AND MIN(h_cand._model) = MIN(h_win._model),
+      MIN(h_win._model),
+      NULL
+    ) AS matched_hook_model
+  FROM matched_hook_fallbacks_cte AS m
+  JOIN indexed_events_cte AS h_win
+    ON m.session_id = h_win.session_id
+    AND m.invocation_id = h_win.invocation_id
+    AND m.hook_row_seq = h_win._row_seq
+  JOIN hook_fallback_edges_cte AS e
+    ON m.session_id = e.session_id
+    AND m.invocation_id = e.invocation_id
+    AND m.transcript_row_seq = e.transcript_row_seq
+  LEFT JOIN matched_hook_fallbacks_cte AS mh_other
+    ON e.session_id = mh_other.session_id
+    AND e.invocation_id = mh_other.invocation_id
+    AND e.hook_row_seq = mh_other.hook_row_seq
+  JOIN indexed_events_cte AS h_cand
+    ON e.session_id = h_cand.session_id
+    AND e.invocation_id = h_cand.invocation_id
+    AND e.hook_row_seq = h_cand._row_seq
+  WHERE h_win._model IS NOT NULL
+    AND h_win._model != '(unknown)'
+    AND (
+      mh_other.transcript_row_seq IS NULL
+      OR mh_other.transcript_row_seq = m.transcript_row_seq
+    )
+    AND h_cand._model IS NOT NULL
+    AND h_cand._model != '(unknown)'
+  GROUP BY m.session_id, m.invocation_id, m.transcript_row_seq
 ),
 canonical_events_cte AS (
   SELECT
@@ -552,12 +596,17 @@ canonical_events_cte AS (
     e._norm_prompt_token_count,
     e._norm_uncached_input_token_count,
     e._norm_total_token_count,
-    e._is_hook_fallback
+    e._is_hook_fallback,
+    tm.matched_hook_model AS _matched_hook_model
   FROM indexed_events_cte AS e
   LEFT JOIN matched_hook_fallbacks_cte AS m
     ON e.session_id = m.session_id
     AND e.invocation_id = m.invocation_id
     AND e._row_seq = m.hook_row_seq
+  LEFT JOIN matched_transcript_models_cte AS tm
+    ON e.session_id = tm.session_id
+    AND e.invocation_id = tm.invocation_id
+    AND e._row_seq = tm.transcript_row_seq
   WHERE m.hook_row_seq IS NULL
 )
 SELECT
@@ -584,7 +633,11 @@ SELECT
     NULLIF(JSON_VALUE(attributes, '$.agy_project'), ''),
     'antigravity'
   ) AS agy_project,
-  JSON_VALUE(attributes, '$.model') AS model,
+  COALESCE(
+    NULLIF(NULLIF(JSON_VALUE(attributes, '$.model'), ''), '(unknown)'),
+    _matched_hook_model,
+    JSON_VALUE(attributes, '$.model')
+  ) AS model,
   COALESCE(
     JSON_VALUE(content, '$.tool'),
     JSON_VALUE(content, '$.tool_name'),
