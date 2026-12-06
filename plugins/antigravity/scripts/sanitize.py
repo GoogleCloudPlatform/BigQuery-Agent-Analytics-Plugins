@@ -332,6 +332,8 @@ _ANSI_OR_INLINE_CTRL_RE = re.compile(
 # ASCII line breaks/tabs plus all printable Unicode whitespace (e.g. U+00A0
 # NBSP, U+2000-U+200A, U+2028/2029, U+3000) normalized before diagnostic matching.
 _DIAGNOSTIC_WS_RE = re.compile(r"[\r\n\t]|[^\S\x00-\x1f\x7f-\x9f ]")
+# Matches three consecutive NUL-interleaved characters (e.g. UTF-16LE/BE ASCII).
+_NUL_INTERLEAVED_RE = re.compile(r"[^\x00]\x00[^\x00]\x00[^\x00]\x00")
 
 _METADATA_ONLY_DROP_KEYS: frozenset[str] = frozenset({
     "prompt",
@@ -2324,6 +2326,8 @@ def _collect_redaction_spans(
         for b in range(f_start + 4, f_end_eff + 1):
           if b not in boundaries:
             continue
+          if b == f_end_eff and b < n and text[b] in ("=", " ", "\t"):
+            continue
           if text.startswith("--", b):
             cli_pos = b
             handled_boundary = True
@@ -2338,7 +2342,12 @@ def _collect_redaction_spans(
           if val_end <= b:
             continue
           val = text[b:val_end]
-          if val.startswith("[REDACTED") or val in ('""', "''") or val.startswith("--"):
+          if (
+              val.startswith("[REDACTED")
+              or val in ('""', "''")
+              or val.startswith("--")
+              or (val == "-" and val_end < f_end_eff)
+          ):
             continue
           spans.append((b, val_end, REDACTED, 1, 1))
           cli_pos = max(f_end_eff, val_end)
@@ -2376,7 +2385,11 @@ def _collect_redaction_spans(
           cli_pos = dd if dd != -1 else val_start
           continue
         val = text[val_start:val_end]
-        if val.startswith("[REDACTED") or val in ('""', "''"):
+        if (
+            val.startswith("[REDACTED")
+            or val in ('""', "''")
+            or (sep != "=" and val == "=")
+        ):
           cli_pos = val_end
           continue
         spans.append((val_start, val_end, REDACTED, 1, 1))
@@ -2629,13 +2642,18 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
   # characters intact for redact_text's dual-view O(n) redactor, then strip any
   # remaining ANSI escape sequences and control characters.
   cleaned = _DIAGNOSTIC_WS_RE.sub(" ", window)
+  if "\x00" in cleaned and _NUL_INTERLEAVED_RE.search(cleaned):
+    # Collapse UTF-16LE/BE NUL-interleaved ASCII before redaction so token,
+    # JWT, header, and flag matchers see intact credentials instead of NUL-
+    # clamped fragments.
+    cleaned = cleaned.replace("\x00", "")
   cleaned = redact_text(cleaned)
   stripped = cleaned
   if "\x1b" in stripped:
     stripped = _ANSI_ESCAPE_RE.sub(" ", stripped)
   stripped = _CONTROL_CHARS_RE.sub("", stripped)
   if stripped != cleaned:
-    # Re-run redaction on the control-stripped diagnostic text so UTF-16LE /
+    # Re-run redaction on the control-stripped diagnostic text so sporadic
     # NUL-interleaved stderr headers or quoted assignments rejoined when
     # control chars are removed are still masked before logging.
     cleaned = redact_text(stripped)

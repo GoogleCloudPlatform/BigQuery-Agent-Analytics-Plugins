@@ -2542,6 +2542,40 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertNotIn("\x00", diag_quoted)
     self.assertEqual(diag_quoted, "api_key=[REDACTED]")
 
+    # UTF-16LE CLI --flag=<secret> (double-quoted, single-quoted, unquoted,
+    # hyphenated sub-flag, and OAuth/JWT tokens) plus sporadic NUL around '='
+    # MUST NOT replace '=' with [REDACTED] and leak the following secret.
+    cli_utf16_cases = (
+        ("utf16_cli_dq", _utf16le_interleave('--api-key="quoted_utf16_secret"'), "quoted_utf16_secret", "--api-key=[REDACTED]"),
+        ("utf16_cli_sq", _utf16le_interleave("--api-key='single_utf16_secret'"), "single_utf16_secret", "--api-key=[REDACTED]"),
+        ("utf16_cli_unq", _utf16le_interleave("--api-key=unquoted_utf16_secret"), "unquoted_utf16_secret", "--api-key=[REDACTED]"),
+        ("utf16_tok_dq", _utf16le_interleave('--token="tok_utf16_secret"'), "tok_utf16_secret", "--token=[REDACTED]"),
+        ("utf16_sub_dq", _utf16le_interleave('--api-key-foo="subflag_utf16_secret"'), "subflag_utf16_secret", "--api-key-foo=[REDACTED]"),
+        ("utf16_ya29", _utf16le_interleave("ya29" + ".oauth_utf16_secret_value_123456"), "value_123456", "[REDACTED:google-oauth-token]"),
+        ("utf16_jwt", _utf16le_interleave("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_utf16_secret"), "sig_utf16_secret", "[REDACTED:jwt]"),
+        ("sporadic_cli_dq", '--api-key\x00=\x00"quoted_sporadic_secret"', "quoted_sporadic_secret", "--api-key=[REDACTED]"),
+        ("sporadic_cli_sq", "--api-key\x00=\x00'single_sporadic_secret'", "single_sporadic_secret", "--api-key=[REDACTED]"),
+        ("sporadic_cli_unq", "--api-key\x00=\x00unquoted_sporadic_secret", "unquoted_sporadic_secret", "--api-key=[REDACTED]"),
+        ("sporadic_tok_dq", '--token\x00=\x00"tok_sporadic_secret"', "tok_sporadic_secret", "--token=[REDACTED]"),
+    )
+    for label, raw_case, secret_val, expected_diag in cli_utf16_cases:
+      with self.subTest(diag_case=label):
+        out_diag = sanitize.redact_diagnostic(raw_case, max_chars=300)
+        self.assertNotIn(secret_val, out_diag)
+        self.assertNotIn("\x00", out_diag)
+        self.assertEqual(out_diag, expected_diag)
+
+    # Regular redact_text still preserves NUL-argv boundaries intact, including
+    # empty '=' values before NUL-delimited subsequent flags.
+    self.assertEqual(
+        sanitize.redact_text("--api-key=\x00--verbose"),
+        "--api-key=\x00--verbose",
+    )
+    self.assertEqual(
+        sanitize.redact_text("--api-key\x00=\x00--verbose"),
+        "--api-key\x00=\x00--verbose",
+    )
+
     # End-to-end: failing access_token_command writing UTF-16LE stderr MUST be
     # redacted in both the raised TokenError and state.append_error_log().
     helper_cmd = [
