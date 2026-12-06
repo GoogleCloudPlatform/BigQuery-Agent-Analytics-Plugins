@@ -18153,6 +18153,2325 @@ class TestParityAndTranscript(unittest.TestCase):
     )
     self.assertEqual([r for r in out if r["event_type"] == "LLM_RESPONSE"], [])
 
+  def test_delayed_turn1_post_after_turn3_user_input_dedups_and_rewinds_while_genuine_turn3_emits(
+      self,
+  ) -> None:
+    # (a) Turn 1 (exec-1, "T1 ans") stops -> Turn 2 (exec-2, "T2 ans") stops ->
+    #     Turn 3 USER_INPUT written to transcript -> delayed Turn 1
+    #     PostInvocation(exec-1, "T1 ans") MUST emit [], keep inv-2, and rewind
+    #     so Turn 3's real hook still receives Turn 3's USER_INPUT.
+    env = self._hook_env("delayed_t1_after_t3_user_input")
+    tfile = self.root / "delayed_t1_after_t3_user_input.jsonl"
+    tfile.write_text("", encoding="utf-8")
+    conv_id = "conv-delayed-t1-t3-user"
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **kw,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=1,
+        executionId="exec-1",
+        lastUserInput="Turn 1",
+    )
+    tfile.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Turn 1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "T1 ans",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire("PostInvocation", invocationNum=0, executionId="exec-1", modelOutput="T1 ans")
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=3,
+        executionId="exec-2",
+        lastUserInput="Turn 2",
+    )
+    with tfile.open("a", encoding="utf-8") as fh:
+      fh.write(
+          "\n".join([
+              json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "Turn 2"}),
+              json.dumps({
+                  "step_index": 3,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "T2 ans",
+              }),
+          ])
+          + "\n"
+      )
+    fire("PostInvocation", invocationNum=0, executionId="exec-2", modelOutput="T2 ans")
+    fire("Stop", executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Turn 3 USER_INPUT lands in transcript before Turn 3 PreInvocation.
+    with tfile.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({"step_index": 4, "type": "USER_INPUT", "content": "Turn 3"})
+          + "\n"
+      )
+    delayed = fire(
+        "PostInvocation", invocationNum=0, executionId="exec-1", modelOutput="T1 ans"
+    )
+    self.assertEqual(delayed, [])
+    st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_mid["invocation_id"], f"{conv_id}:inv-2")
+    self.assertFalse(st_mid["turn_active"])
+
+    # Subsequent Turn 3 SessionStart MUST still see Turn 3's rewound USER_INPUT.
+    ss_t3 = fire("SessionStart", lastUserInput="Turn 3")
+    umrs = [r for r in ss_t3 if r["event_type"] == "USER_MESSAGE_RECEIVED"]
+    self.assertEqual(len(umrs), 1)
+    self.assertEqual(umrs[0]["invocation_id"], f"{conv_id}:inv-3")
+
+    # (b) Contrast: genuine Turn 3 reusing exec-1 with a brand-new reply after
+    #     Turn 3 USER_INPUT MUST allocate inv-3 and emit Turn 3.
+    env_b = self._hook_env("genuine_t3_reusing_exec1")
+    tf_b = self.root / "genuine_t3_reusing_exec1.jsonl"
+    tf_b.write_text("", encoding="utf-8")
+    conv_b = "conv-genuine-t3-exec1"
+
+    def fire_b(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_b,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf_b),
+              **kw,
+          },
+          env=env_b,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire_b(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=1,
+        executionId="exec-1",
+        lastUserInput="Turn 1",
+    )
+    tf_b.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Turn 1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "T1 ans",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire_b("PostInvocation", invocationNum=0, executionId="exec-1", modelOutput="T1 ans")
+    fire_b("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    with tf_b.open("a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "Turn 2"})
+          + "\n"
+      )
+    t2_new = fire_b(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="Brand new Turn 2 reply",
+    )
+    self.assertEqual(
+        [r["invocation_id"] for r in t2_new if r["event_type"] == "USER_MESSAGE_RECEIVED"],
+        [f"{conv_b}:inv-2"],
+    )
+    self.assertEqual(
+        [r["invocation_id"] for r in t2_new if r["event_type"] == "LLM_RESPONSE"],
+        [f"{conv_b}:inv-2"],
+    )
+
+  def test_deleted_workspace_still_applies_global_projects_override_on_sweep_and_hook_retry(
+      self,
+  ) -> None:
+    for mode in ("sweep", "hook_retry"):
+      with self.subTest(deleted_ws_mode=mode):
+        ws = self.root / f"deleted_proj_override_ws_{mode}"
+        ws.mkdir(parents=True)
+        ws_real = os.path.realpath(str(ws))
+        st_dir = self.root / f"st_del_proj_{mode}"
+        sp_dir = self.root / f"sp_del_proj_{mode}"
+        cfg_file = self.root / f"cfg_del_proj_{mode}.json"
+        cfg_file.write_text(
+            json.dumps({
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-p",
+                    "privacy_mode": "full",
+                    "state_dir": str(st_dir),
+                    "spool_dir": str(sp_dir),
+                }
+            }),
+            encoding="utf-8",
+        )
+        env = {"BQAA_NO_SPAWN_DRAINER": "1"}
+        conv_id = f"conv-del-proj-{mode}"
+        secret = f"Secret reply for deleted workspace {mode}"
+
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(ws)],
+                "invocationNum": 0,
+                "lastUserInput": "Hi",
+            },
+            env=env,
+            config_path=str(cfg_file),
+            enqueue_fn=lambda _c, _r: None,
+        )
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(ws)],
+                "invocationNum": 0,
+                "modelOutput": secret,
+            },
+            env=env,
+            config_path=str(cfg_file),
+            enqueue_fn=lambda _c, _r: None,
+        )
+
+        # Delete workspace directory and add projects[ws] metadata_only + disabled
+        # while defaults remains enabled=true, privacy_mode=full.
+        ws.rmdir()
+        cfg_file.write_text(
+            json.dumps({
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-p",
+                    "privacy_mode": "full",
+                    "state_dir": str(st_dir),
+                    "spool_dir": str(sp_dir),
+                },
+                "projects": {
+                    ws_real: {
+                        "enabled": False,
+                        "privacy_mode": "metadata_only",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        if mode == "sweep":
+          prefix = state._state_prefix(conv_id)
+          digest = prefix[len("conv-") :]
+          old_mtime = time.time() - (8 * 86_400)
+          os.utime(st_dir / f"{prefix}.json", (old_mtime, old_mtime))
+          os.utime(st_dir / f"{prefix}.lock", (old_mtime, old_mtime))
+          state.cleanup_stale_states(st_dir)
+          replay_raw = (st_dir / f"replay-{digest}.json").read_text(encoding="utf-8")
+          self.assertNotIn(secret, replay_raw)
+          self.assertNotIn("last_assistant_text", json.loads(replay_raw))
+        else:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              "Stop",
+              {
+                  "conversationId": conv_id,
+                  "executionNum": 1,
+                  "terminationReason": "COMPLETED",
+                  "fullyIdle": True,
+              },
+              env=env,
+              config_path=str(cfg_file),
+              enqueue_fn=lambda _c, r: out.extend(r),
+          )
+          self.assertEqual(out, [])
+
+  def test_prepopulated_preinvocation_and_null_call_index_exec_wildcard_dedup_delayed_post_invocation(
+      self,
+  ) -> None:
+    # Direct wildcard unit check when call_index is None.
+    comp_list: list[str] = []
+    hook_entrypoint._record_completed_exec_calls(
+        comp_list, "conv-w:inv-1", "exec-w", [{"step_index": 1, "call_index": None}]
+    )
+    self.assertEqual(comp_list, ["conv-w:inv-1|exec-w:*"])
+    self.assertTrue(
+        hook_entrypoint._has_completed_exec_call(comp_list, "conv-w", "exec-w", 0)
+    )
+    self.assertFalse(
+        hook_entrypoint._has_completed_exec_call(comp_list, "conv-w", "exec-other", 0)
+    )
+
+    # Exact end-to-end repro: transcript pre-populated with Turn 1 USER_INPUT +
+    # PLANNER_RESPONSE before PreInvocation(0, initialNumSteps=1, exec-1).
+    env = self._hook_env("prepop_preinv_exec_dedup")
+    tfile = self.root / "prepop_preinv_exec_dedup.jsonl"
+    tfile.write_text(
+        "\n".join([
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "Turn 1"}),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "Turn 1 answer",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    conv_id = "conv-prepop-preinv-exec"
+
+    def fire(ev: str, **kw: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          ev,
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tfile),
+              **kw,
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: out.extend(r),
+      )
+      return out
+
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        initialNumSteps=1,
+        executionId="exec-1",
+        lastUserInput="Turn 1",
+    )
+    fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    fire(
+        "PreInvocation",
+        invocationNum=0,
+        executionId="exec-2",
+        lastUserInput="Turn 2",
+    )
+    fire(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-2",
+        modelOutput="Turn 2 reply",
+    )
+
+    delayed = fire(
+        "PostInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="Turn 1 answer",
+    )
+    self.assertEqual(delayed, [])
+    st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_doc["last_assistant_text"], "Turn 2 reply")
+
+  def test_resolve_state_current_policy_fails_closed_on_resolve_config_exception(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    ws = self.root / "ws_resolve_exc_fail_closed"
+    ws.mkdir(parents=True)
+    env = self._hook_env("resolve_exc_fail_closed")
+    conv_id = "conv-resolve-exc-fc"
+    secret = "Secret stripped on resolve_config exception"
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(ws)],
+            "invocationNum": 0,
+            "lastUserInput": "Hi",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(ws)],
+            "invocationNum": 0,
+            "modelOutput": secret,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    prefix = state._state_prefix(conv_id)
+    digest = prefix[len("conv-") :]
+    old_mtime = time.time() - (8 * 86_400)
+    os.utime(st_dir / f"{prefix}.json", (old_mtime, old_mtime))
+    os.utime(st_dir / f"{prefix}.lock", (old_mtime, old_mtime))
+
+    with mock.patch.object(
+        config_mod, "resolve_config", side_effect=RuntimeError("boom")
+    ):
+      state.cleanup_stale_states(st_dir)
+    replay_raw = (st_dir / f"replay-{digest}.json").read_text(encoding="utf-8")
+    self.assertNotIn(secret, replay_raw)
+    replay_doc = json.loads(replay_raw)
+    self.assertNotIn("last_assistant_text", replay_doc)
+    self.assertEqual(replay_doc.get("privacy_mode"), "metadata_only")
+
+  def test_delayed_prior_post_invocation_without_invocation_num_dedups_and_allows_reused_exec(
+      self,
+  ) -> None:
+    for case_name, planner_step in (
+        (
+            "indexed_call_zero",
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "reply 1",
+            },
+        ),
+        (
+            "wildcard_unindexed",
+            {
+                "step_index": 1,
+                "call_index": None,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "reply 1",
+            },
+        ),
+    ):
+      with self.subTest(case=case_name):
+        ws = self.root / f"ws_delay_none_{case_name}"
+        ws.mkdir(parents=True)
+        env = self._hook_env(f"delay_none_{case_name}")
+        tf = self.root / f"delay_none_{case_name}.jsonl"
+        tf.write_text("", encoding="utf-8")
+        conv_id = f"conv-delay-none-{case_name}"
+
+        def fire(
+            event: str,
+            _cid: str = conv_id,
+            _ws: Path = ws,
+            _tf: Path = tf,
+            _env: dict[str, str] = env,
+            **fields: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              event,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(_ws)],
+                  "transcriptPath": str(_tf),
+                  **fields,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire("SessionStart")
+        if case_name == "indexed_call_zero":
+          fire(
+              "PreInvocation",
+              invocationNum=0,
+              executionId="exec-1",
+              lastUserInput="hi 1",
+              modelName="gemini-2.5-pro",
+          )
+        else:
+          fire(
+              "PreInvocation",
+              executionId="exec-1",
+              lastUserInput="hi 1",
+              modelName="gemini-2.5-pro",
+          )
+        tf.write_text(
+            "\n".join([
+                json.dumps({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "content": "hi 1",
+                }),
+                json.dumps(planner_step),
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        fire(
+            "Stop",
+            executionId="exec-1",
+            executionNum=1,
+            terminationReason="COMPLETED",
+            fullyIdle=True,
+        )
+        st_after_stop = json.loads(
+            self._state_file(env).read_text(encoding="utf-8")
+        )
+        offset_before_turn2 = st_after_stop["transcript_offset"]
+        if case_name == "wildcard_unindexed":
+          # Ensure wildcard key matching also succeeds explicitly even without :0.
+          st_after_stop["completed_exec_calls"] = [f"{conv_id}:inv-1|exec-1:*"]
+          self._state_file(env).write_text(
+              json.dumps(st_after_stop), encoding="utf-8"
+          )
+
+        with tf.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 2,
+                  "source": "USER_EXPLICIT",
+                  "type": "USER_INPUT",
+                  "status": "DONE",
+                  "content": "hi 2",
+              })
+              + "\n"
+          )
+
+        # Delayed Turn 1 PostInvocation omitting invocationNum must dedup and rewind cursor.
+        delayed = fire(
+            "PostInvocation",
+            executionId="exec-1",
+            modelOutput="reply 1",
+            modelName="gemini-2.5-pro",
+        )
+        self.assertEqual(delayed, [])
+        st_after_delay = json.loads(
+            self._state_file(env).read_text(encoding="utf-8")
+        )
+        self.assertEqual(st_after_delay["transcript_offset"], offset_before_turn2)
+        self.assertNotIn(2, st_after_delay["emitted_steps"])
+
+        # Positive control: genuine Turn 2 reusing exec-1 without invocationNum emits inv-2.
+        with tf.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 3,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "reply 2",
+              })
+              + "\n"
+          )
+        fresh = fire(
+            "PostInvocation",
+            executionId="exec-1",
+            modelOutput="reply 2",
+            modelName="gemini-2.5-pro",
+        )
+        self.assertEqual(
+            [r["event_type"] for r in fresh],
+            ["USER_MESSAGE_RECEIVED", "LLM_RESPONSE"],
+        )
+        self.assertTrue(
+            all(r["invocation_id"] == f"{conv_id}:inv-2" for r in fresh)
+        )
+        self.assertEqual(json.loads(str(fresh[1]["content"]))["content"], "reply 2")
+
+  def test_apply_saved_roots_policy_disabled_child_preserves_metadata_only_and_dry_run(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    owner = self.root / "saved_owner"
+    child = owner / "child"
+    child.mkdir(parents=True)
+    cfg_file = self.root / "saved_roots_cfg.json"
+    pd_dir = self.root / "saved_roots_pd"
+    pd_dir.mkdir(parents=True)
+    tf = self.root / "saved_roots.jsonl"
+    tf.write_text("", encoding="utf-8")
+    conv_id = "conv-saved-roots-disabled"
+
+    env = {
+        **self._hook_env("saved_roots_disabled"),
+        "PLUGIN_DATA": str(pd_dir),
+        "BQAA_STATE_DIR": str(pd_dir / "state"),
+        "BQAA_SPOOL_DIR": str(pd_dir / "spool"),
+        "BQAA_CONFIG_PATH": str(cfg_file),
+    }
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(owner): {"enabled": True, "privacy_mode": "full"},
+                str(child): {
+                    "enabled": True,
+                    "privacy_mode": "full",
+                    "agy_project": "child-proj",
+                },
+            },
+        },
+        env=env,
+    )
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(owner)],
+            "transcriptPath": str(tf),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(child)],
+            "transcriptPath": str(tf),
+            "modelOutput": "SECRET_REPLY_TEXT",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+                "dry_run": True,
+            },
+            "projects": {
+                str(owner): {
+                    "enabled": True,
+                    "privacy_mode": "metadata_only",
+                    "dry_run": True,
+                },
+                str(child): {
+                    "enabled": False,
+                    "privacy_mode": "full",
+                    "dry_run": False,
+                },
+            },
+        },
+        env=env,
+    )
+    out: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(owner)],
+            "transcriptPath": str(tf),
+            "modelOutput": "SECRET_SECOND",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: out.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(out, [])
+    st_doc = json.loads(
+        self._state_file(env).read_text(encoding="utf-8")
+    )
+    self.assertEqual(st_doc.get("privacy_mode"), "metadata_only")
+    self.assertIs(st_doc.get("dry_run"), True)
+    self.assertEqual(st_doc.get("last_assistant_text"), "")
+    self.assertEqual(st_doc.get("workspace_root"), "")
+    self.assertEqual(st_doc.get("effective_workspace_root"), "")
+
+  def test_active_turn_delayed_prior_post_invocation_without_invocation_num_suppressed(
+      self,
+  ) -> None:
+    for exec_mode in ("indexed", "wildcard"):
+      for pre_mode in ("with_exec_two", "without_exec"):
+        with self.subTest(exec_mode=exec_mode, pre_mode=pre_mode):
+          tag = f"act_none_{exec_mode}_{pre_mode}"
+          ws = self.root / f"ws_{tag}"
+          ws.mkdir(parents=True)
+          env = self._hook_env(tag)
+          tf = self.root / f"tf_{tag}.jsonl"
+          tf.write_text("", encoding="utf-8")
+          conv_id = f"conv-{tag}"
+
+          def fire(
+              event: str,
+              _cid: str = conv_id,
+              _ws: Path = ws,
+              _tf: Path = tf,
+              _env: dict[str, str] = env,
+              **fields: object,
+          ) -> list[dict[str, object]]:
+            out: list[dict[str, object]] = []
+            hook_entrypoint.handle_hook(
+                event,
+                {
+                    "conversationId": _cid,
+                    "workspacePaths": [str(_ws)],
+                    "transcriptPath": str(_tf),
+                    **fields,
+                },
+                env=_env,
+                enqueue_fn=lambda _c, r: out.extend(r),
+                drainer_fn=lambda _c: False,
+            )
+            return out
+
+          fire("SessionStart")
+          fire(
+              "PreInvocation",
+              invocationNum=0,
+              executionId="exec-1",
+              lastUserInput="hi 1",
+              modelName="gemini-2.5-pro",
+          )
+          tf.write_text(
+              "\n".join([
+                  json.dumps({
+                      "step_index": 0,
+                      "source": "USER_EXPLICIT",
+                      "type": "USER_INPUT",
+                      "status": "DONE",
+                      "content": "hi 1",
+                  }),
+                  json.dumps({
+                      "step_index": 1,
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      "content": "reply 1",
+                  }),
+              ])
+              + "\n",
+              encoding="utf-8",
+          )
+          fire(
+              "Stop",
+              executionId="exec-1",
+              executionNum=1,
+              terminationReason="COMPLETED",
+              fullyIdle=True,
+          )
+          if exec_mode == "wildcard":
+            st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+            st_doc["completed_exec_calls"] = [f"{conv_id}:inv-1|exec-1:*"]
+            self._state_file(env).write_text(
+                json.dumps(st_doc), encoding="utf-8"
+            )
+
+          if pre_mode == "with_exec_two":
+            fire(
+                "PreInvocation",
+                executionId="exec-2",
+                lastUserInput="hi 2",
+                modelName="gemini-2.5-pro",
+            )
+          else:
+            fire(
+                "PreInvocation",
+                lastUserInput="hi 2",
+                modelName="gemini-2.5-pro",
+            )
+
+          leaked = fire(
+              "PostInvocation",
+              executionId="exec-1",
+              modelOutput="reply 1",
+              modelName="gemini-2.5-pro",
+          )
+          self.assertEqual(leaked, [])
+
+    # Negative control: active turn explicitly owning exec-1 is NOT suppressed.
+    ws_pos = self.root / "ws_act_same_exec"
+    ws_pos.mkdir(parents=True)
+    env_pos = self._hook_env("act_same_exec")
+    tf_pos = self.root / "tf_act_same_exec.jsonl"
+    tf_pos.write_text("", encoding="utf-8")
+    cid_pos = "conv-act-same-exec"
+
+    def fire_pos(event: str, **fields: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid_pos,
+              "workspacePaths": [str(ws_pos)],
+              "transcriptPath": str(tf_pos),
+              **fields,
+          },
+          env=env_pos,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire_pos("SessionStart")
+    fire_pos(
+        "PreInvocation",
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="hi 1",
+        modelName="gemini-2.5-pro",
+    )
+    tf_pos.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "hi 1",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "content": "reply 1",
+            }),
+        ])
+        + "\n",
+        encoding="utf-8",
+    )
+    fire_pos(
+        "Stop",
+        executionId="exec-1",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+    )
+    fire_pos(
+        "PreInvocation",
+        executionId="exec-1",
+        lastUserInput="hi 2",
+        modelName="gemini-2.5-pro",
+    )
+    with tf_pos.open("a", encoding="utf-8") as fh:
+      fh.write(
+          "\n".join([
+              json.dumps({
+                  "step_index": 2,
+                  "source": "USER_EXPLICIT",
+                  "type": "USER_INPUT",
+                  "status": "DONE",
+                  "content": "hi 2",
+              }),
+              json.dumps({
+                  "step_index": 3,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "reply 2",
+              }),
+          ])
+          + "\n"
+      )
+    emitted_pos = fire_pos(
+        "PostInvocation",
+        executionId="exec-1",
+        modelOutput="reply 2",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual([r["event_type"] for r in emitted_pos], ["LLM_RESPONSE"])
+    self.assertEqual(emitted_pos[0]["invocation_id"], f"{cid_pos}:inv-2")
+
+  def test_reused_exec_identical_short_reply_with_transcript_planner_emits_turn_two(
+      self,
+  ) -> None:
+    for path_mode in ("stopped_no_preinv", "active_preinv_no_exec_call0", "active_preinv_no_exec_none"):
+      for exec_mode in ("indexed", "wildcard"):
+        with self.subTest(path_mode=path_mode, exec_mode=exec_mode):
+          tag = f"reused_ok_{path_mode}_{exec_mode}"
+          ws = self.root / f"ws_{tag}"
+          ws.mkdir(parents=True)
+          env = self._hook_env(tag)
+          tf = self.root / f"tf_{tag}.jsonl"
+          tf.write_text("", encoding="utf-8")
+          conv_id = f"conv-{tag}"
+
+          def fire(
+              event: str,
+              _cid: str = conv_id,
+              _ws: Path = ws,
+              _tf: Path = tf,
+              _env: dict[str, str] = env,
+              **fields: object,
+          ) -> list[dict[str, object]]:
+            out: list[dict[str, object]] = []
+            hook_entrypoint.handle_hook(
+                event,
+                {
+                    "conversationId": _cid,
+                    "workspacePaths": [str(_ws)],
+                    "transcriptPath": str(_tf),
+                    **fields,
+                },
+                env=_env,
+                enqueue_fn=lambda _c, r: out.extend(r),
+                drainer_fn=lambda _c: False,
+            )
+            return out
+
+          fire("SessionStart")
+          fire(
+              "PreInvocation",
+              invocationNum=0,
+              executionId="exec-1",
+              lastUserInput="q1",
+              modelName="gemini-2.5-pro",
+          )
+          tf.write_text(
+              "\n".join([
+                  json.dumps({
+                      "step_index": 0,
+                      "source": "USER_EXPLICIT",
+                      "type": "USER_INPUT",
+                      "status": "DONE",
+                      "content": "q1",
+                  }),
+                  json.dumps({
+                      "step_index": 1,
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      "content": "OK",
+                  }),
+              ])
+              + "\n",
+              encoding="utf-8",
+          )
+          fire(
+              "Stop",
+              executionId="exec-1",
+              executionNum=1,
+              terminationReason="COMPLETED",
+              fullyIdle=True,
+          )
+          if exec_mode == "wildcard":
+            st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+            st_doc["completed_exec_calls"] = [f"{conv_id}:inv-1|exec-1:*"]
+            self._state_file(env).write_text(
+                json.dumps(st_doc), encoding="utf-8"
+            )
+
+          if path_mode != "stopped_no_preinv":
+            fire(
+                "PreInvocation",
+                lastUserInput="q2",
+                modelName="gemini-2.5-pro",
+            )
+          with tf.open("a", encoding="utf-8") as fh:
+            fh.write(
+                "\n".join([
+                    json.dumps({
+                        "step_index": 2,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "content": "q2",
+                    }),
+                    json.dumps({
+                        "step_index": 3,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "content": "OK",
+                    }),
+                ])
+                + "\n"
+            )
+          post_kw: dict[str, object] = {
+              "executionId": "exec-1",
+              "modelOutput": "OK",
+              "modelName": "gemini-2.5-pro",
+          }
+          if path_mode == "active_preinv_no_exec_call0":
+            post_kw["invocationNum"] = 0
+          emitted = fire("PostInvocation", **post_kw)
+          if path_mode == "stopped_no_preinv":
+            self.assertEqual(
+                [r["event_type"] for r in emitted],
+                ["USER_MESSAGE_RECEIVED", "LLM_RESPONSE"],
+            )
+            llm_row = emitted[1]
+          else:
+            self.assertEqual(
+                [r["event_type"] for r in emitted],
+                ["LLM_RESPONSE"],
+            )
+            llm_row = emitted[0]
+          self.assertEqual(llm_row["invocation_id"], f"{conv_id}:inv-2")
+          self.assertEqual(json.loads(str(llm_row["content"]))["content"], "OK")
+
+    # Negative control: Turn 2 transcript has "reply 2", delayed Turn 1 "reply 1"
+    # arriving in either stopped or active-no-exec state must still be suppressed
+    # and preserve Turn 2's transcript steps for Turn 2's PostInvocation.
+    for neg_mode in ("stopped_no_preinv", "active_preinv_no_exec"):
+      with self.subTest(neg_mode=neg_mode):
+        tag = f"reused_neg_{neg_mode}"
+        ws = self.root / f"ws_{tag}"
+        ws.mkdir(parents=True)
+        env = self._hook_env(tag)
+        tf = self.root / f"tf_{tag}.jsonl"
+        tf.write_text("", encoding="utf-8")
+        conv_id = f"conv-{tag}"
+
+        def fire_neg(
+            event: str,
+            _cid: str = conv_id,
+            _ws: Path = ws,
+            _tf: Path = tf,
+            _env: dict[str, str] = env,
+            **fields: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              event,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(_ws)],
+                  "transcriptPath": str(_tf),
+                  **fields,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire_neg("SessionStart")
+        fire_neg(
+            "PreInvocation",
+            invocationNum=0,
+            executionId="exec-1",
+            lastUserInput="q1",
+            modelName="gemini-2.5-pro",
+        )
+        tf.write_text(
+            "\n".join([
+                json.dumps({
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "content": "q1",
+                }),
+                json.dumps({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "reply 1",
+                }),
+            ])
+            + "\n",
+            encoding="utf-8",
+        )
+        fire_neg(
+            "Stop",
+            executionId="exec-1",
+            executionNum=1,
+            terminationReason="COMPLETED",
+            fullyIdle=True,
+        )
+        st_stop = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        saved_offset = st_stop["transcript_offset"]
+        if neg_mode == "active_preinv_no_exec":
+          fire_neg(
+              "PreInvocation",
+              lastUserInput="q2",
+              modelName="gemini-2.5-pro",
+          )
+        with tf.open("a", encoding="utf-8") as fh:
+          fh.write(
+              "\n".join([
+                  json.dumps({
+                      "step_index": 2,
+                      "source": "USER_EXPLICIT",
+                      "type": "USER_INPUT",
+                      "status": "DONE",
+                      "content": "q2",
+                  }),
+                  json.dumps({
+                      "step_index": 3,
+                      "type": "PLANNER_RESPONSE",
+                      "status": "DONE",
+                      "content": "reply 2",
+                  }),
+              ])
+              + "\n"
+          )
+        delayed = fire_neg(
+            "PostInvocation",
+            executionId="exec-1",
+            modelOutput="reply 1",
+            modelName="gemini-2.5-pro",
+        )
+        self.assertEqual(delayed, [])
+        st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        self.assertEqual(st_mid["transcript_offset"], saved_offset)
+        turn2 = fire_neg(
+            "PostInvocation",
+            executionId="exec-1",
+            modelOutput="reply 2",
+            modelName="gemini-2.5-pro",
+        )
+        llm_rows = [r for r in turn2 if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(len(llm_rows), 1)
+        self.assertEqual(llm_rows[0]["invocation_id"], f"{conv_id}:inv-2")
+        self.assertEqual(
+            json.loads(str(llm_rows[0]["content"]))["content"], "reply 2"
+        )
+
+  def test_merge_child_with_owner_policy_disabled_owner_tightens_privacy_and_dry_run(
+      self,
+  ) -> None:
+    import dataclasses  # noqa: PLC0415
+    import config as config_mod  # noqa: PLC0415
+
+    owner = self.root / "merge_dis_owner"
+    child = owner / "child"
+    child.mkdir(parents=True)
+    cfg_file = self.root / "merge_dis_cfg.json"
+    pd_dir = self.root / "merge_dis_pd"
+    pd_dir.mkdir(parents=True)
+    tf = self.root / "merge_dis.jsonl"
+    tf.write_text("", encoding="utf-8")
+    conv_id = "conv-merge-disabled-owner"
+
+    env = {
+        **self._hook_env("merge_dis_owner"),
+        "PLUGIN_DATA": str(pd_dir),
+        "BQAA_STATE_DIR": str(pd_dir / "state"),
+        "BQAA_SPOOL_DIR": str(pd_dir / "spool"),
+        "BQAA_CONFIG_PATH": str(cfg_file),
+    }
+    base_cfg = config_mod.resolve_config(
+        workspace_paths=[str(child)], env=env, config_path=str(cfg_file)
+    )
+    owner_dis = dataclasses.replace(
+        base_cfg,
+        enabled=False,
+        privacy_mode="full",
+        dry_run=False,
+        source_chain=[f"global:project:{owner}"],
+    )
+    child_dr = dataclasses.replace(
+        base_cfg,
+        enabled=True,
+        privacy_mode="full",
+        dry_run=True,
+        source_chain=[f"global:project:{child}"],
+    )
+    merged = hook_entrypoint._merge_child_with_owner_policy(
+        child_dr, owner_dis, has_workspace_policy=True, env=env
+    )
+    self.assertFalse(merged.enabled)
+    self.assertEqual(merged.privacy_mode, "metadata_only")
+    self.assertTrue(merged.dry_run)
+
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(owner): {"enabled": True, "privacy_mode": "full"},
+                str(child): {
+                    "enabled": True,
+                    "privacy_mode": "full",
+                    "dry_run": True,
+                },
+            },
+        },
+        env=env,
+    )
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(owner)],
+            "transcriptPath": str(tf),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(owner)],
+            "transcriptPath": str(tf),
+            "modelOutput": "SECRET_REPLY_TEXT",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(owner): {
+                    "enabled": False,
+                    "privacy_mode": "full",
+                    "dry_run": False,
+                },
+                str(child): {
+                    "enabled": True,
+                    "privacy_mode": "full",
+                    "dry_run": True,
+                },
+            },
+        },
+        env=env,
+    )
+    out: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(child)],
+            "transcriptPath": str(tf),
+            "modelOutput": "SECRET_SECOND",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: out.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(out, [])
+    st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_doc.get("privacy_mode"), "metadata_only")
+    self.assertIs(st_doc.get("dry_run"), True)
+    self.assertEqual(st_doc.get("last_assistant_text"), "")
+    self.assertEqual(st_doc.get("workspace_root"), "")
+    self.assertEqual(st_doc.get("effective_workspace_root"), "")
+
+  def test_has_completed_exec_call_exact_colon_prefix_matching(self) -> None:
+    self.assertFalse(
+        hook_entrypoint._has_completed_exec_call(
+            ["c1:inv-1|exec:x:0"],
+            "c1",
+            "exec",
+            None,
+            allow_any_call_when_none=True,
+        )
+    )
+    self.assertTrue(
+        hook_entrypoint._has_completed_exec_call(
+            ["c1:inv-1|exec:x:0"],
+            "c1",
+            "exec:x",
+            None,
+            allow_any_call_when_none=True,
+        )
+    )
+    self.assertFalse(
+        hook_entrypoint._has_completed_exec_call(
+            ["exec:x:0"],
+            "c1",
+            "exec",
+            None,
+            allow_any_call_when_none=True,
+        )
+    )
+    self.assertTrue(
+        hook_entrypoint._has_completed_exec_call(
+            ["exec:x:0"],
+            "c1",
+            "exec:x",
+            None,
+            allow_any_call_when_none=True,
+        )
+    )
+    self.assertTrue(
+        hook_entrypoint._has_completed_exec_call(
+            ["c1:inv-1|exec:*"],
+            "c1",
+            "exec",
+            None,
+            allow_any_call_when_none=True,
+        )
+    )
+
+  def test_global_projects_cwd_only_records_owner_root_and_enforces_sweep_privacy(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    for cwd_mode in ("exact_root", "nested_subdir"):
+      for flow_mode in ("direct_metadata_only", "tightened_before_sweep"):
+        with self.subTest(cwd_mode=cwd_mode, flow_mode=flow_mode):
+          tag = f"proj_cwd_{cwd_mode}_{flow_mode}"
+          proj_root = self.root / f"proj_{tag}"
+          nested_sub = proj_root / "packages" / "sub"
+          nested_sub.mkdir(parents=True)
+          other_ws = self.root / f"other_{tag}"
+          other_ws.mkdir(parents=True)
+          pd_dir = self.root / f"pd_{tag}"
+          pd_dir.mkdir(parents=True)
+          cfg_file = self.root / f"cfg_{tag}.json"
+          tf = self.root / f"tf_{tag}.jsonl"
+          tf.write_text("", encoding="utf-8")
+          conv_id = f"conv-{tag}"
+
+          env = {
+              **self._hook_env(tag),
+              "PLUGIN_DATA": str(pd_dir),
+              "BQAA_STATE_DIR": str(pd_dir / "state"),
+              "BQAA_SPOOL_DIR": str(pd_dir / "spool"),
+              "BQAA_CONFIG_PATH": str(cfg_file),
+          }
+          init_pm = (
+              "metadata_only"
+              if flow_mode == "direct_metadata_only"
+              else "full"
+          )
+          config_mod.save_global_config(
+              {
+                  "defaults": {
+                      "enabled": True,
+                      "gcp_project": "p",
+                      "dataset": "d",
+                      "privacy_mode": "full",
+                  },
+                  "projects": {
+                      str(proj_root): {
+                          "enabled": True,
+                          "privacy_mode": init_pm,
+                      },
+                  },
+              },
+              env=env,
+          )
+          cwd_target = (
+              proj_root if cwd_mode == "exact_root" else nested_sub
+          )
+          hook_entrypoint.handle_hook(
+              "PreInvocation",
+              {
+                  "conversationId": conv_id,
+                  "cwd": str(cwd_target),
+                  "transcriptPath": str(tf),
+                  "invocationNum": 0,
+                  "lastUserInput": "q1",
+              },
+              env=env,
+              enqueue_fn=lambda _c, _r: None,
+              drainer_fn=lambda _c: False,
+          )
+          hook_entrypoint.handle_hook(
+              "PostInvocation",
+              {
+                  "conversationId": conv_id,
+                  "cwd": str(cwd_target),
+                  "transcriptPath": str(tf),
+                  "invocationNum": 0,
+                  "modelOutput": "SECRET_CWD_PROJECT_REPLY",
+              },
+              env=env,
+              enqueue_fn=lambda _c, _r: None,
+              drainer_fn=lambda _c: False,
+          )
+          expected_hash = state.path_hash(os.path.realpath(str(proj_root)))
+          sf = self._state_file(env)
+          st_doc = json.loads(sf.read_text(encoding="utf-8"))
+          self.assertEqual(st_doc.get("workspace_root_hash"), expected_hash)
+          if flow_mode == "direct_metadata_only":
+            self.assertEqual(st_doc.get("privacy_mode"), "metadata_only")
+            self.assertEqual(st_doc.get("workspace_root"), "")
+            self.assertEqual(st_doc.get("effective_workspace_root"), "")
+            self.assertEqual(st_doc.get("config_path"), "")
+          else:
+            self.assertEqual(
+                st_doc.get("workspace_root"), os.path.realpath(str(proj_root))
+            )
+            config_mod.save_global_config(
+                {
+                    "defaults": {
+                        "enabled": True,
+                        "gcp_project": "p",
+                        "dataset": "d",
+                        "privacy_mode": "full",
+                    },
+                    "projects": {
+                        str(proj_root): {
+                            "enabled": True,
+                            "privacy_mode": "metadata_only",
+                        },
+                    },
+                },
+                env=env,
+            )
+
+          # Age state/lock files and run a stale sweep from another workspace.
+          stale_ts = time.time() - 7200
+          for st_item in (pd_dir / "state").glob("conv-*"):
+            os.utime(st_item, (stale_ts, stale_ts))
+          removed = state.cleanup_stale_states(
+              str(pd_dir / "state"),
+              ttl_s=60,
+              privacy_mode="full",
+              owner_workspace_hash=state.path_hash(
+                  os.path.realpath(str(other_ws))
+              ),
+              env=env,
+              config_path=str(cfg_file),
+          )
+          self.assertEqual(removed, 2)
+          replay_files = list((pd_dir / "state").glob("replay-*.json"))
+          self.assertEqual(len(replay_files), 1)
+          replay_doc = json.loads(replay_files[0].read_text(encoding="utf-8"))
+          self.assertEqual(replay_doc.get("privacy_mode"), "metadata_only")
+          self.assertNotIn("workspace_root", replay_doc)
+          self.assertNotIn("effective_workspace_root", replay_doc)
+          self.assertNotIn("config_path", replay_doc)
+          self.assertEqual(replay_doc.get("workspace_root_hash"), expected_hash)
+          self.assertNotIn("last_assistant_text", replay_doc)
+
+  def test_parent_stop_preserves_child_root_and_hashed_policy_reresolution(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    # (a) global.projects child policy: parent Stop preserves effective_workspace_root
+    # and effective_workspace_root_hash; under metadata_only, plaintext paths are
+    # stripped while hashed re-resolution still detects child dry_run / enabled=False.
+    owner = self.root / "pstop_owner"
+    child = owner / "child"
+    child.mkdir(parents=True)
+    pd_dir = self.root / "pstop_pd"
+    pd_dir.mkdir(parents=True)
+    cfg_file = self.root / "pstop_cfg.json"
+    tf = self.root / "pstop.jsonl"
+    tf.write_text("", encoding="utf-8")
+    conv_id = "conv-parent-stop-preserve"
+    env = {
+        **self._hook_env("parent_stop_preserve"),
+        "PLUGIN_DATA": str(pd_dir),
+        "BQAA_STATE_DIR": str(pd_dir / "state"),
+        "BQAA_SPOOL_DIR": str(pd_dir / "spool"),
+        "BQAA_CONFIG_PATH": str(cfg_file),
+    }
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(owner): {"enabled": True, "privacy_mode": "full"},
+                str(child): {"enabled": True, "privacy_mode": "full"},
+            },
+        },
+        env=env,
+    )
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(owner)],
+            "transcriptPath": str(tf),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(child)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "lastUserInput": "child prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(owner)],
+            "transcriptPath": str(tf),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "finalModelOutput": "child reply",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    expected_owner_hash = state.path_hash(os.path.realpath(str(owner)))
+    expected_child_hash = state.path_hash(os.path.realpath(str(child)))
+    st_stop = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(
+        st_stop.get("effective_workspace_root"), os.path.realpath(str(child))
+    )
+    self.assertEqual(
+        st_stop.get("effective_workspace_root_hash"), expected_child_hash
+    )
+
+    # Tighten child to metadata_only + dry_run=True -> subsequent parent hook MUST
+    # enforce metadata_only + dry_run=True and strip all plaintext paths.
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(owner): {"enabled": True, "privacy_mode": "full"},
+                str(child): {
+                    "enabled": True,
+                    "privacy_mode": "metadata_only",
+                    "dry_run": True,
+                },
+            },
+        },
+        env=env,
+    )
+    rows_after: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(owner)],
+            "transcriptPath": str(tf),
+            "executionId": "exec-child-2",
+            "modelOutput": "SECRET_SHOULD_REDACT",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_after.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertNotIn("SECRET_SHOULD_REDACT", json.dumps(rows_after))
+    st_meta = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_meta.get("privacy_mode"), "metadata_only")
+    self.assertIs(st_meta.get("dry_run"), True)
+    self.assertEqual(st_meta.get("workspace_root"), "")
+    self.assertEqual(st_meta.get("effective_workspace_root"), "")
+    self.assertEqual(st_meta.get("config_path"), "")
+    self.assertEqual(st_meta.get("workspace_root_hash"), expected_owner_hash)
+    self.assertEqual(
+        st_meta.get("effective_workspace_root_hash"), expected_child_hash
+    )
+
+    # Without any plaintext paths on disk, child dry_run=True / enabled=False
+    # in global.projects must still be detected via effective_workspace_root_hash.
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(owner): {"enabled": True, "privacy_mode": "full"},
+                str(child): {
+                    "enabled": True,
+                    "privacy_mode": "full",
+                    "dry_run": True,
+                },
+            },
+        },
+        env=env,
+    )
+    pm_dr, dr_sweep_on = state._resolve_state_current_policy(
+        {**st_meta, "dry_run": False}, env=env, config_path=str(cfg_file)
+    )
+    self.assertTrue(dr_sweep_on)
+    self.assertNotEqual(pm_dr, "error")
+
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(owner): {"enabled": True, "privacy_mode": "full"},
+                str(child): {
+                    "enabled": False,
+                    "privacy_mode": "full",
+                    "dry_run": False,
+                },
+            },
+        },
+        env=env,
+    )
+    pm_sweep, dr_sweep = state._resolve_state_current_policy(
+        st_meta, env=env, config_path=str(cfg_file)
+    )
+    self.assertEqual(pm_sweep, "metadata_only")
+    self.assertTrue(dr_sweep is False)
+    disabled_out: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(owner)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "lastUserInput": "blocked by hashed child opt-out",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: disabled_out.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(disabled_out, [])
+
+  def test_post_invocation_after_stop_with_empty_transcript_attaches_to_stopped_inv(
+      self,
+  ) -> None:
+    for neg_mode in ("new_exec_id", "new_user_input_reusing_exec"):
+      for omit_call_idx_on_dup in (False, True):
+        with self.subTest(
+            neg_mode=neg_mode, omit_call_idx_on_dup=omit_call_idx_on_dup
+        ):
+          tag = f"post_stop_empty_{neg_mode}_{omit_call_idx_on_dup}"
+          ws = self.root / f"ws_{tag}"
+          ws.mkdir(parents=True)
+          env = self._hook_env(tag)
+          tf = self.root / f"tf_{tag}.jsonl"
+          tf.write_text("", encoding="utf-8")
+          conv_id = f"conv-{tag}"
+
+          def fire(
+              event: str,
+              _cid: str = conv_id,
+              _ws: Path = ws,
+              _tf: Path = tf,
+              _env: dict[str, str] = env,
+              **fields: object,
+          ) -> list[dict[str, object]]:
+            out: list[dict[str, object]] = []
+            hook_entrypoint.handle_hook(
+                event,
+                {
+                    "conversationId": _cid,
+                    "workspacePaths": [str(_ws)],
+                    "transcriptPath": str(_tf),
+                    **fields,
+                },
+                env=_env,
+                enqueue_fn=lambda _c, r: out.extend(r),
+                drainer_fn=lambda _c: False,
+            )
+            return out
+
+          fire("SessionStart")
+          pre1 = fire(
+              "PreInvocation",
+              executionId="exec-1",
+              lastUserInput="q1",
+              modelName="gemini-2.5-pro",
+          )
+          self.assertEqual(
+              [r["event_type"] for r in pre1],
+              ["USER_MESSAGE_RECEIVED", "INVOCATION_STARTING"],
+          )
+          self.assertTrue(
+              all(r["invocation_id"] == f"{conv_id}:inv-1" for r in pre1)
+          )
+
+          stop1 = fire(
+              "Stop",
+              executionId="exec-1",
+              executionNum=1,
+              terminationReason="COMPLETED",
+              fullyIdle=True,
+              finalModelOutput="Done",
+              modelName="gemini-2.5-pro",
+          )
+          self.assertEqual(
+              [r["event_type"] for r in stop1],
+              ["AGENT_RESPONSE", "INVOCATION_COMPLETED"],
+          )
+          self.assertTrue(
+              all(r["invocation_id"] == f"{conv_id}:inv-1" for r in stop1)
+          )
+
+          # Delayed PostInvocation after Stop while transcript is still empty
+          # MUST attach to inv-1 rather than allocating inv-2.
+          post1 = fire(
+              "PostInvocation",
+              executionId="exec-1",
+              invocationNum=0,
+              modelOutput="Done",
+              modelName="gemini-2.5-pro",
+          )
+          self.assertEqual([r["event_type"] for r in post1], ["LLM_RESPONSE"])
+          self.assertEqual(post1[0]["invocation_id"], f"{conv_id}:inv-1")
+          self.assertEqual(
+              post1[0]["parent_span_id"], stop1[0]["parent_span_id"]
+          )
+          st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+          self.assertIs(st_mid.get("turn_active"), False)
+          self.assertEqual(st_mid.get("invocation_num"), 1)
+
+          # Second duplicate delayed PostInvocation MUST reuse same event_id on inv-1.
+          dup_kw: dict[str, object] = {
+              "executionId": "exec-1",
+              "modelOutput": "Done",
+              "modelName": "gemini-2.5-pro",
+          }
+          if not omit_call_idx_on_dup:
+            dup_kw["invocationNum"] = 0
+          post1_dup = fire("PostInvocation", **dup_kw)
+          self.assertEqual(
+              [r["event_type"] for r in post1_dup], ["LLM_RESPONSE"]
+          )
+          self.assertEqual(post1_dup[0]["invocation_id"], f"{conv_id}:inv-1")
+          self.assertEqual(post1_dup[0]["event_id"], post1[0]["event_id"])
+          st_dup = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+          self.assertIs(st_dup.get("turn_active"), False)
+          self.assertEqual(st_dup.get("invocation_num"), 1)
+
+          # Negative controls: genuinely new Turn 2 without PreInvocation (different
+          # executionId OR new transcript USER_INPUT) MUST allocate inv-2.
+          if neg_mode == "new_exec_id":
+            turn2 = fire(
+                "PostInvocation",
+                executionId="exec-2",
+                invocationNum=0,
+                modelOutput="Turn 2 answer",
+                modelName="gemini-2.5-pro",
+            )
+            self.assertEqual([r["event_type"] for r in turn2], ["LLM_RESPONSE"])
+            self.assertEqual(turn2[0]["invocation_id"], f"{conv_id}:inv-2")
+          else:
+            tf.write_text(
+                "\n".join([
+                    json.dumps({
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "status": "DONE",
+                        "content": "q2",
+                    }),
+                    json.dumps({
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "content": "Done",
+                    }),
+                ])
+                + "\n",
+                encoding="utf-8",
+            )
+            turn2 = fire(
+                "PostInvocation",
+                executionId="exec-1",
+                invocationNum=0,
+                modelOutput="Done",
+                modelName="gemini-2.5-pro",
+            )
+            self.assertEqual(
+                [r["event_type"] for r in turn2],
+                ["USER_MESSAGE_RECEIVED", "LLM_RESPONSE"],
+            )
+            self.assertTrue(
+                all(r["invocation_id"] == f"{conv_id}:inv-2" for r in turn2)
+            )
+
+  def test_post_stop_empty_transcript_no_exec_id_distinguishes_distinct_turn_two(
+      self,
+  ) -> None:
+    for stop_final in ("", "Answer 1"):
+      with self.subTest(stop_final=stop_final):
+        tag = f"post_stop_distinct_{'with_final' if stop_final else 'empty_final'}"
+        ws = self.root / f"ws_{tag}"
+        ws.mkdir(parents=True)
+        env = self._hook_env(tag)
+        tf = self.root / f"tf_{tag}.jsonl"
+        tf.write_text("", encoding="utf-8")
+        conv_id = f"conv-{tag}"
+
+        def fire(
+            event: str,
+            _cid: str = conv_id,
+            _ws: Path = ws,
+            _tf: Path = tf,
+            _env: dict[str, str] = env,
+            **fields: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              event,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(_ws)],
+                  "transcriptPath": str(_tf),
+                  **fields,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire("SessionStart")
+        fire(
+            "PreInvocation",
+            lastUserInput="q1",
+            modelName="gemini-2.5-pro",
+        )
+        stop_kw: dict[str, object] = {
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+            "modelName": "gemini-2.5-pro",
+        }
+        if stop_final:
+          stop_kw["finalModelOutput"] = stop_final
+        fire("Stop", **stop_kw)
+
+        post1 = fire(
+            "PostInvocation",
+            modelOutput="Answer 1",
+            modelName="gemini-2.5-pro",
+        )
+        self.assertEqual([r["event_type"] for r in post1], ["LLM_RESPONSE"])
+        self.assertEqual(post1[0]["invocation_id"], f"{conv_id}:inv-1")
+
+        post2_dup = fire(
+            "PostInvocation",
+            modelOutput="Answer 1",
+            modelName="gemini-2.5-pro",
+        )
+        self.assertEqual(
+            [r["event_type"] for r in post2_dup], ["LLM_RESPONSE"]
+        )
+        self.assertEqual(post2_dup[0]["invocation_id"], f"{conv_id}:inv-1")
+        self.assertEqual(post2_dup[0]["event_id"], post1[0]["event_id"])
+
+        post3_distinct = fire(
+            "PostInvocation",
+            modelOutput="Completely Different Answer 2",
+            modelName="gemini-2.5-pro",
+        )
+        self.assertEqual(
+            [r["event_type"] for r in post3_distinct], ["LLM_RESPONSE"]
+        )
+        self.assertEqual(
+            post3_distinct[0]["invocation_id"], f"{conv_id}:inv-2"
+        )
+        self.assertNotEqual(
+            post3_distinct[0]["event_id"], post1[0]["event_id"]
+        )
+
+  def test_symlinked_global_project_rule_enforces_disabled_and_dry_run_via_realpath(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    pd_dir = self.root / "sym_proj_pd"
+    pd_dir.mkdir(parents=True)
+    real_p = self.root / "sym_real_p"
+    real_p.mkdir(parents=True)
+    link_p = self.root / "sym_link_p"
+    link_p.symlink_to(real_p)
+    cfg_file = self.root / "sym_proj_cfg.json"
+    tf = self.root / "sym_proj.jsonl"
+    tf.write_text("", encoding="utf-8")
+    conv_id = "conv-sym-global-project"
+
+    env = {
+        **self._hook_env("sym_global_proj"),
+        "PLUGIN_DATA": str(pd_dir),
+        "BQAA_STATE_DIR": str(pd_dir / "state"),
+        "BQAA_SPOOL_DIR": str(pd_dir / "spool"),
+        "BQAA_CONFIG_PATH": str(cfg_file),
+    }
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(link_p): {"enabled": True, "privacy_mode": "metadata_only"},
+            },
+        },
+        env=env,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(link_p)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "lastUserInput": "q1",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Switch symlinked project rule to enabled=False and dry_run=True.
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(link_p): {
+                    "enabled": False,
+                    "privacy_mode": "full",
+                    "dry_run": True,
+                },
+            },
+        },
+        env=env,
+    )
+    stop_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "transcriptPath": str(tf),
+            "finalModelOutput": "must not emit",
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: stop_rows.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(stop_rows, [])
+    st_doc = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    pm, dr = state._resolve_state_current_policy(
+        st_doc, env=env, config_path=str(cfg_file)
+    )
+    self.assertEqual(pm, "metadata_only")
+    self.assertTrue(dr)
+
+    # Also verify stale sweep writes replay checkpoint with dry_run=True + metadata_only.
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(link_p): {
+                    "enabled": True,
+                    "privacy_mode": "full",
+                    "dry_run": True,
+                },
+            },
+        },
+        env=env,
+    )
+    stale_ts = time.time() - 800_000
+    for st_item in (pd_dir / "state").glob("conv-*"):
+      os.utime(st_item, (stale_ts, stale_ts))
+    state.cleanup_stale_states(
+        str(pd_dir / "state"),
+        ttl_s=60,
+        privacy_mode="full",
+        env=env,
+        config_path=str(cfg_file),
+    )
+    replays = list((pd_dir / "state").glob("replay-*.json"))
+    self.assertEqual(len(replays), 1)
+    rep_doc = json.loads(replays[0].read_text(encoding="utf-8"))
+    self.assertEqual(rep_doc.get("privacy_mode"), "metadata_only")
+    self.assertIs(rep_doc.get("dry_run"), True)
+
+  def test_stop_sweep_forwards_env_bqaa_config_path_under_metadata_only(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    pd_dir = self.root / "env_cfg_sweep_pd"
+    pd_dir.mkdir(parents=True)
+    ws_stale = self.root / "env_cfg_stale"
+    ws_stale.mkdir(parents=True)
+    ws_sweeper = self.root / "env_cfg_sweeper"
+    ws_sweeper.mkdir(parents=True)
+    custom_cfg = self.root / "custom_env_bqaa.json"
+    tf = self.root / "env_cfg_sweep.jsonl"
+    tf.write_text("", encoding="utf-8")
+
+    env = {
+        **self._hook_env("env_cfg_sweep"),
+        "PLUGIN_DATA": str(pd_dir),
+        "BQAA_STATE_DIR": str(pd_dir / "state"),
+        "BQAA_SPOOL_DIR": str(pd_dir / "spool"),
+        "BQAA_CONFIG_PATH": str(custom_cfg),
+    }
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(ws_stale): {
+                    "enabled": True,
+                    "privacy_mode": "metadata_only",
+                },
+                str(ws_sweeper): {"enabled": True, "privacy_mode": "full"},
+            },
+        },
+        env=env,
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": "conv-env-cfg-stale",
+            "workspacePaths": [str(ws_stale)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "lastUserInput": "q1",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    # Tighten custom env-only config to dry_run=True without updating HOME config.
+    config_mod.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p",
+                "dataset": "d",
+                "privacy_mode": "full",
+            },
+            "projects": {
+                str(ws_stale): {
+                    "enabled": True,
+                    "privacy_mode": "metadata_only",
+                    "dry_run": True,
+                },
+                str(ws_sweeper): {"enabled": True, "privacy_mode": "full"},
+            },
+        },
+        env=env,
+    )
+    stale_ts = time.time() - 800_000
+    for st_item in (pd_dir / "state").glob("conv-*"):
+      os.utime(st_item, (stale_ts, stale_ts))
+
+    # Run sweeper Stop (with config_path=None; relies solely on BQAA_CONFIG_PATH).
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": "conv-env-cfg-sweeper",
+            "workspacePaths": [str(ws_sweeper)],
+            "transcriptPath": str(tf),
+            "finalModelOutput": "sweep trigger",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    replays = list((pd_dir / "state").glob("replay-*.json"))
+    self.assertEqual(len(replays), 1)
+    rep_doc = json.loads(replays[0].read_text(encoding="utf-8"))
+    self.assertEqual(rep_doc.get("privacy_mode"), "metadata_only")
+    self.assertIs(rep_doc.get("dry_run"), True)
+
+  def test_post_stop_empty_transcript_multi_call_shared_exec_distinct_event_ids(
+      self,
+  ) -> None:
+    for call_mode in ("indexed", "unindexed"):
+      with self.subTest(call_mode=call_mode):
+        tag = f"post_stop_multicall_{call_mode}"
+        ws = self.root / f"ws_{tag}"
+        ws.mkdir(parents=True)
+        env = self._hook_env(tag)
+        tf = self.root / f"tf_{tag}.jsonl"
+        tf.write_text("", encoding="utf-8")
+        conv_id = f"conv-{tag}"
+
+        def fire(
+            event: str,
+            _cid: str = conv_id,
+            _ws: Path = ws,
+            _tf: Path = tf,
+            _env: dict[str, str] = env,
+            **fields: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              event,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(_ws)],
+                  "transcriptPath": str(_tf),
+                  **fields,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire("SessionStart")
+        fire(
+            "PreInvocation",
+            executionId="exec-1",
+            lastUserInput="q1",
+            modelName="gemini-2.5-pro",
+        )
+        fire(
+            "Stop",
+            executionId="exec-1",
+            executionNum=1,
+            terminationReason="COMPLETED",
+            fullyIdle=True,
+            modelName="gemini-2.5-pro",
+        )
+
+        if call_mode == "indexed":
+          p0 = fire(
+              "PostInvocation",
+              executionId="exec-1",
+              invocationNum=0,
+              modelOutput="Call 0",
+              modelName="gemini-2.5-pro",
+          )
+          p1 = fire(
+              "PostInvocation",
+              executionId="exec-1",
+              invocationNum=1,
+              modelOutput="Call 1",
+              modelName="gemini-2.5-pro",
+          )
+          r0 = fire(
+              "PostInvocation",
+              executionId="exec-1",
+              invocationNum=0,
+              modelOutput="Call 0",
+              modelName="gemini-2.5-pro",
+          )
+          r1 = fire(
+              "PostInvocation",
+              executionId="exec-1",
+              invocationNum=1,
+              modelOutput="Call 1",
+              modelName="gemini-2.5-pro",
+          )
+        else:
+          p0 = fire(
+              "PostInvocation",
+              executionId="exec-1",
+              modelOutput="Alpha unindexed",
+              modelName="gemini-2.5-pro",
+          )
+          p1 = fire(
+              "PostInvocation",
+              executionId="exec-1",
+              modelOutput="Beta unindexed",
+              modelName="gemini-2.5-pro",
+          )
+          r0 = fire(
+              "PostInvocation",
+              executionId="exec-1",
+              modelOutput="Alpha unindexed",
+              modelName="gemini-2.5-pro",
+          )
+          r1 = fire(
+              "PostInvocation",
+              executionId="exec-1",
+              modelOutput="Beta unindexed",
+              modelName="gemini-2.5-pro",
+          )
+
+        for rows_grp in (p0, p1, r0, r1):
+          self.assertEqual([r["event_type"] for r in rows_grp], ["LLM_RESPONSE"])
+          self.assertEqual(rows_grp[0]["invocation_id"], f"{conv_id}:inv-1")
+        self.assertNotEqual(p0[0]["event_id"], p1[0]["event_id"])
+        self.assertEqual(r0[0]["event_id"], p0[0]["event_id"])
+        self.assertEqual(r1[0]["event_id"], p1[0]["event_id"])
+
+  def test_metadata_only_bytes_out_think_signatures_distinguish_post_stop_calls(
+      self,
+  ) -> None:
+    # (a) Shared executionId, unindexed under metadata_only: thinking="12345"
+    #     (bytes:0:5) vs output="ABCDE" (bytes:5:0) share rb==5 but have distinct
+    #     bytes:out:think signatures and must receive distinct event_ids on inv-1.
+    ws_a = self.root / "ws_meta_bytes_shared"
+    ws_a.mkdir(parents=True)
+    env_a = self._hook_env("meta_bytes_shared", BQAA_PRIVACY_MODE="metadata_only")
+    tf_a = self.root / "tf_meta_bytes_shared.jsonl"
+    tf_a.write_text("", encoding="utf-8")
+    cid_a = "conv-meta-bytes-shared"
+
+    def fire_a(event: str, **fields: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid_a,
+              "workspacePaths": [str(ws_a)],
+              "transcriptPath": str(tf_a),
+              **fields,
+          },
+          env=env_a,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire_a("SessionStart")
+    fire_a(
+        "PreInvocation",
+        executionId="exec-1",
+        lastUserInput="q1",
+        modelName="gemini-2.5-pro",
+    )
+    fire_a(
+        "Stop",
+        executionId="exec-1",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+    p1 = fire_a(
+        "PostInvocation",
+        executionId="exec-1",
+        modelThinking="12345",
+        modelName="gemini-2.5-pro",
+    )
+    p2 = fire_a(
+        "PostInvocation",
+        executionId="exec-1",
+        modelOutput="ABCDE",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual([r["event_type"] for r in p1], ["LLM_RESPONSE"])
+    self.assertEqual([r["event_type"] for r in p2], ["LLM_RESPONSE"])
+    self.assertEqual(p1[0]["invocation_id"], f"{cid_a}:inv-1")
+    self.assertEqual(p2[0]["invocation_id"], f"{cid_a}:inv-1")
+    self.assertNotEqual(p1[0]["event_id"], p2[0]["event_id"])
+
+    st_a = json.loads(self._state_file(env_a).read_text(encoding="utf-8"))
+    unidx_rhs = [
+        entry.get("rh")
+        for entry in st_a.get("last_stopped_turn", {}).get("unindexed_fbs", [])
+    ]
+    self.assertEqual(unidx_rhs, ["bytes:0:5", "bytes:5:0"])
+
+    r1 = fire_a(
+        "PostInvocation",
+        executionId="exec-1",
+        modelThinking="12345",
+        modelName="gemini-2.5-pro",
+    )
+    r2 = fire_a(
+        "PostInvocation",
+        executionId="exec-1",
+        modelOutput="ABCDE",
+        modelName="gemini-2.5-pro",
+    )
+    self.assertEqual(r1[0]["event_id"], p1[0]["event_id"])
+    self.assertEqual(r2[0]["event_id"], p2[0]["event_id"])
+
+    # (b) Missing executionId under metadata_only: thinking="12345" attaches to
+    #     inv-1 (and duplicate retry reuses E1), while output="ABCDE" (bytes:5:0)
+    #     must NOT collide on rb==5 and cleanly allocates inv-2.
+    ws_b = self.root / "ws_meta_bytes_noexec"
+    ws_b.mkdir(parents=True)
+    env_b = self._hook_env("meta_bytes_noexec", BQAA_PRIVACY_MODE="metadata_only")
+    tf_b = self.root / "tf_meta_bytes_noexec.jsonl"
+    tf_b.write_text("", encoding="utf-8")
+    cid_b = "conv-meta-bytes-noexec"
+
+    def fire_b(event: str, **fields: object) -> list[dict[str, object]]:
+      out: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid_b,
+              "workspacePaths": [str(ws_b)],
+              "transcriptPath": str(tf_b),
+              **fields,
+          },
+          env=env_b,
+          enqueue_fn=lambda _c, r: out.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      return out
+
+    fire_b("SessionStart")
+    fire_b("PreInvocation", lastUserInput="q1", modelName="gemini-2.5-pro")
+    fire_b(
+        "Stop",
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+        modelName="gemini-2.5-pro",
+    )
+    b1 = fire_b(
+        "PostInvocation", modelThinking="12345", modelName="gemini-2.5-pro"
+    )
+    b1_dup = fire_b(
+        "PostInvocation", modelThinking="12345", modelName="gemini-2.5-pro"
+    )
+    b2 = fire_b(
+        "PostInvocation", modelOutput="ABCDE", modelName="gemini-2.5-pro"
+    )
+    self.assertEqual(b1[0]["invocation_id"], f"{cid_b}:inv-1")
+    self.assertEqual(b1_dup[0]["invocation_id"], f"{cid_b}:inv-1")
+    self.assertEqual(b1_dup[0]["event_id"], b1[0]["event_id"])
+    self.assertEqual(b2[0]["invocation_id"], f"{cid_b}:inv-2")
+    self.assertNotEqual(b2[0]["event_id"], b1[0]["event_id"])
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -202,6 +202,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "workspace_root": "",
       "workspace_root_hash": "",
       "effective_workspace_root": "",
+      "effective_workspace_root_hash": "",
       "config_path": "",
       "updated_at": time.time(),
       "session_started": False,
@@ -217,6 +218,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "turn_preseed_textless": False,
       "turn_preseed_user_step_index": None,
       "backlog_post_inv_seen": False,
+      "turn_had_post_inv": False,
       "turn_user_hash": "",
       "turn_execution_id": "",
       "pre_inv_step_baseline": 0,
@@ -229,6 +231,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "recent_fallbacks": [],
       "completed_exec_calls": [],
       "last_turn_completed_calls": [],
+      "last_stopped_turn": {},
       "stop_retry_replies": {},
       "last_assistant_text": "",
       "last_assistant_text_bytes": 0,
@@ -248,6 +251,78 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "pending_hook_user_hashes": [],
       "pending_hook_turns": [],
       "transcript_emitted_user_hashes": [],
+  }
+
+
+def _sanitize_last_stopped_turn(
+    raw: Any, *, privacy_mode: str | None = None
+) -> dict[str, Any]:
+  if not isinstance(raw, Mapping):
+    return {}
+  inv_id = raw.get("i")
+  trace_id = raw.get("t")
+  span_id = raw.get("s")
+  if (
+      not isinstance(inv_id, str)
+      or not inv_id
+      or not _is_hex_hash(trace_id)
+      or not _is_hex_hash(span_id)
+  ):
+    return {}
+  raw_x = raw.get("x")
+  raw_c = _sanitize_call_index(raw.get("c"))
+  raw_rb = raw.get("rb")
+  rb = (
+      raw_rb
+      if isinstance(raw_rb, int) and not isinstance(raw_rb, bool) and raw_rb >= 0
+      else 0
+  )
+  raw_rh = raw.get("rh")
+  rh = ""
+  if isinstance(raw_rh, str) and raw_rh:
+    if raw_rh.startswith("bytes:") or (
+        privacy_mode != "metadata_only" and _is_hex_hash(raw_rh)
+    ):
+      rh = raw_rh[:64]
+  raw_fb_eid = raw.get("fb_event_id")
+  clean_unidx: list[dict[str, Any]] = []
+  raw_unidx = raw.get("unindexed_fbs")
+  if isinstance(raw_unidx, list):
+    for entry in raw_unidx[-8:]:
+      if not isinstance(entry, Mapping):
+        continue
+      u_e = entry.get("e")
+      if not _is_hex_hash(u_e):
+        continue
+      u_rb_raw = entry.get("rb")
+      u_rb = (
+          u_rb_raw
+          if isinstance(u_rb_raw, int)
+          and not isinstance(u_rb_raw, bool)
+          and u_rb_raw >= 0
+          else 0
+      )
+      u_rh_raw = entry.get("rh")
+      u_rh = ""
+      if isinstance(u_rh_raw, str) and u_rh_raw:
+        if u_rh_raw.startswith("bytes:") or (
+            privacy_mode != "metadata_only" and _is_hex_hash(u_rh_raw)
+        ):
+          u_rh = u_rh_raw[:64]
+      clean_unidx.append({"rh": u_rh, "rb": u_rb, "e": str(u_e)})
+  return {
+      "i": inv_id[:128],
+      "t": str(trace_id),
+      "s": str(span_id),
+      "x": str(raw_x) if _is_hex_hash(raw_x) else "",
+      "has_x": bool(raw.get("has_x") is True),
+      "c": raw_c,
+      "empty_tx": bool(raw.get("empty_tx") is True),
+      "rb": rb,
+      "rh": rh,
+      "emitted_fb": bool(raw.get("emitted_fb") is True),
+      "fb_event_id": str(raw_fb_eid) if _is_hex_hash(raw_fb_eid) else "",
+      "unindexed_fbs": clean_unidx,
   }
 
 
@@ -790,6 +865,9 @@ def _read_replay_file(
   replay_ws_hash = parsed.get("workspace_root_hash")
   if _is_hex_hash(replay_ws_hash):
     merged["workspace_root_hash"] = str(replay_ws_hash)
+  replay_eff_ws_hash = parsed.get("effective_workspace_root_hash")
+  if _is_hex_hash(replay_eff_ws_hash):
+    merged["effective_workspace_root_hash"] = str(replay_eff_ws_hash)
   effective_replay_pm = (
       "metadata_only"
       if (privacy_mode == "metadata_only" or replay_pm == "metadata_only")
@@ -804,6 +882,10 @@ def _read_replay_file(
     replay_eff_ws = parsed.get("effective_workspace_root")
     if isinstance(replay_eff_ws, str) and replay_eff_ws.strip():
       merged["effective_workspace_root"] = replay_eff_ws.strip()[:1024]
+      if not merged["effective_workspace_root_hash"]:
+        merged["effective_workspace_root_hash"] = path_hash(
+            merged["effective_workspace_root"]
+        )
     replay_cfg_path = parsed.get("config_path")
     if isinstance(replay_cfg_path, str) and replay_cfg_path.strip():
       merged["config_path"] = replay_cfg_path.strip()[:1024]
@@ -919,6 +1001,19 @@ def _read_state_file(
     merged["workspace_root_hash"] = path_hash(merged["workspace_root"])
   else:
     merged["workspace_root_hash"] = ""
+  raw_eff_ws_hash = merged.get("effective_workspace_root_hash")
+  if _is_hex_hash(raw_eff_ws_hash):
+    merged["effective_workspace_root_hash"] = str(raw_eff_ws_hash)
+  elif merged["effective_workspace_root"]:
+    merged["effective_workspace_root_hash"] = path_hash(
+        merged["effective_workspace_root"]
+    )
+  else:
+    merged["effective_workspace_root_hash"] = ""
+  merged["last_stopped_turn"] = _sanitize_last_stopped_turn(
+      merged.get("last_stopped_turn"),
+      privacy_mode=merged.get("privacy_mode") or None,
+  )
   if not isinstance(merged.get("open_tool_spans"), dict):
     merged["open_tool_spans"] = {}
   if not isinstance(merged.get("completed_tool_spans"), dict):
@@ -977,6 +1072,7 @@ def _read_state_file(
   merged["turn_preseed_user_step_index"] = _sanitize_step_index(
       merged.get("turn_preseed_user_step_index")
   )
+  merged["turn_had_post_inv"] = bool(merged.get("turn_had_post_inv") is True)
   raw_inv_num = merged.get("invocation_num")
   inv_num_loaded = (
       int(raw_inv_num)
@@ -1100,6 +1196,7 @@ def _drop_text_for_privacy_mode(
     state["last_assistant_text_truncated"] = False
     for path_key, hash_key in (
         ("workspace_root", "workspace_root_hash"),
+        ("effective_workspace_root", "effective_workspace_root_hash"),
         ("transcript_path", "transcript_path_hash"),
     ):
       raw_val = state.get(path_key)
@@ -1107,8 +1204,11 @@ def _drop_text_for_privacy_mode(
         if not _is_hex_hash(state.get(hash_key)):
           state[hash_key] = path_hash(raw_val.strip())
       state[path_key] = ""
-    state["effective_workspace_root"] = ""
     state["config_path"] = ""
+    if state.get("last_stopped_turn"):
+      state["last_stopped_turn"] = _sanitize_last_stopped_turn(
+          state.get("last_stopped_turn"), privacy_mode="metadata_only"
+      )
     retries = state.get("stop_retry_replies")
     if isinstance(retries, dict):
       for entry in retries.values():
@@ -1430,6 +1530,39 @@ _SWEEP_PATH_ENV_KEYS = frozenset({
 })
 
 
+def _matching_global_project_roots(
+    target_hashes: set[str],
+    *,
+    global_cfg: Mapping[str, Any] | None,
+    env: Mapping[str, str],
+    config_mod: Any,
+) -> tuple[list[str], bool]:
+  """Finds global.projects keys matching hashed state roots without storing paths."""
+  if not target_hashes or not isinstance(global_cfg, Mapping):
+    return [], False
+  projects_sec = global_cfg.get("projects")
+  if not isinstance(projects_sec, Mapping):
+    return [], False
+  matched: list[str] = []
+  has_symlink = False
+  for raw_prefix in projects_sec:
+    if not isinstance(raw_prefix, str) or not raw_prefix.strip():
+      continue
+    cleaned_raw = raw_prefix.strip()
+    expanded = str(config_mod._expand_path(cleaned_raw, env))
+    abs_norm = os.path.normpath(os.path.abspath(expanded))
+    real_norm = os.path.normpath(os.path.realpath(abs_norm))
+    if any(
+        path_hash(cand) in target_hashes
+        for cand in (real_norm, abs_norm, cleaned_raw)
+    ):
+      if os.path.islink(abs_norm):
+        has_symlink = True
+      if real_norm not in matched and not os.path.islink(real_norm):
+        matched.append(real_norm)
+  return matched, has_symlink
+
+
 def _resolve_state_current_policy(
     raw_state: Mapping[str, Any],
     *,
@@ -1456,12 +1589,12 @@ def _resolve_state_current_policy(
       cleaned = raw_r.strip()
       if os.path.islink(cleaned):
         has_symlink_root = True
-      elif cleaned not in roots and os.path.isdir(cleaned):
+      elif cleaned not in roots:
         roots.append(cleaned)
   try:
     config_mod = importlib.import_module(f"{_pkg}.config" if _pkg else "config")
   except Exception:
-    return ("metadata_only" if has_symlink_root else None), False
+    return "metadata_only", bool(raw_state.get("dry_run") is True)
   live_pm: str | None = "metadata_only" if has_symlink_root else None
   live_dry_run = False
   # Isolate disk policy evaluation from the sweeping process's BQAA_* shell
@@ -1475,6 +1608,7 @@ def _resolve_state_current_policy(
       else config_mod.default_global_config_path(clean_env)
   )
   has_global_cfg = os.path.lexists(gpath)
+  global_cfg: dict[str, Any] | None = None
   global_explicitly_disabled = False
   if has_global_cfg:
     global_cfg, _global_warn = config_mod._read_json_dict(
@@ -1497,6 +1631,26 @@ def _resolve_state_current_policy(
     global_explicitly_disabled = (defaults_enabled is False) or (
         top_enabled is False
     )
+  raw_owner_hash = raw_state.get("workspace_root_hash")
+  raw_eff_hash = raw_state.get("effective_workspace_root_hash")
+  covered_hashes = {path_hash(r) for r in roots}
+  uncovered_hashes = {
+      str(h)
+      for h in (raw_owner_hash, raw_eff_hash)
+      if _is_hex_hash(h) and str(h) not in covered_hashes
+  }
+  if uncovered_hashes and global_cfg is not None:
+    hashed_roots, hashed_symlink = _matching_global_project_roots(
+        uncovered_hashes,
+        global_cfg=global_cfg,
+        env=clean_env,
+        config_mod=config_mod,
+    )
+    if hashed_symlink:
+      live_pm = "metadata_only"
+    for hr in hashed_roots:
+      if hr not in roots:
+        roots.append(hr)
   probe_env = dict(clean_env)
   if not global_explicitly_disabled:
     probe_env["BQAA_TRACE_ENABLED"] = "true"
@@ -1508,6 +1662,7 @@ def _resolve_state_current_policy(
           workspace_paths=ws_arg, env=probe_env, config_path=eff_cfg_path
       )
     except Exception:
+      live_pm = "metadata_only"
       continue
     if rcfg.privacy_mode == "metadata_only" or not rcfg.enabled:
       live_pm = "metadata_only"
@@ -1620,6 +1775,7 @@ def _build_replay_checkpoint(
   sweeper_pm = _sanitize_privacy_mode(privacy_mode)
   raw_owner_hash = raw_state.get("workspace_root_hash")
   raw_owner_root = raw_state.get("workspace_root")
+  raw_eff_hash = raw_state.get("effective_workspace_root_hash")
   raw_eff_root = raw_state.get("effective_workspace_root")
   raw_cfg_path = raw_state.get("config_path")
   if _is_hex_hash(raw_owner_hash):
@@ -1628,6 +1784,12 @@ def _build_replay_checkpoint(
     saved_owner_hash = path_hash(raw_owner_root.strip())
   else:
     saved_owner_hash = ""
+  if _is_hex_hash(raw_eff_hash):
+    saved_eff_hash = str(raw_eff_hash)
+  elif isinstance(raw_eff_root, str) and raw_eff_root.strip():
+    saved_eff_hash = path_hash(raw_eff_root.strip())
+  else:
+    saved_eff_hash = ""
   sweeper_owner_hash = (
       str(owner_workspace_hash) if _is_hex_hash(owner_workspace_hash) else ""
   )
@@ -1847,6 +2009,8 @@ def _build_replay_checkpoint(
     ckpt["dry_run"] = True
   if saved_owner_hash:
     ckpt["workspace_root_hash"] = saved_owner_hash
+  if saved_eff_hash:
+    ckpt["effective_workspace_root_hash"] = saved_eff_hash
   if ckpt_pm != "metadata_only":
     if isinstance(raw_owner_root, str) and raw_owner_root.strip():
       ckpt["workspace_root"] = raw_owner_root.strip()[:1024]
