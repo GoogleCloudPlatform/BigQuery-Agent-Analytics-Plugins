@@ -169,7 +169,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
   return {
       "version": _STATE_VERSION,
       "conversation_id": conversation_id,
-      "updated_at": time.time(),
+      "updated_at": 0.0,
       "session_started": False,
       "invocation_num": 0,
       "max_invocation_num": 0,

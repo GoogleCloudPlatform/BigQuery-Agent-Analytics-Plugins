@@ -11917,6 +11917,237 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(live_s["awaiting_emitted_steps"], [])
     self.assertEqual(live_s["transcript_emitted_user_hashes"], [])
 
+  def test_hook_first_preinvocation_eio_with_unchanged_checkpoint_never_suppresses_transcript_user_message(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX file fsync semantics")
+
+    import errno  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+
+    env = self._hook_env("hook_first_eio")
+    conv_id = "conv-hook-first-eio"
+    tf = self.root / "hook_first_eio.jsonl"
+    tf.write_text("", encoding="utf-8")
+
+    # Establish state file with transcript identity already recorded so the next
+    # hook-first PreInvocation on the still-empty transcript changes ZERO
+    # transcript checkpoint fields.
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    st_file = next(Path(env["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    before_st = json.loads(st_file.read_text(encoding="utf-8"))
+    self.assertFalse(before_st.get("turn_active"))
+    self.assertEqual(before_st.get("invocation_num"), 0)
+    self.assertEqual(before_st.get("pending_hook_user_hashes", []), [])
+
+    # Hook-first PreInvocation fails spool fsync (EIO): disk state must remain
+    # completely unchanged (no turn_active=True, no pending_hook_user_hashes).
+    with mock.patch.object(
+        spool.os, "fsync", side_effect=OSError(errno.EIO, "disk I/O error")
+    ):
+      _, failed_rows = hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "invocationNum": 0,
+              "lastUserInput": "Hello world",
+          },
+          env=env,
+      )
+    self.assertEqual(failed_rows, [])
+    after_eio_st = json.loads(st_file.read_text(encoding="utf-8"))
+    self.assertFalse(after_eio_st.get("turn_active"))
+    self.assertEqual(after_eio_st.get("invocation_num"), 0)
+    self.assertEqual(after_eio_st.get("pending_hook_user_hashes", []), [])
+
+    # When the transcript later flushes the USER_INPUT step and a subsequent
+    # hook succeeds, USER_MESSAGE_RECEIVED must NOT have been suppressed.
+    tf.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-01T08:00:00Z",
+            "content": "Hello world",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    _, recovered_rows = hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    user_rows = [
+        r for r in recovered_rows if r.get("event_type") == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(len(user_rows), 1)
+
+  def test_old_turn_postinvocation_phase2_never_leaks_planner_call_indices_into_new_turn(
+      self,
+  ) -> None:
+    import copy  # noqa: PLC0415
+
+    pre = {
+        "updated_at": 1.0,
+        "transcript_inode": 100,
+        "transcript_path_hash": "hash-a",
+        "transcript_path": "/tmp/a.jsonl",
+        "transcript_offset": 100,
+        "emitted_steps": [0, 1],
+        "emitted_planner_steps": [1],
+        "emitted_planner_call_indices": [0],
+        "emitted_planner_step_calls": {"1": 0},
+        "invocation_num": 1,
+        "max_invocation_num": 1,
+        "invocation_id": "c:inv-1",
+        "turn_active": True,
+    }
+    # (a) Turn 2 started in live_st with freshly cleared per-turn planner state.
+    live_t2 = copy.deepcopy(pre)
+    live_t2.update({
+        "updated_at": 2.0,
+        "invocation_num": 2,
+        "max_invocation_num": 2,
+        "invocation_id": "c:inv-2",
+        "emitted_planner_call_indices": [],
+        "emitted_planner_step_calls": {},
+    })
+    staged_t1_post = copy.deepcopy(pre)
+    staged_t1_post.update({
+        "transcript_offset": 220,
+        "emitted_steps": [0, 1, 3],
+        "emitted_planner_steps": [1, 3],
+        "emitted_planner_call_indices": [0, 1],
+        "emitted_planner_step_calls": {"1": 0, "3": 1},
+    })
+    hook_entrypoint._merge_staged_state(live_t2, pre, staged_t1_post)
+    # File-epoch progress advances, but Turn 2's per-turn call indices stay clean.
+    self.assertEqual(live_t2["transcript_offset"], 220)
+    self.assertEqual(live_t2["emitted_steps"], [0, 1, 3])
+    self.assertEqual(live_t2["emitted_planner_steps"], [1, 3])
+    self.assertEqual(live_t2["emitted_planner_call_indices"], [])
+    self.assertEqual(live_t2["emitted_planner_step_calls"], {})
+
+    # (b) Concurrent Stop closed Turn 1: late PostInvocation must NOT resurrect
+    # emitted_planner_call_indices or emitted_planner_step_calls.
+    live_stopped = copy.deepcopy(pre)
+    live_stopped.update({
+        "updated_at": 3.0,
+        "turn_active": False,
+        "emitted_planner_call_indices": [],
+        "emitted_planner_step_calls": {},
+    })
+    hook_entrypoint._merge_staged_state(live_stopped, pre, staged_t1_post)
+    self.assertFalse(live_stopped["turn_active"])
+    self.assertEqual(live_stopped["emitted_planner_call_indices"], [])
+    self.assertEqual(live_stopped["emitted_planner_step_calls"], {})
+
+  def test_new_turn_preinvocation_phase2_wins_over_concurrent_prior_turn_stop(
+      self,
+  ) -> None:
+    import copy  # noqa: PLC0415
+
+    # Default fresh state uses updated_at=0.0 so non-concurrent Phase 1 -> 2
+    # hits the fast path cleanly.
+    self.assertEqual(state._default_state("c")["updated_at"], 0.0)
+
+    pre = {
+        "updated_at": 1.0,
+        "transcript_inode": 100,
+        "transcript_path_hash": "hash-a",
+        "transcript_path": "/tmp/a.jsonl",
+        "transcript_offset": 100,
+        "emitted_steps": [0, 1],
+        "emitted_planner_steps": [1],
+        "invocation_num": 1,
+        "max_invocation_num": 1,
+        "invocation_id": "c:inv-1",
+        "trace_id": "trace-1",
+        "invocation_span_id": "span-1",
+        "invocation_start_ms": 1000,
+        "turn_active": True,
+        "turn_user_hash": "hash-t1",
+        "pending_hook_user_hashes": ["hash-t1"],
+        "pending_hook_turns": [
+            {"h": "hash-t1", "n": 1, "t": "trace-1", "s": "span-1"}
+        ],
+        "open_tool_spans": {"tc-1": {"span_id": "sp-1"}},
+        "completed_tool_spans": {},
+        "step_tool_meta": {},
+    }
+    # Turn 1 Stop committed first: closed Turn 1, consumed hash-t1, advanced
+    # transcript offset, and recorded completed tool span tc-1.
+    live_t1_stopped = copy.deepcopy(pre)
+    live_t1_stopped.update({
+        "updated_at": 2.0,
+        "transcript_offset": 180,
+        "emitted_steps": [0, 1, 2],
+        "turn_active": False,
+        "invocation_start_ms": 0,
+        "turn_user_hash": "",
+        "pending_hook_user_hashes": [],
+        "pending_hook_turns": [],
+        "open_tool_spans": {},
+        "completed_tool_spans": {"tc-1": {"span_id": "sp-1", "completed_ms": 2}},
+    })
+    # Turn 2 PreInvocation staged inv-2 against active Turn 1 before Stop landed.
+    staged_t2 = copy.deepcopy(pre)
+    staged_t2.update({
+        "invocation_num": 2,
+        "max_invocation_num": 2,
+        "invocation_id": "c:inv-2",
+        "trace_id": "trace-2",
+        "invocation_span_id": "span-2",
+        "invocation_start_ms": 2000,
+        "turn_active": True,
+        "turn_user_hash": "hash-t2",
+        "pending_hook_user_hashes": ["hash-t1", "hash-t2"],
+        "pending_hook_turns": [
+            {"h": "hash-t1", "n": 1, "t": "trace-1", "s": "span-1"},
+            {"h": "hash-t2", "n": 2, "t": "trace-2", "s": "span-2"},
+        ],
+    })
+
+    hook_entrypoint._merge_staged_state(live_t1_stopped, pre, staged_t2)
+    self.assertEqual(live_t1_stopped["invocation_num"], 2)
+    self.assertEqual(live_t1_stopped["max_invocation_num"], 2)
+    self.assertEqual(live_t1_stopped["invocation_id"], "c:inv-2")
+    self.assertEqual(live_t1_stopped["trace_id"], "trace-2")
+    self.assertEqual(live_t1_stopped["invocation_span_id"], "span-2")
+    self.assertTrue(live_t1_stopped["turn_active"])
+    self.assertEqual(live_t1_stopped["turn_user_hash"], "hash-t2")
+    self.assertEqual(live_t1_stopped["pending_hook_user_hashes"], ["hash-t2"])
+    self.assertEqual(
+        live_t1_stopped["pending_hook_turns"],
+        [{"h": "hash-t2", "n": 2, "t": "trace-2", "s": "span-2"}],
+    )
+    # Turn 1's transcript progress and completed tool span remain intact.
+    self.assertEqual(live_t1_stopped["transcript_offset"], 180)
+    self.assertEqual(live_t1_stopped["emitted_steps"], [0, 1, 2])
+    self.assertIn("tc-1", live_t1_stopped["completed_tool_spans"])
+    self.assertNotIn("tc-1", live_t1_stopped["open_tool_spans"])
+
 
 if __name__ == "__main__":
   unittest.main()

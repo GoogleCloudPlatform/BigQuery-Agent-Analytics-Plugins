@@ -834,20 +834,6 @@ def _update_last_assistant_from_steps(
     state_mod.remember_reply_text(state, last_text, privacy_mode)
 
 
-_CHECKPOINT_KEYS: tuple[str, ...] = (
-    "transcript_offset",
-    "transcript_inode",
-    "transcript_path_hash",
-    "transcript_path",
-    "emitted_steps",
-    "emitted_planner_steps",
-    "awaiting_emitted_steps",
-    "emitted_planner_call_indices",
-    "emitted_planner_step_calls",
-    "transcript_emitted_user_hashes",
-)
-
-
 def _tx_identity(st: Mapping[str, Any]) -> tuple[Any, Any, Any]:
   return (
       st.get("transcript_inode"),
@@ -907,6 +893,117 @@ def _merge_3way_str_list(
   return out[-cap:] if cap is not None else out
 
 
+def _turn_entry_key(entry: Mapping[str, Any]) -> tuple[Any, Any, Any, Any]:
+  return (entry.get("h"), entry.get("n"), entry.get("t"), entry.get("s"))
+
+
+def _merge_3way_pending_turns(
+    live_vals: Any,
+    pre_vals: Any,
+    staged_vals: Any,
+    *,
+    cap: int = 32,
+) -> list[dict[str, Any]]:
+  live_list = [dict(x) for x in (live_vals or []) if isinstance(x, Mapping)]
+  pre_keys = {
+      _turn_entry_key(x) for x in (pre_vals or []) if isinstance(x, Mapping)
+  }
+  staged_list = [dict(x) for x in (staged_vals or []) if isinstance(x, Mapping)]
+  staged_keys = {_turn_entry_key(x) for x in staged_list}
+  removed = pre_keys - staged_keys
+  out: list[dict[str, Any]] = []
+  seen: set[tuple[Any, Any, Any, Any]] = set()
+  for item in live_list:
+    key = _turn_entry_key(item)
+    if key not in removed and key not in seen:
+      out.append(copy.deepcopy(item))
+      seen.add(key)
+  for item in staged_list:
+    key = _turn_entry_key(item)
+    if key not in pre_keys and key not in seen:
+      out.append(copy.deepcopy(item))
+      seen.add(key)
+  return out[-cap:]
+
+
+def _merge_3way_dict(
+    live_map: Any,
+    pre_map: Any,
+    staged_map: Any,
+    *,
+    skip_add_keys: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+  if not isinstance(staged_map, Mapping):
+    return copy.deepcopy(dict(live_map)) if isinstance(live_map, Mapping) else {}
+  base_pre = pre_map if isinstance(pre_map, Mapping) else {}
+  out_map = copy.deepcopy(dict(live_map)) if isinstance(live_map, Mapping) else {}
+  for mk, mv in staged_map.items():
+    if skip_add_keys is not None and mk in skip_add_keys:
+      continue
+    if mk not in base_pre or base_pre.get(mk) != mv:
+      out_map[mk] = copy.deepcopy(mv)
+  for mk in base_pre:
+    if mk not in staged_map and out_map.get(mk) == base_pre.get(mk):
+      out_map.pop(mk, None)
+  return out_map
+
+
+_PER_TURN_LIFECYCLE_KEYS: tuple[str, ...] = (
+    "invocation_num",
+    "invocation_id",
+    "trace_id",
+    "invocation_span_id",
+    "invocation_start_ms",
+    "turn_active",
+    "turn_awaiting_user_input",
+    "turn_preseeded",
+    "turn_preseed_textless",
+    "turn_preseed_user_step_index",
+    "backlog_post_inv_seen",
+    "turn_user_hash",
+    "pre_inv_step_baseline",
+    "fallback_seq",
+    "current_call_index",
+    "pending_llm_call_indices",
+    "llm_call_bounds",
+    "emitted_planner_call_indices",
+    "emitted_planner_step_calls",
+    "last_assistant_text",
+    "last_assistant_text_bytes",
+    "last_assistant_text_truncated",
+    "pending_planner_tool_names",
+    "awaiting_emitted_steps",
+    "transcript_emitted_user_hashes",
+)
+
+
+def _merge_tool_span_maps(
+    live_st: dict[str, Any],
+    pre_state: Mapping[str, Any],
+    staged_st: Mapping[str, Any],
+    *,
+    include_open: bool,
+) -> None:
+  keys = (
+      ("completed_tool_spans", "step_tool_meta", "open_tool_spans")
+      if include_open
+      else ("completed_tool_spans", "step_tool_meta")
+  )
+  for map_key in keys:
+    skip_keys = (
+        live_st.get("completed_tool_spans")
+        if map_key == "open_tool_spans"
+        and isinstance(live_st.get("completed_tool_spans"), Mapping)
+        else None
+    )
+    live_st[map_key] = _merge_3way_dict(
+        live_st.get(map_key),
+        pre_state.get(map_key),
+        staged_st.get(map_key),
+        skip_add_keys=skip_keys,
+    )
+
+
 def _merge_staged_state(
     live_st: dict[str, Any],
     pre_state: Mapping[str, Any],
@@ -920,7 +1017,7 @@ def _merge_staged_state(
 
   # A concurrent hook modified live_st between Phase 1 and Phase 2; perform a
   # rotation-aware, turn-aware 3-way merge preserving concurrent updates while
-  # advancing our committed transcript checkpoint.
+  # advancing our committed file-epoch transcript checkpoint.
   pre_id = _tx_identity(pre_state)
   live_id = _tx_identity(live_st)
   staged_id = _tx_identity(staged_st)
@@ -942,10 +1039,9 @@ def _merge_staged_state(
       staged_id == live_id and live_truncated and not staged_truncated
   )
 
+  # 1. File-epoch monotonic transcript progress only (never per-turn planner
+  #    call indices, which reset on every Stop/new turn).
   if staged_reset_tx:
-    # Staged rotated or truncated to a fresh transcript epoch while live_st is
-    # still on the old epoch: replace transcript identity, offset, and step
-    # sets cleanly rather than unioning pre-rotation step indices.
     live_st["transcript_inode"] = staged_st.get("transcript_inode")
     live_st["transcript_path_hash"] = staged_st.get("transcript_path_hash")
     live_st["transcript_path"] = staged_st.get("transcript_path")
@@ -956,18 +1052,11 @@ def _merge_staged_state(
     live_st["emitted_planner_steps"] = copy.deepcopy(
         list(staged_st.get("emitted_planner_steps") or [])
     )
-    live_st["emitted_planner_call_indices"] = copy.deepcopy(
-        list(staged_st.get("emitted_planner_call_indices") or [])
-    )
-    live_st["emitted_planner_step_calls"] = copy.deepcopy(
-        dict(staged_st.get("emitted_planner_step_calls") or {})
-    )
   elif staged_id == live_id and not live_reset_tx:
     live_st["transcript_offset"] = max(live_offset, staged_offset)
     for set_key, cap in (
         ("emitted_steps", None),
         ("emitted_planner_steps", 64),
-        ("emitted_planner_call_indices", 64),
     ):
       merged_set = sorted(
           {
@@ -978,19 +1067,6 @@ def _merge_staged_state(
           }
       )
       live_st[set_key] = merged_set[-cap:] if cap is not None else merged_set
-    pre_sc = pre_state.get("emitted_planner_step_calls")
-    staged_sc = staged_st.get("emitted_planner_step_calls")
-    live_sc = live_st.get("emitted_planner_step_calls")
-    if isinstance(staged_sc, Mapping):
-      base_sc = pre_sc if isinstance(pre_sc, Mapping) else {}
-      out_sc = dict(live_sc) if isinstance(live_sc, Mapping) else {}
-      for mk, mv in staged_sc.items():
-        if mk not in base_sc or base_sc.get(mk) != mv:
-          out_sc[mk] = copy.deepcopy(mv)
-      for mk in base_sc:
-        if mk not in staged_sc and out_sc.get(mk) == base_sc.get(mk):
-          out_sc.pop(mk, None)
-      live_st["emitted_planner_step_calls"] = out_sc
   # else: live_st already rotated/truncated to a newer transcript epoch; do not
   # overwrite its new-file identity/offset or poison its step sets.
 
@@ -998,6 +1074,8 @@ def _merge_staged_state(
       int(live_st.get("max_invocation_num") or 0),
       int(staged_st.get("max_invocation_num") or 0),
   )
+  if bool(staged_st.get("session_started")):
+    live_st["session_started"] = True
 
   pre_inv_num = int(pre_state.get("invocation_num") or 0)
   live_inv_num = int(live_st.get("invocation_num") or 0)
@@ -1005,7 +1083,9 @@ def _merge_staged_state(
   pre_inv_id = pre_state.get("invocation_id")
   live_inv_id = live_st.get("invocation_id")
   staged_inv_id = staged_st.get("invocation_id")
-  live_advanced_turn = (
+
+  staged_advanced_turn = staged_inv_num > live_inv_num
+  live_advanced_turn = not staged_advanced_turn and (
       live_inv_num > staged_inv_num
       or (live_inv_num > pre_inv_num and live_inv_id != staged_inv_id)
       or (
@@ -1014,34 +1094,99 @@ def _merge_staged_state(
           and live_inv_id != staged_inv_id
       )
   )
-  live_stopped_turn = bool(pre_state.get("turn_active")) and not bool(
-      live_st.get("turn_active")
+  live_stopped_turn = (
+      not staged_advanced_turn
+      and bool(pre_state.get("turn_active"))
+      and not bool(live_st.get("turn_active"))
+  )
+  staged_stopped_turn = (
+      not staged_advanced_turn
+      and not live_advanced_turn
+      and not live_stopped_turn
+      and bool(pre_state.get("turn_active"))
+      and not bool(staged_st.get("turn_active"))
   )
 
+  # 2. Newer turn in staged_st (e.g. Turn 2 PreInvocation committing after
+  #    Turn 1 Stop) takes ownership of per-turn lifecycle fields while keeping
+  #    file-epoch transcript progress and cross-turn tool/pending-hash state.
+  if staged_advanced_turn:
+    _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=True)
+    live_st["pending_hook_user_hashes"] = _merge_3way_str_list(
+        live_st.get("pending_hook_user_hashes"),
+        pre_state.get("pending_hook_user_hashes"),
+        staged_st.get("pending_hook_user_hashes"),
+        cap=32,
+    )
+    live_st["pending_hook_turns"] = _merge_3way_pending_turns(
+        live_st.get("pending_hook_turns"),
+        pre_state.get("pending_hook_turns"),
+        staged_st.get("pending_hook_turns"),
+        cap=32,
+    )
+    for k in _PER_TURN_LIFECYCLE_KEYS:
+      if k in staged_st:
+        live_st[k] = copy.deepcopy(staged_st[k])
+    if staged_st.get("last_model"):
+      live_st["last_model"] = staged_st["last_model"]
+    return
+
+  # 3. Newer turn already started in live_st; never let an older turn's commit
+  #    overwrite Turn N+1 lifecycle or leak Turn N planner call indices.
   if live_advanced_turn:
-    # A newer invocation (e.g. Turn 2) already started in live_st; never let an
-    # older turn's commit (such as Turn 1's Stop) overwrite live Turn 2 state.
     return
 
+  # 4. Concurrent Stop already closed this turn; never resurrect turn_active,
+  #    open_tool_spans, planner call indices, awaiting steps, or user hashes.
   if live_stopped_turn:
-    # A concurrent Stop already closed this turn; never resurrect turn_active,
-    # open_tool_spans, awaiting_emitted_steps, or transcript_emitted_user_hashes.
-    for map_key in ("completed_tool_spans", "step_tool_meta"):
-      pre_map = pre_state.get(map_key)
-      staged_map = staged_st.get(map_key)
-      live_map = live_st.get(map_key)
-      if isinstance(staged_map, Mapping):
-        base_pre = pre_map if isinstance(pre_map, Mapping) else {}
-        out_map = dict(live_map) if isinstance(live_map, Mapping) else {}
-        for mk, mv in staged_map.items():
-          if mk not in base_pre or base_pre.get(mk) != mv:
-            out_map[mk] = copy.deepcopy(mv)
-        live_st[map_key] = out_map
+    _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=False)
+    live_st["pending_hook_user_hashes"] = _merge_3way_str_list(
+        live_st.get("pending_hook_user_hashes"),
+        pre_state.get("pending_hook_user_hashes"),
+        staged_st.get("pending_hook_user_hashes"),
+        cap=32,
+    )
+    live_st["pending_hook_turns"] = _merge_3way_pending_turns(
+        live_st.get("pending_hook_turns"),
+        pre_state.get("pending_hook_turns"),
+        staged_st.get("pending_hook_turns"),
+        cap=32,
+    )
     return
 
+  # 5. Staged Stop closing this same active turn after a concurrent in-turn
+  #    hook committed; preserve tool/pending-hash updates and apply Stop's clear.
+  if staged_stopped_turn:
+    _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=True)
+    live_st["pending_hook_user_hashes"] = _merge_3way_str_list(
+        live_st.get("pending_hook_user_hashes"),
+        pre_state.get("pending_hook_user_hashes"),
+        staged_st.get("pending_hook_user_hashes"),
+        cap=32,
+    )
+    live_st["pending_hook_turns"] = _merge_3way_pending_turns(
+        live_st.get("pending_hook_turns"),
+        pre_state.get("pending_hook_turns"),
+        staged_st.get("pending_hook_turns"),
+        cap=32,
+    )
+    for k in _PER_TURN_LIFECYCLE_KEYS:
+      if k in staged_st:
+        live_st[k] = copy.deepcopy(staged_st[k])
+    if staged_st.get("last_model"):
+      live_st["last_model"] = staged_st["last_model"]
+    return
+
+  # 6. Same-turn concurrent merge: 3-way merge per-turn sets/dicts and spans.
   if staged_reset_tx:
     live_st["awaiting_emitted_steps"] = copy.deepcopy(
         list(staged_st.get("awaiting_emitted_steps") or [])
+    )
+    live_st["emitted_planner_call_indices"] = copy.deepcopy(
+        list(staged_st.get("emitted_planner_call_indices") or [])
+    )
+    live_st["emitted_planner_step_calls"] = copy.deepcopy(
+        dict(staged_st.get("emitted_planner_step_calls") or {})
     )
   elif staged_id == live_id and not live_reset_tx:
     live_st["awaiting_emitted_steps"] = _merge_3way_int_set(
@@ -1050,40 +1195,45 @@ def _merge_staged_state(
         staged_st.get("awaiting_emitted_steps"),
         cap=64,
     )
+    live_st["emitted_planner_call_indices"] = _merge_3way_int_set(
+        live_st.get("emitted_planner_call_indices"),
+        pre_state.get("emitted_planner_call_indices"),
+        staged_st.get("emitted_planner_call_indices"),
+        cap=64,
+    )
+    live_st["emitted_planner_step_calls"] = _merge_3way_dict(
+        live_st.get("emitted_planner_step_calls"),
+        pre_state.get("emitted_planner_step_calls"),
+        staged_st.get("emitted_planner_step_calls"),
+    )
   live_st["transcript_emitted_user_hashes"] = _merge_3way_str_list(
       live_st.get("transcript_emitted_user_hashes"),
       pre_state.get("transcript_emitted_user_hashes"),
       staged_st.get("transcript_emitted_user_hashes"),
       cap=32,
   )
-
-  for map_key in (
-      "completed_tool_spans",
-      "step_tool_meta",
-      "open_tool_spans",
-  ):
-    pre_map = pre_state.get(map_key)
-    staged_map = staged_st.get(map_key)
-    live_map = live_st.get(map_key)
-    if isinstance(staged_map, Mapping):
-      base_pre = pre_map if isinstance(pre_map, Mapping) else {}
-      out_map = dict(live_map) if isinstance(live_map, Mapping) else {}
-      live_completed = live_st.get("completed_tool_spans")
-      completed_keys = (
-          live_completed if isinstance(live_completed, Mapping) else {}
-      )
-      for mk, mv in staged_map.items():
-        if map_key == "open_tool_spans" and mk in completed_keys:
-          continue
-        if mk not in base_pre or base_pre.get(mk) != mv:
-          out_map[mk] = copy.deepcopy(mv)
-      for mk in base_pre:
-        if mk not in staged_map and out_map.get(mk) == base_pre.get(mk):
-          out_map.pop(mk, None)
-      live_st[map_key] = out_map
+  live_st["pending_hook_user_hashes"] = _merge_3way_str_list(
+      live_st.get("pending_hook_user_hashes"),
+      pre_state.get("pending_hook_user_hashes"),
+      staged_st.get("pending_hook_user_hashes"),
+      cap=32,
+  )
+  live_st["pending_hook_turns"] = _merge_3way_pending_turns(
+      live_st.get("pending_hook_turns"),
+      pre_state.get("pending_hook_turns"),
+      staged_st.get("pending_hook_turns"),
+      cap=32,
+  )
+  _merge_tool_span_maps(live_st, pre_state, staged_st, include_open=True)
+  live_st["llm_call_bounds"] = _merge_3way_dict(
+      live_st.get("llm_call_bounds"),
+      pre_state.get("llm_call_bounds"),
+      staged_st.get("llm_call_bounds"),
+  )
 
   handled = {
       "updated_at",
+      "session_started",
       "max_invocation_num",
       "transcript_offset",
       "transcript_inode",
@@ -1095,9 +1245,12 @@ def _merge_staged_state(
       "emitted_planner_step_calls",
       "awaiting_emitted_steps",
       "transcript_emitted_user_hashes",
+      "pending_hook_user_hashes",
+      "pending_hook_turns",
       "open_tool_spans",
       "completed_tool_spans",
       "step_tool_meta",
+      "llm_call_bounds",
   }
   for k, v in staged_st.items():
     if k in handled:
@@ -2907,17 +3060,14 @@ def handle_hook(
     st["emitted_planner_call_indices"] = sorted(emitted_planner_call_indices)[-64:]
     st["emitted_planner_step_calls"] = emitted_planner_step_calls
 
-    checkpoint_changed = any(
-        st.get(k) != pre_state_snapshot.get(k) for k in _CHECKPOINT_KEYS
-    )
     needs_enqueue = bool(rows) and (
         bool(cfg.dry_run) or bool(cfg.gcp_project and cfg.dataset)
     )
-    if needs_enqueue and (checkpoint_changed or event_name == "Stop"):
+    if needs_enqueue:
       # Defer committing all state mutations (checkpoint, turn/span updates,
       # pending hashes, and replay-<digest>.json removal) until spool enqueue
       # succeeds outside the lock, so a pre-rename spool failure leaves disk
-      # state completely untouched and concurrent hooks never see stale state.
+      # state completely untouched even when no transcript checkpoint changed.
       deferred_state_commit = True
       staged_state = copy.deepcopy(st)
     else:
