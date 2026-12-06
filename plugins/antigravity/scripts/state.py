@@ -189,7 +189,7 @@ def _has_call_tracking_schema(parsed: Mapping[str, Any]) -> bool:
   raw_flag = parsed.get("call_tracking_v2")
   if isinstance(raw_flag, bool):
     return raw_flag
-  return any(k in parsed for k in _CALL_TRACKING_SCHEMA_KEYS)
+  return any(bool(parsed.get(k)) for k in _CALL_TRACKING_SCHEMA_KEYS)
 
 
 def _default_state(conversation_id: str) -> dict[str, Any]:
@@ -465,14 +465,24 @@ def _sanitize_recent_fallbacks(raw: Any) -> list[dict[str, Any]]:
         and _is_hex_hash(fp)
         and _is_hex_hash(ev_id)
     ):
-      out.append({
+      clean_fb: dict[str, Any] = {
           "c": call_num,
           "i": inv_id[:128],
           "t": trace_id,
           "s": span_id,
           "f": fp,
           "e": ev_id,
-      })
+      }
+      raw_x = item.get("x")
+      if _is_hex_hash(raw_x):
+        clean_fb["x"] = str(raw_x)
+      raw_p = item.get("p")
+      if isinstance(raw_p, int) and not isinstance(raw_p, bool) and raw_p >= 0:
+        clean_fb["p"] = raw_p
+      raw_o = item.get("o")
+      if isinstance(raw_o, str) and 0 < len(raw_o) <= 48:
+        clean_fb["o"] = raw_o
+      out.append(clean_fb)
   return out
 
 
@@ -763,6 +773,12 @@ def _read_replay_file(
       if (privacy_mode == "metadata_only" or replay_pm == "metadata_only")
       else (_sanitize_privacy_mode(privacy_mode) or replay_pm)
   )
+  if effective_replay_pm != "metadata_only":
+    replay_ws_root = parsed.get("workspace_root")
+    if isinstance(replay_ws_root, str) and replay_ws_root.strip():
+      merged["workspace_root"] = replay_ws_root.strip()[:1024]
+      if not merged["workspace_root_hash"]:
+        merged["workspace_root_hash"] = path_hash(merged["workspace_root"])
   merged["stop_retry_replies"] = _sanitize_stop_retry_replies(
       parsed.get("stop_retry_replies"),
       privacy_mode=effective_replay_pm,
@@ -1648,6 +1664,12 @@ def _build_replay_checkpoint(
     ckpt["privacy_mode"] = ckpt_pm
   if saved_owner_hash:
     ckpt["workspace_root_hash"] = saved_owner_hash
+  if (
+      ckpt_pm != "metadata_only"
+      and isinstance(raw_owner_root, str)
+      and raw_owner_root.strip()
+  ):
+    ckpt["workspace_root"] = raw_owner_root.strip()[:1024]
   return ckpt
 
 
