@@ -8418,6 +8418,13 @@ export class Writer {
             ignoreSuperseded !== undefined
               ? v2MatchingDigest.filter(r => !Writer.matchesAnySuperseded(r, ignoreSuperseded))
               : v2MatchingDigest
+          const hasUnsupersededDigestlessV2 = v2Records.some(
+            r =>
+              r !== undefined &&
+              r.size === source.size &&
+              digestOfRec(r) === undefined &&
+              (ignoreSuperseded === undefined || !Writer.matchesAnySuperseded(r, ignoreSuperseded)),
+          )
           const allLandedNothingPending = (j: Partial<Journal> | undefined): j is Partial<Journal> =>
             j !== undefined &&
             typeof j.fates === 'string' &&
@@ -8442,8 +8449,16 @@ export class Writer {
             (!Array.isArray(j.uncertainLines) || j.uncertainLines.length === 0) &&
             (!Array.isArray(j.uncertain) || !j.uncertain.some(Boolean)) &&
             (!Array.isArray(j.refusals) || j.refusals.length === 0) &&
-            (!Array.isArray(j.reasons) || j.reasons.length === 0)
+            (!Array.isArray(j.reasons) || j.reasons.length === 0) &&
+            (typeof j.attempt !== 'string' || j.attempt === '') &&
+            (!Array.isArray(j.attempts) || j.attempts.length === 0) &&
+            (!Array.isArray(j.accountedKeys) || j.accountedKeys.length === 0) &&
+            (!Array.isArray(j.skippedRowKeys) || j.skippedRowKeys.length === 0) &&
+            (!Array.isArray(j.landedRowKeys) || j.landedRowKeys.length === 0) &&
+            j.emitRetiredAccountedKeys !== true &&
+            j.supersedesV1 === undefined
           if (
+            !hasUnsupersededDigestlessV2 &&
             !v2Slot.torn &&
             v2Slot.found !== undefined &&
             v2SlotAll.tornSizes.every(sz => sz !== null && sz !== source.size) &&

@@ -13848,8 +13848,20 @@ test('rolling restart preserves a replaced child while a v2 companion is pending
   expect(sent === 1 || recoverable).toBe(true)
 })
 
-test('interop: rolling-restart all-landed shortcut inspects all v2 store and both companion files and fails closed on unresolved work, fate disagreement, or I/O errors', async () => {
-  for (const variant of ['companion1-pending', 'companion2-pending', 'companion2-backup', 'companion2-fates-mismatch', 'companion2-io-error'] as const) {
+test('interop: rolling-restart all-landed shortcut inspects all v2 store and both companion files and fails closed on unresolved work, metadata, fate disagreement, digestless v2, or I/O errors', async () => {
+  for (const variant of [
+    'companion1-pending',
+    'companion2-pending',
+    'companion2-backup',
+    'companion2-fates-mismatch',
+    'companion2-io-error',
+    'companion1-digestless-pending',
+    'companion2-skipped-keys',
+    'companion2-accounted-keys',
+    'companion2-attempts',
+    'companion2-landed-keys',
+    'companion2-supersedesv1-mismatch',
+  ] as const) {
     const h = makeInteropHarness()
     const tag = `rr-allv2-${variant}`
     const p = `spill-20200101T000000001Z-${tag}-parent.jsonl`
@@ -13880,8 +13892,9 @@ test('interop: rolling-restart all-landed shortcut inspects all v2 store and bot
     put(`outcome-done-013-${p}`, { ...legacy, seq: 2, retired: true, retiredAt: h.io.now() })
 
     // Store slot holds the empty all-landed v2 plan at `seq: 4`, while one of the two v2
-    // companion files (`outcome2-` or `outcome2-b-`) carries unresolved work / backups /
-    // disagreeing fates or fails to read.
+    // companion files (`outcome2-` or `outcome2-b-`) carries unresolved work, digest-less v2
+    // state, metadata (`skippedRowKeys` / `accountedKeys` / `attempts` / `landedRowKeys` /
+    // `supersedesV1`), disagreeing fates, or fails to read.
     h.store.set(v2Key, { ...exact, seq: 4 })
     if (variant === 'companion1-pending') {
       put(`outcome2-${p}`, {
@@ -13910,6 +13923,45 @@ test('interop: rolling-restart all-landed shortcut inspects all v2 store and bot
         fates: 'W',
         waits: true,
         seq: 4,
+      })
+    } else if (variant === 'companion1-digestless-pending') {
+      put(`outcome2-${p}`, {
+        ...legacy,
+        seq: 3,
+        waits: true,
+        pendingReconcile: [{ name: c, size: utf8Length(newChild), fnv1a: fnv1a(newChild) }],
+      })
+    } else if (variant === 'companion2-skipped-keys') {
+      put(`outcome2-b-${p}`, {
+        ...exact,
+        seq: 3,
+        skippedRowKeys: [`key:${TABLE}\0${p}#0`],
+      })
+    } else if (variant === 'companion2-accounted-keys') {
+      put(`outcome2-b-${p}`, {
+        ...exact,
+        seq: 3,
+        emitRetiredAccountedKeys: true,
+        accountedKeys: [`key:${TABLE}\0${p}#0`],
+      })
+    } else if (variant === 'companion2-attempts') {
+      put(`outcome2-b-${p}`, {
+        ...exact,
+        seq: 3,
+        attempt: 'att-1',
+        attempts: ['att-1'],
+      })
+    } else if (variant === 'companion2-landed-keys') {
+      put(`outcome2-b-${p}`, {
+        ...exact,
+        seq: 3,
+        landedRowKeys: [`key:${TABLE}\0${p}#0`],
+      })
+    } else if (variant === 'companion2-supersedesv1-mismatch') {
+      put(`outcome2-b-${p}`, {
+        ...exact,
+        seq: 3,
+        supersedesV1: { size: utf8Length(parent), seq: 99, fates: 'L', files: [] },
       })
     } else {
       put(`outcome2-b-${p}`, { ...exact, seq: 4 })
