@@ -858,6 +858,36 @@ class TestSpoolPluginBaseDirHardening(unittest.TestCase):
       self.assertFalse(ok)
       self.assertIn(str(base_dir), msg)
 
+  def test_custom_spool_enqueue_skips_and_tolerates_failing_tempdir(self) -> None:
+    custom_spool = self.root / "explicit_custom_spool"
+    cfg = _StubConfig(spool_dir=str(custom_spool))
+    row = {"event_id": "evt-custom-no-tmp", "event_type": "LLM_RESPONSE"}
+
+    with mock.patch.object(
+        spool.tempfile,
+        "gettempdir",
+        side_effect=FileNotFoundError("No usable temporary directory found"),
+    ) as mock_gettempdir:
+      written = spool.enqueue_rows(cfg, [row])
+      self.assertEqual(len(written), 1)
+      self.assertTrue(written[0].exists())
+      self.assertEqual(mock_gettempdir.call_count, 0)
+
+    # Even when a custom spool sits under a matching per-UID directory name,
+    # a failing tempfile.gettempdir() MUST NOT break enqueue.
+    uid = spool._euid()
+    uid_suffix = uid if uid is not None else 0
+    nested_spool = self.root / f"bqaa-antigravity-{uid_suffix}" / "custom_spool"
+    cfg_nested = _StubConfig(spool_dir=str(nested_spool))
+    with mock.patch.object(
+        spool.tempfile,
+        "gettempdir",
+        side_effect=FileNotFoundError("No usable temporary directory found"),
+    ):
+      written_nested = spool.enqueue_rows(cfg_nested, [row])
+      self.assertEqual(len(written_nested), 1)
+      self.assertTrue(written_nested[0].exists())
+
 
 class TestDrainerWindowsSpawnAndIdleExitRace(unittest.TestCase):
   """Regression tests for Windows detached spawn and idle-exit wake-up race."""

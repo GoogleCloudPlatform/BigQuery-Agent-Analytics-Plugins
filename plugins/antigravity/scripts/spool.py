@@ -126,7 +126,10 @@ def _temp_roots() -> set[Path]:
         val = (os.environ.get(env_key) or "").strip()
         if val:
             raw_roots.append(Path(val).expanduser())
-    raw_roots.append(Path(tempfile.gettempdir()))
+    try:
+        raw_roots.append(Path(tempfile.gettempdir()))
+    except OSError:
+        pass
     roots: set[Path] = set()
     for root in raw_roots:
         roots.add(root)
@@ -142,10 +145,15 @@ def _find_plugin_base_dir(path: Path) -> Path | None:
     uid = _euid()
     uid_suffix = uid if uid is not None else 0
     expected_name = f"bqaa-antigravity-{uid_suffix}"
+    matching = [
+        candidate
+        for candidate in (path, *path.parents)
+        if candidate.name == expected_name
+    ]
+    if not matching:
+        return None
     allowed_parents = _temp_roots()
-    for candidate in (path, *path.parents):
-        if candidate.name != expected_name:
-            continue
+    for candidate in matching:
         parent = candidate.parent
         if parent in allowed_parents:
             return candidate
