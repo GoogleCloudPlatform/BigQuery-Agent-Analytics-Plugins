@@ -5063,6 +5063,67 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             ("alice", "secret_digest_88"),
             "Authorization: [REDACTED] status=401",
         ),
+        (
+            "bearer_wrapped_opaque_token_containing_equals",
+            "Authorization: Bearer\nv1=secret_payload_1234567890",
+            ("secret_payload_1234567890",),
+            "Authorization: Bearer [REDACTED]",
+        ),
+        (
+            "shared_access_signature_ampersand_delimited",
+            "Authorization: SharedAccessSignature\n"
+            "sr=https%3A%2F%2Fmyns.servicebus.windows.net&sig=SUPERSECRET123&se=1700000000&skn=RootKey",
+            ("SUPERSECRET123", "RootKey"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "custom_scheme_single_parameter_preserves_status",
+            'Authorization: CustomScheme\nsig="deadbeef1234567890"\nstatus=401',
+            ("deadbeef1234567890",),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "token_scheme_parameterized_token_and_nonce",
+            'Authorization: Token\ntoken="secret_tok_123", nonce="secret_nonce_456"',
+            ("secret_tok_123", "secret_nonce_456"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "sapisidhash_multi_token_line_redacts_all",
+            "Authorization: SAPISIDHASH\n1700000000_secret_hash1 SAPISID1PHASH 1700000000_secret_hash2",
+            ("1700000000_secret_hash1", "SAPISID1PHASH", "1700000000_secret_hash2"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "sapisidhash_multi_token_stops_at_status",
+            "Authorization: SAPISIDHASH\n1700000000_secret_hash1 SAPISID1PHASH 1700000000_secret_hash2 status=401",
+            ("1700000000_secret_hash1", "SAPISID1PHASH", "1700000000_secret_hash2"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "compact_server_secret_on_wrapped_token_redacts",
+            "Authorization: Token\nserver:my_super_secret_key_123",
+            ("my_super_secret_key_123",),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "compact_user_prod_secret_on_empty_api_key_redacts",
+            "X-Api-Key:\nuser-prod:my_super_secret_key_123",
+            ("my_super_secret_key_123",),
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "compact_host_secret_value_redacts",
+            "X-Api-Key:\nHost:my_super_secret_key_123",
+            ("my_super_secret_key_123",),
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "stray_quote_after_b64_before_quoted_status_preserved",
+            'Authorization: Basic\ndXNlcjpwYXNzMTIzNA=" status="401"',
+            ("dXNlcjpwYXNzMTIzNA",),
+            'Authorization: Basic [REDACTED]" status="401"',
+        ),
     )
     for label, raw, forbidden, expected in diag_cases:
       with self.subTest(diag_case=label):
@@ -5099,6 +5160,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             40,
             'Proxy-Authorization: Basic [REDACTED]"',
         ),
+        (
+            "json_wrapped_basic_trailing_bs_bs",
+            {"err": "Authorization: Basic dXNlcjpwYXNz=\\"},
+            35,
+            "Authorization: Basic [REDACTED]\\",
+        ),
     ):
       with self.subTest(wrapped_json=jlabel):
         wrapped_j = textwrap.fill(json.dumps(raw_json_obj), width=width)
@@ -5107,6 +5174,36 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertNotIn("dXNlcjpwYXNz", out_j)
         parsed_j = json.loads(out_j)
         self.assertEqual(parsed_j["err"].strip(), expected_err)
+
+    # JSON-encoded escaped quoted tokens on wrapped Authorization lines must
+    # redact completely (including spaces and nested escaped quotes) while
+    # preserving trailing diagnostics and valid JSON.
+    for jlabel, raw_json_str, forbidden_j, expected_err in (
+        (
+            "json_esc_quoted_token_with_spaces",
+            '{"err": "Authorization: Token\n\\"secret with space\\" status=401"}',
+            ("secret", "with", "space"),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "json_esc_quoted_single_word_balanced",
+            '{"err": "Authorization: Token\n\\"secretword\\" status=401"}',
+            ("secretword",),
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "json_esc_quoted_nested_escaped_quote",
+            '{"err": "Authorization: Token\n\\"secret \\\\\\"inner\\\\\\" tok\\" status=401"}',
+            ("secret", "inner", "tok"),
+            "Authorization: [REDACTED] status=401",
+        ),
+    ):
+      with self.subTest(wrapped_json_esc=jlabel):
+        out_j = sanitize.redact_diagnostic(raw_json_str, max_chars=500)
+        for sec in forbidden_j:
+          self.assertNotIn(sec, out_j)
+        parsed_j = json.loads(out_j)
+        self.assertEqual(parsed_j["err"], expected_err)
 
     # End-to-end errors.log verification via state.append_error_log.
     wrapped_basic = textwrap.fill(
