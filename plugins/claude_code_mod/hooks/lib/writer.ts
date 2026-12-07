@@ -1313,6 +1313,13 @@ const childRowIdentity = (line: DeadLetterLine): string | null => {
 // The number of a record (0 for one that does not say).
 const seqOf = (journal: Partial<Journal>): number => (typeof journal.seq === 'number' ? journal.seq : 0)
 
+// Carries `preserveUnlistedChildren: true` from a losing or superseded record
+// onto a shallow copy of the winner without mutating either input in place.
+const withPreserveUnlisted = (winner: Partial<Journal>, other: Partial<Journal>): Partial<Journal> =>
+  other.preserveUnlistedChildren === true && winner.preserveUnlistedChildren !== true
+    ? { ...winner, preserveUnlistedChildren: true }
+    : winner
+
 // Resolves the effective `0.1.3`-visible v1 journal for `size` (matching
 // `0.1.3`'s `readJournal` precedence: any whole same-size non-sentinel retired
 // done mark wins; otherwise combine `stored` and highest-seq `filed` by
@@ -7817,10 +7824,6 @@ export class Writer {
       noteExplicitMismatch(read)
       for (const kept of fileCandidates) noteExplicitMismatch(kept)
       const stored = fitsSizeAndDigest(read) ? read : undefined
-      const withPreserveUnlisted = (winner: Partial<Journal>, other: Partial<Journal>): Partial<Journal> =>
-        other.preserveUnlistedChildren === true && winner.preserveUnlistedChildren !== true
-          ? { ...winner, preserveUnlistedChildren: true }
-          : winner
       let filed: Partial<Journal> | undefined
       let filedPreserveUnlisted = false
       for (const kept of fileCandidates) {
@@ -7952,10 +7955,8 @@ export class Writer {
     // neutralized in place), resume v2 cleanly before considering any merge so
     // stale v1 `written`/`retired` bits can never leak into v2.
     if (matchesSupersededV1(a, normalizeSupersededV1(b.supersedesV1))) {
-      if (a.preserveUnlistedChildren === true && b.preserveUnlistedChildren !== true) {
-        return { ...v2.found, journal: { ...b, preserveUnlistedChildren: true } }
-      }
-      return v2.found
+      const journal = withPreserveUnlisted(b, a)
+      return journal === b ? v2.found : { ...v2.found, journal }
     }
     const aFiles = Array.isArray(a.files) ? a.files : []
     const bFiles = Array.isArray(b.files) ? b.files : []
@@ -8315,7 +8316,9 @@ export class Writer {
       const candidates =
         ignoreSuperseded !== undefined ? matched.filter(r => !Writer.matchesAnySuperseded(r, ignoreSuperseded)) : matched
       let done: Partial<Journal> | undefined
+      let preserveUnlisted = false
       for (const kept of candidates) {
+        if (kept.preserveUnlistedChildren === true) preserveUnlisted = true
         if (done === undefined) {
           done = kept
           continue
@@ -8337,6 +8340,9 @@ export class Writer {
         }
       }
       const markBy = done !== undefined ? markByRec.get(done) : undefined
+      if (done !== undefined && preserveUnlisted && done.preserveUnlistedChildren !== true) {
+        done = { ...done, preserveUnlistedChildren: true }
+      }
       return { done, ...(markBy !== undefined ? { markBy } : {}), torn }
     })
   }
@@ -9102,12 +9108,8 @@ export class Writer {
       if (a.fates !== b.fates) return 'conflict'
       if (!sameNames(aFiles, bFiles)) {
         if (!allowV2Expand) return 'conflict'
-        const carryPreserve = (winner: Partial<Journal>, other: Partial<Journal>): Partial<Journal> =>
-          other.preserveUnlistedChildren === true && winner.preserveUnlistedChildren !== true
-            ? { ...winner, preserveUnlistedChildren: true }
-            : winner
-        if (seqOf(b) > seqOf(a)) return carryPreserve(b, a)
-        if (seqOf(a) > seqOf(b)) return carryPreserve(a, b)
+        if (seqOf(b) > seqOf(a)) return withPreserveUnlisted(b, a)
+        if (seqOf(a) > seqOf(b)) return withPreserveUnlisted(a, b)
         return 'conflict'
       }
       const aw = writtenOf(a)
@@ -9159,17 +9161,14 @@ export class Writer {
         ...winner,
         files: mergedFiles,
         ...(mergedRec.length > 0 ? { reconciled: mergedRec } : {}),
+        ...(winner.preserveUnlistedChildren === true || other.preserveUnlistedChildren === true
+          ? { preserveUnlistedChildren: true }
+          : {}),
       }
     }
     const resolved: { journal: Partial<Journal>; canAuthorizeDrop: boolean }[] = []
     let hasConflict = false
     const resolveSubGroup = (sub: RawSizeGroup, forceNoDrop = false): void => {
-      const hasPreserveUnlisted =
-        sub.doneRecords.some(r => r.preserveUnlistedChildren === true) ||
-        sub.v1Stored?.preserveUnlistedChildren === true ||
-        sub.v1Filed.some(r => r.preserveUnlistedChildren === true) ||
-        sub.v2Stored?.preserveUnlistedChildren === true ||
-        sub.v2Filed.some(r => r.preserveUnlistedChildren === true)
       let done: Partial<Journal> | undefined
       let doneConflict = false
       for (const d of sub.doneRecords) {
@@ -9180,9 +9179,11 @@ export class Writer {
         const ds = seqOf(d)
         const bs = seqOf(done)
         if (ds > bs) {
-          done = d
+          done = withPreserveUnlisted(d, done)
           doneConflict = false
-        } else if (ds === bs) {
+        } else if (ds < bs) {
+          done = withPreserveUnlisted(done, d)
+        } else {
           const dHas = digestOf(d) !== undefined
           const bHas = digestOf(done) !== undefined
           const crossVersionOrGenerationTie = dHas !== bHas || (dHas && bHas && d.sourceFnv1a !== done.sourceFnv1a)
@@ -9200,7 +9201,9 @@ export class Writer {
             done = mergeDoneRecords(winner, other)
             doneConflict = true
           } else if (dHas || !bHas) {
-            done = d
+            done = withPreserveUnlisted(d, done)
+          } else {
+            done = withPreserveUnlisted(done, d)
           }
         }
       }
@@ -9213,9 +9216,10 @@ export class Writer {
           if (merged !== 'conflict') {
             v1Filed = merged
           } else if (f.retired === true && v1Filed.retired !== true && seqOf(f) > seqOf(v1Filed)) {
-            v1Filed = f
+            v1Filed = withPreserveUnlisted(f, v1Filed)
           } else if (v1Filed.retired === true && f.retired !== true && seqOf(v1Filed) > seqOf(f)) {
             // Keep the higher-seq retired v1 shadow over an unretired stale companion.
+            v1Filed = withPreserveUnlisted(v1Filed, f)
           } else {
             v1Conflict = true
           }
@@ -9231,8 +9235,17 @@ export class Writer {
           else v2Filed = merged
         }
       }
+      const v1Merged =
+        !v1Conflict &&
+        v1Filed !== undefined &&
+        v1Filed.retired === true &&
+        (sub.v1Stored === undefined || (sub.v1Stored.retired !== true && seqOf(v1Filed) > seqOf(sub.v1Stored)))
+          ? sub.v1Stored !== undefined
+            ? withPreserveUnlisted(v1Filed, sub.v1Stored)
+            : v1Filed
+          : mergeSlot(sub.v1Stored, v1Filed, v1Conflict)
+      const v2Merged = mergeSlot(sub.v2Stored, v2Filed, v2Conflict, true)
       if (done !== undefined) {
-        const v2Merged = mergeSlot(sub.v2Stored, v2Filed, v2Conflict, true)
         let doneJournal = done
         if (v2Merged !== undefined && v2Merged !== 'conflict' && normalizeReconciled(done.reconciled).length === 0) {
           const v2AllWritten = writtenOf(v2Merged).every(Boolean)
@@ -9312,17 +9325,18 @@ export class Writer {
             resolved.push({ journal: slotRec, canAuthorizeDrop: false })
           }
         }
+        const v1Preserve =
+          v1Merged === 'conflict'
+            ? sub.v1Stored?.preserveUnlistedChildren === true || sub.v1Filed.some(r => r.preserveUnlistedChildren === true)
+            : v1Merged?.preserveUnlistedChildren === true
+        const v2Preserve =
+          v2Merged === 'conflict'
+            ? sub.v2Stored?.preserveUnlistedChildren === true || sub.v2Filed.some(r => r.preserveUnlistedChildren === true)
+            : v2Merged?.preserveUnlistedChildren === true
+        const hasPreserveUnlisted = doneJournal.preserveUnlistedChildren === true || v1Preserve || v2Preserve
         resolved.push({ journal: doneJournal, canAuthorizeDrop: !forceNoDrop && !doneConflict && !hasPreserveUnlisted })
         return
       }
-      const v1Merged =
-        !v1Conflict &&
-        v1Filed !== undefined &&
-        v1Filed.retired === true &&
-        (sub.v1Stored === undefined || (sub.v1Stored.retired !== true && seqOf(v1Filed) > seqOf(sub.v1Stored)))
-          ? v1Filed
-          : mergeSlot(sub.v1Stored, v1Filed, v1Conflict)
-      const v2Merged = mergeSlot(sub.v2Stored, v2Filed, v2Conflict, true)
       if (v1Merged === 'conflict' || v2Merged === 'conflict') {
         hasConflict = true
       } else if (v1Merged !== undefined && v2Merged !== undefined) {
@@ -9338,7 +9352,7 @@ export class Writer {
             normalizeSupersededV1(v2Merged.supersedesV1) !== undefined
           const canAuthorizeDrop =
             !forceNoDrop &&
-            !hasPreserveUnlisted &&
+            picked.journal.preserveUnlistedChildren !== true &&
             (picked.journal.retired === true ||
               (!v2PendingOrSuperseded &&
                 v1Merged.fates === v2Merged.fates &&
@@ -9346,7 +9360,7 @@ export class Writer {
           resolved.push({ journal: picked.journal, canAuthorizeDrop })
         }
       } else if (v1Merged !== undefined) {
-        resolved.push({ journal: v1Merged, canAuthorizeDrop: !forceNoDrop && !hasPreserveUnlisted })
+        resolved.push({ journal: v1Merged, canAuthorizeDrop: !forceNoDrop && v1Merged.preserveUnlistedChildren !== true })
       } else if (v2Merged !== undefined) {
         // A v2 split never empties its parent without writing a retired done
         // mark, so a bare v2 journal beside an emptied parent cannot prove
