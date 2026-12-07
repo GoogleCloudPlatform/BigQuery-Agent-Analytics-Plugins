@@ -15,8 +15,8 @@
 -- Daily Antigravity LLM usage and token totals rolled up by
 -- (event_date, agy_project, model) from deduplicated LLM_RESPONSE and
 -- LLM_ERROR rows (preserving usage_metadata reported on errored LLM calls, and
--- excluding unattributed hook-only fallback rows lacking both model and usage
--- so they never surface as unpriced '(unknown)' spend).
+-- excluding hook-only fallback rows whose model is missing, empty, or the
+-- '(unknown)' sentinel so they never surface as unpriced '(unknown)' spend).
 --
 -- Deploy `v_antigravity_events_dedup.sql` before deploying this view.
 -- Replace {PROJECT}, {RAW_DATASET} (same as {DATASET} for single-dataset
