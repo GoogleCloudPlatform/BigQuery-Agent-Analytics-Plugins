@@ -31,7 +31,7 @@ import shlex
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping, NamedTuple
 
 try:
     import fcntl
@@ -62,6 +62,115 @@ _spool = _import_sibling("spool")
 DEFAULT_MAX_RETRY_AGE_S = 24 * 60 * 60
 DEFAULT_IDLE_EXIT_S = 5.0
 MAX_BACKOFF_S = 300.0
+
+
+class _DryRunEnvelopeError(Exception):
+    """Internal signal raised when a pending envelope carries the dry_run marker."""
+
+
+class _SpoolRewriteError(OSError):
+    """Raised when the drainer cannot persist a shrunk envelope or unlink a drained file."""
+
+
+class _DryRunScanResult(NamedTuple):
+    has_dry_run: bool
+    timed_out: bool
+    pending_files: list[Path]
+    pending_count: int
+
+
+def _scan_pending_for_dry_run(
+    dest_dir: Path,
+    *,
+    deadline: float | None = None,
+    count_remaining: bool = True,
+) -> _DryRunScanResult:
+    """Scan pending envelopes in ``dest_dir`` for ``dry_run: true`` within ``deadline``.
+
+    Streams ``os.scandir`` entries incrementally, checking ``deadline`` before
+    consuming each directory entry, before each per-file metadata check, and
+    before opening each envelope. Only verified regular non-symlink ``.json``
+    envelopes are counted in ``pending_count`` (unexamined entries,
+    subdirectories, and symlinks are never counted).
+    """
+    pending_files: list[Path] = []
+    has_dry_run = False
+    timed_out = False
+
+    with _spool.open_dir_entries(dest_dir) as entries:
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                break
+            try:
+                entry = next(entries)
+            except StopIteration:
+                break
+            if not _spool._is_pending_filename(entry.name):
+                continue
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                break
+            if not _spool._is_regular_non_symlink(entry):
+                continue
+            env_path = Path(entry.path)
+            pending_files.append(env_path)
+            if not has_dry_run:
+                if deadline is not None and time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                try:
+                    if bool(_spool.read_envelope(env_path).get("dry_run")):
+                        has_dry_run = True
+                        if not count_remaining:
+                            break
+                except Exception:  # noqa: BLE001
+                    # Unreadable or malformed envelopes (including deeply nested JSON
+                    # that raises RecursionError) are skipped here and handled safely
+                    # during locked envelope processing.
+                    continue
+
+    pending_files.sort(key=lambda p: p.name)
+    return _DryRunScanResult(
+        has_dry_run=has_dry_run,
+        timed_out=timed_out,
+        pending_files=pending_files,
+        pending_count=len(pending_files),
+    )
+
+
+def _persist_drain_status(dest_dir: Path, stats: Mapping[str, Any]) -> None:
+    """Persist the latest drain summary to ``dest_dir/.drain_status.json``."""
+    status_record = {
+        "last_run_at": time.time(),
+        "outcome": stats["outcome"],
+        "rows_sent": stats["rows_sent"],
+        "rows_dead_lettered": stats["rows_dead_lettered"],
+        "files_drained": stats["files_drained"],
+        "files_retried": stats["files_retried"],
+        "pending_remaining": stats["pending_remaining"],
+        "last_error": stats["last_error"],
+    }
+    try:
+        _spool.write_drain_status(dest_dir, status_record)
+    except OSError:
+        pass
+
+
+def _scan_dir_for_dry_run_envelopes(
+    dest_dir: Path,
+    *,
+    deadline: float | None = None,
+) -> tuple[bool, bool]:
+    """Scans pending envelopes in ``dest_dir`` for ``dry_run: true``.
+
+    Returns ``(found_dry_run, timed_out)``. Respects ``deadline`` (monotonic
+    seconds) when supplied so bounded drains honor ``--timeout``.
+    """
+    scan = _scan_pending_for_dry_run(
+        dest_dir, deadline=deadline, count_remaining=False
+    )
+    return scan.has_dry_run, scan.timed_out
 
 
 def compute_backoff_s(attempts: int) -> float:
@@ -227,85 +336,184 @@ def _extract_destination(
     return project, dataset, table, auto_create
 
 
+def _unlink_envelope_or_raise(env_path: Path, stats: dict[str, Any]) -> None:
+    """Remove a drained or empty envelope; ignore ENOENT and fail closed on other OSErrors."""
+    try:
+        env_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"spool_unlink_error: {exc}", 1000
+        )
+        raise _SpoolRewriteError(f"spool_unlink_error: {exc}") from exc
+
+
 def _process_envelope_file(
     env_path: Path,
     dest_dir: Path,
     cfg: Any,
     client: Any,
     *,
-    now: float,
     ignore_backoff: bool,
     max_retry_age_s: int,
     batch_size: int,
     max_batch_bytes: int,
     stats: dict[str, Any],
+    unreadable_backoff: dict[Path, tuple[int, float]] | None = None,
 ) -> float | None:
     """Process one spool envelope file.
 
-    Returns ``None`` if processed/removed, or a future ``next_attempt_at``
-    epoch timestamp if the file remains deferred for retry.
+    Returns ``None`` if processed/removed, or a future monotonic timestamp
+    (from ``time.monotonic()``) if the file remains deferred for retry.
     """
+    if unreadable_backoff is not None and not ignore_backoff:
+        prev_entry = unreadable_backoff.get(env_path)
+        if prev_entry is not None and prev_entry[1] > time.monotonic():
+            return prev_entry[1]
+
+    def _defer_unreadable(exc: OSError) -> float:
+        prev_attempts = (
+            unreadable_backoff[env_path][0]
+            if unreadable_backoff is not None and env_path in unreadable_backoff
+            else 0
+        )
+        new_attempts = prev_attempts + 1
+        retry_at_mono = time.monotonic() + compute_backoff_s(new_attempts)
+        if unreadable_backoff is not None:
+            unreadable_backoff[env_path] = (new_attempts, retry_at_mono)
+        stats["files_retried"] += 1
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"unreadable_envelope: {exc}", 1000
+        )
+        return retry_at_mono
+
     try:
         envelope = _spool.read_envelope(env_path)
+    except OSError as exc:
+        # Leave unreadable files untouched rather than quarantining an empty
+        # stub and unlinking unread data.
+        return _defer_unreadable(exc)
     except Exception as exc:
-        _spool.quarantine_corrupt_file(dest_dir, env_path, str(exc))
+        try:
+            _spool.quarantine_corrupt_file(dest_dir, env_path, str(exc))
+        except OSError as qexc:
+            stats["last_error"] = _bq_rest.redact_diagnostic(
+                f"spool_quarantine_error: {qexc}", 1000
+            )
+            raise _SpoolRewriteError(f"spool_quarantine_error: {qexc}") from qexc
+        if unreadable_backoff is not None:
+            unreadable_backoff.pop(env_path, None)
         stats["files_dead_lettered"] += 1
         stats["last_error"] = _bq_rest.redact_diagnostic(f"corrupt_envelope: {exc}", 1000)
         return None
 
-    next_attempt_at = float(envelope.get("next_attempt_at") or 0.0)
-    if not ignore_backoff and next_attempt_at > now:
-        return next_attempt_at
+    if unreadable_backoff is not None:
+        unreadable_backoff.pop(env_path, None)
 
-    rows = envelope.get("rows")
-    if not isinstance(rows, list) or not rows:
-        try:
-            env_path.unlink()
-        except OSError:
-            pass
+    if bool(envelope.get("dry_run")):
+        raise _DryRunEnvelopeError(f"Dry-run envelope detected: {env_path.name}")
+
+    now_wall = time.time()
+    next_attempt_at = float(envelope.get("next_attempt_at") or 0.0)
+    if not ignore_backoff and next_attempt_at > now_wall:
+        return time.monotonic() + (next_attempt_at - now_wall)
+
+    raw_rows = envelope.get("rows")
+    rows: list[dict[str, Any]] = list(raw_rows) if isinstance(raw_rows, list) else []
+    pending_dl_entries: list[dict[str, Any]] = []
+    raw_pending_dl = envelope.get("pending_dead_letters")
+    if isinstance(raw_pending_dl, list):
+        for dl_entry in raw_pending_dl:
+            if (
+                isinstance(dl_entry, dict)
+                and isinstance(dl_entry.get("rows"), list)
+                and dl_entry["rows"]
+            ):
+                pending_dl_entries.append(dict(dl_entry))
+    if not rows and not pending_dl_entries:
+        _unlink_envelope_or_raise(env_path, stats)
         stats["files_drained"] += 1
         return None
 
-    enqueued_at = float(envelope.get("enqueued_at") or now)
+    enqueued_at = float(envelope.get("enqueued_at") or now_wall)
     attempts = int(envelope.get("attempts") or 0)
-    if attempts > 0 and max_retry_age_s > 0 and (now - enqueued_at) > max_retry_age_s:
-        _spool.quarantine_rows(
-            dest_dir,
-            envelope,
-            rows,
-            f"max_retry_age_exceeded ({int(now - enqueued_at)}s > {max_retry_age_s}s)",
-        )
-        try:
-            env_path.unlink()
-        except OSError:
-            pass
-        stats["rows_dead_lettered"] += len(rows)
-        stats["files_dead_lettered"] += 1
-        stats["last_error"] = "max_retry_age_exceeded"
-        return None
-
-    project, dataset, table, auto_create = _extract_destination(envelope, cfg)
-    if not project or not dataset or not table:
-        _spool.quarantine_rows(
-            dest_dir,
-            envelope,
-            rows,
-            "missing_destination (project, dataset, or table is empty)",
-        )
-        try:
-            env_path.unlink()
-        except OSError:
-            pass
-        stats["rows_dead_lettered"] += len(rows)
-        stats["files_dead_lettered"] += 1
-        stats["last_error"] = "missing_destination"
-        return None
-
-    sub_batches = _spool.split_rows_into_batches(
-        rows, batch_size=batch_size, max_batch_bytes=max_batch_bytes
-    )
     remaining_for_retry: list[dict[str, Any]] = []
+    remaining_dead_letters: list[dict[str, Any]] = []
     batch_error: str | None = None
+
+    # Flush any previously rejected rows whose dead-letter write failed before
+    # touching BigQuery, so already-accepted rows are never resent.
+    for dl_idx, dl_entry in enumerate(pending_dl_entries):
+        dl_rows = dl_entry["rows"]
+        dl_reason = str(dl_entry.get("reason") or "rejected")
+        raw_errs = dl_entry.get("row_errors")
+        dl_row_errors: dict[int, str] | None = None
+        if isinstance(raw_errs, Mapping):
+            dl_row_errors = {}
+            for k, v in raw_errs.items():
+                try:
+                    dl_row_errors[int(k)] = str(v)
+                except (TypeError, ValueError):
+                    continue
+        try:
+            _spool.quarantine_rows(
+                dest_dir,
+                envelope,
+                dl_rows,
+                dl_reason,
+                row_errors=dl_row_errors,
+            )
+        except OSError as exc:
+            remaining_dead_letters.extend(pending_dl_entries[dl_idx:])
+            remaining_for_retry.extend(rows)
+            batch_error = f"dead_letter_write_error: {exc}"
+            rows = []
+            break
+        stats["rows_dead_lettered"] += len(dl_rows)
+        stats["files_dead_lettered"] += 1
+        dl_detail = (
+            next((v for v in dl_row_errors.values() if v), dl_reason)
+            if dl_row_errors
+            else dl_reason
+        )
+        batch_error = batch_error or dl_detail
+
+    if rows and attempts > 0 and max_retry_age_s > 0 and (now_wall - enqueued_at) > max_retry_age_s:
+        age_reason = f"max_retry_age_exceeded ({int(now_wall - enqueued_at)}s > {max_retry_age_s}s)"
+        try:
+            _spool.quarantine_rows(dest_dir, envelope, rows, age_reason)
+        except OSError as exc:
+            remaining_dead_letters.append({"reason": age_reason, "row_errors": {}, "rows": rows})
+            batch_error = f"dead_letter_write_error: {exc}"
+        else:
+            stats["rows_dead_lettered"] += len(rows)
+            stats["files_dead_lettered"] += 1
+            batch_error = "max_retry_age_exceeded"
+        rows = []
+
+    if rows:
+        project, dataset, table, auto_create = _extract_destination(envelope, cfg)
+        if not project or not dataset or not table:
+            dest_reason = "missing_destination (project, dataset, or table is empty)"
+            try:
+                _spool.quarantine_rows(dest_dir, envelope, rows, dest_reason)
+            except OSError as exc:
+                remaining_dead_letters.append({"reason": dest_reason, "row_errors": {}, "rows": rows})
+                batch_error = f"dead_letter_write_error: {exc}"
+            else:
+                stats["rows_dead_lettered"] += len(rows)
+                stats["files_dead_lettered"] += 1
+                batch_error = "missing_destination"
+            rows = []
+
+    sub_batches = (
+        _spool.split_rows_into_batches(
+            rows, batch_size=batch_size, max_batch_bytes=max_batch_bytes
+        )
+        if rows
+        else []
+    )
 
     for batch_idx, sub_rows in enumerate(sub_batches):
         outcome = client.insert_rows(
@@ -332,13 +540,24 @@ def _process_envelope_file(
                 else:
                     stats["rows_sent"] += 1
             if rejected_list:
-                _spool.quarantine_rows(
-                    dest_dir,
-                    envelope,
-                    rejected_list,
-                    "partial_insert_errors",
-                    row_errors=rejected_errs,
-                )
+                try:
+                    _spool.quarantine_rows(
+                        dest_dir,
+                        envelope,
+                        rejected_list,
+                        "partial_insert_errors",
+                        row_errors=rejected_errs,
+                    )
+                except OSError as exc:
+                    remaining_dead_letters.append({
+                        "reason": "partial_insert_errors",
+                        "row_errors": {str(k): v for k, v in rejected_errs.items()},
+                        "rows": rejected_list,
+                    })
+                    for later_batch in sub_batches[batch_idx + 1 :]:
+                        remaining_for_retry.extend(later_batch)
+                    batch_error = f"dead_letter_write_error: {exc}"
+                    break
                 stats["rows_dead_lettered"] += len(rejected_list)
                 stats["files_dead_lettered"] += 1
                 batch_error = next(iter(rejected_errs.values()), "partial_insert_errors")
@@ -347,15 +566,22 @@ def _process_envelope_file(
             continue
 
         if outcome.kind == "rejected":
-            _spool.quarantine_rows(
-                dest_dir,
-                envelope,
-                sub_rows,
-                outcome.message or "rejected",
-            )
+            rej_reason = outcome.message or "rejected"
+            try:
+                _spool.quarantine_rows(dest_dir, envelope, sub_rows, rej_reason)
+            except OSError as exc:
+                remaining_dead_letters.append({
+                    "reason": rej_reason,
+                    "row_errors": {},
+                    "rows": list(sub_rows),
+                })
+                for later_batch in sub_batches[batch_idx + 1 :]:
+                    remaining_for_retry.extend(later_batch)
+                batch_error = f"dead_letter_write_error: {exc}"
+                break
             stats["rows_dead_lettered"] += len(sub_rows)
             stats["files_dead_lettered"] += 1
-            batch_error = outcome.message or "rejected"
+            batch_error = rej_reason
             continue
 
         # Retryable failure (network, timeout, 408, 429, 5xx, 403 rateLimit,
@@ -370,22 +596,32 @@ def _process_envelope_file(
     if batch_error:
         stats["last_error"] = _bq_rest.redact_diagnostic(batch_error, 1000)
 
-    if remaining_for_retry:
+    if remaining_for_retry or remaining_dead_letters:
         new_attempts = attempts + 1
-        retry_at = time.time() + compute_backoff_s(new_attempts)
+        backoff_s = compute_backoff_s(new_attempts)
+        retry_at_wall = time.time() + backoff_s
+        retry_at_mono = time.monotonic() + backoff_s
         updated = dict(envelope)
         updated["attempts"] = new_attempts
-        updated["next_attempt_at"] = retry_at
+        updated["next_attempt_at"] = retry_at_wall
         updated["last_error"] = _bq_rest.redact_diagnostic(batch_error or "retry", 1000)
         updated["rows"] = remaining_for_retry
-        _spool.write_envelope_atomic(dest_dir, updated, filename=env_path.name)
+        if remaining_dead_letters:
+            updated["pending_dead_letters"] = remaining_dead_letters
+        else:
+            updated.pop("pending_dead_letters", None)
+        try:
+            _spool.write_envelope_atomic(dest_dir, updated, filename=env_path.name)
+        except OSError as exc:
+            stats["files_retried"] += 1
+            stats["last_error"] = _bq_rest.redact_diagnostic(
+                f"spool_rewrite_error: {exc}", 1000
+            )
+            raise _SpoolRewriteError(f"spool_rewrite_error: {exc}") from exc
         stats["files_retried"] += 1
-        return retry_at
+        return retry_at_mono
 
-    try:
-        env_path.unlink()
-    except OSError:
-        pass
+    _unlink_envelope_or_raise(env_path, stats)
     stats["files_drained"] += 1
     return None
 
@@ -407,7 +643,9 @@ def drain_destination(
     ``bqaa_agy.py flush`` / ``backfill`` (``once=True``).
     """
     dest_dir = Path(dest_dir)
-    if not dest_dir.exists():
+    try:
+        os.lstat(dest_dir)
+    except FileNotFoundError:
         return {
             "outcome": "idle",
             "dest_dir": str(dest_dir),
@@ -421,7 +659,7 @@ def drain_destination(
         }
 
     _spool.ensure_secure_dir(dest_dir, root_boundary=dest_dir)
-    overall_deadline = time.monotonic() + max(0.1, float(deadline_s))
+    overall_deadline = time.monotonic() + max(0.01, float(deadline_s))
     lock_wait = min(2.0, max(0.0, float(deadline_s))) if once else 0.0
 
     stats: dict[str, Any] = {
@@ -450,17 +688,73 @@ def drain_destination(
         or _spool.DEFAULT_MAX_BATCH_BYTES
     )
 
+    unreadable_backoff: dict[Path, tuple[int, float]] = {}
+    preflight_done = False
     pass_num = 0
     while True:
         exited_idle = False
+        dry_run_aborted = False
+        queue_error = False
+        deadline_exceeded = False
         with acquire_dest_lock(
             dest_dir, wait_s=lock_wait if pass_num == 0 else 0.0
         ) as acquired:
             if not acquired:
                 if pass_num == 0:
                     stats["outcome"] = "locked"
+                try:
                     stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
+                except OSError as exc:
+                    stats["last_error"] = _bq_rest.redact_diagnostic(
+                        f"queue_dir_unreadable: {exc}", 1000
+                    )
                 return stats
+
+            initial_pending: list[Path] | None = None
+            preflight_attempt = 0
+            while not preflight_done:
+                try:
+                    scan = _scan_pending_for_dry_run(dest_dir, deadline=overall_deadline)
+                except _spool.SpoolSecurityError as exc:
+                    stats["last_error"] = _bq_rest.redact_diagnostic(
+                        f"queue_dir_unreadable: {exc}", 1000
+                    )
+                    stats["outcome"] = "error"
+                    _persist_drain_status(dest_dir, stats)
+                    return stats
+                except OSError as exc:
+                    stats["last_error"] = _bq_rest.redact_diagnostic(
+                        f"queue_dir_unreadable: {exc}", 1000
+                    )
+                    remaining_budget = overall_deadline - time.monotonic()
+                    if once or remaining_budget <= 0:
+                        stats["outcome"] = "error"
+                        _persist_drain_status(dest_dir, stats)
+                        return stats
+                    preflight_attempt += 1
+                    wait_for = min(compute_backoff_s(preflight_attempt), remaining_budget, 2.0)
+                    time.sleep(min(max(0.05, wait_for), remaining_budget))
+                    continue
+
+                if scan.timed_out:
+                    if scan.has_dry_run:
+                        stats["dry_run"] = True
+                        stats["pending_files"] = scan.pending_count
+                    stats["outcome"] = "timeout"
+                    stats["last_error"] = "dry_run_scan_timeout"
+                    stats["pending_remaining"] = scan.pending_count
+                    _persist_drain_status(dest_dir, stats)
+                    return stats
+                if scan.has_dry_run:
+                    stats["dry_run"] = True
+                    stats["outcome"] = "dry_run"
+                    stats["last_error"] = "dry_run_envelope_detected"
+                    stats["pending_remaining"] = scan.pending_count
+                    stats["pending_files"] = scan.pending_count
+                    _persist_drain_status(dest_dir, stats)
+                    return stats
+                initial_pending = scan.pending_files
+                preflight_done = True
 
             if active_client is None:
                 active_client = client or _bq_rest.BigQueryRestClient.from_config(
@@ -468,13 +762,43 @@ def drain_destination(
                 )
 
             idle_since: float | None = None
+            list_error_attempts = 0
 
             while True:
                 now_mono = time.monotonic()
                 if now_mono >= overall_deadline:
+                    deadline_exceeded = True
                     break
 
-                pending = _spool.list_pending_files(dest_dir)
+                if initial_pending is not None:
+                    pending = initial_pending
+                    initial_pending = None
+                else:
+                    try:
+                        pending = _spool.list_pending_files(dest_dir)
+                    except _spool.SpoolSecurityError as exc:
+                        stats["last_error"] = _bq_rest.redact_diagnostic(
+                            f"queue_dir_unreadable: {exc}", 1000
+                        )
+                        queue_error = True
+                        break
+                    except OSError as exc:
+                        stats["last_error"] = _bq_rest.redact_diagnostic(
+                            f"queue_dir_unreadable: {exc}", 1000
+                        )
+                        remaining_budget = overall_deadline - time.monotonic()
+                        if once or remaining_budget <= 0:
+                            queue_error = True
+                            break
+                        list_error_attempts += 1
+                        wait_for = min(
+                            compute_backoff_s(list_error_attempts),
+                            remaining_budget,
+                            2.0,
+                        )
+                        time.sleep(min(max(0.05, wait_for), remaining_budget))
+                        continue
+                list_error_attempts = 0
                 if not pending:
                     if once:
                         break
@@ -487,45 +811,77 @@ def drain_destination(
                     continue
 
                 idle_since = None
+                if unreadable_backoff:
+                    pending_set = set(pending)
+                    for stale_path in list(unreadable_backoff):
+                        if stale_path not in pending_set:
+                            unreadable_backoff.pop(stale_path, None)
                 earliest_next: float | None = None
                 did_work = False
-                now_wall = time.time()
 
                 for env_path in pending:
                     if time.monotonic() >= overall_deadline:
+                        deadline_exceeded = True
                         break
-                    deferred_until = _process_envelope_file(
-                        env_path,
-                        dest_dir,
-                        cfg,
-                        active_client,
-                        now=now_wall,
-                        ignore_backoff=ignore_backoff,
-                        max_retry_age_s=max_retry_age_s,
-                        batch_size=batch_size,
-                        max_batch_bytes=max_batch_bytes,
-                        stats=stats,
-                    )
+                    try:
+                        deferred_until = _process_envelope_file(
+                            env_path,
+                            dest_dir,
+                            cfg,
+                            active_client,
+                            ignore_backoff=ignore_backoff,
+                            max_retry_age_s=max_retry_age_s,
+                            batch_size=batch_size,
+                            max_batch_bytes=max_batch_bytes,
+                            stats=stats,
+                            unreadable_backoff=unreadable_backoff,
+                        )
+                    except _DryRunEnvelopeError:
+                        stats["dry_run"] = True
+                        stats["last_error"] = "dry_run_envelope_detected"
+                        dry_run_aborted = True
+                        break
+                    except _SpoolRewriteError:
+                        queue_error = True
+                        break
                     if deferred_until is None:
                         did_work = True
                     else:
                         if earliest_next is None or deferred_until < earliest_next:
                             earliest_next = deferred_until
 
-                if once:
+                if once or dry_run_aborted or queue_error:
                     break
 
                 if not did_work:
                     remaining_budget = overall_deadline - time.monotonic()
                     if remaining_budget <= 0:
+                        deadline_exceeded = True
                         break
                     wait_for = 1.0
                     if earliest_next is not None:
-                        wait_for = max(0.05, earliest_next - time.time())
+                        wait_for = max(0.05, earliest_next - time.monotonic())
                     time.sleep(min(wait_for, remaining_budget, 2.0))
 
-            stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
-            if stats["files_retried"] > 0 and stats["rows_sent"] == 0 and stats["rows_dead_lettered"] == 0:
+            if initial_pending is not None:
+                stats["pending_remaining"] = len(initial_pending)
+            else:
+                try:
+                    stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
+                except OSError as exc:
+                    queue_error = True
+                    stats["last_error"] = _bq_rest.redact_diagnostic(
+                        f"queue_dir_unreadable: {exc}", 1000
+                    )
+            if dry_run_aborted:
+                stats["outcome"] = "dry_run"
+                stats["pending_files"] = stats["pending_remaining"]
+            elif queue_error:
+                stats["outcome"] = "error"
+            elif deadline_exceeded and stats["pending_remaining"] > 0:
+                stats["outcome"] = "timeout"
+                stats["last_error"] = "drain_timeout"
+            elif stats["files_retried"] > 0 and stats["rows_sent"] == 0 and stats["rows_dead_lettered"] == 0:
                 stats["outcome"] = "retry"
             elif stats["rows_dead_lettered"] > 0 and stats["rows_sent"] == 0 and stats["files_retried"] == 0:
                 stats["outcome"] = "rejected"
@@ -536,31 +892,27 @@ def drain_destination(
             else:
                 stats["outcome"] = "idle"
 
-            status_record = {
-                "last_run_at": time.time(),
-                "outcome": stats["outcome"],
-                "rows_sent": stats["rows_sent"],
-                "rows_dead_lettered": stats["rows_dead_lettered"],
-                "files_drained": stats["files_drained"],
-                "files_retried": stats["files_retried"],
-                "pending_remaining": stats["pending_remaining"],
-                "last_error": stats["last_error"],
-            }
-            try:
-                _spool.write_drain_status(dest_dir, status_record)
-            except OSError:
-                pass
+            _persist_drain_status(dest_dir, stats)
 
         # Close the idle-exit wake-up window: after releasing .drainer.lock,
         # check once whether a producer enqueued a new envelope while we still
         # held the lock (causing ensure_drainer to skip spawning). If so, try a
         # non-blocking re-acquire; if another drainer already owns the lock, exit.
+        # Skip when fcntl is unavailable (no exclusive lock to coordinate peers).
         if (
-            once
+            fcntl is None
+            or once
+            or dry_run_aborted
+            or queue_error
             or not exited_idle
             or time.monotonic() >= overall_deadline
-            or not _spool.list_pending_files(dest_dir)
         ):
+            break
+        try:
+            has_more = bool(_spool.list_pending_files(dest_dir))
+        except OSError:
+            break
+        if not has_more:
             break
         pass_num += 1
 
@@ -664,7 +1016,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         max_batch_bytes=args.max_batch_bytes,
     )
-    drain_destination(
+    res = drain_destination(
         Path(args.dest_dir),
         cfg,
         once=args.once,
@@ -672,7 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
         ignore_backoff=args.ignore_backoff,
         idle_exit_s=args.idle_exit,
     )
-    return 0
+    return 1 if res.get("outcome") in ("error", "timeout") else 0
 
 
 if __name__ == "__main__":

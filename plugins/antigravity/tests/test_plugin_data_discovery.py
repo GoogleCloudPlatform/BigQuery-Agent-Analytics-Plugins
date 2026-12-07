@@ -27,9 +27,11 @@ import sys
 sys.dont_write_bytecode = True
 
 import contextlib
+import errno
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -442,11 +444,27 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             ("symlinked parent", str(alias / dest.name), self.workspace),
             ("copy elsewhere", str(elsewhere), self.workspace),
         ]
+        import spool  # noqa: PLC0415
+
         for label, dest_arg, cwd in cases:
             proc = self._cli("drain", "--once", "--dest-dir", dest_arg, "--json",
                              extra_env=live_env, cwd=cwd)
             self.assertEqual(proc.returncode, 0, f"{label}: {proc.stdout}{proc.stderr}")
-            self.assertTrue(json.loads(proc.stdout)["dry_run"], label)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["action"], "drain", label)
+            self.assertTrue(payload["dry_run"], label)
+            self.assertEqual(
+                payload["message"],
+                "dry_run is enabled or dest_dir is a dry-run spool; skipped network drain",
+                label,
+            )
+            self.assertEqual(payload["pending_files"], len(before), label)
+            if label == "copy elsewhere":
+                self.assertEqual(payload["pending_remaining"], len(before), label)
+                st = spool.read_drain_status(elsewhere)
+                self.assertIsNotNone(st)
+                self.assertEqual(st["outcome"], "dry_run")
+                self.assertEqual(st["last_error"], "dry_run_envelope_detected")
         self.assertEqual(self.server.inserted_rows, [])
         self.assertEqual(sorted(p.name for p in dest.glob("*.json")), before)
 
@@ -522,40 +540,65 @@ class PluginDataDiscoveryTest(unittest.TestCase):
     def test_empty_or_whitespace_dest_dir_fails_fast(self) -> None:
         import spool  # noqa: PLC0415
 
+        def _pending_snapshot(directory: Path) -> dict[str, bytes]:
+            return {p.name: p.read_bytes() for p in spool.list_pending_files(directory)}
+
         self.server = LoopbackBQServer()
         self._enable()
         host = self._host_dir("app-data")
         pending = self._spool_rows_into(host)
         default_dest = Path(self._status()["spool"]["dest_dir"])
-        default_files = sorted(p.name for p in default_dest.glob("*.json"))
-        self.assertTrue(default_files)
+        default_before = _pending_snapshot(default_dest)
+        self.assertTrue(default_before)
 
-        # Also seed a live envelope in a relative directory named "   " so a
-        # regression that passes whitespace straight to drainer would drain it.
-        spaces_dir = self.workspace / "   "
-        spaces_dir.mkdir(mode=0o700)
-        os.chmod(spaces_dir, 0o700)
-        for src in default_dest.glob("*.json"):
-            dst = spaces_dir / src.name
-            dst.write_bytes(src.read_bytes())
-            os.chmod(dst, 0o600)
-        spaces_files = sorted(p.name for p in spaces_dir.glob("*.json"))
-        self.assertEqual(spaces_files, default_files)
+        # Also seed a live envelope in a relative directory named "   " when the
+        # filesystem preserves trailing spaces as a distinct child directory, so
+        # a regression that passes whitespace straight to drainer would drain it.
+        spaces_dir: Path | None = None
+        spaces_before: dict[str, bytes] | None = None
+        candidate_spaces_dir = self.workspace / "   "
+        try:
+            candidate_spaces_dir.mkdir(mode=0o700)
+            with os.scandir(self.workspace) as entries:
+                has_literal_spaces_entry = any(entry.name == "   " for entry in entries)
+            if (
+                candidate_spaces_dir.is_dir()
+                and not os.path.samefile(candidate_spaces_dir, self.workspace)
+                and has_literal_spaces_entry
+            ):
+                os.chmod(candidate_spaces_dir, 0o700)
+                spaces_dir = candidate_spaces_dir
+        except OSError:
+            spaces_dir = None
+
+        if spaces_dir is not None:
+            for src in spool.list_pending_files(default_dest):
+                dst = spaces_dir / src.name
+                dst.write_bytes(src.read_bytes())
+                os.chmod(dst, 0o600)
+            spaces_before = _pending_snapshot(spaces_dir)
+            self.assertEqual(spaces_before, default_before)
 
         for value in ("", "   "):
             proc = self._cli("drain", "--once", "--dest-dir", value, "--json")
             self.assertEqual(proc.returncode, 1, proc.stdout)
             self.assertIn("--dest-dir must not be empty", json.loads(proc.stdout)["error"])
+            self.assertEqual(self.server.inserted_rows, [], f"dest-dir={value!r}")
+            self.assertEqual(
+                _pending_snapshot(default_dest), default_before, f"dest-dir={value!r}"
+            )
+            if spaces_dir is not None:
+                self.assertEqual(
+                    _pending_snapshot(spaces_dir), spaces_before, f"dest-dir={value!r}"
+                )
 
-        self.assertEqual(self.server.inserted_rows, [])
         self.assertEqual(self._status()["spool"]["pending_rows"], pending)
-        self.assertEqual(sorted(p.name for p in default_dest.glob("*.json")), default_files)
-        self.assertEqual(sorted(p.name for p in spaces_dir.glob("*.json")), spaces_files)
-        spaces_rows = sum(
-            len(spool.read_envelope(p).get("rows", []))
-            for p in spool.list_pending_files(spaces_dir)
-        )
-        self.assertEqual(spaces_rows, pending)
+        if spaces_dir is not None:
+            spaces_rows = sum(
+                len(spool.read_envelope(p).get("rows", []))
+                for p in spool.list_pending_files(spaces_dir)
+            )
+            self.assertEqual(spaces_rows, pending)
 
     def test_dest_dir_surrounding_whitespace_is_ignored(self) -> None:
         import argparse  # noqa: PLC0415
@@ -792,6 +835,553 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertEqual(out["spool"]["dest_dir"], str(hook_dest))
         self.assertEqual(out["spool"]["pending_rows"], hook_rows)
 
+    # ------------------------------------------ follow-ups (#86, #94)
+
+    def test_drain_held_lock_returns_locked_without_scanning_envelopes(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        self.server = LoopbackBQServer()
+        self._enable()
+        dest = self.root / "locked_external_dest"
+        dest.mkdir(mode=0o700)
+        for i in range(10):
+            (dest / f"env-{i:04d}.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "destination": {"project": "demo-gcp", "dataset": "agent_analytics", "table": "agent_events"},
+                    "rows": [{"event_id": f"e-{i}"}],
+                }),
+                encoding="utf-8",
+            )
+
+        read_calls: list[Path] = []
+        real_read = spool.read_envelope
+
+        def _counting_read(path: Path) -> dict[str, Any]:
+            read_calls.append(path)
+            return real_read(path)
+
+        with drainer.acquire_dest_lock(dest, wait_s=0.0) as locked:
+            self.assertTrue(locked)
+            with mock.patch.dict(os.environ, self._env(), clear=True):
+                with mock.patch.object(spool, "read_envelope", side_effect=_counting_read):
+                    with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                        rc = bqaa_agy.main([
+                            "--workspace", str(self.workspace),
+                            "drain", "--once", "--dest-dir", str(dest),
+                            "--timeout", "0.05", "--json",
+                        ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out_buf.getvalue())
+        self.assertEqual(payload["outcome"], "locked")
+        self.assertEqual(payload["rows_sent"], 0)
+        self.assertEqual(payload["pending_remaining"], 10)
+        self.assertEqual(read_calls, [])
+        self.assertEqual(self.server.inserted_rows, [])
+
+    def test_drain_dry_run_scan_respects_timeout_before_sending(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        self.server = LoopbackBQServer()
+        self._enable()
+        dest = self.root / "slow_scan_dest"
+        dest.mkdir(mode=0o700)
+        for i in range(20):
+            (dest / f"env-{i:04d}.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "destination": {"project": "demo-gcp", "dataset": "agent_analytics", "table": "agent_events"},
+                    "rows": [{"event_id": f"slow-{i}"}],
+                }),
+                encoding="utf-8",
+            )
+        # Seed decoy directories and symlinks named *.json so we prove they are
+        # never counted in pending_remaining on timeout.
+        for i in range(4):
+            (dest / f"z-dir-{i}.json").mkdir(mode=0o700)
+            (dest / f"z-sym-{i}.json").symlink_to(dest / "env-0000.json")
+
+        real_read = spool.read_envelope
+        real_scandir = spool.os.scandir
+        real_list_pending = spool.list_pending_files
+
+        for mode, scandir_step_s, meta_step_s, read_step_s, decoys_first, exp_next, exp_meta, exp_reads, exp_pending in (
+            ("slow_scandir", 0.04, 0.0, 0.0, False, 3, 2, 2, 2),
+            ("slow_reads", 0.0, 0.0, 0.04, False, 3, 3, 3, 3),
+            ("slow_metadata", 0.0, 0.04, 0.0, False, 3, 3, 2, 3),
+            ("decoys_first_timeout", 0.04, 0.0, 0.0, True, 3, 2, 0, 0),
+        ):
+            with self.subTest(mode=mode):
+                # Seed a stale successful drain status to prove timeout overwrites it.
+                spool.write_drain_status(
+                    dest,
+                    {
+                        "last_run_at": 1.0,
+                        "outcome": "ok",
+                        "rows_sent": 99,
+                        "rows_dead_lettered": 0,
+                        "files_drained": 5,
+                        "files_retried": 0,
+                        "pending_remaining": 0,
+                        "last_error": None,
+                    },
+                )
+                fake_now = [100.0]
+                timeout_s = 0.1
+                deadline = fake_now[0] + timeout_s
+                next_start_times: list[float] = []
+                meta_start_times: list[float] = []
+                read_start_times: list[float] = []
+                scandir_calls = [0]
+                list_pending_calls = [0]
+
+                class _TrackedDirEntry:
+                    def __init__(self, inner: os.DirEntry[str]) -> None:
+                        self._inner = inner
+                        self.name = inner.name
+                        self.path = inner.path
+                        self._meta_recorded = False
+
+                    def _note_meta(self) -> None:
+                        if not self._meta_recorded:
+                            self._meta_recorded = True
+                            meta_start_times.append(fake_now[0])
+                            fake_now[0] += meta_step_s
+
+                    def is_symlink(self) -> bool:
+                        self._note_meta()
+                        return self._inner.is_symlink()
+
+                    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+                        self._note_meta()
+                        return self._inner.is_file(follow_symlinks=follow_symlinks)
+
+                class _TrackedScandirIter:
+                    def __init__(self, ordered: list[_TrackedDirEntry]) -> None:
+                        self._it = iter(ordered)
+
+                    def __iter__(self) -> _TrackedScandirIter:
+                        return self
+
+                    def __next__(self) -> _TrackedDirEntry:
+                        item = next(self._it)
+                        next_start_times.append(fake_now[0])
+                        fake_now[0] += scandir_step_s
+                        return item
+
+                dest_stat = os.stat(dest)
+
+                def _matches_dest(path: Any) -> bool:
+                    if isinstance(path, int):
+                        st_fd = os.fstat(path)
+                        return (st_fd.st_dev, st_fd.st_ino) == (dest_stat.st_dev, dest_stat.st_ino)
+                    return Path(path) == dest
+
+                @contextlib.contextmanager
+                def _tracked_scandir(path: Any = "."):
+                    is_dest = _matches_dest(path)
+                    if is_dest:
+                        scandir_calls[0] += 1
+                    with real_scandir(path) as it:
+                        if is_dest:
+                            raw = [_TrackedDirEntry(e) for e in it]
+                            if decoys_first:
+                                raw.sort(
+                                    key=lambda e: (
+                                        e.name.startswith("."),
+                                        not e.name.startswith("z-"),
+                                        e.name,
+                                    )
+                                )
+                            else:
+                                raw.sort(key=lambda e: (e.name.startswith("."), e.name))
+                            yield _TrackedScandirIter(raw)
+                        else:
+                            yield it
+
+                def _tracked_list_pending(path: Path) -> list[Path]:
+                    if path == dest:
+                        list_pending_calls[0] += 1
+                    return real_list_pending(path)
+
+                def _tracked_read(path: Path) -> dict[str, Any]:
+                    read_start_times.append(fake_now[0])
+                    fake_now[0] += read_step_s
+                    return real_read(path)
+
+                with mock.patch.dict(os.environ, self._env(), clear=True):
+                    with mock.patch.object(spool.os, "scandir", side_effect=_tracked_scandir):
+                        with mock.patch.object(
+                            spool, "list_pending_files", side_effect=_tracked_list_pending
+                        ):
+                            with mock.patch.object(
+                                spool, "read_envelope", side_effect=_tracked_read
+                            ):
+                                with mock.patch.object(
+                                    drainer.time, "monotonic", side_effect=lambda: fake_now[0]
+                                ):
+                                    with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                                        rc = bqaa_agy.main([
+                                            "--workspace", str(self.workspace),
+                                            "drain", "--once", "--dest-dir", str(dest),
+                                            "--timeout", str(timeout_s), "--json",
+                                        ])
+                self.assertEqual(rc, 1)
+                payload = json.loads(out_buf.getvalue())
+                self.assertEqual(payload["outcome"], "timeout")
+                self.assertEqual(payload["last_error"], "dry_run_scan_timeout")
+                self.assertEqual(payload["rows_sent"], 0)
+                self.assertEqual(payload["pending_remaining"], exp_pending)
+                self.assertEqual(scandir_calls[0], 1)
+                self.assertEqual(list_pending_calls[0], 0)
+                self.assertEqual(len(next_start_times), exp_next)
+                self.assertEqual(len(meta_start_times), exp_meta)
+                self.assertEqual(len(read_start_times), exp_reads)
+                self.assertTrue(
+                    all(t < deadline for t in next_start_times),
+                    f"scandir entry consumed at/after deadline {deadline}: {next_start_times}",
+                )
+                self.assertTrue(
+                    all(t < deadline for t in meta_start_times),
+                    f"metadata check started at/after deadline {deadline}: {meta_start_times}",
+                )
+                self.assertTrue(
+                    all(t < deadline for t in read_start_times),
+                    f"envelope read started at/after deadline {deadline}: {read_start_times}",
+                )
+                self.assertEqual(self.server.inserted_rows, [])
+                persisted = spool.read_drain_status(dest)
+                self.assertIsNotNone(persisted)
+                self.assertEqual(persisted["outcome"], "timeout")
+                self.assertEqual(persisted["last_error"], "dry_run_scan_timeout")
+                self.assertEqual(persisted["pending_remaining"], exp_pending)
+
+        # Direct drainer.main() exit-code contract: non-zero on timeout/error,
+        # zero on ok/idle.
+        for outcome_val, expected_rc in (
+            ("timeout", 1),
+            ("error", 1),
+            ("ok", 0),
+            ("idle", 0),
+        ):
+            with self.subTest(drainer_main_outcome=outcome_val):
+                with mock.patch.object(
+                    drainer,
+                    "drain_destination",
+                    return_value={"outcome": outcome_val, "pending_remaining": 0},
+                ):
+                    self.assertEqual(
+                        drainer.main(["--dest-dir", str(dest), "--once"]),
+                        expected_rc,
+                    )
+
+    def test_dry_run_scan_timeout_after_marker_returns_timeout_and_exits_nonzero(
+        self,
+    ) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        self.server = LoopbackBQServer()
+        self._enable()
+        dest = self.root / "dry_run_timeout_after_marker"
+        dest.mkdir(mode=0o700)
+        for i in range(10):
+            spool.write_envelope_atomic(
+                dest,
+                {
+                    "version": 1,
+                    "dry_run": True,
+                    "destination": {
+                        "project": "demo-gcp",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                    },
+                    "rows": [{"event_id": f"dry-{i}"}],
+                },
+                filename=f"dry-{i:04d}.json",
+            )
+
+        real_is_reg = spool._is_regular_non_symlink
+        fake_now = [100.0]
+
+        def _slow_meta(entry: Any) -> bool:
+            fake_now[0] += 0.04
+            return real_is_reg(entry)
+
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with mock.patch.object(spool, "_is_regular_non_symlink", side_effect=_slow_meta):
+                with mock.patch.object(
+                    drainer.time, "monotonic", side_effect=lambda: fake_now[0]
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                        rc = bqaa_agy.main([
+                            "--workspace", str(self.workspace),
+                            "drain", "--once", "--dest-dir", str(dest),
+                            "--timeout", "0.1", "--json",
+                        ])
+        self.assertEqual(rc, 1)
+        payload = json.loads(out_buf.getvalue())
+        self.assertEqual(payload["outcome"], "timeout")
+        self.assertEqual(payload["last_error"], "dry_run_scan_timeout")
+        self.assertTrue(payload.get("dry_run"))
+        self.assertLess(payload["pending_remaining"], 10)
+        self.assertEqual(self.server.inserted_rows, [])
+        persisted = spool.read_drain_status(dest)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted["outcome"], "timeout")
+        self.assertEqual(persisted["last_error"], "dry_run_scan_timeout")
+
+        # Direct drainer.main() also exits 1 on timed-out dry-run scan.
+        fake_now[0] = 200.0
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with mock.patch.object(spool, "_is_regular_non_symlink", side_effect=_slow_meta):
+                with mock.patch.object(
+                    drainer.time, "monotonic", side_effect=lambda: fake_now[0]
+                ):
+                    rc_drainer = drainer.main([
+                        "--dest-dir", str(dest), "--once", "--deadline", "0.1",
+                    ])
+        self.assertEqual(rc_drainer, 1)
+
+    def test_unreadable_queue_dir_propagates_and_fails_flush(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        self.server = LoopbackBQServer()
+        self._enable()
+        host = self._host_dir("app-unreadable-q")
+        pending_rows = self._spool_rows_into(host)
+        dest = Path(self._status()["spool"]["dest_dir"])
+        self.assertGreater(pending_rows, 0)
+        # Missing directory still returns [] cleanly.
+        self.assertEqual(spool.list_pending_files(self.root / "missing-queue"), [])
+
+        # Seed a stale ok status to verify unreadable queue failure overwrites it.
+        spool.write_drain_status(
+            dest,
+            {
+                "last_run_at": 1.0,
+                "outcome": "ok",
+                "rows_sent": 42,
+                "rows_dead_lettered": 0,
+                "files_drained": 2,
+                "files_retried": 0,
+                "pending_remaining": 0,
+                "last_error": None,
+            },
+        )
+
+        use_real_chmod = os.name == "posix" and getattr(os, "geteuid", lambda: 0)() != 0
+        real_scandir = spool.os.scandir
+
+        dest_stat = os.stat(dest)
+
+        def _deny_dest_scandir(path: Any = "."):
+            is_dest = (
+                (os.fstat(path).st_dev, os.fstat(path).st_ino) == (dest_stat.st_dev, dest_stat.st_ino)
+                if isinstance(path, int)
+                else Path(path) == dest
+            )
+            if is_dest:
+                raise PermissionError(13, "Permission denied", str(dest))
+            return real_scandir(path)
+
+        if use_real_chmod:
+            # 0o300 allows lock/status writes (+wx) while denying directory reads (-r).
+            os.chmod(dest, 0o300)
+        try:
+            if use_real_chmod:
+                with self.assertRaises(PermissionError):
+                    spool.list_pending_files(dest)
+                proc = self._cli("flush", "--json")
+                rc = proc.returncode
+                out_text = proc.stdout
+            else:
+                with mock.patch.dict(os.environ, self._env(), clear=True):
+                    with mock.patch.object(spool.os, "scandir", side_effect=_deny_dest_scandir):
+                        with self.assertRaises(PermissionError):
+                            spool.list_pending_files(dest)
+                        with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                            rc = bqaa_agy.main([
+                                "--workspace", str(self.workspace), "flush", "--json",
+                            ])
+                out_text = out_buf.getvalue()
+        finally:
+            if use_real_chmod:
+                os.chmod(dest, 0o700)
+
+        self.assertEqual(rc, 1, out_text)
+        payload = json.loads(out_text)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["rows_sent"], 0)
+        self.assertEqual(len(payload["destinations"]), 1)
+        self.assertEqual(payload["destinations"][0]["outcome"], "error")
+        self.assertIn("queue_dir_unreadable", payload["destinations"][0]["last_error"])
+        self.assertEqual(self.server.inserted_rows, [])
+        persisted = spool.read_drain_status(dest)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted["outcome"], "error")
+        self.assertIn("queue_dir_unreadable", persisted["last_error"])
+        self.assertEqual(self._status()["spool"]["pending_rows"], pending_rows)
+
+    def test_single_pass_config_resolution_pins_explicit_spool_across_concurrent_edit(
+        self,
+    ) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        self.server = LoopbackBQServer()
+        self._enable()
+        older = self._host_dir("app-single-old")
+        newest = self._host_dir("app-single-new")
+        self._backdate_tree(older, seconds=7200)
+        discovered_pending = self._spool_rows_into(newest)
+
+        explicit_spool = self.root / "explicit-single-pass"
+        self._set_spool_dir("defaults", explicit_spool)
+        proc = self._cli("import", str(self._transcript()), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        explicit_pending = self._status()["spool"]["pending_rows"]
+        self.assertGreater(explicit_pending, 0)
+
+        resolve_calls = [0]
+        real_resolve = bqaa_agy._resolve_config
+        cfg_path = self._global_config()
+
+        def _resolve_and_drop_spool_dir(*args: Any, **kwargs: Any) -> Any:
+            resolve_calls[0] += 1
+            res = real_resolve(*args, **kwargs)
+            # Simulate spool_dir being removed right after initial resolution.
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw.get("defaults", {}).pop("spool_dir", None)
+            cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+            return res
+
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with mock.patch.object(
+                bqaa_agy, "_resolve_config", side_effect=_resolve_and_drop_spool_dir
+            ):
+                with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                    rc = bqaa_agy.main([
+                        "--workspace", str(self.workspace), "flush", "--json",
+                    ])
+        self.assertEqual(rc, 0, out_buf.getvalue())
+        self.assertEqual(resolve_calls[0], 1)
+        out = json.loads(out_buf.getvalue())
+        self.assertEqual(out["rows_sent"], explicit_pending)
+        self.assertEqual(len(self.server.inserted_rows), explicit_pending)
+        # Newest discovered host spool was NEVER drained!
+        self.assertEqual(
+            self._status(extra_env={"PLUGIN_DATA": str(newest)})["spool"]["pending_rows"],
+            discovered_pending,
+        )
+
+    def test_drain_dest_dir_preserves_expanded_symlink_dotdot_io_path(self) -> None:
+        self.server = LoopbackBQServer()
+        self._enable()
+        host = self._host_dir("app-data")
+        live_env = {"PLUGIN_DATA": str(host), "BQAA_DRY_RUN": "false"}
+        dry_env = {"PLUGIN_DATA": str(host), "BQAA_DRY_RUN": "true"}
+
+        # Seed a real envelope to copy into live/queue and a decoy into shell/queue.
+        proc = self._cli("import", str(self._transcript()), "--json", extra_env=live_env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        seeded_dest = Path(self._status(extra_env=live_env)["spool"]["dest_dir"])
+        seeded_files = list(seeded_dest.glob("*.json"))
+        self.assertEqual(len(seeded_files), 1)
+        live_bytes = seeded_files[0].read_bytes()
+        live_env_doc = json.loads(live_bytes.decode("utf-8"))
+        live_row_count = len(live_env_doc["rows"])
+
+        live_current = self.root / "live" / "current"
+        live_queue = self.root / "live" / "queue"
+        shell_dir = self.root / "shell"
+        shell_queue = shell_dir / "queue"
+        for d in (live_current, live_queue, shell_queue):
+            d.mkdir(parents=True)
+        (live_queue / "live-row.json").write_bytes(live_bytes)
+        decoy_doc = dict(live_env_doc)
+        decoy_doc["rows"] = [dict(r, event_id="decoy-shell-queue") for r in live_env_doc["rows"]]
+        (shell_queue / "decoy-row.json").write_text(json.dumps(decoy_doc), encoding="utf-8")
+        (shell_dir / "active").symlink_to(live_current)
+
+        # POSIX traversal: shell/active -> live/current, so shell/active/../queue
+        # refers to live/queue (NOT lexical shell/queue).
+        proc = self._cli(
+            "drain", "--once", "--dest-dir", "shell/active/../queue", "--json",
+            extra_env=live_env,
+            cwd=self.root,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertNotIn("dry_run", out)
+        self.assertEqual(out["rows_sent"], live_row_count)
+        self.assertEqual(
+            [p.name for p in live_queue.glob("*.json") if not p.name.startswith(".")],
+            [],
+        )
+        self.assertEqual(
+            [p.name for p in shell_queue.glob("*.json") if not p.name.startswith(".")],
+            ["decoy-row.json"],
+        )
+        self.assertFalse(
+            any(r.get("event_id") == "decoy-shell-queue" for r in self.server.inserted_rows)
+        )
+
+        # Symmetrically, a symlink + `..` path that resolves into <spool_root>/dry-run/
+        # MUST still be caught as a dry-run destination even without markers.
+        proc_dry = self._cli("import", str(self._transcript()), "--json", extra_env=dry_env)
+        self.assertEqual(proc_dry.returncode, 0, proc_dry.stdout + proc_dry.stderr)
+        dry_dest = Path(self._status(extra_env=dry_env)["spool"]["dest_dir"])
+        for p in dry_dest.glob("*.json"):
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            doc.pop("dry_run", None)
+            p.write_text(json.dumps(doc), encoding="utf-8")
+        dry_sub = dry_dest.parent / "sub"
+        dry_sub.mkdir(exist_ok=True)
+        (shell_dir / "dry_active").symlink_to(dry_sub)
+        inserted_before = len(self.server.inserted_rows)
+        proc_skip = self._cli(
+            "drain", "--once", "--dest-dir", f"shell/dry_active/../{dry_dest.name}", "--json",
+            extra_env=live_env,
+            cwd=self.root,
+        )
+        self.assertEqual(proc_skip.returncode, 0, proc_skip.stdout + proc_skip.stderr)
+        self.assertTrue(json.loads(proc_skip.stdout)["dry_run"])
+        self.assertEqual(len(self.server.inserted_rows), inserted_before)
+
+    def test_doctor_emits_advisory_when_multiple_host_dirs_discovered(self) -> None:
+        self._enable()
+        older = self._host_dir("app-doc-older")
+        newer = self._host_dir("app-doc-newer")
+        self._backdate_tree(older, seconds=7200)
+        self._spool_rows_into(newer)
+
+        proc_json = self._cli("doctor", "--json")
+        self.assertEqual(proc_json.returncode, 0, proc_json.stdout + proc_json.stderr)
+        data = json.loads(proc_json.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["plugin_data"]["source"], "discovered_ambiguous")
+        self.assertEqual(data["plugin_data"]["path"], str(newer))
+        self.assertEqual(
+            sorted(data["plugin_data"]["candidates"]), sorted([str(older), str(newer)])
+        )
+        adv_checks = [c for c in data["checks"] if c["name"] == "plugin_data_discovery"]
+        self.assertEqual(len(adv_checks), 1)
+        self.assertTrue(adv_checks[0]["advisory"])
+        self.assertFalse(adv_checks[0]["ok"])
+        self.assertIn(str(newer), adv_checks[0]["detail"])
+        self.assertIn(str(older), adv_checks[0]["detail"])
+
+        proc_txt = self._cli("doctor")
+        self.assertEqual(proc_txt.returncode, 0, proc_txt.stdout + proc_txt.stderr)
+        self.assertIn("[WARN] plugin_data_discovery:", proc_txt.stdout)
+        self.assertIn(str(newer), proc_txt.stdout)
+
     # ---------------------------------------------- test harness isolation
 
     def test_isolated_layer_cleans_up_on_partial_setup_failure(self) -> None:
@@ -799,125 +1389,232 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         outer_workspace = self.workspace
         orig_mkdir = Path.mkdir
         orig_close = LoopbackBQServer.close
+        orig_tempdir = tempfile.TemporaryDirectory
         closed_servers: list[LoopbackBQServer] = []
+        owned_tds: list[Any] = []
 
         def _spy_close(srv: LoopbackBQServer) -> None:
             closed_servers.append(srv)
             orig_close(srv)
 
+        def _tracking_tempdir(*args: Any, **kwargs: Any) -> Any:
+            td = orig_tempdir(*args, **kwargs)
+            owned_tds.append(td)
+            return td
+
         def _fail_second_host_mkdir(path: Path, *args: Any, **kwargs: Any) -> Any:
             if "app-second" in path.parts:
-                orig_mkdir(path.parent, parents=True, exist_ok=True)
+                os.makedirs(path.parent, exist_ok=True)
+                self.assertTrue((self.home / ".gemini" / "app-second").exists())
                 raise OSError("simulated mkdir failure")
             return orig_mkdir(path, *args, **kwargs)
 
-        with mock.patch.object(
-            LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
-        ):
-            with self.assertRaisesRegex(OSError, "simulated mkdir failure"):
-                with self._isolated_layer():
-                    self._enable()
-                    first = self._host_dir("app-first")
-                    second_install_root = self.home / ".gemini" / "app-second"
-                    layer_tmp_dir = self.home.parent
-                    first_server = self.server
+        try:
+            # (a) Pre-yield server construction failure while an outer server is
+            # live: outer state must be restored, the outer server must remain
+            # open, and layer_tmp must be explicitly cleaned up (checked while
+            # owned_tds holds a strong reference so GC cannot remove it).
+            outer_server = LoopbackBQServer()
+            self.server = outer_server
+            try:
+                with mock.patch.object(
+                    LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
+                ):
                     with mock.patch.object(
-                        Path, "mkdir", autospec=True, side_effect=_fail_second_host_mkdir
+                        tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
                     ):
-                        self._host_dir("app-second")
+                        with mock.patch(
+                            f"{__name__}.LoopbackBQServer",
+                            side_effect=OSError("simulated server bind failure"),
+                        ):
+                            with self.assertRaisesRegex(
+                                OSError, "simulated server bind failure"
+                            ):
+                                with self._isolated_layer():
+                                    self.fail(
+                                        "layer should not yield when server construction fails"
+                                    )
 
-            self.assertEqual(closed_servers, [first_server])
-            self.assertIsNone(self.server)
-            self.assertEqual(self.home, outer_home)
-            self.assertEqual(self.workspace, outer_workspace)
-            self.assertFalse(first.exists())
-            self.assertFalse(second_install_root.exists())
-            self.assertFalse(layer_tmp_dir.exists())
-            self.assertEqual(self._status()["plugin_data"]["source"], "unset")
+                self.assertEqual(len(owned_tds), 1)
+                pre_yield_tmp_dir = Path(owned_tds[0].name)
+                self.assertIs(self.server, outer_server)
+                self.assertEqual(closed_servers, [])
+                self.assertEqual(self.home, outer_home)
+                self.assertEqual(self.workspace, outer_workspace)
+                self.assertFalse(pre_yield_tmp_dir.exists())
+            finally:
+                outer_server.close()
+                self.server = None
 
-            with self._isolated_layer():
-                second_server = self.server
-                out = self._status()
-                self.assertEqual(out["plugin_data"]["source"], "unset")
-                self.assertEqual(out["plugin_data"].get("candidates", []), [])
+            # (b) Partial host setup failure inside the yielded body.
+            with mock.patch.object(
+                LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
+            ):
+                with mock.patch.object(
+                    tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
+                ):
+                    with self.assertRaisesRegex(OSError, "simulated mkdir failure"):
+                        with self._isolated_layer():
+                            self._enable()
+                            first = self._host_dir("app-first")
+                            second_install_root = self.home / ".gemini" / "app-second"
+                            layer_tmp_dir = self.home.parent
+                            first_server = self.server
+                            with mock.patch.object(
+                                Path, "mkdir", autospec=True, side_effect=_fail_second_host_mkdir
+                            ):
+                                self._host_dir("app-second")
 
-            self.assertEqual(closed_servers, [first_server, second_server])
+                    self.assertEqual(closed_servers, [first_server])
+                    self.assertIsNone(self.server)
+                    self.assertEqual(self.home, outer_home)
+                    self.assertEqual(self.workspace, outer_workspace)
+                    self.assertFalse(first.exists())
+                    self.assertFalse(second_install_root.exists())
+                    self.assertFalse(layer_tmp_dir.exists())
+                    self.assertEqual(self._status()["plugin_data"]["source"], "unset")
+
+                    with self._isolated_layer():
+                        second_server = self.server
+                        out = self._status()
+                        self.assertEqual(out["plugin_data"]["source"], "unset")
+                        self.assertEqual(out["plugin_data"].get("candidates", []), [])
+
+                    self.assertEqual(closed_servers, [first_server, second_server])
+        finally:
+            for td in owned_tds:
+                td.cleanup()
+                shutil.rmtree(td.name, ignore_errors=True)
 
     def test_isolated_layer_surfaces_cleanup_errors(self) -> None:
         outer_home = self.home
         outer_workspace = self.workspace
-        orig_cleanup = tempfile.TemporaryDirectory.cleanup
+        orig_unlink = os.unlink
         orig_close = LoopbackBQServer.close
+        orig_tempdir = tempfile.TemporaryDirectory
         closed_servers: list[LoopbackBQServer] = []
-        target_tmp_holder: list[Path] = []
-
-        captured_tds: list[Any] = []
+        locked_stat_holder: list[os.stat_result] = []
+        owned_tds: list[Any] = []
 
         def _spy_close(srv: LoopbackBQServer) -> None:
             closed_servers.append(srv)
             orig_close(srv)
 
-        def _failing_cleanup(td: Any) -> None:
-            if target_tmp_holder and Path(td.name) == target_tmp_holder[0]:
-                captured_tds.append(td)
-                raise OSError("simulated cleanup failure")
-            orig_cleanup(td)
+        def _tracking_tempdir(*args: Any, **kwargs: Any) -> Any:
+            td = orig_tempdir(*args, **kwargs)
+            owned_tds.append(td)
+            return td
 
+        def _is_locked_target(path: Any, dir_fd: int | None = None) -> bool:
+            if not locked_stat_holder:
+                return False
+            try:
+                st = os.lstat(path) if dir_fd is None else os.lstat(path, dir_fd=dir_fd)
+            except OSError:
+                return False
+            target_st = locked_stat_holder[0]
+            return st.st_ino == target_st.st_ino and st.st_dev == target_st.st_dev
+
+        def _deny_locked_unlink(
+            path: Any, *args: Any, dir_fd: int | None = None, **kwargs: Any
+        ) -> None:
+            if _is_locked_target(path, dir_fd=dir_fd):
+                raise OSError(errno.EIO, "simulated cleanup I/O error", os.fspath(path))
+            if dir_fd is not None:
+                orig_unlink(path, *args, dir_fd=dir_fd, **kwargs)
+            else:
+                orig_unlink(path, *args, **kwargs)
+
+        # (a) Real TemporaryDirectory.cleanup() runs (not replaced): failing
+        # os.unlink with EIO for one file under the host spool avoids the
+        # PermissionError-only retry branch in tempfile._rmtree (which varies
+        # across Python 3.9-3.15) while still failing real cleanup unless
+        # ignore_cleanup_errors=True or OSError is suppressed.
         try:
             with mock.patch.object(
                 LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
             ):
                 with mock.patch.object(
-                    tempfile.TemporaryDirectory,
-                    "cleanup",
-                    autospec=True,
-                    side_effect=_failing_cleanup,
+                    tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
                 ):
-                    with self.assertRaisesRegex(OSError, "simulated cleanup failure"):
-                        with self._isolated_layer():
-                            self._host_dir("app-locked")
-                            target_tmp_holder.append(self.home.parent)
-                            layer_server = self.server
+                    with mock.patch("os.unlink", side_effect=_deny_locked_unlink):
+                        with self.assertRaises(OSError) as cm:
+                            with self._isolated_layer():
+                                host = self._host_dir("app-locked")
+                                locked_file = host / "spool" / "locked-cleanup-sentinel.json"
+                                locked_file.write_text("{}", encoding="utf-8")
+                                locked_stat_holder.append(os.lstat(locked_file))
+                                locked_tmp_dir = self.home.parent
+                                layer_server = self.server
 
+            self.assertEqual(cm.exception.errno, errno.EIO)
+            self.assertTrue(locked_file.exists())
             self.assertEqual(closed_servers, [layer_server])
             self.assertIsNone(self.server)
             self.assertEqual(self.home, outer_home)
             self.assertEqual(self.workspace, outer_workspace)
         finally:
-            for td in captured_tds:
-                orig_cleanup(td)
+            for td in owned_tds:
+                td.cleanup()
+                shutil.rmtree(td.name, ignore_errors=True)
+        self.assertFalse(locked_tmp_dir.exists())
 
-        # A failing server.close() must still restore state and clean up layer_tmp.
+        # (b) A failing server.close() must still restore state and explicitly
+        # clean up layer_tmp (checked while close_fail_tds keeps the owner alive).
+        close_fail_tds: list[Any] = []
+
+        def _tracking_close_fail_tempdir(*args: Any, **kwargs: Any) -> Any:
+            td = orig_tempdir(*args, **kwargs)
+            close_fail_tds.append(td)
+            return td
+
         def _failing_close(srv: LoopbackBQServer) -> None:
             orig_close(srv)
             raise RuntimeError("simulated server close failure")
 
-        with mock.patch.object(
-            LoopbackBQServer, "close", autospec=True, side_effect=_failing_close
-        ):
-            with self.assertRaisesRegex(RuntimeError, "simulated server close failure"):
-                with self._isolated_layer():
-                    self._host_dir("app-close-fail")
-                    close_fail_tmp_dir = self.home.parent
+        try:
+            with mock.patch.object(
+                LoopbackBQServer, "close", autospec=True, side_effect=_failing_close
+            ):
+                with mock.patch.object(
+                    tempfile,
+                    "TemporaryDirectory",
+                    side_effect=_tracking_close_fail_tempdir,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "simulated server close failure"):
+                        with self._isolated_layer():
+                            self._host_dir("app-close-fail")
+                            close_fail_tmp_dir = self.home.parent
 
-        self.assertIsNone(self.server)
-        self.assertEqual(self.home, outer_home)
-        self.assertEqual(self.workspace, outer_workspace)
-        self.assertFalse(close_fail_tmp_dir.exists())
+            self.assertEqual([Path(td.name) for td in close_fail_tds], [close_fail_tmp_dir])
+            self.assertIsNone(self.server)
+            self.assertEqual(self.home, outer_home)
+            self.assertEqual(self.workspace, outer_workspace)
+            self.assertFalse(close_fail_tmp_dir.exists())
+        finally:
+            for td in close_fail_tds:
+                td.cleanup()
+                shutil.rmtree(td.name, ignore_errors=True)
 
     def test_isolated_layer_preserves_body_exception_when_cleanup_also_fails(self) -> None:
         outer_home = self.home
         outer_workspace = self.workspace
         orig_cleanup = tempfile.TemporaryDirectory.cleanup
         orig_close = LoopbackBQServer.close
+        orig_tempdir = tempfile.TemporaryDirectory
         closed_servers: list[LoopbackBQServer] = []
         target_tmp_holder: list[Path] = []
-
         captured_tds: list[Any] = []
+        owned_tds: list[Any] = []
 
         def _spy_close(srv: LoopbackBQServer) -> None:
             closed_servers.append(srv)
             orig_close(srv)
+
+        def _tracking_tempdir(*args: Any, **kwargs: Any) -> Any:
+            td = orig_tempdir(*args, **kwargs)
+            owned_tds.append(td)
+            return td
 
         def _failing_cleanup(td: Any) -> None:
             if target_tmp_holder and Path(td.name) == target_tmp_holder[0]:
@@ -930,25 +1627,33 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 LoopbackBQServer, "close", autospec=True, side_effect=_spy_close
             ):
                 with mock.patch.object(
-                    tempfile.TemporaryDirectory,
-                    "cleanup",
-                    autospec=True,
-                    side_effect=_failing_cleanup,
+                    tempfile, "TemporaryDirectory", side_effect=_tracking_tempdir
                 ):
-                    with self.assertRaisesRegex(AssertionError, "primary test failure"):
-                        with self._isolated_layer():
-                            self._host_dir("app-body-fail")
-                            target_tmp_holder.append(self.home.parent)
-                            layer_server = self.server
-                            raise AssertionError("primary test failure")
+                    with mock.patch.object(
+                        orig_tempdir,
+                        "cleanup",
+                        autospec=True,
+                        side_effect=_failing_cleanup,
+                    ):
+                        with self.assertRaisesRegex(AssertionError, "primary test failure"):
+                            with self._isolated_layer():
+                                self._host_dir("app-body-fail")
+                                target_tmp_holder.append(self.home.parent)
+                                layer_server = self.server
+                                raise AssertionError("primary test failure")
 
+            # Verify cleanup ran for the layer directory exactly once even
+            # though the body raised.
+            self.assertEqual([Path(td.name) for td in captured_tds], target_tmp_holder)
             self.assertEqual(closed_servers, [layer_server])
             self.assertIsNone(self.server)
             self.assertEqual(self.home, outer_home)
             self.assertEqual(self.workspace, outer_workspace)
         finally:
-            for td in captured_tds:
+            for td in owned_tds:
                 orig_cleanup(td)
+                shutil.rmtree(td.name, ignore_errors=True)
+        self.assertFalse(target_tmp_holder[0].exists())
 
 
 if __name__ == "__main__":

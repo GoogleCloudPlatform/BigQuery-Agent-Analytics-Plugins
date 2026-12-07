@@ -23,8 +23,12 @@ it, and asserts on the exit code and output. Both the clean case and every
 deliberate failure mode are covered.
 """
 
+from __future__ import annotations
+
+import copy
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
@@ -342,16 +346,28 @@ class TestRenovateRuntimePins(unittest.TestCase):
         Path(__file__).resolve().parent.parent / "renovate.json"
     )
 
-    def test_helpers_pinGitHubActionDigests_in_extends(self):
-        """helpers:pinGitHubActionDigests must remain in extends so
-        GitHub Actions (actions/*) are still SHA-pinned."""
-        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+    _WORKFLOWS_DIR = (
+        Path(__file__).resolve().parent.parent / ".github" / "workflows"
+    )
+
+    def _assert_helpers_pinGitHubActionDigests_active(self, data: dict) -> None:
+        """Assert helpers:pinGitHubActionDigests is active and not stripped by ignorePresets."""
         self.assertIn("extends", data, "renovate.json must have an extends array")
+        self.assertIsInstance(
+            data["extends"], list, "renovate.json extends must be a list"
+        )
         self.assertIn(
             "helpers:pinGitHubActionDigests",
             data["extends"],
             "helpers:pinGitHubActionDigests must be in extends",
         )
+        self._assert_top_level_presets_safe(data)
+
+    def test_helpers_pinGitHubActionDigests_in_extends(self):
+        """helpers:pinGitHubActionDigests must remain in extends so
+        GitHub Actions (actions/*) are still SHA-pinned."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        self._assert_helpers_pinGitHubActionDigests_active(data)
 
     def test_dependencyDashboardAutoclose_is_true(self):
         """dependencyDashboardAutoclose must be True so Renovate
@@ -364,31 +380,1219 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "the Dependency Dashboard auto-closes when no updates are pending",
         )
 
-    _REQUIRED_RUNTIME_PIN_NAMES = {
-        "python",
-        "node",
-        "ubuntu",
-        "actions/python-versions",
-        "actions/node-versions",
-    }
+    # Renovate records workflow runtime pins as (depName, packageName, datasources).
+    # Evaluating dep matchers against depName and package matchers against
+    # packageName ensures combined rules such as
+    # {matchDepNames: ["python"], matchPackageNames: ["actions/*"]} are caught.
+    _PINNED_RUNTIME_RECORDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+        ("python", "python", ("python-version",)),
+        (
+            "python",
+            "actions/python-versions",
+            ("github-releases", "github-tags", "python-version"),
+        ),
+        (
+            "actions/python-versions",
+            "actions/python-versions",
+            ("github-releases", "github-tags"),
+        ),
+        ("node", "node", ("node-version",)),
+        (
+            "node",
+            "actions/node-versions",
+            ("github-releases", "github-tags", "node-version"),
+        ),
+        (
+            "actions/node-versions",
+            "actions/node-versions",
+            ("github-releases", "github-tags"),
+        ),
+        ("ubuntu", "ubuntu", ("github-runners", "docker")),
+    )
 
-    def test_runtime_pins_disabled(self):
-        """python, node, and ubuntu must be disabled under github-actions
-        via enabled:false — NOT via allowedVersions, which the
-        python-version / node-version datasources ignore."""
-        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+    _GITHUB_ACTIONS_DATASOURCES: tuple[str, ...] = (
+        "github-tags",
+        "github-releases",
+        "git-refs",
+        "docker",
+        "github-runners",
+        "python-version",
+        "node-version",
+        "pypi",
+        "github-digest",
+    )
+
+    _GITHUB_ACTIONS_DEP_TYPES: tuple[str, ...] = (
+        "action",
+        "action-input",
+        "uses-with",
+        "workflow",
+        "github-runner",
+    )
+
+    _ALLOWED_TOP_LEVEL_EXTENDS = frozenset({
+        "config:recommended",
+        "helpers:pinGitHubActionDigests",
+        ":semanticCommits",
+    })
+
+    _UPDATE_TYPE_BLOCKS: tuple[str, ...] = (
+        "major",
+        "minor",
+        "patch",
+        "digest",
+        "pin",
+        "pinDigest",
+        "lockFileMaintenance",
+        "replacement",
+        "rollback",
+    )
+
+    _VULNERABILITY_ALERT_BLOCKS: tuple[str, ...] = (
+        "vulnerabilityAlerts",
+        "osvVulnerabilityAlerts",
+    )
+
+    _PACKAGE_OR_DEP_SELECTORS = frozenset({
+        "matchPackageNames",
+        "matchPackagePatterns",
+        "matchDepNames",
+        "matchDepPatterns",
+    })
+
+    _ALLOWED_SUPPRESSION_MATCHERS = frozenset({
+        "matchManagers",
+        "matchPackageNames",
+        "matchPackagePatterns",
+        "matchDepNames",
+        "matchDepPatterns",
+    })
+
+    _EVALUATED_ACTION_MATCHERS = frozenset({
+        "matchManagers",
+        "excludeManagers",
+        "matchDatasources",
+        "excludeDatasources",
+        "matchDepTypes",
+        "excludeDepTypes",
+        "matchFileNames",
+        "excludeFileNames",
+        "matchPackageNames",
+        "excludePackageNames",
+        "matchDepNames",
+        "excludeDepNames",
+        "matchPackagePatterns",
+        "excludePackagePatterns",
+        "matchDepPatterns",
+        "excludeDepPatterns",
+    })
+
+    _LEGACY_MATCHER_KEYS = frozenset({
+        "managers",
+        "datasources",
+        "packageNames",
+        "packagePatterns",
+        "depNames",
+        "depPatterns",
+        "depTypeList",
+        "updateTypes",
+        "paths",
+        "fileNames",
+        "sourceUrlPrefixes",
+        "languages",
+    })
+
+    _DURATION_UNIT_HOURS: dict[str, float] = {
+        "s": 1.0 / 3600.0,
+        "sec": 1.0 / 3600.0,
+        "secs": 1.0 / 3600.0,
+        "second": 1.0 / 3600.0,
+        "seconds": 1.0 / 3600.0,
+        "m": 1.0 / 60.0,
+        "min": 1.0 / 60.0,
+        "mins": 1.0 / 60.0,
+        "minute": 1.0 / 60.0,
+        "minutes": 1.0 / 60.0,
+        "h": 1.0,
+        "hr": 1.0,
+        "hrs": 1.0,
+        "hour": 1.0,
+        "hours": 1.0,
+        "d": 24.0,
+        "day": 24.0,
+        "days": 24.0,
+        "w": 7.0 * 24.0,
+        "wk": 7.0 * 24.0,
+        "wks": 7.0 * 24.0,
+        "week": 7.0 * 24.0,
+        "weeks": 7.0 * 24.0,
+        "y": 365.0 * 24.0,
+        "yr": 365.0 * 24.0,
+        "yrs": 365.0 * 24.0,
+        "year": 365.0 * 24.0,
+        "years": 365.0 * 24.0,
+    }
+    _DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([A-Za-z]+)")
+    _DURATION_MONTH_RE = re.compile(r"(\d+)\s*(?:M|months?)")
+    _DURATION_SEP_RE = re.compile(r"\s+")
+    _EXTGLOB_RE = re.compile(r"[!@+*?]\(")
+
+    @classmethod
+    def _parse_release_age_hours(cls, age: object) -> float | None:
+        """Parse a Renovate minimumReleaseAge duration string into hours.
+
+        Supports whole-number months (``'1M'``, ``'1 month'``), standard and
+        compact durations (``'3 days'``, ``'72h'``, ``'72H'``, ``'3d'``), and
+        space-separated non-month composite durations (``'3 days 1 hour'``),
+        matching Renovate's case-sensitive ``M`` (month) vs ``m`` (minute) units.
+        """
+        if not isinstance(age, str):
+            return None
+        text = age.strip()
+        if not text:
+            return None
+        month_match = cls._DURATION_MONTH_RE.fullmatch(text)
+        if month_match:
+            return float(int(month_match.group(1)) * 30 * 24)
+        total = 0.0
+        pos = 0
+        length = len(text)
+        while pos < length:
+            match = cls._DURATION_TOKEN_RE.match(text, pos)
+            if not match:
+                return None
+            raw_unit = match.group(2)
+            unit_key = raw_unit if raw_unit in ("m", "M") else raw_unit.lower()
+            unit_hours = cls._DURATION_UNIT_HOURS.get(unit_key)
+            if unit_hours is None:
+                return None
+            value = float(match.group(1))
+            if not math.isfinite(value):
+                return None
+            total += value * unit_hours
+            pos = match.end()
+            if pos < length:
+                sep = cls._DURATION_SEP_RE.match(text, pos)
+                if sep is None:
+                    return None
+                pos = sep.end()
+                if pos >= length:
+                    return None
+        return total
+
+    @staticmethod
+    def _parse_stability_days_hours(days: object) -> float | None:
+        """Parse Renovate's migrated ``stabilityDays`` numeric option into hours."""
+        if isinstance(days, bool) or not isinstance(days, (int, float)):
+            return None
+        if not math.isfinite(days) or days < 0:
+            return None
+        return float(days) * 24.0
+
+    @classmethod
+    def _extract_rule_release_age_hours(cls, rule: dict) -> float | None:
+        """Return effective release age in hours for a rule's age keys, or None if invalid/absent."""
+        has_min = "minimumReleaseAge" in rule
+        has_stab = "stabilityDays" in rule
+        if not has_min and not has_stab:
+            return None
+        ages: list[float] = []
+        if has_min:
+            min_age = cls._parse_release_age_hours(rule["minimumReleaseAge"])
+            if min_age is None:
+                return None
+            ages.append(min_age)
+        if has_stab:
+            stab_age = cls._parse_stability_days_hours(rule["stabilityDays"])
+            if stab_age is None:
+                return None
+            ages.append(stab_age)
+        return min(ages)
+
+    @classmethod
+    def _expand_braces(
+        cls, pattern: str, *, _max_expansions: int = 256
+    ) -> list[str] | None:
+        """Expand Renovate/micromatch ``{a,b}`` brace groups, or return None on
+        unbalanced braces, brace ranges, or excessive expansion (fail closed)."""
+        if "{" not in pattern and "}" not in pattern:
+            return [pattern]
+
+        open_idx = -1
+        close_idx = -1
+        depth = 0
+        comma_indices: list[int] = []
+        escaped = False
+        for i, ch in enumerate(pattern):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\":
+                escaped = True
+                continue
+            if ch == "{":
+                if depth == 0 and open_idx == -1:
+                    open_idx = i
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth < 0:
+                    return None
+                if depth == 0 and open_idx != -1 and close_idx == -1:
+                    close_idx = i
+                    break
+            elif ch == "," and depth == 1 and open_idx != -1 and close_idx == -1:
+                comma_indices.append(i)
+
+        if depth != 0:
+            return None
+        if open_idx == -1:
+            return [pattern]
+
+        prefix = pattern[:open_idx]
+        body = pattern[open_idx + 1 : close_idx]
+        suffix = pattern[close_idx + 1 :]
+
+        if not comma_indices:
+            if ".." in body:
+                return None
+            body_expansions = cls._expand_braces(
+                body, _max_expansions=_max_expansions
+            )
+            if body_expansions is None:
+                return None
+            rest = cls._expand_braces(suffix, _max_expansions=_max_expansions)
+            if rest is None:
+                return None
+            combined: list[str] = []
+            for expanded_body in body_expansions:
+                for tail in rest:
+                    combined.append(f"{prefix}{{{expanded_body}}}{tail}")
+                    if len(combined) > _max_expansions:
+                        return None
+            return combined
+
+        alts: list[str] = []
+        start = open_idx + 1
+        for c_idx in comma_indices:
+            alts.append(pattern[start:c_idx])
+            start = c_idx + 1
+        alts.append(pattern[start:close_idx])
+
+        suffix_expansions = cls._expand_braces(
+            suffix, _max_expansions=_max_expansions
+        )
+        if suffix_expansions is None:
+            return None
+
+        results: list[str] = []
+        for alt in alts:
+            alt_expansions = cls._expand_braces(
+                alt, _max_expansions=_max_expansions
+            )
+            if alt_expansions is None:
+                return None
+            for expanded_alt in alt_expansions:
+                for expanded_suffix in suffix_expansions:
+                    results.append(f"{prefix}{expanded_alt}{expanded_suffix}")
+                    if len(results) > _max_expansions:
+                        return None
+        return results
+
+    @staticmethod
+    def _compile_regex_literal(entry: str) -> tuple[bool, re.Pattern[str] | None]:
+        """Parse a Renovate ``/pattern/`` or ``/pattern/i`` literal.
+
+        Renovate only treats ``/.../`` and ``/.../i`` as regexes; other flags
+        (e.g. ``/gi``) are not regexes in Renovate and fail closed here.
+        """
+        if not entry.startswith("/"):
+            return False, None
+        match = re.fullmatch(r"/(.+)/(i?)", entry, re.DOTALL)
+        if not match:
+            return True, None
+        flags = re.IGNORECASE if match.group(2) == "i" else 0
+        try:
+            return True, re.compile(match.group(1), flags)
+        except re.error:
+            return True, None
+
+    @classmethod
+    def _has_unsafe_glob_syntax(cls, pattern: str) -> bool:
+        """Return True for glob constructs where fnmatch diverges from Renovate/micromatch."""
+        if "\\" in pattern or "[^" in pattern or cls._EXTGLOB_RE.search(pattern):
+            return True
+        idx = 0
+        length = len(pattern)
+        while idx < length:
+            if pattern[idx] == "[":
+                j = idx + 1
+                if j < length and pattern[j] == "!":
+                    j += 1
+                if j < length and pattern[j] == "]":
+                    j += 1
+                close = pattern.find("]", j)
+                if close == -1:
+                    return True
+                inner = pattern[idx + 1 : close]
+                if "[" in inner:
+                    return True
+                idx = close + 1
+            elif pattern[idx : idx + 2] == "**":
+                at_seg_start = idx == 0 or pattern[idx - 1] == "/"
+                at_seg_end = idx + 2 == length or pattern[idx + 2] == "/"
+                if not (at_seg_start and at_seg_end):
+                    return True
+                idx += 2
+            else:
+                idx += 1
+        return False
+
+    @staticmethod
+    def _glob_to_regex(
+        glob: str,
+        *,
+        path_mode: bool = False,
+        reject_root: bool = False,
+        allow_dir_prefix: bool = True,
+    ) -> re.Pattern[str] | None:
+        """Convert a brace-expanded glob into a regex (single ``*`` stays within one segment)."""
+        trailing_slash = False
+        prefix_only = False
+        if path_mode:
+            while glob.startswith("./") or glob.startswith("/"):
+                glob = glob[2:] if glob.startswith("./") else glob[1:]
+            had_trailing_slash = glob.endswith("/")
+            glob = glob.rstrip("/")
+            if glob in ("", "."):
+                if reject_root:
+                    return None
+                return re.compile(r"\A.*\Z", re.DOTALL | re.IGNORECASE)
+            if allow_dir_prefix:
+                if had_trailing_slash and glob != "**" and not glob.endswith("/**"):
+                    trailing_slash = True
+                elif not had_trailing_slash and not any(ch in glob for ch in "*?["):
+                    prefix_only = True
+            elif had_trailing_slash and glob != "**" and not glob.endswith("/**"):
+                glob = glob + "/"
+        elif reject_root and not glob:
+            return None
+        out: list[str] = [r"\A"]
+        idx = 0
+        length = len(glob)
+        while idx < length:
+            ch = glob[idx]
+            if ch == "*":
+                is_double = idx + 1 < length and glob[idx + 1] == "*"
+                at_seg_start = idx == 0 or glob[idx - 1] == "/"
+                if (
+                    is_double
+                    and at_seg_start
+                    and idx + 2 < length
+                    and glob[idx + 2] == "/"
+                ):
+                    out.append("(?:.*/)?")
+                    idx += 3
+                    continue
+                if (
+                    is_double and at_seg_start and idx + 2 == length
+                ) or (not is_double and glob == "*"):
+                    out.append(".*")
+                    idx += 2 if is_double else 1
+                    continue
+                out.append("[^/]*")
+                idx += 1
+                continue
+            if ch == "?":
+                out.append("[^/]")
+                idx += 1
+                continue
+            if ch == "[":
+                scan = idx + 1
+                if scan < length and glob[scan] == "!":
+                    scan += 1
+                if scan < length and glob[scan] == "]":
+                    scan += 1
+                end = glob.find("]", scan)
+                if end == -1:
+                    return None
+                body = glob[idx + 1 : end]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                out.append("(?!/)" + "[" + body + "]")
+                idx = end + 1
+                continue
+            out.append(re.escape(ch))
+            idx += 1
+        if trailing_slash:
+            out.append("/.*")
+        elif prefix_only:
+            out.append("(?:/.*)?")
+        out.append(r"\Z")
+        try:
+            return re.compile("".join(out), re.DOTALL | re.IGNORECASE)
+        except re.error:
+            return None
+
+    @classmethod
+    def _name_entry_matches(
+        cls,
+        entry: object,
+        target: str,
+        *,
+        path_mode: bool = False,
+        reject_root: bool = False,
+        allow_dir_prefix: bool = True,
+    ) -> bool | None:
+        """Match one Renovate matcher entry (glob/brace or /regex/[i]).
+
+        Returns None when the pattern cannot be parsed safely (fail closed).
+        """
+        if not isinstance(entry, str):
+            return None
+        if path_mode and entry.startswith("/"):
+            regex_match = re.fullmatch(r"/(.*)/(i?)", entry, re.DOTALL)
+            if regex_match:
+                body, flag = regex_match.groups()
+                if not body:
+                    return None
+                is_regex, regex = cls._compile_regex_literal(entry)
+                if is_regex and regex is not None:
+                    return regex.search(target) is not None
+                if flag or "**" not in body:
+                    return None
+        else:
+            is_regex, regex = cls._compile_regex_literal(entry)
+            if is_regex:
+                if regex is None:
+                    return None
+                return regex.search(target) is not None
+        expanded_list = cls._expand_braces(entry)
+        if expanded_list is None:
+            return None
+        matched = False
+        for expanded in expanded_list:
+            if cls._has_unsafe_glob_syntax(expanded):
+                return None
+            glob_re = cls._glob_to_regex(
+                expanded,
+                path_mode=path_mode,
+                reject_root=reject_root,
+                allow_dir_prefix=allow_dir_prefix,
+            )
+            if glob_re is None:
+                return None
+            if glob_re.match(target) is not None:
+                matched = True
+        return matched
+
+    @classmethod
+    def _eval_name_list_matches(
+        cls,
+        entries: object,
+        target: str,
+        *,
+        default_on_unknown: bool,
+        path_mode: bool = False,
+        has_external_positive: bool = False,
+    ) -> tuple[bool, bool]:
+        """Evaluate a Renovate matcher list, returning ``(matched, saw_neg_match)``."""
+        if not isinstance(entries, list) or not entries:
+            return default_on_unknown, False
+        has_positive = has_external_positive or any(
+            not (isinstance(entry, str) and entry.startswith("!") and not entry.startswith("!("))
+            for entry in entries
+        )
+        saw_pos_match = False
+        saw_unknown = False
+        saw_neg_match = False
+        for entry in entries:
+            if (
+                isinstance(entry, str)
+                and entry.startswith("!")
+                and not entry.startswith("!(")
+            ):
+                neg_body = entry[1:]
+                norm_body = neg_body
+                if path_mode:
+                    while norm_body.startswith("./") or norm_body.startswith("/"):
+                        norm_body = (
+                            norm_body[2:]
+                            if norm_body.startswith("./")
+                            else norm_body[1:]
+                        )
+                    norm_body = norm_body.rstrip("/")
+                if (
+                    not neg_body
+                    or entry.startswith("!!")
+                    or (path_mode and norm_body in ("", "."))
+                ):
+                    neg_match = None
+                else:
+                    neg_match = cls._name_entry_matches(
+                        neg_body,
+                        target,
+                        path_mode=path_mode,
+                        reject_root=True,
+                        allow_dir_prefix=False,
+                    )
+                if neg_match is True:
+                    saw_neg_match = True
+                elif neg_match is None:
+                    saw_unknown = True
+            else:
+                pos_match = cls._name_entry_matches(
+                    entry, target, path_mode=path_mode
+                )
+                if pos_match is True:
+                    saw_pos_match = True
+                elif pos_match is None:
+                    saw_unknown = True
+        if saw_unknown:
+            return default_on_unknown, saw_neg_match
+        if saw_neg_match:
+            return False, True
+        return (True if not has_positive else saw_pos_match), False
+
+    @classmethod
+    def _name_list_matches(
+        cls,
+        entries: object,
+        target: str,
+        *,
+        default_on_unknown: bool,
+        path_mode: bool = False,
+    ) -> bool:
+        """Evaluate a Renovate matcher list with ``!`` negation, globs, braces, and regex."""
+        matched, _ = cls._eval_name_list_matches(
+            entries,
+            target,
+            default_on_unknown=default_on_unknown,
+            path_mode=path_mode,
+        )
+        return matched
+
+    @classmethod
+    def _names_and_patterns_match(
+        cls,
+        names_entries: object,
+        patterns_entries: object,
+        target: str,
+        *,
+        default_on_unknown: bool,
+    ) -> bool:
+        """Evaluate combined ``match*Names`` + ``match*Patterns`` respecting ``!`` negation."""
+        if patterns_entries is not None and not isinstance(patterns_entries, list):
+            return default_on_unknown
+        has_external_positive = (
+            isinstance(patterns_entries, list) and len(patterns_entries) > 0
+        )
+        names_matched = False
+        if names_entries is not None:
+            names_matched, saw_neg_match = cls._eval_name_list_matches(
+                names_entries,
+                target,
+                default_on_unknown=default_on_unknown,
+                has_external_positive=has_external_positive,
+            )
+            if saw_neg_match and (not default_on_unknown or not names_matched):
+                return False
+        patterns_matched = (
+            patterns_entries is not None
+            and cls._pattern_list_matches(
+                patterns_entries, target, default_on_unknown=default_on_unknown
+            )
+        )
+        return names_matched or patterns_matched
+
+    @classmethod
+    def _pattern_list_matches(
+        cls, patterns: object, target: str, *, default_on_unknown: bool
+    ) -> bool:
+        """Evaluate a Renovate legacy regex pattern list against *target*."""
+        if not isinstance(patterns, list) or not patterns:
+            return default_on_unknown
+        matched = False
+        saw_unknown = False
+        for pat in patterns:
+            if not isinstance(pat, str) or pat.startswith("!"):
+                saw_unknown = True
+                continue
+            try:
+                if re.search(pat, target) is not None:
+                    matched = True
+            except re.error:
+                saw_unknown = True
+        return default_on_unknown if saw_unknown else matched
+
+    @classmethod
+    def _rule_matches_github_actions(
+        cls, rule: dict, *, fail_closed_match: bool = True
+    ) -> bool:
+        """Return True when *rule* applies to the github-actions manager."""
+        excluded = rule.get("excludeManagers")
+        if excluded is not None and cls._name_list_matches(
+            excluded, "github-actions", default_on_unknown=not fail_closed_match
+        ):
+            return False
+        if "matchManagers" not in rule or rule["matchManagers"] is None:
+            return True
+        return cls._name_list_matches(
+            rule["matchManagers"],
+            "github-actions",
+            default_on_unknown=fail_closed_match,
+        )
+
+    @classmethod
+    def _rule_matches_datasources(
+        cls,
+        rule: dict,
+        datasources: tuple[str, ...],
+        *,
+        fail_closed_match: bool = True,
+    ) -> bool:
+        """Return True when *rule* applies to at least one datasource in *datasources*."""
+        excluded = rule.get("excludeDatasources")
+        matched = rule.get("matchDatasources")
+        for ds in datasources:
+            if excluded is not None and cls._name_list_matches(
+                excluded, ds, default_on_unknown=not fail_closed_match
+            ):
+                continue
+            if matched is None or cls._name_list_matches(
+                matched, ds, default_on_unknown=fail_closed_match
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _workflow_paths(cls, workflows_dir: Path | None = None) -> tuple[str, ...]:
+        """Return repo-relative workflow paths under *workflows_dir*."""
+        target_dir = workflows_dir or cls._WORKFLOWS_DIR
+        paths = tuple(
+            f".github/workflows/{p.name}"
+            for p in sorted(target_dir.iterdir())
+            if p.is_file() and p.suffix in (".yml", ".yaml")
+        )
+        return paths or (".github/workflows/ci.yml",)
+
+    @classmethod
+    def _rule_matches_files(
+        cls,
+        rule: dict,
+        file_paths: tuple[str, ...],
+        *,
+        fail_closed_match: bool = True,
+    ) -> bool:
+        """Return True when *rule* applies to at least one path in *file_paths*."""
+        excluded = rule.get("excludeFileNames")
+        matched = rule.get("matchFileNames")
+        for fp in file_paths:
+            if excluded is not None and cls._name_list_matches(
+                excluded,
+                fp,
+                default_on_unknown=not fail_closed_match,
+                path_mode=True,
+            ):
+                continue
+            if matched is None or cls._name_list_matches(
+                matched,
+                fp,
+                default_on_unknown=fail_closed_match,
+                path_mode=True,
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _rule_matches_dep_types(
+        cls,
+        rule: dict,
+        dep_types: tuple[str, ...],
+        *,
+        fail_closed_match: bool = True,
+    ) -> bool:
+        """Return True when *rule* applies to at least one depType in *dep_types*."""
+        excluded = rule.get("excludeDepTypes")
+        matched = rule.get("matchDepTypes")
+        for dt in dep_types:
+            if excluded is not None and cls._name_list_matches(
+                excluded, dt, default_on_unknown=not fail_closed_match
+            ):
+                continue
+            if matched is None or cls._name_list_matches(
+                matched, dt, default_on_unknown=fail_closed_match
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _rule_matches_record(
+        cls,
+        rule: dict,
+        dep_name: str,
+        pkg_name: str,
+        datasources: tuple[str, ...],
+        *,
+        dep_types: tuple[str, ...] | None = None,
+        file_paths: tuple[str, ...] | None = None,
+        fail_closed_match: bool = True,
+    ) -> bool:
+        """Return True when *rule* covers ``(dep_name, pkg_name, datasources, dep_types, file_paths)``."""
+        if not cls._rule_matches_datasources(
+            rule, datasources, fail_closed_match=fail_closed_match
+        ):
+            return False
+        if dep_types is not None and not cls._rule_matches_dep_types(
+            rule, dep_types, fail_closed_match=fail_closed_match
+        ):
+            return False
+        if file_paths is not None and not cls._rule_matches_files(
+            rule, file_paths, fail_closed_match=fail_closed_match
+        ):
+            return False
+        excl_dep_names = rule.get("excludeDepNames")
+        if excl_dep_names is not None and cls._name_list_matches(
+            excl_dep_names, dep_name, default_on_unknown=not fail_closed_match
+        ):
+            return False
+        excl_pkg_names = rule.get("excludePackageNames")
+        if excl_pkg_names is not None and cls._name_list_matches(
+            excl_pkg_names, pkg_name, default_on_unknown=not fail_closed_match
+        ):
+            return False
+        excl_dep_patterns = rule.get("excludeDepPatterns")
+        if excl_dep_patterns is not None and cls._pattern_list_matches(
+            excl_dep_patterns, dep_name, default_on_unknown=not fail_closed_match
+        ):
+            return False
+        excl_pkg_patterns = rule.get("excludePackagePatterns")
+        if excl_pkg_patterns is not None and cls._pattern_list_matches(
+            excl_pkg_patterns, pkg_name, default_on_unknown=not fail_closed_match
+        ):
+            return False
+
+        match_dep_names = rule.get("matchDepNames")
+        match_dep_patterns = rule.get("matchDepPatterns")
+        if match_dep_names is not None or match_dep_patterns is not None:
+            if not cls._names_and_patterns_match(
+                match_dep_names,
+                match_dep_patterns,
+                dep_name,
+                default_on_unknown=fail_closed_match,
+            ):
+                return False
+
+        match_pkg_names = rule.get("matchPackageNames")
+        match_pkg_patterns = rule.get("matchPackagePatterns")
+        if match_pkg_names is not None or match_pkg_patterns is not None:
+            if not cls._names_and_patterns_match(
+                match_pkg_names,
+                match_pkg_patterns,
+                pkg_name,
+                default_on_unknown=fail_closed_match,
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _has_rule_extends(rule: dict) -> bool:
+        """Return True when *rule* carries a non-empty or malformed ``extends`` key."""
+        if "extends" not in rule:
+            return False
+        ext = rule["extends"]
+        if ext is None or ext == []:
+            return False
+        return True
+
+    @classmethod
+    def _is_unrestricted_suppression_rule(cls, rule: dict) -> bool:
+        """Return True when an enabled:false rule has a package/dep selector and no extra narrowing."""
+        if (
+            "isVulnerabilityAlert" in rule
+            or cls._has_rule_extends(rule)
+            or any(key in cls._LEGACY_MATCHER_KEYS for key in rule)
+        ):
+            return False
+        matcher_keys = {
+            key for key in rule if key.startswith(("match", "exclude"))
+        }
+        if not matcher_keys.issubset(cls._ALLOWED_SUPPRESSION_MATCHERS):
+            return False
+        if not (matcher_keys & cls._PACKAGE_OR_DEP_SELECTORS):
+            return False
+        if rule.get("matchManagers") != ["github-actions"]:
+            return False
+        for key in matcher_keys:
+            val = rule.get(key)
+            if not isinstance(val, list) or len(val) == 0:
+                return False
+        return True
+
+    @classmethod
+    def _is_general_github_actions_rule(cls, rule: dict) -> bool:
+        """Return True when *rule* targets all github-actions updates without narrowing."""
+        if (
+            "isVulnerabilityAlert" in rule
+            or cls._has_rule_extends(rule)
+            or any(key in cls._LEGACY_MATCHER_KEYS for key in rule)
+        ):
+            return False
+        matcher_keys = {
+            key for key in rule if key.startswith(("match", "exclude"))
+        }
+        if matcher_keys != {"matchManagers"}:
+            return False
+        return rule.get("matchManagers") == ["github-actions"]
+
+    @staticmethod
+    def _has_non_empty_list_or_invalid(obj: dict, key: str) -> bool:
+        """Return True when *key* is present in *obj* with a non-empty or non-list value."""
+        if key not in obj:
+            return False
+        val = obj[key]
+        return val is not None and val != []
+
+    def _assert_soak_overrides_not_weakened(
+        self, obj: dict, *, context: str
+    ) -> None:
+        """Fail closed if *obj* weakens minimumReleaseAge, stabilityDays, filter, or behaviour."""
+        if "minimumReleaseAge" in obj:
+            age = self._parse_release_age_hours(obj["minimumReleaseAge"])
+            if age is None or age < 72.0:
+                self.fail(
+                    f"{context} must not weaken minimumReleaseAge below 3 days "
+                    f"({obj['minimumReleaseAge']!r})"
+                )
+        if "stabilityDays" in obj:
+            stab = self._parse_stability_days_hours(obj["stabilityDays"])
+            if stab is None or stab < 72.0:
+                self.fail(
+                    f"{context} must not weaken stabilityDays below 3 days "
+                    f"({obj['stabilityDays']!r})"
+                )
+        if (
+            "internalChecksFilter" in obj
+            and obj["internalChecksFilter"] != "strict"
+        ):
+            self.fail(
+                f"{context} must not clear or weaken internalChecksFilter "
+                f"({obj['internalChecksFilter']!r})"
+            )
+        if (
+            "minimumReleaseAgeBehaviour" in obj
+            and obj["minimumReleaseAgeBehaviour"] != "timestamp-required"
+        ):
+            self.fail(
+                f"{context} must not weaken minimumReleaseAgeBehaviour "
+                f"({obj['minimumReleaseAgeBehaviour']!r})"
+            )
+
+    def _assert_update_type_blocks_safe(
+        self, container: dict, *, context: str
+    ) -> None:
+        """Audit update-type blocks (major/minor/patch/digest/pin/etc.) on *container*."""
+        for block_name in self._UPDATE_TYPE_BLOCKS:
+            if block_name not in container:
+                continue
+            block = container[block_name]
+            block_ctx = f"{context}.{block_name}"
+            self.assertIsInstance(
+                block, dict, f"{block_ctx} must be a JSON object"
+            )
+            if self._has_rule_extends(block):
+                self.fail(
+                    f"{block_ctx} must not use extends ({block.get('extends')!r})"
+                )
+            if self._has_non_empty_list_or_invalid(block, "ignorePresets"):
+                self.fail(
+                    f"{block_ctx} must not set ignorePresets "
+                    f"({block.get('ignorePresets')!r})"
+                )
+            if self._has_non_empty_list_or_invalid(block, "packageRules"):
+                self.fail(
+                    f"{block_ctx} must not define nested packageRules"
+                )
+            if "enabled" in block:
+                self.fail(
+                    f"{block_ctx} must not toggle enabled={block['enabled']!r} "
+                    "(could re-enable pinned runtimes or suppress action updates)"
+                )
+            self._assert_soak_overrides_not_weakened(block, context=block_ctx)
+            for nested_key in (
+                *self._UPDATE_TYPE_BLOCKS,
+                *self._VULNERABILITY_ALERT_BLOCKS,
+                "force",
+                "github-actions",
+            ):
+                if nested_key in block:
+                    self.fail(
+                        f"{block_ctx} must not nest {nested_key!r} overrides"
+                    )
+
+    def _assert_enabled_managers_safe(
+        self, container: dict, *, context: str
+    ) -> None:
+        """Fail closed if *container* sets ``enabledManagers`` omitting ``github-actions``."""
+        if "enabledManagers" not in container:
+            return
+        em = container["enabledManagers"]
+        if not isinstance(em, list) or "github-actions" not in em:
+            self.fail(
+                f"{context}.enabledManagers must include 'github-actions' "
+                f"when specified, got {em!r}"
+            )
+
+    def _assert_force_block_safe(
+        self, container: dict, *, context: str
+    ) -> None:
+        """Audit Renovate ``force`` override blocks on *container*."""
+        if "force" not in container:
+            return
+        force_block = container["force"]
+        force_ctx = f"{context}.force"
+        self.assertIsInstance(
+            force_block, dict, f"{force_ctx} must be a JSON object"
+        )
+        if self._has_rule_extends(force_block):
+            self.fail(
+                f"{force_ctx} must not use extends ({force_block.get('extends')!r})"
+            )
+        if self._has_non_empty_list_or_invalid(force_block, "ignorePresets"):
+            self.fail(
+                f"{force_ctx} must not set ignorePresets "
+                f"({force_block.get('ignorePresets')!r})"
+            )
+        if self._has_non_empty_list_or_invalid(force_block, "packageRules"):
+            self.fail(f"{force_ctx} must not define nested packageRules")
+        if "allowedVersions" in force_block:
+            self.fail(f"{force_ctx} must not set allowedVersions")
+        self._assert_enabled_managers_safe(force_block, context=force_ctx)
+        if "enabled" in force_block:
+            enabled = force_block["enabled"]
+            if context != "packageRule" or enabled is True or not isinstance(enabled, bool):
+                self.fail(
+                    f"{force_ctx} must not set enabled={enabled!r}"
+                )
+        self._assert_soak_overrides_not_weakened(force_block, context=force_ctx)
+        for nested_key in (
+            *self._UPDATE_TYPE_BLOCKS,
+            *self._VULNERABILITY_ALERT_BLOCKS,
+            "force",
+            "github-actions",
+        ):
+            if nested_key in force_block:
+                self.fail(
+                    f"{force_ctx} must not nest {nested_key!r} overrides"
+                )
+
+    def _assert_vulnerability_alert_blocks_safe(
+        self, container: dict, *, context: str
+    ) -> None:
+        """Validate vulnerabilityAlerts (object) and osvVulnerabilityAlerts (boolean)."""
+        if "osvVulnerabilityAlerts" in container:
+            osv_val = container["osvVulnerabilityAlerts"]
+            if not isinstance(osv_val, bool):
+                self.fail(
+                    f"{context}.osvVulnerabilityAlerts must be a boolean, "
+                    f"got {type(osv_val).__name__}"
+                )
+        if "vulnerabilityAlerts" not in container:
+            return
+        block = container["vulnerabilityAlerts"]
+        block_ctx = f"{context}.vulnerabilityAlerts"
+        self.assertIsInstance(
+            block, dict, f"{block_ctx} must be a JSON object"
+        )
+        if self._has_rule_extends(block):
+            self.fail(
+                f"{block_ctx} must not use extends ({block.get('extends')!r})"
+            )
+        if self._has_non_empty_list_or_invalid(block, "ignorePresets"):
+            self.fail(
+                f"{block_ctx} must not set ignorePresets "
+                f"({block.get('ignorePresets')!r})"
+            )
+        if self._has_non_empty_list_or_invalid(block, "packageRules"):
+            self.fail(
+                f"{block_ctx} must not define nested packageRules"
+            )
+        for nested_key in (
+            *self._UPDATE_TYPE_BLOCKS,
+            *self._VULNERABILITY_ALERT_BLOCKS,
+            "force",
+            "github-actions",
+        ):
+            if nested_key in block:
+                self.fail(
+                    f"{block_ctx} must not nest {nested_key!r} overrides"
+                )
+
+    def _assert_github_actions_manager_block_safe(self, data: dict) -> None:
+        """Audit top-level ``github-actions`` manager block overrides."""
+        if "github-actions" not in data:
+            return
+        ga_block = data["github-actions"]
+        self.assertIsInstance(
+            ga_block,
+            dict,
+            "renovate.json top-level github-actions block must be a JSON object",
+        )
+        if self._has_rule_extends(ga_block):
+            self.fail(
+                "renovate.json github-actions block must not use extends "
+                f"({ga_block.get('extends')!r})"
+            )
+        if self._has_non_empty_list_or_invalid(ga_block, "ignorePresets"):
+            self.fail(
+                "renovate.json github-actions block must not set ignorePresets "
+                f"({ga_block.get('ignorePresets')!r})"
+            )
+        if "enabled" in ga_block:
+            self.fail(
+                "renovate.json github-actions block must not toggle enabled "
+                f"({ga_block['enabled']!r})"
+            )
+        if "allowedVersions" in ga_block:
+            self.fail(
+                "renovate.json github-actions block must not set allowedVersions"
+            )
+        if self._has_non_empty_list_or_invalid(ga_block, "packageRules"):
+            self.fail(
+                "renovate.json github-actions block must not define nested "
+                "packageRules (keep github-actions rules in top-level packageRules)"
+            )
+        self._assert_soak_overrides_not_weakened(
+            ga_block, context="renovate.json['github-actions']"
+        )
+        self._assert_update_type_blocks_safe(
+            ga_block, context="renovate.json['github-actions']"
+        )
+        self._assert_vulnerability_alert_blocks_safe(
+            ga_block, context="renovate.json['github-actions']"
+        )
+        self._assert_force_block_safe(
+            ga_block, context="renovate.json['github-actions']"
+        )
+
+    def _assert_top_level_presets_safe(self, data: dict) -> None:
+        """Fail closed if top-level presets, ignorePresets, manager blocks, or
+        update-type / vulnerabilityAlerts blocks weaken policy."""
+        if "enabled" in data and self._coerce_bool(data["enabled"]) is not True:
+            self.fail(
+                "renovate.json top-level enabled must be true when specified "
+                f"(got {data['enabled']!r})"
+            )
+        self._assert_enabled_managers_safe(data, context="renovate.json")
+        if self._has_non_empty_list_or_invalid(data, "ignorePresets"):
+            self.fail(
+                "renovate.json must not set non-empty ignorePresets "
+                f"({data.get('ignorePresets')!r}), which could strip "
+                "helpers:pinGitHubActionDigests or other baseline presets"
+            )
+        if "extends" in data:
+            extends = data["extends"]
+            self.assertIsInstance(
+                extends, list, "renovate.json top-level extends must be a list"
+            )
+            unexpected = [
+                entry
+                for entry in extends
+                if not isinstance(entry, str)
+                or entry not in self._ALLOWED_TOP_LEVEL_EXTENDS
+            ]
+            self.assertEqual(
+                unexpected,
+                [],
+                "Unexpected top-level Renovate extends preset(s) could override "
+                f"soak or runtime-pin policy: {unexpected}",
+            )
+        self._assert_github_actions_manager_block_safe(data)
+        self._assert_update_type_blocks_safe(data, context="renovate.json")
+        self._assert_vulnerability_alert_blocks_safe(
+            data, context="renovate.json"
+        )
+        self._assert_force_block_safe(data, context="renovate.json")
+
+    def _find_soak_rule(self, data: dict) -> dict:
+        """Locate the general github-actions soak rule dynamically."""
+        for rule in data.get("packageRules", []):
+            if (
+                isinstance(rule, dict)
+                and self._is_general_github_actions_rule(rule)
+                and self._extract_rule_release_age_hours(rule) is not None
+            ):
+                return rule
+        self.fail("Could not find general github-actions soak rule in packageRules")
+
+    def _find_runtime_pin_rule(self, data: dict) -> dict:
+        """Locate the unrestricted github-actions runtime-pin suppression rule dynamically."""
+        for rule in data.get("packageRules", []):
+            if (
+                isinstance(rule, dict)
+                and rule.get("enabled") is False
+                and self._is_unrestricted_suppression_rule(rule)
+                and self._rule_matches_github_actions(rule, fail_closed_match=False)
+                and all(
+                    self._rule_matches_record(
+                        rule, dep, pkg, dss, fail_closed_match=False
+                    )
+                    for dep, pkg, dss in self._PINNED_RUNTIME_RECORDS
+                )
+            ):
+                return rule
+        self.fail("Could not find unrestricted runtime-pin suppression rule in packageRules")
+
+    @staticmethod
+    def _coerce_bool(val: object) -> bool | None:
+        """Coerce Renovate booleans including exact ``'true'``/``'false'`` strings."""
+        if isinstance(val, bool):
+            return val
+        if val == "true":
+            return True
+        if val == "false":
+            return False
+        return None
+
+    @classmethod
+    def _effective_rule_enabled(cls, rule: dict) -> bool | None:
+        """Return effective boolean ``enabled`` on *rule* (``force.enabled`` wins)."""
+        force_block = rule.get("force")
+        if isinstance(force_block, dict) and "enabled" in force_block:
+            return cls._coerce_bool(force_block["enabled"])
+        return cls._coerce_bool(rule.get("enabled"))
+
+    def _assert_runtime_pins_disabled(
+        self, data: dict, workflows_dir: Path | None = None
+    ) -> None:
+        """Assert every pinned (depName, packageName) runtime stays effectively enabled:false
+        while ordinary workflow actions/runners remain enabled:true."""
+        self._assert_top_level_presets_safe(data)
         rules = data.get("packageRules", [])
+        self.assertIsInstance(rules, list, "packageRules must be a list")
         self.assertTrue(rules, "renovate.json must define packageRules")
+        target_workflows_dir = workflows_dir or self._WORKFLOWS_DIR
+        workflow_paths = self._workflow_paths(target_workflows_dir)
 
         found_rule = False
         for rule in rules:
-            managers = rule.get("matchManagers", [])
-            names = set(rule.get("matchPackageNames", []))
-            enabled = rule.get("enabled")
+            self.assertIsInstance(rule, dict, "Each packageRule must be an object")
             if (
-                "github-actions" in managers
-                and self._REQUIRED_RUNTIME_PIN_NAMES.issubset(names)
-                and enabled is False
+                rule.get("enabled") is False
+                and self._is_unrestricted_suppression_rule(rule)
+                and self._rule_matches_github_actions(rule, fail_closed_match=False)
+                and all(
+                    self._rule_matches_record(
+                        rule,
+                        dep,
+                        pkg,
+                        dss,
+                        dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
+                        file_paths=workflow_paths,
+                        fail_closed_match=False,
+                    )
+                    for dep, pkg, dss in self._PINNED_RUNTIME_RECORDS
+                )
             ):
                 found_rule = True
                 # The rule must NOT rely on allowedVersions for python/node,
@@ -402,50 +1606,405 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 break
         self.assertTrue(
             found_rule,
-            "No rule found that disables python, node, and ubuntu under "
-            "github-actions with enabled:false",
+            "No unrestricted rule found that disables python, node, and ubuntu "
+            "under github-actions with enabled:false",
         )
 
-    def test_github_actions_minimum_release_age_and_rule_order(self):
-        """github-actions updates must soak via minimumReleaseAge with
-        internalChecksFilter: strict, ordered before the runtime-pin
-        enabled:false rule so the later suppression rule still overrides."""
-        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        action_occurrences, runtime_occurrences = (
+            TestWorkflowRunners._collect_workflow_dep_occurrences(
+                target_workflows_dir
+            )
+        )
+        self.assertTrue(
+            action_occurrences,
+            f"Expected pinned GitHub Actions under {target_workflows_dir}",
+        )
+        self.assertTrue(
+            runtime_occurrences,
+            f"Expected runtime occurrences under {target_workflows_dir}",
+        )
+
+        # Evaluate Renovate's last-matching-rule enabled state per real
+        # workflow runtime occurrence, failing closed on rule-local extends,
+        # unrecognized non-bool enabled, or unparseable patterns.
+        runtime_enabled = {occ: True for occ in runtime_occurrences}
+        for rule in rules:
+            if not self._rule_matches_github_actions(rule, fail_closed_match=True):
+                continue
+            matching_runtimes = [
+                occ
+                for occ in runtime_occurrences
+                if self._rule_matches_record(
+                    rule,
+                    occ[1],
+                    occ[2],
+                    occ[3],
+                    dep_types=occ[4],
+                    file_paths=(occ[0],),
+                    fail_closed_match=True,
+                )
+            ]
+            if matching_runtimes:
+                self._assert_update_type_blocks_safe(
+                    rule, context="packageRule"
+                )
+                self._assert_vulnerability_alert_blocks_safe(
+                    rule, context="packageRule"
+                )
+                self._assert_force_block_safe(
+                    rule, context="packageRule"
+                )
+                if self._has_rule_extends(rule):
+                    affected = sorted({(occ[1], occ[2]) for occ in matching_runtimes})
+                    self.fail(
+                        "Rule matching pinned github-actions runtimes must not "
+                        f"use rule-local extends ({rule.get('extends')!r}); "
+                        f"affected records: {affected}"
+                    )
+                if "enabled" in rule and self._coerce_bool(rule["enabled"]) is None:
+                    self.fail(
+                        f"Invalid non-boolean enabled={rule['enabled']!r} on "
+                        "rule matching pinned github-actions runtimes"
+                    )
+            enabled = self._effective_rule_enabled(rule)
+            if not isinstance(enabled, bool):
+                continue
+            if enabled is False:
+                if not (
+                    self._is_unrestricted_suppression_rule(rule)
+                    and self._rule_matches_github_actions(
+                        rule, fail_closed_match=False
+                    )
+                ):
+                    continue
+                for occ in runtime_occurrences:
+                    if self._rule_matches_record(
+                        rule,
+                        occ[1],
+                        occ[2],
+                        occ[3],
+                        dep_types=occ[4],
+                        file_paths=(occ[0],),
+                        fail_closed_match=False,
+                    ):
+                        runtime_enabled[occ] = False
+            else:
+                for occ in matching_runtimes:
+                    runtime_enabled[occ] = True
+
+        still_enabled = sorted({
+            f"{occ[1]} ({occ[2]}) [{occ[0]}]"
+            if occ[1] != occ[2]
+            else f"{occ[2]} [{occ[0]}]"
+            for occ, enabled in runtime_enabled.items()
+            if enabled is not False
+        })
+        self.assertEqual(
+            still_enabled,
+            [],
+            "Pinned runtime/package records under github-actions must remain "
+            f"effectively enabled:false, but these stayed enabled: {still_enabled}",
+        )
+
+        # Also verify ordinary workflow GitHub Actions/workflows remain
+        # enabled:true per real occurrence.
+        action_enabled = {occ: True for occ in action_occurrences}
+        action_force_disabled = {occ: False for occ in action_occurrences}
+        for rule in rules:
+            matches_actions = self._rule_matches_github_actions(
+                rule, fail_closed_match=True
+            ) and any(
+                self._rule_matches_record(
+                    rule,
+                    occ[1],
+                    occ[1],
+                    (occ[3],),
+                    dep_types=(occ[2],),
+                    file_paths=(occ[0],),
+                    fail_closed_match=True,
+                )
+                for occ in action_occurrences
+            )
+            if matches_actions:
+                self._assert_update_type_blocks_safe(
+                    rule, context="packageRule"
+                )
+                self._assert_vulnerability_alert_blocks_safe(
+                    rule, context="packageRule"
+                )
+                self._assert_force_block_safe(
+                    rule, context="packageRule"
+                )
+                if self._has_rule_extends(rule):
+                    self.fail(
+                        "Rule matching workflow GitHub Actions must not use "
+                        f"rule-local extends ({rule.get('extends')!r})"
+                    )
+                if "enabled" in rule and self._coerce_bool(rule["enabled"]) is None:
+                    self.fail(
+                        f"Invalid non-boolean enabled={rule['enabled']!r} on "
+                        "rule matching workflow GitHub Actions"
+                    )
+            enabled = self._effective_rule_enabled(rule)
+            if not isinstance(enabled, bool):
+                continue
+            if enabled is False:
+                if not self._rule_matches_github_actions(
+                    rule, fail_closed_match=True
+                ):
+                    continue
+                force_block = rule.get("force")
+                is_force_disabled = (
+                    isinstance(force_block, dict)
+                    and self._coerce_bool(force_block.get("enabled")) is False
+                )
+                for occ in action_occurrences:
+                    wf_path, pkg, dep_type, ds = occ
+                    if self._rule_matches_record(
+                        rule,
+                        pkg,
+                        pkg,
+                        (ds,),
+                        dep_types=(dep_type,),
+                        file_paths=(wf_path,),
+                        fail_closed_match=True,
+                    ):
+                        action_enabled[occ] = False
+                        if is_force_disabled:
+                            action_force_disabled[occ] = True
+            else:
+                matcher_keys = {
+                    key for key in rule if key.startswith(("match", "exclude"))
+                }
+                if (
+                    "isVulnerabilityAlert" in rule
+                    or self._has_rule_extends(rule)
+                    or any(key in self._LEGACY_MATCHER_KEYS for key in rule)
+                    or not matcher_keys.issubset(self._EVALUATED_ACTION_MATCHERS)
+                    or not self._rule_matches_github_actions(
+                        rule, fail_closed_match=False
+                    )
+                ):
+                    continue
+                for occ in action_occurrences:
+                    wf_path, pkg, dep_type, ds = occ
+                    if (
+                        not action_force_disabled[occ]
+                        and self._rule_matches_record(
+                            rule,
+                            pkg,
+                            pkg,
+                            (ds,),
+                            dep_types=(dep_type,),
+                            file_paths=(wf_path,),
+                            fail_closed_match=False,
+                        )
+                    ):
+                        action_enabled[occ] = True
+        disabled_actions = sorted(
+            f"{occ[1]} [{occ[2]}:{occ[3]}] ({occ[0]})"
+            for occ, enabled in action_enabled.items()
+            if enabled is not True
+        )
+        self.assertEqual(
+            disabled_actions,
+            [],
+            "Ordinary workflow GitHub Actions must stay enabled:true after all "
+            f"packageRules apply, but these were disabled: {disabled_actions}",
+        )
+
+    def _assert_github_actions_soak_and_order(
+        self, data: dict, workflows_dir: Path | None = None
+    ) -> None:
+        """Assert the general 3-day soak rule, rule order, and no soak bypasses."""
+        self._assert_top_level_presets_safe(data)
         rules = data.get("packageRules", [])
+        self.assertIsInstance(rules, list, "packageRules must be a list")
         self.assertTrue(rules, "renovate.json must define packageRules")
+
+        # Check top-level release-age behaviour and soak keys.
+        top_behaviour = data.get("minimumReleaseAgeBehaviour", "timestamp-required")
+        top_age = self._extract_rule_release_age_hours(data)
+        if "minimumReleaseAge" in data or "stabilityDays" in data:
+            if top_age is None:
+                self.fail(
+                    "Top-level minimumReleaseAge/stabilityDays is invalid"
+                )
+        top_filter = data.get("internalChecksFilter")
 
         soak_index = None
         runtime_pin_index = None
-        for idx, rule in enumerate(rules):
-            managers = rule.get("matchManagers", [])
-            if "github-actions" not in managers:
-                continue
-            names = set(rule.get("matchPackageNames", []))
-            patterns = rule.get("matchPackagePatterns", [])
-            age = rule.get("minimumReleaseAge")
-            if (
-                not names
-                and not patterns
-                and rule.get("enabled") is not False
-                and isinstance(age, str)
-                and re.fullmatch(
-                    r"[1-9]\d*\s+(?:hour|hours|day|days|week|weeks)",
-                    age.strip(),
-                )
-                and rule.get("internalChecksFilter") == "strict"
+        effective_behaviour_at_soak = top_behaviour
+        target_workflows_dir = workflows_dir or self._WORKFLOWS_DIR
+        workflow_paths = self._workflow_paths(target_workflows_dir)
+
+        action_occurrences, runtime_occurrences = (
+            TestWorkflowRunners._collect_workflow_dep_occurrences(
+                target_workflows_dir
+            )
+        )
+        self.assertTrue(
+            action_occurrences,
+            f"Expected pinned GitHub Actions under {target_workflows_dir}",
+        )
+        self.assertTrue(
+            runtime_occurrences,
+            f"Expected runtime occurrences under {target_workflows_dir}",
+        )
+        all_occ_specs = [
+            (occ[0], occ[1], occ[1], (occ[3],), (occ[2],))
+            for occ in action_occurrences
+        ] + [
+            (occ[0], occ[1], occ[2], occ[3], occ[4])
+            for occ in runtime_occurrences
+        ]
+
+        def _rule_hits_workflow_scope(rule_obj: dict) -> bool:
+            if not self._rule_matches_github_actions(
+                rule_obj, fail_closed_match=True
             ):
-                soak_index = idx
+                return False
+            return any(
+                self._rule_matches_record(
+                    rule_obj,
+                    dep,
+                    pkg,
+                    self._GITHUB_ACTIONS_DATASOURCES,
+                    dep_types=dts,
+                    file_paths=(wf_path,),
+                    fail_closed_match=True,
+                )
+                for wf_path, dep, pkg, _dss, dts in all_occ_specs
+            )
+
+        # Fail closed on any github-actions rule using rule-local extends,
+        # invalid isVulnerabilityAlert, invalid enabled string, or weakening blocks.
+        for rule in rules:
+            self.assertIsInstance(rule, dict, "Each packageRule must be an object")
+            if _rule_hits_workflow_scope(rule):
+                if "isVulnerabilityAlert" in rule:
+                    self.fail(
+                        "No packageRule matching github-actions may set "
+                        f"isVulnerabilityAlert ({rule.get('isVulnerabilityAlert')!r}); "
+                        "use top-level vulnerabilityAlerts instead"
+                    )
+                if "enabled" in rule and self._coerce_bool(rule["enabled"]) is None:
+                    self.fail(
+                        f"Invalid non-boolean enabled={rule['enabled']!r} on "
+                        "rule matching workflow dependencies"
+                    )
+                if self._has_rule_extends(rule):
+                    self.fail(
+                        "No packageRule matching github-actions may use rule-local "
+                        f"extends ({rule.get('extends')!r})"
+                    )
+                self._assert_update_type_blocks_safe(
+                    rule, context="packageRule"
+                )
+                self._assert_vulnerability_alert_blocks_safe(
+                    rule, context="packageRule"
+                )
+                self._assert_force_block_safe(
+                    rule, context="packageRule"
+                )
+
+        # Track whether any earlier rule weakened release-age, filter, or
+        # behaviour settings without the general soak rule explicitly
+        # restoring them.
+        age_weakened_before_soak = False
+        filter_weakened_before_soak = False
+        behaviour_weakened_before_soak = top_behaviour != "timestamp-required"
+
+        for idx, rule in enumerate(rules):
+            rule_matches_ga_broad = (
+                self._rule_matches_github_actions(rule, fail_closed_match=True)
+                and self._rule_matches_files(
+                    rule, workflow_paths, fail_closed_match=True
+                )
+                and self._rule_matches_dep_types(
+                    rule, self._GITHUB_ACTIONS_DEP_TYPES, fail_closed_match=True
+                )
+                and self._rule_matches_datasources(
+                    rule,
+                    self._GITHUB_ACTIONS_DATASOURCES,
+                    fail_closed_match=True,
+                )
+            )
             if (
-                self._REQUIRED_RUNTIME_PIN_NAMES.issubset(names)
-                and rule.get("enabled") is False
+                soak_index is None
+                and self._is_general_github_actions_rule(rule)
+                and self._effective_rule_enabled(rule) is not False
+            ):
+                if "minimumReleaseAge" in rule or "stabilityDays" in rule:
+                    age_hours = self._extract_rule_release_age_hours(rule)
+                    age_weakened_before_soak = (
+                        age_hours is None or age_hours < 72.0
+                    )
+                else:
+                    age_hours = None if age_weakened_before_soak else top_age
+                if "internalChecksFilter" in rule:
+                    eff_filter = rule["internalChecksFilter"]
+                    filter_weakened_before_soak = eff_filter != "strict"
+                else:
+                    eff_filter = (
+                        None if filter_weakened_before_soak else top_filter
+                    )
+                if "minimumReleaseAgeBehaviour" in rule:
+                    effective_behaviour_at_soak = rule[
+                        "minimumReleaseAgeBehaviour"
+                    ]
+                    behaviour_weakened_before_soak = (
+                        effective_behaviour_at_soak != "timestamp-required"
+                    )
+                if (
+                    age_hours is not None
+                    and age_hours >= 72.0
+                    and eff_filter == "strict"
+                    and not behaviour_weakened_before_soak
+                ):
+                    soak_index = idx
+            elif soak_index is None and rule_matches_ga_broad:
+                if "minimumReleaseAge" in rule or "stabilityDays" in rule:
+                    early_age = self._extract_rule_release_age_hours(rule)
+                    if early_age is None or early_age < 72.0:
+                        age_weakened_before_soak = True
+                if (
+                    "internalChecksFilter" in rule
+                    and rule["internalChecksFilter"] != "strict"
+                ):
+                    filter_weakened_before_soak = True
+                if (
+                    "minimumReleaseAgeBehaviour" in rule
+                    and rule["minimumReleaseAgeBehaviour"]
+                    != "timestamp-required"
+                ):
+                    behaviour_weakened_before_soak = True
+
+            if (
+                rule.get("enabled") is False
+                and self._is_unrestricted_suppression_rule(rule)
+                and self._rule_matches_github_actions(rule, fail_closed_match=False)
+                and all(
+                    self._rule_matches_record(
+                        rule,
+                        dep,
+                        pkg,
+                        dss,
+                        dep_types=self._GITHUB_ACTIONS_DEP_TYPES,
+                        file_paths=workflow_paths,
+                        fail_closed_match=False,
+                    )
+                    for dep, pkg, dss in self._PINNED_RUNTIME_RECORDS
+                )
             ):
                 runtime_pin_index = idx
 
         self.assertIsNotNone(
             soak_index,
             "renovate.json must include a general github-actions packageRule "
-            "setting a positive minimumReleaseAge (e.g. '3 days') and "
-            "internalChecksFilter: 'strict'",
+            "with matchManagers: ['github-actions'] as its only matcher, "
+            "minimumReleaseAge >= 3 days, internalChecksFilter: 'strict', "
+            "and minimumReleaseAgeBehaviour: 'timestamp-required' (default)",
         )
         self.assertIsNotNone(
             runtime_pin_index,
@@ -459,14 +2018,1387 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "before the runtime-pin enabled:false rule so Renovate's later-rule "
             "precedence keeps runtime pins disabled",
         )
-        for later_rule in rules[runtime_pin_index + 1 :]:
+
+        for later_rule in rules[soak_index + 1 :]:
+            if not _rule_hits_workflow_scope(later_rule):
+                continue
+            if "minimumReleaseAge" in later_rule:
+                later_age = self._parse_release_age_hours(
+                    later_rule["minimumReleaseAge"]
+                )
+                if later_age is None or later_age < 72.0:
+                    self.fail(
+                        "No later rule matching github-actions (or omitting "
+                        "matchManagers) may override minimumReleaseAge to < 3 days"
+                    )
+            if "stabilityDays" in later_rule:
+                later_stab_age = self._parse_stability_days_hours(
+                    later_rule["stabilityDays"]
+                )
+                if later_stab_age is None or later_stab_age < 72.0:
+                    self.fail(
+                        "No later rule matching github-actions (or omitting "
+                        "matchManagers) may override stabilityDays to < 3 days"
+                    )
             if (
-                "github-actions" in later_rule.get("matchManagers", [])
-                and later_rule.get("enabled") is True
+                "internalChecksFilter" in later_rule
+                and later_rule["internalChecksFilter"] != "strict"
             ):
                 self.fail(
-                    "No github-actions packageRule after the runtime-pin "
-                    "suppression rule may set enabled:true"
+                    "No later rule matching github-actions (or omitting "
+                    "matchManagers) may clear or weaken internalChecksFilter"
+                )
+            if (
+                "minimumReleaseAgeBehaviour" in later_rule
+                and later_rule["minimumReleaseAgeBehaviour"] != "timestamp-required"
+            ):
+                self.fail(
+                    "No later rule matching github-actions (or omitting "
+                    "matchManagers) may weaken minimumReleaseAgeBehaviour"
+                )
+
+        # Also verify every workflow-pinned GitHub Action/workflow occurrence
+        # stays soaked across its datasources in rule order.
+        for wf_path, action_pkg, dep_type, ds in action_occurrences:
+            eff_age = top_age
+            eff_filter = top_filter
+            eff_behaviour = top_behaviour
+            for rule in rules:
+                if not (
+                    self._rule_matches_github_actions(
+                        rule, fail_closed_match=True
+                    )
+                    and self._rule_matches_record(
+                        rule,
+                        action_pkg,
+                        action_pkg,
+                        (ds,),
+                        dep_types=(dep_type,),
+                        file_paths=(wf_path,),
+                        fail_closed_match=True,
+                    )
+                ):
+                    continue
+                if "minimumReleaseAge" in rule or "stabilityDays" in rule:
+                    eff_age = self._extract_rule_release_age_hours(rule)
+                if "internalChecksFilter" in rule:
+                    eff_filter = rule["internalChecksFilter"]
+                if "minimumReleaseAgeBehaviour" in rule:
+                    eff_behaviour = rule["minimumReleaseAgeBehaviour"]
+            if eff_age is None or eff_age < 72.0:
+                self.fail(
+                    f"Effective minimumReleaseAge for {action_pkg!r} [{dep_type}:{ds}] "
+                    f"in {wf_path} must be >= 3 days, got {eff_age!r}"
+                )
+            if eff_filter != "strict":
+                self.fail(
+                    f"Effective internalChecksFilter for {action_pkg!r} [{dep_type}:{ds}] "
+                    f"in {wf_path} must be 'strict', got {eff_filter!r}"
+                )
+            if eff_behaviour != "timestamp-required":
+                self.fail(
+                    f"Effective minimumReleaseAgeBehaviour for {action_pkg!r} [{dep_type}:{ds}] "
+                    f"in {wf_path} must be 'timestamp-required', got {eff_behaviour!r}"
+                )
+
+        self._assert_runtime_pins_disabled(data, workflows_dir=workflows_dir)
+
+    def test_runtime_pins_disabled(self):
+        """python, node, and ubuntu must be disabled under github-actions
+        via enabled:false — NOT via allowedVersions, which the
+        python-version / node-version datasources ignore."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        self._assert_runtime_pins_disabled(data)
+
+    def test_github_actions_minimum_release_age_and_rule_order(self):
+        """github-actions updates must soak via minimumReleaseAge >= 3 days
+        with internalChecksFilter: strict, ordered before the runtime-pin
+        enabled:false rule so the later suppression rule still overrides."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        self._assert_github_actions_soak_and_order(data)
+
+    def test_release_age_duration_parser_supports_composite_and_compact_units(self):
+        """Composite and compact Renovate durations parse accurately into hours."""
+        self.assertEqual(self._parse_release_age_hours("3 days"), 72.0)
+        self.assertEqual(self._parse_release_age_hours("3d"), 72.0)
+        self.assertEqual(self._parse_release_age_hours("72h"), 72.0)
+        self.assertEqual(self._parse_release_age_hours("3 days 1 hour"), 73.0)
+        self.assertEqual(self._parse_release_age_hours("2d 24h"), 72.0)
+        self.assertEqual(self._parse_release_age_hours("1 week"), 168.0)
+        self.assertEqual(self._parse_release_age_hours("72H"), 72.0)
+        self.assertEqual(self._parse_release_age_hours("1M"), 720.0)
+        self.assertEqual(self._parse_release_age_hours("2M"), 1440.0)
+        self.assertEqual(self._parse_release_age_hours("1 month"), 720.0)
+        self.assertAlmostEqual(
+            self._parse_release_age_hours("1m"), 1.0 / 60.0, places=6
+        )
+        self.assertEqual(self._parse_release_age_hours("0 days"), 0.0)
+        for bad in (
+            "",
+            "invalid",
+            "3 days foo",
+            "3 days and",
+            "2 days, 24 hours",
+            "2 days and 24 hours",
+            "2 days and 23 hours",
+            "0.5M",
+            "1M 1m",
+            "1 month 1 day",
+            "1mo",
+            "1MO",
+            "-3 days",
+            None,
+            72,
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self._parse_release_age_hours(bad))
+
+    def test_soak_guard_rejects_matchDatasources_bypass(self):
+        """Adding matchDatasources to the general soak rule narrows it off
+        github-tags and must fail the soak guard."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        mutated = copy.deepcopy(data)
+        self._find_soak_rule(mutated)["matchDatasources"] = ["github-releases"]
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(mutated)
+
+    def test_soak_guard_rejects_shortened_minimumReleaseAge(self):
+        """Shortening minimumReleaseAge below 3 days (including composite/compact
+        forms and migrated stabilityDays) must fail, while >= 3 days passes."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        for bad_age in (
+            "1 hour",
+            "71h",
+            "2d",
+            "1m",
+            "0.5M",
+            "1M 1m",
+            "1mo",
+            "71 hours 59 minutes",
+            "2 days 23 hours",
+            "2 days, 24 hours",
+            "2 days and 24 hours",
+            "0 days",
+        ):
+            with self.subTest(bad_age=bad_age):
+                mutated = copy.deepcopy(data)
+                self._find_soak_rule(mutated)["minimumReleaseAge"] = bad_age
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        for ok_age in ("3 days 1 hour", "72h", "72H", "3d", "2d 24h", "1M", "2d 1440m"):
+            with self.subTest(ok_age=ok_age):
+                mutated = copy.deepcopy(data)
+                self._find_soak_rule(mutated)["minimumReleaseAge"] = ok_age
+                self._assert_github_actions_soak_and_order(mutated)
+
+        # Migrated stabilityDays on the soak rule or top level is enforced identically.
+        for bad_stab in (0, 1, 2.5, -1, True):
+            with self.subTest(bad_stab=bad_stab):
+                mutated = copy.deepcopy(data)
+                soak_rule = self._find_soak_rule(mutated)
+                del soak_rule["minimumReleaseAge"]
+                soak_rule["stabilityDays"] = bad_stab
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        ok_stab = copy.deepcopy(data)
+        soak_rule = self._find_soak_rule(ok_stab)
+        del soak_rule["minimumReleaseAge"]
+        soak_rule["stabilityDays"] = 3
+        self._assert_github_actions_soak_and_order(ok_stab)
+
+        top_stab_bad = copy.deepcopy(data)
+        del self._find_soak_rule(top_stab_bad)["minimumReleaseAge"]
+        top_stab_bad["stabilityDays"] = 1
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(top_stab_bad)
+
+    def test_soak_guard_rejects_later_overrides_negated_managers_stabilityDays_extends_and_behaviour(self):
+        """Later overrides (incl. negated/glob managers, stabilityDays < 3,
+        rule-local extends, invalid isVulnerabilityAlert in packageRules, and
+        weakened minimumReleaseAgeBehaviour) must fail; top-level
+        vulnerabilityAlerts and unrelated managers/datasources remain allowed."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+
+        for extra_rule in (
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchPackageNames": ["actions/checkout"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchPackageNames": ["actions/checkout"],
+                "internalChecksFilter": None,
+            },
+            {
+                "matchManagers": ["!npm"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "excludeManagers": ["npm"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "excludeManagers": ["!github-actions"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchManagers": ["GITHUB-*"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchManagers": ["{npm,github-actions}"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchDatasources": ["!npm"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchDatasources": None,
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "excludeDatasources": ["npm"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "isVulnerabilityAlert": True,
+                "minimumReleaseAge": None,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "stabilityDays": 1,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "extends": [":enableRenovate"],
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "minimumReleaseAgeBehaviour": "timestamp-optional",
+            },
+            {
+                "excludeManagers": ["!(github-actions)"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "excludeDatasources": ["!(github-tags)"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchManagers": ["npm", "!(npm)"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchManagers": ["npm", "!!github-actions"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchManagers": [],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "excludeManagers": ["g**/ithub-actions"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": [],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchManagers": ["**/github-actions"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": ["*"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchFileNames": ["./.github/workflows/**"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": ["/./.github/workflows/**"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": ["/.github/workflows/**"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**/"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".GITHUB/workflows/**"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": ["//"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/", "!."],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!."],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!/"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!./"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!{.,foo}"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!{,foo}"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!{/,foo}"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!{./,foo}"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!{.github/workflows/**,./}"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "excludePackageNames": ["!{,foo}"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchDepTypes": ["uses-with"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "force": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "force": {"enabledManagers": ["npm"]},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "vulnerabilityAlerts": {"extends": [":enableRenovate"]},
+            },
+            {
+                "matchDatasources": ["pypi"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchDatasources": ["github-digest"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchDepTypes": ["action"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**"],
+                "minimumReleaseAge": "0 days",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!.github/workflows"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["nonexistent-pkg"],
+                "matchPackagePatterns": ["^ubuntu$"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "isVulnerabilityAlert": True,
+                "automerge": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["macos"],
+                "major": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["macos"],
+                "isVulnerabilityAlert": True,
+                "automerge": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["macos"],
+                "minimumReleaseAge": "1 day",
+            },
+        ):
+            with self.subTest(extra_rule=extra_rule):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(extra_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        # Baseline soak rule must require exact matchManagers == ["github-actions"].
+        for bad_soak_managers in (None, ["*"], ["github-actions", "npm"], ["!npm"]):
+            with self.subTest(bad_soak_managers=bad_soak_managers):
+                mutated = copy.deepcopy(data)
+                soak_rule = self._find_soak_rule(mutated)
+                if bad_soak_managers is None:
+                    del soak_rule["matchManagers"]
+                else:
+                    soak_rule["matchManagers"] = bad_soak_managers
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        # Soak rule disabled via string "enabled": "false" must fail.
+        str_disabled_soak = copy.deepcopy(data)
+        self._find_soak_rule(str_disabled_soak)["enabled"] = "false"
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(str_disabled_soak)
+
+        # Top-level and github-actions manager-level force blocks must fail.
+        for force_block in (
+            {"minimumReleaseAge": "0 days"},
+            {"enabled": True},
+            {"enabled": False},
+            {"enabledManagers": ["npm"]},
+            {"enabledManagers": []},
+            {"enabledManagers": None},
+            {"extends": [":enableRenovate"]},
+            {"github-actions": {"minimumReleaseAge": "0 days"}},
+            {"github-actions": {"enabled": True}},
+        ):
+            with self.subTest(top_force=force_block):
+                mutated = copy.deepcopy(data)
+                mutated["force"] = force_block
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+
+            with self.subTest(ga_force=force_block):
+                mutated = copy.deepcopy(data)
+                mutated["github-actions"] = {"force": force_block}
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+
+        # Top-level, soak-rule, and pre-soak minimumReleaseAgeBehaviour: timestamp-optional must fail.
+        opt_mutated = copy.deepcopy(data)
+        opt_mutated["minimumReleaseAgeBehaviour"] = "timestamp-optional"
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(opt_mutated)
+
+        soak_opt = copy.deepcopy(data)
+        self._find_soak_rule(soak_opt)["minimumReleaseAgeBehaviour"] = (
+            "timestamp-optional"
+        )
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(soak_opt)
+
+        pre_soak_opt = copy.deepcopy(data)
+        pre_soak_opt["packageRules"].insert(
+            0,
+            {
+                "matchManagers": ["github-actions"],
+                "minimumReleaseAgeBehaviour": "timestamp-optional",
+            },
+        )
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(pre_soak_opt)
+
+        pre_soak_wf = copy.deepcopy(data)
+        pre_soak_wf["packageRules"].insert(
+            0,
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepTypes": ["workflow"],
+                "minimumReleaseAgeBehaviour": "timestamp-optional",
+            },
+        )
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(pre_soak_wf)
+
+        # Unknown top-level extends preset must fail closed, while :semanticCommits stays allowed.
+        ext_mutated = copy.deepcopy(data)
+        ext_mutated["extends"].append(":disableMinimumReleaseAge")
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(ext_mutated)
+
+        sem_ok = copy.deepcopy(data)
+        sem_ok["extends"].append(":semanticCommits")
+        self._assert_github_actions_soak_and_order(sem_ok)
+        self._assert_runtime_pins_disabled(sem_ok)
+
+        # enabledManagers omitting github-actions fails, while including it passes.
+        for bad_em in (["npm"], [], None):
+            with self.subTest(enabledManagers=bad_em):
+                mutated = copy.deepcopy(data)
+                mutated["enabledManagers"] = bad_em
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+        ok_em = copy.deepcopy(data)
+        ok_em["enabledManagers"] = ["github-actions", "npm"]
+        self._assert_github_actions_soak_and_order(ok_em)
+        self._assert_runtime_pins_disabled(ok_em)
+
+        # Top-level vulnerabilityAlerts block is Renovate's real security-alert
+        # mechanism and must remain allowed when free of extends/packageRules.
+        for ok_vuln in (
+            {"minimumReleaseAge": None},
+            {"enabled": True},
+            {"minimumReleaseAge": None, "enabled": True},
+        ):
+            with self.subTest(ok_vuln=ok_vuln):
+                vuln_top = copy.deepcopy(data)
+                vuln_top["vulnerabilityAlerts"] = ok_vuln
+                self._assert_github_actions_soak_and_order(vuln_top)
+                self._assert_runtime_pins_disabled(vuln_top)
+
+        # Unrelated manager, datasource, package, path, devDependencies, or exclude-wins rules pass.
+        for unrelated_rule in (
+            {"matchManagers": ["npm"], "minimumReleaseAge": "1 day"},
+            {"matchManagers": ["!github-actions"], "minimumReleaseAge": "1 day"},
+            {"matchManagers": ["*", "!github-actions", "github-actions"], "minimumReleaseAge": "0 days"},
+            {"excludeManagers": ["github-actions"], "minimumReleaseAge": "1 day"},
+            {"matchDatasources": ["npm"], "minimumReleaseAge": "1 day"},
+            {"matchPackageNames": ["typescript"], "minimumReleaseAge": "1 day"},
+            {"matchFileNames": ["/packages/foo/**"], "minimumReleaseAge": "0 days"},
+            {"matchManagers": ["pip_requirements"], "matchDatasources": ["pypi"], "minimumReleaseAge": "1 day"},
+            {"excludeDatasources": ["!npm"], "minimumReleaseAge": "1 day"},
+            {"matchDepTypes": ["devDependencies"], "minimumReleaseAge": "0 days", "enabled": True},
+            {"matchFileNames": ["**/package.json"], "minimumReleaseAge": "0 days", "enabled": True},
+            {
+                "matchDepTypes": ["devDependencies"],
+                "matchFileNames": ["**/package.json"],
+                "extends": [":enableRenovate"],
+                "stabilityDays": 1,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepTypes": ["workflow"],
+                "matchFileNames": [".github/workflows/repo-ci.yml"],
+                "minimumReleaseAge": "1 day",
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!.github/workflows/**"],
+                "minimumReleaseAge": "1 day",
+            },
+        ):
+            with self.subTest(unrelated_rule=unrelated_rule):
+                ok_mutated = copy.deepcopy(data)
+                ok_mutated["packageRules"].append(unrelated_rule)
+                self._assert_github_actions_soak_and_order(ok_mutated)
+                self._assert_runtime_pins_disabled(ok_mutated)
+
+    def test_runner_reenable_guard_rejects_package_dep_glob_brace_case_and_extends_rules(self):
+        """Later package/dep/glob/brace/case-insensitive/negation/extends enable
+        rules and split (depName, packageName) pairs must fail the suppression
+        guard, while unrelated matchDepNames does not falsely fail."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        for extra_rule in (
+            {"matchPackageNames": ["ubuntu"], "enabled": True},
+            {"matchPackageNames": ["ubun*"], "enabled": True},
+            {"matchPackageNames": ["UBUN*"], "enabled": True},
+            {"matchPackageNames": ["{python,node,ubuntu}"], "enabled": True},
+            {"matchPackageNames": ["{ubuntu,{python,node}}"], "enabled": True},
+            {"matchPackageNames": ["actions/{python,node}-versions"], "enabled": True},
+            {"matchPackageNames": ["!actions/checkout"], "enabled": True},
+            {"excludePackageNames": ["!ubuntu"], "enabled": True},
+            {"matchPackageNames": ["/ubuntu/i"], "enabled": True},
+            {
+                "matchDepNames": ["python"],
+                "matchPackageNames": ["actions/*"],
+                "enabled": True,
+            },
+            {
+                "matchDepNames": ["node"],
+                "matchPackageNames": ["actions/node-*"],
+                "enabled": True,
+            },
+            {
+                "matchManagers": ["!npm"],
+                "matchPackageNames": ["ubuntu"],
+                "enabled": True,
+            },
+            {
+                "matchDatasources": ["python-version"],
+                "enabled": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "extends": [":enableRenovate"],
+            },
+            # Complex/unparseable patterns, extglobs, empty matchers, segment
+            # boundaries, and *Patterns !negations must fail closed.
+            {"matchPackageNames": ["@(python|node)"], "enabled": True},
+            {"excludePackageNames": ["!(ubuntu)"], "enabled": True},
+            {"excludePackageNames": ["*-versions"], "matchPackageNames": ["actions/python-versions"], "enabled": True},
+            {"excludePackageNames": ["*[!x]*"], "matchPackageNames": ["actions/python-versions"], "enabled": True},
+            {"matchManagers": ["github-actions"], "excludePackagePatterns": [".*", "!ubuntu"], "enabled": True},
+            {"matchManagers": ["github-actions"], "excludePackageNames": ["python", "node", "u**/buntu", "a**"], "enabled": True},
+            {"matchManagers": ["github-actions"], "excludePackageNames": ["*", "!ubuntu", "ubuntu"], "enabled": True},
+            {"matchManagers": ["github-actions"], "matchPackageNames": ["ubuntu", "!"], "enabled": True},
+            {"matchFileNames": [".github/workflows/**", "!."], "enabled": True},
+            {"matchFileNames": [".github/workflows/**", "!{.,foo}"], "enabled": True},
+            {"matchFileNames": [".github/workflows/**", "!{,foo}"], "enabled": True},
+            {"matchFileNames": [".github/workflows/**", "!{./,foo}"], "enabled": True},
+            {"excludePackageNames": ["!{,foo}"], "enabled": True},
+            {"matchDepTypes": ["uses-with"], "enabled": True},
+            {"matchPackageNames": ["**/ubuntu"], "enabled": True},
+            {"matchManagers": ["github-actions"], "matchPackageNames": ["[[:alpha:]]*"], "enabled": True},
+            {"matchManagers": ["github-actions"], "matchPackageNames": [], "enabled": True},
+            {"matchManagers": ["github-actions"], "matchPackagePatterns": ["!npm"], "enabled": True},
+            {"matchManagers": ["github-actions"], "matchPackagePatterns": [], "enabled": True},
+            {"matchPackageNames": ["{a..z}"], "enabled": True},
+            {"matchPackageNames": ["[^x]*"], "enabled": True},
+            {"matchPackageNames": ["{unbalanced"], "enabled": True},
+            {"matchPackageNames": ["[unclosed"], "enabled": True},
+            {"matchPackagePatterns": ["[unclosed"], "enabled": True},
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "matchPackagePatterns": ["actions/(python|node)-versions"],
+                "enabled": True,
+            },
+            {
+                "matchDepNames": ["nonexistent-dep"],
+                "matchDepPatterns": ["^python$"],
+                "enabled": True,
+            },
+            {
+                "matchFileNames": [".github/workflows/**", "!.github/workflows"],
+                "enabled": True,
+            },
+            {
+                "matchFileNames": ["!.github/workflows"],
+                "enabled": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["ubuntu"],
+                "enabled": "true",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["ubuntu"],
+                "enabled": "yes",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["ubuntu"],
+                "enabled": "False",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["ubuntu"],
+                "enabled": "TRUE",
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "enabled": "false",
+            },
+        ):
+            with self.subTest(extra_rule=extra_rule):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(extra_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        # Empty/null matchers on enabled:false, mixed !negation+positive,
+        # missing package/dep selector, /gi regex flags, and widening to
+        # ordinary workflow actions must fail validation.
+        no_selector_mutated = copy.deepcopy(data)
+        del self._find_runtime_pin_rule(no_selector_mutated)["matchPackageNames"]
+        with self.assertRaises(AssertionError):
+            self._assert_runtime_pins_disabled(no_selector_mutated)
+        with self.assertRaises(AssertionError):
+            self._assert_github_actions_soak_and_order(no_selector_mutated)
+
+        for action_disable_rule in (
+            {"matchManagers": ["github-actions"], "matchPackageNames": ["actions/checkout"], "enabled": False},
+            {"matchManagers": ["github-actions"], "matchPackageNames": ["actions/checkout"], "force": {"enabled": False}},
+            {"matchManagers": ["github-actions"], "matchPackageNames": ["actions/*"], "enabled": False},
+        ):
+            with self.subTest(action_disable_rule=action_disable_rule):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(action_disable_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        for narrowed_reenable in (
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "matchDatasources": ["github-tags"],
+                "enabled": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "matchDepTypes": ["action-input"],
+                "enabled": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "matchDepTypes": ["uses-with"],
+                "enabled": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "matchUpdateTypes": ["patch"],
+                "enabled": True,
+            },
+        ):
+            with self.subTest(narrowed_reenable=narrowed_reenable):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(
+                    {
+                        "matchManagers": ["github-actions"],
+                        "matchPackageNames": ["actions/checkout"],
+                        "enabled": False,
+                    }
+                )
+                mutated["packageRules"].append(narrowed_reenable)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        for bad_suppression_rule in (
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    r"/^actions\/(python|node)-versions$/gi",
+                ],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["!github-actions", "github-actions"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["*", "!github-actions", "github-actions"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["*", "github-actions", "!github-actions"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["!ubuntu", "*"],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["*"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions", "npm"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "enabled": False,
+            },
+            {
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "ubuntu",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": [
+                    "!ubuntu",
+                    "python",
+                    "node",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "matchPackagePatterns": ["^ubuntu$"],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepNames": [
+                    "!ubuntu",
+                    "python",
+                    "node",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "matchDepPatterns": ["^ubuntu$"],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDepNames": ["!*/*"],
+                "matchDepPatterns": ["^nonexistent$"],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["!*/*"],
+                "matchPackagePatterns": ["^nonexistent$"],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": [
+                    "python",
+                    "node",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "matchPackagePatterns": ["/^ubuntu$/"],
+                "enabled": False,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": [
+                    "!ubuntu",
+                    "python",
+                    "node",
+                    "actions/python-versions",
+                    "actions/node-versions",
+                ],
+                "matchPackagePatterns": ["^ubuntu$"],
+                "enabled": False,
+            },
+        ):
+            with self.subTest(bad_suppression_rule=bad_suppression_rule):
+                mutated = copy.deepcopy(data)
+                pin_rule = self._find_runtime_pin_rule(mutated)
+                pin_rule.clear()
+                pin_rule.update(bad_suppression_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        self.assertFalse(
+            self._pattern_list_matches(
+                ["/^ubuntu$/"], "ubuntu", default_on_unknown=False
+            )
+        )
+        for fail_closed in (False, True):
+            self.assertFalse(
+                self._names_and_patterns_match(
+                    ["!ubuntu"],
+                    ["^ubuntu$"],
+                    "ubuntu",
+                    default_on_unknown=fail_closed,
+                )
+            )
+            self.assertTrue(
+                self._names_and_patterns_match(
+                    ["!ubuntu"],
+                    ["^python$"],
+                    "python",
+                    default_on_unknown=fail_closed,
+                )
+            )
+            self.assertFalse(
+                self._names_and_patterns_match(
+                    ["!ubuntu"],
+                    ["^python$"],
+                    "node",
+                    default_on_unknown=fail_closed,
+                )
+            )
+            self.assertFalse(
+                self._names_and_patterns_match(
+                    ["!ubuntu"],
+                    ["^python$"],
+                    "ubuntu",
+                    default_on_unknown=fail_closed,
+                )
+            )
+
+        for trailing_disable in (
+            {"matchPackageNames": [], "enabled": False},
+            {"matchManagers": [], "enabled": False},
+            {"matchPackageNames": None, "enabled": False},
+            {"matchManagers": ["github-actions"], "matchPackagePatterns": [".*", "!ubuntu"], "enabled": False},
+        ):
+            with self.subTest(trailing_disable=trailing_disable):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(
+                    {"matchPackageNames": ["ubuntu"], "enabled": True}
+                )
+                mutated["packageRules"].append(trailing_disable)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+        unrelated_dep = copy.deepcopy(data)
+        unrelated_dep["packageRules"].append(
+            {"matchDepNames": ["actions/checkout"], "enabled": True}
+        )
+        self._assert_runtime_pins_disabled(unrelated_dep)
+        self._assert_github_actions_soak_and_order(unrelated_dep)
+
+        # Top-level enabled must fail closed on false, "false", or unrecognized values.
+        for bad_top_enabled in (False, "false", "False", "TRUE", "yes", 0, None):
+            with self.subTest(bad_top_enabled=bad_top_enabled):
+                top_bad = copy.deepcopy(data)
+                top_bad["enabled"] = bad_top_enabled
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(top_bad)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(top_bad)
+        top_str_true = copy.deepcopy(data)
+        top_str_true["enabled"] = "true"
+        self._assert_runtime_pins_disabled(top_str_true)
+        self._assert_github_actions_soak_and_order(top_str_true)
+
+        # Occurrence-accurate positive rules: action-only enable, negated
+        # directory glob exclusion, and exact "false" on an already-disabled
+        # runtime pin must not fail.
+        for ok_extra in (
+            {"matchManagers": ["github-actions"], "matchDepTypes": ["action"], "enabled": True},
+            {
+                "matchManagers": ["github-actions"],
+                "matchFileNames": [".github/workflows/**", "!.github/workflows/**"],
+                "enabled": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["ubuntu"],
+                "enabled": "false",
+            },
+        ):
+            with self.subTest(ok_extra=ok_extra):
+                ok_mutated = copy.deepcopy(data)
+                ok_mutated["packageRules"].append(ok_extra)
+                self._assert_runtime_pins_disabled(ok_mutated)
+                self._assert_github_actions_soak_and_order(ok_mutated)
+
+    def test_top_level_github_actions_update_type_vulnerability_and_ignorePresets_guards(self):
+        """Top-level github-actions manager blocks, update-type blocks
+        (major/minor/patch/digest/pin/pinDigest/lockFileMaintenance/replacement/
+        rollback), unsafe vulnerabilityAlerts blocks, and non-empty
+        ignorePresets must fail closed in both guards."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+
+        # 1. Top-level "github-actions" manager block overrides.
+        for bad_ga_block in (
+            {"minimumReleaseAgeBehaviour": "timestamp-optional"},
+            {"minimumReleaseAge": "0 days"},
+            {"minimumReleaseAge": None},
+            {"stabilityDays": 1},
+            {"internalChecksFilter": "none"},
+            {"enabled": True},
+            {"enabled": False},
+            {"extends": [":enableRenovate"]},
+            {"ignorePresets": ["helpers:pinGitHubActionDigests"]},
+            {"packageRules": [{"matchPackageNames": ["ubuntu"], "enabled": True}]},
+            {"major": {"minimumReleaseAge": "0 days"}},
+            "invalid",
+        ):
+            with self.subTest(github_actions_block=bad_ga_block):
+                mutated = copy.deepcopy(data)
+                mutated["github-actions"] = bad_ga_block
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+
+        # 2. Top-level (and rule-nested) update-type blocks.
+        for block_name in self._UPDATE_TYPE_BLOCKS:
+            for bad_block in (
+                {"minimumReleaseAge": "0 days"},
+                {"stabilityDays": 1},
+                {"internalChecksFilter": None},
+                {"minimumReleaseAgeBehaviour": "timestamp-optional"},
+                {"enabled": True},
+                {"enabled": False},
+                {"extends": [":enableRenovate"]},
+                {"packageRules": [{"matchPackageNames": ["ubuntu"], "enabled": True}]},
+                {"github-actions": {"minimumReleaseAge": "0 days"}},
+            ):
+                with self.subTest(update_type=block_name, bad_block=bad_block):
+                    mutated = copy.deepcopy(data)
+                    mutated[block_name] = bad_block
+                    with self.assertRaises(AssertionError):
+                        self._assert_github_actions_soak_and_order(mutated)
+                    with self.assertRaises(AssertionError):
+                        self._assert_runtime_pins_disabled(mutated)
+
+        # Rule-nested update-type, vulnerabilityAlerts, force, and extends on
+        # github-actions and action-scoped rules must fail in both guards.
+        for bad_nested in (
+            {"matchManagers": ["github-actions"], "minor": {"minimumReleaseAge": "0 days"}},
+            {"matchManagers": ["github-actions"], "pinDigest": {"enabled": False}},
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "major": {"enabled": False},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "vulnerabilityAlerts": {"extends": [":enableRenovate"]},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "force": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["actions/checkout"],
+                "extends": [":disableRenovate"],
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["macos"],
+                "major": {"enabled": False},
+            },
+        ):
+            with self.subTest(bad_nested=bad_nested):
+                nested_ut = copy.deepcopy(data)
+                nested_ut["packageRules"].append(bad_nested)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(nested_ut)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(nested_ut)
+
+        # Benign update-type config that does not weaken soak or set enabled (True or False) passes.
+        ok_ut = copy.deepcopy(data)
+        ok_ut["major"] = {"automerge": False}
+        self._assert_github_actions_soak_and_order(ok_ut)
+        self._assert_runtime_pins_disabled(ok_ut)
+
+        # 3. vulnerabilityAlerts (object) & osvVulnerabilityAlerts (boolean) validation.
+        for bad_va in (
+            {"packageRules": [{"matchPackageNames": ["ubuntu"], "enabled": True}]},
+            {"extends": [":enableRenovate"]},
+            {"ignorePresets": ["helpers:pinGitHubActionDigests"]},
+            {"force": {"minimumReleaseAge": "0 days"}},
+            {"major": {"extends": [":enableRenovate"]}},
+            {"major": {"minimumReleaseAge": "0 days"}},
+            {"vulnerabilityAlerts": {"minimumReleaseAge": "0 days"}},
+            {"github-actions": {"minimumReleaseAge": "0 days"}},
+            None,
+            ["invalid"],
+            True,
+        ):
+            with self.subTest(vulnerabilityAlerts=bad_va):
+                mutated = copy.deepcopy(data)
+                mutated["vulnerabilityAlerts"] = bad_va
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+
+        for ok_osv in (True, False):
+            with self.subTest(osvVulnerabilityAlerts=ok_osv):
+                mutated = copy.deepcopy(data)
+                mutated["osvVulnerabilityAlerts"] = ok_osv
+                self._assert_github_actions_soak_and_order(mutated)
+                self._assert_runtime_pins_disabled(mutated)
+
+        for bad_osv in (None, ["invalid"], {"enabled": True}, "true", 1):
+            with self.subTest(bad_osvVulnerabilityAlerts=bad_osv):
+                mutated = copy.deepcopy(data)
+                mutated["osvVulnerabilityAlerts"] = bad_osv
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+
+        # 4. Non-empty ignorePresets must fail closed across all guards.
+        for bad_ignore in (
+            ["helpers:pinGitHubActionDigests"],
+            ["config:recommended"],
+            "helpers:pinGitHubActionDigests",
+        ):
+            with self.subTest(ignorePresets=bad_ignore):
+                mutated = copy.deepcopy(data)
+                mutated["ignorePresets"] = bad_ignore
+                with self.assertRaises(AssertionError):
+                    self._assert_helpers_pinGitHubActionDigests_active(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+
+        ok_empty_ignore = copy.deepcopy(data)
+        ok_empty_ignore["ignorePresets"] = []
+        self._assert_helpers_pinGitHubActionDigests_active(ok_empty_ignore)
+        self._assert_github_actions_soak_and_order(ok_empty_ignore)
+        self._assert_runtime_pins_disabled(ok_empty_ignore)
+
+    def test_occurrence_scoping_and_hosted_runner_families_with_fixtures(self):
+        """Reusable workflow occurrences, step-action-only files, Node-absent
+        vs Node-present fixtures, and GitHub-hosted runner families (ubuntu,
+        macos, windows) are scoped and guarded strictly from extracted workflow
+        occurrences."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+
+        # 1. Fixture A: reusable workflow call vs step-action-only file.
+        with tempfile.TemporaryDirectory(prefix="wf_reusable_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "call.yml").write_text(
+                "jobs:\n"
+                "  call:\n"
+                "    uses: org/repo/.github/workflows/ci.yml@0123456789abcdef0123456789abcdef01234567\n",
+                encoding="utf-8",
+            )
+            (wf_dir / "base.yml").write_text(
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n"
+                "        with:\n"
+                "          python-version: '3.13'\n",
+                encoding="utf-8",
+            )
+            for bad_wf_rule in (
+                {"matchDepTypes": ["workflow"], "minimumReleaseAge": "1 day"},
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchDepTypes": ["workflow"],
+                    "matchFileNames": [".github/workflows/call.yml"],
+                    "minimumReleaseAge": "1 day",
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchDepTypes": ["workflow"],
+                    "major": {"enabled": False},
+                },
+            ):
+                with self.subTest(bad_wf_rule=bad_wf_rule):
+                    mutated = copy.deepcopy(data)
+                    mutated["packageRules"].append(bad_wf_rule)
+                    if "major" in bad_wf_rule:
+                        with self.assertRaises(AssertionError):
+                            self._assert_runtime_pins_disabled(mutated, wf_dir)
+                    with self.assertRaises(AssertionError):
+                        self._assert_github_actions_soak_and_order(mutated, wf_dir)
+
+            # call.yml has ONLY a reusable workflow (depType=workflow), not step actions;
+            # base.yml has ONLY step actions, not reusable workflows.
+            for ok_wf_rule in (
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchDepTypes": ["action"],
+                    "matchFileNames": [".github/workflows/call.yml"],
+                    "minimumReleaseAge": "1 day",
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchDepTypes": ["workflow"],
+                    "matchFileNames": [".github/workflows/base.yml"],
+                    "minimumReleaseAge": "1 day",
+                },
+            ):
+                with self.subTest(ok_wf_rule=ok_wf_rule):
+                    ok_mutated = copy.deepcopy(data)
+                    ok_mutated["packageRules"].append(ok_wf_rule)
+                    self._assert_github_actions_soak_and_order(ok_mutated, wf_dir)
+                    self._assert_runtime_pins_disabled(ok_mutated, wf_dir)
+
+        # 2. Fixture B: Node-absent vs Node-present workflows + windows runner.
+        with tempfile.TemporaryDirectory(prefix="wf_node_win_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "py-only.yml").write_text(
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+                "      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0\n"
+                "        with:\n"
+                "          python-version: '3.13'\n",
+                encoding="utf-8",
+            )
+            (wf_dir / "node-win.yml").write_text(
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: windows-2025\n"
+                "    steps:\n"
+                "      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce\n"
+                "        with:\n"
+                "          node-version: '24'\n",
+                encoding="utf-8",
+            )
+            for ok_py_only in (
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchFileNames": [".github/workflows/py-only.yml"],
+                    "matchPackageNames": ["actions/setup-node"],
+                    "minimumReleaseAge": "1 day",
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchFileNames": [".github/workflows/py-only.yml"],
+                    "matchPackageNames": ["node"],
+                    "enabled": True,
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchFileNames": [".github/workflows/py-only.yml"],
+                    "matchPackageNames": ["actions/setup-node"],
+                    "enabled": False,
+                },
+            ):
+                with self.subTest(ok_py_only=ok_py_only):
+                    ok_mutated = copy.deepcopy(data)
+                    ok_mutated["packageRules"].append(ok_py_only)
+                    self._assert_github_actions_soak_and_order(ok_mutated, wf_dir)
+                    self._assert_runtime_pins_disabled(ok_mutated, wf_dir)
+
+            for bad_node_win in (
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchFileNames": [".github/workflows/node-win.yml"],
+                    "matchPackageNames": ["actions/setup-node"],
+                    "minimumReleaseAge": "1 day",
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchPackageNames": ["windows"],
+                    "major": {"minimumReleaseAge": "0 days"},
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchPackageNames": ["windows"],
+                    "isVulnerabilityAlert": True,
+                    "automerge": True,
+                },
+                {
+                    "matchManagers": ["github-actions"],
+                    "matchPackageNames": ["windows"],
+                    "enabled": False,
+                },
+            ):
+                with self.subTest(bad_node_win=bad_node_win):
+                    mutated = copy.deepcopy(data)
+                    mutated["packageRules"].append(bad_node_win)
+                    with self.assertRaises(AssertionError):
+                        self._assert_github_actions_soak_and_order(mutated, wf_dir)
+
+    def test_suppression_guard_rejects_narrowing_matchers(self):
+        """Adding narrowing matchers (e.g. matchDatasources or matchUpdateTypes)
+        to the enabled:false suppression rule must fail the guard."""
+        data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
+        for key, value in (
+            ("matchDatasources", ["github-releases"]),
+            ("matchUpdateTypes", ["major"]),
+        ):
+            with self.subTest(matcher=key):
+                mutated = copy.deepcopy(data)
+                self._find_runtime_pin_rule(mutated)[key] = value
+                with self.assertRaises(AssertionError):
+                    self._assert_runtime_pins_disabled(mutated)
+                with self.assertRaises(AssertionError):
+                    self._assert_github_actions_soak_and_order(mutated)
+
+    def _assert_no_allowedVersions_for_python_or_node(self, data: dict) -> None:
+        """Assert no packageRule uses allowedVersions for python or node."""
+        rules = data.get("packageRules", [])
+        py_node_records = [
+            rec for rec in self._PINNED_RUNTIME_RECORDS if rec[0] != "ubuntu"
+        ]
+        for rule in rules:
+            if (
+                isinstance(rule, dict)
+                and "allowedVersions" in rule
+                and self._rule_matches_github_actions(
+                    rule, fail_closed_match=True
+                )
+            ):
+                bad = [
+                    (dep, pkg)
+                    for dep, pkg, dss in py_node_records
+                    if self._rule_matches_record(
+                        rule, dep, pkg, dss, fail_closed_match=True
+                    )
+                ]
+                self.assertFalse(
+                    bad,
+                    f"Rule for {bad} uses allowedVersions, which is ignored "
+                    "by python/node datasources — use enabled:false instead",
                 )
 
     def test_no_allowedVersions_for_python_or_node(self):
@@ -475,16 +3407,24 @@ class TestRenovateRuntimePins(unittest.TestCase):
         range expressions, so allowedVersions is silently ignored and
         updates still queue."""
         data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
-        rules = data.get("packageRules", [])
-        for rule in rules:
-            names = rule.get("matchPackageNames", [])
-            if "allowedVersions" in rule:
-                bad = set(names) & {"python", "node"}
-                self.assertFalse(
-                    bad,
-                    f"Rule for {bad} uses allowedVersions, which is ignored "
-                    "by python/node datasources — use enabled:false instead",
-                )
+        self._assert_no_allowedVersions_for_python_or_node(data)
+
+        for bad_rule in (
+            {
+                "matchDepNames": ["python"],
+                "matchPackageNames": ["actions/*"],
+                "allowedVersions": "<3.15",
+            },
+            {
+                "matchPackageNames": ["{python,node}"],
+                "allowedVersions": "<24",
+            },
+        ):
+            with self.subTest(bad_rule=bad_rule):
+                mutated = copy.deepcopy(data)
+                mutated["packageRules"].append(bad_rule)
+                with self.assertRaises(AssertionError):
+                    self._assert_no_allowedVersions_for_python_or_node(mutated)
 
 
 class TestWorkflowRunners(unittest.TestCase):
@@ -493,31 +3433,2605 @@ class TestWorkflowRunners(unittest.TestCase):
     _WORKFLOWS_DIR = (
         Path(__file__).resolve().parent.parent / ".github" / "workflows"
     )
+    _YAML_SIMPLE_ESCAPES = {
+        "\\": "\\",
+        '"': '"',
+        "/": "/",
+        "0": "\0",
+        "a": "\a",
+        "b": "\b",
+        "t": "\t",
+        "\t": "\t",
+        "n": "\n",
+        "v": "\v",
+        "f": "\f",
+        "r": "\r",
+        "e": "\x1b",
+        " ": " ",
+        "N": "\x85",
+        "_": "\xa0",
+        "L": "\u2028",
+        "P": "\u2029",
+    }
 
-    def test_no_deprecated_ubuntu_22_04(self):
-        """No workflow under .github/workflows/ may reference deprecated
-        ubuntu-22.04 runners."""
+    @classmethod
+    def _decode_yaml_double_quoted_escapes(cls, raw: str) -> str:
+        """Decode YAML double-quoted escape sequences and line-folding continuations."""
+        out: list[str] = []
+        idx = 0
+        length = len(raw)
+        while idx < length:
+            ch = raw[idx]
+            if ch == "\\" and idx + 1 < length:
+                nxt = raw[idx + 1]
+                if nxt in ("\n", "\r"):
+                    idx += 2
+                    if nxt == "\r" and idx < length and raw[idx] == "\n":
+                        idx += 1
+                    while idx < length and raw[idx] in (" ", "\t"):
+                        idx += 1
+                    continue
+                if nxt == "x" and idx + 3 < length:
+                    hex_part = raw[idx + 2 : idx + 4]
+                    if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                        out.append(chr(int(hex_part, 16)))
+                        idx += 4
+                        continue
+                if nxt == "u" and idx + 5 < length:
+                    hex_part = raw[idx + 2 : idx + 6]
+                    if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                        out.append(chr(int(hex_part, 16)))
+                        idx += 6
+                        continue
+                if nxt == "U" and idx + 9 < length:
+                    hex_part = raw[idx + 2 : idx + 10]
+                    if all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                        code = int(hex_part, 16)
+                        if code <= 0x10FFFF:
+                            out.append(chr(code))
+                            idx += 10
+                            continue
+                if nxt in cls._YAML_SIMPLE_ESCAPES:
+                    out.append(cls._YAML_SIMPLE_ESCAPES[nxt])
+                    idx += 2
+                    continue
+                out.append(ch)
+                idx += 1
+            elif ch == "\n":
+                idx += 1
+                while idx < length and raw[idx] in (" ", "\t"):
+                    idx += 1
+                out.append(" ")
+            else:
+                out.append(ch)
+                idx += 1
+        return "".join(out)
+
+    @staticmethod
+    def _strip_yaml_node_properties(
+        text: str, *, in_flow: bool = False
+    ) -> tuple[list[str], str]:
+        """Strip leading YAML anchors (``&name``) and tags (``!...``), returning ``(anchors, rest)``."""
+        anchors: list[str] = []
+        rest = text.lstrip(" \t\r\n" if in_flow else " \t")
+        boundary = r"(?=[ \t\r\n,\[\]{}]|$)" if in_flow else r"(?=[ \t]|$)"
+        while rest:
+            if rest.startswith("&"):
+                match = re.match(rf"^&([^\s#,\[\]{{}}]+){boundary}", rest)
+                if not match:
+                    break
+                anchors.append(match.group(1))
+                rest = rest[match.end() :].lstrip(" \t\r\n" if in_flow else " \t")
+            elif rest.startswith("!"):
+                tag_pat = (
+                    r"^!(?:<[^>]+>|[^ \t\r\n#,\[\]{}]+)"
+                    if in_flow
+                    else r"^!(?:<[^>]+>|[^ \t#]+)"
+                )
+                match = re.match(rf"{tag_pat}{boundary}", rest)
+                if not match:
+                    break
+                rest = rest[match.end() :].lstrip(" \t\r\n" if in_flow else " \t")
+            else:
+                break
+        return anchors, rest
+
+    @classmethod
+    def _parse_block_scalar_header(cls, rest_of_line: str) -> tuple[bool, int | None]:
+        """Parse a YAML ``|``/``>`` block-scalar header, returning ``(is_header, explicit_indent)``."""
+        _, stripped = cls._strip_yaml_node_properties(rest_of_line.lstrip(" \t"))
+        if not stripped or stripped[0] not in ("|", ">"):
+            return False, None
+        match = re.fullmatch(
+            r"(?:[+-]([1-9])?|([1-9])[+-]?)?(?:[ \t]+(?:#.*)?)?",
+            stripped[1:],
+        )
+        if not match:
+            return False, None
+        digit = match.group(1) or match.group(2)
+        return True, (int(digit) if digit else None)
+
+    @staticmethod
+    def _decode_yaml_single_quoted(raw: str) -> str:
+        """Decode YAML single-quoted escapes (``''`` -> ``'``) and line folding."""
+        out: list[str] = []
+        idx = 0
+        length = len(raw)
+        while idx < length:
+            ch = raw[idx]
+            if ch == "'" and idx + 1 < length and raw[idx + 1] == "'":
+                out.append("'")
+                idx += 2
+            elif ch == "\n":
+                idx += 1
+                while idx < length and raw[idx] in (" ", "\t"):
+                    idx += 1
+                out.append(" ")
+            elif ch == "\r":
+                idx += 1
+            else:
+                out.append(ch)
+                idx += 1
+        return "".join(out)
+
+    @classmethod
+    def _emit_quoted_yaml_token(cls, quote: str, raw: str) -> str:
+        """Decode and re-escape a YAML quoted scalar into a single-line literal."""
+        if quote == '"':
+            decoded = cls._decode_yaml_double_quoted_escapes(raw)
+            safe = (
+                decoded.replace("\\", "\\\\")
+                .replace('"', '\\"')
+                .replace("\n", "\\n")
+                .replace("\r", "\\r")
+            )
+            return f'"{safe}"'
+        decoded = cls._decode_yaml_single_quoted(raw)
+        safe = decoded.replace("'", "''").replace("\n", " ").replace("\r", " ")
+        return f"'{safe}'"
+
+    @classmethod
+    def _scan_yaml_lines(cls, text: str) -> list[tuple[int, str, bool]]:
+        """Return ``(lineno, code_without_comments_and_decoded, in_block_scalar)`` per line.
+
+        Tracks quote and flow-collection depth across lines so multiline quoted
+        scalars/keys, multiline flow mappings, JSON-style mappings without
+        spaces after ``:``, plain-scalar apostrophes (``Build '90s app``),
+        block scalars, and hex/unicode escapes are handled.
+        """
+        results: list[tuple[int, str, bool]] = []
+        quote: str | None = None
+        quote_buf: list[str] = []
+        quote_start_line = 1
+        quote_result_idx = 0
+        quote_node_indent = 0
+        block_parent_indent: int | None = None
+        block_indent: int | None = None
+        flow_depth = 0
+        flow_in_expr = False
+        flow_expr_quote: str | None = None
+
+        lines = text.splitlines()
+        for lineno, line in enumerate(lines, 1):
+            stripped_leading = line.lstrip(" ")
+            indent = len(line) - len(stripped_leading)
+
+            if quote is None and not flow_in_expr:
+                if block_parent_indent is not None:
+                    if not line.strip():
+                        results.append((lineno, "", True))
+                        continue
+                    if block_indent is None:
+                        if indent > block_parent_indent:
+                            block_indent = indent
+                            results.append((lineno, line, True))
+                            continue
+                        block_parent_indent = None
+                    elif indent >= block_indent:
+                        results.append((lineno, line, True))
+                        continue
+                    else:
+                        block_parent_indent = None
+                        block_indent = None
+
+            out_chars: list[str] = []
+            idx = 0
+            length = len(line)
+            at_node_start = True
+            just_closed_quote = False
+            node_indent = indent
+            active_splice_idx: int | None = None
+
+            while idx < length:
+                ch = line[idx]
+                if quote == '"':
+                    if ch == "\\" and idx + 1 < length:
+                        quote_buf.append(ch)
+                        quote_buf.append(line[idx + 1])
+                        idx += 2
+                        continue
+                    if ch == '"':
+                        token = cls._emit_quoted_yaml_token('"', "".join(quote_buf))
+                        out_chars.append(token)
+                        if lineno > quote_start_line:
+                            if active_splice_idx is None:
+                                active_splice_idx = quote_result_idx
+                            node_indent = quote_node_indent
+                        quote_buf.clear()
+                        quote = None
+                        at_node_start = False
+                        just_closed_quote = True
+                        idx += 1
+                        continue
+                    quote_buf.append(ch)
+                    idx += 1
+                elif quote == "'":
+                    if ch == "'":
+                        if idx + 1 < length and line[idx + 1] == "'":
+                            quote_buf.append("''")
+                            idx += 2
+                            continue
+                        token = cls._emit_quoted_yaml_token("'", "".join(quote_buf))
+                        out_chars.append(token)
+                        if lineno > quote_start_line:
+                            if active_splice_idx is None:
+                                active_splice_idx = quote_result_idx
+                            node_indent = quote_node_indent
+                        quote_buf.clear()
+                        quote = None
+                        at_node_start = False
+                        just_closed_quote = True
+                        idx += 1
+                        continue
+                    quote_buf.append(ch)
+                    idx += 1
+                elif flow_in_expr:
+                    out_chars.append(ch)
+                    if flow_expr_quote is not None:
+                        if (
+                            flow_expr_quote == '"'
+                            and ch == "\\"
+                            and idx + 1 < length
+                        ):
+                            out_chars.append(line[idx + 1])
+                            idx += 2
+                            continue
+                        if ch == flow_expr_quote:
+                            if (
+                                flow_expr_quote == "'"
+                                and idx + 1 < length
+                                and line[idx + 1] == "'"
+                            ):
+                                out_chars.append("'")
+                                idx += 2
+                                continue
+                            flow_expr_quote = None
+                        idx += 1
+                    else:
+                        if ch in ("'", '"'):
+                            flow_expr_quote = ch
+                            idx += 1
+                        elif line[idx : idx + 2] == "}}":
+                            out_chars.append("}")
+                            idx += 2
+                            flow_in_expr = False
+                            at_node_start = False
+                            just_closed_quote = False
+                        else:
+                            idx += 1
+                else:
+                    if ch in (" ", "\t"):
+                        out_chars.append(ch)
+                        idx += 1
+                        continue
+                    if ch == "#" and (idx == 0 or line[idx - 1] in (" ", "\t")):
+                        break
+                    if line[idx : idx + 3] == "${{":
+                        out_chars.append("${{")
+                        idx += 3
+                        flow_in_expr = True
+                        flow_expr_quote = None
+                        just_closed_quote = False
+                        continue
+                    if ch in ("&", "!") and at_node_start:
+                        prop_match = (
+                            re.match(
+                                r"^&[^\s#,\[\]{}]+(?=[ \t,\[\]{}]|$)",
+                                line[idx:],
+                            )
+                            if ch == "&"
+                            else re.match(
+                                r"^!(?:<[^>]+>|[^\s#,\[\]{}]*)(?=[ \t,\[\]{}]|$)",
+                                line[idx:],
+                            )
+                        )
+                        if prop_match:
+                            out_chars.append(prop_match.group(0))
+                            idx += prop_match.end()
+                            just_closed_quote = False
+                            continue
+                    if ch in ('"', "'") and at_node_start:
+                        quote = ch
+                        quote_buf.clear()
+                        quote_start_line = lineno
+                        quote_result_idx = (
+                            active_splice_idx
+                            if active_splice_idx is not None
+                            else len(results)
+                        )
+                        quote_node_indent = node_indent
+                        just_closed_quote = False
+                        idx += 1
+                        continue
+                    out_chars.append(ch)
+                    next_is_ws_or_eol = idx + 1 == length or line[idx + 1] in (
+                        " ",
+                        "\t",
+                    )
+                    if ch in ("[", "{"):
+                        if at_node_start or flow_depth > 0:
+                            flow_depth += 1
+                            at_node_start = True
+                        else:
+                            at_node_start = False
+                        just_closed_quote = False
+                    elif ch in ("]", "}"):
+                        if flow_depth > 0:
+                            flow_depth -= 1
+                        at_node_start = False
+                        just_closed_quote = False
+                    elif ch == ",":
+                        at_node_start = flow_depth > 0
+                        just_closed_quote = False
+                    elif (
+                        (
+                            ch == ":"
+                            and (
+                                next_is_ws_or_eol
+                                or flow_depth > 0
+                                or just_closed_quote
+                            )
+                        )
+                        or (ch in ("-", "?") and at_node_start and next_is_ws_or_eol)
+                    ):
+                        if next_is_ws_or_eol:
+                            is_block, explicit_indent = cls._parse_block_scalar_header(
+                                line[idx + 1 :]
+                            )
+                            if is_block:
+                                prop_anchors, _ = cls._strip_yaml_node_properties(
+                                    line[idx + 1 :]
+                                )
+                                if prop_anchors:
+                                    out_chars.append(
+                                        " "
+                                        + " ".join(
+                                            f"&{name}" for name in prop_anchors
+                                        )
+                                    )
+                                parent_col = node_indent
+                                block_parent_indent = parent_col
+                                block_indent = (
+                                    parent_col + explicit_indent
+                                    if explicit_indent is not None
+                                    else None
+                                )
+                                break
+                        if ch in ("-", "?") and flow_depth == 0:
+                            scan_col = idx + 1
+                            while scan_col < length and line[scan_col] in (" ", "\t"):
+                                scan_col += 1
+                            node_indent = scan_col
+                        at_node_start = True
+                        just_closed_quote = False
+                    else:
+                        at_node_start = False
+                        just_closed_quote = False
+                    idx += 1
+
+            if flow_depth == 0:
+                flow_in_expr = False
+                flow_expr_quote = None
+            if quote is not None:
+                quote_buf.append("\n")
+
+            if active_splice_idx is not None:
+                start_ln, start_text, start_blk = results[active_splice_idx]
+                results[active_splice_idx] = (
+                    start_ln,
+                    f"{start_text}{''.join(out_chars)}",
+                    start_blk,
+                )
+                results.append((lineno, "", False))
+            else:
+                results.append((lineno, "".join(out_chars), False))
+
+        if quote is not None and quote_buf:
+            token = cls._emit_quoted_yaml_token(quote, "".join(quote_buf))
+            start_ln, start_text, start_blk = results[quote_result_idx]
+            results[quote_result_idx] = (
+                start_ln,
+                f"{start_text}{token}",
+                start_blk,
+            )
+        return results
+
+    @classmethod
+    def _strip_yaml_comment(cls, line: str) -> str:
+        """Strip a trailing YAML ``# ...`` comment outside quoted strings."""
+        scanned = cls._scan_yaml_lines(line)
+        return scanned[0][1] if scanned else line
+
+    @classmethod
+    def _decode_yaml_scalar_token(cls, raw: str) -> str:
+        """Decode a single YAML scalar token (double-quoted, single-quoted, or plain)."""
+        text = raw.strip()
+        if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+            return cls._decode_yaml_double_quoted_escapes(text[1:-1])
+        if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+            return cls._decode_yaml_single_quoted(text[1:-1])
+        return text
+
+    @classmethod
+    def _split_first_yaml_mapping_kv(cls, stripped: str) -> tuple[str, str] | None:
+        """Split a block-level ``key: tail`` line outside quotes/flow collections."""
+        if (
+            not stripped
+            or stripped[0] in ("[", "{")
+            or stripped == "-"
+            or stripped.startswith("- ")
+            or stripped == "?"
+            or stripped.startswith("? ")
+        ):
+            return None
+        _, after_props = cls._strip_yaml_node_properties(stripped)
+        key_start_idx = len(stripped) - len(after_props)
+        quote: str | None = None
+        ended_with_quote = False
+        idx = key_start_idx
+        length = len(stripped)
+        while idx < length:
+            ch = stripped[idx]
+            if quote == '"':
+                if ch == "\\" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                    ended_with_quote = True
+                idx += 1
+            elif quote == "'":
+                if ch == "'":
+                    if idx + 1 < length and stripped[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    quote = None
+                    ended_with_quote = True
+                idx += 1
+            else:
+                if ch in ('"', "'") and idx == key_start_idx:
+                    quote = ch
+                    ended_with_quote = False
+                    idx += 1
+                    continue
+                if ch == ":" and (
+                    ended_with_quote
+                    or idx + 1 == length
+                    or stripped[idx + 1] in (" ", "\t")
+                ):
+                    raw_key = stripped[:idx].rstrip(" \t")
+                    if not raw_key:
+                        return None
+                    return raw_key, stripped[idx + 1 :]
+                if ch not in (" ", "\t"):
+                    ended_with_quote = False
+                idx += 1
+        return None
+
+    @classmethod
+    def _parse_yaml_flow_node(
+        cls,
+        text: str,
+        idx: int,
+        lineno: int,
+        anchors: dict[str, tuple],
+        *,
+        stop_on_colon: bool = False,
+    ) -> tuple[tuple, int]:
+        """Parse one YAML flow value/node from *text* starting at *idx*."""
+        length = len(text)
+        while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+            idx += 1
+
+        prop_anchors, rem = cls._strip_yaml_node_properties(
+            text[idx:], in_flow=True
+        )
+        if prop_anchors or len(rem) != len(text[idx:]):
+            idx = length - len(rem)
+            while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+                idx += 1
+
+        if idx >= length or text[idx] in (",", "]", "}"):
+            node: tuple = ("scalar", lineno, "")
+        elif text[idx] == "[":
+            idx += 1
+            items: list[tuple] = []
+            while idx < length:
+                while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx >= length:
+                    break
+                if text[idx] == "]":
+                    idx += 1
+                    break
+                if text[idx] == ",":
+                    idx += 1
+                    continue
+                loop_start = idx
+                item_node, idx = cls._parse_yaml_flow_node(
+                    text, idx, lineno, anchors
+                )
+                items.append(item_node)
+                if idx <= loop_start:
+                    idx = loop_start + 1
+                while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx < length and text[idx] == ",":
+                    idx += 1
+            node = ("seq", lineno, items)
+        elif text[idx] == "{":
+            idx += 1
+            pairs: list[tuple[str, int, tuple]] = []
+            while idx < length:
+                while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx >= length:
+                    break
+                if text[idx] == "}":
+                    idx += 1
+                    break
+                if text[idx] == ",":
+                    idx += 1
+                    continue
+                loop_start = idx
+                key_node, idx = cls._parse_yaml_flow_node(
+                    text, idx, lineno, anchors, stop_on_colon=True
+                )
+                while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx < length and text[idx] == ":":
+                    idx += 1
+                    val_node, idx = cls._parse_yaml_flow_node(
+                        text, idx, lineno, anchors
+                    )
+                else:
+                    val_node = ("scalar", lineno, "")
+                if idx <= loop_start:
+                    idx = loop_start + 1
+                key_text = (
+                    key_node[2]
+                    if key_node[0] == "scalar"
+                    else str(key_node[2])
+                )
+                pairs.append((key_text.lower(), lineno, val_node))
+                while idx < length and text[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx < length and text[idx] == ",":
+                    idx += 1
+            node = ("map", lineno, pairs)
+        elif text[idx] == '"':
+            start = idx + 1
+            idx += 1
+            while idx < length:
+                ch = text[idx]
+                if ch == "\\" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if ch == '"':
+                    decoded = cls._decode_yaml_double_quoted_escapes(
+                        text[start:idx]
+                    )
+                    idx += 1
+                    break
+                idx += 1
+            else:
+                decoded = cls._decode_yaml_double_quoted_escapes(text[start:idx])
+            node = ("scalar", lineno, decoded)
+        elif text[idx] == "'":
+            start = idx + 1
+            idx += 1
+            while idx < length:
+                ch = text[idx]
+                if ch == "'":
+                    if idx + 1 < length and text[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    decoded = cls._decode_yaml_single_quoted(text[start:idx])
+                    idx += 1
+                    break
+                idx += 1
+            else:
+                decoded = cls._decode_yaml_single_quoted(text[start:idx])
+            node = ("scalar", lineno, decoded)
+        else:
+            start = idx
+            while idx < length:
+                if text[idx : idx + 3] == "${{":
+                    idx += 3
+                    expr_quote: str | None = None
+                    while idx < length:
+                        ech = text[idx]
+                        if expr_quote is not None:
+                            if (
+                                expr_quote == '"'
+                                and ech == "\\"
+                                and idx + 1 < length
+                            ):
+                                idx += 2
+                                continue
+                            if ech == expr_quote:
+                                if (
+                                    expr_quote == "'"
+                                    and idx + 1 < length
+                                    and text[idx + 1] == "'"
+                                ):
+                                    idx += 2
+                                    continue
+                                expr_quote = None
+                            idx += 1
+                        else:
+                            if ech == "'":
+                                expr_quote = "'"
+                            elif ech == '"':
+                                expr_quote = '"'
+                            elif text[idx : idx + 2] == "}}":
+                                idx += 2
+                                break
+                            idx += 1
+                    continue
+                ch = text[idx]
+                if ch in (",", "]", "}"):
+                    break
+                if (
+                    stop_on_colon
+                    and ch == ":"
+                    and (
+                        idx + 1 == length
+                        or text[idx + 1] in (" ", "\t", "\r", "\n", ",", "]", "}")
+                    )
+                ):
+                    break
+                idx += 1
+            plain = " ".join(text[start:idx].split())
+            alias_match = re.fullmatch(r"\*([^\s#,\[\]{}]+)", plain)
+            if alias_match and not stop_on_colon:
+                node = ("alias", lineno, alias_match.group(1))
+            else:
+                node = ("scalar", lineno, plain)
+
+        for anchor_name in prop_anchors:
+            anchors[anchor_name] = node
+        return node, idx
+
+    @classmethod
+    def _consume_yaml_block_scalar(
+        cls,
+        scanned: list[tuple[int, str, bool]],
+        pos: int,
+        fallback_lineno: int,
+    ) -> tuple[tuple, int]:
+        """Consume contiguous ``in_block=True`` lines into one scalar node."""
+        block_lines: list[tuple[int, str]] = []
+        while pos < len(scanned) and scanned[pos][2]:
+            block_lines.append((scanned[pos][0], scanned[pos][1]))
+            pos += 1
+        non_empty_indents = [
+            len(line) - len(line.lstrip(" "))
+            for _ln, line in block_lines
+            if line.strip()
+        ]
+        strip_indent = min(non_empty_indents) if non_empty_indents else 0
+        first_ln = next(
+            (ln for ln, line in block_lines if line.strip()),
+            fallback_lineno,
+        )
+        content = "\n".join(
+            line[strip_indent:] if len(line) >= strip_indent else line.lstrip(" ")
+            for _ln, line in block_lines
+        )
+        return ("scalar", first_ln, content), pos
+
+    @classmethod
+    def _skip_yaml_blanks(
+        cls, scanned: list[tuple[int, str, bool]], pos: int
+    ) -> int:
+        """Advance *pos* past non-block empty lines."""
+        while pos < len(scanned):
+            _ln, cp, ib = scanned[pos]
+            if ib or cp.strip():
+                break
+            pos += 1
+        return pos
+
+    @classmethod
+    def _parse_yaml_scalar_or_flow_tail(
+        cls,
+        rem: str,
+        raw_tail: str,
+        lineno: int,
+        scanned: list[tuple[int, str, bool]],
+        pos: int,
+        anchors: dict[str, tuple],
+        *,
+        parent_indent: int | None = None,
+    ) -> tuple[tuple, int]:
+        """Parse a non-empty inline tail (block scalar, multiline flow, alias, or scalar)."""
+        if cls._parse_block_scalar_header(raw_tail)[0]:
+            return cls._consume_yaml_block_scalar(scanned, pos + 1, lineno)
+        if rem.startswith("[") or rem.startswith("{"):
+            flow_parts = [rem]
+            depth, in_expr, expr_quote = cls._step_yaml_flow_delta(rem)
+            depth = max(0, depth)
+            cur = pos + 1
+            while (depth > 0 or in_expr) and cur < len(scanned):
+                _ln2, cp2, ib2 = scanned[cur]
+                cur += 1
+                if ib2 or not cp2.strip():
+                    continue
+                flow_parts.append(cp2.strip())
+                depth, in_expr, expr_quote = cls._step_yaml_flow_delta(
+                    cp2,
+                    initial_depth=depth,
+                    in_expr=in_expr,
+                    expr_quote=expr_quote,
+                )
+                depth = max(0, depth)
+            node, _ = cls._parse_yaml_flow_node(
+                " ".join(flow_parts), 0, lineno, anchors
+            )
+            return node, cur
+        alias_match = re.fullmatch(r"\*([^\s#,\[\]{}]+)", rem)
+        if alias_match:
+            return ("alias", lineno, alias_match.group(1)), pos + 1
+        is_quoted = (
+            len(rem) >= 2
+            and ((rem[0] == '"' and rem[-1] == '"') or (rem[0] == "'" and rem[-1] == "'"))
+        )
+        if is_quoted or parent_indent is None:
+            return ("scalar", lineno, cls._decode_yaml_scalar_token(rem)), pos + 1
+
+        plain_parts = [rem]
+        cur = pos + 1
+        while cur < len(scanned):
+            next_cur = cls._skip_yaml_blanks(scanned, cur)
+            if next_cur >= len(scanned):
+                break
+            _ln2, cp2, ib2 = scanned[next_cur]
+            if ib2:
+                break
+            s2 = cp2.lstrip(" ")
+            ind2 = len(cp2) - len(s2)
+            if ind2 > parent_indent:
+                plain_parts.append(s2)
+                cur = next_cur + 1
+                continue
+            folded_so_far = " ".join(plain_parts)
+            has_open_expr = folded_so_far.count("${{") > folded_so_far.count("}}")
+            if (
+                ind2 == parent_indent
+                and has_open_expr
+                and not (s2 == "-" or s2.startswith("- "))
+                and cls._split_first_yaml_mapping_kv(s2) is None
+            ):
+                plain_parts.append(s2)
+                cur = next_cur + 1
+                updated = " ".join(plain_parts)
+                if updated.count("${{") <= updated.count("}}"):
+                    break
+                continue
+            break
+        return ("scalar", lineno, " ".join(plain_parts)), cur
+
+    @classmethod
+    def _parse_yaml_block_seq(
+        cls,
+        scanned: list[tuple[int, str, bool]],
+        pos: int,
+        seq_indent: int,
+        anchors: dict[str, tuple],
+    ) -> tuple[tuple, int]:
+        """Parse a YAML block sequence starting at *pos* with indent *seq_indent*."""
+        items: list[tuple] = []
+        seq_lineno = scanned[pos][0]
+        while True:
+            pos = cls._skip_yaml_blanks(scanned, pos)
+            if pos >= len(scanned):
+                break
+            lineno, code_part, in_block = scanned[pos]
+            if in_block:
+                break
+            stripped = code_part.lstrip(" ")
+            indent = len(code_part) - len(stripped)
+            if indent != seq_indent or not (
+                stripped == "-" or stripped.startswith("- ")
+            ):
+                break
+            after_dash = stripped[1:]
+            after_stripped = after_dash.lstrip(" \t")
+            item_col = seq_indent + 1 + (len(after_dash) - len(after_stripped))
+            if not after_stripped:
+                pos += 1
+                if pos < len(scanned) and scanned[pos][2]:
+                    item_node, pos = cls._consume_yaml_block_scalar(
+                        scanned, pos, lineno
+                    )
+                else:
+                    next_pos = cls._skip_yaml_blanks(scanned, pos)
+                    if next_pos < len(scanned) and not scanned[next_pos][2]:
+                        next_cp = scanned[next_pos][1]
+                        next_indent = len(next_cp) - len(next_cp.lstrip(" "))
+                        if next_indent > seq_indent:
+                            children, pos = cls._parse_yaml_block_children(
+                                scanned, next_pos, seq_indent + 1, anchors
+                            )
+                            item_node = (
+                                children[0]
+                                if len(children) == 1
+                                else ("group", lineno, children)
+                            )
+                        else:
+                            item_node = ("scalar", lineno, "")
+                    else:
+                        item_node = ("scalar", lineno, "")
+                items.append(item_node)
+                continue
+
+            prop_anchors, rem = cls._strip_yaml_node_properties(after_stripped)
+            if not rem and not cls._parse_block_scalar_header(after_stripped)[0]:
+                pos += 1
+                if pos < len(scanned) and scanned[pos][2]:
+                    item_node, pos = cls._consume_yaml_block_scalar(
+                        scanned, pos, lineno
+                    )
+                else:
+                    next_pos = cls._skip_yaml_blanks(scanned, pos)
+                    if next_pos < len(scanned) and not scanned[next_pos][2]:
+                        next_cp = scanned[next_pos][1]
+                        next_indent = len(next_cp) - len(next_cp.lstrip(" "))
+                        if next_indent > seq_indent:
+                            children, pos = cls._parse_yaml_block_children(
+                                scanned, next_pos, seq_indent + 1, anchors
+                            )
+                            item_node = (
+                                children[0]
+                                if len(children) == 1
+                                else ("group", lineno, children)
+                            )
+                        else:
+                            item_node = ("scalar", lineno, "")
+                    else:
+                        item_node = ("scalar", lineno, "")
+            elif cls._split_first_yaml_mapping_kv(rem) is not None:
+                before_map_pos = pos
+                item_node, pos = cls._parse_yaml_block_map(
+                    scanned,
+                    pos,
+                    item_col,
+                    anchors,
+                    first_line_override=(lineno, " " * item_col + rem, False),
+                )
+                if pos <= before_map_pos:
+                    pos = before_map_pos + 1
+            else:
+                item_node, pos = cls._parse_yaml_scalar_or_flow_tail(
+                    rem,
+                    after_stripped,
+                    lineno,
+                    scanned,
+                    pos,
+                    anchors,
+                    parent_indent=seq_indent,
+                )
+            for anchor_name in prop_anchors:
+                anchors[anchor_name] = item_node
+            items.append(item_node)
+        return ("seq", seq_lineno, items), pos
+
+    @classmethod
+    def _parse_yaml_block_map(
+        cls,
+        scanned: list[tuple[int, str, bool]],
+        pos: int,
+        map_indent: int,
+        anchors: dict[str, tuple],
+        *,
+        first_line_override: tuple[int, str, bool] | None = None,
+    ) -> tuple[tuple, int]:
+        """Parse a YAML block mapping at *map_indent* starting from *pos*."""
+        pairs: list[tuple[str, int, tuple]] = []
+        map_lineno = (
+            first_line_override[0] if first_line_override else scanned[pos][0]
+        )
+        first_iter = True
+        while True:
+            if first_iter and first_line_override is not None:
+                lineno, code_part, in_block = first_line_override
+                first_iter = False
+            else:
+                pos = cls._skip_yaml_blanks(scanned, pos)
+                if pos >= len(scanned):
+                    break
+                lineno, code_part, in_block = scanned[pos]
+                first_iter = False
+            if in_block:
+                break
+            stripped = code_part.lstrip(" ")
+            indent = len(code_part) - len(stripped)
+            if indent != map_indent:
+                break
+            kv = cls._split_first_yaml_mapping_kv(stripped)
+            if kv is None:
+                break
+            raw_key, raw_tail = kv
+            _, clean_raw_key = cls._strip_yaml_node_properties(raw_key)
+            key_text = cls._decode_yaml_scalar_token(clean_raw_key).lower()
+            tail = raw_tail.strip()
+            prop_anchors, rem = cls._strip_yaml_node_properties(tail)
+            if cls._parse_block_scalar_header(tail)[0]:
+                val_node, pos = cls._consume_yaml_block_scalar(
+                    scanned, pos + 1, lineno
+                )
+            elif not rem:
+                pos += 1
+                if pos < len(scanned) and scanned[pos][2]:
+                    val_node, pos = cls._consume_yaml_block_scalar(
+                        scanned, pos, lineno
+                    )
+                else:
+                    next_pos = cls._skip_yaml_blanks(scanned, pos)
+                    if next_pos < len(scanned) and not scanned[next_pos][2]:
+                        next_cp = scanned[next_pos][1]
+                        next_stripped = next_cp.lstrip(" ")
+                        next_indent = len(next_cp) - len(next_stripped)
+                        is_same_seq = next_indent == map_indent and (
+                            next_stripped == "-" or next_stripped.startswith("- ")
+                        )
+                        if is_same_seq:
+                            val_node, pos = cls._parse_yaml_block_seq(
+                                scanned, next_pos, map_indent, anchors
+                            )
+                        elif next_indent > map_indent:
+                            children, pos = cls._parse_yaml_block_children(
+                                scanned, next_pos, map_indent + 1, anchors
+                            )
+                            val_node = (
+                                children[0]
+                                if len(children) == 1
+                                else ("group", lineno, children)
+                            )
+                        else:
+                            val_node = ("scalar", lineno, "")
+                    else:
+                        val_node = ("scalar", lineno, "")
+            else:
+                val_node, pos = cls._parse_yaml_scalar_or_flow_tail(
+                    rem,
+                    tail,
+                    lineno,
+                    scanned,
+                    pos,
+                    anchors,
+                    parent_indent=map_indent,
+                )
+            for anchor_name in prop_anchors:
+                anchors[anchor_name] = val_node
+            pairs.append((key_text, lineno, val_node))
+        return ("map", map_lineno, pairs), pos
+
+    @classmethod
+    def _parse_yaml_block_children(
+        cls,
+        scanned: list[tuple[int, str, bool]],
+        pos: int,
+        min_indent: int,
+        anchors: dict[str, tuple],
+    ) -> tuple[list[tuple], int]:
+        """Parse contiguous YAML block/flow nodes with indent >= *min_indent*."""
+        nodes: list[tuple] = []
+        while True:
+            pos = cls._skip_yaml_blanks(scanned, pos)
+            if pos >= len(scanned):
+                break
+            lineno, code_part, in_block = scanned[pos]
+            if in_block:
+                pos += 1
+                continue
+            stripped = code_part.lstrip(" ")
+            indent = len(code_part) - len(stripped)
+            if indent < min_indent:
+                break
+            if stripped == "-" or stripped.startswith("- "):
+                seq_node, pos = cls._parse_yaml_block_seq(
+                    scanned, pos, indent, anchors
+                )
+                nodes.append(seq_node)
+            elif cls._split_first_yaml_mapping_kv(stripped) is not None:
+                map_node, pos = cls._parse_yaml_block_map(
+                    scanned, pos, indent, anchors
+                )
+                nodes.append(map_node)
+            else:
+                prop_anchors, rem = cls._strip_yaml_node_properties(stripped)
+                if not rem and not cls._parse_block_scalar_header(stripped)[0]:
+                    val_node: tuple = ("scalar", lineno, "")
+                    pos += 1
+                else:
+                    val_node, pos = cls._parse_yaml_scalar_or_flow_tail(
+                        rem,
+                        stripped,
+                        lineno,
+                        scanned,
+                        pos,
+                        anchors,
+                        parent_indent=indent,
+                    )
+                for anchor_name in prop_anchors:
+                    anchors[anchor_name] = val_node
+                nodes.append(val_node)
+        return nodes, pos
+
+    @classmethod
+    def _parse_yaml_document(
+        cls, text: str
+    ) -> tuple[tuple, dict[str, tuple]]:
+        """Parse *text* into a lightweight YAML AST + anchor registry."""
+        scanned = cls._scan_yaml_lines(text)
+        anchors: dict[str, tuple] = {}
+        nodes, _ = cls._parse_yaml_block_children(scanned, 0, 0, anchors)
+        root: tuple = nodes[0] if len(nodes) == 1 else ("group", 1, nodes)
+        return root, anchors
+
+    @classmethod
+    def _resolve_yaml_alias_with_seen(
+        cls,
+        node: tuple,
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+    ) -> tuple[tuple | None, frozenset[str]]:
+        """Resolve a YAML ``*alias`` chain and return ``(resolved_node, visited_anchors)``."""
+        cur: tuple | None = node
+        visited = set(seen)
+        while cur is not None and cur[0] == "alias":
+            name = cur[2]
+            if name in visited or name not in anchors:
+                return None, frozenset(visited)
+            visited.add(name)
+            cur = anchors[name]
+        return cur, frozenset(visited)
+
+    @classmethod
+    def _resolve_yaml_alias(
+        cls,
+        node: tuple,
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+    ) -> tuple | None:
+        """Resolve a YAML ``*alias`` chain safely without infinite loops."""
+        resolved, _ = cls._resolve_yaml_alias_with_seen(node, anchors, seen)
+        return resolved
+
+    @classmethod
+    def _iter_yaml_map_entries(
+        cls,
+        map_node: tuple,
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+        active_maps: frozenset[int] = frozenset(),
+    ) -> list[tuple[str, int, tuple]]:
+        """Yield ``(key_lower, lineno, val_node)`` entries respecting ``<<`` merge precedence."""
+        node_id = id(map_node)
+        if node_id in active_maps:
+            return []
+        next_maps = active_maps | {node_id}
+        explicit_entries: list[tuple[str, int, tuple]] = []
+        explicit_keys: set[str] = set()
+        merge_nodes: list[tuple] = []
+        for k, ln, v in map_node[2]:
+            if k == "<<":
+                merge_nodes.append(v)
+            else:
+                explicit_entries.append((k, ln, v))
+                explicit_keys.add(k)
+
+        merged_entries: list[tuple[str, int, tuple]] = []
+        seen_keys = set(explicit_keys)
+        for v in merge_nodes:
+            target, seen_after = cls._resolve_yaml_alias_with_seen(
+                v, anchors, seen
+            )
+            if (
+                target is not None
+                and target[0] == "map"
+                and id(target) not in next_maps
+            ):
+                for mk, mln, mv in cls._iter_yaml_map_entries(
+                    target, anchors, seen_after, next_maps
+                ):
+                    if mk not in seen_keys:
+                        seen_keys.add(mk)
+                        merged_entries.append((mk, mln, mv))
+            elif target is not None and target[0] == "seq":
+                for item in target[2]:
+                    sub, sub_seen = cls._resolve_yaml_alias_with_seen(
+                        item, anchors, seen_after
+                    )
+                    if (
+                        sub is not None
+                        and sub[0] == "map"
+                        and id(sub) not in next_maps
+                    ):
+                        for mk, mln, mv in cls._iter_yaml_map_entries(
+                            sub, anchors, sub_seen, next_maps
+                        ):
+                            if mk not in seen_keys:
+                                seen_keys.add(mk)
+                                merged_entries.append((mk, mln, mv))
+        return explicit_entries + merged_entries
+
+    @classmethod
+    def _iter_resolved_yaml_scalars(
+        cls,
+        node: tuple,
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+    ) -> list[tuple[int, str]]:
+        """Recursively collect ``(lineno, text)`` scalars under *node*, resolving aliases."""
+        if node[0] == "alias":
+            name = node[2]
+            if name in seen or name not in anchors:
+                return []
+            return cls._iter_resolved_yaml_scalars(
+                anchors[name], anchors, seen | {name}
+            )
+        if node[0] == "scalar":
+            return [(node[1], node[2])]
+        out: list[tuple[int, str]] = []
+        if node[0] in ("seq", "group"):
+            for child in node[2]:
+                out.extend(cls._iter_resolved_yaml_scalars(child, anchors, seen))
+        elif node[0] == "map":
+            for _k, _ln, val in cls._iter_yaml_map_entries(node, anchors, seen):
+                out.extend(cls._iter_resolved_yaml_scalars(val, anchors, seen))
+        return out
+
+    @classmethod
+    def _find_yaml_mapping_key_nodes(
+        cls,
+        node: tuple,
+        target_key_lower: str,
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+    ) -> list[tuple]:
+        """Collect all value nodes mapped under *target_key_lower* inside *node*."""
+        if node[0] == "alias":
+            name = node[2]
+            if name in seen or name not in anchors:
+                return []
+            return cls._find_yaml_mapping_key_nodes(
+                anchors[name], target_key_lower, anchors, seen | {name}
+            )
+        found: list[tuple] = []
+        if node[0] in ("seq", "group"):
+            for child in node[2]:
+                found.extend(
+                    cls._find_yaml_mapping_key_nodes(
+                        child, target_key_lower, anchors, seen
+                    )
+                )
+        elif node[0] == "map":
+            for k, _ln, val in cls._iter_yaml_map_entries(node, anchors, seen):
+                if k == target_key_lower:
+                    found.append(val)
+                found.extend(
+                    cls._find_yaml_mapping_key_nodes(
+                        val, target_key_lower, anchors, seen
+                    )
+                )
+        return found
+
+    @classmethod
+    def _collect_workflow_input_values(
+        cls, root: tuple, anchors: dict[str, tuple]
+    ) -> dict[str, list[tuple]]:
+        """Extract ``{input_name_lower: [default/options nodes]}`` from ``on.workflow_dispatch/call.inputs``."""
+        inputs_map: dict[str, list[tuple]] = {}
+        on_nodes = cls._find_yaml_mapping_key_nodes(root, "on", anchors)
+        for on_node in on_nodes:
+            resolved_on = cls._resolve_yaml_alias(on_node, anchors)
+            if resolved_on is None or resolved_on[0] != "map":
+                continue
+            for ev_key, _ln, ev_val in cls._iter_yaml_map_entries(
+                resolved_on, anchors
+            ):
+                if ev_key not in ("workflow_dispatch", "workflow_call"):
+                    continue
+                resolved_ev = cls._resolve_yaml_alias(ev_val, anchors)
+                if resolved_ev is None or resolved_ev[0] != "map":
+                    continue
+                for k2, _ln2, inp_container in cls._iter_yaml_map_entries(
+                    resolved_ev, anchors
+                ):
+                    if k2 != "inputs":
+                        continue
+                    resolved_inps = cls._resolve_yaml_alias(
+                        inp_container, anchors
+                    )
+                    if resolved_inps is None or resolved_inps[0] != "map":
+                        continue
+                    for inp_name, _ln3, inp_spec in cls._iter_yaml_map_entries(
+                        resolved_inps, anchors
+                    ):
+                        resolved_spec = cls._resolve_yaml_alias(
+                            inp_spec, anchors
+                        )
+                        if resolved_spec is None or resolved_spec[0] != "map":
+                            continue
+                        bucket = inputs_map.setdefault(inp_name, [])
+                        for sk, _ln4, sv in cls._iter_yaml_map_entries(
+                            resolved_spec, anchors
+                        ):
+                            if sk in ("default", "options"):
+                                bucket.append(sv)
+        return inputs_map
+
+    @classmethod
+    def _traverse_yaml_matrix_path(
+        cls,
+        node: tuple,
+        path: tuple[str, ...],
+        anchors: dict[str, tuple],
+        seen: frozenset[str] = frozenset(),
+    ) -> list[tuple[int, str]]:
+        """Traverse *node* along *path* segments only (skipping sibling keys)."""
+        if node[0] == "alias":
+            name = node[2]
+            if name in seen or name not in anchors:
+                return []
+            return cls._traverse_yaml_matrix_path(
+                anchors[name], path, anchors, seen | {name}
+            )
+        if not path:
+            return cls._iter_resolved_yaml_scalars(node, anchors, seen)
+        if node[0] in ("seq", "group"):
+            out: list[tuple[int, str]] = []
+            for child in node[2]:
+                out.extend(
+                    cls._traverse_yaml_matrix_path(child, path, anchors, seen)
+                )
+            return out
+        if node[0] == "map":
+            head, tail = path[0], path[1:]
+            out = []
+            for k, _ln, val in cls._iter_yaml_map_entries(node, anchors, seen):
+                if k == head:
+                    out.extend(
+                        cls._traverse_yaml_matrix_path(val, tail, anchors, seen)
+                    )
+            return out
+        return []
+
+    @classmethod
+    def _collect_matrix_path_scalars(
+        cls,
+        matrix_node: tuple,
+        path: tuple[str, ...],
+        anchors: dict[str, tuple],
+    ) -> list[tuple[int, str]]:
+        """Collect scalars matching *path* in a GitHub Actions ``matrix`` mapping + ``include``."""
+        resolved = cls._resolve_yaml_alias(matrix_node, anchors)
+        if resolved is None or not path:
+            return []
+        if resolved[0] != "map":
+            return cls._traverse_yaml_matrix_path(resolved, path, anchors)
+        out = cls._traverse_yaml_matrix_path(resolved, path, anchors)
+        for k, _ln, val in cls._iter_yaml_map_entries(resolved, anchors):
+            if k == "include":
+                out.extend(cls._traverse_yaml_matrix_path(val, path, anchors))
+        return out
+
+    _GITHUB_HOSTED_RUNNER_RE = re.compile(
+        r"(?<![A-Za-z0-9_-])(ubuntu|macos|windows)(?:-[A-Za-z0-9._-]+)?(?![A-Za-z0-9_-])",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _strip_expr_comparison_operands(cls, val_text: str) -> str:
+        """Strip ``==`` / ``!=`` operand tokens inside ``${{ ... }}`` expressions."""
+        if "${{" not in val_text:
+            return val_text
+        out: list[str] = []
+        idx = 0
+        length = len(val_text)
+        while idx < length:
+            expr_start = val_text.find("${{", idx)
+            if expr_start == -1:
+                out.append(val_text[idx:])
+                break
+            out.append(val_text[idx:expr_start])
+            pos = expr_start + 3
+            quote: str | None = None
+            while pos < length:
+                ch = val_text[pos]
+                if quote is not None:
+                    if quote == '"' and ch == "\\" and pos + 1 < length:
+                        pos += 2
+                        continue
+                    if ch == quote:
+                        if (
+                            quote == "'"
+                            and pos + 1 < length
+                            and val_text[pos + 1] == "'"
+                        ):
+                            pos += 2
+                            continue
+                        quote = None
+                    pos += 1
+                else:
+                    if ch in ("'", '"'):
+                        quote = ch
+                        pos += 1
+                    elif val_text[pos : pos + 2] == "}}":
+                        break
+                    else:
+                        pos += 1
+            if pos >= length:
+                out.append(val_text[expr_start:])
+                break
+
+            expr = val_text[expr_start + 3 : pos]
+            tokens: list[tuple[str, str]] = []
+            ti = 0
+            tlen = len(expr)
+            while ti < tlen:
+                tch = expr[ti]
+                if tch in (" ", "\t", "\r", "\n"):
+                    start_ws = ti
+                    while ti < tlen and expr[ti] in (" ", "\t", "\r", "\n"):
+                        ti += 1
+                    tokens.append(("WS", expr[start_ws:ti]))
+                elif tch in ("'", '"'):
+                    q = tch
+                    start_s = ti
+                    ti += 1
+                    while ti < tlen:
+                        sch = expr[ti]
+                        if q == '"' and sch == "\\" and ti + 1 < tlen:
+                            ti += 2
+                            continue
+                        if sch == q:
+                            if q == "'" and ti + 1 < tlen and expr[ti + 1] == "'":
+                                ti += 2
+                                continue
+                            ti += 1
+                            break
+                        ti += 1
+                    tokens.append(("STR", expr[start_s:ti]))
+                elif expr[ti : ti + 2] in ("==", "!="):
+                    tokens.append(("CMP", expr[ti : ti + 2]))
+                    ti += 2
+                elif expr[ti : ti + 2] in ("&&", "||", "<=", ">="):
+                    tokens.append(("OP", expr[ti : ti + 2]))
+                    ti += 2
+                elif tch in ("<", ">", "!", "(", ")", ","):
+                    tokens.append(("OP", tch))
+                    ti += 1
+                elif tch.isalnum() or tch in ("_", "-"):
+                    start_r = ti
+                    while ti < tlen:
+                        rch = expr[ti]
+                        if rch.isalnum() or rch in ("_", "-", "."):
+                            ti += 1
+                        elif rch == "[":
+                            ti += 1
+                            bquote: str | None = None
+                            while ti < tlen:
+                                bch = expr[ti]
+                                if bquote is not None:
+                                    if (
+                                        bquote == '"'
+                                        and bch == "\\"
+                                        and ti + 1 < tlen
+                                    ):
+                                        ti += 2
+                                        continue
+                                    if bch == bquote:
+                                        if (
+                                            bquote == "'"
+                                            and ti + 1 < tlen
+                                            and expr[ti + 1] == "'"
+                                        ):
+                                            ti += 2
+                                            continue
+                                        bquote = None
+                                    ti += 1
+                                else:
+                                    if bch in ("'", '"'):
+                                        bquote = bch
+                                        ti += 1
+                                    elif bch == "]":
+                                        ti += 1
+                                        break
+                                    else:
+                                        ti += 1
+                        else:
+                            break
+                    tokens.append(("REF", expr[start_r:ti]))
+                else:
+                    tokens.append(("OP", tch))
+                    ti += 1
+
+            non_ws_indices = [i for i, (kind, _raw) in enumerate(tokens) if kind != "WS"]
+            stripped_indices: set[int] = set()
+            for pos_in_nws, tok_idx in enumerate(non_ws_indices):
+                kind = tokens[tok_idx][0]
+                if kind not in ("STR", "REF"):
+                    continue
+                prev_is_cmp = (
+                    pos_in_nws > 0
+                    and tokens[non_ws_indices[pos_in_nws - 1]][0] == "CMP"
+                )
+                next_is_cmp = (
+                    pos_in_nws + 1 < len(non_ws_indices)
+                    and tokens[non_ws_indices[pos_in_nws + 1]][0] == "CMP"
+                )
+                if prev_is_cmp or next_is_cmp:
+                    stripped_indices.add(tok_idx)
+
+            rebuilt = "".join(
+                "" if i in stripped_indices else raw
+                for i, (_kind, raw) in enumerate(tokens)
+            )
+            out.append("${{" + rebuilt + "}}")
+            idx = pos + 2
+        return "".join(out)
+
+    @classmethod
+    def _collect_workflow_runs_on_scalars(
+        cls, text: str
+    ) -> list[tuple[int, str]]:
+        """Resolve all effective ``runs-on`` scalars (incl. aliases, inputs, matrix paths) in a workflow."""
+        matrix_expr_re = re.compile(
+            r"\bmatrix((?:\.[A-Za-z0-9_-]+|\[\s*(?:'[^']*'|\"[^\"]*\")\s*\])+)",
+            re.IGNORECASE,
+        )
+        matrix_seg_re = re.compile(
+            r"\.([A-Za-z0-9_-]+)|\[\s*['\"]([^'\"]+)['\"]\s*\]"
+        )
+        input_ref_re = re.compile(
+            r"\b(?:github\.event\.)?inputs(?:\.([A-Za-z0-9_-]+)|\[\s*(['\"])([A-Za-z0-9_-]+)\2\s*\])",
+            re.IGNORECASE,
+        )
+
+        root, anchors = cls._parse_yaml_document(text)
+        workflow_inputs = cls._collect_workflow_input_values(root, anchors)
+        jobs_nodes = cls._find_yaml_mapping_key_nodes(root, "jobs", anchors)
+        job_scopes: list[tuple] = []
+        for jn in jobs_nodes:
+            resolved_jn = cls._resolve_yaml_alias(jn, anchors)
+            if resolved_jn is not None and resolved_jn[0] == "map":
+                for _job_id, _ln, job_body in cls._iter_yaml_map_entries(
+                    resolved_jn, anchors
+                ):
+                    job_scopes.append(job_body)
+        if not job_scopes:
+            job_scopes = [root]
+
+        collected: list[tuple[int, str]] = []
+        for job_body in job_scopes:
+            runs_on_nodes = cls._find_yaml_mapping_key_nodes(
+                job_body, "runs-on", anchors
+            )
+            matrix_nodes = cls._find_yaml_mapping_key_nodes(
+                job_body, "matrix", anchors
+            )
+            pending_matrix_paths: list[tuple[str, ...]] = []
+            seen_matrix_paths: set[tuple[str, ...]] = set()
+            pending_inputs: list[str] = []
+            seen_inputs: set[str] = set()
+
+            def _record_scalar(lineno: int, val_text: str) -> None:
+                cleaned = cls._strip_expr_comparison_operands(val_text)
+                collected.append((lineno, cleaned))
+                for suffix in matrix_expr_re.findall(cleaned):
+                    segs = tuple(
+                        (dot_s or br_s).lower()
+                        for dot_s, br_s in matrix_seg_re.findall(suffix)
+                        if (dot_s or br_s)
+                    )
+                    if segs and segs not in seen_matrix_paths:
+                        seen_matrix_paths.add(segs)
+                        pending_matrix_paths.append(segs)
+                for dot_in, _q, br_in in input_ref_re.findall(cleaned):
+                    inp_name = (dot_in or br_in).lower()
+                    if inp_name and inp_name not in seen_inputs:
+                        seen_inputs.add(inp_name)
+                        pending_inputs.append(inp_name)
+
+            for rn in runs_on_nodes:
+                for s_ln, s_txt in cls._iter_resolved_yaml_scalars(rn, anchors):
+                    _record_scalar(s_ln, s_txt)
+
+            while pending_matrix_paths or pending_inputs:
+                while pending_matrix_paths:
+                    m_path = pending_matrix_paths.pop(0)
+                    for m_node in matrix_nodes:
+                        for s_ln, s_txt in cls._collect_matrix_path_scalars(
+                            m_node, m_path, anchors
+                        ):
+                            _record_scalar(s_ln, s_txt)
+                while pending_inputs:
+                    inp_name = pending_inputs.pop(0)
+                    for inp_node in workflow_inputs.get(inp_name, ()):
+                        for s_ln, s_txt in cls._iter_resolved_yaml_scalars(
+                            inp_node, anchors
+                        ):
+                            _record_scalar(s_ln, s_txt)
+        return collected
+
+    @classmethod
+    def _extract_action_ref_from_value(
+        cls, raw_val: str
+    ) -> tuple[str, str] | None:
+        """Extract ``(owner/repo, dep_type)`` from a ``uses:`` scalar, or None."""
+        text = cls._decode_yaml_scalar_token(raw_val).strip()
+        if not text:
+            return None
+        token = text.split()[0]
+        if token.startswith("./") or token.startswith("docker://"):
+            return None
+        repo = token.split("@", 1)[0]
+        parts = repo.split("/")
+        if len(parts) >= 2 and parts[0] and parts[1]:
+            dep_type = (
+                "workflow" if "/.github/workflows/" in repo else "action"
+            )
+            return f"{parts[0]}/{parts[1]}", dep_type
+        return None
+
+    @classmethod
+    def _collect_workflow_dep_occurrences(
+        cls, workflows_dir: Path
+    ) -> tuple[
+        list[tuple[str, str, str, str]],
+        list[tuple[str, str, str, tuple[str, ...], tuple[str, ...]]],
+    ]:
+        """Collect per-workflow GitHub Actions/workflow and runtime pin occurrences."""
+        action_occs: set[tuple[str, str, str, str]] = set()
+        runtime_occs: set[
+            tuple[str, str, str, tuple[str, ...], tuple[str, ...]]
+        ] = set()
+        for wf in sorted(workflows_dir.iterdir()):
+            if not (wf.is_file() and wf.suffix in (".yml", ".yaml")):
+                continue
+            wf_path = f".github/workflows/{wf.name}"
+            text = wf.read_text(encoding="utf-8")
+            root, anchors = cls._parse_yaml_document(text)
+
+            uses_repos: set[str] = set()
+            for uses_node in cls._find_yaml_mapping_key_nodes(
+                root, "uses", anchors
+            ):
+                for _ln, val_text in cls._iter_resolved_yaml_scalars(
+                    uses_node, anchors
+                ):
+                    ref = cls._extract_action_ref_from_value(val_text)
+                    if not ref:
+                        continue
+                    pkg, dep_type = ref
+                    uses_repos.add(pkg)
+                    datasources = (
+                        ("github-releases", "github-tags", "git-refs")
+                        if dep_type == "workflow"
+                        else ("github-releases", "github-tags")
+                    )
+                    for ds in datasources:
+                        action_occs.add((wf_path, pkg, dep_type, ds))
+
+            has_python = "actions/setup-python" in uses_repos or bool(
+                cls._find_yaml_mapping_key_nodes(root, "python-version", anchors)
+            )
+            if has_python:
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "python",
+                        "python",
+                        ("python-version",),
+                        ("uses-with", "action-input"),
+                    )
+                )
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "python",
+                        "actions/python-versions",
+                        ("github-releases", "github-tags", "python-version"),
+                        ("uses-with", "action-input"),
+                    )
+                )
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "actions/python-versions",
+                        "actions/python-versions",
+                        ("github-releases", "github-tags"),
+                        ("uses-with", "action-input"),
+                    )
+                )
+
+            has_node = "actions/setup-node" in uses_repos or bool(
+                cls._find_yaml_mapping_key_nodes(root, "node-version", anchors)
+            )
+            if has_node:
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "node",
+                        "node",
+                        ("node-version",),
+                        ("uses-with", "action-input"),
+                    )
+                )
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "node",
+                        "actions/node-versions",
+                        ("github-releases", "github-tags", "node-version"),
+                        ("uses-with", "action-input"),
+                    )
+                )
+                runtime_occs.add(
+                    (
+                        wf_path,
+                        "actions/node-versions",
+                        "actions/node-versions",
+                        ("github-releases", "github-tags"),
+                        ("uses-with", "action-input"),
+                    )
+                )
+
+            runs_on_scalars = cls._collect_workflow_runs_on_scalars(text)
+            runner_families = {
+                fam.lower()
+                for _ln, txt in runs_on_scalars
+                for fam in cls._GITHUB_HOSTED_RUNNER_RE.findall(txt)
+            }
+            for runner_family in sorted(runner_families):
+                if runner_family == "ubuntu":
+                    runtime_occs.add(
+                        (
+                            wf_path,
+                            "ubuntu",
+                            "ubuntu",
+                            ("github-runners", "docker"),
+                            ("github-runner",),
+                        )
+                    )
+                else:
+                    action_occs.add(
+                        (
+                            wf_path,
+                            runner_family,
+                            "github-runner",
+                            "github-runners",
+                        )
+                    )
+        return sorted(action_occs), sorted(runtime_occs)
+
+    @classmethod
+    def _collect_workflow_pinned_actions(cls, workflows_dir: Path) -> set[str]:
+        """Extract owner/repo GitHub Actions referenced via ``uses:`` outside comments/block scalars."""
+        action_occs, _ = cls._collect_workflow_dep_occurrences(workflows_dir)
+        return {
+            occ[1] for occ in action_occs if occ[2] in ("action", "workflow")
+        }
+
+    @classmethod
+    def _step_yaml_flow_delta(
+        cls,
+        code_part: str,
+        *,
+        initial_depth: int = 0,
+        in_expr: bool = False,
+        expr_quote: str | None = None,
+    ) -> tuple[int, bool, str | None]:
+        """Advance flow depth and multiline ``${{ ... }}`` expression state across one line."""
+        depth = initial_depth
+        quote: str | None = None
+        at_node_start = True
+        idx = 0
+        length = len(code_part)
+        while idx < length:
+            ch = code_part[idx]
+            if in_expr:
+                if expr_quote is not None:
+                    if (
+                        expr_quote == '"'
+                        and ch == "\\"
+                        and idx + 1 < length
+                    ):
+                        idx += 2
+                        continue
+                    if ch == expr_quote:
+                        if (
+                            expr_quote == "'"
+                            and idx + 1 < length
+                            and code_part[idx + 1] == "'"
+                        ):
+                            idx += 2
+                            continue
+                        expr_quote = None
+                    idx += 1
+                else:
+                    if ch in ("'", '"'):
+                        expr_quote = ch
+                        idx += 1
+                    elif code_part[idx : idx + 2] == "}}":
+                        idx += 2
+                        in_expr = False
+                        at_node_start = False
+                    else:
+                        idx += 1
+                continue
+            if quote == '"':
+                if ch == "\\" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if ch == '"':
+                    quote = None
+                    at_node_start = False
+                idx += 1
+            elif quote == "'":
+                if ch == "'":
+                    if idx + 1 < length and code_part[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    quote = None
+                    at_node_start = False
+                idx += 1
+            else:
+                if ch in (" ", "\t"):
+                    idx += 1
+                    continue
+                if code_part[idx : idx + 3] == "${{":
+                    idx += 3
+                    in_expr = True
+                    expr_quote = None
+                    continue
+                if ch in ("&", "!") and at_node_start:
+                    prop_match = (
+                        re.match(
+                            r"^&[^\s#,\[\]{}]+(?=[ \t,\[\]{}]|$)",
+                            code_part[idx:],
+                        )
+                        if ch == "&"
+                        else re.match(
+                            r"^!(?:<[^>]+>|[^\s#,\[\]{}]*)(?=[ \t,\[\]{}]|$)",
+                            code_part[idx:],
+                        )
+                    )
+                    if prop_match:
+                        idx += prop_match.end()
+                        continue
+                if ch in ('"', "'") and at_node_start:
+                    quote = ch
+                elif ch in ("[", "{"):
+                    if at_node_start or depth > 0:
+                        depth += 1
+                        at_node_start = True
+                    else:
+                        at_node_start = False
+                elif ch in ("]", "}"):
+                    if depth > 0:
+                        depth -= 1
+                    at_node_start = False
+                elif ch == ",":
+                    at_node_start = depth > 0
+                elif (
+                    ch == ":"
+                    and (
+                        idx + 1 == length
+                        or code_part[idx + 1] in (" ", "\t")
+                        or depth > 0
+                    )
+                ) or (
+                    ch in ("-", "?")
+                    and at_node_start
+                    and (idx + 1 == length or code_part[idx + 1] in (" ", "\t"))
+                ):
+                    at_node_start = True
+                else:
+                    at_node_start = False
+                idx += 1
+        return depth, in_expr, expr_quote
+
+    def _assert_no_deprecated_ubuntu_22_04(self, workflows_dir: Path) -> None:
         workflow_files = sorted(
             p
-            for p in self._WORKFLOWS_DIR.iterdir()
+            for p in workflows_dir.iterdir()
             if p.is_file() and p.suffix in (".yml", ".yaml")
         )
         self.assertTrue(
             workflow_files,
-            f"Expected workflow files under {self._WORKFLOWS_DIR}",
+            f"Expected workflow files under {workflows_dir}",
         )
         offenders: list[str] = []
         for wf in workflow_files:
             text = wf.read_text(encoding="utf-8")
-            for lineno, line in enumerate(text.splitlines(), 1):
-                if "ubuntu-22.04" in line.lower():
-                    offenders.append(f"{wf.name}:{lineno}: {line.strip()}")
+            raw_lines = text.splitlines()
+            flagged_lines: set[int] = set()
+            for lineno, val_text in self._collect_workflow_runs_on_scalars(text):
+                lower_val = val_text.lower()
+                if "ubuntu-22.04" in lower_val or "ubuntu-${{" in lower_val:
+                    flagged_lines.add(lineno)
+
+            for lineno in sorted(flagged_lines):
+                raw_line = (
+                    raw_lines[lineno - 1].strip()
+                    if 1 <= lineno <= len(raw_lines)
+                    else ""
+                )
+                offenders.append(f"{wf.name}:{lineno}: {raw_line}")
         self.assertEqual(
             offenders,
             [],
-            "Deprecated ubuntu-22.04 found in GitHub Actions workflows "
-            "(migrate to ubuntu-24.04):\n" + "\n".join(offenders),
+            "Deprecated ubuntu-22.04 (or dynamic ubuntu-${{ ... }}) found in "
+            "GitHub Actions workflows (migrate to ubuntu-24.04):\n"
+            + "\n".join(offenders),
         )
+
+    def test_no_deprecated_ubuntu_22_04(self):
+        """No workflow under .github/workflows/ may reference deprecated
+        ubuntu-22.04 runners."""
+        self._assert_no_deprecated_ubuntu_22_04(self._WORKFLOWS_DIR)
+
+    def test_yaml_comments_referencing_ubuntu_22_04_are_ignored(self):
+        """Comments mentioning ubuntu-22.04 outside quotes (including plain-scalar
+        apostrophes after spaces) must be accepted."""
+        self.assertEqual(
+            self._strip_yaml_comment("name: Build '90s app  # migrated from ubuntu-22.04"),
+            "name: Build '90s app  ",
+        )
+        self.assertEqual(
+            self._decode_yaml_double_quoted_escapes("\\U00110000"),
+            "\\U00110000",
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_runner_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "name: Build '90s app  # migrated from ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    # runs-on: ubuntu-22.04\n"
+                "    runs-on: ubuntu-24.04  # migrated from ubuntu-22.04\n"
+                "    env:\n"
+                "      A: Bob's build  # old: ubuntu-22.04\n"
+                "      B: Fix foo, '90s build  # old: ubuntu-22.04\n"
+                "      C: CI - '90s mode  # old: ubuntu-22.04\n"
+                "      D: Build [1\n"
+                "      E: https://x:'90s  # old: ubuntu-22.04\n"
+                "      F: 'it''s ok'  # migrated from ubuntu-22.04\n"
+                '      G: "escaped \\" # quote"  # old: ubuntu-22.04\n'
+                '      H: {"a":"val #1", "runs-on":"ubuntu-24.04"}  # old: ubuntu-22.04\n'
+                '      NOTE: "runs-on: ubuntu-22.04"\n'
+                "      SQ_RUNS_ON: 'line 1\n"
+                "        runs-on: ubuntu-22.04'\n"
+                "      SQ_BRACKET: 'line 1\n"
+                "        [literal text'\n"
+                "    steps:\n"
+                "      - name: Script\n"
+                "        run: |\n"
+                "          echo \"don't break\n"
+                "          echo runs-on: ubuntu-22.04\n"
+                "          still bash\"\n"
+                '      - run: "echo runs-on: ubuntu-22.04"\n'
+                "      - run: echo runs-on: ubuntu-22.04\n"
+                "      - run: echo ok  # old: ubuntu-22.04\n"
+                "      - uses: actions/cache@ccc\n"
+                "        with:\n"
+                "          key: ubuntu-${{ hashFiles('**/package-lock.json') }}\n"
+                "  job_a:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu-24.04]\n"
+                "    runs-on: ${{ matrix.os }}\n"
+                "  job_b:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu-${{ inputs.ver }}]\n"
+                "    runs-on: ubuntu-24.04\n"
+                "  self_hosted:\n"
+                '    runs-on: ["self-hosted\\\\"]\n'
+                "    steps:\n"
+                "      - uses: actions/cache@ccc\n"
+                "        with:\n"
+                "          key: ubuntu-${{ hashFiles('**/package-lock.json') }}\n"
+                "  flow_safe:\n"
+                '    {runs-on: ubuntu-24.04, env: {NOTE: "ubuntu-22.04"}}\n'
+                "    strategy:\n"
+                '      matrix: {os: [ubuntu-24.04], legacy_note: ["ubuntu-22.04"]}\n'
+                "    steps:\n"
+                "      - run: echo ok\n"
+                "  flow_matrix_safe:\n"
+                "    runs-on: ${{ matrix.os }}\n"
+                "    strategy:\n"
+                '      matrix: {os: [ubuntu-24.04], include: [{os: ubuntu-24.04}], legacy_note: ["ubuntu-22.04"]}\n',
+                encoding="utf-8",
+            )
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_collect_workflow_pinned_actions_ignores_block_scalars_and_parses_flow_mappings(self):
+        """Action extraction ignores uses: inside name/run blocks (incl. |2) and
+        parses single-line, multi-action flow, JSON-quoted, and multiline uses:."""
+        with tempfile.TemporaryDirectory(prefix="wf_actions_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - name: Check uses: fake/ignored\n"
+                '      - name: "Describe { uses: fake/action@v1 }"\n'
+                "      - name: 'Check { uses: fake/sq@v1 }'\n"
+                "        run: |2\n"
+                "            echo deeper first line\n"
+                "          uses: fake/block-scalar@v1\n"
+                "      - name: |2\n"
+                "          echo hi\n"
+                "        uses: actions/cache@ccc\n"
+                "      - {uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1}\n"
+                '      - {"uses":"actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"}\n'
+                "      - steps: [{uses: actions/upload-artifact@aaa}, {uses: actions/download-artifact@bbb}]\n"
+                '      - uses: "actions/\\\n'
+                '          setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"\n'
+                "      - uses:\n"
+                "          actions/labeler@v5\n"
+                "      - uses: >-\n"
+                "          actions/github-script@v7\n"
+                '      - "us\\\n'
+                '          es": "actions/\\\n'
+                '          configure-pages@v5"\n'
+                "      - { uses:\n"
+                "            actions/attest-build-provenance@v1 }\n"
+                "      - uses: actions/create-release@v1\n"
+                "      - steps: [{ uses:\n"
+                "            actions/stale@v9 }, { uses: actions/first-interaction@v1 }]\n"
+                "      - uses: ./local/action\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self._collect_workflow_pinned_actions(wf_dir),
+                {
+                    "actions/cache",
+                    "actions/checkout",
+                    "actions/setup-python",
+                    "actions/upload-artifact",
+                    "actions/download-artifact",
+                    "actions/setup-node",
+                    "actions/labeler",
+                    "actions/github-script",
+                    "actions/configure-pages",
+                    "actions/attest-build-provenance",
+                    "actions/create-release",
+                    "actions/stale",
+                    "actions/first-interaction",
+                },
+            )
+
+    def test_actual_ubuntu_22_04_fails_with_escapes_continuations_and_expressions(self):
+        """Actual ubuntu-22.04 runners (literal, quoted, multiline continuation,
+        hex/unicode escapes, multiline flow mapping, or ubuntu-${{ ... }}) must fail."""
+        for runner_snippet in (
+            "    runs-on: ubuntu-22.04\n",
+            '    runs-on: "ubuntu-22.04"  # legacy\n',
+            "    runs-on: 'ubuntu-22.04'\n",
+            '    runs-on: "ubuntu-22.04 # inside quotes"\n',
+            "    runs-on: 'it''s # ubuntu-22.04'\n",
+            '    runs-on: "ubuntu-\\\n      22.04"\n',
+            '    "runs-\\\n      on": ubuntu-22.04\n',
+            '    "runs-\\\n      on": "ubuntu-\\\n      22.04"\n',
+            '    { "a\n      b": "c\n      d", "runs-\\\n      on": "ubuntu-\\\n      22.04" }\n',
+            '    "runs-\\\n      on": "ubuntu-\\\n      22.04',
+            "    env:\n      NOTE: 'line 1\n        [literal text'\n    runs-on: ubuntu-22.04\n",
+            "    runs-on: >-\n      ubuntu-22.04\n",
+            "    runs-on: |-\n      ubuntu-${{ matrix.ver }}\n",
+            '    runs-on: "\\x75buntu-\\u00322.04"\n',
+            "    runs-on: ubuntu-${{ matrix.ver }}\n",
+            '    runs-on: "ubuntu-\\\n      ${{ matrix.ver }}"\n',
+            "    runs-on:\n      - ubuntu-${{ matrix.ver }}\n",
+            "    runs-on:\n    - ubuntu-${{ matrix.ver }}\n",
+            "    runs-on: [\n      ubuntu-24.04,\n      ubuntu-${{ matrix.ver }}\n    ]\n",
+            '    runs-on: ["a\\nb", "ubuntu-${{ matrix.ver }}"]\n',
+            '    runs-on: [\n      "label \\" ]",\n      "ubuntu-${{ matrix.ver }}"\n    ]\n',
+            "    strategy:\n      matrix:\n        runner: [ubuntu-${{ inputs.ver }}]\n    runs-on: ${{ matrix.runner }}\n",
+            '    strategy:\n      matrix:\n        os: ["a\\nb", "ubuntu-${{ inputs.ver }}"]\n    runs-on: ${{ matrix.os }}\n',
+            "    strategy:\n      matrix:\n        os:\n          - >-\n            ubuntu-${{ inputs.ver }}\n    runs-on: ${{ matrix.os }}\n",
+            "    strategy:\n      matrix:\n        os:\n          - ubuntu-${{ inputs.ver }}\n    runs-on: ${{ matrix['os'] }}\n",
+            "    strategy:\n      matrix:\n        os:\n          - ubuntu-${{ inputs.ver }}\n    runs-on: '${{ matrix[''os''] }}'\n",
+            "    strategy:\n      matrix:\n        OS:\n          - ubuntu-${{ inputs.ver }}\n    runs-on: ${{ MATRIX.OS }}\n",
+            "    strategy:\n      matrix:\n        os:\n        - ubuntu-${{ inputs.ver }}\n    runs-on: ${{ matrix.os }}\n",
+            "    strategy:\n      matrix: {\n        os: [\n          ubuntu-${{ inputs.ver }}\n        ]\n      }\n    runs-on: ${{ matrix.os }}\n",
+            '    env: {"a": "line 1\n      # still inside quote", "runs-on": "ubuntu-22.04"}\n',
+            '    env: {"a":"val #1", "runs-on":"ubuntu-22.04"}\n',
+            "    env: {'a':'val #1', 'runs-on':'ubuntu-22.04'}\n",
+            "    steps:\n      - {name: Bob's build, runs-on: ubuntu-22.04}\n",
+            "    strategy:\n      matrix: {note: Bob's matrix, os: [ubuntu-22.04]}\n    runs-on: ${{ matrix.os }}\n",
+            '    runs-on: ubuntu-24.04\n    steps:\n      - env: {runs-on: ubuntu-22.04, note: "ok"}\n',
+            '    strategy:\n      matrix: {os: [ubuntu-22.04], note: "ok"}\n    runs-on: ${{ matrix.os }}\n',
+            "    strategy:\n      matrix: {os: [ubuntu-24.04], include: [{os: ubuntu-22.04}]}\n    runs-on: ${{ matrix.os }}\n",
+            "    strategy:\n      matrix: {os: [ubuntu-24.04], fallback: [ubuntu-22.04]}\n    runs-on: ${{ matrix.os || matrix.fallback }}\n",
+            "    strategy:\n      matrix: {os: [ubuntu-24.04], fallback: [\n        ubuntu-22.04\n      ]}\n    runs-on: ${{ matrix.os || matrix.fallback }}\n",
+            "    strategy:\n      matrix:\n        os: [ubuntu-24.04]\n        include: [{os: ubuntu-24.04}, {os: ubuntu-22.04}]\n    runs-on: ${{ matrix.os }}\n",
+            "    strategy:\n      matrix: {\n        os: [ubuntu-24.04], include: [{os: ubuntu-22.04}]\n      }\n    runs-on: ${{ matrix.os }}\n",
+            "    {strategy: {matrix: {os: [ubuntu-24.04]}}, override: {matrix: {os: [ubuntu-22.04]}}}\n    runs-on: ${{ matrix.os }}\n",
+            '    name: Fix a, \'90s build\n    runs-on: "\\x75buntu-22.04"\n',
+            '    name: CI - \'90s mode\n    runs-on: "\\x75buntu-22.04"\n',
+        ):
+            with self.subTest(runner_snippet=runner_snippet.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_runner_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(
+                        "jobs:\n  test:\n" + runner_snippet,
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_workflow_inputs_and_yaml_anchors_runner_detection(self):
+        """inputs/github.event.inputs defaults/options and YAML scalar/block
+        anchors referenced via runs-on fail on ubuntu-22.04 while clean or
+        unreferenced/quoted anchors pass."""
+        bad_workflows = (
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      runner:\n"
+                "        default: ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.runner }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      runner:\n"
+                "        type: choice\n"
+                "        default: ubuntu-24.04\n"
+                "        options:\n"
+                "          - ubuntu-24.04\n"
+                "          - ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ github.event.inputs.runner }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_call:\n"
+                "    inputs:\n"
+                "      os:\n"
+                "        default: ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs['os'] }}\n"
+            ),
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        default: ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target:\n"
+                "          - runner: ${{ inputs.ver }}\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "x-runner: &linux ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *linux\n"
+            ),
+            (
+                'x-runner: &linux "ubuntu-22.04"\n'
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *linux\n"
+            ),
+            (
+                "x-runner: &linux >-\n"
+                "  ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *linux\n"
+            ),
+            (
+                "x-base: &base ubuntu-22.04\n"
+                "x-alias: &alias *base\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: [*alias]\n"
+            ),
+            (
+                "x-runners: &runners\n"
+                "  - ubuntu-24.04\n"
+                "  - ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *runners\n"
+            ),
+        )
+        for wf_text in bad_workflows:
+            with self.subTest(bad_wf=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_anc_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        clean_workflow = (
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "    inputs:\n"
+            "      runner:\n"
+            "        default: ubuntu-24.04\n"
+            "        options:\n"
+            "          - ubuntu-24.04\n"
+            "          - macos-15\n"
+            "      unused_note:\n"
+            "        default: ubuntu-22.04\n"
+            "x-unused: &unused ubuntu-22.04\n"
+            "x-ok: &ok_runner >-\n"
+            "  ubuntu-24.04\n"
+            "jobs:\n"
+            "  a:\n"
+            "    runs-on: ${{ inputs.runner }}\n"
+            "  b:\n"
+            "    runs-on: *ok_runner\n"
+            "  c:\n"
+            "    runs-on: ubuntu-24.04\n"
+            "    env:\n"
+            '      LITERAL_STAR: "*unused"\n'
+            '      LITERAL_AMP: "text &unused ubuntu-22.04"\n'
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_anc_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(clean_workflow, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_matrix_dotted_and_bracket_path_precision(self):
+        """Nested matrix dotted/bracket paths ignore sibling keys (like cache)
+        and exclude entries, while catching deprecated runners on the exact path
+        across object lists and include entries."""
+        clean_workflow = (
+            "jobs:\n"
+            "  test:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        target:\n"
+            "          - runner: ubuntu-24.04\n"
+            "            cache: ubuntu-${{ github.sha }}\n"
+            "            note: ubuntu-22.04\n"
+            "        include:\n"
+            "          - target:\n"
+            "              runner: ubuntu-24.04\n"
+            "              cache: ubuntu-${{ matrix.target.runner }}\n"
+            "            note: ubuntu-22.04\n"
+            "        exclude:\n"
+            "          - target:\n"
+            "              runner: ubuntu-22.04\n"
+            "    runs-on: ${{ matrix.target.runner }}\n"
+            "  deep_bracket:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        cfg:\n"
+            "          os:\n"
+            "            runner: ubuntu-24.04\n"
+            "            legacy_note: ubuntu-22.04\n"
+            "    runs-on: ${{ matrix['cfg'].os['runner'] }}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_mat_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(clean_workflow, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        bad_workflows = (
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target:\n"
+                "          - runner: ubuntu-24.04\n"
+                "            cache: ubuntu-${{ github.sha }}\n"
+                "          - runner: ubuntu-22.04\n"
+                "    runs-on: ${{ matrix.target.runner }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target:\n"
+                "          runner: ubuntu-22.04\n"
+                "          cache: ubuntu-24.04\n"
+                "    runs-on: ${{ matrix['target'].runner }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target:\n"
+                "          - runner: ubuntu-24.04\n"
+                "        include:\n"
+                "          - target:\n"
+                "              runner: ubuntu-22.04\n"
+                "    runs-on: ${{ MATRIX['target'][\"runner\"] }}\n"
+            ),
+        )
+        for wf_text in bad_workflows:
+            with self.subTest(bad_matrix=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_mat_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_cyclic_yaml_merges_quoted_anchored_tags_and_multiline_plain_scalars(self):
+        """Cyclic YAML merge keys terminate cleanly, &anchor/!tag quoted
+        multiline scalars preserve node start, and multiline plain scalars
+        in runs-on keep subsequent job keys intact."""
+        bad_workflows = (
+            (
+                "x: &m\n"
+                "  <<: *m\n"
+                "  runs-on: ubuntu-22.04\n"
+                "jobs:\n"
+                "  t: *m\n"
+            ),
+            (
+                "x: &m1\n"
+                "  <<: *m2\n"
+                "y: &m2\n"
+                "  <<: *m1\n"
+                "  runs-on: ubuntu-22.04\n"
+                "jobs:\n"
+                "  t: *m1\n"
+            ),
+            (
+                "x: &m\n"
+                "  <<: [*m]\n"
+                "  runs-on: ubuntu-22.04\n"
+                "jobs:\n"
+                "  t: *m\n"
+            ),
+            (
+                'x-runner: &linux "ubuntu-\\\n'
+                '  22.04"\n'
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *linux\n"
+            ),
+            (
+                'x-runner: &linux "foo # ubuntu-22.04"\n'
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *linux\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                '    runs-on: !!str "foo # ubuntu-22.04"\n'
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{\n"
+                "      matrix.os\n"
+                "    }}\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu-22.04]\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{\n"
+                "      matrix.os\n"
+                "      }}\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        os: [ubuntu-22.04]\n"
+            ),
+        )
+        for wf_text in bad_workflows:
+            with self.subTest(bad_wf=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_yaml_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        clean_workflow = (
+            "base: &b\n"
+            "  env:\n"
+            "    NOTE: ok\n"
+            "left: &l\n"
+            "  <<: *b\n"
+            "right: &r\n"
+            "  <<: *b\n"
+            "x-safe: &safe\n"
+            "  <<: [*l, *r]\n"
+            "  runs-on: ubuntu-24.04\n"
+            "jobs:\n"
+            "  clean_diamond: *safe\n"
+            "  clean_multiline:\n"
+            "    runs-on: ${{\n"
+            "      matrix.os\n"
+            "    }}\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            "        os: [ubuntu-24.04]\n"
+            '    env:\n'
+            '      TAGGED: !!str "safe # ubuntu-22.04"\n'
+            '      URL_TEXT: https://example.com\n'
+            '      QUOTED_URL: "https://example.com"\n'
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_yaml_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(clean_workflow, encoding="utf-8")
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_multiline_flow_expr_dotted_anchors_quoted_nospace_and_tagged_keys_and_merge_precedence(self):
+        """Multiline ${{ ... }} inside flow sequences/mappings, YAML 1.2 anchors
+        with dots/slashes, no-space quoted keys, tagged keys, and YAML merge-key
+        override precedence are handled accurately."""
+        bad_workflows = (
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: [\n"
+                "      ${{\n"
+                "        'self-hosted'\n"
+                "      }},\n"
+                "      ubuntu-22.04\n"
+                "    ]\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: [\n"
+                "      ${{\n"
+                "        'self-hosted'\n"
+                "      }}, \"foo # ubuntu-22.04\"\n"
+                "    ]\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: {\n"
+                "      a: ${{\n"
+                "        'line 1\n"
+                "        line 2'\n"
+                "      }},\n"
+                "      runs-on: ubuntu-22.04\n"
+                "    }\n"
+            ),
+            (
+                "x-runner: &ci.runner ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: *ci.runner\n"
+            ),
+            (
+                "x-runner: &team/linux.runner >-\n"
+                "  ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: [*team/linux.runner]\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                '    "runs-on":"ubuntu-22.04"\n'
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    'runs-on':'ubuntu-22.04'\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                '    !!str "runs-on":"ubuntu-22.04"\n'
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    !!str runs-on: ubuntu-22.04\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    !<tag:yaml.org,2002:str> runs-on: ubuntu-22.04\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    {!!str runs-on: ubuntu-22.04}\n"
+            ),
+            (
+                "x-other: &other\n"
+                "  env:\n"
+                "    NOTE: ok\n"
+                "x-bad: &bad\n"
+                "  runs-on: ubuntu-22.04\n"
+                "jobs:\n"
+                "  test:\n"
+                "    <<: [*other, *bad]\n"
+            ),
+        )
+        for wf_text in bad_workflows:
+            with self.subTest(bad_wf=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_edge_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        clean_merge_override = (
+            "x-bad: &bad\n"
+            "  runs-on: ubuntu-22.04\n"
+            "x-good: &good\n"
+            "  runs-on: ubuntu-24.04\n"
+            "jobs:\n"
+            "  child_override_after:\n"
+            "    <<: *bad\n"
+            "    runs-on: ubuntu-24.04\n"
+            "  child_override_before:\n"
+            "    runs-on: ubuntu-24.04\n"
+            "    <<: *bad\n"
+            "  seq_first_wins:\n"
+            "    <<: [*good, *bad]\n"
+            "  safe_multiline_flow:\n"
+            "    runs-on: [\n"
+            "      ${{\n"
+            "        'self-hosted'\n"
+            "      }},\n"
+            "      ubuntu-24.04\n"
+            "    ]\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="wf_edge_ok_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                clean_merge_override, encoding="utf-8"
+            )
+            self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        with tempfile.TemporaryDirectory(prefix="wf_action_anchor_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "x-act: &ci.action actions/checkout@v4\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - uses: *ci.action\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self._collect_workflow_pinned_actions(wf_dir),
+                {"actions/checkout"},
+            )
+
+    def test_conditional_runs_on_comparison_operands_ignored_and_results_enforced(self):
+        """String/input comparison operands in == / != conditions must not trigger
+        false positives, while result branches returning ubuntu-22.04 fail."""
+        safe_workflows = (
+            (
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      os:\n"
+                "        default: ubuntu-24.04\n"
+                "        options: [ubuntu-24.04, ubuntu-22.04]\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.os == 'ubuntu-22.04' && 'ubuntu-24.04' || 'macos-15' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.runner != 'ubuntu-22.04' && 'macos-15' || 'ubuntu-24.04' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ 'ubuntu-22.04' == inputs.os && 'ubuntu-24.04' || 'macos-15' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: \"${{ inputs.os == 'ubuntu-22.04' && 'ubuntu-24.04' || 'macos-15' }}\"\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: self-hosted\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: my-custom-macos-runner\n"
+            ),
+        )
+        for wf_text in safe_workflows:
+            with self.subTest(safe_wf=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_cmp_ok_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        bad_workflows = (
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.legacy && 'ubuntu-22.04' || 'ubuntu-24.04' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ matrix.os || 'ubuntu-22.04' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ 'ubuntu-22.04' }}\n"
+            ),
+            (
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.os == 'ubuntu-22.04' && 'ubuntu-22.04' || 'ubuntu-24.04' }}\n"
+            ),
+        )
+        for wf_text in bad_workflows:
+            with self.subTest(bad_wf=wf_text.strip()):
+                with tempfile.TemporaryDirectory(prefix="wf_cmp_bad_") as tmp:
+                    wf_dir = Path(tmp)
+                    (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+        # Custom non-hosted runner label and comparison-only 'macos-15' do not emit macos runner dep.
+        with tempfile.TemporaryDirectory(prefix="wf_runner_scope_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ${{ inputs.os == 'macos-15' && 'my-custom-macos-runner' || 'self-hosted' }}\n",
+                encoding="utf-8",
+            )
+            action_occs, runtime_occs = self._collect_workflow_dep_occurrences(
+                wf_dir
+            )
+            self.assertEqual(action_occs, [])
+            self.assertEqual(runtime_occs, [])
 
 
 class TestDirectFunctions(unittest.TestCase):
