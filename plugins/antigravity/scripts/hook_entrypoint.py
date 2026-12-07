@@ -835,6 +835,12 @@ def _planner_call_indices_for_steps(
           for pos, cand in zip(rem_pos, match_cands)
       )
       if all_compat:
+        # Exact cardinality match (`len(rem_pos) == len(rem_cands)`) pairs all
+        # remaining transcript steps 1-to-1 in chronological order with all
+        # remaining calls (e.g. a 1-call turn or complete multi-call Stop flush)
+        # and stays confirmed (`inferred=False`). Only when extra candidate
+        # calls remain (`len(rem_cands) > len(rem_pos)`) is the subset choice
+        # ambiguous (`inferred=True`).
         is_ambig = len(rem_cands) > len(rem_pos)
         for pos, cand in zip(rem_pos, match_cands):
           assigned[pos] = cand

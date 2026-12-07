@@ -32,13 +32,17 @@
 --     history unless daily rollups are materialized into partitioned summary
 --     tables (see `dashboards/looker_studio/README.md`).
 --   - Every query uses half-open `[start, end)` bounds (`timestamp >= @start
---     AND timestamp < @end` on raw-event queries 1 and 5; a 1-day lookback
---     before `@start` with completion-time filter `turn_end_timestamp >= @start
---     AND turn_end_timestamp < @end` on query 4 so midnight-crossing turns keep
---     their earlier steps; `event_date >= DATE(@start) AND event_date <
---     DATE(@end)` on daily-view queries 2, 3, and 6). When `@start` and `@end`
---     are UTC day-aligned (`TIMESTAMP_TRUNC(..., DAY)`), all 6 queries cover
---     the exact same UTC day set with zero midnight double-counting.
+--     AND timestamp < @end` on raw-event queries 1 and 5; a symmetric 1-day
+--     lookback before `@start` and 1-day lookahead after `@end` with
+--     completion-time filter `turn_end_timestamp >= @start AND
+--     turn_end_timestamp < @end` on query 4 so midnight-crossing turns keep
+--     their earlier steps and post-Stop late-flushed rows within 24 hours of
+--     completion; `event_date >= DATE(@start) AND event_date < DATE(@end)` on
+--     daily-view queries 2, 3, and 6). When `@start` and `@end` are UTC
+--     day-aligned (`TIMESTAMP_TRUNC(..., DAY)`), all 6 queries cover the exact
+--     same UTC day set with zero midnight double-counting (for Query 4, across
+--     all turns whose start, late post-Stop rows, and any duplicate Stop fall
+--     within the 24-hour lookback/lookahead window).
 --   - Query 1 buckets by `WEEK(MONDAY)`: the first and last weeks may be
 --     partial boundary weeks when `@start` or `@end` falls mid-week.
 --   - Queries 1 and 6 exclude unattributed `(unknown)` / empty `user_id` rows
@@ -171,20 +175,94 @@ ORDER BY failures DESC, nonzero_exit_codes DESC, calls DESC;
 
 -- 4. Multi-step turn complexity and INVOCATION_COMPLETED latency percentiles
 --    (p50 / p95) by agy_project.
---    Reads a 1-day lookback before @start, segments each
---    (agy_project, session_id, invocation_id) partition into completion
---    episodes (each INVOCATION_COMPLETED closes the preceding episode so
---    reused invocation_ids or duplicate Stop deliveries across UTC midnight
---    do not hide later completions in the target window), and filters on
---    `turn_end_timestamp >= @start AND turn_end_timestamp < @end` so turns
---    starting up to 1 day before @start (e.g. crossing UTC midnight) retain
---    their earlier steps. Turns that began more than 1 day before @start lose
---    steps earlier than `TIMESTAMP_SUB(@start, INTERVAL 1 DAY)`.
-WITH turn_events_cte AS (
+--    Reads a symmetric 1-day lookback before @start (`TIMESTAMP_SUB(@start,
+--    INTERVAL 1 DAY)`) and 1-day lookahead after @end (`TIMESTAMP_ADD(@end,
+--    INTERVAL 1 DAY)`), and delimits episodes on a reused
+--    (agy_project, session_id, invocation_id) by turn-start events
+--    (`USER_MESSAGE_RECEIVED` / `INVOCATION_STARTING`):
+--      - Suppresses duplicate `INVOCATION_COMPLETED` deliveries that have no
+--        intervening turn-start event (ignoring non-turn-start rows such as
+--        `AGENT_RESPONSE` or late-flushed `LLM_*` / `TOOL_*` steps after Stop),
+--        while keeping the first completion (including completion-only
+--        invocations with zero turn-start rows in the scanned window).
+--      - Segments surviving completions into episodes (`raw_turn_seq`), then
+--        folds per-episode trailing rows arriving after a completion and before
+--        the next `USER_MESSAGE_RECEIVED` / `INVOCATION_STARTING` back into the
+--        preceding completed episode (`raw_turn_seq - 1`). Because folding is
+--        purely local to each episode (no window-global completion maximum),
+--        adjacent UTC-day windows remain strictly additive for all turns whose
+--        start, late post-Stop rows, and any duplicate Stop fall within 24
+--        hours of the episode's completion, and an unfinished next turn that
+--        emits `USER_MESSAGE_RECEIVED` or `INVOCATION_STARTING` stays in its
+--        own uncompleted episode and is excluded (a subsequent turn omitting
+--        both turn-start events would fold into the preceding episode).
+--      - Filters on `turn_end_timestamp >= @start AND turn_end_timestamp <
+--        @end` so turns starting up to 1 day before @start or flushing late
+--        post-Stop rows up to 1 day after @end retain their full episode
+--        metrics while episodes completing outside `[@start, @end)` are
+--        excluded. Gaps exceeding 24 hours outside the lookback/lookahead
+--        bounds (`TIMESTAMP_SUB(@start, INTERVAL 1 DAY)` /
+--        `TIMESTAMP_ADD(@end, INTERVAL 1 DAY)`) fall outside the scanned window.
+WITH turn_starts_cte AS (
   SELECT
     agy_project,
     session_id,
     invocation_id,
+    event_id,
+    event_type,
+    timestamp,
+    status,
+    total_token_count,
+    total_latency_ms,
+    SUM(
+      CASE
+        WHEN event_type IN ('USER_MESSAGE_RECEIVED', 'INVOCATION_STARTING') THEN 1
+        ELSE 0
+      END
+    ) OVER (
+      PARTITION BY agy_project, session_id, invocation_id
+      ORDER BY
+        timestamp ASC,
+        CASE WHEN event_type = 'INVOCATION_COMPLETED' THEN 1 ELSE 0 END ASC,
+        COALESCE(event_id, '') ASC
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS cum_turn_starts
+  FROM `{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`
+  WHERE timestamp >= TIMESTAMP_SUB(@start, INTERVAL 1 DAY)
+    AND timestamp < TIMESTAMP_ADD(@end, INTERVAL 1 DAY)
+    AND NULLIF(session_id, '') IS NOT NULL
+    AND NULLIF(invocation_id, '') IS NOT NULL
+),
+completion_markers_cte AS (
+  SELECT
+    agy_project,
+    session_id,
+    invocation_id,
+    event_id,
+    event_type,
+    timestamp,
+    status,
+    total_token_count,
+    total_latency_ms,
+    cum_turn_starts,
+    MAX(
+      CASE WHEN event_type = 'INVOCATION_COMPLETED' THEN cum_turn_starts END
+    ) OVER (
+      PARTITION BY agy_project, session_id, invocation_id
+      ORDER BY
+        timestamp ASC,
+        CASE WHEN event_type = 'INVOCATION_COMPLETED' THEN 1 ELSE 0 END ASC,
+        COALESCE(event_id, '') ASC
+      ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+    ) AS last_completion_turn_starts
+  FROM turn_starts_cte
+),
+turn_raw_events_cte AS (
+  SELECT
+    agy_project,
+    session_id,
+    invocation_id,
+    event_id,
     event_type,
     timestamp,
     status,
@@ -200,12 +278,55 @@ WITH turn_events_cte AS (
         ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
       ),
       0
-    ) AS turn_seq
-  FROM `{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`
-  WHERE timestamp >= TIMESTAMP_SUB(@start, INTERVAL 1 DAY)
-    AND timestamp < @end
-    AND NULLIF(session_id, '') IS NOT NULL
-    AND NULLIF(invocation_id, '') IS NOT NULL
+    ) AS raw_turn_seq
+  FROM completion_markers_cte
+  WHERE NOT (
+    COALESCE(event_type, '') = 'INVOCATION_COMPLETED'
+    AND last_completion_turn_starts IS NOT NULL
+    AND cum_turn_starts = last_completion_turn_starts
+  )
+),
+turn_episode_starts_cte AS (
+  SELECT
+    agy_project,
+    session_id,
+    invocation_id,
+    event_type,
+    timestamp,
+    status,
+    total_token_count,
+    total_latency_ms,
+    raw_turn_seq,
+    SUM(
+      CASE
+        WHEN event_type IN ('USER_MESSAGE_RECEIVED', 'INVOCATION_STARTING') THEN 1
+        ELSE 0
+      END
+    ) OVER (
+      PARTITION BY agy_project, session_id, invocation_id, raw_turn_seq
+      ORDER BY
+        timestamp ASC,
+        CASE WHEN event_type = 'INVOCATION_COMPLETED' THEN 1 ELSE 0 END ASC,
+        COALESCE(event_id, '') ASC
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS episode_turn_starts
+  FROM turn_raw_events_cte
+),
+turn_events_cte AS (
+  SELECT
+    agy_project,
+    session_id,
+    invocation_id,
+    event_type,
+    timestamp,
+    status,
+    total_token_count,
+    total_latency_ms,
+    CASE
+      WHEN raw_turn_seq > 0 AND episode_turn_starts = 0 THEN raw_turn_seq - 1
+      ELSE raw_turn_seq
+    END AS turn_seq
+  FROM turn_episode_starts_cte
 ),
 turn_summary_cte AS (
   SELECT

@@ -18,6 +18,7 @@ Looker Studio blueprint, and configuration examples.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -1607,12 +1608,13 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         stmts[0],
         r"COUNT\(\s*DISTINCT\s+IF\(\s*user_id\s+IS\s+NOT\s+NULL\s+AND\s+user_id\s*!=\s*''\s+AND\s+user_id\s*!=\s*'\(unknown\)',\s*user_id,\s*NULL\s*\)\s*\)\s+AS\s+active_developers",
     )
-    # Query 4 reads a 1-day lookback before @start, guards empty session/invocation IDs,
-    # uses MIN(...) on INVOCATION_COMPLETED timestamps to avoid adjacent-window double
-    # counting, and filters turns on turn_end_timestamp >= @start AND < @end.
+    # Query 4 reads a symmetric 1-day lookback before @start and 1-day lookahead
+    # after @end, guards empty session/invocation IDs, uses MIN(...) on
+    # INVOCATION_COMPLETED timestamps to avoid adjacent-window double counting,
+    # and filters turns on turn_end_timestamp >= @start AND < @end.
     self.assertRegex(
         stmts[3],
-        r"timestamp\s*>=\s*TIMESTAMP_SUB\(@start,\s*INTERVAL\s+1\s+DAY\)\s+AND\s+timestamp\s*<\s*@end",
+        r"timestamp\s*>=\s*TIMESTAMP_SUB\(@start,\s*INTERVAL\s+1\s+DAY\)\s+AND\s+timestamp\s*<\s*TIMESTAMP_ADD\(@end,\s*INTERVAL\s+1\s+DAY\)",
     )
     self.assertIn("NULLIF(session_id, '') IS NOT NULL", stmts[3])
     self.assertIn("NULLIF(invocation_id, '') IS NOT NULL", stmts[3])
@@ -1784,6 +1786,9 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     ]
 
     def _run_q4(q4_bq_sql: str, start_ts: str, lookback_ts: str, end_ts: str) -> list[dict[str, object]]:
+      lookahead_ts = (
+          datetime.strptime(end_ts, "%Y-%m-%dT%H:%M:%S.%fZ") + timedelta(days=1)
+      ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
       conn = _open_sqlite_with_agent_events(midnight_rows)
       try:
         dedup_src = (_VIEWS_DIR / "v_antigravity_events_dedup.sql").read_text(encoding="utf-8")
@@ -1792,6 +1797,11 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         q4_clean = re.sub(
             r"TIMESTAMP_SUB\(@start,\s*INTERVAL\s+1\s+DAY\)",
             f"'{lookback_ts}'",
+            q4_clean,
+        )
+        q4_clean = re.sub(
+            r"TIMESTAMP_ADD\(@end,\s*INTERVAL\s+1\s+DAY\)",
+            f"'{lookahead_ts}'",
             q4_clean,
         )
         q4_clean = q4_clean.replace("@start", f"'{start_ts}'").replace("@end", f"'{end_ts}'")
@@ -1842,9 +1852,9 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     self.assertEqual(q4_mut[0]["avg_tokens_per_turn"], 0.0)
 
   def test_value_query_4_multi_completion_invocation_segments_episodes_across_midnight(self) -> None:
-    """Q4 segments each (agy_project, session_id, invocation_id) into completion
-    episodes so reused invocation_ids or duplicate Stop deliveries across UTC
-    midnight still surface in the day-2 window without cross-episode bleed."""
+    """Q4 suppresses consecutive duplicate Stop deliveries, folds trailing
+    post-Stop late-flushed steps into the final completed episode, segments
+    reused invocation_ids across UTC midnight, and excludes uncompleted turns."""
     stmts = _split_sql_statements(_VALUE_QUERIES_SQL.read_text(encoding="utf-8"))
     q4_sql = stmts[3]
 
@@ -1854,6 +1864,9 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         lookback_ts: str,
         end_ts: str,
     ) -> list[dict[str, object]]:
+      lookahead_ts = (
+          datetime.strptime(end_ts, "%Y-%m-%dT%H:%M:%S.%fZ") + timedelta(days=1)
+      ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
       conn = _open_sqlite_with_agent_events(rows)
       try:
         dedup_src = (_VIEWS_DIR / "v_antigravity_events_dedup.sql").read_text(encoding="utf-8")
@@ -1864,238 +1877,1615 @@ class TestSqlViewsAndPricing(unittest.TestCase):
             f"'{lookback_ts}'",
             q4_clean,
         )
+        q4_clean = re.sub(
+            r"TIMESTAMP_ADD\(@end,\s*INTERVAL\s+1\s+DAY\)",
+            f"'{lookahead_ts}'",
+            q4_clean,
+        )
         q4_clean = q4_clean.replace("@start", f"'{start_ts}'").replace("@end", f"'{end_ts}'")
         q4_sqlite = _transpile_bq_query_to_sqlite(q4_clean)
         return [dict(r) for r in conn.execute(q4_sqlite).fetchall()]
       finally:
         conn.close()
 
-    # 1. Reused invocation_id with completion #1 at Day 1 23:30 and completion #2 at Day 2 01:30.
-    reused_rows = [
-        schema.make_row(
-            event_type="USER_MESSAGE_RECEIVED",
-            session_id="sess-reuse",
-            invocation_id="sess-reuse:inv-1",
-            user_id="dev@example.com",
-            event_id="evt-r1-user",
-            timestamp="2026-12-03T23:29:00.000000Z",
-            content={"text_summary": "Day 1 turn"},
-            attributes={"source": "hook", "agy_project": "proj-reuse"},
-        ),
-        schema.make_row(
-            event_type="LLM_RESPONSE",
-            session_id="sess-reuse",
-            invocation_id="sess-reuse:inv-1",
-            user_id="dev@example.com",
-            event_id="evt-r1-llm",
-            timestamp="2026-12-03T23:29:10.000000Z",
-            content={"content": "Day 1 reply", "content_bytes": 11},
-            attributes={
-                "step_type": "PLANNER_RESPONSE",
-                "source": "MODEL",
-                "step_index": 1,
-                "model": "gemini-2.5-pro",
-                "agy_project": "proj-reuse",
-                "usage_metadata": {
-                    "prompt_token_count": 80,
-                    "uncached_input_token_count": 80,
-                    "candidates_token_count": 20,
-                    "total_token_count": 100,
-                },
+    # 1. Reused invocation_id with real Day-1 work (23:30) and real Day-2 work (01:30).
+    with self.subTest(case="reused_invocation_id_across_midnight"):
+      reused_rows = [
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-reuse",
+              invocation_id="sess-reuse:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-r1-user",
+              timestamp="2026-12-03T23:29:00.000000Z",
+              content={"text_summary": "Day 1 turn"},
+              attributes={"source": "hook", "agy_project": "proj-reuse"},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-reuse",
+              invocation_id="sess-reuse:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-r1-llm",
+              timestamp="2026-12-03T23:29:10.000000Z",
+              content={"content": "Day 1 reply", "content_bytes": 11},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 1,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-reuse",
+                  "usage_metadata": {
+                      "prompt_token_count": 80,
+                      "uncached_input_token_count": 80,
+                      "candidates_token_count": 20,
+                      "total_token_count": 100,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-reuse",
+              invocation_id="sess-reuse:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-r1-tool1",
+              timestamp="2026-12-03T23:30:00.000000Z",
+              content={"tool": "read_file"},
+              attributes={"tool_name": "read_file", "step_index": 2, "agy_project": "proj-reuse"},
+              latency_ms={"total_ms": 120},
+          ),
+          # Same timestamp as evt-r1-tool1: non-completion must stay in episode 0.
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-reuse",
+              invocation_id="sess-reuse:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-r1-done",
+              timestamp="2026-12-03T23:30:00.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-reuse"},
+              latency_ms={"total_ms": 10000},
+          ),
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-reuse",
+              invocation_id="sess-reuse:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-r2-user",
+              timestamp="2026-12-04T01:29:00.000000Z",
+              content={"text_summary": "Day 2 turn"},
+              attributes={"source": "hook", "agy_project": "proj-reuse"},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-reuse",
+              invocation_id="sess-reuse:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-r2-llm",
+              timestamp="2026-12-04T01:29:10.000000Z",
+              content={"content": "Day 2 reply", "content_bytes": 11},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 3,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-reuse",
+                  "usage_metadata": {
+                      "prompt_token_count": 160,
+                      "uncached_input_token_count": 160,
+                      "candidates_token_count": 40,
+                      "total_token_count": 200,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-reuse",
+              invocation_id="sess-reuse:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-r2-tool1",
+              timestamp="2026-12-04T01:29:20.000000Z",
+              content={"tool": "read_file"},
+              attributes={"tool_name": "read_file", "step_index": 4, "agy_project": "proj-reuse"},
+              latency_ms={"total_ms": 150},
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-reuse",
+              invocation_id="sess-reuse:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-r2-tool2",
+              timestamp="2026-12-04T01:29:40.000000Z",
+              content={"tool": "run_command"},
+              attributes={"tool_name": "run_command", "step_index": 5, "agy_project": "proj-reuse"},
+              latency_ms={"total_ms": 250},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-reuse",
+              invocation_id="sess-reuse:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-r2-done",
+              timestamp="2026-12-04T01:30:00.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-reuse"},
+              latency_ms={"total_ms": 25000},
+          ),
+      ]
+
+      # Day-2 window MUST return episode #2 (never dropped by Day-1 MIN completion_ts).
+      day2 = _run_q4_rows(
+          reused_rows,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(day2), 1)
+      self.assertEqual(day2[0]["completed_turns"], 1)
+      self.assertEqual(day2[0]["multi_step_turns"], 1)
+      self.assertEqual(day2[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(day2[0]["avg_tool_calls_per_turn"], 2.0)
+      self.assertEqual(day2[0]["avg_tokens_per_turn"], 200.0)
+      self.assertEqual(day2[0]["p50_turn_latency_ms"], 25000.0)
+      self.assertEqual(day2[0]["p95_turn_latency_ms"], 25000.0)
+
+      # Day-1 window returns episode #1 only (including same-timestamp tool call).
+      day1 = _run_q4_rows(
+          reused_rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-04T00:00:00.000000Z",
+      )
+      self.assertEqual(len(day1), 1)
+      self.assertEqual(day1[0]["completed_turns"], 1)
+      self.assertEqual(day1[0]["multi_step_turns"], 0)
+      self.assertEqual(day1[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(day1[0]["avg_tool_calls_per_turn"], 1.0)
+      self.assertEqual(day1[0]["avg_tokens_per_turn"], 100.0)
+      self.assertEqual(day1[0]["p50_turn_latency_ms"], 10000.0)
+
+      # Combined 2-day window counts both completed episodes.
+      both_days = _run_q4_rows(
+          reused_rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(both_days), 1)
+      self.assertEqual(both_days[0]["completed_turns"], 2)
+      self.assertEqual(both_days[0]["multi_step_turns"], 1)
+
+    # 2a. Duplicate Stop deliveries on the same day (both with AGENT_RESPONSE
+    #     emitted before each Stop and without) with no intervening work must
+    #     collapse to 1 turn with full averages.
+    with self.subTest(case="duplicate_stop_same_day_with_agent_response"):
+      same_day_dup_rows = [
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-dup-same",
+              invocation_id="sess-dup-same:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-same-llm",
+              timestamp="2026-12-04T10:00:00.000000Z",
+              content={"content": "ok", "content_bytes": 2},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 1,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-dup-same",
+                  "usage_metadata": {
+                      "prompt_token_count": 80,
+                      "uncached_input_token_count": 80,
+                      "candidates_token_count": 20,
+                      "total_token_count": 100,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-dup-same",
+              invocation_id="sess-dup-same:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-same-tool1",
+              timestamp="2026-12-04T10:00:05.000000Z",
+              content={"tool": "read_file"},
+              attributes={"tool_name": "read_file", "step_index": 2, "agy_project": "proj-dup-same"},
+              latency_ms={"total_ms": 100},
+          ),
+          schema.make_row(
+              event_type="AGENT_RESPONSE",
+              session_id="sess-dup-same",
+              invocation_id="sess-dup-same:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-same-ar1",
+              timestamp="2026-12-04T10:00:10.000000Z",
+              content={"response": "ok", "response_bytes": 2},
+              attributes={"agy_project": "proj-dup-same"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-dup-same",
+              invocation_id="sess-dup-same:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-same-done1",
+              timestamp="2026-12-04T10:00:10.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-dup-same"},
+              latency_ms={"total_ms": 5000},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-dup-same",
+              invocation_id="sess-dup-same:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-same-done2",
+              timestamp="2026-12-04T10:00:10.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-dup-same"},
+              latency_ms={"total_ms": 5000},
+          ),
+          schema.make_row(
+              event_type="AGENT_RESPONSE",
+              session_id="sess-dup-same",
+              invocation_id="sess-dup-same:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-same-ar3",
+              timestamp="2026-12-04T10:00:15.000000Z",
+              content={"response": "ok", "response_bytes": 2},
+              attributes={"agy_project": "proj-dup-same"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-dup-same",
+              invocation_id="sess-dup-same:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-same-done3",
+              timestamp="2026-12-04T10:00:15.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-dup-same"},
+              latency_ms={"total_ms": 5000},
+          ),
+      ]
+      dup_same = _run_q4_rows(
+          same_day_dup_rows,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(dup_same), 1)
+      self.assertEqual(dup_same[0]["completed_turns"], 1)
+      self.assertEqual(dup_same[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(dup_same[0]["avg_tool_calls_per_turn"], 1.0)
+      self.assertEqual(dup_same[0]["avg_tokens_per_turn"], 100.0)
+      self.assertEqual(dup_same[0]["p50_turn_latency_ms"], 5000.0)
+
+    # 2b. Duplicate Stop delivery across UTC midnight with AGENT_RESPONSE
+    #     emitted before BOTH Stops and zero Day-2 work: Day 1 keeps the
+    #     completed turn, Day 2 returns empty (no phantom empty turn), and the
+    #     combined 2-day window reports 1 turn with full averages.
+    with self.subTest(case="duplicate_stop_across_midnight_with_agent_response"):
+      dup_stop_rows = [
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-dupstop",
+              invocation_id="sess-dupstop:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-llm",
+              timestamp="2026-12-03T23:29:10.000000Z",
+              content={"content": "ok", "content_bytes": 2},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 1,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-dupstop",
+                  "usage_metadata": {
+                      "prompt_token_count": 80,
+                      "uncached_input_token_count": 80,
+                      "candidates_token_count": 20,
+                      "total_token_count": 100,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-dupstop",
+              invocation_id="sess-dupstop:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-tool1",
+              timestamp="2026-12-03T23:29:30.000000Z",
+              content={"tool": "read_file"},
+              attributes={"tool_name": "read_file", "step_index": 2, "agy_project": "proj-dupstop"},
+              latency_ms={"total_ms": 110},
+          ),
+          schema.make_row(
+              event_type="AGENT_RESPONSE",
+              session_id="sess-dupstop",
+              invocation_id="sess-dupstop:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-ar1",
+              timestamp="2026-12-03T23:30:00.000000Z",
+              content={"response": "ok", "response_bytes": 2},
+              attributes={"agy_project": "proj-dupstop"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-dupstop",
+              invocation_id="sess-dupstop:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-done1",
+              timestamp="2026-12-03T23:30:00.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-dupstop"},
+              latency_ms={"total_ms": 5000},
+          ),
+          schema.make_row(
+              event_type="AGENT_RESPONSE",
+              session_id="sess-dupstop",
+              invocation_id="sess-dupstop:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-ar2",
+              timestamp="2026-12-04T01:30:00.000000Z",
+              content={"response": "ok", "response_bytes": 2},
+              attributes={"agy_project": "proj-dupstop"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-dupstop",
+              invocation_id="sess-dupstop:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-ds-done2",
+              timestamp="2026-12-04T01:30:00.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-dupstop"},
+              latency_ms={"total_ms": 5000},
+          ),
+      ]
+      dup_day1 = _run_q4_rows(
+          dup_stop_rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-04T00:00:00.000000Z",
+      )
+      self.assertEqual(len(dup_day1), 1)
+      self.assertEqual(dup_day1[0]["completed_turns"], 1)
+      self.assertEqual(dup_day1[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(dup_day1[0]["avg_tool_calls_per_turn"], 1.0)
+      self.assertEqual(dup_day1[0]["avg_tokens_per_turn"], 100.0)
+      dup_day2 = _run_q4_rows(
+          dup_stop_rows,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(dup_day2, [])
+      dup_both = _run_q4_rows(
+          dup_stop_rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(dup_both), 1)
+      self.assertEqual(dup_both[0]["completed_turns"], 1)
+      self.assertEqual(dup_both[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(dup_both[0]["avg_tool_calls_per_turn"], 1.0)
+      self.assertEqual(dup_both[0]["avg_tokens_per_turn"], 100.0)
+      self.assertEqual(dup_both[0]["p50_turn_latency_ms"], 5000.0)
+
+    # 2c. End-to-end duplicate Stop hook payload (with finalModelOutput) driven
+    #     through hook_entrypoint.handle_hook -> emits AGENT_RESPONSE +
+    #     INVOCATION_COMPLETED twice on the same invocation_id -> Q4 collapses
+    #     to 1 completed turn with full averages.
+    with self.subTest(case="duplicate_stop_end_to_end_via_hook_entrypoint"):
+      with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        ws = td_path / "ws"
+        ws.mkdir()
+        pd = td_path / "pd"
+        pd.mkdir()
+        cfg_env = {
+            "HOME": td,
+            "XDG_CONFIG_HOME": td,
+            "USER": "devuser",
+            "BQAA_CONFIG_PATH": str(td_path / "cfg.json"),
+        }
+        gpath = config.save_global_config(
+            {
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "agy_project": "proj-e2e-dupstop",
+                    "privacy_mode": "full",
+                }
             },
-        ),
-        schema.make_row(
-            event_type="TOOL_COMPLETED",
-            session_id="sess-reuse",
-            invocation_id="sess-reuse:inv-1",
-            user_id="dev@example.com",
-            event_id="evt-r1-tool1",
-            timestamp="2026-12-03T23:30:00.000000Z",
-            content={"tool": "read_file"},
-            attributes={"tool_name": "read_file", "step_index": 2, "agy_project": "proj-reuse"},
-            latency_ms={"total_ms": 120},
-        ),
-        # Same timestamp as evt-r1-tool1: non-completion must stay in episode 0.
-        schema.make_row(
-            event_type="INVOCATION_COMPLETED",
-            session_id="sess-reuse",
-            invocation_id="sess-reuse:inv-1",
-            user_id="dev@example.com",
-            event_id="evt-r1-done",
-            timestamp="2026-12-03T23:30:00.000000Z",
-            content={"termination_reason": "COMPLETED"},
-            attributes={"agy_project": "proj-reuse"},
-            latency_ms={"total_ms": 10000},
-        ),
-        schema.make_row(
-            event_type="USER_MESSAGE_RECEIVED",
-            session_id="sess-reuse",
-            invocation_id="sess-reuse:inv-1",
-            user_id="dev@example.com",
-            event_id="evt-r2-user",
-            timestamp="2026-12-04T01:29:00.000000Z",
-            content={"text_summary": "Day 2 turn"},
-            attributes={"source": "hook", "agy_project": "proj-reuse"},
-        ),
-        schema.make_row(
-            event_type="LLM_RESPONSE",
-            session_id="sess-reuse",
-            invocation_id="sess-reuse:inv-1",
-            user_id="dev@example.com",
-            event_id="evt-r2-llm",
-            timestamp="2026-12-04T01:29:10.000000Z",
-            content={"content": "Day 2 reply", "content_bytes": 11},
-            attributes={
-                "step_type": "PLANNER_RESPONSE",
-                "source": "MODEL",
-                "step_index": 3,
-                "model": "gemini-2.5-pro",
-                "agy_project": "proj-reuse",
-                "usage_metadata": {
-                    "prompt_token_count": 160,
-                    "uncached_input_token_count": 160,
-                    "candidates_token_count": 40,
-                    "total_token_count": 200,
+            env=cfg_env,
+        )
+        run_env = {
+            **cfg_env,
+            "PLUGIN_DATA": str(pd),
+            "BQAA_CONFIG_PATH": str(gpath),
+            "BQAA_NO_SPAWN_DRAINER": "1",
+        }
+        tfile = td_path / "e2e_dupstop.jsonl"
+        tfile.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "run checks",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        emitted: list[dict[str, object]] = []
+
+        def _fire(event: str, **fields: object) -> None:
+          hook_entrypoint.handle_hook(
+              event,
+              {
+                  "conversationId": "conv-e2e-dupstop",
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(tfile),
+                  "executionId": "exec-e2e-dupstop",
+                  **fields,
+              },
+              env=run_env,
+              enqueue_fn=lambda _c, r: emitted.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+
+        _fire("SessionStart")
+        _fire("PreInvocation", invocationNum=0, lastUserInput="run checks", modelName="gemini-2.5-pro")
+        with tfile.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 1,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "All checks passed.",
+                  "model": "gemini-2.5-pro",
+                  "input_tokens": 80,
+                  "output_tokens": 20,
+              }) + "\n"
+          )
+          fh.write(
+              json.dumps({
+                  "step_index": 2,
+                  "type": "VIEW_FILE",
+                  "status": "DONE",
+                  "tool_name": "read_file",
+              }) + "\n"
+          )
+        _fire("PostInvocation", invocationNum=0, modelOutput="All checks passed.", modelName="gemini-2.5-pro")
+        _fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True, finalModelOutput="All checks passed.")
+        time.sleep(0.02)
+        _fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True, finalModelOutput="All checks passed.")
+
+        ar_rows = [r for r in emitted if r["event_type"] == "AGENT_RESPONSE"]
+        ic_rows = [r for r in emitted if r["event_type"] == "INVOCATION_COMPLETED"]
+        self.assertEqual(len(ar_rows), 2, f"Expected 2 AGENT_RESPONSE rows on duplicate Stop, got {ar_rows}")
+        self.assertEqual(len(ic_rows), 2, f"Expected 2 INVOCATION_COMPLETED rows on duplicate Stop, got {ic_rows}")
+        self.assertEqual(ic_rows[0]["invocation_id"], ic_rows[1]["invocation_id"])
+        e2e_q4 = _run_q4_rows(
+            emitted,
+            "2020-01-01T00:00:00.000000Z",
+            "2019-12-31T00:00:00.000000Z",
+            "2030-01-01T00:00:00.000000Z",
+        )
+        self.assertEqual(len(e2e_q4), 1)
+        self.assertEqual(e2e_q4[0]["completed_turns"], 1)
+        self.assertEqual(e2e_q4[0]["avg_llm_calls_per_turn"], 1.0)
+        self.assertEqual(e2e_q4[0]["avg_tool_calls_per_turn"], 1.0)
+        self.assertEqual(e2e_q4[0]["avg_tokens_per_turn"], 100.0)
+
+    # 3. Post-Stop late-flushed TOOL_COMPLETED rows stamped 1s after
+    #    INVOCATION_COMPLETED fold back into the final completed episode.
+    for case_name, include_pre_tool, expect_tools, expect_multi in (
+        ("single_late_flushed_tool_after_stop", False, 1.0, 0),
+        ("pre_and_late_flushed_tool_multi_step", True, 2.0, 1),
+    ):
+      with self.subTest(case=case_name):
+        late_rows = [
+            schema.make_row(
+                event_type="LLM_RESPONSE",
+                session_id=f"sess-{case_name}",
+                invocation_id=f"sess-{case_name}:inv-1",
+                user_id="dev@example.com",
+                event_id=f"evt-{case_name}-llm",
+                timestamp="2026-12-04T11:00:00.000000Z",
+                content={"content": "running tool", "content_bytes": 12},
+                attributes={
+                    "step_type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "step_index": 1,
+                    "model": "gemini-2.5-pro",
+                    "agy_project": f"proj-{case_name}",
+                    "usage_metadata": {
+                        "prompt_token_count": 80,
+                        "uncached_input_token_count": 80,
+                        "candidates_token_count": 20,
+                        "total_token_count": 100,
+                    },
                 },
-            },
-        ),
-        schema.make_row(
-            event_type="TOOL_COMPLETED",
-            session_id="sess-reuse",
-            invocation_id="sess-reuse:inv-1",
-            user_id="dev@example.com",
-            event_id="evt-r2-tool1",
-            timestamp="2026-12-04T01:29:20.000000Z",
-            content={"tool": "read_file"},
-            attributes={"tool_name": "read_file", "step_index": 4, "agy_project": "proj-reuse"},
-            latency_ms={"total_ms": 150},
-        ),
-        schema.make_row(
-            event_type="TOOL_COMPLETED",
-            session_id="sess-reuse",
-            invocation_id="sess-reuse:inv-1",
-            user_id="dev@example.com",
-            event_id="evt-r2-tool2",
-            timestamp="2026-12-04T01:29:40.000000Z",
-            content={"tool": "run_command"},
-            attributes={"tool_name": "run_command", "step_index": 5, "agy_project": "proj-reuse"},
-            latency_ms={"total_ms": 250},
-        ),
-        schema.make_row(
-            event_type="INVOCATION_COMPLETED",
-            session_id="sess-reuse",
-            invocation_id="sess-reuse:inv-1",
-            user_id="dev@example.com",
-            event_id="evt-r2-done",
-            timestamp="2026-12-04T01:30:00.000000Z",
-            content={"termination_reason": "COMPLETED"},
-            attributes={"agy_project": "proj-reuse"},
-            latency_ms={"total_ms": 25000},
-        ),
-    ]
-
-    # Day-2 window MUST return episode #2 (never dropped by Day-1 MIN completion_ts).
-    day2 = _run_q4_rows(
-        reused_rows,
-        "2026-12-04T00:00:00.000000Z",
-        "2026-12-03T00:00:00.000000Z",
-        "2026-12-05T00:00:00.000000Z",
-    )
-    self.assertEqual(len(day2), 1)
-    self.assertEqual(day2[0]["completed_turns"], 1)
-    self.assertEqual(day2[0]["multi_step_turns"], 1)
-    self.assertEqual(day2[0]["avg_llm_calls_per_turn"], 1.0)
-    self.assertEqual(day2[0]["avg_tool_calls_per_turn"], 2.0)
-    self.assertEqual(day2[0]["avg_tokens_per_turn"], 200.0)
-    self.assertEqual(day2[0]["p50_turn_latency_ms"], 25000.0)
-    self.assertEqual(day2[0]["p95_turn_latency_ms"], 25000.0)
-
-    # Day-1 window returns episode #1 only (including same-timestamp tool call).
-    day1 = _run_q4_rows(
-        reused_rows,
-        "2026-12-03T00:00:00.000000Z",
-        "2026-12-02T00:00:00.000000Z",
-        "2026-12-04T00:00:00.000000Z",
-    )
-    self.assertEqual(len(day1), 1)
-    self.assertEqual(day1[0]["completed_turns"], 1)
-    self.assertEqual(day1[0]["multi_step_turns"], 0)
-    self.assertEqual(day1[0]["avg_llm_calls_per_turn"], 1.0)
-    self.assertEqual(day1[0]["avg_tool_calls_per_turn"], 1.0)
-    self.assertEqual(day1[0]["avg_tokens_per_turn"], 100.0)
-    self.assertEqual(day1[0]["p50_turn_latency_ms"], 10000.0)
-
-    # Combined 2-day window counts both completed episodes.
-    both_days = _run_q4_rows(
-        reused_rows,
-        "2026-12-03T00:00:00.000000Z",
-        "2026-12-02T00:00:00.000000Z",
-        "2026-12-05T00:00:00.000000Z",
-    )
-    self.assertEqual(len(both_days), 1)
-    self.assertEqual(both_days[0]["completed_turns"], 2)
-    self.assertEqual(both_days[0]["multi_step_turns"], 1)
-
-    # 2. Duplicate Stop delivery with no intervening non-completion events:
-    #    Day 2 sees completion #2 cleanly with zero cross-episode step/token bleed.
-    dup_stop_rows = [
-        schema.make_row(
-            event_type="LLM_RESPONSE",
-            session_id="sess-dupstop",
-            invocation_id="sess-dupstop:inv-1",
-            user_id="dev@example.com",
-            event_id="evt-ds-llm",
-            timestamp="2026-12-03T23:29:10.000000Z",
-            content={"content": "ok", "content_bytes": 2},
-            attributes={
-                "step_type": "PLANNER_RESPONSE",
-                "source": "MODEL",
-                "step_index": 1,
-                "model": "gemini-2.5-pro",
-                "agy_project": "proj-dupstop",
-                "usage_metadata": {
-                    "prompt_token_count": 30,
-                    "uncached_input_token_count": 30,
-                    "candidates_token_count": 10,
-                    "total_token_count": 40,
+            ),
+            schema.make_row(
+                event_type="INVOCATION_COMPLETED",
+                session_id=f"sess-{case_name}",
+                invocation_id=f"sess-{case_name}:inv-1",
+                user_id="dev@example.com",
+                event_id=f"evt-{case_name}-done",
+                timestamp="2026-12-04T11:00:10.000000Z",
+                content={"termination_reason": "COMPLETED"},
+                attributes={"agy_project": f"proj-{case_name}"},
+                latency_ms={"total_ms": 8000},
+            ),
+            schema.make_row(
+                event_type="TOOL_COMPLETED",
+                session_id=f"sess-{case_name}",
+                invocation_id=f"sess-{case_name}:inv-1",
+                user_id="dev@example.com",
+                event_id=f"evt-{case_name}-tool-late",
+                timestamp="2026-12-04T11:00:11.000000Z",
+                content={"tool": "run_command"},
+                attributes={
+                    "tool_name": "run_command",
+                    "step_index": 3,
+                    "agy_project": f"proj-{case_name}",
                 },
-            },
-        ),
-        schema.make_row(
-            event_type="INVOCATION_COMPLETED",
-            session_id="sess-dupstop",
-            invocation_id="sess-dupstop:inv-1",
-            user_id="dev@example.com",
-            event_id="evt-ds-done1",
-            timestamp="2026-12-03T23:30:00.000000Z",
-            content={"termination_reason": "COMPLETED"},
-            attributes={"agy_project": "proj-dupstop"},
-            latency_ms={"total_ms": 5000},
-        ),
-        schema.make_row(
-            event_type="INVOCATION_COMPLETED",
-            session_id="sess-dupstop",
-            invocation_id="sess-dupstop:inv-1",
-            user_id="dev@example.com",
-            event_id="evt-ds-done2",
-            timestamp="2026-12-04T01:30:00.000000Z",
-            content={"termination_reason": "COMPLETED"},
-            attributes={"agy_project": "proj-dupstop"},
-            latency_ms={"total_ms": 5000},
-        ),
-    ]
-    dup_day2 = _run_q4_rows(
-        dup_stop_rows,
-        "2026-12-04T00:00:00.000000Z",
-        "2026-12-03T00:00:00.000000Z",
-        "2026-12-05T00:00:00.000000Z",
-    )
-    self.assertEqual(len(dup_day2), 1)
-    self.assertEqual(dup_day2[0]["completed_turns"], 1)
-    self.assertEqual(dup_day2[0]["avg_llm_calls_per_turn"], 0.0)
-    self.assertEqual(dup_day2[0]["avg_tool_calls_per_turn"], 0.0)
-    self.assertEqual(dup_day2[0]["avg_tokens_per_turn"], 0.0)
-    self.assertEqual(dup_day2[0]["p50_turn_latency_ms"], 5000.0)
+                latency_ms={"total_ms": 200},
+            ),
+        ]
+        if include_pre_tool:
+          late_rows.append(
+              schema.make_row(
+                  event_type="TOOL_COMPLETED",
+                  session_id=f"sess-{case_name}",
+                  invocation_id=f"sess-{case_name}:inv-1",
+                  user_id="dev@example.com",
+                  event_id=f"evt-{case_name}-tool-pre",
+                  timestamp="2026-12-04T11:00:05.000000Z",
+                  content={"tool": "read_file"},
+                  attributes={
+                      "tool_name": "read_file",
+                      "step_index": 2,
+                      "agy_project": f"proj-{case_name}",
+                  },
+                  latency_ms={"total_ms": 100},
+              )
+          )
+        late_res = _run_q4_rows(
+            late_rows,
+            "2026-12-04T00:00:00.000000Z",
+            "2026-12-03T00:00:00.000000Z",
+            "2026-12-05T00:00:00.000000Z",
+        )
+        self.assertEqual(len(late_res), 1)
+        self.assertEqual(late_res[0]["completed_turns"], 1)
+        self.assertEqual(late_res[0]["avg_llm_calls_per_turn"], 1.0)
+        self.assertEqual(late_res[0]["avg_tool_calls_per_turn"], expect_tools)
+        self.assertEqual(late_res[0]["multi_step_turns"], expect_multi)
+        self.assertEqual(late_res[0]["avg_tokens_per_turn"], 100.0)
+
+    # 3b. Unfinished next turn on a reused invocation_id (USER_MESSAGE_RECEIVED
+    #     + LLM + TOOLs after the previous completion, with no second IC) must
+    #     NOT fold into the previous completed turn, while an earlier late-flushed
+    #     TOOL_COMPLETED before that USER_MESSAGE_RECEIVED still folds cleanly.
+    for case_name, include_late_turn1_tool, expect_tools, expect_multi in (
+        ("unfinished_next_turn_excluded", False, 1.0, 0),
+        ("late_turn1_tool_folded_unfinished_turn2_excluded", True, 2.0, 1),
+    ):
+      with self.subTest(case=case_name):
+        reuse_unfinished_rows = [
+            schema.make_row(
+                event_type="USER_MESSAGE_RECEIVED",
+                session_id=f"sess-{case_name}",
+                invocation_id=f"sess-{case_name}:inv-1",
+                user_id="dev@example.com",
+                event_id=f"evt-{case_name}-t1-user",
+                timestamp="2026-12-04T11:10:00.000000Z",
+                content={"text_summary": "Turn 1"},
+                attributes={"source": "hook", "agy_project": f"proj-{case_name}"},
+            ),
+            schema.make_row(
+                event_type="LLM_RESPONSE",
+                session_id=f"sess-{case_name}",
+                invocation_id=f"sess-{case_name}:inv-1",
+                user_id="dev@example.com",
+                event_id=f"evt-{case_name}-t1-llm",
+                timestamp="2026-12-04T11:10:05.000000Z",
+                content={"content": "Turn 1 reply", "content_bytes": 12},
+                attributes={
+                    "step_type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "step_index": 1,
+                    "model": "gemini-2.5-pro",
+                    "agy_project": f"proj-{case_name}",
+                    "usage_metadata": {
+                        "prompt_token_count": 80,
+                        "uncached_input_token_count": 80,
+                        "candidates_token_count": 20,
+                        "total_token_count": 100,
+                    },
+                },
+            ),
+            schema.make_row(
+                event_type="TOOL_COMPLETED",
+                session_id=f"sess-{case_name}",
+                invocation_id=f"sess-{case_name}:inv-1",
+                user_id="dev@example.com",
+                event_id=f"evt-{case_name}-t1-tool1",
+                timestamp="2026-12-04T11:10:08.000000Z",
+                content={"tool": "read_file"},
+                attributes={"tool_name": "read_file", "step_index": 2, "agy_project": f"proj-{case_name}"},
+                latency_ms={"total_ms": 100},
+            ),
+            schema.make_row(
+                event_type="INVOCATION_COMPLETED",
+                session_id=f"sess-{case_name}",
+                invocation_id=f"sess-{case_name}:inv-1",
+                user_id="dev@example.com",
+                event_id=f"evt-{case_name}-t1-done",
+                timestamp="2026-12-04T11:10:10.000000Z",
+                content={"termination_reason": "COMPLETED"},
+                attributes={"agy_project": f"proj-{case_name}"},
+                latency_ms={"total_ms": 10000},
+            ),
+            schema.make_row(
+                event_type="USER_MESSAGE_RECEIVED",
+                session_id=f"sess-{case_name}",
+                invocation_id=f"sess-{case_name}:inv-1",
+                user_id="dev@example.com",
+                event_id=f"evt-{case_name}-t2-user",
+                timestamp="2026-12-04T11:15:00.000000Z",
+                content={"text_summary": "Turn 2 unfinished"},
+                attributes={"source": "hook", "agy_project": f"proj-{case_name}"},
+            ),
+            schema.make_row(
+                event_type="LLM_RESPONSE",
+                session_id=f"sess-{case_name}",
+                invocation_id=f"sess-{case_name}:inv-1",
+                user_id="dev@example.com",
+                event_id=f"evt-{case_name}-t2-llm",
+                timestamp="2026-12-04T11:15:05.000000Z",
+                content={"content": "Turn 2 reply", "content_bytes": 12},
+                attributes={
+                    "step_type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "step_index": 4,
+                    "model": "gemini-2.5-pro",
+                    "agy_project": f"proj-{case_name}",
+                    "usage_metadata": {
+                        "prompt_token_count": 160,
+                        "uncached_input_token_count": 160,
+                        "candidates_token_count": 40,
+                        "total_token_count": 200,
+                    },
+                },
+            ),
+            schema.make_row(
+                event_type="TOOL_COMPLETED",
+                session_id=f"sess-{case_name}",
+                invocation_id=f"sess-{case_name}:inv-1",
+                user_id="dev@example.com",
+                event_id=f"evt-{case_name}-t2-tool1",
+                timestamp="2026-12-04T11:15:08.000000Z",
+                content={"tool": "read_file"},
+                attributes={"tool_name": "read_file", "step_index": 5, "agy_project": f"proj-{case_name}"},
+                latency_ms={"total_ms": 100},
+            ),
+            schema.make_row(
+                event_type="TOOL_COMPLETED",
+                session_id=f"sess-{case_name}",
+                invocation_id=f"sess-{case_name}:inv-1",
+                user_id="dev@example.com",
+                event_id=f"evt-{case_name}-t2-tool2",
+                timestamp="2026-12-04T11:15:10.000000Z",
+                content={"tool": "run_command"},
+                attributes={"tool_name": "run_command", "step_index": 6, "agy_project": f"proj-{case_name}"},
+                latency_ms={"total_ms": 150},
+            ),
+        ]
+        if include_late_turn1_tool:
+          reuse_unfinished_rows.append(
+              schema.make_row(
+                  event_type="TOOL_COMPLETED",
+                  session_id=f"sess-{case_name}",
+                  invocation_id=f"sess-{case_name}:inv-1",
+                  user_id="dev@example.com",
+                  event_id=f"evt-{case_name}-t1-tool-late",
+                  timestamp="2026-12-04T11:10:11.000000Z",
+                  content={"tool": "run_command"},
+                  attributes={"tool_name": "run_command", "step_index": 3, "agy_project": f"proj-{case_name}"},
+                  latency_ms={"total_ms": 120},
+              )
+          )
+        unfin_res = _run_q4_rows(
+            reuse_unfinished_rows,
+            "2026-12-04T00:00:00.000000Z",
+            "2026-12-03T00:00:00.000000Z",
+            "2026-12-05T00:00:00.000000Z",
+        )
+        self.assertEqual(len(unfin_res), 1)
+        self.assertEqual(unfin_res[0]["completed_turns"], 1)
+        self.assertEqual(unfin_res[0]["multi_step_turns"], expect_multi)
+        self.assertEqual(unfin_res[0]["avg_llm_calls_per_turn"], 1.0)
+        self.assertEqual(unfin_res[0]["avg_tool_calls_per_turn"], expect_tools)
+        self.assertEqual(unfin_res[0]["avg_tokens_per_turn"], 100.0)
+
+    # 4. Uncompleted invocation (zero INVOCATION_COMPLETED rows) stays excluded.
+    with self.subTest(case="uncompleted_invocation_excluded"):
+      uncompleted_rows = [
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-uncomp",
+              invocation_id="sess-uncomp:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-uc-llm",
+              timestamp="2026-12-04T12:00:00.000000Z",
+              content={"content": "in flight", "content_bytes": 9},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 1,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-uncomp",
+                  "usage_metadata": {
+                      "prompt_token_count": 50,
+                      "uncached_input_token_count": 50,
+                      "candidates_token_count": 10,
+                      "total_token_count": 60,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-uncomp",
+              invocation_id="sess-uncomp:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-uc-tool1",
+              timestamp="2026-12-04T12:00:05.000000Z",
+              content={"tool": "read_file"},
+              attributes={"tool_name": "read_file", "step_index": 2, "agy_project": "proj-uncomp"},
+              latency_ms={"total_ms": 100},
+          ),
+      ]
+      self.assertEqual(
+          _run_q4_rows(
+              uncompleted_rows,
+              "2026-12-04T00:00:00.000000Z",
+              "2026-12-03T00:00:00.000000Z",
+              "2026-12-05T00:00:00.000000Z",
+          ),
+          [],
+      )
+
+    # 5. Completion-only invocation (first row in partition has
+    #    last_completion_turn_starts IS NULL) must be kept, and a second
+    #    completion-only Stop with 0 turn starts must be suppressed.
+    with self.subTest(case="completion_only_first_row_kept"):
+      comp_only_rows = [
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-componly",
+              invocation_id="sess-componly:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-co-done1",
+              timestamp="2026-12-04T13:00:00.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-componly"},
+              latency_ms={"total_ms": 4000},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-componly",
+              invocation_id="sess-componly:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-co-done2",
+              timestamp="2026-12-04T13:00:05.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-componly"},
+              latency_ms={"total_ms": 4000},
+          ),
+      ]
+      comp_only = _run_q4_rows(
+          comp_only_rows,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(comp_only), 1)
+      self.assertEqual(comp_only[0]["completed_turns"], 1)
+      self.assertEqual(comp_only[0]["p50_turn_latency_ms"], 4000.0)
+
+    # 6. Duplicate Stop after a late-flushed TOOL_COMPLETED + AGENT_RESPONSE
+    #    (no intervening USER_MESSAGE_RECEIVED / INVOCATION_STARTING): C2 is
+    #    suppressed and the late TOOL folds into Turn 1 -> 1 turn, 2 tools,
+    #    multi_step=1, 40 tokens.
+    with self.subTest(case="duplicate_stop_after_late_tool_and_agent_response"):
+      s3b_rows = [
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-s3b",
+              invocation_id="sess-s3b:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s3b-umr",
+              timestamp="2026-12-04T14:00:00.000000Z",
+              content={"text_summary": "run tools"},
+              attributes={"source": "hook", "agy_project": "proj-s3b"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_STARTING",
+              session_id="sess-s3b",
+              invocation_id="sess-s3b:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s3b-is",
+              timestamp="2026-12-04T14:00:01.000000Z",
+              content={"invocation_num": 1},
+              attributes={"agy_project": "proj-s3b"},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-s3b",
+              invocation_id="sess-s3b:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s3b-llm",
+              timestamp="2026-12-04T14:00:05.000000Z",
+              content={"content": "ok", "content_bytes": 2},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 1,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-s3b",
+                  "usage_metadata": {
+                      "prompt_token_count": 30,
+                      "uncached_input_token_count": 30,
+                      "candidates_token_count": 10,
+                      "total_token_count": 40,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-s3b",
+              invocation_id="sess-s3b:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s3b-tool1",
+              timestamp="2026-12-04T14:00:08.000000Z",
+              content={"tool": "read_file"},
+              attributes={"tool_name": "read_file", "step_index": 2, "agy_project": "proj-s3b"},
+              latency_ms={"total_ms": 100},
+          ),
+          schema.make_row(
+              event_type="AGENT_RESPONSE",
+              session_id="sess-s3b",
+              invocation_id="sess-s3b:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s3b-ar1",
+              timestamp="2026-12-04T14:00:10.000000Z",
+              content={"response": "ok", "response_bytes": 2},
+              attributes={"agy_project": "proj-s3b"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-s3b",
+              invocation_id="sess-s3b:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s3b-c1",
+              timestamp="2026-12-04T14:00:10.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-s3b"},
+              latency_ms={"total_ms": 10000},
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-s3b",
+              invocation_id="sess-s3b:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s3b-tool2-late",
+              timestamp="2026-12-04T14:00:12.000000Z",
+              content={"tool": "run_command"},
+              attributes={"tool_name": "run_command", "step_index": 3, "agy_project": "proj-s3b"},
+              latency_ms={"total_ms": 150},
+          ),
+          schema.make_row(
+              event_type="AGENT_RESPONSE",
+              session_id="sess-s3b",
+              invocation_id="sess-s3b:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s3b-ar2",
+              timestamp="2026-12-04T14:00:15.000000Z",
+              content={"response": "ok", "response_bytes": 2},
+              attributes={"agy_project": "proj-s3b"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-s3b",
+              invocation_id="sess-s3b:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s3b-c2",
+              timestamp="2026-12-04T14:00:15.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-s3b"},
+              latency_ms={"total_ms": 15000},
+          ),
+      ]
+      s3b_res = _run_q4_rows(
+          s3b_rows,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(s3b_res), 1)
+      self.assertEqual(s3b_res[0]["completed_turns"], 1)
+      self.assertEqual(s3b_res[0]["multi_step_turns"], 1)
+      self.assertEqual(s3b_res[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(s3b_res[0]["avg_tool_calls_per_turn"], 2.0)
+      self.assertEqual(s3b_res[0]["avg_tokens_per_turn"], 40.0)
+      self.assertEqual(s3b_res[0]["p50_turn_latency_ms"], 10000.0)
+
+    # 7. Cross-midnight reused invocation_id with late post-Stop LLM+TOOL on
+    #    Dec 3 and Turn 2 on Dec 4: adjacent UTC-day windows stay strictly
+    #    additive (Dec 3 + Dec 4 == Dec 3-4) and Turn 1 is invariant before vs
+    #    after Turn 2's C2 lands.
+    with self.subTest(case="cross_midnight_late_post_stop_rows_additive_and_turn1_invariant"):
+      s4_turn1_and_late = [
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-s4",
+              invocation_id="sess-s4:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4-t1-umr",
+              timestamp="2026-12-03T23:00:00.000000Z",
+              content={"text_summary": "Dec 3 turn"},
+              attributes={"source": "hook", "agy_project": "proj-s4"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_STARTING",
+              session_id="sess-s4",
+              invocation_id="sess-s4:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4-t1-is",
+              timestamp="2026-12-03T23:00:01.000000Z",
+              content={"invocation_num": 1},
+              attributes={"agy_project": "proj-s4"},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-s4",
+              invocation_id="sess-s4:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4-t1-llm1",
+              timestamp="2026-12-03T23:00:05.000000Z",
+              content={"content": "t1 llm1", "content_bytes": 7},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 1,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-s4",
+                  "usage_metadata": {
+                      "prompt_token_count": 30,
+                      "uncached_input_token_count": 30,
+                      "candidates_token_count": 10,
+                      "total_token_count": 40,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-s4",
+              invocation_id="sess-s4:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4-t1-c1",
+              timestamp="2026-12-03T23:00:10.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-s4"},
+              latency_ms={"total_ms": 10000},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-s4",
+              invocation_id="sess-s4:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4-t1-llm2-late",
+              timestamp="2026-12-03T23:00:20.000000Z",
+              content={"content": "t1 late llm", "content_bytes": 11},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 2,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-s4",
+                  "usage_metadata": {
+                      "prompt_token_count": 20,
+                      "uncached_input_token_count": 20,
+                      "candidates_token_count": 5,
+                      "total_token_count": 25,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-s4",
+              invocation_id="sess-s4:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4-t1-tool-late",
+              timestamp="2026-12-03T23:00:21.000000Z",
+              content={"tool": "read_file"},
+              attributes={"tool_name": "read_file", "step_index": 3, "agy_project": "proj-s4"},
+              latency_ms={"total_ms": 120},
+          ),
+      ]
+      s4_turn2_pre_c2 = [
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-s4",
+              invocation_id="sess-s4:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4-t2-umr",
+              timestamp="2026-12-04T00:30:00.000000Z",
+              content={"text_summary": "Dec 4 turn"},
+              attributes={"source": "hook", "agy_project": "proj-s4"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_STARTING",
+              session_id="sess-s4",
+              invocation_id="sess-s4:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4-t2-is",
+              timestamp="2026-12-04T00:30:01.000000Z",
+              content={"invocation_num": 2},
+              attributes={"agy_project": "proj-s4"},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-s4",
+              invocation_id="sess-s4:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4-t2-llm",
+              timestamp="2026-12-04T00:30:05.000000Z",
+              content={"content": "t2 llm", "content_bytes": 6},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 4,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-s4",
+                  "usage_metadata": {
+                      "prompt_token_count": 45,
+                      "uncached_input_token_count": 45,
+                      "candidates_token_count": 15,
+                      "total_token_count": 60,
+                  },
+              },
+          ),
+      ]
+      s4_turn2_c2 = [
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-s4",
+              invocation_id="sess-s4:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4-t2-c2",
+              timestamp="2026-12-04T00:30:10.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-s4"},
+              latency_ms={"total_ms": 9000},
+          ),
+      ]
+      s4_all = s4_turn1_and_late + s4_turn2_pre_c2 + s4_turn2_c2
+      s4_before_c2 = s4_turn1_and_late + s4_turn2_pre_c2
+
+      s4_dec3 = _run_q4_rows(
+          s4_all,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-04T00:00:00.000000Z",
+      )
+      s4_dec4 = _run_q4_rows(
+          s4_all,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      s4_both = _run_q4_rows(
+          s4_all,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(s4_dec3), 1)
+      self.assertEqual(s4_dec3[0]["completed_turns"], 1)
+      self.assertEqual(s4_dec3[0]["avg_llm_calls_per_turn"], 2.0)
+      self.assertEqual(s4_dec3[0]["avg_tool_calls_per_turn"], 1.0)
+      self.assertEqual(s4_dec3[0]["avg_tokens_per_turn"], 65.0)
+
+      self.assertEqual(len(s4_dec4), 1)
+      self.assertEqual(s4_dec4[0]["completed_turns"], 1)
+      self.assertEqual(s4_dec4[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(s4_dec4[0]["avg_tool_calls_per_turn"], 0.0)
+      self.assertEqual(s4_dec4[0]["avg_tokens_per_turn"], 60.0)
+
+      self.assertEqual(len(s4_both), 1)
+      self.assertEqual(s4_both[0]["completed_turns"], 2)
+      self.assertEqual(s4_both[0]["avg_llm_calls_per_turn"], 1.5)
+      self.assertEqual(s4_both[0]["avg_tool_calls_per_turn"], 0.5)
+      self.assertEqual(s4_both[0]["avg_tokens_per_turn"], 62.5)
+
+      # Strict cross-day additivity (Dec 3 + Dec 4 == Dec 3-4).
+      dec3_tot_tok = s4_dec3[0]["completed_turns"] * s4_dec3[0]["avg_tokens_per_turn"]
+      dec4_tot_tok = s4_dec4[0]["completed_turns"] * s4_dec4[0]["avg_tokens_per_turn"]
+      both_tot_tok = s4_both[0]["completed_turns"] * s4_both[0]["avg_tokens_per_turn"]
+      self.assertEqual(dec3_tot_tok + dec4_tot_tok, both_tot_tok)
+      dec3_tot_llm = s4_dec3[0]["completed_turns"] * s4_dec3[0]["avg_llm_calls_per_turn"]
+      dec4_tot_llm = s4_dec4[0]["completed_turns"] * s4_dec4[0]["avg_llm_calls_per_turn"]
+      both_tot_llm = s4_both[0]["completed_turns"] * s4_both[0]["avg_llm_calls_per_turn"]
+      self.assertEqual(dec3_tot_llm + dec4_tot_llm, both_tot_llm)
+      dec3_tot_tool = s4_dec3[0]["completed_turns"] * s4_dec3[0]["avg_tool_calls_per_turn"]
+      dec4_tot_tool = s4_dec4[0]["completed_turns"] * s4_dec4[0]["avg_tool_calls_per_turn"]
+      both_tot_tool = s4_both[0]["completed_turns"] * s4_both[0]["avg_tool_calls_per_turn"]
+      self.assertEqual(dec3_tot_tool + dec4_tot_tool, both_tot_tool)
+
+      # Turn-1 invariance before vs after C2 lands.
+      s4_pre_both = _run_q4_rows(
+          s4_before_c2,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(s4_pre_both, s4_dec3)
+
+    # 8. Single turn with late post-Stop LLM on Dec 3 and redelivered Stop on
+    #    Dec 4 (no turn-start between C1 and C2): Dec 3 = 65 tokens (1 turn),
+    #    Dec 4 = [] (no phantom turn), Dec 3-4 = 65 tokens (1 turn).
+    with self.subTest(case="cross_midnight_late_llm_before_redelivered_stop"):
+      c3_rows = [
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-c3",
+              invocation_id="sess-c3:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-c3-umr",
+              timestamp="2026-12-03T23:59:00.000000Z",
+              content={"text_summary": "late night turn"},
+              attributes={"source": "hook", "agy_project": "proj-c3"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_STARTING",
+              session_id="sess-c3",
+              invocation_id="sess-c3:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-c3-is",
+              timestamp="2026-12-03T23:59:00.100000Z",
+              content={"invocation_num": 1},
+              attributes={"agy_project": "proj-c3"},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-c3",
+              invocation_id="sess-c3:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-c3-llm1",
+              timestamp="2026-12-03T23:59:30.000000Z",
+              content={"content": "first", "content_bytes": 5},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 1,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-c3",
+                  "usage_metadata": {
+                      "prompt_token_count": 30,
+                      "uncached_input_token_count": 30,
+                      "candidates_token_count": 10,
+                      "total_token_count": 40,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-c3",
+              invocation_id="sess-c3:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-c3-c1",
+              timestamp="2026-12-03T23:59:50.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-c3"},
+              latency_ms={"total_ms": 50000},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-c3",
+              invocation_id="sess-c3:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-c3-llm2-late",
+              timestamp="2026-12-03T23:59:55.000000Z",
+              content={"content": "late", "content_bytes": 4},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 2,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-c3",
+                  "usage_metadata": {
+                      "prompt_token_count": 20,
+                      "uncached_input_token_count": 20,
+                      "candidates_token_count": 5,
+                      "total_token_count": 25,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-c3",
+              invocation_id="sess-c3:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-c3-c2",
+              timestamp="2026-12-04T00:00:30.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-c3"},
+              latency_ms={"total_ms": 50000},
+          ),
+      ]
+      c3_dec3 = _run_q4_rows(
+          c3_rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-04T00:00:00.000000Z",
+      )
+      c3_dec4 = _run_q4_rows(
+          c3_rows,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      c3_both = _run_q4_rows(
+          c3_rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(c3_dec3), 1)
+      self.assertEqual(c3_dec3[0]["completed_turns"], 1)
+      self.assertEqual(c3_dec3[0]["avg_llm_calls_per_turn"], 2.0)
+      self.assertEqual(c3_dec3[0]["avg_tokens_per_turn"], 65.0)
+      self.assertEqual(c3_dec4, [])
+      self.assertEqual(c3_both, c3_dec3)
+
+    # 9. Cross-midnight late post-Stop LLM landing AFTER 00:00Z on Dec 4
+    #    before redelivered Stop C2 (symmetric 1-day lookahead): Dec 3 still
+    #    sees the Dec 4 00:00:05Z late LLM -> Dec 3 = 65 tok / 2 LLMs / 1 turn,
+    #    Dec 4 = [], Dec 3-4 = 65 tok / 2 LLMs / 1 turn (65 + 0 == 65).
+    with self.subTest(case="cross_midnight_late_llm_after_midnight_before_redelivered_stop"):
+      c3_after_mid_rows = [
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-c3m",
+              invocation_id="sess-c3m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-c3m-umr",
+              timestamp="2026-12-03T23:59:00.000000Z",
+              content={"text_summary": "late night turn"},
+              attributes={"source": "hook", "agy_project": "proj-c3m"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_STARTING",
+              session_id="sess-c3m",
+              invocation_id="sess-c3m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-c3m-is",
+              timestamp="2026-12-03T23:59:00.100000Z",
+              content={"invocation_num": 1},
+              attributes={"agy_project": "proj-c3m"},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-c3m",
+              invocation_id="sess-c3m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-c3m-llm1",
+              timestamp="2026-12-03T23:59:30.000000Z",
+              content={"content": "first", "content_bytes": 5},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 1,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-c3m",
+                  "usage_metadata": {
+                      "prompt_token_count": 30,
+                      "uncached_input_token_count": 30,
+                      "candidates_token_count": 10,
+                      "total_token_count": 40,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-c3m",
+              invocation_id="sess-c3m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-c3m-c1",
+              timestamp="2026-12-03T23:59:50.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-c3m"},
+              latency_ms={"total_ms": 50000},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-c3m",
+              invocation_id="sess-c3m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-c3m-llm2-late-nextday",
+              timestamp="2026-12-04T00:00:05.000000Z",
+              content={"content": "late next day", "content_bytes": 13},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 2,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-c3m",
+                  "usage_metadata": {
+                      "prompt_token_count": 20,
+                      "uncached_input_token_count": 20,
+                      "candidates_token_count": 5,
+                      "total_token_count": 25,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-c3m",
+              invocation_id="sess-c3m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-c3m-c2",
+              timestamp="2026-12-04T00:00:30.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-c3m"},
+              latency_ms={"total_ms": 50000},
+          ),
+      ]
+      c3m_dec3 = _run_q4_rows(
+          c3_after_mid_rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-04T00:00:00.000000Z",
+      )
+      c3m_dec4 = _run_q4_rows(
+          c3_after_mid_rows,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      c3m_both = _run_q4_rows(
+          c3_after_mid_rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(c3m_dec3), 1)
+      self.assertEqual(c3m_dec3[0]["completed_turns"], 1)
+      self.assertEqual(c3m_dec3[0]["avg_llm_calls_per_turn"], 2.0)
+      self.assertEqual(c3m_dec3[0]["avg_tokens_per_turn"], 65.0)
+      self.assertEqual(c3m_dec4, [])
+      self.assertEqual(c3m_both, c3m_dec3)
+
+    # 10. Cross-midnight reused invocation_id where Turn 1's late post-Stop
+    #     LLM+TOOL land AFTER 00:00Z on Dec 4 before Turn 2 starts at 00:30Z:
+    #     Dec 3 = 65 tok / 2 LLMs / 1 tool, Dec 4 = 60 tok / 1 LLM / 0 tools,
+    #     Dec 3-4 = 125 tok / 3 LLMs / 1 tool (strictly additive & Turn-1
+    #     invariant before vs after C2 lands).
+    with self.subTest(case="cross_midnight_late_rows_after_midnight_additive_and_turn1_invariant"):
+      s4m_turn1_and_late = [
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-s4m",
+              invocation_id="sess-s4m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4m-t1-umr",
+              timestamp="2026-12-03T23:59:00.000000Z",
+              content={"text_summary": "Dec 3 turn"},
+              attributes={"source": "hook", "agy_project": "proj-s4m"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_STARTING",
+              session_id="sess-s4m",
+              invocation_id="sess-s4m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4m-t1-is",
+              timestamp="2026-12-03T23:59:01.000000Z",
+              content={"invocation_num": 1},
+              attributes={"agy_project": "proj-s4m"},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-s4m",
+              invocation_id="sess-s4m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4m-t1-llm1",
+              timestamp="2026-12-03T23:59:30.000000Z",
+              content={"content": "t1 llm1", "content_bytes": 7},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 1,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-s4m",
+                  "usage_metadata": {
+                      "prompt_token_count": 30,
+                      "uncached_input_token_count": 30,
+                      "candidates_token_count": 10,
+                      "total_token_count": 40,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-s4m",
+              invocation_id="sess-s4m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4m-t1-c1",
+              timestamp="2026-12-03T23:59:50.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-s4m"},
+              latency_ms={"total_ms": 50000},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-s4m",
+              invocation_id="sess-s4m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4m-t1-llm2-late",
+              timestamp="2026-12-04T00:00:20.000000Z",
+              content={"content": "t1 late llm", "content_bytes": 11},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 2,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-s4m",
+                  "usage_metadata": {
+                      "prompt_token_count": 20,
+                      "uncached_input_token_count": 20,
+                      "candidates_token_count": 5,
+                      "total_token_count": 25,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-s4m",
+              invocation_id="sess-s4m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4m-t1-tool-late",
+              timestamp="2026-12-04T00:00:21.000000Z",
+              content={"tool": "read_file"},
+              attributes={"tool_name": "read_file", "step_index": 3, "agy_project": "proj-s4m"},
+              latency_ms={"total_ms": 120},
+          ),
+      ]
+      s4m_turn2_pre_c2 = [
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-s4m",
+              invocation_id="sess-s4m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4m-t2-umr",
+              timestamp="2026-12-04T00:30:00.000000Z",
+              content={"text_summary": "Dec 4 turn"},
+              attributes={"source": "hook", "agy_project": "proj-s4m"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_STARTING",
+              session_id="sess-s4m",
+              invocation_id="sess-s4m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4m-t2-is",
+              timestamp="2026-12-04T00:30:01.000000Z",
+              content={"invocation_num": 2},
+              attributes={"agy_project": "proj-s4m"},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-s4m",
+              invocation_id="sess-s4m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4m-t2-llm",
+              timestamp="2026-12-04T00:30:05.000000Z",
+              content={"content": "t2 llm", "content_bytes": 6},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 4,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-s4m",
+                  "usage_metadata": {
+                      "prompt_token_count": 45,
+                      "uncached_input_token_count": 45,
+                      "candidates_token_count": 15,
+                      "total_token_count": 60,
+                  },
+              },
+          ),
+      ]
+      s4m_turn2_c2 = [
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-s4m",
+              invocation_id="sess-s4m:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-s4m-t2-c2",
+              timestamp="2026-12-04T00:30:10.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-s4m"},
+              latency_ms={"total_ms": 9000},
+          ),
+      ]
+      s4m_all = s4m_turn1_and_late + s4m_turn2_pre_c2 + s4m_turn2_c2
+      s4m_before_c2 = s4m_turn1_and_late + s4m_turn2_pre_c2
+
+      s4m_dec3 = _run_q4_rows(
+          s4m_all,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-04T00:00:00.000000Z",
+      )
+      s4m_dec4 = _run_q4_rows(
+          s4m_all,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      s4m_both = _run_q4_rows(
+          s4m_all,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(s4m_dec3), 1)
+      self.assertEqual(s4m_dec3[0]["completed_turns"], 1)
+      self.assertEqual(s4m_dec3[0]["avg_llm_calls_per_turn"], 2.0)
+      self.assertEqual(s4m_dec3[0]["avg_tool_calls_per_turn"], 1.0)
+      self.assertEqual(s4m_dec3[0]["avg_tokens_per_turn"], 65.0)
+
+      self.assertEqual(len(s4m_dec4), 1)
+      self.assertEqual(s4m_dec4[0]["completed_turns"], 1)
+      self.assertEqual(s4m_dec4[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(s4m_dec4[0]["avg_tool_calls_per_turn"], 0.0)
+      self.assertEqual(s4m_dec4[0]["avg_tokens_per_turn"], 60.0)
+
+      self.assertEqual(len(s4m_both), 1)
+      self.assertEqual(s4m_both[0]["completed_turns"], 2)
+      self.assertEqual(s4m_both[0]["avg_llm_calls_per_turn"], 1.5)
+      self.assertEqual(s4m_both[0]["avg_tool_calls_per_turn"], 0.5)
+      self.assertEqual(s4m_both[0]["avg_tokens_per_turn"], 62.5)
+
+      self.assertEqual(
+          s4m_dec3[0]["completed_turns"] * s4m_dec3[0]["avg_tokens_per_turn"]
+          + s4m_dec4[0]["completed_turns"] * s4m_dec4[0]["avg_tokens_per_turn"],
+          s4m_both[0]["completed_turns"] * s4m_both[0]["avg_tokens_per_turn"],
+      )
+      self.assertEqual(
+          s4m_dec3[0]["completed_turns"] * s4m_dec3[0]["avg_llm_calls_per_turn"]
+          + s4m_dec4[0]["completed_turns"] * s4m_dec4[0]["avg_llm_calls_per_turn"],
+          s4m_both[0]["completed_turns"] * s4m_both[0]["avg_llm_calls_per_turn"],
+      )
+      self.assertEqual(
+          s4m_dec3[0]["completed_turns"] * s4m_dec3[0]["avg_tool_calls_per_turn"]
+          + s4m_dec4[0]["completed_turns"] * s4m_dec4[0]["avg_tool_calls_per_turn"],
+          s4m_both[0]["completed_turns"] * s4m_both[0]["avg_tool_calls_per_turn"],
+      )
+
+      s4m_pre_both = _run_q4_rows(
+          s4m_before_c2,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(s4m_pre_both, s4m_dec3)
 
   def test_sql_window_over_clauses_always_partition_by(self) -> None:
     sql_files = sorted((_PLUGIN_ROOT / "sql").rglob("*.sql"))
@@ -2502,6 +3892,16 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq update --update_mode=UPDATE_ACL", recipe_c_norm)
     self.assertIn("enable_fine_grained_dataset_acls_option", recipe_c_norm)
     self.assertIn("INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS", recipe_c_norm)
+    self.assertIn("`${PROJECT}`.`region-${REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS", recipe_c_norm)
+    self.assertNotIn("region-{REGION}", recipe_c_norm)
+    self.assertIn("`STRING`", recipe_c_norm)
+    self.assertIn("LOWER(option_value) = 'true'", recipe_c_norm)
+    self.assertIn("`us-central1`", recipe_c_norm)
+    self.assertIn("WHERE LOWER(option_name) LIKE '%acl%'", recipe_c_norm)
+    self.assertIn("case-insensitively", recipe_c_norm)
+    self.assertIn("no project- or organization-level setting was returned", recipe_c_norm)
+    self.assertNotIn("no explicit project-level override", recipe_c_norm)
+    self.assertNotIn("formats as lowercase", recipe_c_norm)
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
@@ -5254,6 +6654,16 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq update --update_mode=UPDATE_ACL", prereq_norm)
     self.assertIn("enable_fine_grained_dataset_acls_option", prereq_norm)
     self.assertIn("INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS", prereq_norm)
+    self.assertIn("`${PROJECT}`.`region-${REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS", prereq_norm)
+    self.assertNotIn("region-{REGION}", prereq_norm)
+    self.assertIn("`STRING`", prereq_norm)
+    self.assertIn("LOWER(option_value) = 'true'", prereq_norm)
+    self.assertIn("`us-central1`", prereq_norm)
+    self.assertIn("WHERE LOWER(option_name) LIKE '%acl%'", prereq_norm)
+    self.assertIn("case-insensitively", prereq_norm)
+    self.assertIn("no project- or organization-level setting was returned", prereq_norm)
+    self.assertNotIn("no explicit project-level override", prereq_norm)
+    self.assertNotIn("formats as lowercase", prereq_norm)
     self.assertNotRegex(" ".join(text.split()).lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
@@ -5295,6 +6705,16 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bq update --update_mode=UPDATE_ACL", deploy_norm)
     self.assertIn("enable_fine_grained_dataset_acls_option", deploy_norm)
     self.assertIn("INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS", deploy_norm)
+    self.assertIn("`${PROJECT}`.`region-${REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS", deploy_norm)
+    self.assertNotIn("region-{REGION}", deploy_norm)
+    self.assertIn("`STRING`", deploy_norm)
+    self.assertIn("LOWER(option_value) = 'true'", deploy_norm)
+    self.assertIn("`us-central1`", deploy_norm)
+    self.assertIn("WHERE LOWER(option_name) LIKE '%acl%'", deploy_norm)
+    self.assertIn("case-insensitively", deploy_norm)
+    self.assertIn("no project- or organization-level setting was returned", deploy_norm)
+    self.assertNotIn("no explicit project-level override", deploy_norm)
+    self.assertNotIn("formatted as lowercase", deploy_norm)
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
         deploy_norm,
@@ -5397,6 +6817,14 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     )
     self.assertNotIn("lacking both model and usage", by_model_header)
     self.assertIn("'(unknown)'", by_model_header)
+    self.assertIn("call_index_inferred = true", by_model_header)
+    dedup_header = (
+        (_VIEWS_DIR / "v_antigravity_events_dedup.sql")
+        .read_text(encoding="utf-8")
+        .split("CREATE OR REPLACE VIEW", 1)[0]
+    )
+    self.assertIn("call_index_inferred = true", dedup_header)
+    self.assertIn("is_hook_fallback = TRUE", dedup_header)
 
   def test_late_flushed_undated_planner_step_collapses_end_to_end_with_real_writer(
       self,
@@ -7682,6 +9110,109 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
         self.assertEqual(len(dedup_llms), expect_dedup_rows)
         self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 25)
+
+  def test_phase2_and_explicit_match_inferred_invariants(
+      self,
+  ) -> None:
+    """Verifies inferred flags across Phase 2 cardinality paths and explicit
+    strict matching: exact-cardinality Phase 2 (1-call and complete multi-call
+    flush) stays confirmed (inferred=False), extra-candidate subset selection
+    marks inferred=True, incompatible exact-cardinality strict drains fail
+    closed, and explicit text matching confirms only the matched step."""
+    # 1. Incompatible exact-cardinality strict drain fails closed ([None, None])
+    #    rather than cross-assigning unconfirmed remainders.
+    inferred_incompat: list[bool] = []
+    pending_incompat = [0, 1]
+    assigned_incompat = hook_entrypoint._planner_call_indices_for_steps(
+        {"llm_call_bounds": {"1": {"text_fallback": 1}}},
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "content": "Call 1 exact output.",
+            },
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"id": "tc-0", "name": "read_file", "args": {}}],
+            },
+        ],
+        pending_incompat,
+        explicit_call_num=1,
+        strict_ambiguous=True,
+        inferred_out=inferred_incompat,
+        explicit_call_output="Call 1 exact output.",
+    )
+    self.assertEqual(assigned_incompat, [None, None])
+    self.assertEqual(inferred_incompat, [False, False])
+    self.assertEqual(pending_incompat, [0, 1])
+
+    # 2. Explicit match under len(rem_pos) < len(rem_cands) confirms ONLY the
+    #    explicitly matched step (inferred=False) and leaves extra steps None.
+    inferred_exp: list[bool] = []
+    pending_exp = [0, 1]
+    assigned_exp = hook_entrypoint._planner_call_indices_for_steps(
+        {},
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "content": "Other step.",
+            },
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "content": "Call 2 exact output.",
+            },
+        ],
+        pending_exp,
+        explicit_call_num=2,
+        strict_ambiguous=True,
+        inferred_out=inferred_exp,
+        explicit_call_output="Call 2 exact output.",
+    )
+    self.assertEqual(assigned_exp, [None, 2])
+    self.assertEqual(inferred_exp, [False, False])
+    self.assertEqual(pending_exp, [0, 1])
+
+    # 3. Exact-cardinality Phase 2 (1-call and complete multi-call chronological
+    #    flush) stays confirmed (inferred=False), while extra-candidate subset
+    #    selection (rem_pending < rem_cands) stamps inferred=True.
+    for n_calls in (1, 2):
+      with self.subTest(phase2_exact_cardinality=n_calls):
+        inferred_p2: list[bool] = []
+        pending_p2 = list(range(n_calls))
+        steps_p2 = [
+            {
+                "step_index": i + 1,
+                "type": "PLANNER_RESPONSE",
+                "content": f"Step {i}",
+            }
+            for i in range(n_calls)
+        ]
+        assigned_p2 = hook_entrypoint._planner_call_indices_for_steps(
+            {},
+            steps_p2,
+            pending_p2,
+            strict_ambiguous=True,
+            inferred_out=inferred_p2,
+        )
+        self.assertEqual(assigned_p2, list(range(n_calls)))
+        self.assertEqual(inferred_p2, [False] * n_calls)
+        self.assertEqual(pending_p2, [])
+
+    inferred_subset: list[bool] = []
+    pending_subset = [0]
+    assigned_subset = hook_entrypoint._planner_call_indices_for_steps(
+        {"current_call_index": 1},
+        [{"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Pending step."}],
+        pending_subset,
+        strict_ambiguous=True,
+        inferred_out=inferred_subset,
+    )
+    self.assertEqual(assigned_subset, [0])
+    self.assertEqual(inferred_subset, [True])
+    self.assertEqual(pending_subset, [])
 
   def test_reimported_richer_copy_carries_forward_model_and_confirmed_call_identity(
       self,
