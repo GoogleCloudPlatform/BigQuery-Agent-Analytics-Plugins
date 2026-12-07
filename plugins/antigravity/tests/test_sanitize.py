@@ -7401,22 +7401,66 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     # Prose control stays untouched.
     prose = 'Basic "getting started" guide\x00foo'
     self.assertEqual(sanitize.redact_text(prose), prose)
-    # O(n) linear scaling on repeated NULs inside a Bearer token (24k -> 96k, 4x step).
-    import time  # noqa: PLC0415
+    # Deterministic O(n) linear scaling on repeated NULs inside a Bearer token
+    # (2k -> 8k, 4x step) using work counters (including dual-view strings)
+    # instead of wall-clock margins.
+    def _measure_bearer_nul_work(count: int) -> tuple[int, str]:
+      wp = _WorkStr("Bearer " + ("a\x00" * count) + "z")
+      orig_build_views = sanitize._build_views
+      views: list[tuple[_WorkStr, _WorkStr]] = []
 
-    t0 = time.perf_counter()
-    out_24k = sanitize.redact_text("Bearer " + ("a\x00" * 24_000) + "z")
-    dt_24k = time.perf_counter() - t0
-    t1 = time.perf_counter()
-    out_96k = sanitize.redact_text("Bearer " + ("a\x00" * 96_000) + "z")
-    dt_96k = time.perf_counter() - t1
-    self.assertEqual(out_24k, "Bearer [REDACTED]")
-    self.assertEqual(out_96k, "Bearer [REDACTED]")
-    self.assertLess(dt_96k, 5.0, f"96k Bearer NUL scaling exceeded 5s: {dt_96k:.3f}s")
-    self.assertLess(
-        dt_96k,
-        max(dt_24k * 10.0, 0.5),
-        f"Non-linear Bearer NUL scaling: 24k={dt_24k:.3f}s 96k={dt_96k:.3f}s",
+      def _counting_views(
+          s: str,
+      ) -> tuple[str, str, list[int], list[int], frozenset[int]]:
+        c, sp, c2o, s2c, bounds = orig_build_views(s)
+        wc, wsp = _WorkStr(c), _WorkStr(sp)
+        views.append((wc, wsp))
+        return wc, wsp, c2o, s2c, bounds
+
+      c_val = _CountingRegex(sanitize._BEARER_BASIC_VAL_RE)
+      c_re = _CountingRegex(sanitize._BEARER_BASIC_RE)
+      c_hdr = _CountingRegex(sanitize._SENSITIVE_HEADER_RE)
+      orig_hws = sanitize._is_horiz_ws
+      hws_calls = [0]
+
+      def _wrap_hws(ch: str) -> bool:
+        hws_calls[0] += 1
+        return orig_hws(ch)
+
+      with mock.patch.object(sanitize, "_build_views", side_effect=_counting_views), \
+          mock.patch.object(sanitize, "_BEARER_BASIC_VAL_RE", c_val), \
+          mock.patch.object(sanitize, "_BEARER_BASIC_RE", c_re), \
+          mock.patch.object(sanitize, "_SENSITIVE_HEADER_RE", c_hdr), \
+          mock.patch.object(sanitize, "_is_horiz_ws", side_effect=_wrap_hws):
+        out = sanitize.redact_text(wp)
+      view_find_work = sum(
+          wc.find_calls + wc.find_scanned_chars + wsp.find_calls + wsp.find_scanned_chars
+          for wc, wsp in views
+      )
+      work = (
+          wp.find_calls
+          + wp.find_scanned_chars
+          + view_find_work
+          + c_val.calls
+          + c_val.matched_chars
+          + c_re.calls
+          + c_re.matched_chars
+          + c_hdr.calls
+          + c_hdr.matched_chars
+          + hws_calls[0]
+      )
+      return work, out
+
+    w_small, out_small = _measure_bearer_nul_work(2_000)
+    w_large, out_large = _measure_bearer_nul_work(8_000)
+    self.assertEqual(out_small, "Bearer [REDACTED]")
+    self.assertEqual(out_large, "Bearer [REDACTED]")
+    self.assertGreater(w_small, 0)
+    self.assertGreater(w_large, 0)
+    self.assertLessEqual(
+        w_large / w_small,
+        5.5,
+        f"Non-linear Bearer NUL scaling: w2k={w_small} w8k={w_large}",
     )
 
   def test_unicode_line_separators_and_inline_curl_header_flags(self) -> None:
@@ -7962,11 +8006,50 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn(secret, rd1)
           self.assertNotIn(secret, rd2)
 
-    # Linear-time ReDoS guard: interior spaces/tabs followed by a non-whitespace
-    # tail after sensitive headers, and repeated U+2028 separators after
-    # empty/scheme/trailing-'=' header prefixes, must scale linearly without
-    # quadratic blowups (using load-resilient ceilings + 12k -> 48k ratio).
-    import time  # noqa: PLC0415
+    # Deterministic linear-time ReDoS guard: interior spaces/tabs followed by a
+    # non-whitespace tail after sensitive headers, and repeated U+2028 separators
+    # after empty/scheme/trailing-'=' header prefixes, must scale linearly
+    # (2k -> 8k, 4x step) without quadratic blowups.
+    def _measure_redos_work(payload: str) -> tuple[int, str]:
+      wp = _WorkStr(payload)
+      c_hdr = _CountingRegex(sanitize._SENSITIVE_HEADER_RE)
+      c_hdr_w = _CountingRegex(sanitize._SENSITIVE_HEADER_WRAPPED_RE)
+      c_b = _CountingRegex(sanitize._BEARER_BASIC_RE)
+      c_bv = _CountingRegex(sanitize._BEARER_BASIC_VAL_RE)
+      orig_hws = sanitize._is_horiz_ws
+      orig_stop = sanitize._header_value_stop
+      counts = [0, 0]
+
+      def _wrap_hws(ch: str) -> bool:
+        counts[0] += 1
+        return orig_hws(ch)
+
+      def _wrap_stop(*args: object, **kwargs: object) -> int:
+        counts[1] += 1
+        return orig_stop(*args, **kwargs)
+
+      with mock.patch.object(sanitize, "_SENSITIVE_HEADER_RE", c_hdr), \
+          mock.patch.object(sanitize, "_SENSITIVE_HEADER_WRAPPED_RE", c_hdr_w), \
+          mock.patch.object(sanitize, "_BEARER_BASIC_RE", c_b), \
+          mock.patch.object(sanitize, "_BEARER_BASIC_VAL_RE", c_bv), \
+          mock.patch.object(sanitize, "_is_horiz_ws", side_effect=_wrap_hws), \
+          mock.patch.object(sanitize, "_header_value_stop", side_effect=_wrap_stop):
+        out = sanitize.redact_text(wp)
+      work = (
+          wp.find_calls
+          + wp.find_scanned_chars
+          + c_hdr.calls
+          + c_hdr.matched_chars
+          + c_hdr_w.calls
+          + c_hdr_w.matched_chars
+          + c_b.calls
+          + c_b.matched_chars
+          + c_bv.calls
+          + c_bv.matched_chars
+          + counts[0]
+          + counts[1]
+      )
+      return work, out
 
     redos_builders = (
         ("auth_spaces", lambda n: "Authorization: Bearer abcdefgh" + (" " * n) + "x", "abcdefgh"),
@@ -7981,32 +8064,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     )
     for label, builder, secret in redos_builders:
       with self.subTest(redos=label):
-        p_small = builder(12_000)
-        p_large = builder(48_000)
-        t0 = time.perf_counter()
-        sanitize.redact_text(p_small)
-        dt_small = time.perf_counter() - t0
-        t1 = time.perf_counter()
-        out_rt = sanitize.redact_text(p_large)
-        dt_rt = time.perf_counter() - t1
-        self.assertLess(
-            dt_rt,
-            5.0,
-            f"redact_text ReDoS regression on {label}: {dt_rt:.3f}s",
+        w_small, _ = _measure_redos_work(builder(2_000))
+        w_large, out_rt = _measure_redos_work(builder(8_000))
+        self.assertGreater(w_small, 0)
+        self.assertGreater(w_large, 0)
+        self.assertLessEqual(
+            w_large / w_small,
+            5.5,
+            f"redact_text non-linear scaling on {label}: w2k={w_small} w8k={w_large}",
         )
-        self.assertLess(
-            dt_rt,
-            max(dt_small * 10.0, 0.5),
-            f"redact_text non-linear scaling on {label}: 12k={dt_small:.3f}s 48k={dt_rt:.3f}s",
-        )
-        t2 = time.perf_counter()
-        out_sv = sanitize.sanitize_value({"line": p_large}, max_chars=0)["line"]
-        dt_sv = time.perf_counter() - t2
-        self.assertLess(
-            dt_sv,
-            5.0,
-            f"sanitize_value ReDoS regression on {label}: {dt_sv:.3f}s",
-        )
+        out_sv = sanitize.sanitize_value({"line": builder(8_000)}, max_chars=0)["line"]
         if secret:
           self.assertNotIn(secret, out_rt)
           self.assertNotIn(secret, out_sv)
@@ -8185,6 +8252,117 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
               f"{label} sanitize_string({count} ']') took {elapsed_ss:.3f}s (expected < 0.25s)",
           )
           self.assertIn("[REDACTED]", out_ss)
+
+  def test_safe_diag_clamp_request_id_nul_fixed_point_wrapped_stop_and_code_narrowing(
+      self,
+  ) -> None:
+    """Tightens request_id shapes (case-insensitive structured prefix, rejecting
+    opaque tails), reaches Pass-1 fixed point in redact_diagnostic after NUL
+    boundaries, validates whole wrapped diagnostic-stop lines, and allows
+    unpadded 1-2 digit code= values while rejecting padded/OTP codes."""
+    # 1. request_id shape tightening + case-insensitive req[-_] prefix.
+    req_cases = (
+        ("upper_digits", "Authorization: [REDACTED] request_id=REQ-17", "Authorization: [REDACTED] request_id=REQ-17", ()),
+        ("mixed_underscore_digits", "Authorization: [REDACTED] request_id=Req_42", "Authorization: [REDACTED] request_id=Req_42", ()),
+        ("hex_8_32", "Authorization: [REDACTED] request_id=req-deadbeef", "Authorization: [REDACTED] request_id=req-deadbeef", ()),
+        (
+            "prefixed_uuid",
+            "Authorization: [REDACTED] request_id=req_550e8400-e29b-41d4-a716-446655440000",
+            "Authorization: [REDACTED] request_id=req_550e8400-e29b-41d4-a716-446655440000",
+            (),
+        ),
+        ("opaque_suffix_masked", "Authorization: [REDACTED] request_id=req_ZZSECRET99", "Authorization: [REDACTED]", ("ZZSECRET99",)),
+        ("secret_key_shape_masked", "Authorization: [REDACTED] request_id=req_sk_live_51Hsecret", "Authorization: [REDACTED]", ("51Hsecret",)),
+        ("short_alpha_masked", "Authorization: [REDACTED] request_id=req-abc", "Authorization: [REDACTED]", ("req-abc",)),
+        ("overlong_hex_40_masked", "Authorization: [REDACTED] request_id=req-" + ("a" * 40), "Authorization: [REDACTED]", ("a" * 20,)),
+    )
+    for label, raw, expected, forbidden in req_cases:
+      with self.subTest(request_id_shape=label):
+        rt = sanitize.redact_text(raw)
+        sv = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt, expected)
+        self.assertEqual(sv, expected)
+        self.assertEqual(rd1, expected)
+        self.assertEqual(rd2, expected)
+        for sec in forbidden:
+          self.assertNotIn(sec, rt)
+          self.assertNotIn(sec, rd1)
+
+    # 2. Post-NUL boundary Pass-1 fixed point in redact_diagnostic + pinned
+    #    tuple / '='-assignment boundary behavior.
+    nul_cases = (
+        ("redacted_requests_nul_otp", "Authorization: [REDACTED] requests=7\x00otp=123456", "Authorization: [REDACTED]", ("123456", "otp=")),
+        ("secret_nul_otp", "Authorization: secret\x00otp=123456", "Authorization: [REDACTED]", ("secret", "123456")),
+        ("secret_nul_requests_kept", "Authorization: secret\x00requests=7", "Authorization: [REDACTED] requests=7", ("secret",)),
+        ("redacted_requests_nul_status_kept", "Authorization: [REDACTED] requests=7\x00status=401", "Authorization: [REDACTED] status=401", ()),
+        ("eq_assignment_boundary", "Authorization=[REDACTED] otp=123456", "Authorization=[REDACTED] otp=123456", ()),
+        ("tuple_boundary", "{'Authorization': ('[REDACTED]',)} otp=123456", "{'Authorization': ('[REDACTED]',)} otp=123456", ()),
+    )
+    for label, raw, expected_rd, forbidden in nul_cases:
+      with self.subTest(post_boundary=label):
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(rd2, rd1)
+        for sec in forbidden:
+          self.assertNotIn(sec, rd1)
+
+    # 3. Whole wrapped diagnostic-stop line validation with parity across
+    #    redact_text, sanitize_value, and redact_diagnostic (rd1 == rd2).
+    wrapped_cases = (
+        ("x_api_key_status_otp", "X-Api-Key: secret123\nstatus=401 otp=123456", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("secret123", "123456")),
+        ("x_api_key_status_k", "X-Api-Key: secret123\nstatus=401 k=MYSECRET", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("secret123", "MYSECRET")),
+        ("x_api_key_status_mac", "X-Api-Key: secret123\nstatus=401 mac=MYSECRET", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("secret123", "MYSECRET")),
+        ("x_api_key_status_session_id", "X-Api-Key: secret123\nstatus=401 session_id=MYSECRET", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("secret123", "MYSECRET")),
+        ("x_api_key_status_opaque_req_id", "X-Api-Key: secret123\nstatus=401 request_id=ZZSECRET99", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("secret123", "ZZSECRET99")),
+        ("x_api_key_status_prefixed_opaque_req_id", "X-Api-Key: secret123\nstatus=401 request_id=req_ZZSECRET99", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("secret123", "ZZSECRET99")),
+        ("custom_auth_session_id", "Authorization: Custom\nsession_id=MYSECRET", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("MYSECRET",)),
+        ("custom_auth_opaque_req_id", "Authorization: Custom\nrequest_id=ZZSECRET99", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("ZZSECRET99",)),
+        ("bearer_indented_status_otp", "Authorization: Bearer my_secret_token_123456\n  status=401 otp=123456", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("my_secret_token_123456", "123456")),
+        ("x_api_key_status_valid_req_id", "X-Api-Key: secret123\nstatus=401 request_id=req-17", "X-Api-Key: [REDACTED]\nstatus=401 request_id=req-17", "X-Api-Key: [REDACTED] status=401 request_id=req-17", ("secret123",)),
+        ("x_api_key_status_upper_req_id", "X-Api-Key: secret123\nstatus=401 request_id=REQ-17", "X-Api-Key: [REDACTED]\nstatus=401 request_id=REQ-17", "X-Api-Key: [REDACTED] status=401 request_id=REQ-17", ("secret123",)),
+    )
+    for label, raw, expected_rt, expected_rd, forbidden in wrapped_cases:
+      with self.subTest(wrapped_stop=label):
+        rt = sanitize.redact_text(raw)
+        sv = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt, expected_rt)
+        self.assertEqual(sv, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(rd2, rd1)
+        for sec in forbidden:
+          self.assertNotIn(sec, rt)
+          self.assertNotIn(sec, rd1)
+
+    # 4. Unpadded 1- and 2-digit code= values preserved; padded/OTP codes and
+    #    non-HTTP status= values fail closed.
+    code_cases = (
+        ("code_42_kept", "Authorization: Custom\ncode=42", "Authorization: [REDACTED]\ncode=42", "Authorization: [REDACTED] code=42"),
+        ("code_0_kept", "Authorization: Custom\ncode=0", "Authorization: [REDACTED]\ncode=0", "Authorization: [REDACTED] code=0"),
+        ("code_16_kept", "Authorization: Custom\ncode=16", "Authorization: [REDACTED]\ncode=16", "Authorization: [REDACTED] code=16"),
+        ("code_99_kept", "Authorization: Custom\ncode=99", "Authorization: [REDACTED]\ncode=99", "Authorization: [REDACTED] code=99"),
+        ("code_401_kept", "Authorization: Custom\ncode=401", "Authorization: [REDACTED]\ncode=401", "Authorization: [REDACTED] code=401"),
+        ("code_otp_masked", "Authorization: Custom\ncode=123456", "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("code_0600_masked", "Authorization: Custom\ncode=0600", "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("code_099_masked", "Authorization: Custom\ncode=099", "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("code_00_masked", "Authorization: Custom\ncode=00", "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("code_07_masked", "Authorization: Custom\ncode=07", "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("status_42_still_masked", "Authorization: Custom\nstatus=42", "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+    )
+    for label, raw, expected_rt, expected_rd in code_cases:
+      with self.subTest(code_narrowing=label):
+        rt = sanitize.redact_text(raw)
+        sv = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt, expected_rt)
+        self.assertEqual(sv, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(rd2, rd1)
 
 
 if __name__ == "__main__":

@@ -2061,7 +2061,23 @@ _EXACT_REDACTED_TOKEN_RE = re.compile(r"\[REDACTED(?::[a-z0-9-]+)?\]")
 _UUID_ID_VAL_RE = re.compile(
     r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 )
-_REQ_ID_VAL_RE = re.compile(r"req[-_][A-Za-z0-9._-]{1,60}")
+_REQ_ID_VAL_RE = re.compile(
+    r"(?i)req[-_](?:"
+    r"[0-9]{1,20}"
+    r"|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|[0-9a-f]{8,32}"
+    r")"
+)
+_WRAPPED_DIAG_QUOTED_MSG_KEYS = frozenset({
+    "err",
+    "error",
+    "msg",
+    "message",
+    "reason",
+    "detail",
+    "details",
+})
+_DECIMAL_RATIO_VAL_RE = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
 _HEX_TRACE_ID_VAL_RE = re.compile(r"(?i)[0-9a-f]{16}(?:[0-9a-f]{16})?")
 _HEX_SPAN_ID_VAL_RE = re.compile(r"(?i)[0-9a-f]{16}")
 _DIAG_KV_KEY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]{0,63})=")
@@ -2207,12 +2223,16 @@ def _is_valid_safe_diag_kv(
   if allow_redacted_val and _EXACT_REDACTED_TOKEN_RE.fullmatch(val) is not None:
     return True
   if is_http_code_key:
-    return (
-        len(val) == 3
-        and val.isascii()
-        and val.isdigit()
-        and 100 <= int(val) <= 599
-    )
+    if not (val.isascii() and val.isdigit()):
+      return False
+    if len(val) == 3 and 100 <= int(val) <= 599:
+      return True
+    if key_lower == "code":
+      # Allow unpadded 1- or 2-digit non-HTTP codes (e.g., gRPC 0-16, exit
+      # codes 0-99) while rejecting leading-zero padded forms (00, 07, 099,
+      # 0600) and longer numeric strings such as 6-digit OTPs (123456).
+      return val == "0" or (1 <= len(val) <= 2 and val[0] != "0")
+    return False
   if is_numeric_key:
     return val.isascii() and val.isdigit()
   if key_lower == "request_id":
@@ -2230,8 +2250,28 @@ def _is_valid_safe_diag_kv(
   return False
 
 
+def _span_covered_by_interval(
+    starts: Sequence[int], ends: Sequence[int], a: int, b: int
+) -> bool:
+  """True iff `[a, b)` is completely contained in a sorted interval `(starts[i], ends[i])`."""
+  if b <= a or not starts:
+    return False
+  idx = bisect_right(starts, a) - 1
+  return idx >= 0 and ends[idx] >= b
+
+
 def _is_safe_diag_kv_line(
-    text: str, pos: int, line_end: int, closer: str = ""
+    text: str,
+    pos: int,
+    line_end: int,
+    closer: str = "",
+    *,
+    allow_id_keys: bool = False,
+    allow_redacted_val: bool = False,
+    allow_trailing_punct: bool = False,
+    allow_quoted_msg: bool = False,
+    earlier_starts: Sequence[int] = (),
+    earlier_ends: Sequence[int] = (),
 ) -> bool:
   """True iff `text[pos:line_end]` contains only allow-listed safe `key=val` fields."""
   if line_end <= pos or line_end - pos > 512:
@@ -2253,16 +2293,178 @@ def _is_safe_diag_kv_line(
     if eq_pos >= line_end or text[eq_pos] != "=":
       return False
     val_start = eq_pos + 1
+    if val_start >= line_end:
+      return False
+    if allow_quoted_msg and key in _WRAPPED_DIAG_QUOTED_MSG_KEYS:
+      # Support closed same-line raw quotes ("...", '...') and JSON-escaped
+      # double quotes (\"...\") when embedded inside an outer double-quoted
+      # string (`closer == '"'`).
+      q_delim = ""
+      q_pos = val_start
+      if text[val_start] in ('"', "'"):
+        q_delim = text[val_start]
+        q_pos = val_start + 1
+      elif (
+          closer == '"'
+          and val_start + 1 < line_end
+          and text[val_start] == "\\"
+          and text[val_start + 1] == '"'
+      ):
+        q_delim = '\\"'
+        q_pos = val_start + 2
+      if not q_delim:
+        return False
+      closed = False
+      bs = 0
+      while q_pos < line_end:
+        ch = text[q_pos]
+        if ch == "\x00":
+          return False
+        if q_delim == '\\"':
+          if ch == "\\":
+            if (
+                q_pos + 1 < line_end
+                and text[q_pos + 1] == '"'
+                and (bs % 2 == 0)
+            ):
+              q_pos += 2
+              closed = True
+              break
+            bs += 1
+            q_pos += 1
+            continue
+          bs = 0
+          q_pos += 1
+          continue
+        if ch == "\\" and q_delim == '"':
+          bs += 1
+          q_pos += 1
+          continue
+        if ch == q_delim and (bs % 2 == 0):
+          q_pos += 1
+          closed = True
+          break
+        bs = 0
+        q_pos += 1
+      if not closed:
+        return False
+      if allow_trailing_punct and q_pos < line_end and text[q_pos] in ",;":
+        q_pos += 1
+      if q_pos < line_end and not _is_horiz_ws(text[q_pos]):
+        return False
+      scan = q_pos
+      continue
     val_end = val_start
     while val_end < line_end and not _is_horiz_ws(text[val_end]):
       val_end += 1
+    raw_val_end = val_end
     val = text[val_start:val_end]
+    if allow_trailing_punct:
+      while raw_val_end > val_start and text[raw_val_end - 1] in ",;":
+        raw_val_end -= 1
+      val = text[val_start:raw_val_end]
+      if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1]
+    if allow_quoted_msg and key == "ratio":
+      if _DECIMAL_RATIO_VAL_RE.fullmatch(val) is None:
+        return False
+      scan = val_end
+      continue
     if not _is_valid_safe_diag_kv(
-        key, val, allow_id_keys=False, allow_redacted_val=False
+        key,
+        val,
+        allow_id_keys=allow_id_keys,
+        allow_redacted_val=allow_redacted_val,
     ):
-      return False
+      is_allowlisted_key = (
+          key in _CLAMP_SAFE_HTTP_CODE_KEYS
+          or key in _BARE_AUTH_SAFE_NUMERIC_KEYS
+          or (allow_id_keys and key in _CLAMP_SAFE_ID_KEYS)
+      )
+      if not (
+          allow_redacted_val
+          and is_allowlisted_key
+          and _span_covered_by_interval(
+              earlier_starts, earlier_ends, val_start, raw_val_end
+          )
+      ):
+        return False
     scan = val_end
   return tokens > 0
+
+
+def _is_safe_wrapped_diag_stop_line(
+    text: str,
+    content_start: int,
+    next_nul: int,
+    closer: str = "",
+    *,
+    allow_quoted_msg: bool = False,
+    earlier_starts: Sequence[int] = (),
+    earlier_ends: Sequence[int] = (),
+) -> bool:
+  """Validates an entire wrapped diagnostic-stop line and rejects obs-fold continuations."""
+  diag_ln_end = _hard_line_stop_bounded(text, content_start, next_nul)
+  if (
+      diag_ln_end <= content_start
+      or (diag_ln_end < len(text) and text[diag_ln_end] == "\x00")
+      or (
+          diag_ln_end < next_nul
+          and text[diag_ln_end] not in "\r\n\u2028\u2029"
+      )
+  ):
+    return False
+  # If embedded inside a quoted outer string (e.g., JSON `{"err": "...\nerr=\"\""}`),
+  # stop the diagnostic line before the unescaped closing quote.
+  effective_end = diag_ln_end
+  if closer and len(closer) == 1:
+    bs = 0
+    k = content_start
+    while k < diag_ln_end:
+      ch = text[k]
+      if ch == "\\":
+        bs += 1
+        k += 1
+        continue
+      if ch == closer and (bs % 2 == 0):
+        # Stop before outer closer unless this closer opens a raw quoted message.
+        if not (
+            allow_quoted_msg
+            and k > content_start
+            and text[k - 1] == "="
+        ):
+          effective_end = k
+          break
+      bs = 0
+      k += 1
+  if not _is_safe_diag_kv_line(
+      text,
+      content_start,
+      effective_end,
+      closer,
+      allow_id_keys=True,
+      allow_redacted_val=True,
+      allow_trailing_punct=True,
+      allow_quoted_msg=allow_quoted_msg,
+      earlier_starts=earlier_starts,
+      earlier_ends=earlier_ends,
+  ):
+    return False
+  # Fail closed if the immediately following line is an obs-fold continuation.
+  if diag_ln_end < len(text):
+    if (
+        text[diag_ln_end] == "\r"
+        and diag_ln_end + 1 < len(text)
+        and text[diag_ln_end + 1] == "\n"
+    ):
+      after_diag_ln = diag_ln_end + 2
+    elif text[diag_ln_end] in "\r\n\u2028\u2029":
+      after_diag_ln = diag_ln_end + 1
+    else:
+      after_diag_ln = len(text)
+    if after_diag_ln < len(text) and _is_horiz_ws(text[after_diag_ln]):
+      return False
+  return True
 
 
 def _is_bare_auth_safe_diag_stop_line(
@@ -2892,73 +3094,18 @@ def _collect_sensitive_header_spans(
             rejected_scheme_wrap = True
             break
           kv_key = _match_diag_kv_prefix(text, content_start, next_nul, closer)
-          is_diag_stop = False
-          if kv_key in _DIAG_STOP_KEYS:
-            if kv_key in ("status", "code", "retry", "attempt"):
-              # Require a numeric value, no unrecognized trailing tokens on the
-              # same line, and no immediately following obs-fold continuation
-              # so wrapped secrets like `status=SECRETST`, `status=401 SECRET`,
-              # or `status=401\n\tSECRETFOLD` fail closed.
-              diag_ln_end = _hard_line_stop_bounded(text, content_start, next_nul)
-              eq_at = content_start + len(kv_key)
-              if (
-                  eq_at < diag_ln_end
-                  and text[eq_at] == "="
-                  and (diag_ln_end >= len(text) or text[diag_ln_end] != "\x00")
-                  and (
-                      diag_ln_end == next_nul
-                      or text[diag_ln_end] in "\r\n\u2028\u2029"
-                  )
-              ):
-                v_s = eq_at + 1
-                v_e = v_s
-                while v_e < diag_ln_end and not _is_horiz_ws(text[v_e]):
-                  v_e += 1
-                v_tok = text[v_s:v_e].rstrip(",;")
-                if (
-                    len(v_tok) >= 2
-                    and v_tok[0] == v_tok[-1]
-                    and v_tok[0] in ('"', "'")
-                ):
-                  v_tok = v_tok[1:-1]
-                if _is_valid_safe_diag_kv(
-                    kv_key, v_tok, allow_id_keys=False, allow_redacted_val=False
-                ):
-                  # Verify any remaining tokens on this line are also known
-                  # diagnostic stop fields (e.g. `status=401, err="bad"`).
-                  rem = v_e
-                  rest_ok = True
-                  while rem < diag_ln_end:
-                    while rem < diag_ln_end and _is_horiz_ws(text[rem]):
-                      rem += 1
-                    if rem >= diag_ln_end:
-                      break
-                    rk = _match_diag_kv_prefix(text, rem, diag_ln_end, closer)
-                    if rk not in _DIAG_STOP_KEYS:
-                      rest_ok = False
-                      break
-                    while rem < diag_ln_end and not _is_horiz_ws(text[rem]):
-                      rem += 1
-                  # Fail closed if the immediately following line is an obs-fold.
-                  if rest_ok and diag_ln_end < len(text):
-                    if (
-                        text[diag_ln_end] == "\r"
-                        and diag_ln_end + 1 < len(text)
-                        and text[diag_ln_end + 1] == "\n"
-                    ):
-                      after_diag_ln = diag_ln_end + 2
-                    elif text[diag_ln_end] in "\r\n\u2028\u2029":
-                      after_diag_ln = diag_ln_end + 1
-                    else:
-                      after_diag_ln = len(text)
-                    if (
-                        after_diag_ln < len(text)
-                        and _is_horiz_ws(text[after_diag_ln])
-                    ):
-                      rest_ok = False
-                  is_diag_stop = rest_ok
-            else:
-              is_diag_stop = True
+          is_diag_stop = bool(
+              kv_key in _DIAG_STOP_KEYS
+              and _is_safe_wrapped_diag_stop_line(
+                  text,
+                  content_start,
+                  next_nul,
+                  closer,
+                  allow_quoted_msg=True,
+                  earlier_starts=earlier_starts,
+                  earlier_ends=earlier_ends,
+              )
+          )
           if is_diag_stop or _is_bare_auth_safe_diag_stop_line(
               text,
               line_start,
@@ -2999,25 +3146,48 @@ def _collect_sensitive_header_spans(
           ):
             break
           kv_key = _match_diag_kv_prefix(text, content_start, next_nul, closer)
-          if kv_key in _DIAG_STOP_KEYS or (
-              kv_key is not None
-              and (not is_cookie_hdr or not prev_wrapped_col)
+          if kv_key in _DIAG_STOP_KEYS:
+            if _is_safe_wrapped_diag_stop_line(
+                text,
+                content_start,
+                next_nul,
+                closer,
+                allow_quoted_msg=False,
+                earlier_starts=earlier_starts,
+                earlier_ends=earlier_ends,
+            ):
+              break
+            # Unsafe trailing tokens on a diagnostic-stop line (e.g.
+            # `status=401 otp=123456` or `status=401 request_id=ZZSECRET99`):
+            # fail closed and absorb the entire line into the redacted header.
+            mid_value_wrap = False
+          elif kv_key is not None and (
+              not is_cookie_hdr or not prev_wrapped_col
           ):
             break
-          if text.startswith("Traceback ", content_start, next_nul) or (
-              text.startswith('File "', content_start, next_nul)
+          if mid_value_wrap and (
+              text.startswith("Traceback ", content_start, next_nul)
+              or text.startswith('File "', content_start, next_nul)
           ):
             break
         elif is_auth_hdr:
           # Fail closed for wrapped Authorization / Proxy-Authorization lines:
-          # stop only on explicit diagnostic stop keys (e.g. status=401,
-          # err="bad") so custom/parameterized auth continuations and bare
-          # wrapped token chunks are always redacted.
+          # stop only when the entire wrapped line consists of validated
+          # diagnostic stop fields so trailing secrets or unvalidated fields
+          # on a status line are always redacted.
           if prev_trim_end > start and text[prev_trim_end - 1] != "\\":
             kv_key = _match_diag_kv_prefix(
                 text, content_start, next_nul, closer
             )
-            if kv_key in _DIAG_STOP_KEYS:
+            if kv_key in _DIAG_STOP_KEYS and _is_safe_wrapped_diag_stop_line(
+                text,
+                content_start,
+                next_nul,
+                closer,
+                allow_quoted_msg=True,
+                earlier_starts=earlier_starts,
+                earlier_ends=earlier_ends,
+            ):
               break
         ctx.advance_to(text, content_start)
         if saved_quote_stack and not ctx.quote_stack:
@@ -6370,10 +6540,20 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
     cleaned = _redact_diagnostic_pass(cleaned, include_headers=False)
   if "\x1b" in cleaned:
     cleaned = _ANSI_ESCAPE_RE.sub(" ", cleaned)
+  replaced_nul_boundary = False
   if "\x00" in cleaned:
     cleaned = _replace_confirmed_nul_boundaries_with_space(cleaned)
+    replaced_nul_boundary = True
   cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
   cleaned = " ".join(cleaned.split())
+  # Pass 3 (post-NUL boundary normalization): when NUL boundaries were replaced
+  # with spaces, run one bounded header pass so non-allow-listed fields that
+  # sat behind a NUL (e.g., `Authorization: [REDACTED] requests=7\x00otp=123456`)
+  # reach their redacted fixed point on Pass 1 while allow-listed fields stay.
+  if replaced_nul_boundary:
+    cleaned = _redact_diagnostic_pass(
+        cleaned, include_headers=True, allow_wrapped_header_value=True
+    )
   if max_chars > 0 and (len(cleaned) > max_chars or pre_cut):
     if pre_cut:
       safe_end = max(0, len(cleaned) - _PRE_CUT_TAIL_GUARD)
