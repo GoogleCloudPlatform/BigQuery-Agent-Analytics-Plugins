@@ -1887,6 +1887,8 @@ def _quarantine_outbox_file(
       os.close(dst_fd)
       dst_fd = None
       if os.utime not in os.supports_fd:
+        # Best-effort path fallback on platforms lacking fd-based os.utime:
+        # timestamps are restored after close without a trailing fsync.
         try:
           if os.utime in os.supports_follow_symlinks:
             os.utime(q_path, ns=src_ns, follow_symlinks=False)

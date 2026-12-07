@@ -3549,52 +3549,144 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             )
             self.assertTrue(all(dp.exists() for dp in decoy_files))
 
-        # 3. Pass 3 round-robin sharing: a single higher-index colliding-prefix
-        #    decoy (b99999) must not monopolize Pass 3 and starve mid-batch
-        #    survivors {0, 2500} with old_total=5000 under one-row re-enqueue.
-        with self.subTest(case="pass3_high_decoy_does_not_starve_mid_batch_survivors"):
-            bid = "bid:legacy/pass3decoy"
-            clean_bid = "bidlegacypass3decoy"
+        # 3. Pass 3 top-3-by-index round-robin sharing: cleans survivors with
+        #    1 or 2 higher-index decoys (including near-index decoy b9950 above
+        #    survivor b9900 at old_total=12000, {0, 4935} + {50000, 99999}, and
+        #    {0, 4500} + {9000, 12000}).
+        for label, survivors, old_total, decoy_idxs in (
+            ("single_high_decoy_99999", (0, 2500), 5000, (99999,)),
+            ("near_decoy_9950_survivor_9900", (0, 100, 9900), 12000, (9950,)),
+            ("high_4935_two_spread_decoys", (0, 4935), 5000, (50000, 99999)),
+            ("high_4500_two_spread_decoys", (0, 4500), 7000, (9000, 12000)),
+        ):
+            with self.subTest(pass3_decoy_case=label):
+                bid = f"bid:legacy/{label}"
+                clean_bid = f"bidlegacy{label}"
+                legacy_mid: list[Path] = []
+                for idx in survivors:
+                    dig = hashlib.sha256(
+                        f"{bid}:{idx}:{old_total}".encode("utf-8")
+                    ).hexdigest()[:16]
+                    lpath = dest / f"{clean_bid}-b{idx:03d}-{dig}.json"
+                    lpath.write_text(
+                        json.dumps({
+                            "version": 1,
+                            "destination": {"project": "p", "dataset": "d", "table": "t"},
+                            "rows": [make_sample_row(f"evt-p3-{label}-{idx}")],
+                        }),
+                        encoding="utf-8",
+                    )
+                    legacy_mid.append(lpath)
+                high_decoys: list[Path] = []
+                for d_idx in decoy_idxs:
+                    decoy_dig = hashlib.sha256(
+                        f"other!batch:{d_idx}:1000000".encode("utf-8")
+                    ).hexdigest()[:16]
+                    hpath = dest / f"{clean_bid}-b{d_idx:03d}-{decoy_dig}.json"
+                    hpath.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+                    high_decoys.append(hpath)
+
+                published = spool.enqueue_rows(
+                    self.cfg, [make_sample_row(f"evt-new-{label}")], batch_id=bid
+                )
+                self.assertEqual(len(published), 1)
+                for lp in legacy_mid:
+                    self.assertFalse(
+                        lp.exists(),
+                        f"Legacy survivor {lp.name} starved under {label}",
+                    )
+                self.assertTrue(all(hp.exists() for hp in high_decoys))
+
+        # 3b. Bounded O(1) 3-slot cap: >= 3 higher-index decoys above all
+        #     survivors exceed Pass 3's 3-slot cap without unbounded probing
+        #     (strictly <= 8192 legacy probes) and leave unrelated decoys intact.
+        with self.subTest(case="three_high_decoys_respect_o1_3slot_bound"):
+            bid = "bid:legacy/threehighbound"
+            clean_bid = "bidlegacythreehighbound"
             old_total = 5000
-            legacy_mid: list[Path] = []
             for idx in (0, 2500):
                 dig = hashlib.sha256(
                     f"{bid}:{idx}:{old_total}".encode("utf-8")
                 ).hexdigest()[:16]
-                lpath = dest / f"{clean_bid}-b{idx:03d}-{dig}.json"
-                lpath.write_text(
-                    json.dumps({
-                        "version": 1,
-                        "destination": {"project": "p", "dataset": "d", "table": "t"},
-                        "rows": [make_sample_row(f"evt-p3-{idx}")],
-                    }),
-                    encoding="utf-8",
+                (dest / f"{clean_bid}-b{idx:03d}-{dig}.json").write_text(
+                    '{"version":1,"rows":[]}', encoding="utf-8"
                 )
-                legacy_mid.append(lpath)
-            decoy_dig = hashlib.sha256(
-                b"other!batch:99999:100000"
+            bound_decoys: list[Path] = []
+            for d_idx in (99997, 99998, 99999):
+                d_dig = hashlib.sha256(
+                    f"other!batch:{d_idx}:1000000".encode("utf-8")
+                ).hexdigest()[:16]
+                dp = dest / f"{clean_bid}-b{d_idx:03d}-{d_dig}.json"
+                dp.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+                bound_decoys.append(dp)
+            orig_sha256 = hashlib.sha256
+            legacy_probes = [0]
+
+            def _count_legacy_probes(data: bytes = b"") -> Any:
+                if isinstance(data, (bytes, bytearray)) and data.count(b":") >= 3:
+                    legacy_probes[0] += 1
+                return orig_sha256(data)
+
+            with mock.patch.object(spool.hashlib, "sha256", side_effect=_count_legacy_probes):
+                published = spool.enqueue_rows(
+                    self.cfg, [make_sample_row("evt-new-3bound")], batch_id=bid
+                )
+            self.assertEqual(len(published), 1)
+            self.assertLessEqual(legacy_probes[0], 8192)
+            self.assertTrue(all(dp.exists() for dp in bound_decoys))
+
+        # 4. Pass 2 max_seen_idx window reach: a lone low-index survivor (idx=0)
+        #    with old_total=10000 paired with a near-top decoy/sibling (idx=9950)
+        #    must resolve via Pass 2's [max_seen_idx + 1, max_seen_idx + 64]
+        #    window well under the 8192-probe cap.
+        with self.subTest(case="pass2_max_seen_idx_window_idx0_total10000_decoy9950"):
+            bid = "bid:legacy/maxseen10k"
+            clean_bid = "bidlegacymaxseen10k"
+            old_total = 10000
+            surv_dig = hashlib.sha256(
+                f"{bid}:0:{old_total}".encode("utf-8")
             ).hexdigest()[:16]
-            high_decoy = dest / f"{clean_bid}-b99999-{decoy_dig}.json"
-            high_decoy.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+            surv_0 = dest / f"{clean_bid}-b000-{surv_dig}.json"
+            surv_0.write_text(
+                json.dumps({
+                    "version": 1,
+                    "destination": {"project": "p", "dataset": "d", "table": "t"},
+                    "rows": [make_sample_row("evt-maxseen-0")],
+                }),
+                encoding="utf-8",
+            )
+            decoy_dig = hashlib.sha256(
+                b"other!batch:9950:999999"
+            ).hexdigest()[:16]
+            decoy_9950 = dest / f"{clean_bid}-b9950-{decoy_dig}.json"
+            decoy_9950.write_text('{"version":1,"rows":[]}', encoding="utf-8")
 
             published = spool.enqueue_rows(
-                self.cfg, [make_sample_row("evt-new-p3decoy")], batch_id=bid
+                self.cfg, [make_sample_row("evt-new-maxseen")], batch_id=bid
             )
             self.assertEqual(len(published), 1)
-            for lp in legacy_mid:
-                self.assertFalse(
-                    lp.exists(),
-                    f"Legacy mid-batch survivor {lp.name} starved by high decoy",
-                )
-            self.assertTrue(high_decoy.exists())
+            self.assertFalse(
+                surv_0.exists(),
+                "Lone idx=0 survivor with old_total=10000 and decoy=9950 was missed",
+            )
+            self.assertTrue(decoy_9950.exists())
 
-        # 4. Pass 2b default-range resume: when low-index decoys fill the 4096
-        #    Pass 1 budget under large default_max_legacy_total (D=4096 and
-        #    D=1024), remaining default-range candidates resume after Pass 2
-        #    using the global 8192-probe cap and clean up the real survivor.
+        # 5. Pass 2b default-range resume isolation: Pass 3 starts above
+        #    default_max_legacy_total and low-index max_seen_idx probing runs
+        #    after Pass 2b, so all four subcases below require Pass 2b (and
+        #    d4096_b30_margin_with_high_decoy pins that low-index max_seen_idx
+        #    probes do not starve Pass 2b under D=4096 + b99999 + b40 + b0..b9).
         for label, n_rows, decoy_idxs, survivor_idx, old_total in (
             ("d4096_decoys_0_2_survivor_1", 4096, (0, 2), 1, 100),
             ("d1024_decoys_0_9_survivor_5", 1024, (0, 1, 2, 3, 4, 6, 7, 8, 9), 5, 500),
+            ("d2048_decoys_0_4_survivor_1", 2048, (0, 2, 3, 4), 1, 1500),
+            (
+                "d4096_b30_margin_with_high_decoy",
+                4096,
+                (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 40, 99999),
+                30,
+                3000,
+            ),
         ):
             with self.subTest(pass2b_case=label):
                 bid = f"bid:legacy/{label}"
@@ -3693,7 +3785,7 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                 finally:
                     in_repair[0] = False
 
-            def _watch_repair_reads(d: Path) -> Any:
+            def _watch_repair_reads(d: Path, **kwargs: Any) -> Any:
                 if d == dest_race and in_repair[0]:
                     repair_reads[0] += 1
                     if repair_reads[0] == 2:
@@ -3715,7 +3807,7 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                                 "lease_id": "lease-newer-b",
                             },
                         )
-                return real_read(d)
+                return real_read(d, **kwargs)
 
             with mock.patch.object(
                 drainer, "_acquire_status_lock", side_effect=_miss_then_locked
@@ -3905,6 +3997,218 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             self.assertIsNotNone(st_live)
             self.assertEqual(st_live["outcome"], "locked")
             self.assertEqual(st_live["status_seq"], 2)
+
+        # 4. Real open/read OSError (chmod 0o000 on non-root POSIX + mocked
+        #    os.open EACCES/EIO cross-platform) through spool.read_drain_status
+        #    with raise_on_read_error=True fails closed without overwriting
+        #    .drain_status.json, while missing and corrupt JSON still repair.
+        with self.subTest(case="repair_real_open_read_oserror_fails_closed"):
+            import errno  # noqa: PLC0415
+
+            for err_label, err_exc in (
+                ("os_open_eacces", PermissionError(errno.EACCES, "Permission denied")),
+                ("os_open_eio", OSError(errno.EIO, "Input/output error")),
+            ):
+                with self.subTest(err=err_label):
+                    dest_err = Path(self.tmp.name) / f"repair_{err_label}_dest"
+                    dest_err.mkdir(mode=0o700)
+                    acq_n = [0]
+                    in_repair = [False]
+
+                    @contextlib.contextmanager
+                    def _miss_then_repair_lock(
+                        d: Path,
+                        *,
+                        wait_s: float = 0.5,
+                        _dst: Path = dest_err,
+                        _cnt: list[int] = acq_n,
+                        _flag: list[bool] = in_repair,
+                    ) -> Any:
+                        _cnt[0] += 1
+                        if _cnt[0] == 1:
+                            yield False
+                            return
+                        real_write(
+                            _dst,
+                            {
+                                "last_run_at": time.time(),
+                                "status_seq": 3,
+                                "outcome": "ok",
+                                "rows_sent": 4,
+                                "rows_dead_lettered": 0,
+                                "files_drained": 1,
+                                "files_retried": 0,
+                                "pending_remaining": 0,
+                                "pending_count_complete": True,
+                                "scan_timed_out": False,
+                                "last_error": None,
+                                "lease_id": "lease-newer-x",
+                            },
+                        )
+                        _flag[0] = True
+                        try:
+                            yield True
+                        finally:
+                            _flag[0] = False
+
+                    real_os_open = os.open
+
+                    def _fail_status_open(
+                        path: Any,
+                        flags: int,
+                        mode: int = 0o777,
+                        *,
+                        dir_fd: int | None = None,
+                        _dst: Path = dest_err,
+                        _flag: list[bool] = in_repair,
+                        _exc: OSError = err_exc,
+                    ) -> int:
+                        if _flag[0] and str(path) == str(spool.status_file(_dst)):
+                            raise _exc
+                        if dir_fd is not None:
+                            return real_os_open(path, flags, mode, dir_fd=dir_fd)
+                        return real_os_open(path, flags, mode)
+
+                    with mock.patch.object(
+                        drainer,
+                        "_acquire_status_lock",
+                        side_effect=_miss_then_repair_lock,
+                    ):
+                        with mock.patch.object(
+                            spool.os, "open", side_effect=_fail_status_open
+                        ):
+                            ok = drainer._persist_drain_status(
+                                dest_err,
+                                timeout_stats,
+                                lease_id="lease-old-a",
+                                deadline=time.monotonic() - 0.1,
+                            )
+                    self.assertTrue(ok)
+                    st_err = real_read(dest_err)
+                    self.assertIsNotNone(st_err)
+                    self.assertEqual(st_err["outcome"], "ok")
+                    self.assertEqual(st_err["lease_id"], "lease-newer-x")
+
+            # Real chmod 0o000 unreadable file test on non-root POSIX.
+            if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0:
+                dest_chmod = Path(self.tmp.name) / "repair_chmod000_dest"
+                dest_chmod.mkdir(mode=0o700)
+                status_p = spool.status_file(dest_chmod)
+                acq_c = [0]
+
+                @contextlib.contextmanager
+                def _miss_then_chmod000(d: Path, *, wait_s: float = 0.5) -> Any:
+                    acq_c[0] += 1
+                    if acq_c[0] == 1:
+                        yield False
+                        return
+                    real_write(
+                        dest_chmod,
+                        {
+                            "last_run_at": time.time(),
+                            "status_seq": 3,
+                            "outcome": "ok",
+                            "rows_sent": 5,
+                            "rows_dead_lettered": 0,
+                            "files_drained": 1,
+                            "files_retried": 0,
+                            "pending_remaining": 0,
+                            "pending_count_complete": True,
+                            "scan_timed_out": False,
+                            "last_error": None,
+                            "lease_id": "lease-newer-chmod",
+                        },
+                    )
+                    os.chmod(status_p, 0o000)
+                    yield True
+
+                try:
+                    with mock.patch.object(
+                        drainer,
+                        "_acquire_status_lock",
+                        side_effect=_miss_then_chmod000,
+                    ):
+                        ok = drainer._persist_drain_status(
+                            dest_chmod,
+                            timeout_stats,
+                            lease_id="lease-old-a",
+                            deadline=time.monotonic() - 0.1,
+                        )
+                    self.assertTrue(ok)
+                    # read_drain_status(raise_on_read_error=True) raises PermissionError,
+                    # default raise_on_read_error=False still returns None.
+                    self.assertIsNone(real_read(dest_chmod))
+                    with self.assertRaises(PermissionError):
+                        real_read(dest_chmod, raise_on_read_error=True)
+                finally:
+                    if status_p.exists():
+                        os.chmod(status_p, 0o600)
+                st_chmod = real_read(dest_chmod)
+                self.assertIsNotNone(st_chmod)
+                self.assertEqual(st_chmod["outcome"], "ok")
+                self.assertEqual(st_chmod["lease_id"], "lease-newer-chmod")
+
+        # 5. Missing, corrupt, and deeply nested JSON (RecursionError) status
+        #    files return None under raise_on_read_error=False/True and trigger
+        #    follow-up repair cleanly.
+        for label, setup_mode in (
+            ("missing_status_repairs", "missing"),
+            ("corrupt_json_repairs", "corrupt"),
+            ("deeply_nested_json_recursion_error_repairs", "nested"),
+        ):
+            with self.subTest(repair_missing_or_corrupt=label):
+                dest_mc = Path(self.tmp.name) / f"repair_{label}_dest"
+                dest_mc.mkdir(mode=0o700)
+                if setup_mode == "nested":
+                    spool.status_file(dest_mc).write_text("[" * 20000, encoding="utf-8")
+                    self.assertIsNone(real_read(dest_mc, raise_on_read_error=False))
+                    self.assertIsNone(real_read(dest_mc, raise_on_read_error=True))
+                    with mock.patch.object(
+                        spool.json, "loads", side_effect=RecursionError("max depth")
+                    ):
+                        self.assertIsNone(real_read(dest_mc, raise_on_read_error=False))
+                        self.assertIsNone(real_read(dest_mc, raise_on_read_error=True))
+                acq_mc = [0]
+
+                @contextlib.contextmanager
+                def _miss_then_corrupt_or_remove(
+                    d: Path,
+                    *,
+                    wait_s: float = 0.5,
+                    _dst: Path = dest_mc,
+                    _mode: str = setup_mode,
+                    _cnt: list[int] = acq_mc,
+                ) -> Any:
+                    _cnt[0] += 1
+                    if _cnt[0] == 1:
+                        yield False
+                        return
+                    sp = spool.status_file(_dst)
+                    if _mode == "missing":
+                        if sp.exists():
+                            sp.unlink()
+                    elif _mode == "nested":
+                        sp.write_text("[" * 20000, encoding="utf-8")
+                    else:
+                        sp.write_text("{corrupt-json", encoding="utf-8")
+                    yield True
+
+                with mock.patch.object(
+                    drainer,
+                    "_acquire_status_lock",
+                    side_effect=_miss_then_corrupt_or_remove,
+                ):
+                    ok = drainer._persist_drain_status(
+                        dest_mc,
+                        timeout_stats,
+                        lease_id="lease-repair-mc",
+                        deadline=time.monotonic() - 0.1,
+                    )
+                self.assertTrue(ok)
+                st_mc = real_read(dest_mc, raise_on_read_error=True)
+                self.assertIsNotNone(st_mc)
+                self.assertEqual(st_mc["outcome"], "timeout")
+                self.assertEqual(st_mc["lease_id"], "lease-repair-mc")
 
 
 class SqlArtifactsTests(unittest.TestCase):

@@ -329,11 +329,25 @@ def _persist_drain_status(
     ) -> dict[str, Any] | None:
         prev_seq = max(0, int(min_seq))
         existing: Any = None
+        read_error = False
         try:
-            existing = _spool.read_drain_status(dest_dir)
-        except OSError:
+            if repair_written_seq is not None:
+                existing = _spool.read_drain_status(
+                    dest_dir, raise_on_read_error=True
+                )
+            else:
+                existing = _spool.read_drain_status(dest_dir)
+        except FileNotFoundError:
             existing = None
+        except OSError:
+            # Non-ENOENT stat/open/read errors fail closed on follow-up repair
+            # so a transient permission/I/O error cannot overwrite a newer
+            # lease; missing and corrupt JSON files still return None and repair.
+            existing = None
+            read_error = True
         if repair_written_seq is not None:
+            if read_error:
+                return None
             needs_repair, cur_seq = _should_repair_status(
                 existing, repair_written_seq
             )
@@ -391,6 +405,7 @@ def _persist_drain_status(
             ) as got_followup:
                 if not got_followup:
                     return
+                # Best-effort advisory check of .drainer.lock's stamped lease.
                 live_lock_lease = _read_lock_lease_id(dest_dir)
                 if live_lock_lease and (
                     not holder_lease or live_lock_lease != holder_lease
