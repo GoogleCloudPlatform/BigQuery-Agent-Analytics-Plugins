@@ -4553,6 +4553,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
             "tag:.",
             "(tag:)",
             "TAG:",
+            "tag: branch",
             "branch:",
             "branch:.",
             "(branch:)",
@@ -4603,19 +4604,21 @@ class TestRenovateRuntimePins(unittest.TestCase):
                         ("github-releases", "github-tags"),
                     ),
                 )
-        self.assertEqual(
-            TestWorkflowRunners._extract_action_ref_from_value(
-                f"org/repo/.github/workflows/ci.yml@{wf_sha}",
-                trailing_comment="tag",
-            ),
-            (
-                "org/repo",
-                "workflow",
-                wf_sha,
-                "tag",
-                ("github-digest",),
-            ),
-        )
+        for ctrl_branch_comment in ("tag", "tag branch", "branch:main"):
+            with self.subTest(wf_branch_control_comment=ctrl_branch_comment):
+                self.assertEqual(
+                    TestWorkflowRunners._extract_action_ref_from_value(
+                        f"org/repo/.github/workflows/ci.yml@{wf_sha}",
+                        trailing_comment=ctrl_branch_comment,
+                    ),
+                    (
+                        "org/repo",
+                        "workflow",
+                        wf_sha,
+                        ctrl_branch_comment,
+                        ("github-digest",),
+                    ),
+                )
 
         # Hyphenated and other version tags (v3, v3-node20, v4.2.0, v1_rc1,
         # 1.2.3, 2025-01-01, 3-node20) map to github-releases/github-tags,
@@ -10805,10 +10808,6 @@ class TestWorkflowRunners(unittest.TestCase):
             if comment_tokens:
                 first_tok = comment_tokens[0]
                 first_clean = first_tok.strip(token_edge_strip_chars)
-                first_raw_key = first_tok.strip(explicit_tag_strip_chars).lower()
-                is_degenerate_key_prefix = first_raw_key.startswith(
-                    ("tag:", "tag=", "branch:", "branch=")
-                )
                 if _is_tag_or_version(first_clean.lstrip("@")):
                     return ("github-releases", "github-tags")
                 has_later_explicit_tag = _has_explicit_tag_override(
@@ -10869,8 +10868,15 @@ class TestWorkflowRunners(unittest.TestCase):
                         wrapper_strip_chars + "-–—/|=→*"
                     ).lower()
                     break
+                # Explicit tags and `branch<sep><name>` already returned above;
+                # gating the late generic-branch fallback on `not has_key_prefix`
+                # blocks bare/malformed key prefixes (e.g. `tag:`, `branch:`).
+                first_raw_key = first_tok.strip(explicit_tag_strip_chars).lower()
+                has_key_prefix = first_raw_key.startswith(
+                    ("tag:", "tag=", "branch:", "branch=")
+                )
                 if (
-                    not is_degenerate_key_prefix
+                    not has_key_prefix
                     and _is_branch(first_clean)
                     and not has_later_tag_or_version
                     and (
@@ -15722,6 +15728,7 @@ class TestWorkflowRunners(unittest.TestCase):
             "tag:.",
             "(tag:)",
             "TAG:",
+            "tag: branch",
             "branch:",
             "branch:.",
             "(branch:)",
