@@ -18,56 +18,241 @@ configurable pricing view in [`sql/model_pricing.sql`](../../sql/model_pricing.s
 
 1. **Populated `agent_events` v2 table**: Events written by the
    `bigquery-agent-analytics-antigravity` plugin into
-   `{PROJECT}.{DATASET}.{TABLE}` (schema in
+   `{PROJECT}.{RAW_DATASET}.{TABLE}` (schema in
    [`sql/agent_events_ddl.sql`](../../sql/agent_events_ddl.sql)).
 2. **BigQuery CLI (`bq`) or BigQuery Studio** with permissions to create views
-   and tables in `{PROJECT}.{DATASET}` (`roles/bigquery.dataEditor` and
-   `roles/bigquery.jobUser`).
+   and tables in `{PROJECT}.{RAW_DATASET}` and `{PROJECT}.{DATASET}`
+   (`roles/bigquery.dataEditor` and `roles/bigquery.jobUser`). For Recipe C
+   (`DATASET != RAW_DATASET`), `CREATE [OR REPLACE] VIEW` **always** validates
+   `bigquery.tables.getData` on referenced views
+   (`{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`) at creation time—even
+   *before* Authorized View registration—so `roles/bigquery.dataEditor` on
+   `{DATASET}` alone is not enough to create or replace the 4 rollup views:
+   - **Delegated `{DATASET}` deployer (`roles/bigquery.dataEditor` on `{DATASET}`
+     + `roles/bigquery.jobUser`, zero `{RAW_DATASET}` access):** Cannot create or
+     replace `v_antigravity_events_dedup` or the 4 rollup views (before or after
+     authorization). **Once** the `{RAW_DATASET}` owner has deployed
+     `v_antigravity_events_dedup` and created + authorized the 4 rollup views on
+     `{RAW_DATASET}`, this delegated deployer *can* create and update
+     `antigravity_model_pricing` and `v_antigravity_daily_estimated_cost` in
+     `{DATASET}` (reading the already-authorized
+     `v_antigravity_daily_usage_by_model`).
+   - **Individually authorized rollup view permissions (`{RAW_DATASET}` vs.
+     `{DATASET}`):** Because the 4 rollup views are registered individually as
+     Authorized Views on `{PROJECT}.{RAW_DATASET}`, updating their query via
+     `CREATE OR REPLACE VIEW` requires **`bigquery.datasets.update`** on the
+     source dataset **`{RAW_DATASET}`** under default dataset ACLs—or
+     **`bigquery.datasets.setIamPolicy`** on `{RAW_DATASET}` under fine-grained
+     dataset ACLs or Dataplex-managed datasets—**even though the existing
+     Authorized View entry on `{RAW_DATASET}` survives `CREATE OR REPLACE VIEW`**
+     (see [BigQuery Authorized Views required permissions](https://cloud.google.com/bigquery/docs/authorized-views#required_permissions)):
+     * **On `{DATASET}`** (the reporting dataset containing the views):
+       `roles/bigquery.dataEditor` (`bigquery.tables.create`,
+       `bigquery.tables.update`, `bigquery.datasets.get`) already covers
+       creating and replacing the views there—no extra
+       `bigquery.datasets.update` grant on `{DATASET}` is needed for routine
+       view SQL upgrades.
+     * **On `{RAW_DATASET}`** (the restricted source dataset the views read
+       from): Even a deployer who holds `roles/bigquery.dataViewer`
+       (`bigquery.tables.getData`) on `{RAW_DATASET}` (enough to `CREATE` the 4
+       rollup views *before* authorization) still cannot run
+       `CREATE OR REPLACE VIEW` on any of the 4 individually authorized rollup
+       views *after* authorization without `bigquery.datasets.update` (default
+       dataset ACLs) or `bigquery.datasets.setIamPolicy` (fine-grained dataset
+       ACLs / Dataplex-managed datasets) plus `bigquery.datasets.get` on
+       `{PROJECT}.{RAW_DATASET}`.
+   - **Who runs view upgrades:**
+     * **Full §2 deploy / upgrading both `v_antigravity_events_dedup` (in
+       `{RAW_DATASET}`) and the 4 authorized rollup views (in `{DATASET}`):**
+       Must be run by the `{RAW_DATASET}` owner—or owner-scoped Terraform/CI
+       automation holding `roles/bigquery.dataOwner` on `{RAW_DATASET}` (or
+       under **default dataset ACLs**, `roles/bigquery.dataEditor` + minimal
+       custom `{bigquery.datasets.update}`, since `roles/bigquery.dataEditor`
+       already includes `datasets.get`, `tables.getData`, `tables.create`, and
+       `tables.update`; under **fine-grained dataset ACLs** or Dataplex
+       management, also add `bigquery.datasets.setIamPolicy`, which
+       `roles/bigquery.dataOwner` covers) **plus** `roles/bigquery.dataEditor`
+       on `{DATASET}` (prefer these scoped roles over broad
+       `roles/bigquery.admin`).
+     * **Authorized View registration or replacing only the 4 individually
+       authorized rollup views** (when `v_antigravity_events_dedup` is
+       unchanged):
+       - **Default dataset ACLs:** `roles/bigquery.dataViewer` + minimal custom
+         `{bigquery.datasets.get, bigquery.datasets.update}` (or
+         `roles/bigquery.dataOwner`) on **`{PROJECT}.{RAW_DATASET}`** **plus**
+         `roles/bigquery.dataEditor` on `{DATASET}` suffices for **both**
+         initial Authorized View registration and later `CREATE OR REPLACE VIEW`
+         upgrades of the 4 authorized rollup views (`roles/bigquery.dataViewer`
+         alone on `{RAW_DATASET}` is not enough once authorized, and no extra
+         `bigquery.datasets.update` grant on `{DATASET}` is needed).
+       - **Fine-grained dataset ACLs (or Dataplex-managed datasets):** **Both**
+         initial Authorized View registration **and** later
+         `CREATE OR REPLACE VIEW` upgrades of the 4 authorized rollup views
+         require `roles/bigquery.dataViewer` + **`bigquery.datasets.setIamPolicy`**
+         (or `roles/bigquery.dataOwner`) on **`{PROJECT}.{RAW_DATASET}`**
+         (`roles/bigquery.dataViewer` already includes `bigquery.datasets.get`,
+         `bigquery.tables.getData`, and `bigquery.datasets.getIamPolicy`) **plus**
+         `roles/bigquery.dataEditor` (`bigquery.tables.create`,
+         `bigquery.tables.update`, `bigquery.datasets.get`) on `{DATASET}` (add
+         `roles/bigquery.dataEditor` on `{RAW_DATASET}` as well if also
+         deploying or updating `v_antigravity_events_dedup`). For CLI ACL-only reads/updates under fine-grained
+         dataset ACLs, use `bq show --dataset_view=ACL` (`datasets.get` with
+         `datasetView=ACL`) and `bq update --update_mode=UPDATE_ACL`
+         (`datasets.patch` with `updateMode=UPDATE_ACL`); full-resource
+         `datasets.update` (unlike `datasets.patch` with
+         `updateMode=UPDATE_ACL`), as well as Dataplex-managed datasets when
+         fine-grained ACLs are disabled, still checks `bigquery.datasets.update`
+         alongside `bigquery.datasets.setIamPolicy`.
+     * Do not instruct a delegated `{DATASET}` deployer lacking the
+       `{RAW_DATASET}` permissions above to run `CREATE OR REPLACE VIEW` on the
+       4 authorized rollup views on their own.
 3. **Looker Studio viewer access**: Dashboard builders and viewers need
    `roles/bigquery.jobUser` on the querying project and
-   `roles/bigquery.dataViewer` on the reporting dataset (see
-   [`examples/README.md`](../../examples/README.md) for least-privilege IAM and
-   Authorized View isolation).
+   `roles/bigquery.dataViewer` on the reporting dataset `{DATASET}` (see §2
+   below and [`examples/README.md`](../../examples/README.md) Recipe C for
+   least-privilege IAM and Authorized View isolation).
 
 ## 2. One-Minute View Deployment
 
-Deploy the views in exact dependency order (`v_antigravity_events_dedup` first,
-daily rollup views second, and `model_pricing.sql` last because
-`v_antigravity_daily_estimated_cost` joins `v_antigravity_daily_usage_by_model`
-with `antigravity_model_pricing`). Re-running this loop is safe and
-non-destructive: `sql/model_pricing.sql` uses `CREATE TABLE IF NOT EXISTS` and
-an insert-only `MERGE`, so customized rates in `antigravity_model_pricing` are
-preserved.
+### First: Choose Your Audience & Dataset Isolation
+
+Before deploying views, decide who will view the dashboard:
+
+| Audience | Dataset Layout | What Viewers Can Read |
+| --- | --- | --- |
+| **Trusted engineering team** (allowed to inspect raw prompts, tool results, and `attributes`, or **every retained raw row** in `agent_events` is already sanitized) | **Single dataset**: `RAW_DATASET="${DATASET}"` (e.g., both `agent_analytics`) | Dataset-wide `roles/bigquery.dataViewer` grants read access to **both** the rollup views **and** raw `agent_events` / `v_antigravity_events_dedup` (`content`, `attributes`, `error_message`). Do **not** rely on current `metadata_only` ingestion alone: switching an existing install from `full` to `metadata_only` only sanitizes newly written rows (historical `full`-mode prompts remain readable until purged or aged out), and `agent_events` may also hold rows from other writers sharing the table. |
+| **Aggregate-only viewers** (leadership, FinOps, platform teams, or broad engineering where raw prompts must stay restricted) | **Separate reporting dataset (Recipe C)**: `RAW_DATASET="agent_analytics_raw"`, `DATASET="agent_analytics_reporting"` | Keep `agent_events` and `v_antigravity_events_dedup` in `RAW_DATASET`, deploy the 4 rollup views + pricing table/view in `DATASET`, authorize the 4 rollup views on `RAW_DATASET`, and grant viewers `roles/bigquery.dataViewer` on `DATASET` only (see [`examples/README.md`](../../examples/README.md) Recipe C). |
+
+The 4 rollup views (`v_antigravity_daily_usage_by_project`,
+`v_antigravity_daily_usage_by_model`, `v_antigravity_daily_usage_by_user`, and
+`v_antigravity_tool_health`) use a `{RAW_DATASET}` placeholder on their `FROM`
+clause so **both** single-dataset and Recipe C deployments run cleanly with
+zero manual SQL edits.
+
+### Deploy Views in Dependency Order (Fail-Fast)
+
+Deploy `v_antigravity_events_dedup` into `${RAW_DATASET}` first, the 4 rollup
+views into `${DATASET}` second, and `model_pricing.sql` into `${DATASET}` last
+(because `v_antigravity_daily_estimated_cost` joins
+`v_antigravity_daily_usage_by_model` with `antigravity_model_pricing`).
+Re-running this script is safe and non-destructive: `sql/model_pricing.sql`
+uses `CREATE TABLE IF NOT EXISTS` and an insert-only `MERGE`, so customized
+rates in `antigravity_model_pricing` are preserved.
 
 ```bash
+set -euo pipefail
+
 export PROJECT="my-gcp-project"
-export DATASET="agent_analytics"
+# Dataset holding raw `agent_events` and `v_antigravity_events_dedup`:
+export RAW_DATASET="agent_analytics"
+# Reporting dataset for aggregated views & pricing:
+#   - Single-dataset setup: keep DATASET="${RAW_DATASET}"
+#   - Aggregate-only viewers (Recipe C): set DATASET="agent_analytics_reporting"
+export DATASET="${RAW_DATASET}"
 export TABLE="agent_events"
 
+echo "Deploying plugins/antigravity/sql/views/v_antigravity_events_dedup.sql into ${RAW_DATASET}..."
+dedup_sql="$(
+  python3 -B - plugins/antigravity/sql/views/v_antigravity_events_dedup.sql \
+    "${PROJECT}" "${RAW_DATASET}" "${TABLE}" <<'PY'
+import pathlib, sys
+src, project, raw_dataset, table = sys.argv[1:5]
+sql = pathlib.Path(src).read_text(encoding="utf-8")
+sys.stdout.write(
+    sql.replace("{PROJECT}", project)
+       .replace("{DATASET}", raw_dataset)
+       .replace("{TABLE}", table)
+)
+PY
+)"
+bq --project_id="${PROJECT}" query --use_legacy_sql=false <<<"${dedup_sql}"
+
 for sql_file in \
-  plugins/antigravity/sql/views/v_antigravity_events_dedup.sql \
   plugins/antigravity/sql/views/v_antigravity_daily_usage_by_project.sql \
   plugins/antigravity/sql/views/v_antigravity_daily_usage_by_model.sql \
   plugins/antigravity/sql/views/v_antigravity_daily_usage_by_user.sql \
   plugins/antigravity/sql/views/v_antigravity_tool_health.sql \
   plugins/antigravity/sql/model_pricing.sql; do
-  echo "Deploying ${sql_file}..."
-  python3 -B - "${sql_file}" "${PROJECT}" "${DATASET}" "${TABLE}" <<'PY' \
-    | bq --project_id="${PROJECT}" query --use_legacy_sql=false
+  echo "Deploying ${sql_file} into ${DATASET} (reading dedup view from ${RAW_DATASET})..."
+  rendered_sql="$(
+    python3 -B - "${sql_file}" "${PROJECT}" "${RAW_DATASET}" "${DATASET}" <<'PY'
 import pathlib, sys
-src, project, dataset, table = sys.argv[1:5]
+src, project, raw_dataset, dataset = sys.argv[1:5]
 sql = pathlib.Path(src).read_text(encoding="utf-8")
-sql = sql.replace("{PROJECT}", project).replace("{DATASET}", dataset).replace("{TABLE}", table)
-sys.stdout.write(sql)
+sys.stdout.write(
+    sql.replace("{PROJECT}", project)
+       .replace("{RAW_DATASET}", raw_dataset)
+       .replace("{DATASET}", dataset)
+)
 PY
+  )"
+  bq --project_id="${PROJECT}" query --use_legacy_sql=false <<<"${rendered_sql}"
 done
 ```
+
+For Recipe C (`DATASET != RAW_DATASET`), `CREATE [OR REPLACE] VIEW` **always**
+validates `bigquery.tables.getData` on `${RAW_DATASET}.v_antigravity_events_dedup`
+at creation time—even *before* Authorized View registration. A delegated
+`${DATASET}` deployer holding only `roles/bigquery.dataEditor` on `${DATASET}` +
+`roles/bigquery.jobUser` (zero `${RAW_DATASET}` access) cannot create or replace
+`v_antigravity_events_dedup` or the 4 rollup views, but **once** the
+`${RAW_DATASET}` owner deploys `v_antigravity_events_dedup` and creates +
+authorizes the 4 rollup views on `${RAW_DATASET}` (required before granting
+viewers `roles/bigquery.dataViewer` on `${DATASET}`), that delegated deployer
+*can* create and update `antigravity_model_pricing` and
+`v_antigravity_daily_estimated_cost` in `${DATASET}`. Because the 4 rollup views
+are registered individually as Authorized Views on `${RAW_DATASET}`, running
+`CREATE OR REPLACE VIEW` on any of them after authorization requires
+`bigquery.tables.getData` **and** `bigquery.datasets.update` under default
+dataset ACLs—or **`bigquery.datasets.setIamPolicy`** under **fine-grained
+dataset ACLs** or Dataplex-managed datasets—on the source dataset
+**`${RAW_DATASET}`**, even though the existing Authorized View entry survives
+the replace (see
+[BigQuery Authorized Views required permissions](https://cloud.google.com/bigquery/docs/authorized-views#required_permissions)).
+On `${DATASET}`, `roles/bigquery.dataEditor` already covers creating and
+replacing views—no extra `bigquery.datasets.update` grant on `${DATASET}` is
+needed for routine view SQL upgrades:
+- **Full deploy / upgrading both `v_antigravity_events_dedup` and the 4
+  authorized rollup views**: Must be run by the `${RAW_DATASET}` owner (or
+  automation holding `roles/bigquery.dataOwner` on `${RAW_DATASET}`, or under
+  **default dataset ACLs** `roles/bigquery.dataEditor` + minimal custom
+  `{bigquery.datasets.update}`, adding `bigquery.datasets.setIamPolicy` if
+  fine-grained dataset ACLs or Dataplex-managed datasets are enabled) **plus**
+  `roles/bigquery.dataEditor` on `${DATASET}` (preferred over broad
+  `roles/bigquery.admin`).
+- **Authorized View registration or replacing only the 4 individually authorized
+  rollup views** (when `v_antigravity_events_dedup` is unchanged):
+  - Under **default dataset ACLs**, `roles/bigquery.dataViewer` + minimal custom
+    `{bigquery.datasets.get, bigquery.datasets.update}` (or
+    `roles/bigquery.dataOwner`) on **`${RAW_DATASET}`** +
+    `roles/bigquery.dataEditor` on `${DATASET}` suffices for **both** initial
+    Authorized View registration and later `CREATE OR REPLACE VIEW` upgrades
+    (`roles/bigquery.dataViewer` alone on `${RAW_DATASET}` is not enough once
+    authorized).
+  - Under **fine-grained dataset ACLs** (or Dataplex-managed datasets),
+    **both** initial Authorized View registration **and** later
+    `CREATE OR REPLACE VIEW` upgrades require `roles/bigquery.dataViewer` +
+    **`bigquery.datasets.setIamPolicy`** (or `roles/bigquery.dataOwner`) on
+    **`${RAW_DATASET}`** (`roles/bigquery.dataViewer` already includes
+    `bigquery.datasets.get`, `bigquery.tables.getData`, and
+    `bigquery.datasets.getIamPolicy`) + `roles/bigquery.dataEditor`
+    (`bigquery.tables.create`, `bigquery.tables.update`,
+    `bigquery.datasets.get`) on `${DATASET}` (add `roles/bigquery.dataEditor`
+    on `${RAW_DATASET}` as well if also deploying or updating
+    `v_antigravity_events_dedup`). Use `bq show --dataset_view=ACL` (`datasets.get` with
+    `datasetView=ACL`) and `bq update --update_mode=UPDATE_ACL`
+    (`datasets.patch` with `updateMode=UPDATE_ACL`) for CLI ACL-only operations
+    under fine-grained dataset ACLs; full-resource `datasets.update` (unlike
+    `datasets.patch` with `updateMode=UPDATE_ACL`), as well as Dataplex-managed
+    datasets when fine-grained ACLs are disabled, still checks
+    `bigquery.datasets.update` alongside `bigquery.datasets.setIamPolicy`; see [`examples/README.md`](../../examples/README.md) Recipe C.
 
 ### Verify Model Pricing Coverage Before Sharing
 
 Immediately after deployment, check for any active models in your data that do
 not match a pattern in `antigravity_model_pricing` (unpriced models show `NULL`
-for `estimated_usd_spend` rather than `$0.00`):
+for `estimated_usd_spend` rather than `$0.00`; use `agent_analytics_reporting`
+instead of `agent_analytics` for Recipe C):
 
 ```sql
 SELECT DISTINCT
@@ -86,10 +271,20 @@ before opening Looker Studio.
 ## 3. Recommended Looker Studio Data Sources
 
 Create one Looker Studio BigQuery data source per view (using the **BigQuery**
-connector -> **My Projects** -> `{PROJECT}` -> `{DATASET}`). Set the default
-**Date Range Dimension** to `event_date` on every source and add a report-level
-**Drop-down list** filter control on `agy_project` (field names align across
-all views so cross-filtering works out of the box):
+connector -> **My Projects** -> `{PROJECT}` -> `{DATASET}`, or `{RAW_DATASET}`
+for `v_antigravity_events_dedup` when Page 3 is enabled for privileged
+viewers). Set the default **Date Range Dimension** to `event_date` on every
+source.
+
+> **Cross-source `agy_project` filter alignment (required)**: Looker Studio
+> matches cross-source filter controls by **Field ID**, not display name alone,
+> and Field IDs for native BigQuery connector fields cannot be overridden at the
+> data-source or chart level—only at the report level. **Before building
+> charts** (overriding a Field ID already bound to charts breaks those charts
+> until the field is re-selected), open **Resource > Manage field names and
+> IDs**, click **Add field override**, select `agy_project` for each bound data
+> source, and set **New ID** to `agy_project` so one report-level `agy_project`
+> drop-down control on Page 1 filters every chart across all bound sources.
 
 | Data Source View | Grain | Date Range Dimension | Recommended Filter Controls | Primary Dashboard Pages |
 | --- | --- | --- | --- | --- |
@@ -100,13 +295,18 @@ all views so cross-filtering works out of the box):
 | [`v_antigravity_tool_health`](../../sql/views/v_antigravity_tool_health.sql) | `(event_date, agy_project, tool_name)` | `event_date` | `agy_project`, `tool_name` | Page 2 |
 | [`v_antigravity_events_dedup`](../../sql/views/v_antigravity_events_dedup.sql) | Per canonical event | `event_date` | `agy_project`, `privacy_mode`, `plugin_version` | Page 3 (privacy & trace links; raw table access) |
 
-> **Important aggregation note**: Do not `SUM(active_users)` across multiple
-> days from `v_antigravity_daily_usage_by_project`—that counts a developer active
-> on 5 days as 5 users. For a multi-day **Unique Active Users** scorecard, bind
-> `COUNT_DISTINCT(user_id)` on `v_antigravity_daily_usage_by_user`. Similarly,
-> compute multi-day rates (`Cache Hit Share`, `Tool Error Rate`, `Truncation
-> Rate`) using ratio calculated fields (`SUM(numerator) / SUM(denominator)`)
-> rather than averaging daily percentages.
+> **Important aggregation note**: `v_antigravity_daily_usage_by_project` does
+> not carry `user_id`, and you should not `SUM(active_users)` across multiple
+> days or multiple projects from `v_antigravity_daily_usage_by_project`—that
+> double-counts developers active on multiple days or across projects. For
+> multi-day **Unique Active Developers** and multi-project **Daily Active
+> Users**, bind `COUNT_DISTINCT(IF(user_id != '(unknown)', user_id, NULL))` on
+> `v_antigravity_daily_usage_by_user` so unattributed `(unknown)` system rows
+> never inflate developer counts. Similarly, compute multi-day rates (`Cache
+> Hit Share`, `Tool Error Rate`, `Truncation Rate`) and multi-day tool latency
+> (`IF(SUM(timed_calls) > 0, SUM(total_latency_ms) / SUM(timed_calls), NULL)`)
+> using ratio calculated fields (`SUM(numerator) / SUM(denominator)`) rather
+> than averaging daily rates or weighting by untimed calls.
 
 ## 4. Three-Page Dashboard Blueprint
 
@@ -114,8 +314,11 @@ all views so cross-filtering works out of the box):
 
 **Controls (top bar):**
 - **Report-level Date range control**: Default `Last 28 days` (bound to `event_date`).
-- **Report-level Filter control**: `agy_project` (multi-select; filters every
-  chart and scorecard on Page 1).
+- **Report-level Filter control**: `agy_project` (multi-select; align the
+  `agy_project` **Field ID** across all bound data sources **before** building
+  charts via **Resource > Manage field names and IDs** -> **Add field
+  override** -> select `agy_project` -> set **New ID** to `agy_project` so this
+  single control filters every chart and scorecard across Page 1).
 - **Model-scoped Filter control**: `model` (multi-select, grouped with the
   model-grain scorecards and charts bound to `v_antigravity_daily_estimated_cost`
   below so project-grain adoption scorecards stay visually separated and never
@@ -129,7 +332,7 @@ all views so cross-filtering works out of the box):
 
 | Card Title | Data Source | Metric / Calculated Field Formula | Format |
 | --- | --- | --- | --- |
-| Unique Active Developers | `v_antigravity_daily_usage_by_user` | `COUNT_DISTINCT(user_id)` | Number |
+| Unique Active Developers | `v_antigravity_daily_usage_by_user` | `COUNT_DISTINCT(IF(user_id != '(unknown)', user_id, NULL))` | Number |
 | Completed Turns | `v_antigravity_daily_usage_by_project` | `SUM(turns)` | Compact Number |
 
 **Row 1B — Model-Grain Token, Cost & Coverage Scorecards (5 cards; respond to Date, `agy_project`, & `model`):**
@@ -144,13 +347,13 @@ all views so cross-filtering works out of the box):
 
 **Row 2 — Adoption & Cache Efficiency Trends (2 charts side by side):**
 
-1. **Daily Active Users & Sessions** (Time-series Combo Chart, project-grain):
-   - Data source: `v_antigravity_daily_usage_by_user` (recommended when multiple
-     projects may be selected, avoiding cross-project user double-counting) or
-     `v_antigravity_daily_usage_by_project`
+1. **Daily Active Users & Sessions** (Time-series Combo Chart, user/project-grain):
+   - Data source: `v_antigravity_daily_usage_by_user` (do **not** bind this
+     chart to `v_antigravity_daily_usage_by_project`, which does not carry
+     `user_id` and would double-count users across projects when summed)
    - Dimension: `event_date`
-   - Metrics: `COUNT_DISTINCT(user_id)` (Left Axis, Line) and `SUM(sessions)`
-     (Right Axis, Bars).
+   - Metrics: `COUNT_DISTINCT(IF(user_id != '(unknown)', user_id, NULL))` (Left
+     Axis, Line) and `SUM(sessions)` (Right Axis, Bars).
    - Sort: `event_date` Ascending.
 2. **Cache Hit Share vs. Estimated Cache Savings (USD)** (Time-series Combo Chart, model-grain):
    - Data source: `v_antigravity_daily_estimated_cost`
@@ -211,7 +414,10 @@ all views so cross-filtering works out of the box):
    - Data source: `v_antigravity_tool_health`
    - Dimension: `tool_name`
    - Metrics:
-     - `Weighted Avg Latency (ms)` = `SUM(avg_latency_ms * calls) / SUM(IF(avg_latency_ms IS NOT NULL, calls, 0))`
+     - `Weighted Avg Latency (ms)` = `IF(SUM(timed_calls) > 0, SUM(total_latency_ms) / SUM(timed_calls), NULL)`
+       (equivalent to BigQuery `SAFE_DIVIDE(SUM(total_latency_ms), SUM(timed_calls))`,
+       ensuring untimed tool calls never skew the multi-day average and zero
+       timed calls return `NULL`)
      - `Peak Daily P50 (ms)` = `MAX(p50_latency_ms)`
      - `Peak Daily P95 (ms)` = `MAX(p95_latency_ms)`
    - Sort: `Peak Daily P95 (ms)` Descending (Top 15 tools).
@@ -254,7 +460,10 @@ all views so cross-filtering works out of the box):
 > [`examples/README.md`](../../examples/README.md) Recipe C, either omit Page 3
 > from the viewer-facing report, build Page 3 solely from
 > `v_antigravity_daily_usage_by_project` (`privacy_modes`, `truncated_rows`,
-> `error_rows`), or enforce `metadata_only` ingestion on the source table.
+> `error_rows`), or confirm every retained raw row in the source table is
+> already sanitized (switching to `metadata_only` ingestion only sanitizes new
+> rows, so historical `full`-mode rows or rows from other writers remain
+> readable until purged or aged out).
 
 **Page controls:** Date range (`event_date`), `agy_project`, `privacy_mode`.
 
