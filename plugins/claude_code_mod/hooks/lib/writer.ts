@@ -7817,17 +7817,26 @@ export class Writer {
       noteExplicitMismatch(read)
       for (const kept of fileCandidates) noteExplicitMismatch(kept)
       const stored = fitsSizeAndDigest(read) ? read : undefined
+      const withPreserveUnlisted = (winner: Partial<Journal>, other: Partial<Journal>): Partial<Journal> =>
+        other.preserveUnlistedChildren === true && winner.preserveUnlistedChildren !== true
+          ? { ...winner, preserveUnlistedChildren: true }
+          : winner
       let filed: Partial<Journal> | undefined
+      let filedPreserveUnlisted = false
       for (const kept of fileCandidates) {
-        if (
-          !ignore(kept) &&
-          fitsDigest(kept) &&
-          (filed === undefined ||
+        if (!ignore(kept) && fitsDigest(kept)) {
+          if (kept.preserveUnlistedChildren === true) filedPreserveUnlisted = true
+          if (
+            filed === undefined ||
             seqOf(kept) > seqOf(filed) ||
-            (seqOf(kept) === seqOf(filed) && kept.preserveUnlistedChildren === true && filed.preserveUnlistedChildren !== true))
-        ) {
-          filed = kept
+            (seqOf(kept) === seqOf(filed) && kept.preserveUnlistedChildren === true && filed.preserveUnlistedChildren !== true)
+          ) {
+            filed = kept
+          }
         }
+      }
+      if (filed !== undefined && filedPreserveUnlisted && filed.preserveUnlistedChildren !== true) {
+        filed = { ...filed, preserveUnlistedChildren: true }
       }
       if (stored === undefined) {
         return {
@@ -7844,13 +7853,21 @@ export class Writer {
       // higher-seq checkpoint when both records share `fates`.
       if (!Array.isArray(stored.files) || !Array.isArray(filed.files) || !sameNames(stored.files, filed.files)) {
         const winner = v2 && seqOf(stored) > seqOf(filed) ? stored : filed
-        return { found: { journal: winner, filed: true, ...(v2 ? { v2: true } : {}) }, merged: false }
+        const loser = winner === stored ? filed : stored
+        return {
+          found: { journal: withPreserveUnlisted(winner, loser), filed: true, ...(v2 ? { v2: true } : {}) },
+          merged: false,
+        }
       }
       const storedDigest = digestOf(stored)
       const filedDigest = digestOf(filed)
       if ((storedDigest !== undefined && filedDigest !== undefined && storedDigest !== filedDigest) || (v2 && stored.fates !== filed.fates)) {
         const winner = seqOf(stored) > seqOf(filed) ? stored : filed
-        return { found: { journal: winner, filed: true, ...(v2 ? { v2: true } : {}) }, merged: false }
+        const loser = winner === stored ? filed : stored
+        return {
+          found: { journal: withPreserveUnlisted(winner, loser), filed: true, ...(v2 ? { v2: true } : {}) },
+          merged: false,
+        }
       }
       const a = writtenOf(stored)
       const b = writtenOf(filed)
@@ -7935,6 +7952,9 @@ export class Writer {
     // neutralized in place), resume v2 cleanly before considering any merge so
     // stale v1 `written`/`retired` bits can never leak into v2.
     if (matchesSupersededV1(a, normalizeSupersededV1(b.supersedesV1))) {
+      if (a.preserveUnlistedChildren === true && b.preserveUnlistedChildren !== true) {
+        return { ...v2.found, journal: { ...b, preserveUnlistedChildren: true } }
+      }
       return v2.found
     }
     const aFiles = Array.isArray(a.files) ? a.files : []
@@ -9082,8 +9102,12 @@ export class Writer {
       if (a.fates !== b.fates) return 'conflict'
       if (!sameNames(aFiles, bFiles)) {
         if (!allowV2Expand) return 'conflict'
-        if (seqOf(b) > seqOf(a)) return b
-        if (seqOf(a) > seqOf(b)) return a
+        const carryPreserve = (winner: Partial<Journal>, other: Partial<Journal>): Partial<Journal> =>
+          other.preserveUnlistedChildren === true && winner.preserveUnlistedChildren !== true
+            ? { ...winner, preserveUnlistedChildren: true }
+            : winner
+        if (seqOf(b) > seqOf(a)) return carryPreserve(b, a)
+        if (seqOf(a) > seqOf(b)) return carryPreserve(a, b)
         return 'conflict'
       }
       const aw = writtenOf(a)
