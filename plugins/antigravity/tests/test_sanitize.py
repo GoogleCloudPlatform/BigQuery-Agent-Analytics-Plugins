@@ -3126,7 +3126,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "nul_before_long_flag_and_trailing_status_line",
             "--api-key=sample_secret\x00--verbose\nstatus=401 request_id=req-17",
-            "--api-key=[REDACTED]--verbose status=401 request_id=req-17",
+            "--api-key=[REDACTED] --verbose status=401 request_id=req-17",
             ("sample_secret", "\x00"),
         ),
         (
@@ -4189,25 +4189,26 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertEqual(idem.redactions, 0)
 
     # redact_diagnostic MUST preserve NUL-separated long CLI flags such as
-    # --verbose while redacting preceding and subsequent secrets.
+    # --verbose while redacting preceding and subsequent secrets, and remain
+    # strictly idempotent on a second pass.
     diag_flag_cases = (
         (
             "diag_cli_eq_then_nul_verbose",
             "--api-key=sample\x00--verbose",
             ("sample",),
-            "--api-key=[REDACTED]--verbose",
+            "--api-key=[REDACTED] --verbose",
         ),
         (
             "diag_cli_padded_then_nul_verbose",
             "--api-key\x00-abc123=\x00--verbose",
             ("abc123",),
-            "--api-key[REDACTED]--verbose",
+            "--api-key [REDACTED] --verbose",
         ),
         (
             "diag_cli_eq_nul_verbose_nul_second_secret",
             "--api-key=sample\x00--verbose\x00--token=secret99",
             ("sample", "secret99"),
-            "--api-key=[REDACTED]--verbose--token=[REDACTED]",
+            "--api-key=[REDACTED] --verbose --token=[REDACTED]",
         ),
     )
     for label, raw, forbidden, expected in diag_flag_cases:
@@ -4216,6 +4217,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         for secret in forbidden:
           self.assertNotIn(secret, out)
         self.assertEqual(out, expected)
+        self.assertEqual(sanitize.redact_diagnostic(out, max_chars=500), out)
 
     # ANSI-colored or NUL-bearing prose quoting multi-word phrases after
     # "Basic" MUST NOT be partly redacted.
@@ -4280,19 +4282,19 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "env_dq_nul_dash_then_nul_verbose",
             'API_KEY="abc\x00--def"\x00--verbose',
             ("abc", "--def"),
-            "API_KEY=[REDACTED]--verbose",
+            "API_KEY=[REDACTED] --verbose",
         ),
         (
             "env_dq_even_bs_then_nul_verbose",
             'API_KEY="abc\\\\"\x00--verbose',
             ("abc",),
-            "API_KEY=[REDACTED]--verbose",
+            "API_KEY=[REDACTED] --verbose",
         ),
         (
             "prose_apostrophe_then_cli_nul_verbose",
             "don't --api-key=sample\x00--verbose",
             ("sample",),
-            "don't --api-key=[REDACTED]--verbose",
+            "don't --api-key=[REDACTED] --verbose",
         ),
     )
     for label, raw, forbidden, expected in quoted_nul_dash_cases:
@@ -4302,8 +4304,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn(secret, out)
         self.assertNotIn("\x00", out)
         self.assertEqual(out, expected)
-        if "[REDACTED]--verbose" not in expected:
-          self.assertEqual(sanitize.redact_diagnostic(out, max_chars=500), out)
+        self.assertEqual(sanitize.redact_diagnostic(out, max_chars=500), out)
 
     # Trailing Unicode horizontal whitespace in sensitive HTTP headers MUST
     # preserve Bearer/Basic prefixes and remain strictly idempotent on pass 2.
@@ -6863,6 +6864,610 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     scrubbed_attrs = json.loads(str(scrubbed["attributes"]))
     self.assertEqual(scrubbed_attrs.get("privacy_mode"), "metadata_only")
     self.assertNotIn("preview", scrubbed_attrs)
+
+  def test_nul_arg_boundaries_preserve_flags_and_safe_fields_across_passes(
+      self,
+  ) -> None:
+    """Confirmed NUL argument boundaries render as spaces so flags and safe
+    fields survive both Pass 1 and retry/error-log second passes."""
+    import tempfile  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    cases = (
+        (
+            "cli_eq_project_verbose",
+            "--api-key=SECRET_VAL_123\x00--project=demo\x00--verbose",
+            ("SECRET_VAL_123",),
+            "--api-key=[REDACTED] --project=demo --verbose",
+        ),
+        (
+            "cli_eq_safe_requests",
+            "--api-key=SECRET_VAL_123\x00requests=7",
+            ("SECRET_VAL_123",),
+            "--api-key=[REDACTED] requests=7",
+        ),
+        (
+            "cli_sp_safe_requests",
+            "--api-key\x00sample_sec\x00requests=7",
+            ("sample_sec",),
+            "--api-key [REDACTED] requests=7",
+        ),
+        (
+            "env_safe_path",
+            "API_KEY=SECRET_VAL_123\x00PATH=/usr/bin",
+            ("SECRET_VAL_123",),
+            "API_KEY=[REDACTED] PATH=/usr/bin",
+        ),
+        (
+            "split_sensitive_key_still_redacted",
+            "pass\x00word=SECRET_VAL_123",
+            ("SECRET_VAL_123",),
+            "password=[REDACTED]",
+        ),
+        (
+            "cmd_project_then_unclosed_password_preserves_space",
+            'cmd\x00--project=demo\x00PASSWORD="abc\\" && x',
+            ("abc",),
+            "cmd --project=demo PASSWORD=[REDACTED]",
+        ),
+        (
+            "verbose_flag_then_password_preserves_space",
+            "--verbose\x00PASSWORD=hunter2",
+            ("hunter2",),
+            "--verbose PASSWORD=[REDACTED]",
+        ),
+        (
+            "bearer_token_then_flag_preserves_space",
+            "Bearer tok123456\x00--flag",
+            ("tok123456",),
+            "Bearer [REDACTED] --flag",
+        ),
+        (
+            "two_sensitive_cli_flags_preserve_space",
+            "--api-key=abc\x00--secret=xyz",
+            ("abc", "xyz"),
+            "--api-key=[REDACTED] --secret=[REDACTED]",
+        ),
+        (
+            "multi_nul_split_password_pa_ss_word",
+            "pa\x00ss\x00word=secret",
+            ("secret",),
+            "password=[REDACTED]",
+        ),
+        (
+            "multi_nul_split_password_pass_wo_rd",
+            "pass\x00wo\x00rd=secret",
+            ("secret",),
+            "password=[REDACTED]",
+        ),
+        (
+            "multi_nul_split_client_secret",
+            "client\x00_sec\x00ret=abc123",
+            ("abc123",),
+            "client_secret=[REDACTED]",
+        ),
+        (
+            "sensitive_flag_space_then_requests_val_redacted",
+            "--password\x00requests=7",
+            ("requests=7",),
+            "--password [REDACTED]",
+        ),
+        (
+            "b64_value_split_by_nul_fully_redacted",
+            "password=c2VjcmV0\x00cGFzcw==",
+            ("c2VjcmV0", "cGFzcw"),
+            "password=[REDACTED]",
+        ),
+        (
+            "uppercase_split_password_collapses",
+            "PASS\x00WORD=x",
+            ("=x",),
+            "PASSWORD=[REDACTED]",
+        ),
+        (
+            "uppercase_split_passphrase_collapses",
+            "PASS\x00PHRASE=x",
+            ("=x",),
+            "PASSPHRASE=[REDACTED]",
+        ),
+        (
+            "uppercase_split_credentials_collapses",
+            "CRED\x00ENTIALS=x",
+            ("=x",),
+            "CREDENTIALS=[REDACTED]",
+        ),
+        (
+            "uppercase_split_private_key_collapses",
+            "PRIVATE\x00KEY=x",
+            ("=x",),
+            "PRIVATEKEY=[REDACTED]",
+        ),
+        (
+            "uppercase_split_authorization_collapses",
+            "AUTH\x00ORIZATION=x",
+            ("=x",),
+            "AUTHORIZATION=[REDACTED]",
+        ),
+        (
+            "project_flag_then_split_api_key_preserves_outer_space_and_collapses_key",
+            "--project=demo\x00API\x00KEY=x",
+            ("=x",),
+            "--project=demo APIKEY=[REDACTED]",
+        ),
+        (
+            "cmd_project_flag_then_split_api_key",
+            "cmd\x00--project=demo\x00API\x00KEY=x",
+            ("=x",),
+            "cmd --project=demo APIKEY=[REDACTED]",
+        ),
+        (
+            "double_nul_split_password_collapses",
+            "pass\x00\x00word=x",
+            ("=x",),
+            "password=[REDACTED]",
+        ),
+        (
+            "double_nul_split_api_key_collapses",
+            "api\x00\x00key=x",
+            ("=x",),
+            "apikey=[REDACTED]",
+        ),
+        (
+            "multi_double_nul_split_password_collapses",
+            "pa\x00\x00ss\x00\x00word=x",
+            ("=x",),
+            "password=[REDACTED]",
+        ),
+        (
+            "verbose_flag_then_split_lowercase_password",
+            "--verbose\x00pass\x00word=x",
+            ("=x",),
+            "--verbose password=[REDACTED]",
+        ),
+    )
+    with tempfile.TemporaryDirectory(prefix="bqaa_nul_diag_") as td:
+      for label, raw, forbidden, expected in cases:
+        with self.subTest(nul_diag=label):
+          p1 = sanitize.redact_diagnostic(raw, max_chars=500)
+          p2 = sanitize.redact_diagnostic(p1, max_chars=500)
+          for secret in forbidden:
+            self.assertNotIn(secret, p1)
+            self.assertNotIn(secret, p2)
+          self.assertEqual(p1, expected)
+          self.assertEqual(p2, expected)
+          sub_dir = Path(td) / label
+          state_mod.append_error_log(sub_dir, p1)
+          log_txt = (sub_dir / "errors.log").read_text(encoding="utf-8")
+          self.assertIn(expected, log_txt)
+          for secret in forbidden:
+            self.assertNotIn(secret, log_txt)
+
+  def test_unmatched_quote_ending_in_backslash_redacted_and_enclosing_quotes_safe(
+      self,
+  ) -> None:
+    """Sensitive assignments whose opening quote is unmatched (including a
+    trailing `\\\"`) mask to the line/record boundary without eating enclosing quotes."""
+    import tempfile  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    cases = (
+        (
+            "env_dq_trailing_escaped_quote",
+            'PASSWORD="example-value\\"',
+            "PASSWORD=[REDACTED]",
+            "PASSWORD=[REDACTED]",
+            ("example-value",),
+        ),
+        (
+            "cli_dq_trailing_escaped_quote",
+            '--password="example-value\\"',
+            "--password=[REDACTED]",
+            "--password=[REDACTED]",
+            ("example-value",),
+        ),
+        (
+            "env_dq_trailing_escaped_quote_multiline",
+            'PASSWORD="example-value\\"\nnext_key=ok',
+            "PASSWORD=[REDACTED]\nnext_key=ok",
+            "PASSWORD=[REDACTED] next_key=ok",
+            ("example-value",),
+        ),
+        (
+            "shell_sq_wrapping_unmatched_dq_secret",
+            'sh -c \'PASSWORD="example-value\\"\' && echo ok',
+            "sh -c 'PASSWORD=[REDACTED]' && echo ok",
+            "sh -c 'PASSWORD=[REDACTED]' && echo ok",
+            ("example-value",),
+        ),
+        (
+            "balanced_dq_preserves_following_field",
+            'PASSWORD="example-value" other=ok',
+            "PASSWORD=[REDACTED] other=ok",
+            "PASSWORD=[REDACTED] other=ok",
+            ("example-value",),
+        ),
+        (
+            "enclosing_json_quote_after_empty_assignment_preserved",
+            '{"msg": "missing PASSWORD="}',
+            '{"msg": "missing PASSWORD="}',
+            '{"msg": "missing PASSWORD="}',
+            (),
+        ),
+        (
+            "enclosing_shell_quote_after_empty_assignment_preserved",
+            'echo "missing PASSWORD=" && echo ok',
+            'echo "missing PASSWORD=" && echo ok',
+            'echo "missing PASSWORD=" && echo ok',
+            (),
+        ),
+        (
+            "non_sensitive_unmatched_quote_unchanged",
+            'NOTE="example-value\\"',
+            'NOTE="example-value\\"',
+            'NOTE="example-value\\"',
+            (),
+        ),
+        (
+            "multiline_dq_secret_closed_next_line",
+            'PASSWORD="abc\ndef999" rest',
+            "PASSWORD=[REDACTED] rest",
+            "PASSWORD=[REDACTED] rest",
+            ("abc", "def999"),
+        ),
+        (
+            "multiline_dq_secret_in_error_prose",
+            'Error: env PASSWORD="hunter2\nsecondline999" was rejected',
+            "Error: env PASSWORD=[REDACTED] was rejected",
+            "Error: env PASSWORD=[REDACTED] was rejected",
+            ("hunter2", "secondline999"),
+        ),
+        (
+            "multiline_sq_secret_closed_next_line",
+            "client_secret='abc\ndef999'",
+            "client_secret=[REDACTED]",
+            "client_secret=[REDACTED]",
+            ("abc", "def999"),
+        ),
+        (
+            "multiline_cli_dq_secret_closed_next_line",
+            '--password "abc\ndef999"',
+            "--password [REDACTED]",
+            "--password [REDACTED]",
+            ("abc", "def999"),
+        ),
+        (
+            "multiline_dq_secret_crlf",
+            'PASSWORD="abc\r\ndef999" rest',
+            "PASSWORD=[REDACTED] rest",
+            "PASSWORD=[REDACTED] rest",
+            ("abc", "def999"),
+        ),
+        (
+            "multiline_dq_secret_line_continuation_bs_nl",
+            'API_KEY="abc\\\ndef999" rest',
+            "API_KEY=[REDACTED] rest",
+            "API_KEY=[REDACTED] rest",
+            ("abc", "def999"),
+        ),
+        (
+            "multiline_even_backslash_closed_preserves_rest",
+            'PASSWORD="abc\\\\" next=ok',
+            "PASSWORD=[REDACTED] next=ok",
+            "PASSWORD=[REDACTED] next=ok",
+            ("abc",),
+        ),
+        (
+            "unclosed_dq_does_not_swallow_unrelated_quoted_line",
+            'PASSWORD="unclosed\nmsg="hello"',
+            'PASSWORD=[REDACTED]\nmsg="hello"',
+            'PASSWORD=[REDACTED] msg="hello"',
+            ("unclosed",),
+        ),
+        (
+            "multiline_closed_secret_preserves_same_line_empty_json_quote",
+            'PASSWORD="abc\ndef999" {"msg": "missing TOKEN="}',
+            'PASSWORD=[REDACTED] {"msg": "missing TOKEN="}',
+            'PASSWORD=[REDACTED] {"msg": "missing TOKEN="}',
+            ("abc", "def999"),
+        ),
+        (
+            "multiline_shell_sq_wrapping_dq_secret",
+            "sh -c 'PASSWORD=\"abc\ndef999\"' && echo ok",
+            "sh -c 'PASSWORD=[REDACTED]' && echo ok",
+            "sh -c 'PASSWORD=[REDACTED]' && echo ok",
+            ("abc", "def999"),
+        ),
+    )
+    with tempfile.TemporaryDirectory(prefix="bqaa_unmatched_q_") as td:
+      for label, raw, exp_rt, exp_rd, forbidden in cases:
+        with self.subTest(unmatched_q=label):
+          rt = sanitize.redact_text(raw)
+          rd = sanitize.redact_diagnostic(raw, max_chars=500)
+          sv = sanitize.sanitize_value({"line": raw})["line"]
+          self.assertEqual(rt, exp_rt)
+          self.assertEqual(sv, exp_rt)
+          self.assertEqual(rd, exp_rd)
+          self.assertEqual(sanitize.redact_text(rt), rt)
+          self.assertEqual(sanitize.redact_diagnostic(rd, max_chars=500), rd)
+          for secret in forbidden:
+            self.assertNotIn(secret, rt)
+            self.assertNotIn(secret, rd)
+          sub_dir = Path(td) / label
+          state_mod.append_error_log(sub_dir, raw)
+          log_txt = (sub_dir / "errors.log").read_text(encoding="utf-8")
+          for secret in forbidden:
+            self.assertNotIn(secret, log_txt)
+
+  def test_quoted_bearer_nul_after_five_chars_redacted(self) -> None:
+    """Quoted Bearer/Basic values split by a NUL right after five payload chars
+    are redacted across sanitize_value, redact_text, and redact_diagnostic."""
+    for label, raw, expected in (
+        ("bearer_dq_5char_nul", 'Bearer "abcde\x00fghijk"', "Bearer [REDACTED]"),
+        ("bearer_sq_5char_nul", "Bearer 'abcde\x00fghijk'", "Bearer [REDACTED]"),
+        ("basic_dq_5char_nul", 'Basic "abcde\x00fghijk"', "Basic [REDACTED]"),
+        (
+            "auth_header_bearer_dq_5char_nul",
+            'Authorization: Bearer "abcde\x00fghijk"',
+            "Authorization: [REDACTED]",
+        ),
+    ):
+      with self.subTest(quoted_bearer=label):
+        self.assertEqual(
+            sanitize.sanitize_value({"message": raw}), {"message": expected}
+        )
+        rt = sanitize.redact_text(raw)
+        rd = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(rt, expected)
+        self.assertEqual(rd, expected)
+        self.assertNotIn("abcde", rt)
+        self.assertNotIn("fghijk", rt)
+        self.assertNotIn("abcde", rd)
+        self.assertNotIn("fghijk", rd)
+    # Prose control stays untouched.
+    prose = 'Basic "getting started" guide\x00foo'
+    self.assertEqual(sanitize.redact_text(prose), prose)
+
+  def test_unicode_line_separators_and_inline_curl_header_flags(self) -> None:
+    """U+2028/U+2029 terminate header lines and same-line `-H`/`--header`
+    stops an unquoted header before the next sensitive header cleanly."""
+    for label, raw, expected, forbidden in (
+        (
+            "u2028_line_separator_preserves_requests",
+            "X-Api-Key: secret_val_123\u2028requests=7",
+            "X-Api-Key: [REDACTED]\u2028requests=7",
+            ("secret_val_123",),
+        ),
+        (
+            "u2029_paragraph_separator_preserves_requests",
+            "X-Api-Key: secret_val_123\u2029requests=7",
+            "X-Api-Key: [REDACTED]\u2029requests=7",
+            ("secret_val_123",),
+        ),
+        (
+            "u2028_resets_unclosed_quote_before_header",
+            'unclosed "quote\u2028X-Api-Key: secret_val_123\u2028requests=7',
+            'unclosed "quote\u2028X-Api-Key: [REDACTED]\u2028requests=7',
+            ("secret_val_123",),
+        ),
+        (
+            "inline_short_H_bearer_short_tok",
+            "X-Api-Key: secret -H Authorization: Bearer tok",
+            "X-Api-Key: [REDACTED] -H Authorization: [REDACTED]",
+            ("secret", "tok"),
+        ),
+        (
+            "inline_short_H_bearer_long_tok",
+            "X-Api-Key: secret -H Authorization: Bearer tok123456",
+            "X-Api-Key: [REDACTED] -H Authorization: Bearer [REDACTED]",
+            ("secret", "tok123456"),
+        ),
+        (
+            "inline_long_header_flag_bearer",
+            "X-Api-Key: secret --header Authorization: Bearer tok123456",
+            "X-Api-Key: [REDACTED] --header Authorization: Bearer [REDACTED]",
+            ("secret", "tok123456"),
+        ),
+        (
+            "inline_short_H_quoted_second_header",
+            'X-Api-Key: secret -H "Authorization: Bearer tok123456"',
+            'X-Api-Key: [REDACTED] -H "Authorization: Bearer [REDACTED]"',
+            ("secret", "tok123456"),
+        ),
+        (
+            "inline_long_header_eq_quoted_cookie",
+            'X-Api-Key: secret --header="Cookie: sid=mysecret999"',
+            'X-Api-Key: [REDACTED] --header="Cookie: sid=[REDACTED]"',
+            ("secret", "mysecret999"),
+        ),
+        (
+            "inline_bearer_then_H_api_key",
+            "Authorization: Bearer tok123456 -H X-Api-Key: secret2",
+            "Authorization: Bearer [REDACTED] -H X-Api-Key: [REDACTED]",
+            ("tok123456", "secret2"),
+        ),
+        (
+            "non_header_H_in_value_still_redacted_closed",
+            "X-Api-Key: abc -H not_a_header_secret",
+            "X-Api-Key: [REDACTED]",
+            ("abc", "not_a_header_secret"),
+        ),
+        (
+            "u2028_inside_quoted_curl_header_fully_redacted",
+            "curl -H 'X-Api-Key:\u2028abcdef1234567890'",
+            "curl -H 'X-Api-Key:[REDACTED]'",
+            ("abcdef1234567890",),
+        ),
+        (
+            "u2028_after_bare_bearer_scheme_fully_redacted",
+            "Authorization: Bearer\u2028abcdef1234567890",
+            "Authorization: [REDACTED]",
+            ("abcdef1234567890",),
+        ),
+        (
+            "u2028_after_bare_bearer_then_second_u2028_preserves_requests",
+            "Authorization: Bearer\u2028abcdef1234567890\u2028requests=7",
+            "Authorization: [REDACTED]\u2028requests=7",
+            ("abcdef1234567890",),
+        ),
+        (
+            "u2028_inside_json_auth_header_fully_redacted",
+            '{"Authorization": "Bearer abc\u2028def123456"}',
+            '{"Authorization": "[REDACTED]"}',
+            ("abc", "def123456"),
+        ),
+        (
+            "u2028_inside_dq_env_assignment_fully_redacted",
+            'PASSWORD="abc\u2028def999"',
+            "PASSWORD=[REDACTED]",
+            ("abc", "def999"),
+        ),
+        (
+            "u2028_inside_sq_env_assignment_fully_redacted",
+            "token='abc\u2028def999'",
+            "token=[REDACTED]",
+            ("abc", "def999"),
+        ),
+        (
+            "u2028_inside_dq_cli_flag_fully_redacted",
+            '--api-key "abc\u2028def999"',
+            "--api-key [REDACTED]",
+            ("abc", "def999"),
+        ),
+        (
+            "u2028_inside_py_mapping_cookie_fully_redacted",
+            "headers={'Cookie': 'sid=abc\u2028def999'}",
+            "headers={'Cookie': 'sid=[REDACTED]'}",
+            ("abc", "def999"),
+        ),
+        (
+            "u2028_inside_unclosed_same_record_quoted_header_fully_redacted",
+            '\u2028curl -H "Authorization: Bearer abc\u2028def123456',
+            '\u2028curl -H "Authorization: [REDACTED]',
+            ("abc", "def123456"),
+        ),
+        (
+            "u2028_after_opening_dq_in_header_value",
+            'X-Api-Key: "\u2028SEKa1"',
+            'X-Api-Key: "[REDACTED]"',
+            ("SEKa1",),
+        ),
+        (
+            "u2028_inside_quoted_authorization_bearer_value",
+            'Authorization: "Bearer\u2028SEKa1"',
+            'Authorization: "[REDACTED]"',
+            ("SEKa1",),
+        ),
+        (
+            "u2028_mid_quoted_x_api_key_value",
+            'X-Api-Key: "SEKa1\u2028SEKb2"',
+            'X-Api-Key: "[REDACTED]"',
+            ("SEKa1", "SEKb2"),
+        ),
+        (
+            "u2028_mid_single_quoted_x_api_key_value",
+            "X-Api-Key: 'a\u2028b'",
+            "X-Api-Key: '[REDACTED]'",
+            ("b",),
+        ),
+        (
+            "u2028_inside_bearer_quoted_token_value",
+            'Authorization: Bearer "a\u2028b"',
+            "Authorization: [REDACTED]",
+            ("b",),
+        ),
+        (
+            "u2029_mid_quoted_x_auth_token_value",
+            'X-Auth-Token: "a\u2029b"',
+            'X-Auth-Token: "[REDACTED]"',
+            ("b",),
+        ),
+        (
+            "u2028_inside_curl_unquoted_flag_quoted_value",
+            'curl -H X-Api-Key: "a\u2028b"',
+            'curl -H X-Api-Key: "[REDACTED]"',
+            ("b",),
+        ),
+        (
+            "u2028_inside_quoted_value_followed_by_inline_H_header",
+            'X-Api-Key: "a\u2028b" -H Authorization: Bearer c',
+            'X-Api-Key: "[REDACTED]" -H Authorization: [REDACTED]',
+            ("b", "Bearer c"),
+        ),
+        (
+            "u2028_inside_quoted_value_then_outer_u2028_preserves_requests",
+            'X-Api-Key: "a\u2028b"\u2028requests=7',
+            'X-Api-Key: "[REDACTED]"\u2028requests=7',
+            ("b",),
+        ),
+        (
+            "u2028_after_unclosed_empty_dq_header_value",
+            'X-Api-Key: "\u2028SEKa1',
+            "X-Api-Key: [REDACTED]",
+            ("SEKa1",),
+        ),
+    ):
+      with self.subTest(case=label):
+        out = sanitize.redact_text(raw)
+        self.assertEqual(out, expected)
+        self.assertEqual(
+            sanitize.sanitize_value({"cmd": raw})["cmd"], expected
+        )
+        for secret in forbidden:
+          self.assertNotIn(secret, out)
+        idem = sanitize.SanitizeStats()
+        self.assertEqual(sanitize.redact_text(out, stats=idem), out)
+        self.assertEqual(idem.redactions, 0)
+        if label.startswith(("u2028_after_opening_", "u2028_inside_quoted_", "u2028_mid_", "u2028_inside_bearer_", "u2029_mid_", "u2028_inside_curl_", "u2028_after_unclosed_")):
+          rd = sanitize.redact_diagnostic(raw, max_chars=500)
+          for secret in forbidden:
+            self.assertNotIn(secret, rd)
+          self.assertEqual(
+              rd, " ".join(expected.replace("\u2028", " ").replace("\u2029", " ").split())
+          )
+          rd2 = sanitize.redact_diagnostic(rd, max_chars=500)
+          for secret in forbidden:
+            self.assertNotIn(secret, rd2)
+          if "requests=7" not in raw:
+            self.assertEqual(rd2, rd)
+
+    # Linear-time ReDoS guard: 50,000 interior spaces/tabs followed by a
+    # non-whitespace tail after sensitive headers (so trimmed_line_stop cannot
+    # strip them), and 50,000 repeated U+2028 separators after empty/scheme/
+    # trailing-'=' header prefixes, must never trigger quadratic behavior.
+    import time  # noqa: PLC0415
+
+    redos_cases = (
+        ("auth_50k_spaces", "Authorization: Bearer abcdefgh" + (" " * 50_000) + "x", "abcdefgh"),
+        ("auth_50k_tabs", "Authorization: Bearer abcdefgh" + ("\t" * 50_000) + "x", "abcdefgh"),
+        ("set_cookie_50k_spaces", "Set-Cookie: sid=1" + (" " * 50_000) + "x", "sid=1"),
+        ("set_cookie_50k_tabs", "Set-Cookie: sid=1" + ("\t" * 50_000) + "x", "sid=1"),
+        ("cookie_50k_spaces", "Cookie: a=" + (" " * 50_000) + "x", ""),
+        ("cookie_50k_tabs", "Cookie: a=" + ("\t" * 50_000) + "x", ""),
+        ("x_api_key_50k_u2028", "X-Api-Key: " + ("\u2028" * 50_000), ""),
+        ("bearer_50k_u2028", "Authorization: Bearer" + ("\u2028" * 50_000), ""),
+        ("cookie_eq_50k_u2028", "Cookie: a=" + ("\u2028" * 50_000), ""),
+    )
+    for label, payload, secret in redos_cases:
+      with self.subTest(redos=label):
+        t0 = time.perf_counter()
+        out_rt = sanitize.redact_text(payload)
+        dt_rt = time.perf_counter() - t0
+        self.assertLess(
+            dt_rt,
+            0.5,
+            f"redact_text ReDoS regression on {label}: {dt_rt:.3f}s",
+        )
+        t1 = time.perf_counter()
+        out_sv = sanitize.sanitize_value({"line": payload}, max_chars=0)["line"]
+        dt_sv = time.perf_counter() - t1
+        self.assertLess(
+            dt_sv,
+            0.5,
+            f"sanitize_value ReDoS regression on {label}: {dt_sv:.3f}s",
+        )
+        if secret:
+          self.assertNotIn(secret, out_rt)
+          self.assertNotIn(secret, out_sv)
 
 
 if __name__ == "__main__":

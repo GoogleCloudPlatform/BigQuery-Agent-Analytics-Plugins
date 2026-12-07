@@ -829,6 +829,22 @@ def _find_adc_path(env: Mapping[str, str]) -> Path | None:
     return None
 
 
+def _decode_process_output(raw: bytes | str | None) -> str:
+    """Decodes helper process output safely across UTF-8/16/32 BOMs and invalid UTF-8."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    data = bytes(raw)
+    if not data:
+        return ""
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return data.decode("utf-32", errors="replace")
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    return data.decode("utf-8-sig", errors="replace")
+
+
 class TokenProvider:
     """In-memory bearer token resolver with a 45-minute cache TTL.
 
@@ -923,7 +939,6 @@ class TokenProvider:
                 list(cmd),
                 shell=False,
                 capture_output=True,
-                text=True,
                 timeout=min(15.0, self._http_timeout_s),
                 env=dict(env),
                 check=False,
@@ -933,11 +948,12 @@ class TokenProvider:
                 f"Access token command failed: {redact_diagnostic(str(exc), 300)}"
             ) from exc
         if proc.returncode != 0:
-            err = redact_diagnostic(proc.stderr or proc.stdout, 300)
+            raw_err = proc.stderr if proc.stderr else proc.stdout
+            err = redact_diagnostic(_decode_process_output(raw_err), 300)
             raise TokenError(
                 f"Access token command exited with status {proc.returncode}: {err}"
             )
-        tok = (proc.stdout or "").strip()
+        tok = _decode_process_output(proc.stdout).strip()
         if not tok:
             raise TokenError("Access token command produced empty stdout")
         return tok
