@@ -53,6 +53,7 @@ _MAX_COMPLETED_EXEC_CALLS = 32
 _MAX_STOP_RETRY_REPLIES = 8
 _MAX_COMPLETED_TURN_CALLS = 16
 _MAX_PRIOR_TRANSCRIPT_PATH_HASHES = 8
+_MAX_PRIOR_TRANSCRIPT_OFFSETS = 16
 _MAX_PRIOR_TX_META = 32
 _CALL_TRACKING_SCHEMA_KEYS = (
     "pending_llm_call_indices",
@@ -276,6 +277,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "transcript_path": "",
       "transcript_path_hash": "",
       "prior_transcript_path_hashes": [],
+      "prior_transcript_offsets": {},
       "prior_tx_user_hashes": [],
       "prior_tx_exec_fps": [],
       "emitted_steps": [],
@@ -453,6 +455,8 @@ def _sanitize_last_stopped_turn(
   }
   if raw.get("dr") is True:
     clean_lst["dr"] = True
+  if "du" in raw and isinstance(raw.get("du"), bool):
+    clean_lst["du"] = bool(raw.get("du"))
   raw_uh = raw.get("uh")
   if _is_hex_hash(raw_uh):
     clean_lst["uh"] = str(raw_uh)
@@ -738,6 +742,26 @@ def _sanitize_prior_transcript_path_hashes(raw: Any) -> list[str]:
   return out[-_MAX_PRIOR_TRANSCRIPT_PATH_HASHES:]
 
 
+def _sanitize_prior_transcript_offsets(raw: Any) -> dict[str, int]:
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, int] = {}
+  for k, v in raw.items():
+    if (
+        _is_hex_hash(k)
+        and isinstance(v, int)
+        and not isinstance(v, bool)
+        and v >= 0
+    ):
+      key = str(k)
+      out.pop(key, None)
+      out[key] = v
+  if len(out) > _MAX_PRIOR_TRANSCRIPT_OFFSETS:
+    keys = list(out.keys())[-_MAX_PRIOR_TRANSCRIPT_OFFSETS:]
+    out = {k: out[k] for k in keys}
+  return out
+
+
 def _sanitize_prior_tx_meta(raw: Any) -> list[str]:
   if not isinstance(raw, list):
     return []
@@ -980,6 +1004,9 @@ def _read_replay_file(
     merged["transcript_path_hash"] = tpath_hash
   merged["prior_transcript_path_hashes"] = _sanitize_prior_transcript_path_hashes(
       parsed.get("prior_transcript_path_hashes")
+  )
+  merged["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
+      parsed.get("prior_transcript_offsets")
   )
   merged["prior_tx_user_hashes"] = _sanitize_prior_tx_meta(
       parsed.get("prior_tx_user_hashes")
@@ -1326,6 +1353,9 @@ def _read_state_file(
   )
   merged["prior_transcript_path_hashes"] = _sanitize_prior_transcript_path_hashes(
       merged.get("prior_transcript_path_hashes")
+  )
+  merged["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
+      merged.get("prior_transcript_offsets")
   )
   merged["prior_tx_user_hashes"] = _sanitize_prior_tx_meta(
       merged.get("prior_tx_user_hashes")
@@ -1716,6 +1746,12 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
     state["prior_transcript_path_hashes"] = prior_tx_hashes[
         -_MAX_PRIOR_TRANSCRIPT_PATH_HASHES:
     ]
+
+  prior_tx_offsets = state.get("prior_transcript_offsets")
+  if isinstance(prior_tx_offsets, dict):
+    state["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
+        prior_tx_offsets
+    )
 
   prior_tx_uhs = state.get("prior_tx_user_hashes")
   if isinstance(prior_tx_uhs, list) and len(prior_tx_uhs) > _MAX_PRIOR_TX_META:
@@ -3577,6 +3613,9 @@ def _build_replay_checkpoint(
   prior_tx_path_hashes = _sanitize_prior_transcript_path_hashes(
       raw_state.get("prior_transcript_path_hashes")
   )
+  prior_tx_offsets = _sanitize_prior_transcript_offsets(
+      raw_state.get("prior_transcript_offsets")
+  )
   prior_tx_user_hashes = _sanitize_prior_tx_meta(
       raw_state.get("prior_tx_user_hashes")
   )
@@ -3683,6 +3722,7 @@ def _build_replay_checkpoint(
       and not recent_fallbacks
       and not completed_exec_calls
       and not prior_tx_path_hashes
+      and not prior_tx_offsets
       and not prior_tx_user_hashes
       and not prior_tx_exec_fps
       and not completed_turn_calls
@@ -3703,6 +3743,7 @@ def _build_replay_checkpoint(
       "transcript_inode": inode,
       "transcript_path_hash": tpath_hash,
       "prior_transcript_path_hashes": prior_tx_path_hashes,
+      "prior_transcript_offsets": prior_tx_offsets,
       "prior_tx_user_hashes": prior_tx_user_hashes,
       "prior_tx_exec_fps": prior_tx_exec_fps,
       "invocation_num": inv_num,
