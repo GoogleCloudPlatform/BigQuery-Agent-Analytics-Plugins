@@ -1286,7 +1286,27 @@ def _cmd_status(args: argparse.Namespace) -> int:
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
-    stats = _spool.spool_stats(cfg)
+    spool_error = ""
+    try:
+        stats = _spool.spool_stats(cfg)
+    except OSError as exc:
+        spool_error = _sanitize_terminal_text(
+            _redact_diag(f"spool_stats_error: {exc}", max_chars=1000)
+        )
+        dest = _spool.destination_dir(cfg)
+        stats = {
+            "dest_dir": str(dest),
+            "dest_key": _spool._destination_key(cfg),
+            "dry_run": bool(getattr(cfg, "dry_run", False)),
+            "pending_files": 0,
+            "pending_rows": 0,
+            "pending_bytes": 0,
+            "dead_letter_files": 0,
+            "dead_letter_rows": 0,
+            "dead_letter_bytes": 0,
+            "last_drain_status": None,
+            "error": spool_error,
+        }
     warnings = [
         _sanitize_terminal_text(_bq_rest.redact_diagnostic(str(w), max_chars=500))
         for w in (getattr(cfg, "warnings", []) or [])
@@ -1303,7 +1323,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         token_source = "built-in"
         token_source_text = "built-in (ADC file, gcloud)"
 
-    payload = {
+    payload: dict[str, Any] = {
+        "ok": not bool(spool_error),
         "workspace": str(workspace),
         "config_path": str(cfg_path),
         "enabled": bool(getattr(cfg, "enabled", False)),
@@ -1326,6 +1347,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         },
         "spool": stats,
     }
+    if spool_error:
+        payload["error"] = spool_error
     spool_from_plugin_data = not _spool_root_is_explicit(cfg)
     if len(_PLUGIN_DATA_INFO.get("candidates") or []) > 1:
         payload["plugin_data"]["candidates"] = list(_PLUGIN_DATA_INFO["candidates"])
@@ -1359,18 +1382,25 @@ def _cmd_status(args: argparse.Namespace) -> int:
     ]
     for w in warnings:
         lines.append(f"  warning       : {_sanitize_terminal_text(w)}")
+    if spool_error:
+        lines.append(f"  spool error   : {spool_error}")
     last = stats.get("last_drain_status")
     if isinstance(last, dict):
+        partial_suffix = (
+            " (partial pending count)"
+            if last.get("pending_count_complete") is False
+            else ""
+        )
         lines.append(
             f"  last drain    : outcome={last.get('outcome')} sent={last.get('rows_sent')} "
-            f"dead={last.get('rows_dead_lettered')}"
+            f"dead={last.get('rows_dead_lettered')}{partial_suffix}"
         )
         if last.get("last_error"):
             lines.append(
                 f"  last error    : {_sanitize_terminal_text(str(last['last_error']))}"
             )
     _emit(payload, as_json=bool(args.json), text_lines=lines)
-    return 0
+    return 1 if spool_error else 0
 
 
 def _check_plugin_manifest(plugin_root: Path) -> tuple[bool, str]:
@@ -1622,9 +1652,27 @@ def _cmd_flush(args: argparse.Namespace) -> int:
     cfg = _get_resolved_config(args, workspace, cfg_path)
 
     if bool(getattr(cfg, "dry_run", False)):
-        stats = _spool.spool_stats(cfg)
+        try:
+            stats = _spool.spool_stats(cfg)
+        except OSError as exc:
+            err_msg = _sanitize_terminal_text(
+                _redact_diag(f"spool_stats_error: {exc}", max_chars=1000)
+            )
+            payload = {
+                "action": "flush",
+                "ok": False,
+                "dry_run": True,
+                "error": err_msg,
+            }
+            _emit(
+                payload,
+                as_json=bool(args.json),
+                text_lines=[f"dry_run flush failed: {err_msg}"],
+            )
+            return 1
         payload = {
             "action": "flush",
+            "ok": True,
             "dry_run": True,
             "message": "dry_run is enabled; skipped network drain",
             "spool": stats,
@@ -2143,9 +2191,30 @@ def _cmd_drain(args: argparse.Namespace) -> int:
     # Same guard as `flush`: dry-run envelopes are inspection copies and must
     # never be uploaded (or removed) by a foreground drain.
     if skip:
-        pending = _spool.list_pending_files(dest)
+        try:
+            pending = _spool.list_pending_files(dest)
+        except OSError as exc:
+            err_msg = _sanitize_terminal_text(
+                _redact_diag(f"queue_dir_unreadable: {exc}", max_chars=1000)
+            )
+            payload = {
+                "action": "drain",
+                "ok": False,
+                "dry_run": True,
+                "dest_dir": str(dest),
+                "error": err_msg,
+            }
+            _emit(
+                payload,
+                as_json=bool(args.json),
+                text_lines=[
+                    f"dry_run drain failed for {_sanitize_terminal_text(str(dest))}: {err_msg}"
+                ],
+            )
+            return 1
         payload = {
             "action": "drain",
+            "ok": True,
             "dry_run": True,
             "dest_dir": str(dest),
             "message": "dry_run is enabled or dest_dir is a dry-run spool; skipped network drain",
@@ -2157,40 +2226,72 @@ def _cmd_drain(args: argparse.Namespace) -> int:
             text_lines=[f"dry_run: skipped drain of {_sanitize_terminal_text(str(dest))}"],
         )
         return 0
-    res = _drainer.drain_destination(
-        dest,
-        cfg,
-        once=bool(args.once),
-        ignore_backoff=bool(args.ignore_backoff),
-        deadline_s=float(args.timeout),
-        idle_exit_s=float(args.idle_exit),
-    )
-    if res.get("dry_run") and res.get("outcome") not in ("error", "timeout"):
-        payload = dict(res)
-        payload.setdefault("action", "drain")
-        payload.setdefault(
-            "message",
-            "dry_run is enabled or dest_dir is a dry-run spool; skipped network drain",
+    try:
+        res = _drainer.drain_destination(
+            dest,
+            cfg,
+            once=bool(args.once),
+            ignore_backoff=bool(args.ignore_backoff),
+            deadline_s=float(args.timeout),
+            idle_exit_s=float(args.idle_exit),
         )
+    except OSError as exc:
+        err_msg = _sanitize_terminal_text(
+            _redact_diag(f"drain_error: {exc}", max_chars=1000)
+        )
+        payload = {
+            "action": "drain",
+            "ok": False,
+            "outcome": "error",
+            "dest_dir": str(dest),
+            "error": err_msg,
+        }
+        _emit(
+            payload,
+            as_json=bool(args.json),
+            text_lines=[
+                f"Drain failed for {_sanitize_terminal_text(str(dest))}: {err_msg}"
+            ],
+        )
+        return 1
+    if res.get("dry_run") and res.get("outcome") not in ("error", "timeout", "locked"):
+        payload = dict(res)
+        payload["ok"] = True
+        payload.setdefault("action", "drain")
+        sent_count = int(payload.get("rows_sent") or 0)
+        if sent_count > 0:
+            payload["message"] = (
+                "dry_run envelope detected mid-drain after sending rows; stopped network drain"
+            )
+            text_prefix = "dry_run: stopped drain of"
+        else:
+            payload.setdefault(
+                "message",
+                "dry_run is enabled or dest_dir is a dry-run spool; skipped network drain",
+            )
+            text_prefix = "dry_run: skipped drain of"
         payload.setdefault("pending_files", payload["pending_remaining"])
         _emit(
             payload,
             as_json=bool(args.json),
             text_lines=[
-                f"dry_run: skipped drain of {_sanitize_terminal_text(str(dest))} "
+                f"{text_prefix} {_sanitize_terminal_text(str(dest))} "
                 f"(sent={payload['rows_sent']} pending={payload['pending_remaining']})"
             ],
         )
         return 0
+    payload = dict(res)
+    payload.setdefault("action", "drain")
+    payload["ok"] = payload.get("outcome") in ("ok", "idle", "dry_run")
     _emit(
-        res,
+        payload,
         as_json=bool(args.json),
         text_lines=[
-            f"Drain finished: outcome={res['outcome']} sent={res['rows_sent']} "
-            f"dead_lettered={res['rows_dead_lettered']} pending={res['pending_remaining']}"
+            f"Drain finished: outcome={payload['outcome']} sent={payload['rows_sent']} "
+            f"dead_lettered={payload['rows_dead_lettered']} pending={payload['pending_remaining']}"
         ],
     )
-    return 1 if res.get("outcome") in ("error", "timeout") else 0
+    return 1 if payload.get("outcome") in ("error", "timeout", "locked") else 0
 
 
 def _add_shared_flags(parser: argparse.ArgumentParser, *, is_subparser: bool) -> None:

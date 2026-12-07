@@ -51,6 +51,7 @@ DEFAULT_MAX_BATCH_BYTES = 3 * 1024 * 1024
 DEAD_LETTER_DIRNAME = "dead-letter"
 DRY_RUN_DIRNAME = "dry-run"
 STATUS_FILENAME = ".drain_status.json"
+STATUS_LOCK_FILENAME = ".drain_status.lock"
 LOCK_FILENAME = ".drainer.lock"
 
 
@@ -119,6 +120,10 @@ def status_file(dest_dir: Path) -> Path:
 
 def lock_file(dest_dir: Path) -> Path:
     return dest_dir / LOCK_FILENAME
+
+
+def status_lock_file(dest_dir: Path) -> Path:
+    return dest_dir / STATUS_LOCK_FILENAME
 
 
 def _temp_roots() -> set[Path]:
@@ -492,6 +497,11 @@ def enqueue_rows(
         "auto_create_table": bool(getattr(cfg, "auto_create_table", True)),
     }
     dry_run = bool(getattr(cfg, "dry_run", False))
+    clean_bid = ""
+    if batch_id:
+        clean_bid = "".join(
+            ch for ch in str(batch_id) if ch.isalnum() or ch in ("-", "_")
+        )[:48] or "outbox"
     staged: list[tuple[Path | None, Path]] = []
     published: list[Path] = []
     now = time.time()
@@ -511,13 +521,10 @@ def enqueue_rows(
             if dry_run:
                 envelope["dry_run"] = True
             if batch_id:
-                clean_bid = "".join(
-                    ch for ch in str(batch_id) if ch.isalnum() or ch in ("-", "_")
-                )[:48]
                 batch_digest = hashlib.sha256(
-                    f"{batch_id}:{batch_idx}:{len(batches)}".encode("utf-8")
+                    f"{batch_id}:{batch_idx}".encode("utf-8")
                 ).hexdigest()[:16]
-                fname = f"{clean_bid or 'outbox'}-b{batch_idx:03d}-{batch_digest}.json"
+                fname = f"{clean_bid}-b{batch_idx:03d}-{batch_digest}.json"
             else:
                 fname = _new_envelope_filename()
             payload = json.dumps(
@@ -526,8 +533,9 @@ def enqueue_rows(
             tmp_path = _stage_bytes_temp(dest, fname, payload)
             staged.append((tmp_path, dest / fname))
 
-        # Phase 2: Publish all staged temp files atomically, then best-effort
-        # fsync the spool directory once.
+        # Phase 2: Publish all staged temp files atomically, clean up any stale
+        # higher-index deterministic files for the same batch_id, then
+        # best-effort fsync the spool directory once.
         for idx, (tmp_path, final_path) in enumerate(staged):
             assert tmp_path is not None
             os.replace(str(tmp_path), str(final_path))
@@ -546,6 +554,38 @@ def enqueue_rows(
             except OSError:
                 pass
         raise
+    if batch_id:
+        prefix = f"{clean_bid}-b"
+        stale_paths: list[Path] = []
+        try:
+            with open_dir_entries(dest) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if not (name.startswith(prefix) and name.endswith(".json")):
+                        continue
+                    tail = name[len(prefix) : -5]
+                    idx_part, sep, digest_part = tail.partition("-")
+                    if (
+                        not sep
+                        or not (idx_part.isascii() and idx_part.isdigit())
+                        or len(digest_part) != 16
+                    ):
+                        continue
+                    idx_val = int(idx_part)
+                    if idx_val < len(batches):
+                        continue
+                    expected_digest = hashlib.sha256(
+                        f"{batch_id}:{idx_val}".encode("utf-8")
+                    ).hexdigest()[:16]
+                    if digest_part == expected_digest and _is_regular_non_symlink(entry):
+                        stale_paths.append(Path(entry.path))
+        except OSError:
+            stale_paths = []
+        for stale_path in stale_paths:
+            try:
+                stale_path.unlink()
+            except OSError:
+                pass
     _fsync_dir(dest)
     return published
 
