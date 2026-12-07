@@ -217,16 +217,27 @@ def _parse_tags(value: Any) -> dict[str, str] | None:
 
 
 def _parse_command_with_status(value: Any) -> tuple[list[str] | None, bool]:
-  if isinstance(value, list):
-    parts = [str(item) for item in value if str(item)]
-    return (parts or None), False
-  if isinstance(value, str) and value.strip():
+  if value is None:
+    return None, False
+  if isinstance(value, (list, tuple)):
+    if not value:
+      return None, False
+    if not all(isinstance(item, str) for item in value):
+      return None, True
+    if not value[0].strip():
+      return None, True
+    return list(value), False
+  if isinstance(value, str):
+    if not value.strip():
+      return None, False
     try:
       parts = shlex.split(value)
-      return (parts or None), False
     except ValueError:
       return None, True
-  return None, False
+    if not parts or not parts[0].strip():
+      return None, True
+    return parts, False
+  return None, True
 
 
 def _parse_command(value: Any) -> list[str] | None:
@@ -611,7 +622,7 @@ def _apply_trusted_layer(
       cfg.access_token_command = []
       cfg.access_token_command_malformed = True
       cfg.warnings.append(
-          f"Ignored access_token_command in {layer_label}: invalid shell quoting"
+          f"Ignored access_token_command in {layer_label}: invalid shell quoting or type"
       )
     elif cmd is not None:
       cfg.access_token_command = cmd
@@ -921,7 +932,7 @@ def resolve_config(
       cfg.access_token_command = []
       cfg.access_token_command_malformed = True
       cfg.warnings.append(
-          "Ignored BQAA_ACCESS_TOKEN_COMMAND: invalid shell quoting"
+          "Ignored BQAA_ACCESS_TOKEN_COMMAND: invalid shell quoting or type"
       )
       env_applied = True
     elif cmd is not None:

@@ -2731,6 +2731,14 @@ def _quarantine_outbox_file(
               view = view[written:]
         finally:
           os.close(src_fd)
+        # Preserve source timestamps so the EXDEV copy fallback does not reset
+        # mtime and grant an extra cleanup TTL window.
+        src_ns = (src_finfo.st_atime_ns, src_finfo.st_mtime_ns)
+        if os.utime in os.supports_fd:
+          try:
+            os.utime(dst_fd, ns=src_ns)
+          except OSError:
+            pass
         os.fsync(dst_fd)
       except OSError:
         os.close(dst_fd)
@@ -2742,6 +2750,14 @@ def _quarantine_outbox_file(
         return None
       os.close(dst_fd)
       dst_fd = None
+      if os.utime not in os.supports_fd:
+        try:
+          if os.utime in os.supports_follow_symlinks:
+            os.utime(q_path, ns=src_ns, follow_symlinks=False)
+          else:
+            os.utime(q_path, ns=src_ns)
+        except OSError:
+          pass
       unlinked = _unlink_regular_matching_inode(
           src_path, ino=st.st_ino, dev=st.st_dev
       )

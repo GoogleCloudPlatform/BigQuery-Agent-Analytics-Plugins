@@ -231,7 +231,17 @@ _BEARER_BASIC_VAL_BODY = (
     rf"|{_BEARER_REDACTED_TAIL}"
     r"|[A-Za-z0-9._~+/=-]{6,}"
 )
+_BEARER_VAL_CHARS: frozenset[str] = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-"
+)
 _HORIZ_WS_RE_CLASS = r"[^\S\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]"
+_GLUED_ASSIGN_START_RE = re.compile(
+    rf"[A-Za-z_][A-Za-z0-9_.-]{{0,63}}{_HORIZ_WS_RE_CLASS}*[:=]"
+)
+_EXACT_REDACTED_VALUE_RE = re.compile(
+    rf"(?:(?i:Bearer|Basic){_HORIZ_WS_RE_CLASS}+)?"
+    r"(?:\[REDACTED(?::[a-z0-9-]+)?\])+"
+)
 _VERT_WS_CHARS: frozenset[str] = frozenset(
     "\r\n\x0b\x0c\x1c\x1d\x1e\x1f\x85\u2028\u2029"
 )
@@ -2000,6 +2010,76 @@ _DIAG_STOP_KEYS = frozenset({
     "latency",
     "ratio",
 })
+_KNOWN_HTTP_AUTH_SCHEMES = frozenset({
+    "bearer",
+    "basic",
+    "digest",
+    "oauth",
+    "vapid",
+    "aws4",
+    "aws4-hmac-sha256",
+    "signature",
+    "hawk",
+    "token",
+    "apikey",
+    "api-key",
+    "ntlm",
+    "negotiate",
+    "hoba",
+    "mutual",
+    "scram-sha-1",
+    "scram-sha-256",
+})
+_BARE_AUTH_SAFE_NUMERIC_KEYS = frozenset({
+    "requests",
+    "status",
+    "status_code",
+    "retries",
+    "retry",
+    "attempt",
+    "latency_ms",
+    "duration_ms",
+    "elapsed_ms",
+    "bytes",
+    "count",
+    "rows",
+    "code",
+    "rc",
+    "exit_code",
+})
+_CLAMP_SAFE_HTTP_CODE_KEYS = frozenset({
+    "status",
+    "status_code",
+    "code",
+})
+_CLAMP_SAFE_ID_KEYS = frozenset({
+    "request_id",
+    "trace_id",
+    "span_id",
+})
+_EXACT_REDACTED_TOKEN_RE = re.compile(r"\[REDACTED(?::[a-z0-9-]+)?\]")
+_UUID_ID_VAL_RE = re.compile(
+    r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+_REQ_ID_VAL_RE = re.compile(
+    r"(?i)req[-_](?:"
+    r"[0-9]{1,20}"
+    r"|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|[0-9a-f]{8,32}"
+    r")"
+)
+_WRAPPED_DIAG_QUOTED_MSG_KEYS = frozenset({
+    "err",
+    "error",
+    "msg",
+    "message",
+    "reason",
+    "detail",
+    "details",
+})
+_DECIMAL_RATIO_VAL_RE = re.compile(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
+_HEX_TRACE_ID_VAL_RE = re.compile(r"(?i)[0-9a-f]{16}(?:[0-9a-f]{16})?")
+_HEX_SPAN_ID_VAL_RE = re.compile(r"(?i)[0-9a-f]{16}")
 _DIAG_KV_KEY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]{0,63})=")
 _LONE_CRED_TRAIL_PUNCT = ",;)}]>.!?:\"'`\\"
 _LONE_CRED_CLOSING_PUNCT = frozenset(")}]>.\"'!?:")
@@ -2104,6 +2184,632 @@ def _is_sibling_http_header_line(
   )
 
 
+_ROW_KNOWN_AUTH_SCHEMES = frozenset({
+    "bearer",
+    "basic",
+    "token",
+    "digest",
+    "oauth",
+    "bot",
+    "apikey",
+    "api-key",
+    "key",
+    "secret",
+    "ssws",
+    "negotiate",
+    "ntlm",
+    "hawk",
+    "vapid",
+    "hoba",
+    "mutual",
+    "scram-sha-256",
+    "aws4-hmac-sha256",
+})
+_ROW_PROSE_SINGLE_WORDS = frozenset({
+    "unconfigured",
+    "unavailable",
+    "unauthorized",
+    "configuration",
+    "authenticated",
+    "authentication",
+    "authorization",
+    "unauthenticated",
+    "placeholder",
+    "unspecified",
+})
+
+
+def _is_row_cred_token(tok: str, *, allow_long_alpha: bool = False) -> bool:
+  """True when a wrapped row-path token looks like a credential rather than prose."""
+  if not tok:
+    return False
+  if _looks_like_wrapped_cred_fragment(tok):
+    return True
+  if (
+      allow_long_alpha
+      and len(tok) >= 12
+      and tok.isalpha()
+      and tok.lower() not in _ROW_PROSE_SINGLE_WORDS
+  ):
+    return True
+  return False
+
+
+def _is_row_unindented_header_cont(
+    text: str, content_start: int, line_stop: int, header: str
+) -> bool:
+  """True when an unindented line after a sensitive header looks like a header value.
+
+  Used on the stored-row path (``redact_text`` / ``sanitize_string``) so
+  ordinary column-0 multi-word prose (e.g. ``X-Api-Key:\\nhello public world``,
+  ``Authorization: Bearer\\nplease retry the request``) is preserved while
+  unindented credential tokens (standalone or followed by trailing words /
+  comments), VCR/YAML/Markdown list-marker values (``- ``, ``* ``, ``+ ``,
+  ``> ``, ``| ``, ``: ``), auth schemes with credentials or parameters, and
+  cookie pairs still fold. Unindented lines starting with arbitrary prose words
+  are deliberately preserved on the row path (``redact_diagnostic`` still masks
+  them).
+  """
+  trimmed_end = line_stop
+  while trimmed_end > content_start and _is_horiz_ws(text[trimmed_end - 1]):
+    trimmed_end -= 1
+  if trimmed_end <= content_start:
+    return False
+  pos = content_start
+  if (
+      pos + 1 < trimmed_end
+      and text[pos] in "-*+>|:"
+      and _is_horiz_ws(text[pos + 1])
+  ):
+    pos += 1
+    while pos < trimmed_end and _is_horiz_ws(text[pos]):
+      pos += 1
+  if pos < trimmed_end and text[pos] in ('"', "'"):
+    pos += 1
+    while pos < trimmed_end and _is_horiz_ws(text[pos]):
+      pos += 1
+  if pos >= trimmed_end:
+    return False
+  tok_end = pos
+  while tok_end < trimmed_end and not _is_horiz_ws(text[tok_end]):
+    tok_end += 1
+  single_token = tok_end == trimmed_end
+  clean_end = _strip_trailing_cred_punct_end(text, pos, tok_end)
+  first_is_cred = (
+      _REDACTED_VALUE_RE.fullmatch(text, pos, tok_end) is not None
+      or (
+          clean_end > pos
+          and _is_row_cred_token(
+              text[pos:clean_end], allow_long_alpha=single_token
+          )
+      )
+  )
+  if header in ("cookie", "set-cookie"):
+    m_ck = _COOKIE_NAME_RE.match(text, pos, tok_end)
+    if m_ck is not None and m_ck.end() < tok_end and text[m_ck.end()] == "=":
+      return True
+    return first_is_cred
+  if first_is_cred:
+    return True
+  if tok_end < trimmed_end:
+    is_auth_hdr = header in ("authorization", "proxy-authorization")
+    if is_auth_hdr and _BEARER_BASIC_RE.match(text, pos, trimmed_end) is not None:
+      return True
+    tok1_low = text[pos:clean_end].lower() if clean_end > pos else ""
+    scheme_ok = (
+        _AUTH_SCHEME_ONLY_RE.fullmatch(text, pos, tok_end) is not None
+        if is_auth_hdr
+        else tok1_low in _ROW_KNOWN_AUTH_SCHEMES
+    )
+    if scheme_ok:
+      tok2_start = tok_end
+      while tok2_start < trimmed_end and _is_horiz_ws(text[tok2_start]):
+        tok2_start += 1
+      if tok2_start < trimmed_end:
+        if is_auth_hdr and (
+            _AUTH_PARAM_EQ_HEAD_RE.match(text, tok2_start, trimmed_end)
+            is not None
+        ):
+          return True
+        tok2_end = tok2_start
+        while tok2_end < trimmed_end and not _is_horiz_ws(text[tok2_end]):
+          tok2_end += 1
+        if _REDACTED_VALUE_RE.fullmatch(text, tok2_start, tok2_end) is not None:
+          return True
+        tok2_clean_end = _strip_trailing_cred_punct_end(
+            text, tok2_start, tok2_end
+        )
+        if tok2_clean_end > tok2_start and _is_row_cred_token(
+            text[tok2_start:tok2_clean_end],
+            allow_long_alpha=(tok2_end == trimmed_end),
+        ):
+          return True
+  return False
+
+
+def _is_row_bare_scheme_followed_by_cred(
+    text: str,
+    wrap_start: int,
+    wrap_line_end: int,
+    wrap_limit: int,
+    base_indent: int,
+    header: str,
+    header_re: re.Pattern[str],
+) -> bool:
+  """True when an empty Authorization header wraps to a bare scheme line whose
+  immediate next line is an indented or credential-shaped value."""
+  if header not in ("authorization", "proxy-authorization"):
+    return False
+  trimmed_end = wrap_line_end
+  while trimmed_end > wrap_start and _is_horiz_ws(text[trimmed_end - 1]):
+    trimmed_end -= 1
+  if trimmed_end <= wrap_start:
+    return False
+  pos = wrap_start
+  if (
+      pos + 1 < trimmed_end
+      and text[pos] in "-*+>|:"
+      and _is_horiz_ws(text[pos + 1])
+  ):
+    pos += 1
+    while pos < trimmed_end and _is_horiz_ws(text[pos]):
+      pos += 1
+  if pos < trimmed_end and text[pos] in ('"', "'"):
+    pos += 1
+    while pos < trimmed_end and _is_horiz_ws(text[pos]):
+      pos += 1
+  if pos >= trimmed_end:
+    return False
+  tok_end = pos
+  while tok_end < trimmed_end and not _is_horiz_ws(text[tok_end]):
+    tok_end += 1
+  if tok_end != trimmed_end:
+    return False
+  clean_end = _strip_trailing_cred_punct_end(text, pos, tok_end)
+  if clean_end <= pos or _AUTH_SCHEME_ONLY_RE.fullmatch(text, pos, clean_end) is None:
+    return False
+  brk = wrap_line_end
+  while brk < wrap_limit and _is_horiz_ws(text[brk]):
+    brk += 1
+  if brk >= wrap_limit or text[brk] not in "\r\n":
+    return False
+  if text[brk] == "\r" and brk + 1 < wrap_limit and text[brk + 1] == "\n":
+    l3_line_start = brk + 2
+  else:
+    l3_line_start = brk + 1
+  l3_start = l3_line_start
+  while l3_start < wrap_limit and _is_horiz_ws(text[l3_start]):
+    l3_start += 1
+  if l3_start >= wrap_limit or text[l3_start] in "\r\n":
+    return False
+  l3_indent = l3_start - l3_line_start
+  if _is_sibling_http_header_line(
+      text, l3_start, wrap_limit, l3_indent, base_indent, header_re
+  ):
+    return False
+  if _LOG_PREFIX_LINE_RE.match(text, l3_start, wrap_limit) is not None:
+    return False
+  if l3_indent > base_indent:
+    return True
+  l3_end = min(_line_stop(text, l3_start), wrap_limit)
+  return _is_row_unindented_header_cont(text, l3_start, l3_end, header)
+
+
+def _is_known_http_auth_scheme(scheme: str) -> bool:
+  """True when `scheme` is a known HTTP auth scheme name (case-insensitive)."""
+  low = scheme.lower()
+  return (
+      low in _KNOWN_HTTP_AUTH_SCHEMES
+      or low.startswith("aws4")
+      or low.startswith("scram")
+  )
+
+
+def _hard_line_stop_bounded(
+    text: str, pos: int, limit: int, max_scan: int = 513
+) -> int:
+  """Returns the next hard line terminator (`\\r`, `\\n`, U+2028, U+2029) within a bounded scan."""
+  stop = min(limit, pos + max_scan)
+  i = pos
+  while i < stop and text[i] not in "\r\n\u2028\u2029":
+    i += 1
+  return i
+
+
+def _is_valid_safe_diag_kv(
+    key_lower: str,
+    val: str,
+    *,
+    allow_id_keys: bool = False,
+    allow_redacted_val: bool = False,
+) -> bool:
+  """Validates an allow-listed safe diagnostic `key=val` pair."""
+  if not val or "\x00" in val or any(c in ",;\"'" for c in val):
+    return False
+  is_http_code_key = key_lower in _CLAMP_SAFE_HTTP_CODE_KEYS
+  is_numeric_key = key_lower in _BARE_AUTH_SAFE_NUMERIC_KEYS
+  is_id_key = allow_id_keys and key_lower in _CLAMP_SAFE_ID_KEYS
+  if not (is_http_code_key or is_numeric_key or is_id_key):
+    return False
+  if allow_redacted_val and _EXACT_REDACTED_TOKEN_RE.fullmatch(val) is not None:
+    return True
+  if is_http_code_key:
+    if not (val.isascii() and val.isdigit()):
+      return False
+    if len(val) == 3 and 100 <= int(val) <= 599:
+      return True
+    if key_lower == "code":
+      # Allow unpadded 1- or 2-digit non-HTTP codes (e.g., gRPC 0-16, exit
+      # codes 0-99) while rejecting leading-zero padded forms (00, 07, 099,
+      # 0600) and longer numeric strings such as 6-digit OTPs (123456).
+      return val == "0" or (1 <= len(val) <= 2 and val[0] != "0")
+    return False
+  if is_numeric_key:
+    return val.isascii() and val.isdigit()
+  if key_lower == "request_id":
+    return (
+        _REQ_ID_VAL_RE.fullmatch(val) is not None
+        or _UUID_ID_VAL_RE.fullmatch(val) is not None
+    )
+  if key_lower == "trace_id":
+    return (
+        _HEX_TRACE_ID_VAL_RE.fullmatch(val) is not None
+        or _UUID_ID_VAL_RE.fullmatch(val) is not None
+    )
+  if key_lower == "span_id":
+    return _HEX_SPAN_ID_VAL_RE.fullmatch(val) is not None
+  return False
+
+
+def _span_covered_by_interval(
+    starts: Sequence[int], ends: Sequence[int], a: int, b: int
+) -> bool:
+  """True iff `[a, b)` is completely contained in a sorted interval `(starts[i], ends[i])`."""
+  if b <= a or not starts:
+    return False
+  idx = bisect_right(starts, a) - 1
+  return idx >= 0 and ends[idx] >= b
+
+
+def _is_safe_diag_kv_line(
+    text: str,
+    pos: int,
+    line_end: int,
+    closer: str = "",
+    *,
+    allow_id_keys: bool = False,
+    allow_redacted_val: bool = False,
+    allow_trailing_punct: bool = False,
+    allow_quoted_msg: bool = False,
+    earlier_starts: Sequence[int] = (),
+    earlier_ends: Sequence[int] = (),
+) -> bool:
+  """True iff `text[pos:line_end]` contains only allow-listed safe `key=val` fields."""
+  if line_end <= pos or line_end - pos > 512:
+    return False
+  scan = pos
+  tokens = 0
+  while scan < line_end:
+    while scan < line_end and _is_horiz_ws(text[scan]):
+      scan += 1
+    if scan >= line_end:
+      break
+    tokens += 1
+    if tokens > 16:
+      return False
+    key = _match_diag_kv_prefix(text, scan, line_end, closer)
+    if key is None:
+      return False
+    eq_pos = scan + len(key)
+    if eq_pos >= line_end or text[eq_pos] != "=":
+      return False
+    val_start = eq_pos + 1
+    if val_start >= line_end:
+      return False
+    if allow_quoted_msg and key in _WRAPPED_DIAG_QUOTED_MSG_KEYS:
+      # Support closed same-line raw quotes ("...", '...') and JSON-escaped
+      # double quotes (\"...\") when embedded inside an outer double-quoted
+      # string (`closer == '"'`).
+      q_delim = ""
+      q_pos = val_start
+      if text[val_start] in ('"', "'"):
+        q_delim = text[val_start]
+        q_pos = val_start + 1
+      elif (
+          closer == '"'
+          and val_start + 1 < line_end
+          and text[val_start] == "\\"
+          and text[val_start + 1] == '"'
+      ):
+        q_delim = '\\"'
+        q_pos = val_start + 2
+      if not q_delim:
+        return False
+      closed = False
+      bs = 0
+      while q_pos < line_end:
+        ch = text[q_pos]
+        if ch == "\x00":
+          return False
+        if q_delim == '\\"':
+          if ch == "\\":
+            if (
+                q_pos + 1 < line_end
+                and text[q_pos + 1] == '"'
+                and (bs % 2 == 0)
+            ):
+              q_pos += 2
+              closed = True
+              break
+            bs += 1
+            q_pos += 1
+            continue
+          bs = 0
+          q_pos += 1
+          continue
+        if ch == "\\" and q_delim == '"':
+          bs += 1
+          q_pos += 1
+          continue
+        if ch == q_delim and (bs % 2 == 0):
+          q_pos += 1
+          closed = True
+          break
+        bs = 0
+        q_pos += 1
+      if not closed:
+        return False
+      if allow_trailing_punct and q_pos < line_end and text[q_pos] in ",;":
+        q_pos += 1
+      if q_pos < line_end and not _is_horiz_ws(text[q_pos]):
+        return False
+      scan = q_pos
+      continue
+    val_end = val_start
+    while val_end < line_end and not _is_horiz_ws(text[val_end]):
+      val_end += 1
+    raw_val_end = val_end
+    val = text[val_start:val_end]
+    if allow_trailing_punct:
+      while raw_val_end > val_start and text[raw_val_end - 1] in ",;":
+        raw_val_end -= 1
+      val = text[val_start:raw_val_end]
+      if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1]
+    if allow_quoted_msg and key == "ratio":
+      if _DECIMAL_RATIO_VAL_RE.fullmatch(val) is None:
+        return False
+      scan = val_end
+      continue
+    if not _is_valid_safe_diag_kv(
+        key,
+        val,
+        allow_id_keys=allow_id_keys,
+        allow_redacted_val=allow_redacted_val,
+    ):
+      is_allowlisted_key = (
+          key in _CLAMP_SAFE_HTTP_CODE_KEYS
+          or key in _BARE_AUTH_SAFE_NUMERIC_KEYS
+          or (allow_id_keys and key in _CLAMP_SAFE_ID_KEYS)
+      )
+      if not (
+          allow_redacted_val
+          and is_allowlisted_key
+          and _span_covered_by_interval(
+              earlier_starts, earlier_ends, val_start, raw_val_end
+          )
+      ):
+        return False
+    scan = val_end
+  return tokens > 0
+
+
+def _is_safe_wrapped_diag_stop_line(
+    text: str,
+    content_start: int,
+    next_nul: int,
+    closer: str = "",
+    *,
+    allow_quoted_msg: bool = False,
+    earlier_starts: Sequence[int] = (),
+    earlier_ends: Sequence[int] = (),
+) -> bool:
+  """Validates an entire wrapped diagnostic-stop line and rejects obs-fold continuations."""
+  diag_ln_end = _hard_line_stop_bounded(text, content_start, next_nul)
+  if (
+      diag_ln_end <= content_start
+      or (diag_ln_end < len(text) and text[diag_ln_end] == "\x00")
+      or (
+          diag_ln_end < next_nul
+          and text[diag_ln_end] not in "\r\n\u2028\u2029"
+      )
+  ):
+    return False
+  # If embedded inside a quoted outer string (e.g., JSON `{"err": "...\nerr=\"\""}`),
+  # stop the diagnostic line before the unescaped closing quote.
+  effective_end = diag_ln_end
+  if closer and len(closer) == 1:
+    bs = 0
+    k = content_start
+    while k < diag_ln_end:
+      ch = text[k]
+      if ch == "\\":
+        bs += 1
+        k += 1
+        continue
+      if ch == closer and (bs % 2 == 0):
+        # Stop before outer closer unless this closer opens a raw quoted message.
+        if not (
+            allow_quoted_msg
+            and k > content_start
+            and text[k - 1] == "="
+        ):
+          effective_end = k
+          break
+      bs = 0
+      k += 1
+  if not _is_safe_diag_kv_line(
+      text,
+      content_start,
+      effective_end,
+      closer,
+      allow_id_keys=True,
+      allow_redacted_val=True,
+      allow_trailing_punct=True,
+      allow_quoted_msg=allow_quoted_msg,
+      earlier_starts=earlier_starts,
+      earlier_ends=earlier_ends,
+  ):
+    return False
+  # Fail closed if the immediately following line is an obs-fold continuation.
+  if diag_ln_end < len(text):
+    if (
+        text[diag_ln_end] == "\r"
+        and diag_ln_end + 1 < len(text)
+        and text[diag_ln_end + 1] == "\n"
+    ):
+      after_diag_ln = diag_ln_end + 2
+    elif text[diag_ln_end] in "\r\n\u2028\u2029":
+      after_diag_ln = diag_ln_end + 1
+    else:
+      after_diag_ln = len(text)
+    if after_diag_ln < len(text) and _is_horiz_ws(text[after_diag_ln]):
+      return False
+  return True
+
+
+def _is_bare_auth_safe_diag_stop_line(
+    text: str,
+    line_start: int,
+    limit: int,
+    scheme_word: str,
+    *,
+    header_re: re.Pattern[str],
+    closer: str = "",
+    base_indent: int = 0,
+) -> bool:
+  """True iff a bare single-word Authorization value may stop before `line_start`.
+
+  Shared fail-closed validator used by both U+2028/U+2029 and newline
+  `auth_scheme_only` checks:
+  - Excludes known HTTP auth schemes (Bearer, Basic, Digest, OAuth, Vapid,
+    AWS4*, Signature, Hawk, Token, ApiKey, NTLM, Negotiate, HOBA, Mutual,
+    SCRAM*).
+  - Requires the entire unindented line at `line_start` (with no NUL bytes or
+    `,;"'`) to match strictly allow-listed safe diagnostic `key=value` fields.
+  - Fails closed if the immediately following line starts with horizontal
+    whitespace (obs-fold continuation) or is not EOF, a blank line, a sibling
+    HTTP header, a log prefix, or another allow-listed safe diagnostic line.
+  """
+  if not scheme_word or _is_known_http_auth_scheme(scheme_word):
+    return False
+  if line_start >= limit or _is_horiz_ws(text[line_start]):
+    return False
+  ln_end = _hard_line_stop_bounded(text, line_start, limit)
+  if ln_end < len(text) and text[ln_end] == "\x00":
+    return False
+  if ln_end < limit and text[ln_end] not in "\r\n\u2028\u2029":
+    return False
+  if not _is_safe_diag_kv_line(text, line_start, ln_end, closer):
+    return False
+  if ln_end >= len(text):
+    return True
+  if (
+      text[ln_end] == "\r"
+      and ln_end + 1 < len(text)
+      and text[ln_end + 1] == "\n"
+  ):
+    next_line_start = ln_end + 2
+  elif text[ln_end] in "\r\n\u2028\u2029":
+    next_line_start = ln_end + 1
+  else:
+    return False
+  if next_line_start >= len(text):
+    return True
+  if text[next_line_start] == "\x00":
+    return False
+  if text[next_line_start] in "\r\n\u2028\u2029":
+    return True
+  if _is_horiz_ws(text[next_line_start]):
+    return False
+  next_ln_end = _hard_line_stop_bounded(text, next_line_start, limit)
+  if next_ln_end < len(text) and text[next_ln_end] == "\x00":
+    return False
+  if _is_sibling_http_header_line(
+      text, next_line_start, next_ln_end, 0, base_indent, header_re
+  ):
+    return True
+  if _LOG_PREFIX_LINE_RE.match(text, next_line_start, next_ln_end) is not None:
+    return True
+  if next_ln_end < limit and text[next_ln_end] not in "\r\n\u2028\u2029":
+    return False
+  return _is_safe_diag_kv_line(text, next_line_start, next_ln_end, closer)
+
+
+def _clamp_already_redacted_header_before_safe_kv(
+    text: str, start: int, end: int
+) -> int:
+  """Clamps an already-redacted non-cookie diagnostic header before allow-listed safe key=val fields.
+
+  Preserves Pass-2 idempotence on ``redact_diagnostic`` outputs such as
+  ``Authorization: [REDACTED] requests=7`` or
+  ``X-Api-Key: [REDACTED] status=401 request_id=req-17`` while failing closed
+  if the leading marker is not exact-case ``[REDACTED]``, if any NUL byte
+  appears in the span, or if any trailing token falls outside the explicit
+  allow-list and value-shape rules.
+  """
+  if "\x00" in text[start:end]:
+    return end
+  p = start
+  while p < end and _is_horiz_ws(text[p]):
+    p += 1
+  if p >= end:
+    return end
+  red_end = -1
+  if text[p] in "\"'":
+    qch = text[p]
+    rm = _EXACT_REDACTED_VALUE_RE.match(text, p + 1, end)
+    if rm is not None and rm.end() < end and text[rm.end()] == qch:
+      red_end = rm.end() + 1
+  else:
+    rm = _EXACT_REDACTED_VALUE_RE.match(text, p, end)
+    if rm is not None:
+      red_end = rm.end()
+  if red_end == -1 or red_end >= end or not _is_horiz_ws(text[red_end]):
+    return end
+  if end - red_end > 512:
+    return end
+  # Verify every remaining whitespace-separated token in [red_end, end) matches
+  # an explicitly allow-listed diagnostic key and safe value shape.
+  t_pos = red_end
+  tokens = 0
+  while t_pos < end:
+    while t_pos < end and _is_horiz_ws(text[t_pos]):
+      t_pos += 1
+    if t_pos >= end:
+      break
+    tokens += 1
+    if tokens > 16:
+      return end
+    kv_key = _match_diag_kv_prefix(text, t_pos, end)
+    if kv_key is None:
+      return end
+    eq_pos = t_pos + len(kv_key)
+    if eq_pos >= end or text[eq_pos] != "=":
+      return end
+    val_p = eq_pos + 1
+    val_end = val_p
+    while val_end < end and not _is_horiz_ws(text[val_end]):
+      val_end += 1
+    val = text[val_p:val_end]
+    if not _is_valid_safe_diag_kv(
+        kv_key, val, allow_id_keys=True, allow_redacted_val=True
+    ):
+      return end
+    t_pos = val_end
+  return red_end if tokens > 0 else end
+
+
 def _collect_sensitive_header_spans(
     text: str,
     earlier_intervals: list[tuple[int, int]] | None = None,
@@ -2111,6 +2817,8 @@ def _collect_sensitive_header_spans(
     nul_bounds: tuple[int, ...] = (),
     *,
     allow_wrapped_value: bool = False,
+    strict_row_wrap: bool = False,
+    allow_safe_kv_clamp: bool = True,
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects O(n) sensitive HTTP header value spans on ``text``."""
   spans: list[tuple[int, int, str, int, int]] = []
@@ -2203,12 +2911,14 @@ def _collect_sensitive_header_spans(
         if next_nul < hdr_stop:
           hdr_stop = next_nul
           clamped_by_nul = True
+    in_yaml_list = False
+    yaml_list_indent = 0
     if hdr_stop <= start:
       if allow_wrapped_value and not clamped_by_nul:
-        # In redact_diagnostic, a header whose value wrapped onto the next line
-        # (e.g. "X-Api-Key:\n<secret>" or "Cookie:\nsid=<secret>") has an empty
-        # first line; cross strictly ONE line break (\r\n, \n, or \r) so a
-        # blank line or subsequent HTTP header terminates an empty header.
+        # A header whose value wrapped onto the next line (e.g.
+        # "X-Api-Key:\n<secret>" or "Cookie:\nsid=<secret>") has an empty first
+        # line; cross strictly ONE line break (\r\n, \n, or \r) so a blank line
+        # or subsequent HTTP header terminates an empty header.
         wrap_limit = next_nul
         brk = start
         while brk < wrap_limit and _is_horiz_ws(text[brk]):
@@ -2222,7 +2932,7 @@ def _collect_sensitive_header_spans(
           while wrap_start < wrap_limit and _is_horiz_ws(text[wrap_start]):
             wrap_start += 1
           wrap_indent = wrap_start - wrap_line_start
-          if (
+          wrap_ok = (
               wrap_start < wrap_limit
               and text[wrap_start] not in "\r\n"
               and not _is_sibling_http_header_line(
@@ -2235,7 +2945,29 @@ def _collect_sensitive_header_spans(
               )
               and _LOG_PREFIX_LINE_RE.match(text, wrap_start, wrap_limit)
               is None
-          ):
+          )
+          if wrap_ok and strict_row_wrap and wrap_indent <= base_indent:
+            wrap_line_end = min(_line_stop(text, wrap_start), wrap_limit)
+            wrap_ok = _is_row_unindented_header_cont(
+                text, wrap_start, wrap_line_end, header
+            ) or _is_row_bare_scheme_followed_by_cred(
+                text,
+                wrap_start,
+                wrap_line_end,
+                wrap_limit,
+                base_indent,
+                header,
+                header_re,
+            )
+          if wrap_ok:
+            if (
+                wrap_indent <= base_indent
+                and text[wrap_start] == "-"
+                and wrap_start + 1 < wrap_limit
+                and _is_horiz_ws(text[wrap_start + 1])
+            ):
+              in_yaml_list = True
+              yaml_list_indent = wrap_indent
             ctx.advance_to(text, wrap_start)
             if saved_quote_stack and not ctx.quote_stack:
               ctx.quote_stack[:] = saved_quote_stack
@@ -2273,6 +3005,7 @@ def _collect_sensitive_header_spans(
         scheme_disqualified = not is_auth_hdr
         scheme_had_ws_after = False
         scheme_matched = False
+        awaiting_scheme_cred_after_diag = False
         sep_pos = start
         while sep_pos < end:
           if ls_at != -1 and ls_at < sep_pos:
@@ -2328,10 +3061,87 @@ def _collect_sensitive_header_spans(
               else:
                 scheme_disqualified = True
             if scheme_matched:
-              scheme_had_ws_after = True
-              scan_pos = uni_brk + 1
-              sep_pos = uni_brk + 1
-              continue
+              if _is_bare_auth_safe_diag_stop_line(
+                  text,
+                  uni_brk + 1,
+                  next_nul,
+                  "".join(scheme_buf),
+                  header_re=header_re,
+                  base_indent=base_indent,
+              ):
+                scheme_disqualified = True
+                scheme_matched = False
+              else:
+                next_ln_end = _hard_line_stop_bounded(text, uni_brk + 1, end)
+                if _is_safe_diag_kv_line(text, uni_brk + 1, next_ln_end):
+                  awaiting_scheme_cred_after_diag = True
+                scheme_had_ws_after = True
+                scan_pos = uni_brk + 1
+                sep_pos = uni_brk + 1
+                continue
+          if awaiting_scheme_cred_after_diag:
+            awaiting_scheme_cred_after_diag = False
+            next_start = uni_brk + 1
+            if next_start < end and text[next_start] not in "\r\n\u2028\u2029":
+              next_content = next_start
+              while next_content < end and _is_horiz_ws(text[next_content]):
+                next_content += 1
+              if (
+                  next_content < end
+                  and text[next_content] not in "\r\n\u2028\u2029"
+              ):
+                next_ln_end = _hard_line_stop_bounded(text, next_content, end)
+                if (
+                    not _is_sibling_http_header_line(
+                        text,
+                        next_content,
+                        next_ln_end,
+                        next_content - next_start,
+                        base_indent,
+                        header_re,
+                    )
+                    and _LOG_PREFIX_LINE_RE.match(
+                        text, next_content, next_ln_end
+                    )
+                    is None
+                    and not _is_safe_diag_kv_line(
+                        text, next_content, next_ln_end
+                    )
+                ):
+                  scan_pos = uni_brk + 1
+                  sep_pos = uni_brk + 1
+                  continue
+          if (
+              is_auth_hdr
+              and uni_brk + 1 < end
+              and _is_horiz_ws(text[uni_brk + 1])
+          ):
+            next_content = uni_brk + 1
+            while next_content < end and _is_horiz_ws(text[next_content]):
+              next_content += 1
+            if (
+                next_content < end
+                and text[next_content] not in "\r\n\u2028\u2029"
+            ):
+              next_ln_end = _hard_line_stop_bounded(text, next_content, end)
+              if (
+                  not _is_sibling_http_header_line(
+                      text,
+                      next_content,
+                      next_ln_end,
+                      next_content - (uni_brk + 1),
+                      base_indent,
+                      header_re,
+                  )
+                  and _LOG_PREFIX_LINE_RE.match(
+                      text, next_content, next_ln_end
+                  )
+                  is None
+                  and not _is_safe_diag_kv_line(text, next_content, next_ln_end)
+              ):
+                scan_pos = uni_brk + 1
+                sep_pos = uni_brk + 1
+                continue
           if is_cookie_hdr and last_non_ws_char == "=":
             scan_pos = uni_brk + 1
             sep_pos = uni_brk + 1
@@ -2398,17 +3208,30 @@ def _collect_sensitive_header_spans(
             if _AUTH_SCHEME_ONLY_RE.fullmatch(cur_val_s) is not None:
               auth_scheme_only = True
         if line_start >= next_nul or text[line_start] in "\r\n":
-          if auth_scheme_only:
+          if auth_scheme_only and not strict_row_wrap:
             rejected_scheme_wrap = True
           break
         content_start = line_start
         while content_start < next_nul and _is_horiz_ws(text[content_start]):
           content_start += 1
         if content_start >= next_nul or text[content_start] in "\r\n":
-          if auth_scheme_only:
+          if auth_scheme_only and not strict_row_wrap:
             rejected_scheme_wrap = True
           break
         next_indent = content_start - line_start
+        is_yaml_list_cont = (
+            in_yaml_list
+            and next_indent == yaml_list_indent
+            and content_start + 1 < next_nul
+            and text[content_start] == "-"
+            and _is_horiz_ws(text[content_start + 1])
+        )
+        if strict_row_wrap and next_indent <= base_indent:
+          next_line_end = min(_line_stop(text, content_start), next_nul)
+          if not _is_row_unindented_header_cont(
+              text, content_start, next_line_end, header
+          ):
+            break
         auth_param_cont = False
         mid_value_wrap = False
         prev_mid_long_token = False
@@ -2447,7 +3270,10 @@ def _collect_sensitive_header_spans(
           return auth_has_eq
 
         if not (
-            next_indent > base_indent or ends_with_delim or auth_scheme_only
+            next_indent > base_indent
+            or ends_with_delim
+            or auth_scheme_only
+            or is_yaml_list_cont
         ):
           kv_cand = _match_diag_kv_prefix(
               text, content_start, next_nul, closer
@@ -2501,14 +3327,14 @@ def _collect_sensitive_header_spans(
         if not colon_cookie_delim and _is_sibling_http_header_line(
             text, content_start, next_nul, next_indent, base_indent, header_re
         ):
-          if auth_scheme_only:
+          if auth_scheme_only and not strict_row_wrap:
             rejected_scheme_wrap = True
           break
         if (
             _LOG_PREFIX_LINE_RE.match(text, content_start, next_nul)
             is not None
         ):
-          if auth_scheme_only:
+          if auth_scheme_only and not strict_row_wrap:
             rejected_scheme_wrap = True
           break
         leading_cookie_delim = False
@@ -2517,11 +3343,33 @@ def _collect_sensitive_header_spans(
               (closer and text.startswith(closer, content_start, next_nul))
               or text[content_start] in ")}],;"
           ):
-            rejected_scheme_wrap = True
+            if not strict_row_wrap:
+              rejected_scheme_wrap = True
             break
           kv_key = _match_diag_kv_prefix(text, content_start, next_nul, closer)
-          if kv_key in _DIAG_STOP_KEYS:
-            rejected_scheme_wrap = True
+          is_diag_stop = bool(
+              kv_key in _DIAG_STOP_KEYS
+              and _is_safe_wrapped_diag_stop_line(
+                  text,
+                  content_start,
+                  next_nul,
+                  closer,
+                  allow_quoted_msg=True,
+                  earlier_starts=earlier_starts,
+                  earlier_ends=earlier_ends,
+              )
+          )
+          if is_diag_stop or _is_bare_auth_safe_diag_stop_line(
+              text,
+              line_start,
+              next_nul,
+              auth_scheme,
+              header_re=header_re,
+              closer=closer,
+              base_indent=base_indent,
+          ):
+            if not strict_row_wrap:
+              rejected_scheme_wrap = True
             break
         elif mid_value_wrap:
           leading_cookie_delim = (
@@ -2552,25 +3400,48 @@ def _collect_sensitive_header_spans(
           ):
             break
           kv_key = _match_diag_kv_prefix(text, content_start, next_nul, closer)
-          if kv_key in _DIAG_STOP_KEYS or (
-              kv_key is not None
-              and (not is_cookie_hdr or not prev_wrapped_col)
+          if kv_key in _DIAG_STOP_KEYS:
+            if _is_safe_wrapped_diag_stop_line(
+                text,
+                content_start,
+                next_nul,
+                closer,
+                allow_quoted_msg=False,
+                earlier_starts=earlier_starts,
+                earlier_ends=earlier_ends,
+            ):
+              break
+            # Unsafe trailing tokens on a diagnostic-stop line (e.g.
+            # `status=401 otp=123456` or `status=401 request_id=ZZSECRET99`):
+            # fail closed and absorb the entire line into the redacted header.
+            mid_value_wrap = False
+          elif kv_key is not None and (
+              not is_cookie_hdr or not prev_wrapped_col
           ):
             break
-          if text.startswith("Traceback ", content_start, next_nul) or (
-              text.startswith('File "', content_start, next_nul)
+          if mid_value_wrap and (
+              text.startswith("Traceback ", content_start, next_nul)
+              or text.startswith('File "', content_start, next_nul)
           ):
             break
         elif is_auth_hdr:
           # Fail closed for wrapped Authorization / Proxy-Authorization lines:
-          # stop only on explicit diagnostic stop keys (e.g. status=401,
-          # err="bad") so custom/parameterized auth continuations and bare
-          # wrapped token chunks are always redacted.
+          # stop only when the entire wrapped line consists of validated
+          # diagnostic stop fields so trailing secrets or unvalidated fields
+          # on a status line are always redacted.
           if prev_trim_end > start and text[prev_trim_end - 1] != "\\":
             kv_key = _match_diag_kv_prefix(
                 text, content_start, next_nul, closer
             )
-            if kv_key in _DIAG_STOP_KEYS:
+            if kv_key in _DIAG_STOP_KEYS and _is_safe_wrapped_diag_stop_line(
+                text,
+                content_start,
+                next_nul,
+                closer,
+                allow_quoted_msg=True,
+                earlier_starts=earlier_starts,
+                earlier_ends=earlier_ends,
+            ):
               break
         ctx.advance_to(text, content_start)
         if saved_quote_stack and not ctx.quote_stack:
@@ -2578,7 +3449,7 @@ def _collect_sensitive_header_spans(
           ctx.quote_open_positions[:] = saved_quote_open_positions
         next_hdr_stop = min(max(content_start, ctx.trimmed_line_stop), next_nul)
         if next_hdr_stop <= content_start:
-          if auth_scheme_only:
+          if auth_scheme_only and not strict_row_wrap:
             rejected_scheme_wrap = True
           break
         next_end = _header_value_stop(
@@ -3164,7 +4035,7 @@ def _collect_sensitive_header_spans(
               continue
             tok_end = _strip_trailing_cred_punct_end(text, scan, k)
             if tok_end == scan:
-              if auth_scheme_only and last_tok_end == content_start:
+              if auth_scheme_only and last_tok_end == content_start and not strict_row_wrap:
                 rejected_scheme_wrap = True
               break
             if k == next_end and tok_end < k and (
@@ -3216,7 +4087,7 @@ def _collect_sensitive_header_spans(
               ):
                 break
           if last_tok_end == content_start:
-            if auth_scheme_only:
+            if auth_scheme_only and not strict_row_wrap:
               rejected_scheme_wrap = True
             break
           end = last_tok_end
@@ -3255,6 +4126,17 @@ def _collect_sensitive_header_spans(
         cur_hdr_stop = next_hdr_stop
         wrapped_mid_token = False
         wrapped_delim_eol = False
+    if (
+        allow_wrapped_value
+        and allow_safe_kv_clamp
+        and not clamped_by_nul
+        and not nul_bounds
+        and header not in ("cookie", "set-cookie")
+        and (not closer or unclosed_pre_sep or end == hdr_stop)
+        and end == hdr_stop
+        and end > start
+    ):
+      end = _clamp_already_redacted_header_before_safe_kv(text, start, end)
     pos = end
     ctx.advance_past_value(end)
     core_end = end
@@ -4272,13 +5154,6 @@ def _scan_assign_val_end(
           )
           if ml_end != -1:
             after_ml = ml_end + 1
-            ml_is_closer = (
-                after_ml >= n
-                or text[after_ml].isspace()
-                or text[after_ml] in _CLOSER_BOUNDARY_CHARS
-                or text[after_ml] in ";|&<>"
-                or (bool(outer_q) and text[after_ml] == outer_q)
-            )
             prev_ch = text[ml_end - 1]
             is_opener_prev = prev_ch in (
                 "=",
@@ -4296,6 +5171,20 @@ def _scan_assign_val_end(
                 "-",
                 "'",
                 '"',
+            )
+            ml_is_closer = (
+                after_ml >= n
+                or text[after_ml].isspace()
+                or text[after_ml] in _CLOSER_BOUNDARY_CHARS
+                or text[after_ml] in ";|&<>"
+                or (bool(outer_q) and text[after_ml] == outer_q)
+                or (
+                    not is_opener_prev
+                    and _GLUED_ASSIGN_START_RE.match(
+                        text, after_ml, min(n, after_ml + 68)
+                    )
+                    is not None
+                )
             )
             ml_valid = False
             if ml_is_closer:
@@ -4335,6 +5224,15 @@ def _scan_assign_val_end(
     if ch == "[":
       rm = _REDACTED_VALUE_RE.match(text, i, n)
       if rm is not None:
+        if (
+            i == val_start
+            and rm.end() < n
+            and _GLUED_ASSIGN_START_RE.match(
+                text, rm.end(), min(n, rm.end() + 68)
+            )
+            is not None
+        ):
+          return rm.end()
         i = rm.end()
         continue
     if ch in stop_chars or ch.isspace():
@@ -4663,6 +5561,8 @@ def _collect_redaction_spans(
     nul_bounds: tuple[int, ...] = (),
     include_headers: bool = True,
     allow_wrapped_header_value: bool = False,
+    strict_row_wrap: bool = False,
+    allow_safe_kv_clamp: bool = True,
 ) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
   """Collects all O(n) redaction spans on ``text`` for single-pass splicing."""
   nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
@@ -4806,7 +5706,58 @@ def _collect_redaction_spans(
       min_payload_end = cur + (7 if is_quoted_val else 6)
       if nul_bounds:
         nb_idx = bisect_left(nul_bounds, min_payload_end)
-        if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < val_end_limit:
+        if boundaries:
+          # In the collapsed view, continue across interior NUL splits inside
+          # a Bearer/Basic token (e.g. `Bearer aaaaaa\x00SECRET_TAIL_999` or
+          # `Bearer "abcdef\x00ghijkl99"`) while stopping at NUL boundaries
+          # that start a new CLI flag, scheme, key=val assignment, sensitive
+          # header, closing quote directly after NUL, or non-token delimiter.
+          quote_ch = text[cur] if is_quoted_val else ""
+          seg_p = cur + 1 if is_quoted_val else cur
+          while nb_idx < len(nul_bounds):
+            nb = nul_bounds[nb_idx]
+            if nb >= val_end_limit:
+              break
+            # Verify the token remained contiguous up to `nb` (no whitespace,
+            # closing quote, or non-token char before `nb`) in O(n) total.
+            broke_before_nb = False
+            while seg_p < nb:
+              if text[seg_p] == "[":
+                rm_seg = _REDACTED_VALUE_RE.match(text, seg_p, nb)
+                if rm_seg is not None:
+                  seg_p = rm_seg.end()
+                  continue
+              if text[seg_p] not in _BEARER_VAL_CHARS:
+                broke_before_nb = True
+                break
+              seg_p += 1
+            if broke_before_nb:
+              val_end_limit = nb
+              break
+            next_nb = (
+                nul_bounds[nb_idx + 1] if nb_idx + 1 < len(nul_bounds) else n
+            )
+            if (
+                nb >= n
+                or (is_quoted_val and text[nb] == quote_ch)
+                or text[nb] not in _BEARER_VAL_CHARS
+                or text.startswith("--", nb)
+                or _match_diag_kv_prefix(text, nb, next_nb) is not None
+                or _SENSITIVE_HEADER_RE.match(text, nb, next_nb) is not None
+            ):
+              val_end_limit = nb
+              break
+            sm_next = _BEARER_BASIC_SCHEME_RE.match(text, nb)
+            if sm_next is not None and (
+                sm_next.end() >= n
+                or _is_horiz_ws(text[sm_next.end()])
+                or sm_next.end() in nul_bounds_set
+                or sm_next.end() in boundaries
+            ):
+              val_end_limit = nb
+              break
+            nb_idx += 1
+        elif nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < val_end_limit:
           val_end_limit = nul_bounds[nb_idx]
       vm = _BEARER_BASIC_VAL_RE.match(text, cur, val_end_limit)
       if (
@@ -5065,6 +6016,8 @@ def _collect_redaction_spans(
             all_bounds,
             nul_bounds,
             allow_wrapped_value=allow_wrapped_header_value,
+            strict_row_wrap=strict_row_wrap,
+            allow_safe_kv_clamp=allow_safe_kv_clamp,
         )
     )
     spans.extend(
@@ -5214,12 +6167,14 @@ def _redact_text_core(
     *,
     include_headers: bool = True,
     allow_wrapped_header_value: bool = False,
+    strict_row_wrap: bool = False,
 ) -> str:
   """Single-pass linear-time redaction on text free of ANSI/inline controls."""
   spans, trunc, dropped = _collect_redaction_spans(
       text,
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
+      strict_row_wrap=strict_row_wrap,
   )
   return _apply_merged_spans(text, spans, st, trunc, dropped)
 
@@ -5230,6 +6185,7 @@ def _collect_dual_view_spans(
     *,
     include_headers: bool = True,
     allow_wrapped_header_value: bool = False,
+    strict_row_wrap: bool = False,
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects redaction spans across collapsed/spaced views in original coordinates."""
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
@@ -5237,6 +6193,7 @@ def _collect_dual_view_spans(
         text,
         include_headers=include_headers,
         allow_wrapped_header_value=allow_wrapped_header_value,
+        strict_row_wrap=strict_row_wrap,
     )
     if trunc:
       st.truncated = True
@@ -5254,6 +6211,7 @@ def _collect_dual_view_spans(
       nul_bounds=c_nul_bounds,
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
+      strict_row_wrap=strict_row_wrap,
   )
   s_spans, s_trunc, s_drop = _collect_redaction_spans(
       spaced,
@@ -5261,6 +6219,7 @@ def _collect_dual_view_spans(
       nul_bounds=s_nul_bounds,
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
+      strict_row_wrap=strict_row_wrap,
   )
   if c_trunc or s_trunc:
     st.truncated = True
@@ -5397,20 +6356,31 @@ def _is_confirmed_nul_arg_boundary(
       if seg_start == seg_end:
         break
       seg = text[seg_start:seg_end]
-      if seg.startswith("--"):
-        break
       if (
           seg_start > 0
           and not text[seg_start - 1].isspace()
           and text[seg_start - 1] != "\x00"
       ):
         break
-      prev_segs.append(seg)
-      combined_orig = "".join(reversed(prev_segs)) + raw_kv
-      if is_sensitive_key(combined_orig) or is_sensitive_key(
-          combined_orig.lower()
+      is_long_flag_seg = seg.startswith("--")
+      seg_core = seg.lstrip("-") if is_long_flag_seg else seg
+      if is_long_flag_seg and prev_segs and (
+          is_sensitive_key(seg_core) or is_sensitive_key(seg_core.lower())
       ):
-        return False
+        # A complete sensitive flag (e.g. `--api-key`) followed by a separate
+        # value segment (`sample_sec`) is NOT a split key prefix of `requests=7`.
+        break
+      if seg_core:
+        prev_segs.append(seg_core)
+        combined_orig = "".join(reversed(prev_segs)) + raw_kv
+        if is_sensitive_key(combined_orig) or is_sensitive_key(
+            combined_orig.lower()
+        ):
+          return False
+      if is_long_flag_seg:
+        if seg.endswith("-"):
+          return False
+        break
       if seg_start == 0 or text[seg_start - 1] != "\x00":
         break
       seg_end = seg_start - 1
@@ -5429,6 +6399,32 @@ def _is_confirmed_nul_arg_boundary(
     val_pos += 1
   if not text.startswith("[REDACTED", val_pos):
     return False
+  # Do not split a NUL-fragmented long flag name such as `--api\x00key=[REDACTED]`,
+  # `--api-\x00key=[REDACTED]`, or `--access_\x00token=[REDACTED]`, while keeping
+  # separate flags like `--verbose\x00token=[REDACTED]` and
+  # `--verbose\x00API_KEY=[REDACTED]` spaced.
+  prev_end = nul_pos
+  while prev_end > 0 and text[prev_end - 1] == "\x00":
+    prev_end -= 1
+  prev_start = prev_end
+  prev_floor = max(0, prev_end - 68)
+  while prev_start > prev_floor and text[prev_start - 1] in _ENV_KEY_CHARS:
+    prev_start -= 1
+  if (
+      prev_end - prev_start >= 3
+      and text.startswith("--", prev_start)
+      and (
+          prev_start == 0
+          or text[prev_start - 1].isspace()
+          or text[prev_start - 1] == "\x00"
+      )
+  ):
+    flag_stem = text[prev_start + 2 : prev_end]
+    if (
+        flag_stem.endswith(("-", "_"))
+        or (flag_stem + raw_kv).lower() in _SENSITIVE_WORDS
+    ):
+      return False
   return _preceding_token_is_argv_boundary(text, nul_pos)
 
 
@@ -5467,7 +6463,11 @@ def _replace_confirmed_nul_boundaries_with_space(text: str) -> str:
             prev_floor = max(0, i - 68)
             while prev_s > prev_floor and text[prev_s - 1] in _ENV_KEY_CHARS:
               prev_s -= 1
-            if i - prev_s >= 4 and text.startswith("--", prev_s):
+            if (
+                i - prev_s >= 4
+                and text.startswith("--", prev_s)
+                and text[i - 1] not in ("-", "_")
+            ):
               is_sep = True
       if is_sep:
         out.append(" ")
@@ -5579,6 +6579,7 @@ def _redact_text_impl(
     *,
     include_headers: bool = True,
     allow_wrapped_header_value: bool = True,
+    strict_row_wrap: bool = True,
 ) -> str:
   """Single-pass linear-time redaction with optional header/mapping passes."""
   if not text:
@@ -5592,6 +6593,7 @@ def _redact_text_impl(
         st,
         include_headers=include_headers,
         allow_wrapped_header_value=allow_wrapped_header_value,
+        strict_row_wrap=strict_row_wrap,
     )
 
   # Dual-view O(n) path: collect spans on both the collapsed view (with
@@ -5604,6 +6606,7 @@ def _redact_text_impl(
       st,
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
+      strict_row_wrap=strict_row_wrap,
   )
   if all_spans:
     return _apply_merged_spans(text, all_spans, st)
@@ -5643,6 +6646,7 @@ def _redact_diagnostic_pass(
         priority_offset=5,
         include_headers=include_headers,
         allow_wrapped_header_value=allow_wrapped_header_value,
+        allow_safe_kv_clamp=False,
     )
     for rs, re_, repl, red_count, prio in raw_spans:
       if rs >= re_:
@@ -5801,10 +6805,20 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
     cleaned = _redact_diagnostic_pass(cleaned, include_headers=False)
   if "\x1b" in cleaned:
     cleaned = _ANSI_ESCAPE_RE.sub(" ", cleaned)
+  replaced_nul_boundary = False
   if "\x00" in cleaned:
     cleaned = _replace_confirmed_nul_boundaries_with_space(cleaned)
+    replaced_nul_boundary = True
   cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
   cleaned = " ".join(cleaned.split())
+  # Pass 3 (post-NUL boundary normalization): when NUL boundaries were replaced
+  # with spaces, run one bounded header pass so non-allow-listed fields that
+  # sat behind a NUL (e.g., `Authorization: [REDACTED] requests=7\x00otp=123456`)
+  # reach their redacted fixed point on Pass 1 while allow-listed fields stay.
+  if replaced_nul_boundary:
+    cleaned = _redact_diagnostic_pass(
+        cleaned, include_headers=True, allow_wrapped_header_value=True
+    )
   if max_chars > 0 and (len(cleaned) > max_chars or pre_cut):
     if pre_cut:
       safe_end = max(0, len(cleaned) - _PRE_CUT_TAIL_GUARD)

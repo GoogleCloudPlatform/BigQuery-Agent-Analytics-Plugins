@@ -873,7 +873,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         dedup_comment_norm,
     )
     self.assertIn(
-        "transcript `PLANNER_RESPONSE` rows carry `step_index`, `call_index`, and `call_index_inferred`",
+        "transcript `PLANNER_RESPONSE` rows carry `step_index`, `call_index`, and `call_index_inferred` (`false` when confirmed) when resolved",
         dedup_comment_norm,
     )
     self.assertNotIn("Current hook writers populate confirmed", dedup_comment_norm)
@@ -1644,17 +1644,53 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         r"WHERE\s+turn_end_timestamp\s*>=\s*@start\s+AND\s+turn_end_timestamp\s*<\s*@end",
     )
     # Query 4 header comments document reused-invocation timing caveats,
-    # microsecond-tie behavior, and the 24-hour cross-day dedup bound.
-    val_comment_norm = " ".join(
-        line.lstrip().lstrip("-").strip()
-        for line in text.splitlines()
-        if line.lstrip().startswith("--")
+    # microsecond-tie behavior, and the 24-hour cross-day dedup bound, with
+    # per-location pins for each "with no intervening turn-start" qualifier
+    # (file header note, Q4 main bullet, 30-hour example, and 48-hour example).
+    def _norm_sql_comments(sql_block: str) -> str:
+      return " ".join(
+          line.lstrip().lstrip("-").strip()
+          for line in sql_block.splitlines()
+          if line.lstrip().startswith("--")
+      )
+
+    val_comment_norm = _norm_sql_comments(text)
+    header_comment_norm = _norm_sql_comments(text.split("-- 1.", 1)[0])
+    q4_comment_norm = _norm_sql_comments(
+        text.split("-- 4.", 1)[1].split("WITH turn_window_events_cte", 1)[0]
     )
-    self.assertIn("merges into the preceding episode", val_comment_norm)
-    self.assertIn("counted as that turn's completion while the real completion is suppressed", val_comment_norm)
-    self.assertIn("exact same microsecond timestamp", val_comment_norm)
-    self.assertIn("more than 24 hours after the original completion", val_comment_norm)
-    self.assertIn("reused-`invocation_id` completions more than 24 hours apart", val_comment_norm)
+    self.assertIn("merges into the preceding episode", q4_comment_norm)
+    self.assertIn(
+        "counted as that turn's completion while the real completion is suppressed",
+        q4_comment_norm,
+    )
+    self.assertIn("exact same microsecond timestamp", q4_comment_norm)
+    self.assertIn(
+        "the next turn merges into the previous episode, its completion is dropped as a duplicate, and the merged turn reports the first completion's latency",
+        q4_comment_norm,
+    )
+    self.assertIn("`[@start - 1 DAY, @end + 1 DAY)` scan window", header_comment_norm)
+    self.assertIn("`[@start - 1 DAY, @end + 1 DAY)` scan window", q4_comment_norm)
+    self.assertIn("within 24 hours of completion", header_comment_norm)
+    self.assertIn("within 24 hours of completion", q4_comment_norm)
+    self.assertIn(
+        "a duplicate Stop or late post-Stop row with no intervening turn-start is suppressed or folded whenever the original completion still falls inside that scan window",
+        header_comment_norm,
+    )
+    self.assertIn(
+        "a duplicate Stop, late post-Stop row, or reused-`invocation_id` completion with no intervening turn-start is evaluated on its own only when the original completion falls outside that run's scan window",
+        q4_comment_norm,
+    )
+    self.assertIn(
+        "a 30-hour-late duplicate with no intervening turn-start is still suppressed in a 1-day query when the original stays inside `[@start - 1 DAY, @end + 1 DAY)`",
+        q4_comment_norm,
+    )
+    self.assertIn(
+        "a 48-hour-late one with no intervening turn-start is suppressed in a multi-day query covering both",
+        q4_comment_norm,
+    )
+    self.assertNotIn("more than 24 hours after the original completion", val_comment_norm)
+    self.assertNotIn("more than 24 hours apart", val_comment_norm)
     # Queries 2, 3, 6 filter daily views with half-open event_date >= DATE(@start) AND < DATE(@end).
     for idx in (2, 3, 6):
       self.assertRegex(
@@ -3835,7 +3871,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
               invocation_id="sess-0ms:inv-1",
               user_id="dev@example.com",
               event_id="evt-000-done",
-              timestamp="2026-12-04T12:00:00.000000Z",
+              timestamp="2026-12-03T12:00:00.000000Z",
               content={"termination_reason": "COMPLETED"},
               attributes={"agy_project": "proj-0ms"},
               latency_ms={"total_ms": 0},
@@ -3846,7 +3882,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
               invocation_id="sess-0ms:inv-1",
               user_id="dev@example.com",
               event_id="evt-300-resp",
-              timestamp="2026-12-04T12:00:00.000000Z",
+              timestamp="2026-12-03T12:00:00.000000Z",
               content={"text": "Done"},
               attributes={"agy_project": "proj-0ms"},
           ),
@@ -3856,7 +3892,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
               invocation_id="sess-0ms:inv-1",
               user_id="dev@example.com",
               event_id="evt-400-tool",
-              timestamp="2026-12-04T12:00:00.000000Z",
+              timestamp="2026-12-03T12:00:00.000000Z",
               content={"tool": "read_file"},
               attributes={"tool_name": "read_file", "step_index": 1, "agy_project": "proj-0ms"},
               latency_ms={"total_ms": 0},
@@ -3867,7 +3903,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
               invocation_id="sess-0ms:inv-1",
               user_id="dev@example.com",
               event_id="evt-500-llm",
-              timestamp="2026-12-04T12:00:00.000000Z",
+              timestamp="2026-12-03T12:00:00.000000Z",
               content={"content": "Quick reply", "content_bytes": 11},
               attributes={
                   "step_type": "PLANNER_RESPONSE",
@@ -3889,7 +3925,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
               invocation_id="sess-0ms:inv-1",
               user_id="dev@example.com",
               event_id="evt-888-start",
-              timestamp="2026-12-04T12:00:00.000000Z",
+              timestamp="2026-12-03T12:00:00.000000Z",
               attributes={"source": "hook", "agy_project": "proj-0ms"},
           ),
           schema.make_row(
@@ -3898,7 +3934,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
               invocation_id="sess-0ms:inv-1",
               user_id="dev@example.com",
               event_id="evt-999-user",
-              timestamp="2026-12-04T12:00:00.000000Z",
+              timestamp="2026-12-03T12:00:00.000000Z",
               content={"text_summary": "Instant turn"},
               attributes={"source": "hook", "agy_project": "proj-0ms"},
           ),
@@ -3906,9 +3942,9 @@ class TestSqlViewsAndPricing(unittest.TestCase):
       res_single = _run_q4_rows(
           q4_sql,
           zero_ms_t1,
-          "2026-12-04T00:00:00.000000Z",
           "2026-12-03T00:00:00.000000Z",
-          "2026-12-05T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-04T00:00:00.000000Z",
       )
       self.assertEqual(len(res_single), 1)
       self.assertEqual(res_single[0]["completed_turns"], 1)
@@ -3924,7 +3960,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
               invocation_id="sess-0ms:inv-1",
               user_id="dev@example.com",
               event_id="evt-0-t2-done",
-              timestamp="2026-12-04T12:01:00.000000Z",
+              timestamp="2026-12-04T12:00:00.000000Z",
               content={"termination_reason": "COMPLETED"},
               attributes={"agy_project": "proj-0ms"},
               latency_ms={"total_ms": 0},
@@ -3935,7 +3971,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
               invocation_id="sess-0ms:inv-1",
               user_id="dev@example.com",
               event_id="evt-a-t2-llm",
-              timestamp="2026-12-04T12:01:00.000000Z",
+              timestamp="2026-12-04T12:00:00.000000Z",
               content={"content": "Second 0ms reply", "content_bytes": 16},
               attributes={
                   "step_type": "PLANNER_RESPONSE",
@@ -3957,22 +3993,179 @@ class TestSqlViewsAndPricing(unittest.TestCase):
               invocation_id="sess-0ms:inv-1",
               user_id="dev@example.com",
               event_id="evt-z-t2-user",
-              timestamp="2026-12-04T12:01:00.000000Z",
+              timestamp="2026-12-04T12:00:00.000000Z",
               content={"text_summary": "Second instant turn"},
               attributes={"source": "hook", "agy_project": "proj-0ms"},
           ),
       ]
-      res_two = _run_q4_rows(
+      # Split per-day checks assert Turn 1 = 40 tokens and Turn 2 = 60 tokens
+      # individually so cross-day episode/token attribution stays exact.
+      res_t1_day = _run_q4_rows(
+          q4_sql,
+          zero_ms_t1 + zero_ms_t2,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-04T00:00:00.000000Z",
+      )
+      self.assertEqual(len(res_t1_day), 1)
+      self.assertEqual(res_t1_day[0]["completed_turns"], 1)
+      self.assertEqual(res_t1_day[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(res_t1_day[0]["avg_tool_calls_per_turn"], 1.0)
+      self.assertEqual(res_t1_day[0]["avg_tokens_per_turn"], 40.0)
+
+      res_t2_day = _run_q4_rows(
           q4_sql,
           zero_ms_t1 + zero_ms_t2,
           "2026-12-04T00:00:00.000000Z",
           "2026-12-03T00:00:00.000000Z",
           "2026-12-05T00:00:00.000000Z",
       )
+      self.assertEqual(len(res_t2_day), 1)
+      self.assertEqual(res_t2_day[0]["completed_turns"], 1)
+      self.assertEqual(res_t2_day[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(res_t2_day[0]["avg_tool_calls_per_turn"], 0.0)
+      self.assertEqual(res_t2_day[0]["avg_tokens_per_turn"], 60.0)
+
+      res_two = _run_q4_rows(
+          q4_sql,
+          zero_ms_t1 + zero_ms_t2,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
       self.assertEqual(len(res_two), 1)
       self.assertEqual(res_two[0]["completed_turns"], 2)
       self.assertEqual(res_two[0]["avg_llm_calls_per_turn"], 1.0)
       self.assertEqual(res_two[0]["avg_tokens_per_turn"], 50.0)
+
+    with self.subTest("rank_sensitive_reused_zero_ms_turn_after_normal_turn"):
+      # Normal Turn 1 on Dec 3 (40 tokens) followed by a 0ms Turn 2 on Dec 4
+      # on the same reused invocation_id with NULL step_index and out-of-order
+      # event_ids (completion < llm < user): dropping or inverting
+      # event_order_rank in Q4's ORDER BY (even while step_index stays intact)
+      # suppresses Turn 2's completion and folds its 60 tokens into Dec 3
+      # (100.0 / empty instead of 40.0 / 60.0).
+      rank_rows = [
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-rank-0ms",
+              invocation_id="sess-rank-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-t1-user",
+              timestamp="2026-12-03T12:00:00.000000Z",
+              content={"text_summary": "Normal Turn 1"},
+              attributes={"source": "hook", "agy_project": "proj-rank-0ms"},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-rank-0ms",
+              invocation_id="sess-rank-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-t1-llm",
+              timestamp="2026-12-03T12:00:02.000000Z",
+              content={"content": "Turn 1 reply", "content_bytes": 12},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-rank-0ms",
+                  "usage_metadata": {
+                      "prompt_token_count": 30,
+                      "uncached_input_token_count": 30,
+                      "candidates_token_count": 10,
+                      "total_token_count": 40,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-rank-0ms",
+              invocation_id="sess-rank-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-t1-done",
+              timestamp="2026-12-03T12:00:05.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-rank-0ms"},
+              latency_ms={"total_ms": 5000},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-rank-0ms",
+              invocation_id="sess-rank-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-0-t2-done",
+              timestamp="2026-12-04T12:00:00.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-rank-0ms"},
+              latency_ms={"total_ms": 0},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-rank-0ms",
+              invocation_id="sess-rank-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-a-t2-llm",
+              timestamp="2026-12-04T12:00:00.000000Z",
+              content={"content": "Turn 2 reply", "content_bytes": 12},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-rank-0ms",
+                  "usage_metadata": {
+                      "prompt_token_count": 45,
+                      "uncached_input_token_count": 45,
+                      "candidates_token_count": 15,
+                      "total_token_count": 60,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-rank-0ms",
+              invocation_id="sess-rank-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-z-t2-user",
+              timestamp="2026-12-04T12:00:00.000000Z",
+              content={"text_summary": "Instant Turn 2"},
+              attributes={"source": "hook", "agy_project": "proj-rank-0ms"},
+          ),
+      ]
+      rk_d3 = _run_q4_rows(
+          q4_sql,
+          rank_rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-04T00:00:00.000000Z",
+      )
+      self.assertEqual(len(rk_d3), 1)
+      self.assertEqual(rk_d3[0]["completed_turns"], 1)
+      self.assertEqual(rk_d3[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(rk_d3[0]["avg_tokens_per_turn"], 40.0)
+
+      rk_d4 = _run_q4_rows(
+          q4_sql,
+          rank_rows,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(rk_d4), 1)
+      self.assertEqual(rk_d4[0]["completed_turns"], 1)
+      self.assertEqual(rk_d4[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(rk_d4[0]["avg_tokens_per_turn"], 60.0)
+
+      rk_both = _run_q4_rows(
+          q4_sql,
+          rank_rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(rk_both), 1)
+      self.assertEqual(rk_both[0]["completed_turns"], 2)
+      self.assertEqual(rk_both[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(rk_both[0]["avg_tokens_per_turn"], 50.0)
 
   def test_sql_window_over_clauses_always_partition_by(self) -> None:
     sql_files = sorted((_PLUGIN_ROOT / "sql").rglob("*.sql"))
@@ -4375,7 +4568,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("bigquery.datasets.setIamPolicy", recipe_c_norm)
     self.assertIn("default dataset acls", recipe_c_norm.lower())
     self.assertIn("fine-grained dataset acls", recipe_c_norm.lower())
-    self.assertIn("bq show --dataset_view=ACL", recipe_c_norm)
+    self.assertIn('bq show --dataset_view=ACL "${PROJECT}:${RAW_DATASET}"', recipe_c_norm)
+    self.assertNotIn('bq show --dataset_view=ACL "${PROJECT}:${DATASET}"', recipe_c_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", recipe_c_norm)
     self.assertIn("enable_fine_grained_dataset_acls_option", recipe_c_norm)
     self.assertIn("INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS", recipe_c_norm)
@@ -4391,13 +4585,21 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         recipe_c_norm,
     )
     self.assertIn("BigQuery Console", recipe_c_norm)
-    self.assertIn("bq show --format=prettyjson", recipe_c_norm)
+    self.assertIn('bq show --format=prettyjson "${PROJECT}:${RAW_DATASET}"', recipe_c_norm)
+    self.assertNotIn('bq show --format=prettyjson "${PROJECT}:${DATASET}"', recipe_c_norm)
     self.assertNotIn("An empty result means", recipe_c_norm)
     self.assertNotIn("typically default/legacy dataset ACLs", recipe_c_norm)
     self.assertNotIn("no explicit project-level override", recipe_c_norm)
     self.assertNotIn("formats as lowercase", recipe_c_norm)
-    self.assertIn("symmetric 24-hour lookback", recipe_c_norm)
-    self.assertIn("more than 24 hours after the original completion", recipe_c_norm)
+    examples_full_norm = " ".join(text.split())
+    self.assertIn("`[@start - 1 DAY, @end + 1 DAY)`", recipe_c_norm)
+    self.assertIn("within 24 hours of completion", recipe_c_norm)
+    self.assertIn("with no intervening turn-start", recipe_c_norm)
+    self.assertIn("lies outside `[@start - 1 DAY, @end + 1 DAY)`", recipe_c_norm)
+    self.assertNotIn(
+        "more than 24 hours after the original completion", examples_full_norm
+    )
+    self.assertNotIn("more than 24 hours apart", examples_full_norm)
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
@@ -4441,8 +4643,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("agent_analytics_reporting", recipe_c_norm)
     self.assertIn("Do **not** use", recipe_a)
     self.assertIn("datasets.setIamPolicy", recipe_a)
-    self.assertIn("bq show --format=prettyjson", recipe_a)
-    self.assertIn("bq show --format=prettyjson", recipe_d)
+    self.assertIn('bq show --format=prettyjson "${PROJECT}:${DATASET}"', recipe_a)
+    self.assertIn('bq show --format=prettyjson "${PROJECT}:${DATASET}"', recipe_d)
     self.assertIn("set -euo pipefail", recipe_a)
     self.assertNotIn("| bq ", recipe_a)
     recipe_a_bash = "\n".join(re.findall(r"```bash\n([\s\S]*?)```", recipe_a))
@@ -7146,7 +7348,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("before* Authorized View registration", prereq_norm)
     self.assertIn("default dataset acls", prereq_norm.lower())
     self.assertIn("fine-grained dataset acls", prereq_norm.lower())
-    self.assertIn("bq show --dataset_view=ACL", prereq_norm)
+    self.assertIn('bq show --dataset_view=ACL "${PROJECT}:${RAW_DATASET}"', prereq_norm)
+    self.assertNotIn('bq show --dataset_view=ACL "${PROJECT}:${DATASET}"', prereq_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", prereq_norm)
     self.assertIn("enable_fine_grained_dataset_acls_option", prereq_norm)
     self.assertIn("INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS", prereq_norm)
@@ -7162,7 +7365,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         prereq_norm,
     )
     self.assertIn("BigQuery Console", prereq_norm)
-    self.assertIn("bq show --format=prettyjson", prereq_norm)
+    self.assertIn('bq show --format=prettyjson "${PROJECT}:${RAW_DATASET}"', prereq_norm)
+    self.assertNotIn('bq show --format=prettyjson "${PROJECT}:${DATASET}"', prereq_norm)
     self.assertNotIn("An empty result means", prereq_norm)
     self.assertNotIn("typically default/legacy dataset ACLs", prereq_norm)
     self.assertNotIn("no explicit project-level override", prereq_norm)
@@ -7204,7 +7408,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("4 authorized rollup views", deploy_norm)
     self.assertIn("default dataset acls", deploy_norm.lower())
     self.assertIn("fine-grained dataset acls", deploy_norm.lower())
-    self.assertIn("bq show --dataset_view=ACL", deploy_norm)
+    self.assertIn('bq show --dataset_view=ACL "${PROJECT}:${RAW_DATASET}"', deploy_norm)
+    self.assertNotIn('bq show --dataset_view=ACL "${PROJECT}:${DATASET}"', deploy_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", deploy_norm)
     self.assertIn("enable_fine_grained_dataset_acls_option", deploy_norm)
     self.assertIn("INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS", deploy_norm)
@@ -7220,14 +7425,19 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         deploy_norm,
     )
     self.assertIn("BigQuery Console", deploy_norm)
-    self.assertIn("bq show --format=prettyjson", deploy_norm)
+    self.assertIn('bq show --format=prettyjson "${PROJECT}:${RAW_DATASET}"', deploy_norm)
+    self.assertNotIn('bq show --format=prettyjson "${PROJECT}:${DATASET}"', deploy_norm)
     self.assertNotIn("An empty result means", deploy_norm)
     self.assertNotIn("typically default/legacy dataset ACLs", deploy_norm)
     self.assertNotIn("no explicit project-level override", deploy_norm)
     self.assertNotIn("formatted as lowercase", deploy_norm)
     looker_full_norm = " ".join(text.split())
-    self.assertIn("symmetric 24-hour lookback/lookahead window", looker_full_norm)
-    self.assertIn("more than 24 hours after the original completion", looker_full_norm)
+    self.assertIn("scans `[@start - 1 DAY, @end + 1 DAY)`", looker_full_norm)
+    self.assertIn("within 24 hours of completion", looker_full_norm)
+    self.assertIn("with no intervening turn-start", looker_full_norm)
+    self.assertIn("falls outside that run's scan window", looker_full_norm)
+    self.assertNotIn("more than 24 hours after the original completion", looker_full_norm)
+    self.assertNotIn("more than 24 hours apart", looker_full_norm)
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
         deploy_norm,

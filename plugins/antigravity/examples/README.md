@@ -331,7 +331,8 @@ without exposing raw prompt/response payloads in `agent_events`:
          `agent_analytics_reporting` (add `roles/bigquery.dataEditor` on
          `agent_analytics_raw` as well if also deploying or updating
          `v_antigravity_events_dedup`). For CLI ACL-only reads/updates under
-         fine-grained dataset ACLs, use `bq show --dataset_view=ACL`
+         fine-grained dataset ACLs, use
+         `bq show --dataset_view=ACL "${PROJECT}:${RAW_DATASET}"`
          (`datasets.get` with `datasetView=ACL`) and `bq update
          --update_mode=UPDATE_ACL` (`datasets.patch` with
          `updateMode=UPDATE_ACL`); full-resource `datasets.update` (unlike
@@ -351,19 +352,22 @@ without exposing raw prompt/response payloads in `agent_events`:
          name differs in your environment, so check active options with
          `WHERE LOWER(option_name) LIKE '%acl%'` or inspect the dataset's
          access controls directly in the BigQuery Console or via
-         `bq show --format=prettyjson`).
+         `bq show --format=prettyjson "${PROJECT}:${RAW_DATASET}"`).
 3. Grant dashboard viewers:
    - `roles/bigquery.jobUser` on the querying project, and
    - `roles/bigquery.dataViewer` on `agent_analytics_reporting` only.
 
 > **Analytical turn query windowing ([`sql/value_queries.sql`](../sql/value_queries.sql) Query 4)**:
 > Query 4 reads `{RAW_DATASET}.v_antigravity_events_dedup` (for privileged
-> analysts with raw-dataset access) using a symmetric 24-hour lookback before
-> `@start` and 24-hour lookahead after `@end` to keep midnight-crossing turns
-> intact and suppress duplicate `INVOCATION_COMPLETED` deliveries. A duplicate
-> Stop redelivered more than 24 hours after the original completion, or
-> reused-`invocation_id` completions more than 24 hours apart, falls outside that
-> cross-day dedup window and is evaluated in its own scanned window.
+> analysts with raw-dataset access) over the scan window
+> `[@start - 1 DAY, @end + 1 DAY)` (a symmetric 24-hour lookback before
+> `@start` and 24-hour lookahead after `@end`) to keep midnight-crossing turns
+> intact and suppress duplicate `INVOCATION_COMPLETED` deliveries (guaranteed
+> within 24 hours of completion). Whether a duplicate Stop or late post-Stop
+> row with no intervening turn-start is suppressed or folded depends on
+> whether the original completion still falls inside that run's scan window;
+> it is evaluated on its own only when the original completion
+> lies outside `[@start - 1 DAY, @end + 1 DAY)`.
 
 ### Recipe D: Keyless Service Account Impersonation
 

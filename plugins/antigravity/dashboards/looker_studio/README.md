@@ -96,8 +96,8 @@ configurable pricing view in [`sql/model_pricing.sql`](../../sql/model_pricing.s
          `bigquery.tables.update`, `bigquery.datasets.get`) on `{DATASET}` (add
          `roles/bigquery.dataEditor` on `{RAW_DATASET}` as well if also
          deploying or updating `v_antigravity_events_dedup`). For CLI ACL-only reads/updates under fine-grained
-         dataset ACLs, use `bq show --dataset_view=ACL` (`datasets.get` with
-         `datasetView=ACL`) and `bq update --update_mode=UPDATE_ACL`
+         dataset ACLs, use `bq show --dataset_view=ACL "${PROJECT}:${RAW_DATASET}"`
+         (`datasets.get` with `datasetView=ACL`) and `bq update --update_mode=UPDATE_ACL`
          (`datasets.patch` with `updateMode=UPDATE_ACL`); full-resource
          `datasets.update` (unlike `datasets.patch` with
          `updateMode=UPDATE_ACL`), as well as Dataplex-managed datasets when
@@ -113,7 +113,7 @@ configurable pricing view in [`sql/model_pricing.sql`](../../sql/model_pricing.s
          name differs in your environment, so check active options with
          `WHERE LOWER(option_name) LIKE '%acl%'` or inspect the dataset's
          access controls directly in the BigQuery Console or via
-         `bq show --format=prettyjson`).
+         `bq show --format=prettyjson "${PROJECT}:${RAW_DATASET}"`).
      * Do not instruct a delegated `{DATASET}` deployer lacking the
        `{RAW_DATASET}` permissions above to run `CREATE OR REPLACE VIEW` on the
        4 authorized rollup views on their own.
@@ -250,7 +250,7 @@ needed for routine view SQL upgrades:
     (`bigquery.tables.create`, `bigquery.tables.update`,
     `bigquery.datasets.get`) on `${DATASET}` (add `roles/bigquery.dataEditor`
     on `${RAW_DATASET}` as well if also deploying or updating
-    `v_antigravity_events_dedup`). Use `bq show --dataset_view=ACL` (`datasets.get` with
+    `v_antigravity_events_dedup`). Use `bq show --dataset_view=ACL "${PROJECT}:${RAW_DATASET}"` (`datasets.get` with
     `datasetView=ACL`) and `bq update --update_mode=UPDATE_ACL`
     (`datasets.patch` with `updateMode=UPDATE_ACL`) for CLI ACL-only operations
     under fine-grained dataset ACLs; full-resource `datasets.update` (unlike
@@ -267,7 +267,7 @@ needed for routine view SQL upgrades:
     environment, so check active options with
     `WHERE LOWER(option_name) LIKE '%acl%'` or inspect the dataset's access
     controls directly in the BigQuery Console or via
-    `bq show --format=prettyjson`).
+    `bq show --format=prettyjson "${PROJECT}:${RAW_DATASET}"`).
 
 ### Verify Model Pricing Coverage Before Sharing
 
@@ -461,10 +461,11 @@ source.
      `APPROX_QUANTILES(total_latency_ms, 100)[SAFE_OFFSET(95)]` (note that
      [`sql/value_queries.sql`](../../sql/value_queries.sql) Query 4 computes
      multi-day **turn** `INVOCATION_COMPLETED` latency quantiles rather than
-     per-tool quantiles; it scans a symmetric 24-hour lookback/lookahead window
-     around `[@start, @end)`, so a duplicate Stop redelivered more than 24
-     hours after the original completion, or reused-`invocation_id` completions
-     more than 24 hours apart, falls outside that cross-day dedup window).
+     per-tool quantiles; it scans `[@start - 1 DAY, @end + 1 DAY)`
+     (guaranteeing cross-day dedup and post-Stop folding within 24 hours of
+     completion), so a duplicate Stop or late post-Stop row with no
+     intervening turn-start is evaluated on its own only when the original
+     completion falls outside that run's scan window).
 
 **Row 3 — Friction Leaderboard & Project x Tool Heatmap:**
 

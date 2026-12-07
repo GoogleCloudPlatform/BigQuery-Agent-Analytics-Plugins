@@ -40,13 +40,14 @@
 --     completion; `event_date >= DATE(@start) AND event_date < DATE(@end)` on
 --     daily-view queries 2, 3, and 6). When `@start` and `@end` are UTC
 --     day-aligned (`TIMESTAMP_TRUNC(..., DAY)`), all 6 queries cover the exact
---     same UTC day set with zero midnight double-counting (for Query 4, across
---     all turns whose start, late post-Stop rows, and any duplicate Stop fall
---     within the 24-hour lookback/lookahead window; a duplicate Stop
---     redelivered more than 24 hours after the original completion, or
---     reused-`invocation_id` completions more than 24 hours apart, falls
---     outside that cross-day dedup window and is evaluated in its own scanned
---     window).
+--     same UTC day set with zero midnight double-counting (for Query 4,
+--     guaranteed for turns whose start, late post-Stop rows, and any duplicate
+--     Stop fall within 24 hours of completion; more generally, each run
+--     evaluates only rows inside its `[@start - 1 DAY, @end + 1 DAY)` scan
+--     window, so a duplicate Stop or late post-Stop row with no intervening
+--     turn-start is suppressed or folded whenever the original completion
+--     still falls inside that scan window, and is evaluated on its own only
+--     when the original falls outside it).
 --   - Query 1 buckets by `WEEK(MONDAY)`: the first and last weeks may be
 --     partial boundary weeks when `@start` or `@end` falls mid-week.
 --   - Queries 1 and 6 exclude unattributed `(unknown)` / empty `user_id` rows
@@ -221,14 +222,22 @@ ORDER BY failures DESC, nonzero_exit_codes DESC, calls DESC;
 --        `INVOCATION_COMPLETED`, if a reused invocation's next turn emits
 --        `USER_MESSAGE_RECEIVED` / `INVOCATION_STARTING` at the exact same
 --        microsecond timestamp as the previous turn's `INVOCATION_COMPLETED`,
---        that start sorts before the prior completion.
---      - Gaps exceeding the symmetric 24-hour lookback/lookahead window
---        (`TIMESTAMP_SUB(@start, INTERVAL 1 DAY)` / `TIMESTAMP_ADD(@end,
---        INTERVAL 1 DAY)`), such as a duplicate Stop redelivered more than 24
---        hours after the original completion, late post-Stop rows >24 hours
---        after completion, or reused-`invocation_id` completions >24 hours
---        apart, fall outside the cross-day dedup/folding window and are
---        evaluated in their own scanned window.
+--        that start sorts before the prior completion: the next turn merges
+--        into the previous episode, its completion is dropped as a duplicate,
+--        and the merged turn reports the first completion's latency.
+--      - Cross-day dedup and post-Stop folding operate over that run's
+--        `[@start - 1 DAY, @end + 1 DAY)` scan window
+--        (`TIMESTAMP_SUB(@start, INTERVAL 1 DAY)` to
+--        `TIMESTAMP_ADD(@end, INTERVAL 1 DAY)`). That guarantees dedup and
+--        folding within 24 hours of completion; a duplicate Stop, late
+--        post-Stop row, or reused-`invocation_id` completion with no
+--        intervening turn-start is evaluated on its own only when the
+--        original completion falls outside that run's scan window (for
+--        example, a 30-hour-late duplicate with no intervening turn-start is
+--        still suppressed in a 1-day query when the original stays inside
+--        `[@start - 1 DAY, @end + 1 DAY)`, and a 48-hour-late one with no
+--        intervening turn-start is suppressed in a multi-day query covering
+--        both).
 WITH turn_window_events_cte AS (
   SELECT
     agy_project,
