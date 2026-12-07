@@ -103,6 +103,10 @@ configurable pricing view in [`sql/model_pricing.sql`](../../sql/model_pricing.s
          `updateMode=UPDATE_ACL`), as well as Dataplex-managed datasets when
          fine-grained ACLs are disabled, still checks `bigquery.datasets.update`
          alongside `bigquery.datasets.setIamPolicy`.
+       - **How to check which dataset ACL mode applies:** Query
+         ``SELECT option_value FROM `{PROJECT}`.`region-{REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS WHERE option_name = 'enable_fine_grained_dataset_acls_option'``
+         (`TRUE` means fine-grained dataset ACLs are enabled at the project or
+         organization level; unset or `FALSE` means default dataset ACLs).
      * Do not instruct a delegated `{DATASET}` deployer lacking the
        `{RAW_DATASET}` permissions above to run `CREATE OR REPLACE VIEW` on the
        4 authorized rollup views on their own.
@@ -246,6 +250,9 @@ needed for routine view SQL upgrades:
     `datasets.patch` with `updateMode=UPDATE_ACL`), as well as Dataplex-managed
     datasets when fine-grained ACLs are disabled, still checks
     `bigquery.datasets.update` alongside `bigquery.datasets.setIamPolicy`; see [`examples/README.md`](../../examples/README.md) Recipe C.
+  - To check which dataset ACL mode applies to your project and region, query
+    ``SELECT option_value FROM `${PROJECT}`.`region-${REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS WHERE option_name = 'enable_fine_grained_dataset_acls_option'``
+    (`TRUE` = fine-grained dataset ACLs; unset or `FALSE` = default dataset ACLs).
 
 ### Verify Model Pricing Coverage Before Sharing
 
@@ -288,10 +295,10 @@ source.
 
 | Data Source View | Grain | Date Range Dimension | Recommended Filter Controls | Primary Dashboard Pages |
 | --- | --- | --- | --- | --- |
-| [`v_antigravity_daily_usage_by_project`](../../sql/views/v_antigravity_daily_usage_by_project.sql) | `(event_date, agy_project)` | `event_date` | `agy_project` | Page 1, Page 3 |
+| [`v_antigravity_daily_usage_by_project`](../../sql/views/v_antigravity_daily_usage_by_project.sql) | `(event_date, agy_project)` | `event_date` | `agy_project` | Page 1 (turns & sessions), Page 3 |
 | [`v_antigravity_daily_estimated_cost`](../../sql/model_pricing.sql) | `(event_date, agy_project, model)` | `event_date` | `agy_project`, `model` | Page 1 |
 | [`v_antigravity_daily_usage_by_model`](../../sql/views/v_antigravity_daily_usage_by_model.sql) | `(event_date, agy_project, model)` | `event_date` | `agy_project`, `model` | Page 1 (raw token drilldown) |
-| [`v_antigravity_daily_usage_by_user`](../../sql/views/v_antigravity_daily_usage_by_user.sql) | `(event_date, user_id, agy_project)` | `event_date` | `agy_project`, `user_id` | Page 1 (window unique users) |
+| [`v_antigravity_daily_usage_by_user`](../../sql/views/v_antigravity_daily_usage_by_user.sql) | `(event_date, user_id, agy_project)` | `event_date` | `agy_project`, `user_id` | Page 1 (window unique users & daily active users) |
 | [`v_antigravity_tool_health`](../../sql/views/v_antigravity_tool_health.sql) | `(event_date, agy_project, tool_name)` | `event_date` | `agy_project`, `tool_name` | Page 2 |
 | [`v_antigravity_events_dedup`](../../sql/views/v_antigravity_events_dedup.sql) | Per canonical event | `event_date` | `agy_project`, `privacy_mode`, `plugin_version` | Page 3 (privacy & trace links; raw table access) |
 
@@ -302,7 +309,11 @@ source.
 > multi-day **Unique Active Developers** and multi-project **Daily Active
 > Users**, bind `COUNT_DISTINCT(IF(user_id != '(unknown)', user_id, NULL))` on
 > `v_antigravity_daily_usage_by_user` so unattributed `(unknown)` system rows
-> never inflate developer counts. Similarly, compute multi-day rates (`Cache
+> never inflate developer counts. Conversely, for **Daily Sessions**, bind
+> `SUM(sessions)` to `v_antigravity_daily_usage_by_project` rather than
+> `v_antigravity_daily_usage_by_user`, because a session with rows under two
+> `user_id` labels on the same day (e.g. `(unknown)` plus a resolved user) is
+> counted once per user label in the by-user rollup. Similarly, compute multi-day rates (`Cache
 > Hit Share`, `Tool Error Rate`, `Truncation Rate`) and multi-day tool latency
 > (`IF(SUM(timed_calls) > 0, SUM(total_latency_ms) / SUM(timed_calls), NULL)`)
 > using ratio calculated fields (`SUM(numerator) / SUM(denominator)`) rather
@@ -345,17 +356,24 @@ source.
 | Estimated Cache Savings (USD) | `v_antigravity_daily_estimated_cost` | `SUM(estimated_cache_savings_usd)` | Currency (`$#,##0.00`) |
 | Unpriced LLM Calls | `v_antigravity_daily_estimated_cost` | `SUM(IF(has_pricing_rate, 0, llm_calls + llm_errors))` | Number (conditional format: `> 0` amber/red alert) |
 
-**Row 2 — Adoption & Cache Efficiency Trends (2 charts side by side):**
+**Row 2 — Adoption & Cache Efficiency Trends (3 charts):**
 
-1. **Daily Active Users & Sessions** (Time-series Combo Chart, user/project-grain):
+1. **Daily Active Users** (Time-series Line Chart, user-grain):
    - Data source: `v_antigravity_daily_usage_by_user` (do **not** bind this
      chart to `v_antigravity_daily_usage_by_project`, which does not carry
      `user_id` and would double-count users across projects when summed)
    - Dimension: `event_date`
-   - Metrics: `COUNT_DISTINCT(IF(user_id != '(unknown)', user_id, NULL))` (Left
-     Axis, Line) and `SUM(sessions)` (Right Axis, Bars).
+   - Metric: `COUNT_DISTINCT(IF(user_id != '(unknown)', user_id, NULL))` (Line).
    - Sort: `event_date` Ascending.
-2. **Cache Hit Share vs. Estimated Cache Savings (USD)** (Time-series Combo Chart, model-grain):
+2. **Daily Sessions** (Time-series Bar Chart, project-grain):
+   - Data source: `v_antigravity_daily_usage_by_project` (do **not** bind
+     `SUM(sessions)` to `v_antigravity_daily_usage_by_user`, which rolls up by
+     `(event_date, user_id, agy_project)` and counts a session twice if its rows
+     appear under two `user_id` labels on the same day)
+   - Dimension: `event_date`
+   - Metric: `SUM(sessions)` (Bars).
+   - Sort: `event_date` Ascending.
+3. **Cache Hit Share vs. Estimated Cache Savings (USD)** (Time-series Combo Chart, model-grain):
    - Data source: `v_antigravity_daily_estimated_cost`
    - Dimension: `event_date`
    - Metrics:

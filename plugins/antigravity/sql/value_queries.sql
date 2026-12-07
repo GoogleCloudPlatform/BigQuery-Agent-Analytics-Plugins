@@ -171,16 +171,48 @@ ORDER BY failures DESC, nonzero_exit_codes DESC, calls DESC;
 
 -- 4. Multi-step turn complexity and INVOCATION_COMPLETED latency percentiles
 --    (p50 / p95) by agy_project.
---    Reads a 1-day lookback before @start before aggregating per turn and
---    filters on `turn_end_timestamp >= @start AND turn_end_timestamp < @end`
---    so turns starting up to 1 day before @start (e.g. crossing UTC midnight)
---    retain their earlier steps. Turns that began more than 1 day before @start
---    lose steps earlier than `TIMESTAMP_SUB(@start, INTERVAL 1 DAY)`.
-WITH turn_summary_cte AS (
+--    Reads a 1-day lookback before @start, segments each
+--    (agy_project, session_id, invocation_id) partition into completion
+--    episodes (each INVOCATION_COMPLETED closes the preceding episode so
+--    reused invocation_ids or duplicate Stop deliveries across UTC midnight
+--    do not hide later completions in the target window), and filters on
+--    `turn_end_timestamp >= @start AND turn_end_timestamp < @end` so turns
+--    starting up to 1 day before @start (e.g. crossing UTC midnight) retain
+--    their earlier steps. Turns that began more than 1 day before @start lose
+--    steps earlier than `TIMESTAMP_SUB(@start, INTERVAL 1 DAY)`.
+WITH turn_events_cte AS (
   SELECT
     agy_project,
     session_id,
     invocation_id,
+    event_type,
+    timestamp,
+    status,
+    total_token_count,
+    total_latency_ms,
+    COALESCE(
+      SUM(CASE WHEN event_type = 'INVOCATION_COMPLETED' THEN 1 ELSE 0 END) OVER (
+        PARTITION BY agy_project, session_id, invocation_id
+        ORDER BY
+          timestamp ASC,
+          CASE WHEN event_type = 'INVOCATION_COMPLETED' THEN 1 ELSE 0 END ASC,
+          COALESCE(event_id, '') ASC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+      ),
+      0
+    ) AS turn_seq
+  FROM `{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`
+  WHERE timestamp >= TIMESTAMP_SUB(@start, INTERVAL 1 DAY)
+    AND timestamp < @end
+    AND NULLIF(session_id, '') IS NOT NULL
+    AND NULLIF(invocation_id, '') IS NOT NULL
+),
+turn_summary_cte AS (
+  SELECT
+    agy_project,
+    session_id,
+    invocation_id,
+    turn_seq,
     MIN(IF(event_type = 'INVOCATION_COMPLETED', timestamp, NULL)) AS turn_end_timestamp,
     COUNTIF(event_type = 'LLM_RESPONSE') AS turn_llm_calls,
     COUNTIF(event_type = 'TOOL_COMPLETED') AS turn_tool_calls,
@@ -188,12 +220,8 @@ WITH turn_summary_cte AS (
     SUM(IF(event_type IN ('LLM_RESPONSE', 'LLM_ERROR'), COALESCE(total_token_count, 0), 0)) AS turn_tokens,
     MAX(IF(event_type = 'INVOCATION_COMPLETED', total_latency_ms, NULL)) AS turn_latency_ms,
     COUNTIF(status = 'ERROR') AS turn_error_rows
-  FROM `{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`
-  WHERE timestamp >= TIMESTAMP_SUB(@start, INTERVAL 1 DAY)
-    AND timestamp < @end
-    AND NULLIF(session_id, '') IS NOT NULL
-    AND NULLIF(invocation_id, '') IS NOT NULL
-  GROUP BY agy_project, session_id, invocation_id
+  FROM turn_events_cte
+  GROUP BY agy_project, session_id, invocation_id, turn_seq
 )
 SELECT
   agy_project,
