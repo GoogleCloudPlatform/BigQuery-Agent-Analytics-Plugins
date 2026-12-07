@@ -339,25 +339,42 @@ def _read_exact_fd(fd: int, size: int) -> bytes | None:
   return b"".join(chunks)
 
 
+_MAX_FULL_PREFIX_DIGEST_BYTES = 8 * 1024 * 1024
+_PREFIX_DIGEST_CHUNK_SIZE = 65536
+
+
 def _transcript_prefix_digest_fd(fd: int, offset: int) -> str:
-  """Computes an O(1) hex digest of the file's prefix boundary up to offset."""
+  """Computes a 16-hex SHA-256 digest of the transcript prefix [0, offset).
+
+  Streams the full prefix in 64 KiB chunks whenever ``offset <= 8 MiB`` so
+  any mid-prefix rewrite (even preserving exact byte length and head/tail
+  windows) invalidates the saved cursor. Above 8 MiB, hashes bounded head,
+  midpoint, and tail windows plus the byte offset to stay O(1).
+  """
   if offset <= 0:
     return ""
-  head_len = min(offset, _PRIOR_OFFSET_DIGEST_WINDOW)
+  h = hashlib.sha256()
+  if offset <= _MAX_FULL_PREFIX_DIGEST_BYTES:
+    os.lseek(fd, 0, os.SEEK_SET)
+    remaining = offset
+    while remaining > 0:
+      chunk = os.read(fd, min(_PREFIX_DIGEST_CHUNK_SIZE, remaining))
+      if not chunk:
+        return ""
+      h.update(chunk)
+      remaining -= len(chunk)
+    return f"v2:{h.hexdigest()[:16]}"
+  h.update(f"s:{offset}:".encode("ascii"))
+  mid_start = max(0, (offset // 2) - (_PRIOR_OFFSET_DIGEST_WINDOW // 2))
   tail_start = max(0, offset - _PRIOR_OFFSET_DIGEST_WINDOW)
-  tail_len = offset - tail_start
-  os.lseek(fd, 0, os.SEEK_SET)
-  head = _read_exact_fd(fd, head_len)
-  if head is None:
-    return ""
-  if tail_start == 0 and tail_len == head_len:
-    tail = head
-  else:
-    os.lseek(fd, tail_start, os.SEEK_SET)
-    tail = _read_exact_fd(fd, tail_len)
-    if tail is None:
+  for pos in (0, mid_start, tail_start):
+    os.lseek(fd, pos, os.SEEK_SET)
+    win = _read_exact_fd(fd, _PRIOR_OFFSET_DIGEST_WINDOW)
+    if win is None:
       return ""
-  return hashlib.sha256(head + b"\x00" + tail).hexdigest()[:16]
+    h.update(win)
+    h.update(b"\x00")
+  return f"v2s:{h.hexdigest()[:16]}"
 
 
 def _compute_transcript_prefix_digest(
@@ -433,7 +450,7 @@ def _validate_saved_transcript_offset(
       peek = os.read(fd, 64).lstrip(b" \t\r")
       if peek and not peek.startswith(b"{"):
         return None
-    if saved_digest:
+    if saved_digest and saved_digest.startswith(("v2:", "v2s:")):
       cur_digest = _transcript_prefix_digest_fd(fd, saved_offset)
       if not cur_digest or cur_digest != saved_digest:
         return None
@@ -463,9 +480,7 @@ def _save_prior_transcript_offset(
   out.pop(path_hash_val, None)
   valid_digest = (
       digest
-      if isinstance(digest, str)
-      and state_mod._is_hex_hash(digest)
-      and len(digest) == 16
+      if isinstance(digest, str) and state_mod._is_valid_prefix_digest(digest)
       else ""
   )
   if inode > 0 or valid_digest:
@@ -501,6 +516,89 @@ def _has_unemitted_planner_step(
   return False
 
 
+def _matches_consumed_transcript_step_in_memory(
+    transcript_path: str,
+    consumed_offset: int,
+    target_step_indices: set[int],
+    *,
+    model_output: str,
+    model_thinking: str,
+    cur_telemetry: Mapping[str, Any],
+    fallback_model: str,
+    sanitize_mod: Any,
+    transcript_mod: Any,
+) -> set[int]:
+  """Returns step indices in [0, consumed_offset) matching `(model_output, model_thinking)` in memory.
+
+  Reads only the already-consumed prefix of `transcript_path` (bounded to
+  <= 8 MiB) via `iter_transcript_steps` (`O_NOFOLLOW`) and compares full
+  content signatures ephemerally in memory without persisting raw text or
+  content hashes to disk.
+  """
+  if (
+      not transcript_path
+      or consumed_offset <= 0
+      or consumed_offset > _MAX_FULL_PREFIX_DIGEST_BYTES
+      or not target_step_indices
+  ):
+    return set()
+  tpath = Path(transcript_path)
+  if not os.path.lexists(tpath):
+    return set()
+  prefix_steps: list[dict[str, Any]] = []
+  cur_off = 0
+  while cur_off < consumed_offset:
+    try:
+      chunk_steps, new_off, _ = transcript_mod.iter_transcript_steps(
+          tpath,
+          offset=cur_off,
+          max_bytes=min(262_144, consumed_offset - cur_off),
+          prev_inode=None,
+      )
+    except Exception:
+      return set()
+    if chunk_steps:
+      prefix_steps.extend(chunk_steps)
+    if new_off <= cur_off:
+      break
+    cur_off = new_off
+  if not prefix_steps:
+    return set()
+  mem_full, mem_out = _content_sigs(
+      model_output,
+      model_thinking,
+      privacy_mode="full",
+      sanitize_mod=sanitize_mod,
+  )
+  matched: set[int] = set()
+  for step in prefix_steps:
+    if str(step.get("type") or "").upper() != "PLANNER_RESPONSE":
+      continue
+    s_idx = step.get("step_index")
+    if (
+        not isinstance(s_idx, int)
+        or isinstance(s_idx, bool)
+        or s_idx not in target_step_indices
+    ):
+      continue
+    p_tel = _extract_call_telemetry(step, fallback_model=fallback_model)
+    if not _telemetry_compatible(p_tel, cur_telemetry):
+      continue
+    p_full, p_out = _content_sigs(
+        str(step.get("content") or ""),
+        str(step.get("thinking") or ""),
+        privacy_mode="full",
+        sanitize_mod=sanitize_mod,
+    )
+    if (
+        (not model_output and not model_thinking)
+        or p_full == mem_full
+        or (not model_thinking and p_out == mem_out)
+    ):
+      matched.add(s_idx)
+  return matched
+
+
 def _tail_transcript_into_state(
     state: dict[str, Any],
     transcript_path: str,
@@ -509,33 +607,40 @@ def _tail_transcript_into_state(
     state_mod: Any,
     transcript_mod: Any,
     drain_all: bool = False,
+    privacy_mode: str = "",
 ) -> list[dict[str, Any]]:
+  state.pop("_active_cursor_reset", None)
   if not transcript_path:
     return []
   tpath = Path(transcript_path)
   if not os.path.lexists(tpath):
     return []
+  eff_pm = privacy_mode or str(state.get("privacy_mode") or "")
+  skip_digest = eff_pm == "metadata_only"
   prev_path = str(state.get("transcript_path") or "")
   prev_path_hash = str(state.get("transcript_path_hash") or "")
   cur_path_hash = state_mod.path_hash(transcript_path)
   cur_offset = int(state.get("transcript_offset") or 0)
   cur_inode = int(state.get("transcript_inode") or 0)
-  cur_digest = str(state.get("transcript_prefix_digest") or "")
+  cur_digest = "" if skip_digest else str(state.get("transcript_prefix_digest") or "")
   start_offset = cur_offset
   start_inode = cur_inode
   switched_path = (prev_path and prev_path != transcript_path) or (
       not prev_path and prev_path_hash and prev_path_hash != cur_path_hash
   )
+  active_reset = False
   if switched_path:
     leave_hash = prev_path_hash or (
         state_mod.path_hash(prev_path) if prev_path else ""
     )
     if leave_hash and leave_hash != cur_path_hash and cur_offset > 0:
-      save_digest = cur_digest
-      if not save_digest and prev_path:
-        save_digest = _compute_transcript_prefix_digest(
-            Path(prev_path), cur_offset, expected_inode=cur_inode
-        )
+      save_digest = ""
+      if not skip_digest:
+        save_digest = cur_digest
+        if not save_digest and prev_path:
+          save_digest = _compute_transcript_prefix_digest(
+              Path(prev_path), cur_offset, expected_inode=cur_inode
+          )
       _save_prior_transcript_offset(
           state,
           leave_hash,
@@ -564,9 +669,9 @@ def _tail_transcript_into_state(
         if isinstance(raw_ino, int) and not isinstance(raw_ino, bool):
           saved_ino = raw_ino
         if (
-            isinstance(raw_dig, str)
-            and state_mod._is_hex_hash(raw_dig)
-            and len(raw_dig) == 16
+            not skip_digest
+            and isinstance(raw_dig, str)
+            and state_mod._is_valid_prefix_digest(raw_dig)
         ):
           saved_dig = raw_dig
       if saved_off > 0:
@@ -580,12 +685,27 @@ def _tail_transcript_into_state(
           cur_offset = saved_off
           cur_inode = restored_ino
           cur_digest = saved_dig
-  elif (
-      cur_path_hash
-      and isinstance(state.get("prior_transcript_offsets"), dict)
-      and cur_path_hash in state["prior_transcript_offsets"]
-  ):
-    state["prior_transcript_offsets"].pop(cur_path_hash, None)
+  else:
+    if (
+        cur_path_hash
+        and isinstance(state.get("prior_transcript_offsets"), dict)
+        and cur_path_hash in state["prior_transcript_offsets"]
+    ):
+      state["prior_transcript_offsets"].pop(cur_path_hash, None)
+    if cur_offset > 0:
+      validated_ino = _validate_saved_transcript_offset(
+          tpath,
+          cur_offset,
+          saved_inode=cur_inode,
+          saved_digest=cur_digest,
+      )
+      if validated_ino is None:
+        cur_offset = 0
+        cur_inode = 0
+        cur_digest = ""
+        active_reset = True
+      elif cur_inode <= 0 and validated_ino > 0:
+        cur_inode = validated_ino
 
   collected: list[dict[str, Any]] = []
   max_iters = _STOP_DRAIN_MAX_CHUNKS if drain_all else 1
@@ -607,13 +727,14 @@ def _tail_transcript_into_state(
     if not drain_all or not progressed or time.monotonic() >= deadline:
       break
 
-  if cur_offset <= 0:
+  if skip_digest or cur_offset <= 0:
     cur_digest = ""
   elif (
       switched_path
+      or active_reset
       or cur_offset != start_offset
       or cur_inode != start_inode
-      or not cur_digest
+      or not cur_digest.startswith(("v2:", "v2s:"))
   ):
     cur_digest = _compute_transcript_prefix_digest(
         tpath, cur_offset, expected_inode=cur_inode
@@ -624,6 +745,8 @@ def _tail_transcript_into_state(
   state["transcript_offset"] = cur_offset
   state["transcript_inode"] = cur_inode
   state["transcript_prefix_digest"] = cur_digest
+  if active_reset:
+    state["_active_cursor_reset"] = True
   return collected
 
 
@@ -634,6 +757,8 @@ def _transcript_cursor_rotated(
     prev_inode: int,
     st: Mapping[str, Any],
 ) -> bool:
+  if bool(st.get("_active_cursor_reset")):
+    return True
   cur_path = str(st.get("transcript_path") or "")
   cur_hash = str(st.get("transcript_path_hash") or "")
   cur_offset = int(st.get("transcript_offset") or 0)
@@ -1680,6 +1805,7 @@ def _record_completed_turn_calls(
     sanitize_mod: Any,
     fallback_model: str = "",
     execution_id: str = "",
+    execution_fp: str = "",
     invocation_id: str = "",
     user_hash: str = "",
     user_hash_fn: Any = None,
@@ -1687,9 +1813,15 @@ def _record_completed_turn_calls(
   if not steps or not planner_meta:
     return
   exec_fp = (
-      hashlib.sha256(execution_id.encode("utf-8", errors="replace")).hexdigest()[:12]
-      if execution_id
-      else ""
+      execution_fp
+      if execution_fp
+      else (
+          hashlib.sha256(
+              execution_id.encode("utf-8", errors="replace")
+          ).hexdigest()[:12]
+          if execution_id
+          else ""
+      )
   )
   meta_by_step: dict[int, int | None] = {}
   unindexed_calls: list[int | None] = []
@@ -2806,6 +2938,7 @@ def handle_hook(
         *,
         cur_path_hash: str,
         split_if_no_user: bool = False,
+        allow_missing_tx: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
       if not steps or not prev_stopped:
         return steps, 0
@@ -2814,8 +2947,8 @@ def handle_hook(
       p_trace = str(prev_stopped.get("t") or "")
       p_span = str(prev_stopped.get("s") or "")
       if (
-          not prev_tx
-          or prev_tx != cur_path_hash
+          (not prev_tx and not allow_missing_tx)
+          or (prev_tx and prev_tx != cur_path_hash)
           or not p_inv
           or not state_mod._is_hex_hash(p_trace)
           or not state_mod._is_hex_hash(p_span)
@@ -2868,52 +3001,175 @@ def handle_hook(
       else:
         prior_steps = list(steps[:first_u_pos])
         remaining_steps = list(steps[first_u_pos:])
+      if not prev_tx and not _has_unemitted_planner_step(
+          prior_steps, emitted_planner_steps, state_mod=state_mod
+      ):
+        return steps, 0
+      # Build emitted_fb_pool strictly from unconsumed hook fallbacks for p_inv:
+      # skip any call index (or unindexed c < 0 fallback) already paired with a
+      # transcript PLANNER_RESPONSE (p-bearing record) and never double-count a
+      # fallback present in both last_turn_completed_calls and recent_fallbacks.
+      paired_tx_calls: set[int] = set()
+      paired_unindexed_tx: list[Mapping[str, Any]] = []
+      prior_emitted_tx_count = 0
+      for rec in last_turn_completed_calls:
+        if not isinstance(rec, Mapping):
+          continue
+        rec_p = rec.get("p")
+        if not (isinstance(rec_p, int) and not isinstance(rec_p, bool)):
+          continue
+        rec_i = str(rec.get("i") or "")
+        if rec_i != p_inv and not (not rec_i and rec_p in emitted_planner_steps):
+          continue
+        prior_emitted_tx_count += 1
+        rec_c = rec.get("c")
+        if isinstance(rec_c, int) and not isinstance(rec_c, bool) and rec_c >= 0:
+          paired_tx_calls.add(rec_c)
+        else:
+          paired_unindexed_tx.append(rec)
+
+      def _pop_matching_unindexed(
+          pool_list: list[Mapping[str, Any]], candidate: Mapping[str, Any]
+      ) -> bool:
+        c_f = str(candidate.get("f") or "")
+        c_o = str(candidate.get("o") or "")
+        for idx_u, u_rec in enumerate(pool_list):
+          if not _telemetry_compatible(u_rec, candidate):
+            continue
+          if (c_f and str(u_rec.get("f") or "") == c_f) or (
+              c_o and str(u_rec.get("o") or "") == c_o
+          ):
+            pool_list.pop(idx_u)
+            return True
+        return False
+
       emitted_fb_pool: list[dict[str, Any]] = []
-      for prior_rec in (*last_turn_completed_calls, *recent_fallbacks):
-        if isinstance(prior_rec, Mapping) and str(prior_rec.get("i") or "") == p_inv:
-          emitted_fb_pool.append(dict(prior_rec))
+      seen_fb_calls: set[int] = set()
+      seen_unindexed_fbs: list[Mapping[str, Any]] = []
+      for prior_rec in last_turn_completed_calls:
+        if (
+            not isinstance(prior_rec, Mapping)
+            or str(prior_rec.get("i") or "") != p_inv
+        ):
+          continue
+        rec_p = prior_rec.get("p")
+        has_rec_p = isinstance(rec_p, int) and not isinstance(rec_p, bool)
+        if has_rec_p and rec_p in emitted_planner_steps:
+          continue
+        rec_c = prior_rec.get("c")
+        has_rec_c = (
+            isinstance(rec_c, int)
+            and not isinstance(rec_c, bool)
+            and rec_c >= 0
+        )
+        if not has_rec_p:
+          if has_rec_c:
+            if rec_c in paired_tx_calls:
+              continue
+          elif _pop_matching_unindexed(paired_unindexed_tx, prior_rec):
+            continue
+        emitted_fb_pool.append(dict(prior_rec))
+        if has_rec_c:
+          seen_fb_calls.add(rec_c)
+        elif not has_rec_p:
+          seen_unindexed_fbs.append(prior_rec)
+      for prior_rec in recent_fallbacks:
+        if (
+            not isinstance(prior_rec, Mapping)
+            or str(prior_rec.get("i") or "") != p_inv
+        ):
+          continue
+        rec_p = prior_rec.get("p")
+        has_rec_p = isinstance(rec_p, int) and not isinstance(rec_p, bool)
+        if has_rec_p and rec_p in emitted_planner_steps:
+          continue
+        rec_c = prior_rec.get("c")
+        has_rec_c = (
+            isinstance(rec_c, int)
+            and not isinstance(rec_c, bool)
+            and rec_c >= 0
+        )
+        if has_rec_c:
+          if rec_c in paired_tx_calls or rec_c in seen_fb_calls:
+            continue
+        elif not has_rec_p and (
+            _pop_matching_unindexed(seen_unindexed_fbs, prior_rec)
+            or _pop_matching_unindexed(paired_unindexed_tx, prior_rec)
+        ):
+          continue
+        emitted_fb_pool.append(dict(prior_rec))
+        if has_rec_c:
+          seen_fb_calls.add(rec_c)
       steps_for_rows: list[dict[str, Any]] = []
+      next_prior_call_idx = max(
+          prior_emitted_tx_count,
+          (max(paired_tx_calls) + 1) if paired_tx_calls else 0,
+      )
       for p_step in prior_steps:
         p_idx_s = state_mod._sanitize_step_index(p_step.get("step_index"))
-        if (
-            str(p_step.get("type") or "").upper() == "PLANNER_RESPONSE"
-            and not p_step.get("tool_calls")
-            and emitted_fb_pool
+        if str(p_step.get("type") or "").upper() == "PLANNER_RESPONSE" and (
+            p_idx_s is None or p_idx_s not in emitted_planner_steps
         ):
-          p_full, p_out = _content_sigs(
-              str(p_step.get("content") or ""),
-              str(p_step.get("thinking") or ""),
-              privacy_mode=cfg.privacy_mode,
-              sanitize_mod=state_mod.sanitize_mod,
-          )
-          p_tel = _extract_call_telemetry(p_step, fallback_model=model_name)
-          matched_pool_pos: int | None = None
-          for pool_pos, rec in enumerate(emitted_fb_pool):
-            rec_p = rec.get("p")
-            if (
-                p_idx_s is not None
-                and isinstance(rec_p, int)
-                and not isinstance(rec_p, bool)
-                and rec_p != p_idx_s
-            ):
-              continue
-            if not _telemetry_compatible(rec, p_tel):
-              continue
-            if (p_full and rec.get("f") == p_full) or (
-                not str(p_step.get("thinking") or "")
-                and p_out
-                and rec.get("o") == p_out
-            ):
-              matched_pool_pos = pool_pos
-              break
-          if matched_pool_pos is not None:
-            emitted_fb_pool.pop(matched_pool_pos)
-            if p_idx_s is not None:
-              emitted_steps.add(p_idx_s)
-              emitted_planner_steps.add(p_idx_s)
-            continue
+          step_c = next_prior_call_idx
+          next_prior_call_idx += 1
+          has_tool_calls = bool(p_step.get("tool_calls"))
+          if emitted_fb_pool:
+            p_full, p_out = _content_sigs(
+                str(p_step.get("content") or ""),
+                str(p_step.get("thinking") or ""),
+                privacy_mode=cfg.privacy_mode,
+                sanitize_mod=state_mod.sanitize_mod,
+            )
+            p_tel = _extract_call_telemetry(p_step, fallback_model=model_name)
+            matched_pool_pos: int | None = None
+            for pool_pos, rec in enumerate(emitted_fb_pool):
+              rec_p = rec.get("p")
+              if (
+                  p_idx_s is not None
+                  and isinstance(rec_p, int)
+                  and not isinstance(rec_p, bool)
+                  and rec_p != p_idx_s
+              ):
+                continue
+              rec_c = rec.get("c")
+              if (
+                  isinstance(rec_c, int)
+                  and not isinstance(rec_c, bool)
+                  and rec_c >= 0
+                  and rec_c != step_c
+              ):
+                continue
+              if not _telemetry_compatible(rec, p_tel):
+                continue
+              if (p_full and rec.get("f") == p_full) or (
+                  not str(p_step.get("thinking") or "")
+                  and p_out
+                  and rec.get("o") == p_out
+              ):
+                matched_pool_pos = pool_pos
+                break
+            if matched_pool_pos is not None:
+              emitted_fb_pool.pop(matched_pool_pos)
+              if not has_tool_calls:
+                if p_idx_s is not None:
+                  emitted_steps.add(p_idx_s)
+                  emitted_planner_steps.add(p_idx_s)
+                continue
         steps_for_rows.append(p_step)
       prior_meta: list[dict[str, int | None]] = []
+      prior_inferred: list[bool] = []
+      prior_call_indices: list[int] = (
+          _planner_call_indices_for_steps(
+              st,
+              steps_for_rows,
+              pending_llm_call_indices,
+              emitted_steps=emitted_steps,
+              emitted_planner_call_indices=emitted_planner_call_indices,
+              inferred_out=prior_inferred,
+          )
+          if (not prev_tx and steps_for_rows)
+          else []
+      )
       prior_rows = (
           transcript_mod.steps_to_rows(
               steps_for_rows,
@@ -2928,13 +3184,25 @@ def handle_hook(
               transcript_emitted_user_hashes=transcript_emitted_user_hashes,
               step_tool_meta=step_tool_meta,
               pending_planner_tool_names=pending_planner_tool_names,
-              planner_call_indices=[],
-              planner_call_inferred=[],
+              planner_call_indices=prior_call_indices,
+              planner_call_inferred=prior_inferred,
               emitted_planner_meta=prior_meta,
               hook_context=payload,
           )
           if steps_for_rows
           else []
+      )
+      if not prev_tx and prior_rows:
+        _record_emitted_planner_calls(
+            prior_rows,
+            emitted_planner_call_indices,
+            emitted_planner_step_calls,
+            emitted_planner_meta=prior_meta,
+        )
+      prior_exec_fp = (
+          str(prev_stopped.get("x") or "")
+          if bool(prev_stopped.get("has_x"))
+          else ""
       )
       _record_completed_turn_calls(
           prior_steps,
@@ -2944,8 +3212,9 @@ def handle_hook(
           sanitize_mod=state_mod.sanitize_mod,
           fallback_model=model_name,
           execution_id="",
+          execution_fp=prior_exec_fp,
           invocation_id=p_inv,
-          user_hash="",
+          user_hash=str(prev_stopped.get("uh") or "") if not prev_tx else "",
           user_hash_fn=transcript_mod.user_input_hash,
       )
       rows.extend(prior_rows)
@@ -3021,7 +3290,8 @@ def handle_hook(
       cur_tx_path_hash = str(st.get("transcript_path_hash") or "")
       _record_prior_transcript_path_hash(st, prev_tx_path_hash, cur_tx_path_hash)
       transcript_rotated = (
-          (prev_tx_inode > 0 and cur_tx_inode > 0 and cur_tx_inode != prev_tx_inode)
+          bool(st.get("_active_cursor_reset"))
+          or (prev_tx_inode > 0 and cur_tx_inode > 0 and cur_tx_inode != prev_tx_inode)
           or (
               bool(prev_tx_path_hash)
               and bool(cur_tx_path_hash)
@@ -3054,6 +3324,13 @@ def handle_hook(
             preserve_live_turn = True
         elif not session_last_user_hash or active_hash == session_last_user_hash:
           preserve_live_turn = True
+      if bool(st.get("_active_cursor_reset")) or (
+          transcript_rotated and not preserve_live_turn
+      ):
+        emitted_steps.clear()
+        emitted_planner_steps.clear()
+        step_tool_meta.clear()
+        pending_planner_tool_names.clear()
       if transcript_rotated and not new_steps and not preserve_live_turn:
         _snapshot_prior_turn_identity()
         awaiting_emitted_steps.clear()
@@ -3916,8 +4193,12 @@ def handle_hook(
             state_mod=state_mod,
             transcript_mod=transcript_mod,
         )
+        eff_preseed_emitted = (
+            set() if bool(st.get("_active_cursor_reset")) else emitted_steps
+        )
         has_new_user_input = any(
-            _is_unemitted_user_input(s, emitted_steps) for s in pretailed_steps
+            _is_unemitted_user_input(s, eff_preseed_emitted)
+            for s in pretailed_steps
         )
         if not has_new_user_input:
           is_textless_preseed_adopt = True
@@ -3953,8 +4234,12 @@ def handle_hook(
             state_mod=state_mod,
             transcript_mod=transcript_mod,
         )
+        eff_backlog_emitted = (
+            set() if bool(st.get("_active_cursor_reset")) else emitted_steps
+        )
         has_new_user_input = any(
-            _is_unemitted_user_input(s, emitted_steps) for s in pretailed_steps
+            _is_unemitted_user_input(s, eff_backlog_emitted)
+            for s in pretailed_steps
         )
         has_continuation_evidence = (not has_new_user_input) and (
             bool(st.get("backlog_post_inv_seen", False))
@@ -3975,6 +4260,12 @@ def handle_hook(
             state_mod=state_mod,
             transcript_mod=transcript_mod,
         )
+        if bool(st.get("_active_cursor_reset")):
+          emitted_steps.clear()
+          emitted_planner_steps.clear()
+          step_tool_meta.clear()
+          pending_planner_tool_names.clear()
+          st["turn_transcript_rotated"] = True
         _record_prior_transcript_path_hash(
             st, pre_init_path_hash, str(st.get("transcript_path_hash") or "")
         )
@@ -4150,7 +4441,8 @@ def handle_hook(
         _record_prior_transcript_path_hash(st, pre_init_path_hash, pre_cur_path_hash)
         _record_prior_transcript_path_hash(st, pre_prev_path_hash, pre_cur_path_hash)
         pre_rotated = (
-            (pre_prev_inode > 0 and pre_cur_inode > 0 and pre_cur_inode != pre_prev_inode)
+            bool(st.get("_active_cursor_reset"))
+            or (pre_prev_inode > 0 and pre_cur_inode > 0 and pre_cur_inode != pre_prev_inode)
             or (
                 bool(pre_prev_path_hash)
                 and bool(pre_cur_path_hash)
@@ -4172,6 +4464,7 @@ def handle_hook(
               prev_stopped_for_backlog,
               cur_path_hash=pre_cur_path_hash,
               split_if_no_user=True,
+              allow_missing_tx=True,
           )
           prior_turn_planner_floor = max(prior_turn_planner_floor, drained_floor)
         _update_last_assistant_from_steps(
@@ -4486,6 +4779,11 @@ def handle_hook(
       _record_prior_transcript_path_hash(
           st, pt_prev_path_hash, str(st.get("transcript_path_hash") or "")
       )
+      if bool(st.get("_active_cursor_reset")):
+        emitted_steps.clear()
+        emitted_planner_steps.clear()
+        step_tool_meta.clear()
+        pending_planner_tool_names.clear()
       _update_last_assistant_from_steps(
           st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
       )
@@ -5204,6 +5502,9 @@ def handle_hook(
             st["transcript_inode"] = p_ino_d
             st["transcript_prefix_digest"] = p_dig_d
             st["prior_transcript_offsets"] = p_poff_d
+            st.pop("_active_cursor_reset", None)
+      stop_tx_rotated = False
+      has_new_turn_user = False
       if is_stopped_state and is_stale_prior_tx and not is_delayed_prior_retry:
         if pre_peek_saved is not None:
           (
@@ -5215,6 +5516,7 @@ def handle_hook(
           ) = pre_peek_saved
           if pre_peek_prior_offsets is not None:
             st["prior_transcript_offsets"] = dict(pre_peek_prior_offsets)
+          st.pop("_active_cursor_reset", None)
         pretailed_post_steps = None
         pre_peek_saved = None
         pre_peek_prior_offsets = None
@@ -5223,6 +5525,17 @@ def handle_hook(
         matched_consumed_transcript_retry = True
         is_stopped_turn_retry = True
       elif is_stopped_state:
+        post_exec_num_stop = _safe_nonneg_int(payload.get("executionNum"), 0)
+        lst_en_stop = (
+            _safe_nonneg_int(last_stopped.get("en"), 0)
+            if isinstance(last_stopped, Mapping)
+            else 0
+        )
+        exec_num_contradicts = bool(
+            post_exec_num_stop > 0
+            and lst_en_stop > 0
+            and post_exec_num_stop != lst_en_stop
+        )
         has_unemitted_tx_user = has_pre_peek_tx_user
         stop_tx_rotated = pre_peek_rotated
         if pre_peek_saved is not None:
@@ -5249,7 +5562,11 @@ def handle_hook(
         emitted_pretailed_late = False
         matched_same_turn_fb_content = False
         deferred_same_turn_fb_retry = False
-        if matched_same_turn_fb is not None and has_turn_discriminator:
+        if (
+            matched_same_turn_fb is not None
+            and has_turn_discriminator
+            and not exec_num_contradicts
+        ):
           peek_steps = _tail_transcript_into_state(
               st,
               transcript_path,
@@ -5324,6 +5641,7 @@ def handle_hook(
               st["transcript_inode"] = pre_tail_inode
               st["transcript_prefix_digest"] = pre_tail_digest
               st["prior_transcript_offsets"] = dict(pre_tail_prior_offsets)
+              st.pop("_active_cursor_reset", None)
               stop_tx_rotated = False
               eff_emitted_stop = emitted_steps
           if not has_unemitted_tx_user and not deferred_same_turn_fb_retry:
@@ -5625,7 +5943,7 @@ def handle_hook(
             prompt_conflicts_lst = bool(
                 lst_user_hash and lst_uh and lst_user_hash != lst_uh
             )
-            if not prompt_conflicts_lst and (
+            if not prompt_conflicts_lst and not exec_num_contradicts and (
                 (lst_has_x and bool(exec_id_str) and exec_fp == lst_x)
                 or (
                     not exec_id_str
@@ -5801,6 +6119,7 @@ def handle_hook(
                 comp_evidence_ok = True
               if (
                   not prompt_contradicts
+                  and not exec_num_contradicts
                   and not step_contradicts
                   and not lower_bound_contradicts
                   and comp_evidence_ok
@@ -5845,6 +6164,7 @@ def handle_hook(
                 matched_consumed_transcript_retry = True
               elif (
                   not prompt_contradicts
+                  and not exec_num_contradicts
                   and not step_contradicts
                   and not lower_bound_contradicts
                   and not (
@@ -5891,6 +6211,140 @@ def handle_hook(
                           fb_step_idx=fb_step_idx if has_fb_step_idx else None,
                           ex_init_steps=ex_init_steps,
                       )
+                      or (
+                          cfg.privacy_mode == "metadata_only"
+                          and isinstance(last_stopped, Mapping)
+                          and str(last_stopped.get("i") or "") == inv_id
+                          and not bool(last_stopped.get("empty_tx"))
+                          and bool(exec_fp)
+                          and bool(last_stopped.get("has_x"))
+                          and str(last_stopped.get("x") or "") == exec_fp
+                          and (
+                              (
+                                  exact_exec_match
+                                  and bool(ex_user_hash)
+                                  and bool(lst_uh_ex)
+                                  and ex_user_hash == lst_uh_ex
+                              )
+                              or (
+                                  bool(pretailed_post_steps)
+                                  and _has_unemitted_planner_response_match(
+                                      list(
+                                          pretailed_post_steps[
+                                              : next(
+                                                  (
+                                                      idx
+                                                      for idx, s in enumerate(
+                                                          pretailed_post_steps
+                                                      )
+                                                      if _is_unemitted_user_input(
+                                                          s, eff_emitted_stop
+                                                      )
+                                                  ),
+                                                  0,
+                                              )
+                                          ]
+                                      ),
+                                      emitted_steps=set(),
+                                      min_step_idx=None,
+                                      model_output=model_output,
+                                      model_thinking=model_thinking,
+                                      cur_full_sig=_content_sigs(
+                                          model_output,
+                                          model_thinking,
+                                          privacy_mode="full",
+                                          sanitize_mod=state_mod.sanitize_mod,
+                                      )[0],
+                                      cur_out_sig=_content_sigs(
+                                          model_output,
+                                          model_thinking,
+                                          privacy_mode="full",
+                                          sanitize_mod=state_mod.sanitize_mod,
+                                      )[1],
+                                      cur_telemetry=cur_telemetry,
+                                      fallback_model=model_name,
+                                      privacy_mode="full",
+                                      sanitize_mod=state_mod.sanitize_mod,
+                                      has_fb_step_idx=has_fb_step_idx,
+                                      fb_step_idx=fb_step_idx
+                                      if has_fb_step_idx
+                                      else None,
+                                  )
+                                  and not _has_unemitted_planner_response_match(
+                                      list(
+                                          pretailed_post_steps[
+                                              next(
+                                                  (
+                                                      idx
+                                                      for idx, s in enumerate(
+                                                          pretailed_post_steps
+                                                      )
+                                                      if _is_unemitted_user_input(
+                                                          s, eff_emitted_stop
+                                                      )
+                                                  ),
+                                                  len(pretailed_post_steps),
+                                              )
+                                              + 1 :
+                                          ]
+                                      ),
+                                      emitted_steps=eff_emitted_stop,
+                                      min_step_idx=None,
+                                      model_output=model_output,
+                                      model_thinking=model_thinking,
+                                      cur_full_sig=_content_sigs(
+                                          model_output,
+                                          model_thinking,
+                                          privacy_mode="full",
+                                          sanitize_mod=state_mod.sanitize_mod,
+                                      )[0],
+                                      cur_out_sig=_content_sigs(
+                                          model_output,
+                                          model_thinking,
+                                          privacy_mode="full",
+                                          sanitize_mod=state_mod.sanitize_mod,
+                                      )[1],
+                                      cur_telemetry=cur_telemetry,
+                                      fallback_model=model_name,
+                                      privacy_mode="full",
+                                      sanitize_mod=state_mod.sanitize_mod,
+                                      has_fb_step_idx=has_fb_step_idx,
+                                      fb_step_idx=fb_step_idx
+                                      if has_fb_step_idx
+                                      else None,
+                                  )
+                              )
+                          )
+                          and not any(
+                              cur_telemetry.get(uk) is not None
+                              for uk in ("in", "out", "th", "ca")
+                          )
+                          and any(
+                              (
+                                  not str(comp.get("i") or "")
+                                  or str(comp.get("i") or "") == inv_id
+                              )
+                              and str(comp.get("x") or "") == exec_fp
+                              and (
+                                  eff_call_idx is None
+                                  or comp.get("c") in (None, -1, eff_call_idx)
+                              )
+                              and not any(
+                                  comp.get(uk) is not None
+                                  for uk in ("in", "out", "th", "ca")
+                              )
+                              and _telemetry_compatible(comp, cur_telemetry)
+                              and (
+                                  (not model_output and not model_thinking)
+                                  or str(comp.get("f") or "") == cur_full_sig
+                                  or (
+                                      not model_thinking
+                                      and comp.get("o") == cur_out_sig
+                                  )
+                              )
+                              for comp in last_turn_completed_calls
+                          )
+                      )
                   )
               ):
                 is_stopped_turn_retry = True
@@ -5901,6 +6355,7 @@ def handle_hook(
               and last_turn_completed_calls
               and not has_new_turn_user
               and not prompt_contradicts
+              and not exec_num_contradicts
               and not step_contradicts
               and not lower_bound_contradicts
           ):
@@ -6026,13 +6481,12 @@ def handle_hook(
             if (
                 is_stopped_turn_retry
                 and not stop_tx_rotated
-                and not has_new_turn_user
                 and pretailed_post_steps
                 and isinstance(last_stopped, Mapping)
             ):
               lst_tx = str(last_stopped.get("tx") or "")
               cur_tx_hash = str(st.get("transcript_path_hash") or "")
-              if lst_tx and lst_tx == cur_tx_hash:
+              if not has_new_turn_user and lst_tx and lst_tx == cur_tx_hash:
                 rem_steps, _ = _split_and_emit_undrained_prior_steps(
                     pretailed_post_steps,
                     last_stopped,
@@ -6045,79 +6499,104 @@ def handle_hook(
                   lst_upd = dict(last_stopped)
                   lst_upd.pop("tx", None)
                   lst_upd["du"] = True
+                  lst_upd["empty_tx"] = False
                   st["last_stopped_turn"] = lst_upd
               elif (
                   not lst_tx
                   and str(last_stopped.get("i") or "") == inv_id
                   and state_mod._is_hex_hash(str(last_stopped.get("t") or ""))
                   and state_mod._is_hex_hash(str(last_stopped.get("s") or ""))
-                  and _has_unemitted_planner_step(
-                      pretailed_post_steps,
-                      emitted_planner_steps,
-                      state_mod=state_mod,
-                  )
               ):
                 # Flush unemitted non-CHECKPOINT planner steps appended to the
                 # current transcript after a normal Stop under the stopped
-                # invocation before suppressing the redundant hook retry.
-                p_inv = str(last_stopped["i"])
-                p_trace = str(last_stopped["t"])
-                p_span = str(last_stopped["s"])
-                late_stop_meta: list[dict[str, int | None]] = []
-                late_stop_rows = transcript_mod.steps_to_rows(
-                    pretailed_post_steps,
-                    cfg,
-                    conversation_id,
-                    invocation_id=p_inv,
-                    trace_id=p_trace,
-                    parent_span_id=p_span,
-                    emitted_steps=emitted_steps,
-                    emitted_planner_steps=emitted_planner_steps,
-                    pending_user_input_hashes=pending_hook_user_hashes,
-                    transcript_emitted_user_hashes=transcript_emitted_user_hashes,
-                    step_tool_meta=step_tool_meta,
-                    pending_planner_tool_names=pending_planner_tool_names,
-                    planner_call_indices=_planner_call_indices_for_steps(
-                        st,
-                        pretailed_post_steps,
-                        pending_llm_call_indices,
-                        emitted_steps=emitted_steps,
-                        emitted_planner_call_indices=emitted_planner_call_indices,
-                    ),
-                    emitted_planner_meta=late_stop_meta,
-                    hook_context=payload,
-                )
-                _record_emitted_planner_calls(
-                    late_stop_rows,
-                    emitted_planner_call_indices,
-                    emitted_planner_step_calls,
-                    emitted_planner_meta=late_stop_meta,
-                )
-                _record_completed_turn_calls(
-                    pretailed_post_steps,
-                    late_stop_meta,
-                    last_turn_completed_calls,
-                    privacy_mode=cfg.privacy_mode,
-                    sanitize_mod=state_mod.sanitize_mod,
-                    fallback_model=model_name,
-                    execution_id=exec_id_str or str(st.get("turn_execution_id") or ""),
-                    invocation_id=p_inv,
-                    user_hash=str(
-                        last_stopped.get("uh")
-                        or st.get("turn_user_hash")
-                        or ""
-                    ),
-                    user_hash_fn=transcript_mod.user_input_hash,
-                )
-                _record_completed_exec_calls(
-                    completed_exec_calls,
-                    p_inv,
-                    exec_id_str or str(st.get("turn_execution_id") or ""),
-                    late_stop_meta,
-                )
-                rows.extend(late_stop_rows)
-                drained_undrained_stopped = True
-                matched_consumed_transcript_retry = True
+                # invocation before suppressing the redundant hook retry. When
+                # a new turn's USER_INPUT has already flushed after those
+                # steps, emit only the leading prior-turn slice and rewind the
+                # cursor so the new turn's USER_INPUT stays unread for Turn 2.
+                if has_new_turn_user:
+                  first_new_u_pos = next(
+                      (
+                          idx
+                          for idx, s in enumerate(pretailed_post_steps)
+                          if _is_unemitted_user_input(s, eff_emitted_stop)
+                      ),
+                      0,
+                  )
+                  flush_steps = list(pretailed_post_steps[:first_new_u_pos])
+                else:
+                  flush_steps = list(pretailed_post_steps)
+                if _has_unemitted_planner_step(
+                    flush_steps,
+                    emitted_planner_steps,
+                    state_mod=state_mod,
+                ):
+                  p_inv = str(last_stopped["i"])
+                  p_trace = str(last_stopped["t"])
+                  p_span = str(last_stopped["s"])
+                  late_stop_meta: list[dict[str, int | None]] = []
+                  late_stop_inferred: list[bool] = []
+                  late_stop_indices = _planner_call_indices_for_steps(
+                      st,
+                      flush_steps,
+                      pending_llm_call_indices,
+                      emitted_steps=emitted_steps,
+                      emitted_planner_call_indices=emitted_planner_call_indices,
+                      inferred_out=late_stop_inferred,
+                  )
+                  late_stop_rows = transcript_mod.steps_to_rows(
+                      flush_steps,
+                      cfg,
+                      conversation_id,
+                      invocation_id=p_inv,
+                      trace_id=p_trace,
+                      parent_span_id=p_span,
+                      emitted_steps=emitted_steps,
+                      emitted_planner_steps=emitted_planner_steps,
+                      pending_user_input_hashes=pending_hook_user_hashes,
+                      transcript_emitted_user_hashes=transcript_emitted_user_hashes,
+                      step_tool_meta=step_tool_meta,
+                      pending_planner_tool_names=pending_planner_tool_names,
+                      planner_call_indices=late_stop_indices,
+                      planner_call_inferred=late_stop_inferred,
+                      emitted_planner_meta=late_stop_meta,
+                      hook_context=payload,
+                  )
+                  _record_emitted_planner_calls(
+                      late_stop_rows,
+                      emitted_planner_call_indices,
+                      emitted_planner_step_calls,
+                      emitted_planner_meta=late_stop_meta,
+                  )
+                  _record_completed_turn_calls(
+                      flush_steps,
+                      late_stop_meta,
+                      last_turn_completed_calls,
+                      privacy_mode=cfg.privacy_mode,
+                      sanitize_mod=state_mod.sanitize_mod,
+                      fallback_model=model_name,
+                      execution_id=exec_id_str or str(st.get("turn_execution_id") or ""),
+                      invocation_id=p_inv,
+                      user_hash=str(
+                          last_stopped.get("uh")
+                          or st.get("turn_user_hash")
+                          or ""
+                      ),
+                      user_hash_fn=transcript_mod.user_input_hash,
+                  )
+                  _record_completed_exec_calls(
+                      completed_exec_calls,
+                      p_inv,
+                      exec_id_str or str(st.get("turn_execution_id") or ""),
+                      late_stop_meta,
+                  )
+                  rows.extend(late_stop_rows)
+                  matched_consumed_transcript_retry = True
+                  if last_stopped.get("empty_tx"):
+                    lst_upd = dict(last_stopped)
+                    lst_upd["empty_tx"] = False
+                    st["last_stopped_turn"] = lst_upd
+                  if not has_new_turn_user:
+                    drained_undrained_stopped = True
             if not drained_undrained_stopped:
               st["transcript_path"] = pre_tail_path
               st["transcript_path_hash"] = pre_tail_path_hash
@@ -6125,6 +6604,164 @@ def handle_hook(
               st["transcript_inode"] = pre_tail_inode
               st["transcript_prefix_digest"] = pre_tail_digest
               st["prior_transcript_offsets"] = dict(pre_tail_prior_offsets)
+              st.pop("_active_cursor_reset", None)
+          elif (
+              not is_stopped_turn_retry
+              and not matched_stopped_empty_tx
+              and not emitted_pretailed_late
+              and not stop_tx_rotated
+              and has_new_turn_user
+              and pretailed_post_steps
+              and isinstance(last_stopped, Mapping)
+              and str(last_stopped.get("i") or "") == inv_id
+              and state_mod._is_hex_hash(str(last_stopped.get("t") or ""))
+              and state_mod._is_hex_hash(str(last_stopped.get("s") or ""))
+              and bool(exec_fp)
+              and bool(last_stopped.get("has_x"))
+              and str(last_stopped.get("x") or "") == exec_fp
+              and not prompt_contradicts
+              and not (
+                  _safe_nonneg_int(payload.get("executionNum"), 0) > 0
+                  and _safe_nonneg_int(last_stopped.get("en"), 0) > 0
+                  and _safe_nonneg_int(payload.get("executionNum"), 0)
+                  != _safe_nonneg_int(last_stopped.get("en"), 0)
+              )
+          ):
+            # Late same-execution PostInvocation (e.g. invocationNum >= 1)
+            # arriving after both Turn N's trailing post-Stop planner step and
+            # Turn N+1's USER_INPUT have flushed: if the leading slice before
+            # the new USER_INPUT matches this delivery (and no planner step
+            # after the new USER_INPUT matches), flush only that leading slice
+            # under last_stopped_turn and rewind the cursor so Turn N+1's
+            # USER_INPUT stays unread without allocating a phantom invocation.
+            first_new_u_pos_sc = next(
+                (
+                    idx
+                    for idx, s in enumerate(pretailed_post_steps)
+                    if _is_unemitted_user_input(s, eff_emitted_stop)
+                ),
+                0,
+            )
+            leading_sc_steps = list(pretailed_post_steps[:first_new_u_pos_sc])
+            trailing_sc_steps = list(pretailed_post_steps[first_new_u_pos_sc + 1 :])
+            # Compare actual in-memory content (never persisted to disk) so
+            # metadata_only never matches a new turn's response on a bare
+            # byte-length collision with a leading post-Stop step.
+            if cfg.privacy_mode == "metadata_only":
+              sc_full_sig, sc_out_sig = _content_sigs(
+                  model_output,
+                  model_thinking,
+                  privacy_mode="full",
+                  sanitize_mod=state_mod.sanitize_mod,
+              )
+            else:
+              sc_full_sig, sc_out_sig = cur_full_sig, cur_out_sig
+            if (
+                leading_sc_steps
+                and _has_unemitted_planner_response_match(
+                    leading_sc_steps,
+                    emitted_steps=eff_emitted_stop,
+                    min_step_idx=None,
+                    model_output=model_output,
+                    model_thinking=model_thinking,
+                    cur_full_sig=sc_full_sig,
+                    cur_out_sig=sc_out_sig,
+                    cur_telemetry=cur_telemetry,
+                    fallback_model=model_name,
+                    privacy_mode="full",
+                    sanitize_mod=state_mod.sanitize_mod,
+                    has_fb_step_idx=has_fb_step_idx,
+                    fb_step_idx=fb_step_idx if has_fb_step_idx else None,
+                )
+                and not _has_unemitted_planner_response_match(
+                    trailing_sc_steps,
+                    emitted_steps=eff_emitted_stop,
+                    min_step_idx=None,
+                    model_output=model_output,
+                    model_thinking=model_thinking,
+                    cur_full_sig=sc_full_sig,
+                    cur_out_sig=sc_out_sig,
+                    cur_telemetry=cur_telemetry,
+                    fallback_model=model_name,
+                    privacy_mode="full",
+                    sanitize_mod=state_mod.sanitize_mod,
+                    has_fb_step_idx=has_fb_step_idx,
+                    fb_step_idx=fb_step_idx if has_fb_step_idx else None,
+                )
+            ):
+              p_inv_sc = str(last_stopped["i"])
+              p_trace_sc = str(last_stopped["t"])
+              p_span_sc = str(last_stopped["s"])
+              sc_meta: list[dict[str, int | None]] = []
+              sc_inferred: list[bool] = []
+              sc_indices = _planner_call_indices_for_steps(
+                  st,
+                  leading_sc_steps,
+                  pending_llm_call_indices,
+                  explicit_call_num=eff_call_idx,
+                  emitted_steps=emitted_steps,
+                  emitted_planner_call_indices=emitted_planner_call_indices,
+                  inferred_out=sc_inferred,
+              )
+              sc_rows = transcript_mod.steps_to_rows(
+                  leading_sc_steps,
+                  cfg,
+                  conversation_id,
+                  invocation_id=p_inv_sc,
+                  trace_id=p_trace_sc,
+                  parent_span_id=p_span_sc,
+                  emitted_steps=emitted_steps,
+                  emitted_planner_steps=emitted_planner_steps,
+                  pending_user_input_hashes=pending_hook_user_hashes,
+                  transcript_emitted_user_hashes=transcript_emitted_user_hashes,
+                  step_tool_meta=step_tool_meta,
+                  pending_planner_tool_names=pending_planner_tool_names,
+                  planner_call_indices=sc_indices,
+                  planner_call_inferred=sc_inferred,
+                  emitted_planner_meta=sc_meta,
+                  hook_context=payload,
+              )
+              _record_emitted_planner_calls(
+                  sc_rows,
+                  emitted_planner_call_indices,
+                  emitted_planner_step_calls,
+                  emitted_planner_meta=sc_meta,
+              )
+              _record_completed_turn_calls(
+                  leading_sc_steps,
+                  sc_meta,
+                  last_turn_completed_calls,
+                  privacy_mode=cfg.privacy_mode,
+                  sanitize_mod=state_mod.sanitize_mod,
+                  fallback_model=model_name,
+                  execution_id=exec_id_str or str(st.get("turn_execution_id") or ""),
+                  invocation_id=p_inv_sc,
+                  user_hash=str(
+                      last_stopped.get("uh") or st.get("turn_user_hash") or ""
+                  ),
+                  user_hash_fn=transcript_mod.user_input_hash,
+              )
+              _record_completed_exec_calls(
+                  completed_exec_calls,
+                  p_inv_sc,
+                  exec_id_str or str(st.get("turn_execution_id") or ""),
+                  sc_meta,
+              )
+              rows.extend(sc_rows)
+              emitted_pretailed_late = True
+              is_stopped_turn_retry = True
+              matched_consumed_transcript_retry = True
+              if last_stopped.get("empty_tx"):
+                lst_upd_sc = dict(last_stopped)
+                lst_upd_sc["empty_tx"] = False
+                st["last_stopped_turn"] = lst_upd_sc
+              st["transcript_path"] = pre_tail_path
+              st["transcript_path_hash"] = pre_tail_path_hash
+              st["transcript_offset"] = pre_tail_offset
+              st["transcript_inode"] = pre_tail_inode
+              st["transcript_prefix_digest"] = pre_tail_digest
+              st["prior_transcript_offsets"] = dict(pre_tail_prior_offsets)
+              st.pop("_active_cursor_reset", None)
       elif not is_delayed_prior_retry:
         turn_exec_id = str(st.get("turn_execution_id") or "")
         cur_baseline = int(st.get("pre_inv_step_baseline") or 0)
@@ -6165,6 +6802,7 @@ def handle_hook(
             ) = pre_peek_saved
             if pre_peek_prior_offsets is not None:
               st["prior_transcript_offsets"] = dict(pre_peek_prior_offsets)
+            st.pop("_active_cursor_reset", None)
           pretailed_post_steps = None
           pre_peek_saved = None
           pre_peek_prior_offsets = None
@@ -6260,6 +6898,7 @@ def handle_hook(
               ) = pre_peek_saved
               if pre_peek_prior_offsets is not None:
                 st["prior_transcript_offsets"] = dict(pre_peek_prior_offsets)
+              st.pop("_active_cursor_reset", None)
             pretailed_post_steps = None
             pre_peek_saved = None
             pre_peek_prior_offsets = None
@@ -6457,9 +7096,96 @@ def handle_hook(
                   or pre_rotated_same_tx
                   or (0 in active_new_user_indices)
               )
+              meta_active_retry_match = False
               if (
                   not has_active_planner_match
-                  and _matches_prior_completed_call(
+                  and cfg.privacy_mode == "metadata_only"
+                  and not is_rotated_active
+                  and bool(exec_fp)
+                  and not any(
+                      cur_tel_a.get(uk) is not None
+                      for uk in ("in", "out", "th", "ca")
+                  )
+              ):
+                active_post_en = _safe_nonneg_int(payload.get("executionNum"), 0)
+                lst_en_active = (
+                    _safe_nonneg_int(lst_active.get("en"), 0)
+                    if isinstance(lst_active, Mapping)
+                    else 0
+                )
+                active_en_contradicts = bool(
+                    active_post_en > 0
+                    and lst_en_active > 0
+                    and active_post_en != lst_en_active
+                )
+                if not active_en_contradicts:
+                  candidate_ps: set[int] = set()
+                  for comp in last_turn_completed_calls:
+                    comp_i = str(comp.get("i") or "")
+                    if not comp_i or comp_i == inv_id:
+                      continue
+                    if str(comp.get("x") or "") != exec_fp:
+                      continue
+                    if eff_call_idx is not None and comp.get("c") not in (
+                        None,
+                        -1,
+                        eff_call_idx,
+                    ):
+                      continue
+                    comp_p = comp.get("p")
+                    if (
+                        not isinstance(comp_p, int)
+                        or isinstance(comp_p, bool)
+                        or comp_p < 0
+                    ):
+                      continue
+                    if has_fb_step_idx and fb_step_idx != comp_p:
+                      continue
+                    if active_init_steps is not None and active_init_steps > comp_p:
+                      continue
+                    if (
+                        active_init_steps is not None
+                        and eff_base_b > 0
+                        and active_init_steps >= eff_base_b
+                    ):
+                      continue
+                    comp_uh = str(comp.get("uh") or lst_uh_active or "")
+                    if (
+                        raw_active_user_hash
+                        and comp_uh
+                        and raw_active_user_hash != comp_uh
+                    ):
+                      continue
+                    if any(
+                        comp.get(uk) is not None
+                        for uk in ("in", "out", "th", "ca")
+                    ):
+                      continue
+                    if not _telemetry_compatible(comp, cur_tel_a):
+                      continue
+                    if not (
+                        (not model_output and not model_thinking)
+                        or str(comp.get("f") or "") == cur_full_a
+                        or (not model_thinking and comp.get("o") == cur_out_a)
+                    ):
+                      continue
+                    candidate_ps.add(comp_p)
+                  if candidate_ps:
+                    matched_ps = _matches_consumed_transcript_step_in_memory(
+                        transcript_path,
+                        int(st.get("transcript_offset") or 0),
+                        candidate_ps,
+                        model_output=model_output,
+                        model_thinking=model_thinking,
+                        cur_telemetry=cur_tel_a,
+                        fallback_model=model_name,
+                        sanitize_mod=state_mod.sanitize_mod,
+                        transcript_mod=transcript_mod,
+                    )
+                    if matched_ps:
+                      meta_active_retry_match = True
+              if not has_active_planner_match and (
+                  _matches_prior_completed_call(
                       last_turn_completed_calls,
                       cur_inv_id=inv_id,
                       exec_fp=exec_fp,
@@ -6482,6 +7208,7 @@ def handle_hook(
                       raw_active_user_hash=raw_active_user_hash,
                       fallback_user_hash=lst_uh_active,
                   )
+                  or meta_active_retry_match
               ):
                 is_stopped_turn_retry = True
                 if b_rotated or (
@@ -6497,6 +7224,7 @@ def handle_hook(
                   st["transcript_inode"] = pre_tail_inode_b
                   st["transcript_prefix_digest"] = pre_tail_digest_b
                   st["prior_transcript_offsets"] = dict(pre_tail_poff_b)
+                  st.pop("_active_cursor_reset", None)
               elif b_rotated:
                 pre_peek_rotated = True
         if (
@@ -6522,6 +7250,7 @@ def handle_hook(
           ) = pre_peek_saved
           if pre_peek_prior_offsets is not None:
             st["prior_transcript_offsets"] = dict(pre_peek_prior_offsets)
+          st.pop("_active_cursor_reset", None)
 
       if is_delayed_prior_retry:
         if not (bool(matched_prior_turn_fb.get("dr")) and not cfg.dry_run):
@@ -6959,6 +7688,26 @@ def handle_hook(
         attach_stopped_prompt_ok = not raw_post_user_hash or (
             bool(attach_stopped_uh) and raw_post_user_hash == attach_stopped_uh
         )
+        post_exec_num = _safe_nonneg_int(payload.get("executionNum"), 0)
+        attach_stopped_en = (
+            _safe_nonneg_int(last_stopped.get("en"), 0)
+            if isinstance(last_stopped, Mapping)
+            else 0
+        )
+        attach_exec_num_ok = not (
+            post_exec_num > 0
+            and attach_stopped_en > 0
+            and post_exec_num != attach_stopped_en
+        )
+        # Reused-executionId post-Stop attach rule: when PreInvocation is
+        # omitted after Stop, executionId matches last_stopped_turn,
+        # lastUserInput is absent or unchanged, executionNum (if present on
+        # both sides) matches, the transcript did not rotate, and no new
+        # USER_INPUT step appeared in the transcript since Stop, an uncompleted
+        # call (including invocationNum >= 1) attaches to last_stopped_turn
+        # rather than allocating a phantom next invocation. Any of those
+        # discriminators (distinct lastUserInput, distinct executionNum, a new
+        # transcript USER_INPUT, or transcript rotation) opens a fresh turn.
         is_post_stop_attach_stopped_exec = bool(
             is_stopped_state
             and not stop_tx_rotated
@@ -6971,6 +7720,7 @@ def handle_hook(
             and bool(last_stopped.get("has_x"))
             and str(last_stopped.get("x") or "") == exec_fp
             and attach_stopped_prompt_ok
+            and attach_exec_num_ok
             and not (
                 attach_stopped_exec_key
                 and attach_stopped_exec_key in completed_exec_calls
@@ -7137,6 +7887,7 @@ def handle_hook(
               prev_stopped_post_backlog,
               cur_path_hash=str(st.get("transcript_path_hash") or ""),
               split_if_no_user=split_headless,
+              allow_missing_tx=True,
           )
         prior_emitted_floor = (
             (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0
@@ -7693,6 +8444,11 @@ def handle_hook(
         _record_prior_transcript_path_hash(
             st, stop_prev_path_hash, str(st.get("transcript_path_hash") or "")
         )
+        if bool(st.get("_active_cursor_reset")):
+          emitted_steps.clear()
+          emitted_planner_steps.clear()
+          step_tool_meta.clear()
+          pending_planner_tool_names.clear()
         _update_last_assistant_from_steps(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
         )
@@ -7925,6 +8681,7 @@ def handle_hook(
             **({"dr": True} if cfg.dry_run else {}),
             **({"tx": stop_undrained_tx_hash} if stop_undrained_tx_hash else {}),
             **({"du": False} if not stop_du else {}),
+            **({"en": stop_exec_num} if stop_exec_num > 0 else {}),
         }
         _snapshot_prior_turn_identity(extra_exec_id=stop_exec_id)
         st["turn_had_post_inv"] = False
