@@ -70,6 +70,9 @@ _OUTBOX_INFLIGHT_FILE_RE = re.compile(
 _OUTBOX_CLAIM_FILE_RE = re.compile(
     r"^\.claim-(outbox-([0-9a-f]{24})-([0-9]+-[0-9a-f]{8})(?:\.inflight)?\.json)\.[0-9]+\.[0-9a-f]{8}\.tmp$"
 )
+_OUTBOX_TMP_FILE_RE = re.compile(
+    r"^\.outbox-[0-9a-f]{24}-[0-9]+-[0-9a-f]{8}\.[0-9]+\.[0-9a-f]{8}\.tmp$"
+)
 
 
 class _OversizedStateFileError(OSError):
@@ -834,6 +837,30 @@ def _drop_text_for_privacy_mode(
     state["last_assistant_text_truncated"] = False
 
 
+def _fsync_dir(target_dir: Path) -> None:
+  """Best-effort POSIX directory metadata fsync after an atomic rename."""
+  if os.name != "posix":
+    return
+  flags = (
+      os.O_RDONLY
+      | getattr(os, "O_DIRECTORY", 0)
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+  )
+  dir_fd = -1
+  try:
+    dir_fd = os.open(str(target_dir), flags)
+    os.fsync(dir_fd)
+  except OSError:
+    return
+  finally:
+    if dir_fd >= 0:
+      try:
+        os.close(dir_fd)
+      except OSError:
+        pass
+
+
 def _write_raw_bytes_atomic(path: Path, data: bytes) -> bytes:
   tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
   flags = (
@@ -852,7 +879,9 @@ def _write_raw_bytes_atomic(path: Path, data: bytes) -> bytes:
       handle.flush()
       if hasattr(os, "fchmod"):
         os.fchmod(handle.fileno(), 0o600)
+      os.fsync(handle.fileno())
     os.replace(tmp_path, path)
+    _fsync_dir(path.parent)
     return data
   except BaseException:
     if fd is not None:
@@ -1117,6 +1146,10 @@ class OutboxHandle:
   lock_fd: int | None = None
   ino: int | None = None
   dev: int | None = None
+  extra_handles: list[OutboxHandle] = dataclasses.field(default_factory=list)
+
+  def all_paths(self) -> tuple[Path, ...]:
+    return (self.path, *(h.path for h in self.extra_handles))
 
 
 def _close_outbox_fd(handle: OutboxHandle) -> None:
@@ -1157,36 +1190,29 @@ def _unlink_regular_matching_inode(
     return False
 
 
-def stage_inflight_outbox(
-    state_dir: str | os.PathLike[str],
-    conversation_id: str,
-    rows: Sequence[Mapping[str, Any]],
-    *,
-    cfg: Any,
-) -> OutboxHandle:
-  """Persists a durable 0o600 in-flight outbox batch before releasing conv_lock.
+def _normalized_spool_dir_for_outbox(cfg: Any) -> str:
+  raw = str(getattr(cfg, "spool_dir", "") or "").strip()
+  if not raw or "\x00" in raw:
+    return ""
+  return os.path.abspath(os.path.expanduser(raw))
 
-  On POSIX, acquires a non-blocking exclusive flock on the underlying inode
-  before publishing ``outbox-<digest>-<batch_id>.inflight.json`` so parallel
-  hooks never race to recover a batch that is still actively being published.
-  """
-  directory = ensure_private_dir(state_dir)
-  digest = _conv_digest(conversation_id or "default")
-  batch_id = f"{int(time.time() * 1000):013d}-{uuid.uuid4().hex[:8]}"
-  inflight_path = directory / f"outbox-{digest}-{batch_id}.inflight.json"
-  pending_path = directory / f"outbox-{digest}-{batch_id}.json"
-  tmp_path = (
-      directory
-      / f".outbox-{digest}-{batch_id}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-  )
+
+def _serialize_outbox_envelope(
+    *,
+    batch_id: str,
+    conversation_id: str,
+    created_at: float,
+    cfg: Any,
+    rows: Sequence[Mapping[str, Any]],
+) -> bytes:
   envelope: dict[str, Any] = {
       "version": _OUTBOX_VERSION,
       "batch_id": batch_id,
       "conversation_id": conversation_id,
-      "created_at": time.time(),
+      "created_at": created_at,
       "privacy_mode": str(getattr(cfg, "privacy_mode", "full") or "full"),
       "dry_run": bool(getattr(cfg, "dry_run", False)),
-      "spool_dir": str(getattr(cfg, "spool_dir", "") or ""),
+      "spool_dir": _normalized_spool_dir_for_outbox(cfg),
       "destination": {
           "project": str(getattr(cfg, "gcp_project", "") or ""),
           "dataset": str(getattr(cfg, "dataset", "") or ""),
@@ -1196,9 +1222,23 @@ def stage_inflight_outbox(
       },
       "rows": [dict(r) for r in rows],
   }
-  payload = (
+  return (
       json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n"
   ).encode("utf-8")
+
+
+def _stage_single_inflight_outbox(
+    directory: Path,
+    digest: str,
+    batch_id: str,
+    payload: bytes,
+) -> OutboxHandle:
+  inflight_path = directory / f"outbox-{digest}-{batch_id}.inflight.json"
+  pending_path = directory / f"outbox-{digest}-{batch_id}.json"
+  tmp_path = (
+      directory
+      / f".outbox-{digest}-{batch_id}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+  )
   flags = (
       os.O_RDWR
       | os.O_CREAT
@@ -1219,12 +1259,14 @@ def stage_inflight_outbox(
       if n <= 0:
         raise OSError(errno.EIO, "Short write staging outbox batch")
       written += n
+    os.fsync(fd)
     if fcntl is not None:
       fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
       locked = True
     finfo = os.fstat(fd)
     os.replace(tmp_path, inflight_path)
     published = True
+    _fsync_dir(directory)
     if fcntl is None:
       os.close(fd)
       fd = None
@@ -1257,33 +1299,157 @@ def stage_inflight_outbox(
     raise
 
 
+def stage_inflight_outbox(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    cfg: Any,
+    max_bytes: int = _MAX_OUTBOX_BYTES,
+) -> OutboxHandle:
+  """Persists a durable 0o600 in-flight outbox batch before releasing conv_lock.
+
+  On POSIX, acquires a non-blocking exclusive flock on the underlying inode
+  before publishing ``outbox-<digest>-<batch_id>.inflight.json`` so parallel
+  hooks never race to recover a batch that is still actively being published.
+  Splits multi-row batches that exceed ``max_bytes`` across multiple outbox
+  files so every staged file stays within the drain read cap; raises
+  ``_OversizedStateFileError`` if a single row exceeds ``max_bytes``.
+  """
+  directory = ensure_private_dir(state_dir)
+  digest = _conv_digest(conversation_id or "default")
+  now_wall = time.time()
+  base_ms = int(now_wall * 1000)
+  first_batch_id = f"{base_ms:013d}-{uuid.uuid4().hex[:8]}"
+  full_payload = _serialize_outbox_envelope(
+      batch_id=first_batch_id,
+      conversation_id=conversation_id,
+      created_at=now_wall,
+      cfg=cfg,
+      rows=rows,
+  )
+  if len(full_payload) <= max_bytes:
+    return _stage_single_inflight_outbox(
+        directory, digest, first_batch_id, full_payload
+    )
+
+  # Split oversized multi-row batches into chunks each <= max_bytes.
+  chunk_payloads: list[tuple[str, bytes]] = []
+  cur_rows: list[Mapping[str, Any]] = []
+  base_overhead = len(
+      _serialize_outbox_envelope(
+          batch_id=first_batch_id,
+          conversation_id=conversation_id,
+          created_at=now_wall,
+          cfg=cfg,
+          rows=[],
+      )
+  )
+  cur_est = base_overhead
+  for row in rows:
+    row_bytes = len(
+        json.dumps(dict(row), ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    ) + 1
+    if base_overhead + row_bytes > max_bytes:
+      single_bid = f"{base_ms + len(chunk_payloads):013d}-{uuid.uuid4().hex[:8]}"
+      single_payload = _serialize_outbox_envelope(
+          batch_id=single_bid,
+          conversation_id=conversation_id,
+          created_at=now_wall,
+          cfg=cfg,
+          rows=[row],
+      )
+      if len(single_payload) > max_bytes:
+        raise _OversizedStateFileError(
+            f"Single outbox row exceeds {max_bytes} bytes"
+        )
+    if cur_rows and cur_est + row_bytes > max_bytes:
+      cid = f"{base_ms + len(chunk_payloads):013d}-{uuid.uuid4().hex[:8]}"
+      cpayload = _serialize_outbox_envelope(
+          batch_id=cid,
+          conversation_id=conversation_id,
+          created_at=now_wall,
+          cfg=cfg,
+          rows=cur_rows,
+      )
+      if len(cpayload) > max_bytes:
+        raise _OversizedStateFileError(
+            f"Staged outbox chunk exceeds {max_bytes} bytes"
+        )
+      chunk_payloads.append((cid, cpayload))
+      cur_rows = []
+      cur_est = base_overhead
+    cur_rows.append(row)
+    cur_est += row_bytes
+  if cur_rows:
+    cid = f"{base_ms + len(chunk_payloads):013d}-{uuid.uuid4().hex[:8]}"
+    cpayload = _serialize_outbox_envelope(
+        batch_id=cid,
+        conversation_id=conversation_id,
+        created_at=now_wall,
+        cfg=cfg,
+        rows=cur_rows,
+    )
+    if len(cpayload) > max_bytes:
+      raise _OversizedStateFileError(
+          f"Staged outbox chunk exceeds {max_bytes} bytes"
+      )
+    chunk_payloads.append((cid, cpayload))
+
+  staged_handles: list[OutboxHandle] = []
+  try:
+    for cid, cpayload in chunk_payloads:
+      staged_handles.append(
+          _stage_single_inflight_outbox(directory, digest, cid, cpayload)
+      )
+  except BaseException:
+    for sh in staged_handles:
+      discard_inflight_outbox(sh)
+    raise
+  primary = staged_handles[0]
+  primary.extra_handles = staged_handles[1:]
+  return primary
+
+
 def discard_inflight_outbox(handle: OutboxHandle) -> None:
   """Unlinks an in-flight outbox batch after publish success or clean CAS rollback."""
-  try:
-    _unlink_regular_matching_inode(handle.path, ino=handle.ino, dev=handle.dev)
-  finally:
-    _close_outbox_fd(handle)
+  all_handles = [handle, *handle.extra_handles]
+  handle.extra_handles = []
+  for item in all_handles:
+    try:
+      _unlink_regular_matching_inode(item.path, ino=item.ino, dev=item.dev)
+    finally:
+      _close_outbox_fd(item)
 
 
 def promote_inflight_outbox_to_pending(handle: OutboxHandle) -> Path:
   """Promotes a failed in-flight outbox batch to durable pending recovery status."""
-  target = handle.path
-  try:
+  all_handles = [handle, *handle.extra_handles]
+  handle.extra_handles = []
+  primary_target = handle.path
+  for idx, item in enumerate(all_handles):
+    target = item.path
     try:
-      st = os.lstat(handle.path)
-      same_inode = stat.S_ISREG(st.st_mode) and (
-          handle.ino is None
-          or handle.dev is None
-          or (st.st_ino == handle.ino and st.st_dev == handle.dev)
-      )
-      if same_inode and not os.path.islink(handle.pending_path):
-        os.replace(handle.path, handle.pending_path)
-        target = handle.pending_path
-    except OSError:
-      pass
-  finally:
-    _close_outbox_fd(handle)
-  return target
+      try:
+        st = os.lstat(item.path)
+        same_inode = stat.S_ISREG(st.st_mode) and (
+            item.ino is None
+            or item.dev is None
+            or (st.st_ino == item.ino and st.st_dev == item.dev)
+        )
+        if same_inode and not os.path.islink(item.pending_path):
+          os.replace(item.path, item.pending_path)
+          _fsync_dir(item.pending_path.parent)
+          target = item.pending_path
+      except OSError:
+        pass
+    finally:
+      _close_outbox_fd(item)
+    if idx == 0:
+      primary_target = target
+  return primary_target
 
 
 def sanitize_outbox_rows_for_privacy(
@@ -1345,9 +1511,136 @@ def sanitize_outbox_rows_for_privacy(
   return out
 
 
-def _build_outbox_target_cfg(cfg: Any, env: Mapping[str, Any]) -> Any:
+def _resolve_validated_outbox_spool_dir(
+    cfg: Any, env: Mapping[str, Any], spool_mod: Any | None = None
+) -> str:
+  raw_stored = env.get("spool_dir")
+  stored = str(raw_stored or "").strip() if raw_stored is not None else ""
+  if not stored:
+    return str(getattr(cfg, "spool_dir", "") or "")
+  if "\x00" in stored:
+    raise PermissionError("Refusing outbox spool_dir containing NUL byte")
+  expanded = os.path.expanduser(stored)
+  if not os.path.isabs(expanded):
+    raise PermissionError(f"Refusing non-absolute outbox spool_dir: {stored}")
+  mod = spool_mod
+  if mod is None:
+    mod = importlib.import_module(f"{_pkg}.spool" if _pkg else "spool")
+  target = Path(os.path.abspath(expanded))
+  if os.path.islink(target):
+    raise PermissionError(f"Refusing symlink outbox spool_dir: {target}")
+
+  # When the stored spool_dir matches the caller's own configured cfg.spool_dir
+  # (exact abspath or canonical non-leaf-symlink realpath), trust the user's
+  # configured ancestor chain (e.g. symlinked $HOME or /var/tmp) identically to
+  # normal enqueue while still rejecting leaf symlinks, non-directories, wrong
+  # ownership, and world-writable targets before returning cfg_spool.
+  cfg_spool = _normalized_spool_dir_for_outbox(cfg)
+  if cfg_spool and not os.path.islink(cfg_spool):
+    target_abs = str(target)
+    matches_cfg_spool = target_abs == cfg_spool
+    if not matches_cfg_spool:
+      try:
+        matches_cfg_spool = os.path.realpath(target_abs) == os.path.realpath(
+            cfg_spool
+        )
+      except OSError:
+        matches_cfg_spool = False
+    if matches_cfg_spool:
+      cfg_target = Path(cfg_spool)
+      if os.path.lexists(cfg_target):
+        st = mod._validate_dir_no_symlink(cfg_target)
+        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & stat.S_IWOTH):
+          raise PermissionError(
+              f"Refusing world-writable outbox spool_dir: {cfg_target}"
+          )
+      return cfg_spool
+
+  # Collect recognized OS temp roots (e.g. /tmp, TMPDIR, macOS /var/folders/...
+  # and /private/tmp) so OS-managed temp roots and their symlinked prefixes
+  # (/var -> /private/var) are allowed while rejecting any user-controlled
+  # symlinked or world-writable ancestor of a non-existent spool_dir.
+  allowed_temp_roots: set[Path] = set(mod._temp_roots())
+  if os.name == "posix":
+    for sys_tmp in (Path("/tmp"), Path("/private/tmp")):
+      if os.path.lexists(sys_tmp):
+        allowed_temp_roots.add(sys_tmp)
+        try:
+          allowed_temp_roots.add(sys_tmp.resolve())
+        except OSError:
+          pass
+  temp_root_ancestors: set[Path] = set(allowed_temp_roots)
+  for tr in allowed_temp_roots:
+    temp_root_ancestors.update(tr.parents)
+
+  # Walk down to the deepest existing component of target (target itself if it
+  # exists, otherwise its nearest existing ancestor) and validate every
+  # existing path component from filesystem root downward.
+  deepest_existing = target
+  while not os.path.lexists(deepest_existing):
+    if deepest_existing.parent == deepest_existing:
+      break
+    deepest_existing = deepest_existing.parent
+
+  chain: list[Path] = []
+  cur = deepest_existing
+  while True:
+    chain.append(cur)
+    if cur.parent == cur:
+      break
+    cur = cur.parent
+  chain.reverse()
+
+  euid = _euid()
+  for comp in chain:
+    st = os.lstat(comp)
+    is_root = comp.parent == comp
+    is_os_temp_or_ancestor = is_root or comp in temp_root_ancestors
+    if stat.S_ISLNK(st.st_mode):
+      if comp == target or not is_os_temp_or_ancestor:
+        raise PermissionError(
+            f"Refusing symlink component in outbox spool_dir: {comp}"
+        )
+      continue
+    if not stat.S_ISDIR(st.st_mode):
+      raise PermissionError(
+          f"Refusing non-directory component in outbox spool_dir: {comp}"
+      )
+    if os.name == "posix":
+      mode = stat.S_IMODE(st.st_mode)
+      if mode & stat.S_IWOTH:
+        is_sticky_os_temp = (
+            bool(mode & stat.S_ISVTX)
+            and comp != target
+            and comp in allowed_temp_roots
+        )
+        if not is_sticky_os_temp:
+          raise PermissionError(
+              f"Refusing world-writable component in outbox spool_dir: {comp} ({oct(mode)})"
+          )
+      if euid is not None:
+        if comp == target or (
+            comp == deepest_existing and not is_os_temp_or_ancestor
+        ):
+          if st.st_uid != euid:
+            raise PermissionError(
+                f"Outbox spool_dir component {comp} is owned by uid {st.st_uid}, expected {euid}"
+            )
+        elif not is_root and st.st_uid not in (0, euid):
+          raise PermissionError(
+              f"Outbox spool_dir ancestor {comp} is owned by uid {st.st_uid}, expected 0 or {euid}"
+          )
+  return str(target)
+
+
+def _build_outbox_target_cfg(
+    cfg: Any, env: Mapping[str, Any], *, spool_mod: Any | None = None
+) -> Any:
   dest = env.get("destination")
   dest_map = dest if isinstance(dest, Mapping) else {}
+  validated_spool_dir = _resolve_validated_outbox_spool_dir(
+      cfg, env, spool_mod=spool_mod
+  )
   return types.SimpleNamespace(
       gcp_project=str(
           dest_map.get("project")
@@ -1375,7 +1668,7 @@ def _build_outbox_target_cfg(cfg: Any, env: Mapping[str, Any]) -> Any:
           )
       ),
       dry_run=bool(env.get("dry_run", getattr(cfg, "dry_run", False))),
-      spool_dir=str(getattr(cfg, "spool_dir", "") or ""),
+      spool_dir=validated_spool_dir,
       batch_size=int(getattr(cfg, "batch_size", 200) or 200),
       max_batch_bytes=int(
           getattr(cfg, "max_batch_bytes", 3 * 1024 * 1024) or 3 * 1024 * 1024
@@ -1390,6 +1683,23 @@ def _build_outbox_target_cfg(cfg: Any, env: Mapping[str, Any]) -> Any:
 def _outbox_matches_cfg_destination(cfg: Any, env: Mapping[str, Any]) -> bool:
   if bool(env.get("dry_run", False)) != bool(getattr(cfg, "dry_run", False)):
     return False
+  stored_spool = str(env.get("spool_dir") or "").strip()
+  cfg_spool = _normalized_spool_dir_for_outbox(cfg)
+  if stored_spool and cfg_spool and "\x00" not in stored_spool:
+    exp_stored = os.path.expanduser(stored_spool)
+    if os.path.isabs(exp_stored):
+      abs_stored = os.path.abspath(exp_stored)
+      if os.path.islink(abs_stored) or os.path.islink(cfg_spool):
+        if abs_stored != cfg_spool:
+          return False
+      else:
+        try:
+          real_stored = os.path.realpath(abs_stored)
+          real_cfg = os.path.realpath(cfg_spool)
+        except OSError:
+          real_stored, real_cfg = abs_stored, cfg_spool
+        if real_stored != real_cfg:
+          return False
   dest = env.get("destination")
   dest_map = dest if isinstance(dest, Mapping) else {}
   return (
@@ -1509,7 +1819,11 @@ def drain_pending_outbox(
         ):
           continue
         if finfo.st_size > _MAX_OUTBOX_BYTES:
-          summary["skipped_files"] += 1
+          summary["failed_files"] += 1
+          append_error_log(
+              directory,
+              f"Outbox oversized ({path.name}: {finfo.st_size} > {_MAX_OUTBOX_BYTES} bytes); removed",
+          )
           _unlink_regular_matching_inode(
               path, ino=finfo.st_ino, dev=finfo.st_dev
           )
@@ -1528,7 +1842,11 @@ def drain_pending_outbox(
             break
           chunks.append(chunk)
         if oversized:
-          summary["skipped_files"] += 1
+          summary["failed_files"] += 1
+          append_error_log(
+              directory,
+              f"Outbox oversized ({path.name}: > {_MAX_OUTBOX_BYTES} bytes); removed",
+          )
           _unlink_regular_matching_inode(
               path, ino=finfo.st_ino, dev=finfo.st_dev
           )
@@ -1536,23 +1854,41 @@ def drain_pending_outbox(
         raw_bytes = b"".join(chunks)
         try:
           env = json.loads(raw_bytes.decode("utf-8"))
-        except Exception:
-          summary["skipped_files"] += 1
+        except Exception as exc:
+          summary["failed_files"] += 1
+          append_error_log(
+              directory,
+              f"Outbox corrupt JSON ({path.name}: {type(exc).__name__}); removed",
+          )
           _unlink_regular_matching_inode(
               path, ino=finfo.st_ino, dev=finfo.st_dev
           )
           continue
         if not isinstance(env, dict):
-          summary["skipped_files"] += 1
+          summary["failed_files"] += 1
+          append_error_log(
+              directory,
+              f"Outbox envelope not a JSON object ({path.name}); removed",
+          )
           _unlink_regular_matching_inode(
               path, ino=finfo.st_ino, dev=finfo.st_dev
           )
           continue
         raw_rows = env.get("rows")
-        if not isinstance(raw_rows, list) or not raw_rows or not all(
+        if isinstance(raw_rows, list) and not raw_rows:
+          summary["skipped_files"] += 1
+          _unlink_regular_matching_inode(
+              path, ino=finfo.st_ino, dev=finfo.st_dev
+          )
+          continue
+        if not isinstance(raw_rows, list) or not all(
             isinstance(r, Mapping) for r in raw_rows
         ):
-          summary["skipped_files"] += 1
+          summary["failed_files"] += 1
+          append_error_log(
+              directory,
+              f"Outbox malformed rows ({path.name}); removed",
+          )
           _unlink_regular_matching_inode(
               path, ino=finfo.st_ino, dev=finfo.st_dev
           )
@@ -1563,7 +1899,17 @@ def drain_pending_outbox(
         if conversation_id is None and not match_all_destinations:
           if not _outbox_matches_cfg_destination(cfg, env):
             continue
-        target_cfg = _build_outbox_target_cfg(cfg, env)
+        try:
+          target_cfg = _build_outbox_target_cfg(
+              cfg, env, spool_mod=spool_mod
+          )
+        except Exception as exc:
+          summary["failed_files"] += 1
+          append_error_log(
+              directory,
+              f"Outbox spool_dir validation error ({path.name}): {exc}",
+          )
+          continue
         if not target_cfg.dry_run and (
             not target_cfg.gcp_project or not target_cfg.dataset
         ):
@@ -1659,14 +2005,26 @@ def drain_pending_outbox(
             raise_on_io_error=True,
         )
         if not isinstance(parsed_env, dict):
-          summary["skipped_files"] += 1
+          summary["failed_files"] += 1
+          append_error_log(
+              directory,
+              f"Outbox corrupt JSON or non-object ({path.name}); removed",
+          )
           restore_claim = False
           continue
         raw_rows = parsed_env.get("rows")
-        if not isinstance(raw_rows, list) or not raw_rows or not all(
+        if isinstance(raw_rows, list) and not raw_rows:
+          summary["skipped_files"] += 1
+          restore_claim = False
+          continue
+        if not isinstance(raw_rows, list) or not all(
             isinstance(r, Mapping) for r in raw_rows
         ):
-          summary["skipped_files"] += 1
+          summary["failed_files"] += 1
+          append_error_log(
+              directory,
+              f"Outbox malformed rows ({path.name}); removed",
+          )
           restore_claim = False
           continue
         env_dry_run = bool(parsed_env.get("dry_run", False))
@@ -1675,7 +2033,9 @@ def drain_pending_outbox(
         if conversation_id is None and not match_all_destinations:
           if not _outbox_matches_cfg_destination(cfg, parsed_env):
             continue
-        target_cfg = _build_outbox_target_cfg(cfg, parsed_env)
+        target_cfg = _build_outbox_target_cfg(
+            cfg, parsed_env, spool_mod=spool_mod
+        )
         if not target_cfg.dry_run and (
             not target_cfg.gcp_project or not target_cfg.dataset
         ):
@@ -1695,8 +2055,12 @@ def drain_pending_outbox(
         restore_claim = False
         summary["recovered_files"] += 1
         summary["recovered_rows"] += len(safe_rows)
-      except _OversizedStateFileError:
-        summary["skipped_files"] += 1
+      except _OversizedStateFileError as exc:
+        summary["failed_files"] += 1
+        append_error_log(
+            directory,
+            f"Outbox oversized ({path.name}: {exc}); removed",
+        )
         restore_claim = False
       except Exception as exc:
         summary["failed_files"] += 1
@@ -2376,6 +2740,7 @@ def cleanup_stale_states(
           _OUTBOX_PENDING_FILE_RE.match(entry) is None
           and _OUTBOX_INFLIGHT_FILE_RE.match(entry) is None
           and _OUTBOX_CLAIM_FILE_RE.match(entry) is None
+          and _OUTBOX_TMP_FILE_RE.match(entry) is None
       ):
         continue
       opath = directory / entry
