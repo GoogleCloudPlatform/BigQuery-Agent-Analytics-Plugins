@@ -3059,7 +3059,7 @@ def handle_hook(
             conversation_id=conversation_id,
             enqueue_fn=enqueue_fn,
             exclude_paths=(
-                (outbox_handle.path,) if outbox_handle is not None else None
+                outbox_handle.all_paths() if outbox_handle is not None else None
             ),
         )
         recovered_rows = int(outbox_res.get("recovered_rows") or 0)

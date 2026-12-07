@@ -1534,6 +1534,22 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             self.assertIsNotNone(dl_written)
             self.assertFalse(corrupt.exists())
             self.assertEqual(len(spool.list_dead_letter_files(dest)), 1)
+
+            # Mode-0300 write-only dead-letter directory also publishes stub and
+            # unlinks the corrupt original without leaving both files behind.
+            if getattr(os, "geteuid", lambda: 0)() != 0:
+                corrupt_0300 = dest / "004-corrupt-0300.json"
+                corrupt_0300.write_text("{broken-0300", encoding="utf-8")
+                os.chmod(dl_dir, 0o300)
+                try:
+                    dl_0300 = spool.quarantine_corrupt_file(
+                        dest, corrupt_0300, "bad json 0300"
+                    )
+                finally:
+                    os.chmod(dl_dir, 0o700)
+                self.assertIsNotNone(dl_0300)
+                self.assertFalse(corrupt_0300.exists())
+                self.assertEqual(len(spool.list_dead_letter_files(dest)), 2)
         else:
             corrupt.unlink()
 
@@ -1986,6 +2002,51 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         persisted_stale = spool.read_drain_status(dest_stale)
         self.assertIsNotNone(persisted_stale)
         self.assertEqual(persisted_stale["last_error"], "drain_timeout")
+
+        # Also verify once=True records outcome='timeout' when deadline expires
+        # after inserting the first envelope while a second remains pending.
+        dest_once = self.spool_root / "dest-partial-timeout-once"
+        dest_once.mkdir(parents=True, mode=0o700)
+        for idx in range(2):
+            spool.write_envelope_atomic(
+                dest_once,
+                {
+                    "version": 1,
+                    "destination": {
+                        "gcp_project": self.cfg.gcp_project,
+                        "dataset": self.cfg.dataset,
+                        "table": self.cfg.table,
+                        "auto_create_table": False,
+                    },
+                    "enqueued_at": time.time(),
+                    "attempts": 0,
+                    "next_attempt_at": 0.0,
+                    "rows": [make_sample_row(f"evt-once-{idx}")],
+                },
+                filename=f"00{idx}-once.json",
+            )
+        fake_mono_once = [300.0]
+
+        class _SlowOnceClient:
+            def insert_rows(self, *args: Any, **kwargs: Any) -> Any:
+                fake_mono_once[0] += 0.06
+                return bigquery_rest.InsertOutcome(kind="ok")
+
+        with mock.patch.object(
+            drainer.time, "monotonic", side_effect=lambda: fake_mono_once[0]
+        ):
+            res_once = drainer.drain_destination(
+                dest_once,
+                self.cfg,
+                once=True,
+                deadline_s=0.05,
+                ignore_backoff=True,
+                client=_SlowOnceClient(),
+            )
+        self.assertEqual(res_once["outcome"], "timeout")
+        self.assertEqual(res_once["rows_sent"], 1)
+        self.assertEqual(res_once["pending_remaining"], 1)
+        self.assertEqual(res_once["last_error"], "drain_timeout")
 
     def test_full_disk_partial_accept_aborts_drain_without_resending_accepted_rows(
         self,
@@ -2957,6 +3018,55 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                 self.assertFalse(entry.is_file(follow_symlinks=False))
                 self.assertFalse(entry.is_symlink())
                 self.assertFalse(entry.is_dir(follow_symlinks=False))
+
+    def test_deterministic_batch_id_retry_ignores_batch_count_and_cleans_stale_higher_indices(
+        self,
+    ) -> None:
+        dest = spool.destination_dir(self.cfg)
+        rows = [make_sample_row(f"evt-det-{i}") for i in range(3)]
+
+        # Unrelated batch_id file in dest must never be touched by cleanup.
+        other_written = spool.enqueue_rows(
+            self.cfg, [make_sample_row("evt-other-bid")], batch_id="bid-other-99"
+        )
+        self.assertEqual(len(other_written), 1)
+
+        # First publish splits 3 rows across 3 batch files (batch_size=1).
+        cfg_small = FakeConfig(spool_dir=str(self.spool_root), batch_size=1)
+        first_paths = spool.enqueue_rows(cfg_small, rows, batch_id="bid-stable-1")
+        self.assertEqual(len(first_paths), 3)
+        first_b000_name = first_paths[0].name
+        self.assertEqual(len(spool.list_pending_files(dest)), 4)
+
+        # Place a filename containing a non-ASCII Unicode digit ('\u00b2', where
+        # str.isdigit() is True but int() raises ValueError) to ensure stale
+        # cleanup skips non-ASCII indices cleanly without crashing.
+        unicode_decoy = dest / f"bid-stable-1-b\u00b2-{'a' * 16}.json"
+        unicode_decoy.write_text('{"version":1,"rows":[]}\n', encoding="utf-8")
+
+        # Retrying the same batch_id with a larger batch_size (1 batch) reuses
+        # the exact b000 filename and deletes stale b001/b002 files cleanly.
+        cfg_large = FakeConfig(spool_dir=str(self.spool_root), batch_size=10)
+        second_paths = spool.enqueue_rows(cfg_large, rows, batch_id="bid-stable-1")
+        self.assertEqual(len(second_paths), 1)
+        self.assertEqual(second_paths[0].name, first_b000_name)
+        self.assertFalse(first_paths[1].exists())
+        self.assertFalse(first_paths[2].exists())
+        self.assertTrue(other_written[0].exists())
+        self.assertTrue(unicode_decoy.exists())
+        unicode_decoy.unlink()
+
+        pending = spool.list_pending_files(dest)
+        self.assertEqual(len(pending), 2)
+        all_ids = [
+            str(r.get("event_id") or "")
+            for p in pending
+            for r in spool.read_envelope(p).get("rows", [])
+        ]
+        self.assertEqual(
+            sorted(all_ids),
+            ["evt-det-0", "evt-det-1", "evt-det-2", "evt-other-bid"],
+        )
 
 
 class SqlArtifactsTests(unittest.TestCase):
