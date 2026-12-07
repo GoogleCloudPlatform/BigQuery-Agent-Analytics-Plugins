@@ -99,6 +99,13 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
    precedence. `bqaa_agy.py doctor` reports `credentials_detected` only when
    the source the drainer would use is actually available.
 
+   **Migration note (`access_token_command` strict argv validation)**: Every
+   element in `access_token_command` must be a JSON string (for example,
+   `["helper", "--lifetime", "3600"]` rather than `["helper", "--lifetime",
+   3600]`). A non-string element or a leading empty string (`""`) fails closed
+   instead of silently falling back to ADC/`gcloud`, while empty middle
+   arguments (`""`) are preserved and passed through to the subprocess.
+
 ### Least-Privilege BigQuery IAM
 
 Grant the identity used by the drainer only the permissions required to write

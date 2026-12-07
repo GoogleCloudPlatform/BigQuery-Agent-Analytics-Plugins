@@ -52,7 +52,11 @@ drainer resolves Google Cloud bearer tokens in the following order:
    environment variable is a shell-style command string parsed via `shlex.split`
    — still never executed through a shell) when explicitly configured; defaults
    to `[]` (unset) in `config.py`. Setting an explicit command replaces steps 3
-   and 4.
+   and 4. **Migration note**: Every element of `access_token_command` must be a
+   JSON string (e.g., `"3600"` rather than `3600`); non-string elements or a
+   leading empty string (`""`) fail closed instead of falling back to
+   ADC/`gcloud`, while empty middle arguments (`""`) are preserved and passed
+   through to the subprocess.
 3. **Built-in authorized-user ADC OAuth refresh**: refreshes `authorized_user`
    credentials directly in-process from `GOOGLE_APPLICATION_CREDENTIALS` or
    `~/.config/gcloud/application_default_credentials.json` (on Windows:

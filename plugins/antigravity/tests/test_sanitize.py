@@ -8209,6 +8209,102 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "",
         ),
         (
+            "col0_x_api_key_alpha16_inline_comment",
+            f"X-Api-Key:\n{alpha16} # prod key",
+            alpha16,
+            "",
+        ),
+        (
+            "col0_x_api_key_short_alpha_letmein",
+            "X-Api-Key:\nletmein\nstatus=200",
+            "letmein",
+            "status=200",
+        ),
+        (
+            "col0_x_api_key_dash_short_alpha_letmein",
+            "X-Api-Key:\n- letmein\nstatus=200",
+            "letmein",
+            "status=200",
+        ),
+        (
+            "col0_bearer_short_alpha_supersecret",
+            "Authorization: Bearer\nsupersecret\nstatus=200",
+            "supersecret",
+            "status=200",
+        ),
+        (
+            "col0_bearer_very_short_alpha_after_scheme",
+            "Authorization: Bearer\nabc\nstatus=200",
+            "abc",
+            "status=200",
+        ),
+        (
+            "col0_doubly_wrapped_bearer_short_alpha",
+            "Authorization:\nBearer\nabc\nstatus=200",
+            "abc",
+            "status=200",
+        ),
+        (
+            "col0_auth_token_very_short_alpha",
+            "Authorization:\nToken abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_yaml_list_subsequent_short_alpha_hunter",
+            "X-Api-Key:\n- abcd1234\n- hunter\nstatus=200",
+            "hunter",
+            "status=200",
+        ),
+        (
+            "indented_yaml_list_subsequent_short_alpha_hunter",
+            "X-Api-Key:\n  - abcd1234\n  - hunter\nstatus=200",
+            "hunter",
+            "status=200",
+        ),
+        (
+            "col0_standalone_camelcase_secret",
+            "X-Api-Key:\nSecretKey\nstatus=200",
+            "SecretKey",
+            "status=200",
+        ),
+        (
+            "col0_x_api_key_4char_alpha_min_bound",
+            "X-Api-Key:\npass\nstatus=200",
+            "pass",
+            "status=200",
+        ),
+        (
+            "col0_x_api_key_camelcase_prefix_with_hex_secret",
+            f"X-Api-Key:\nSecretKey {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "col0_x_api_key_apitoken_with_hex_secret",
+            f"X-Api-Key:\nApiToken {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "col0_cookie_sessionid_with_alnum_secret",
+            "Cookie:\nSessionId abc123def456",
+            "abc123def456",
+            "",
+        ),
+        (
+            "col0_x_api_key_high_entropy_mixedcase_trailing_words",
+            "X-Api-Key:\nAbCdEfGhIjKlMnOp expires tomorrow",
+            "AbCdEfGhIjKlMnOp",
+            "",
+        ),
+        (
+            "col0_x_api_key_high_entropy_allcaps_trailing_words",
+            "X-Api-Key:\nQWERTYUIOPASDFGH extra words",
+            "QWERTYUIOPASDFGH",
+            "",
+        ),
+        (
             "col0_x_api_key_trailing_words",
             f"X-Api-Key:\n{hex32} expires tomorrow",
             hex32,
@@ -8348,6 +8444,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertIn("[REDACTED]", out)
           if keep and out_label != "rd":
             self.assertIn(keep, out)
+        # Row-path redaction must be idempotent on wrapped short secrets/lists.
+        self.assertEqual(sanitize.redact_text(rt), rt)
 
     # Diagnostic path also masks multi-item column-0 YAML lists completely.
     diag_multi_yaml = sanitize.redact_diagnostic(
@@ -8366,8 +8464,22 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("doubly_wrapped_bearer_prose", "Authorization:\nBearer\nplease retry the request"),
         ("doubly_wrapped_custom_prose", "Authorization:\nCustom\nplease retry the request"),
         ("empty_auth_column0_prose", "Authorization:\nplease retry the request"),
+        ("empty_auth_two_word_not_configured", "Authorization:\nnot configured"),
+        ("empty_auth_two_word_please_retry", "Authorization:\nplease retry"),
+        ("empty_auth_two_word_see_docs", "Authorization:\nsee docs"),
+        ("empty_auth_two_word_token_revoked", "Authorization:\ntoken revoked"),
+        ("bearer_two_word_please_retry", "Authorization: Bearer\nplease retry"),
+        ("bearer_two_word_not_configured", "Authorization: Bearer\nnot configured"),
+        ("proxy_auth_two_word_access_restricted", "Proxy-Authorization:\naccess restricted"),
+        ("auth_dash_bearer_dash_please_retry", "Authorization:\n- Bearer\n- please retry"),
+        ("x_api_key_3char_alpha_below_min_bound", "X-Api-Key:\nabc\nstatus=200"),
         ("empty_api_key_not_configured", "X-Api-Key:\nnot configured"),
         ("single_word_unconfigured", "X-Api-Key:\nunconfigured"),
+        ("single_word_unconfigured_comment", "X-Api-Key:\nunconfigured # set later"),
+        ("camelcase_multiword_prose", "X-Api-Key:\nSecretKey is missing from env"),
+        ("allcaps_short_multiword_prose", "X-Api-Key:\nAPIKEY is not configured in env"),
+        ("allcaps_long_multiword_prose", "X-Api-Key:\nMYSECRETKEY is not configured in env"),
+        ("bearer_camelcase_multiword_prose", "Authorization: Bearer\nAccessToken is expired please refresh"),
         ("dash_not_configured", "X-Api-Key:\n- not configured"),
         ("markdown_2item_prose_bullets", "X-Api-Key:\n- not configured\n- please set in env"),
         ("vcr_dash_not_configured", "      X-Api-Key:\n      - not configured"),
@@ -8514,8 +8626,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("proxy_basic_tab_brackets", "Proxy-Authorization: Basic\n\tx"),
     ):
       with self.subTest(bracket_scaling=label):
-        small_payload = prefix + ("]" * 24_000)
-        large_payload = prefix + ("]" * 96_000)
+        small_payload = prefix + ("]" * 48_000)
+        large_payload = prefix + ("]" * 192_000)
 
         dt_rt_small, out_rt_small = _min_elapsed(
             lambda p=small_payload: sanitize.redact_text(p)
@@ -8529,12 +8641,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertLess(
             dt_rt_large,
             5.0,
-            f"{label} redact_text(96k ']') took {dt_rt_large:.3f}s",
+            f"{label} redact_text(192k ']') took {dt_rt_large:.3f}s",
         )
         self.assertLessEqual(
             dt_rt_large,
-            max(dt_rt_small * 6.5, 0.25),
-            f"{label} redact_text scaled super-linearly: 24k={dt_rt_small:.3f}s, 96k={dt_rt_large:.3f}s",
+            max(dt_rt_small * 6.5, dt_rt_small + 0.05),
+            f"{label} redact_text scaled super-linearly: 48k={dt_rt_small:.3f}s, 192k={dt_rt_large:.3f}s",
         )
 
         dt_ss_small, out_ss_small = _min_elapsed(
@@ -8549,12 +8661,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertLess(
             dt_ss_large,
             5.0,
-            f"{label} sanitize_string(96k ']') took {dt_ss_large:.3f}s",
+            f"{label} sanitize_string(192k ']') took {dt_ss_large:.3f}s",
         )
         self.assertLessEqual(
             dt_ss_large,
-            max(dt_ss_small * 6.5, 0.25),
-            f"{label} sanitize_string scaled super-linearly: 24k={dt_ss_small:.3f}s, 96k={dt_ss_large:.3f}s",
+            max(dt_ss_small * 6.5, dt_ss_small + 0.05),
+            f"{label} sanitize_string scaled super-linearly: 48k={dt_ss_small:.3f}s, 192k={dt_ss_large:.3f}s",
         )
 
   def test_safe_diag_clamp_request_id_nul_fixed_point_wrapped_stop_and_code_narrowing(

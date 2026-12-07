@@ -2216,39 +2216,169 @@ _ROW_PROSE_SINGLE_WORDS = frozenset({
     "unauthenticated",
     "placeholder",
     "unspecified",
+    "none",
+    "null",
+    "empty",
+    "unset",
+    "missing",
+    "omitted",
+    "redacted",
+    "unknown",
+    "default",
+    "example",
+    "disabled",
+    "pending",
+    "invalid",
+    "expired",
+    "skipped",
+    "ignored",
+    "required",
+    "optional",
+    "forbidden",
+    "denied",
+    "failed",
+    "error",
+    "timeout",
+    "ok",
+    "yes",
+    "no",
+    "nil",
+    "tbd",
+    "err",
+    "true",
+    "false",
+    "revoked",
+    "configured",
+    "retry",
+    "retrying",
+    "restricted",
+    "docs",
+    "accepted",
+    "rejected",
+    "blocked",
+    "allowed",
+    "granted",
+    "refreshed",
+    "rotated",
+    "present",
+    "absent",
+    "cleared",
+    "removed",
+    "deleted",
+    "provided",
+    "supplied",
+    "malformed",
+    "corrupted",
+    "expected",
+    "detected",
+    "verified",
+    "validated",
 })
 
 
-def _is_row_cred_token(tok: str, *, allow_long_alpha: bool = False) -> bool:
-  """True when a wrapped row-path token looks like a credential rather than prose."""
-  if not tok:
-    return False
-  if _looks_like_wrapped_cred_fragment(tok):
+def _is_high_entropy_alpha(tok: str) -> bool:
+  """True when a purely alphabetic token looks random rather than a prose identifier."""
+  n = len(tok)
+  if n >= 20:
     return True
-  if (
-      allow_long_alpha
-      and len(tok) >= 12
-      and tok.isalpha()
-      and tok.lower() not in _ROW_PROSE_SINGLE_WORDS
-  ):
+  if tok.isupper() and n >= 13:
     return True
+  lower_to_upper = 0
+  for i in range(1, n):
+    if tok[i - 1].islower() and tok[i].isupper():
+      lower_to_upper += 1
+      if lower_to_upper >= 3:
+        return True
   return False
 
 
+def _line_has_later_cred_token(text: str, start: int, end: int) -> bool:
+  """True when any non-comment token in `text[start:end]` is credential-shaped."""
+  i = start
+  while i < end:
+    while i < end and _is_horiz_ws(text[i]):
+      i += 1
+    if i >= end or text[i] == "#":
+      break
+    j = i
+    while j < end and not _is_horiz_ws(text[j]):
+      j += 1
+    if _REDACTED_VALUE_RE.fullmatch(text, i, j) is not None:
+      return True
+    clean_j = _strip_trailing_cred_punct_end(text, i, j)
+    if clean_j > i:
+      tok = text[i:clean_j]
+      if tok.isalpha():
+        if tok.lower() not in _ROW_PROSE_SINGLE_WORDS and _is_high_entropy_alpha(tok):
+          return True
+      elif _looks_like_wrapped_cred_fragment(tok):
+        return True
+    i = j
+  return False
+
+
+def _prev_line_ends_with_colon(text: str, content_start: int) -> bool:
+  """True when the non-whitespace line immediately preceding `content_start` ends with `:`."""
+  i = content_start
+  while i > 0 and _is_horiz_ws(text[i - 1]):
+    i -= 1
+  if i > 0 and text[i - 1] == "\n":
+    i -= 1
+    if i > 0 and text[i - 1] == "\r":
+      i -= 1
+  elif i > 0 and text[i - 1] == "\r":
+    i -= 1
+  else:
+    return False
+  while i > 0 and _is_horiz_ws(text[i - 1]):
+    i -= 1
+  return i > 0 and text[i - 1] == ":"
+
+
+def _is_row_cred_token(
+    tok: str,
+    *,
+    allow_long_alpha: bool = False,
+    allow_short_alpha: bool = False,
+    min_alpha_len: int = 4,
+) -> bool:
+  """True when a wrapped row-path token looks like a credential rather than prose."""
+  if not tok:
+    return False
+  if tok.isalpha():
+    low = tok.lower()
+    if low in _ROW_PROSE_SINGLE_WORDS:
+      return False
+    if _is_high_entropy_alpha(tok):
+      return True
+    if allow_short_alpha and len(tok) >= min_alpha_len:
+      return True
+    if allow_long_alpha and len(tok) >= 12:
+      return True
+    return False
+  return _looks_like_wrapped_cred_fragment(tok)
+
+
 def _is_row_unindented_header_cont(
-    text: str, content_start: int, line_stop: int, header: str
+    text: str,
+    content_start: int,
+    line_stop: int,
+    header: str,
+    *,
+    after_scheme: bool = False,
 ) -> bool:
   """True when an unindented line after a sensitive header looks like a header value.
 
   Used on the stored-row path (``redact_text`` / ``sanitize_string``) so
-  ordinary column-0 multi-word prose (e.g. ``X-Api-Key:\\nhello public world``,
+  ordinary column-0 multi-word prose (including CamelCase / all-caps sentences
+  such as ``X-Api-Key:\\nSecretKey is missing from env`` and
   ``Authorization: Bearer\\nplease retry the request``) is preserved while
-  unindented credential tokens (standalone or followed by trailing words /
-  comments), VCR/YAML/Markdown list-marker values (``- ``, ``* ``, ``+ ``,
-  ``> ``, ``| ``, ``: ``), auth schemes with credentials or parameters, and
-  cookie pairs still fold. Unindented lines starting with arbitrary prose words
-  are deliberately preserved on the row path (``redact_diagnostic`` still masks
-  them).
+  standalone credential tokens (including short alphabetic secrets and tokens
+  followed by ``# ...`` inline comments), VCR/YAML/Markdown list-marker values
+  (``- ``, ``* ``, ``+ ``, ``> ``, ``| ``, ``: ``), auth schemes with
+  credentials or parameters, and cookie pairs still fold. Unindented lines
+  starting with arbitrary prose words are deliberately preserved on the row
+  path (``redact_diagnostic`` still masks them).
   """
   trimmed_end = line_stop
   while trimmed_end > content_start and _is_horiz_ws(text[trimmed_end - 1]):
@@ -2256,11 +2386,13 @@ def _is_row_unindented_header_cont(
   if trimmed_end <= content_start:
     return False
   pos = content_start
+  has_list_marker = False
   if (
       pos + 1 < trimmed_end
       and text[pos] in "-*+>|:"
       and _is_horiz_ws(text[pos + 1])
   ):
+    has_list_marker = True
     pos += 1
     while pos < trimmed_end and _is_horiz_ws(text[pos]):
       pos += 1
@@ -2273,17 +2405,55 @@ def _is_row_unindented_header_cont(
   tok_end = pos
   while tok_end < trimmed_end and not _is_horiz_ws(text[tok_end]):
     tok_end += 1
-  single_token = tok_end == trimmed_end
-  clean_end = _strip_trailing_cred_punct_end(text, pos, tok_end)
-  first_is_cred = (
-      _REDACTED_VALUE_RE.fullmatch(text, pos, tok_end) is not None
-      or (
-          clean_end > pos
-          and _is_row_cred_token(
-              text[pos:clean_end], allow_long_alpha=single_token
-          )
-      )
+  rest_start = tok_end
+  while rest_start < trimmed_end and _is_horiz_ws(text[rest_start]):
+    rest_start += 1
+  only_inline_comment = rest_start < trimmed_end and text[rest_start] == "#"
+  single_value_token = tok_end == trimmed_end or only_inline_comment
+  is_auth_hdr = header in ("authorization", "proxy-authorization")
+  prev_ends_colon = (
+      _prev_line_ends_with_colon(text, content_start)
+      if (is_auth_hdr and not after_scheme)
+      else False
   )
+  clean_end = _strip_trailing_cred_punct_end(text, pos, tok_end)
+  tok1_text = text[pos:clean_end] if clean_end > pos else ""
+  tok1_low = tok1_text.lower()
+  # When an empty Authorization header wraps directly to a bare scheme word
+  # (e.g. "Authorization:\nBearer\nplease retry" or "Authorization:\n- Bearer\n- please retry"),
+  # defer bare schemes to _is_row_bare_scheme_followed_by_cred so bare schemes
+  # before prose stay unredacted; once a scheme word is already present (or on
+  # non-auth headers / non-scheme list items), treat standalone alphabetic
+  # secrets as credentials.
+  effective_after_scheme = after_scheme or (is_auth_hdr and not prev_ends_colon)
+  is_bare_auth_scheme = (
+      is_auth_hdr
+      and not effective_after_scheme
+      and single_value_token
+      and tok1_low in _ROW_KNOWN_AUTH_SCHEMES
+  )
+  allow_short_first = (
+      single_value_token
+      and not is_bare_auth_scheme
+      and (effective_after_scheme or not is_auth_hdr or has_list_marker)
+  )
+  min_first_alpha = 1 if effective_after_scheme else 4
+  first_is_cred = _REDACTED_VALUE_RE.fullmatch(text, pos, tok_end) is not None
+  if not first_is_cred and tok1_text:
+    first_is_cred = _is_row_cred_token(
+        tok1_text,
+        allow_long_alpha=single_value_token,
+        allow_short_alpha=allow_short_first,
+        min_alpha_len=min_first_alpha,
+    )
+    if (
+        not first_is_cred
+        and not single_value_token
+        and tok1_text.isalpha()
+        and _looks_like_wrapped_cred_fragment(tok1_text)
+        and _line_has_later_cred_token(text, rest_start, trimmed_end)
+    ):
+      first_is_cred = True
   if header in ("cookie", "set-cookie"):
     m_ck = _COOKIE_NAME_RE.match(text, pos, tok_end)
     if m_ck is not None and m_ck.end() < tok_end and text[m_ck.end()] == "=":
@@ -2291,20 +2461,17 @@ def _is_row_unindented_header_cont(
     return first_is_cred
   if first_is_cred:
     return True
-  if tok_end < trimmed_end:
-    is_auth_hdr = header in ("authorization", "proxy-authorization")
+  if tok_end < trimmed_end and not only_inline_comment:
     if is_auth_hdr and _BEARER_BASIC_RE.match(text, pos, trimmed_end) is not None:
       return True
-    tok1_low = text[pos:clean_end].lower() if clean_end > pos else ""
+    tok1_is_known_scheme = tok1_low in _ROW_KNOWN_AUTH_SCHEMES
     scheme_ok = (
         _AUTH_SCHEME_ONLY_RE.fullmatch(text, pos, tok_end) is not None
         if is_auth_hdr
-        else tok1_low in _ROW_KNOWN_AUTH_SCHEMES
+        else tok1_is_known_scheme
     )
     if scheme_ok:
-      tok2_start = tok_end
-      while tok2_start < trimmed_end and _is_horiz_ws(text[tok2_start]):
-        tok2_start += 1
+      tok2_start = rest_start
       if tok2_start < trimmed_end:
         if is_auth_hdr and (
             _AUTH_PARAM_EQ_HEAD_RE.match(text, tok2_start, trimmed_end)
@@ -2316,12 +2483,24 @@ def _is_row_unindented_header_cont(
           tok2_end += 1
         if _REDACTED_VALUE_RE.fullmatch(text, tok2_start, tok2_end) is not None:
           return True
+        tok2_rest = tok2_end
+        while tok2_rest < trimmed_end and _is_horiz_ws(text[tok2_rest]):
+          tok2_rest += 1
+        tok2_single_value = tok2_end == trimmed_end or (
+            tok2_rest < trimmed_end and text[tok2_rest] == "#"
+        )
         tok2_clean_end = _strip_trailing_cred_punct_end(
             text, tok2_start, tok2_end
         )
         if tok2_clean_end > tok2_start and _is_row_cred_token(
             text[tok2_start:tok2_clean_end],
-            allow_long_alpha=(tok2_end == trimmed_end),
+            allow_long_alpha=tok2_single_value,
+            allow_short_alpha=(
+                tok2_single_value
+                and tok1_is_known_scheme
+                and not effective_after_scheme
+            ),
+            min_alpha_len=1,
         ):
           return True
   return False
@@ -2392,7 +2571,9 @@ def _is_row_bare_scheme_followed_by_cred(
   if l3_indent > base_indent:
     return True
   l3_end = min(_line_stop(text, l3_start), wrap_limit)
-  return _is_row_unindented_header_cont(text, l3_start, l3_end, header)
+  return _is_row_unindented_header_cont(
+      text, l3_start, l3_end, header, after_scheme=True
+  )
 
 
 def _is_known_http_auth_scheme(scheme: str) -> bool:
