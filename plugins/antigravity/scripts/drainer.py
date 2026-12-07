@@ -431,6 +431,17 @@ def ensure_drainer(cfg: Any) -> bool:
         return False
     if not (getattr(cfg, "gcp_project", "") and getattr(cfg, "dataset", "")):
         return False
+    has_env_token = bool((os.environ.get("BQAA_ACCESS_TOKEN") or "").strip())
+    token_cmd = getattr(cfg, "access_token_command", None)
+    cmd_malformed = bool(getattr(cfg, "access_token_command_malformed", False))
+    if (
+        token_cmd is not None
+        and not isinstance(token_cmd, (list, tuple))
+        and bool(str(token_cmd).strip())
+    ):
+        cmd_malformed = True
+    if cmd_malformed and not has_env_token:
+        return False
 
     dest_dir = _spool.destination_dir(cfg)
     _spool.ensure_secure_dir(dest_dir, root_boundary=_spool._spool_root(cfg))
@@ -464,8 +475,9 @@ def ensure_drainer(cfg: Any) -> bool:
 
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    token_cmd = getattr(cfg, "access_token_command", None)
-    if isinstance(token_cmd, (list, tuple)):
+    if cmd_malformed:
+        env.pop("BQAA_ACCESS_TOKEN_COMMAND", None)
+    elif isinstance(token_cmd, (list, tuple)):
         cleaned_cmd = [str(part) for part in token_cmd if str(part)]
         if cleaned_cmd:
             env["BQAA_ACCESS_TOKEN_COMMAND"] = shlex.join(cleaned_cmd)
@@ -1155,6 +1167,7 @@ def _load_drainer_config(
         cfg.batch_size = _spool.DEFAULT_BATCH_SIZE
         cfg.max_batch_bytes = _spool.DEFAULT_MAX_BATCH_BYTES
         cfg.access_token_command = []
+        cfg.access_token_command_malformed = False
         cfg.http_endpoint = ""
         cfg.auto_create_table = True
         if config_path:
@@ -1162,10 +1175,19 @@ def _load_drainer_config(
                 raw = json.loads(Path(config_path).expanduser().read_text(encoding="utf-8"))
                 defaults = raw.get("defaults") if isinstance(raw, dict) else None
                 if isinstance(defaults, dict):
-                    if isinstance(defaults.get("access_token_command"), list):
+                    raw_cmd = defaults.get("access_token_command")
+                    if isinstance(raw_cmd, list):
                         cfg.access_token_command = [
-                            str(p) for p in defaults["access_token_command"] if str(p)
+                            str(p) for p in raw_cmd if str(p)
                         ]
+                        cfg.access_token_command_malformed = False
+                    elif isinstance(raw_cmd, str) and raw_cmd.strip():
+                        try:
+                            cfg.access_token_command = shlex.split(raw_cmd)
+                            cfg.access_token_command_malformed = False
+                        except ValueError:
+                            cfg.access_token_command = []
+                            cfg.access_token_command_malformed = True
                     if isinstance(defaults.get("http_endpoint"), str):
                         cfg.http_endpoint = defaults["http_endpoint"].strip()
                     if isinstance(defaults.get("http_timeout_s"), (int, float)):
@@ -1180,7 +1202,12 @@ def _load_drainer_config(
                 pass
         cmd_env = os.environ.get("BQAA_ACCESS_TOKEN_COMMAND", "").strip()
         if cmd_env:
-            cfg.access_token_command = shlex.split(cmd_env)
+            try:
+                cfg.access_token_command = shlex.split(cmd_env)
+                cfg.access_token_command_malformed = False
+            except ValueError:
+                cfg.access_token_command = []
+                cfg.access_token_command_malformed = True
         ep_env = (
             os.environ.get("BQAA_HTTP_ENDPOINT", "").strip()
             or os.environ.get("BQAA_BIGQUERY_API_BASE", "").strip()

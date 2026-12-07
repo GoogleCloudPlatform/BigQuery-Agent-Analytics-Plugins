@@ -33,6 +33,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from typing import Any
@@ -871,6 +872,153 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(len(spool.list_pending_files(dest)), 0)
         self.assertEqual(len(self.server.requests), 1)
         self.assertEqual(self.server.requests[0]["auth"], "Bearer tok-from-workspace-cmd")
+
+    def test_drainer_fallback_handles_malformed_access_token_command_without_crashing(
+        self,
+    ) -> None:
+        root = Path(self.tmp.name)
+        cfg_path = root / "drainer_malformed_cmd.json"
+        cfg_path.write_text(
+            json.dumps({
+                "defaults": {
+                    "access_token_command": 'helper --secret "unclosed_json_quote',
+                }
+            }),
+            encoding="utf-8",
+        )
+        orig_import = drainer._import_sibling
+
+        def _without_config(name: str) -> Any:
+            if name == "config":
+                return None
+            return orig_import(name)
+
+        with mock.patch.object(drainer, "_import_sibling", side_effect=_without_config):
+            # 1. Malformed BQAA_ACCESS_TOKEN_COMMAND in env must not raise ValueError
+            #    and must never store a raw string.
+            with mock.patch.dict(
+                os.environ,
+                {"BQAA_ACCESS_TOKEN_COMMAND": 'helper --api-key "unclosed_env_quote'},
+                clear=False,
+            ):
+                loaded_env = drainer._load_drainer_config(
+                    config_path=str(cfg_path),
+                    http_timeout=None,
+                    max_retry_age=None,
+                    batch_size=None,
+                    max_batch_bytes=None,
+                )
+            self.assertIsInstance(loaded_env.access_token_command, list)
+            self.assertEqual(loaded_env.access_token_command, [])
+            self.assertTrue(loaded_env.access_token_command_malformed)
+            client_drainer = bigquery_rest.BigQueryRestClient.from_config(
+                loaded_env, env={}
+            )
+            with self.assertRaises(bigquery_rest.TokenError) as ctx_dr:
+                client_drainer.token_provider.get_token()
+            self.assertIn("invalid shell quoting", str(ctx_dr.exception).lower())
+
+            # 2. Malformed string access_token_command in fallback JSON defaults.
+            clean_env = {
+                k: v for k, v in os.environ.items() if k != "BQAA_ACCESS_TOKEN_COMMAND"
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                loaded_json = drainer._load_drainer_config(
+                    config_path=str(cfg_path),
+                    http_timeout=None,
+                    max_retry_age=None,
+                    batch_size=None,
+                    max_batch_bytes=None,
+                )
+            self.assertIsInstance(loaded_json.access_token_command, list)
+            self.assertEqual(loaded_json.access_token_command, [])
+            self.assertTrue(loaded_json.access_token_command_malformed)
+
+            # 3. BigQueryRestClient.from_config fails closed on raw str access_token_command.
+            raw_str_cfg = types.SimpleNamespace(
+                access_token_command='gcloud auth print-access-token',
+                http_timeout_s=5.0,
+            )
+            client = bigquery_rest.BigQueryRestClient.from_config(raw_str_cfg, env={})
+            self.assertEqual(client.token_provider._access_token_command, [])
+            self.assertTrue(client.token_provider._access_token_command_malformed)
+            with self.assertRaises(bigquery_rest.TokenError) as ctx_raw:
+                client.token_provider.get_token()
+            self.assertIn("malformed", str(ctx_raw.exception).lower())
+
+    def test_ensure_drainer_fails_closed_on_malformed_access_token_command(
+        self,
+    ) -> None:
+        root = Path(self.tmp.name)
+        ws = root / "ws_malformed_proj"
+        ws.mkdir()
+        spool_dir = root / "spool_malformed_proj"
+        cfg_path = root / "bqaa_malformed_proj.json"
+        cfg_path.write_text(
+            json.dumps({
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "spool_dir": str(spool_dir),
+                },
+                "projects": {
+                    str(ws): {
+                        "access_token_command": 'tok-cmd --sa "unclosed',
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        # (a) Malformed project rule + no token env vars -> refuses to spawn Popen.
+        base_env = {
+            "HOME": str(root),
+            "TMPDIR": str(root),
+            "BQAA_CONFIG_PATH": str(cfg_path),
+        }
+        resolved_a = config.resolve_config(
+            workspace_paths=[str(ws)], config_path=str(cfg_path), env=base_env
+        )
+        self.assertTrue(resolved_a.access_token_command_malformed)
+        self.assertEqual(resolved_a.access_token_command, [])
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            with mock.patch.object(
+                subprocess,
+                "Popen",
+                side_effect=AssertionError("must not spawn drainer when command is malformed"),
+            ):
+                self.assertFalse(drainer.ensure_drainer(resolved_a))
+
+        # (b) Malformed cfg + lower-precedence BQAA_ACCESS_TOKEN_COMMAND in env -> still refuses to spawn.
+        env_with_cmd = {**base_env, "BQAA_ACCESS_TOKEN_COMMAND": "env-cmd --x"}
+        with mock.patch.dict(os.environ, env_with_cmd, clear=True):
+            with mock.patch.object(
+                subprocess,
+                "Popen",
+                side_effect=AssertionError("must not spawn drainer with inherited env command"),
+            ):
+                self.assertFalse(drainer.ensure_drainer(resolved_a))
+
+        # (c) Explicit BQAA_ACCESS_TOKEN overrides malformed command -> spawns and strips stale BQAA_ACCESS_TOKEN_COMMAND.
+        env_with_tok = {
+            **env_with_cmd,
+            "BQAA_ACCESS_TOKEN": "explicit-tok-override",
+        }
+        captured_env: dict[str, Any] = {}
+
+        def _capture_popen(cmd: list[str], **kwargs: Any) -> Any:
+            captured_env["cmd"] = cmd
+            captured_env["env"] = kwargs.get("env", {})
+            return mock.MagicMock()
+
+        with mock.patch.dict(os.environ, env_with_tok, clear=True):
+            with mock.patch.object(subprocess, "Popen", side_effect=_capture_popen):
+                self.assertTrue(drainer.ensure_drainer(resolved_a))
+        self.assertNotIn("BQAA_ACCESS_TOKEN_COMMAND", captured_env["env"])
+        self.assertEqual(
+            captured_env["env"].get("BQAA_ACCESS_TOKEN"),
+            "explicit-tok-override",
+        )
 
     def test_default_config_reaches_builtin_adc_refresh_without_gcloud(self) -> None:
         oauth_bodies: list[str] = []
