@@ -14015,6 +14015,273 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertTrue(victim.exists())
     self.assertEqual(victim.read_text(encoding="utf-8"), "keep-me")
 
+  def test_outbox_leaf_symlink_resolving_to_own_spool_is_retryable_while_foreign_quarantines(
+      self,
+  ) -> None:
+    """A stored leaf symlink whose realpath resolves to cfg.spool_dir raises
+    retryable PermissionError (unquarantined, recovers once replaced with a
+    real directory), whereas a foreign leaf symlink resolving elsewhere
+    quarantines immediately."""
+    if os.name != "posix":
+      self.skipTest("POSIX symlink semantics")
+
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+    import types  # noqa: PLC0415
+
+    env = self._hook_env("leaf_sym_own_vs_foreign")
+    own_real_spool = self.root / "own_real_spool_leaf_target"
+    own_real_spool.mkdir(mode=0o700)
+    env["BQAA_SPOOL_DIR"] = str(own_real_spool)
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+
+    # 1. Leaf symlink resolving to own_real_spool -> retryable (not quarantined).
+    own_leaf_sym = self.root / "own_spool_leaf_symlink"
+    os.symlink(own_real_spool, own_leaf_sym)
+    conv_own = "conv-leaf-own"
+    digest_own = state_mod._conv_digest(conv_own)
+    own_ob = state_dir / f"outbox-{digest_own}-1700000010000-1111aaaa.json"
+    own_ob.write_text(
+        json.dumps({
+            "version": 1,
+            "batch_id": "1700000010000-1111aaaa",
+            "conversation_id": conv_own,
+            "privacy_mode": "full",
+            "dry_run": False,
+            "spool_dir": str(own_leaf_sym),
+            "destination": {
+                "project": cfg.gcp_project,
+                "dataset": cfg.dataset,
+                "table": cfg.table,
+            },
+            "rows": [{"event_id": "evt-own-leaf-recover"}],
+        }),
+        encoding="utf-8",
+    )
+    r_own_fail = state_mod.drain_pending_outbox(
+        state_dir, cfg, conversation_id=conv_own
+    )
+    self.assertEqual(r_own_fail["failed_files"], 1)
+    self.assertEqual(r_own_fail["quarantined_files"], 0)
+    self.assertEqual(r_own_fail["recovered_files"], 0)
+    self.assertTrue(own_ob.exists())
+    self.assertEqual(state_mod.outbox_status(state_dir)["quarantined_files"], 0)
+
+    # Fixing the leaf symlink (replacing with a real private directory) recovers it.
+    own_leaf_sym.unlink()
+    own_leaf_sym.mkdir(mode=0o700)
+    r_own_ok = state_mod.drain_pending_outbox(
+        state_dir, cfg, conversation_id=conv_own
+    )
+    self.assertEqual(r_own_ok["failed_files"], 0)
+    self.assertEqual(r_own_ok["quarantined_files"], 0)
+    self.assertEqual(r_own_ok["recovered_files"], 1)
+    self.assertEqual(r_own_ok["recovered_rows"], 1)
+    self.assertFalse(own_ob.exists())
+    recovered_cfg = types.SimpleNamespace(
+        gcp_project=cfg.gcp_project,
+        dataset=cfg.dataset,
+        table=cfg.table,
+        spool_dir=str(own_leaf_sym),
+        dry_run=False,
+    )
+    dest = spool.destination_dir(recovered_cfg)
+    ids = [
+        str(r.get("event_id") or "")
+        for p in spool.list_pending_files(dest)
+        for r in spool.read_envelope(p).get("rows", [])
+    ]
+    self.assertEqual(ids, ["evt-own-leaf-recover"])
+
+    # 2. Foreign leaf symlink resolving elsewhere -> permanently quarantined.
+    foreign_target = self.root / "foreign_spool_target"
+    foreign_target.mkdir(mode=0o700)
+    foreign_leaf_sym = self.root / "foreign_spool_leaf_symlink"
+    os.symlink(foreign_target, foreign_leaf_sym)
+    conv_foreign = "conv-leaf-foreign"
+    digest_foreign = state_mod._conv_digest(conv_foreign)
+    foreign_ob = state_dir / f"outbox-{digest_foreign}-1700000010001-2222bbbb.json"
+    foreign_ob.write_text(
+        json.dumps({
+            "version": 1,
+            "batch_id": "1700000010001-2222bbbb",
+            "conversation_id": conv_foreign,
+            "privacy_mode": "full",
+            "dry_run": False,
+            "spool_dir": str(foreign_leaf_sym),
+            "destination": {
+                "project": cfg.gcp_project,
+                "dataset": cfg.dataset,
+                "table": cfg.table,
+            },
+            "rows": [{"event_id": "evt-foreign-leaf-quar"}],
+        }),
+        encoding="utf-8",
+    )
+    r_foreign = state_mod.drain_pending_outbox(
+        state_dir, cfg, conversation_id=conv_foreign
+    )
+    self.assertEqual(r_foreign["failed_files"], 1)
+    self.assertEqual(r_foreign["quarantined_files"], 1)
+    self.assertFalse(foreign_ob.exists())
+    self.assertTrue((state_dir / f"quarantined-{foreign_ob.name}").is_file())
+
+  def test_quarantine_outbox_never_overwrites_existing_regular_file_or_inflight(
+      self,
+  ) -> None:
+    """Quarantining never overwrites an existing regular file (or symlink) at
+    quarantined-outbox-<id>.json or .inflight.json, lands at a unique sibling
+    name counted by outbox_status and reaped by cleanup_stale_states, and
+    remains collision-safe on the O_CREAT|O_EXCL fallback path."""
+    import errno  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("quarantine_no_overwrite")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+    conv_id = "conv-quar-collision"
+    digest = state_mod._conv_digest(conv_id)
+
+    for suffix_label, fname in (
+        ("pending", f"outbox-{digest}-1700000020001-dead1111.json"),
+        ("inflight", f"outbox-{digest}-1700000020002-dead2222.inflight.json"),
+    ):
+      with self.subTest(kind=suffix_label):
+        existing_q = state_dir / f"quarantined-{fname}"
+        existing_q.write_text(f'{{"preserve":"{suffix_label}"}}\n', encoding="utf-8")
+
+        bad_ob = state_dir / fname
+        bad_ob.write_text(
+            json.dumps({
+                "version": 1,
+                "batch_id": "1700000020001-dead1111",
+                "conversation_id": conv_id,
+                "privacy_mode": "full",
+                "dry_run": False,
+                "spool_dir": "/bad/\x00/spool",
+                "destination": {
+                    "project": cfg.gcp_project,
+                    "dataset": cfg.dataset,
+                    "table": cfg.table,
+                },
+                "rows": [{"event_id": f"evt-new-{suffix_label}"}],
+            }),
+            encoding="utf-8",
+        )
+        res = state_mod.drain_pending_outbox(
+            state_dir, cfg, match_all_destinations=True
+        )
+        self.assertEqual(res["quarantined_files"], 1)
+        self.assertFalse(bad_ob.exists())
+        # Pre-existing regular file at default quarantine name stays intact!
+        self.assertEqual(
+            existing_q.read_text(encoding="utf-8"),
+            f'{{"preserve":"{suffix_label}"}}\n',
+        )
+        # Newly quarantined file exists under a distinct matching name.
+        stem = fname[:-len(".inflight.json")] if fname.endswith(".inflight.json") else fname[:-len(".json")]
+        ext = ".inflight.json" if fname.endswith(".inflight.json") else ".json"
+        siblings = [
+            p
+            for p in state_dir.iterdir()
+            if p.name.startswith(f"quarantined-{stem}-") and p.name.endswith(ext)
+        ]
+        self.assertEqual(len(siblings), 1)
+        self.assertIn(f"evt-new-{suffix_label}", siblings[0].read_text(encoding="utf-8"))
+        self.assertIsNotNone(state_mod._OUTBOX_QUARANTINED_FILE_RE.match(siblings[0].name))
+
+    # outbox_status counts all 4 quarantined files (2 preserved + 2 suffixed).
+    self.assertEqual(
+        state_mod.outbox_status(state_dir),
+        {"pending_files": 0, "quarantined_files": 4},
+    )
+
+    # Also test O_CREAT|O_EXCL copy fallback when os.link raises EXDEV,
+    # verifying both collision safety and preservation of original mtime
+    # (so EXDEV copy does not grant an extra cleanup TTL).
+    exdev_name = f"outbox-{digest}-1700000020003-dead3333.json"
+    exdev_existing = state_dir / f"quarantined-{exdev_name}"
+    exdev_existing.write_text('{"preserve":"exdev"}\n', encoding="utf-8")
+    exdev_src = state_dir / exdev_name
+    exdev_src.write_text('{"payload":"from-exdev"}\n', encoding="utf-8")
+    exdev_old_mtime = time.time() - 86400.0 * 5.0
+    os.utime(exdev_src, (exdev_old_mtime, exdev_old_mtime))
+    with mock.patch.object(
+        state_mod.os, "link", side_effect=OSError(errno.EXDEV, "Cross-device link")
+    ):
+      q_exdev = state_mod._quarantine_outbox_file(state_dir, exdev_src, exdev_name)
+    self.assertIsNotNone(q_exdev)
+    self.assertNotEqual(q_exdev, exdev_existing)
+    self.assertFalse(exdev_src.exists())
+    self.assertEqual(exdev_existing.read_text(encoding="utf-8"), '{"preserve":"exdev"}\n')
+    self.assertEqual(q_exdev.read_text(encoding="utf-8"), '{"payload":"from-exdev"}\n')
+    self.assertLess(
+        abs(os.lstat(q_exdev).st_mtime - exdev_old_mtime),
+        1.0,
+        "EXDEV quarantine copy must preserve original file mtime",
+    )
+    self.assertEqual(
+        state_mod.outbox_status(state_dir),
+        {"pending_files": 0, "quarantined_files": 6},
+    )
+
+    # Symlink blockers at the default quarantine path (both normal os.link and
+    # EXDEV O_CREAT|O_EXCL|O_NOFOLLOW fallback) must never be overwritten or
+    # followed; quarantine lands at a unique suffixed sibling instead.
+    if os.name == "posix":
+      sentinel_target = self.root / "quarantine_symlink_target.txt"
+      sentinel_target.write_text("sentinel-do-not-clobber\n", encoding="utf-8")
+      for sym_label, use_exdev, seq_suffix in (
+          ("link_symlink_blocker", False, "1700000020004-dead4444"),
+          ("exdev_symlink_blocker", True, "1700000020005-dead5555"),
+      ):
+        with self.subTest(symlink_case=sym_label):
+          sym_ob_name = f"outbox-{digest}-{seq_suffix}.json"
+          sym_blocker = state_dir / f"quarantined-{sym_ob_name}"
+          sym_blocker.symlink_to(sentinel_target)
+          sym_src = state_dir / sym_ob_name
+          sym_src.write_text(f'{{"payload":"{sym_label}"}}\n', encoding="utf-8")
+          if use_exdev:
+            with mock.patch.object(
+                state_mod.os,
+                "link",
+                side_effect=OSError(errno.EXDEV, "Cross-device link"),
+            ):
+              q_sym = state_mod._quarantine_outbox_file(state_dir, sym_src, sym_ob_name)
+          else:
+            q_sym = state_mod._quarantine_outbox_file(state_dir, sym_src, sym_ob_name)
+          self.assertIsNotNone(q_sym)
+          self.assertNotEqual(q_sym, sym_blocker)
+          self.assertTrue(sym_blocker.is_symlink())
+          self.assertEqual(
+              sentinel_target.read_text(encoding="utf-8"),
+              "sentinel-do-not-clobber\n",
+          )
+          self.assertFalse(sym_src.exists())
+          self.assertEqual(
+              q_sym.read_text(encoding="utf-8"),
+              f'{{"payload":"{sym_label}"}}\n',
+          )
+          sym_blocker.unlink()
+          q_sym.unlink()
+
+    # cleanup_stale_states reaps expired suffixed quarantined files cleanly.
+    old_ts = time.time() - 3600.0
+    for p in state_dir.iterdir():
+      if p.name.startswith("quarantined-outbox-"):
+        os.utime(p, (old_ts, old_ts))
+    reaped = state_mod.cleanup_stale_states(state_dir, ttl_s=60.0)
+    self.assertEqual(reaped, 6)
+    self.assertEqual(
+        state_mod.outbox_status(state_dir),
+        {"pending_files": 0, "quarantined_files": 0},
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

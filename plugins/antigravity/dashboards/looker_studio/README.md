@@ -107,12 +107,13 @@ configurable pricing view in [`sql/model_pricing.sql`](../../sql/model_pricing.s
          ``SELECT option_value FROM `${PROJECT}`.`region-${REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS WHERE option_name = 'enable_fine_grained_dataset_acls_option'``
          (set `REGION` to match your dataset's BigQuery location, e.g. `us`,
          `eu`, or `us-central1`; `option_value` is a `STRING`, so compare
-         case-insensitively with `LOWER(option_value) = 'true'` for
-         fine-grained dataset ACLs. An empty result means no project- or
-         organization-level setting was returned—typically default/legacy
-         dataset ACLs, or a different/unrecognized `option_name`—so if unsure,
-         double-check active option names with
-         `WHERE LOWER(option_name) LIKE '%acl%'`).
+         case-insensitively with `LOWER(option_value) = 'true'` when a
+         matching row is returned. If the query returns no rows, either no
+         matching project- or organization-level option is set or the option
+         name differs in your environment, so check active options with
+         `WHERE LOWER(option_name) LIKE '%acl%'` or inspect the dataset's
+         access controls directly in the BigQuery Console or via
+         `bq show --format=prettyjson "${PROJECT}:${DATASET}"`).
      * Do not instruct a delegated `{DATASET}` deployer lacking the
        `{RAW_DATASET}` permissions above to run `CREATE OR REPLACE VIEW` on the
        4 authorized rollup views on their own.
@@ -260,11 +261,13 @@ needed for routine view SQL upgrades:
     ``SELECT option_value FROM `${PROJECT}`.`region-${REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS WHERE option_name = 'enable_fine_grained_dataset_acls_option'``
     (set `REGION` to match your dataset's BigQuery location, e.g. `us`, `eu`,
     or `us-central1`; `option_value` is a `STRING`, so compare
-    case-insensitively with `LOWER(option_value) = 'true'` for fine-grained
-    dataset ACLs. An empty result means no project- or organization-level
-    setting was returned—typically default/legacy dataset ACLs, or a
-    different/unrecognized `option_name`—so if unsure, double-check active
-    option names with `WHERE LOWER(option_name) LIKE '%acl%'`).
+    case-insensitively with `LOWER(option_value) = 'true'` when a matching row
+    is returned. If the query returns no rows, either no matching project- or
+    organization-level option is set or the option name differs in your
+    environment, so check active options with
+    `WHERE LOWER(option_name) LIKE '%acl%'` or inspect the dataset's access
+    controls directly in the BigQuery Console or via
+    `bq show --format=prettyjson "${PROJECT}:${DATASET}"`).
 
 ### Verify Model Pricing Coverage Before Sharing
 
@@ -458,7 +461,11 @@ source.
      `APPROX_QUANTILES(total_latency_ms, 100)[SAFE_OFFSET(95)]` (note that
      [`sql/value_queries.sql`](../../sql/value_queries.sql) Query 4 computes
      multi-day **turn** `INVOCATION_COMPLETED` latency quantiles rather than
-     per-tool quantiles).
+     per-tool quantiles; it scans `[@start - 1 DAY, @end + 1 DAY)`
+     (guaranteeing cross-day dedup and post-Stop folding within 24 hours of
+     completion), so a duplicate Stop or late post-Stop row is evaluated on its
+     own only when the original completion falls outside that run's scan
+     window).
 
 **Row 3 — Friction Leaderboard & Project x Tool Heatmap:**
 

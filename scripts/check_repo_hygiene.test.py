@@ -4526,6 +4526,99 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 ("github-digest",),
             ),
         )
+        # Degenerate tag and key-prefix tokens on reusable workflows fall
+        # through to the tuple that includes git-refs rather than matching a
+        # tag-only tuple or a branch digest.
+        wf_sha = "0123456789abcdef0123456789abcdef01234567"
+        for deg_ref in ("refs/tags/", "refs/tags/-"):
+            with self.subTest(wf_degenerate_ref=deg_ref):
+                self.assertEqual(
+                    TestWorkflowRunners._extract_action_ref_from_value(
+                        f"org/repo/.github/workflows/ci.yml@{deg_ref}"
+                    ),
+                    (
+                        "org/repo",
+                        "workflow",
+                        deg_ref,
+                        "",
+                        ("github-releases", "github-tags", "git-refs"),
+                    ),
+                )
+        for deg_comment in (
+            "refs/tags/",
+            "refs/tags/-",
+            "tag=",
+            "tag:-",
+            "tag:",
+            "tag:.",
+            "(tag:)",
+            "TAG:",
+            "tag: branch",
+            "branch:",
+            "branch:.",
+            "(branch:)",
+            "BRANCH:",
+        ):
+            with self.subTest(wf_degenerate_comment=deg_comment):
+                self.assertEqual(
+                    TestWorkflowRunners._extract_action_ref_from_value(
+                        f"org/repo/.github/workflows/ci.yml@{wf_sha}",
+                        trailing_comment=deg_comment,
+                    ),
+                    (
+                        "org/repo",
+                        "workflow",
+                        wf_sha,
+                        deg_comment,
+                        ("github-releases", "github-tags", "git-refs"),
+                    ),
+                )
+        # Controls: well-formed explicit tags omit git-refs, while a bare
+        # branch literally named `tag` still maps to github-digest.
+        for ctrl_ref in ("refs/tags/v4.2.0", "tag=v4.2.0"):
+            with self.subTest(wf_tag_control_ref=ctrl_ref):
+                self.assertEqual(
+                    TestWorkflowRunners._extract_action_ref_from_value(
+                        f"org/repo/.github/workflows/ci.yml@{ctrl_ref}"
+                    ),
+                    (
+                        "org/repo",
+                        "workflow",
+                        ctrl_ref,
+                        "",
+                        ("github-releases", "github-tags"),
+                    ),
+                )
+        for ctrl_comment in ("refs/tags/v4.2.0", "tag=v4.2.0", "tag:v4.2.0"):
+            with self.subTest(wf_tag_control_comment=ctrl_comment):
+                self.assertEqual(
+                    TestWorkflowRunners._extract_action_ref_from_value(
+                        f"org/repo/.github/workflows/ci.yml@{wf_sha}",
+                        trailing_comment=ctrl_comment,
+                    ),
+                    (
+                        "org/repo",
+                        "workflow",
+                        wf_sha,
+                        ctrl_comment,
+                        ("github-releases", "github-tags"),
+                    ),
+                )
+        for ctrl_branch_comment in ("tag", "tag branch", "branch:main"):
+            with self.subTest(wf_branch_control_comment=ctrl_branch_comment):
+                self.assertEqual(
+                    TestWorkflowRunners._extract_action_ref_from_value(
+                        f"org/repo/.github/workflows/ci.yml@{wf_sha}",
+                        trailing_comment=ctrl_branch_comment,
+                    ),
+                    (
+                        "org/repo",
+                        "workflow",
+                        wf_sha,
+                        ctrl_branch_comment,
+                        ("github-digest",),
+                    ),
+                )
 
         # Hyphenated and other version tags (v3, v3-node20, v4.2.0, v1_rc1,
         # 1.2.3, 2025-01-01, 3-node20) map to github-releases/github-tags,
@@ -10775,13 +10868,28 @@ class TestWorkflowRunners(unittest.TestCase):
                         wrapper_strip_chars + "-–—/|=→*"
                     ).lower()
                     break
-                if _is_branch(first_clean) and not has_later_tag_or_version and (
-                    len(comment_tokens) == 1
-                    or first_clean.lower().startswith(common_branch_prefixes)
-                    or next_word == "branch"
-                    or (
-                        next_word in tracking_branch_cues
-                        and first_clean.lower() in known_branch_names
+                # Compact explicit tags and well-formed `branch<sep><name>`
+                # forms return above; any key-prefixed first token still
+                # reaching here is bare/malformed or already excluded by a
+                # later tag or version, so gating the generic-branch fallback
+                # on `not has_key_prefix` cannot suppress a real branch
+                # classification.
+                first_raw_key = first_tok.strip(explicit_tag_strip_chars).lower()
+                has_key_prefix = first_raw_key.startswith(
+                    ("tag:", "tag=", "branch:", "branch=")
+                )
+                if (
+                    not has_key_prefix
+                    and _is_branch(first_clean)
+                    and not has_later_tag_or_version
+                    and (
+                        len(comment_tokens) == 1
+                        or first_clean.lower().startswith(common_branch_prefixes)
+                        or next_word == "branch"
+                        or (
+                            next_word in tracking_branch_cues
+                            and first_clean.lower() in known_branch_names
+                        )
                     )
                 ):
                     return ("github-digest",)
@@ -15597,6 +15705,7 @@ class TestWorkflowRunners(unittest.TestCase):
             "{branch: main}",
             "<branch: main>",
             "\u2018branch: main\u2019",
+            "tag",
         ]
         for comment in branch_comments:
             with self.subTest(branch_comment=comment):
@@ -15616,6 +15725,17 @@ class TestWorkflowRunners(unittest.TestCase):
             "refs/tags/v4.2.0 (release)",
             "refs/tags/",
             "refs/tags/-",
+            "tag=",
+            "tag:-",
+            "tag:",
+            "tag:.",
+            "(tag:)",
+            "TAG:",
+            "tag: branch",
+            "branch:",
+            "branch:.",
+            "(branch:)",
+            "BRANCH:",
             "actions/checkout v4",
             "owner/repo v4.2.0",
             "owner/repo (v4.2.0)",

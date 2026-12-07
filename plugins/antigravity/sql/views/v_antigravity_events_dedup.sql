@@ -63,13 +63,14 @@
 --      include the flagged fallback row when its `model` is populated,
 --      prioritizing auditability over risking a silent cross-call drop).
 --      Unsuppressed hook-only fallback rows are flagged with
---      `is_hook_fallback = TRUE`. Current hook writers populate confirmed
---      `call_index` (`call_index_inferred = false`) and/or `step_index` on
---      `PostInvocation` fallback and `PLANNER_RESPONSE` rows so late-flush
---      pairs collapse cleanly (and when a matched transcript omits `model`,
---      `model` is filled from the unambiguous matched hook while keeping the
---      transcript's identity and tokens); older rows that omit correlation IDs
---      stay visible, with model-less fallbacks filtered from
+--      `is_hook_fallback = TRUE`. Current hook fallback writers populate
+--      `step_index` and/or `call_index` on `PostInvocation` fallback rows,
+--      while transcript `PLANNER_RESPONSE` rows carry `step_index`,
+--      `call_index`, and `call_index_inferred` (`false` when confirmed) when
+--      resolved so late-flush pairs collapse cleanly (and when a matched
+--      transcript omits `model`, `model` is filled from the unambiguous matched hook while
+--      keeping the transcript's identity and tokens); older rows that omit
+--      correlation IDs stay visible, with model-less fallbacks filtered from
 --      `v_antigravity_daily_usage_by_model` via `is_hook_fallback`.
 --
 -- Legacy token normalization:

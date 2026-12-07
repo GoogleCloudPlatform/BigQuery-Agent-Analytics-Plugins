@@ -7026,6 +7026,60 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             ("=x",),
             "--verbose password=[REDACTED]",
         ),
+        (
+            "nul_inside_long_flag_api_key_collapses",
+            "--api\x00key=secret_val_1",
+            ("secret_val_1",),
+            "--apikey=[REDACTED]",
+        ),
+        (
+            "nul_after_hyphen_in_long_flag_api_key_collapses",
+            "--api-\x00key=secret_val_2",
+            ("secret_val_2",),
+            "--api-key=[REDACTED]",
+        ),
+        (
+            "nul_before_hyphen_in_long_flag_api_key_collapses",
+            "--api\x00-key=secret_val_3",
+            ("secret_val_3",),
+            "--api-key=[REDACTED]",
+        ),
+        (
+            "nul_after_hyphen_in_long_flag_api_token_collapses",
+            "--api-\x00token=secret_val_4",
+            ("secret_val_4",),
+            "--api-token=[REDACTED]",
+        ),
+        (
+            "nul_after_underscore_in_long_flag_access_token_collapses",
+            "--access_\x00token=secret_val_4b",
+            ("secret_val_4b",),
+            "--access_token=[REDACTED]",
+        ),
+        (
+            "nul_inside_long_flag_password_collapses",
+            "--pass\x00word=secret_val_5",
+            ("secret_val_5",),
+            "--password=[REDACTED]",
+        ),
+        (
+            "nul_inside_long_flag_then_nul_verbose_preserves_flag",
+            "--api\x00key=secret_val_6\x00--verbose",
+            ("secret_val_6",),
+            "--apikey=[REDACTED] --verbose",
+        ),
+        (
+            "separate_verbose_flag_then_nul_token_keeps_space",
+            "--verbose\x00token=secret_val_7",
+            ("secret_val_7",),
+            "--verbose token=[REDACTED]",
+        ),
+        (
+            "separate_verbose_flag_then_nul_upper_api_key_keeps_space",
+            "--verbose\x00API_KEY=secret_val_8",
+            ("secret_val_8",),
+            "--verbose API_KEY=[REDACTED]",
+        ),
     )
     with tempfile.TemporaryDirectory(prefix="bqaa_nul_diag_") as td:
       for label, raw, forbidden, expected in cases:
@@ -7179,6 +7233,34 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "sh -c 'PASSWORD=[REDACTED]' && echo ok",
             ("abc", "def999"),
         ),
+        (
+            "multiline_glued_closing_quote_before_sensitive_assignment",
+            'PASSWORD="abc\ndef999secret"TOKEN="secondsecret"',
+            "PASSWORD=[REDACTED]TOKEN=[REDACTED]",
+            "PASSWORD=[REDACTED]TOKEN=[REDACTED]",
+            ("abc", "def999secret", "secondsecret"),
+        ),
+        (
+            "multiline_glued_closing_quote_before_safe_assignment",
+            'PASSWORD="abc\ndef999secret"next_key=ok',
+            "PASSWORD=[REDACTED]next_key=ok",
+            "PASSWORD=[REDACTED]next_key=ok",
+            ("abc", "def999secret"),
+        ),
+        (
+            "multiline_glued_closing_quote_before_header",
+            'PASSWORD="abc\ndef999secret"X-Api-Key: secret2',
+            "PASSWORD=[REDACTED]X-Api-Key: [REDACTED]",
+            "PASSWORD=[REDACTED]X-Api-Key: [REDACTED]",
+            ("abc", "def999secret", "secret2"),
+        ),
+        (
+            "unclosed_dq_does_not_false_close_on_next_line_quoted_assignment",
+            'PASSWORD="unclosed\n"foo=bar"',
+            'PASSWORD=[REDACTED]\n"foo=bar"',
+            'PASSWORD=[REDACTED] "foo=bar"',
+            ("unclosed",),
+        ),
     )
     with tempfile.TemporaryDirectory(prefix="bqaa_unmatched_q_") as td:
       for label, raw, exp_rt, exp_rd, forbidden in cases:
@@ -7200,34 +7282,142 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           for secret in forbidden:
             self.assertNotIn(secret, log_txt)
 
+  def test_unclosed_quoted_secret_masks_first_line_and_preserves_next_line(
+      self,
+  ) -> None:
+    """Intentional trade-off: an unclosed quoted secret with no closing quote
+    anywhere masks its first line (`line_end`) while keeping a following
+    `next_key=ok` line intact."""
+    for label, raw, exp_rt, exp_rd, secret in (
+        (
+            "unclosed_dq_masks_first_line_only",
+            'PASSWORD="unclosed_secret_123\nnext_key=ok',
+            "PASSWORD=[REDACTED]\nnext_key=ok",
+            "PASSWORD=[REDACTED] next_key=ok",
+            "unclosed_secret_123",
+        ),
+        (
+            "unclosed_sq_masks_first_line_only",
+            "TOKEN='unclosed_secret_456\nnext_key=ok",
+            "TOKEN=[REDACTED]\nnext_key=ok",
+            "TOKEN=[REDACTED] next_key=ok",
+            "unclosed_secret_456",
+        ),
+    ):
+      with self.subTest(unclosed_tradeoff=label):
+        rt = sanitize.redact_text(raw)
+        sv = sanitize.sanitize_value({"msg": raw})["msg"]
+        rd = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(rt, exp_rt)
+        self.assertEqual(sv, exp_rt)
+        self.assertEqual(rd, exp_rd)
+        self.assertNotIn(secret, rt)
+        self.assertNotIn(secret, rd)
+        self.assertIn("next_key=ok", rt)
+        self.assertIn("next_key=ok", rd)
+
   def test_quoted_bearer_nul_after_five_chars_redacted(self) -> None:
-    """Quoted Bearer/Basic values split by a NUL right after five payload chars
-    are redacted across sanitize_value, redact_text, and redact_diagnostic."""
-    for label, raw, expected in (
-        ("bearer_dq_5char_nul", 'Bearer "abcde\x00fghijk"', "Bearer [REDACTED]"),
-        ("bearer_sq_5char_nul", "Bearer 'abcde\x00fghijk'", "Bearer [REDACTED]"),
-        ("basic_dq_5char_nul", 'Basic "abcde\x00fghijk"', "Basic [REDACTED]"),
+    """Quoted and unquoted Bearer/Basic values split by interior NULs (including
+    after 5+ payload chars) are redacted across sanitize_value, redact_text, and
+    redact_diagnostic while preserving following NUL-separated flags/assignments."""
+    for label, raw, expected_rt, expected_rd, forbidden in (
+        (
+            "bearer_dq_5char_nul",
+            'Bearer "abcde\x00fghijk"',
+            "Bearer [REDACTED]",
+            "Bearer [REDACTED]",
+            ("abcde", "fghijk"),
+        ),
+        (
+            "bearer_sq_5char_nul",
+            "Bearer 'abcde\x00fghijk'",
+            "Bearer [REDACTED]",
+            "Bearer [REDACTED]",
+            ("abcde", "fghijk"),
+        ),
+        (
+            "basic_dq_5char_nul",
+            'Basic "abcde\x00fghijk"',
+            "Basic [REDACTED]",
+            "Basic [REDACTED]",
+            ("abcde", "fghijk"),
+        ),
         (
             "auth_header_bearer_dq_5char_nul",
             'Authorization: Bearer "abcde\x00fghijk"',
             "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("abcde", "fghijk"),
+        ),
+        (
+            "bearer_6char_prefix_nul_tail",
+            "Bearer aaaaaa\x00SECRET_TAIL_999",
+            "Bearer [REDACTED]",
+            "Bearer [REDACTED]",
+            ("aaaaaa", "SECRET_TAIL_999"),
+        ),
+        (
+            "basic_7char_prefix_nul_tail",
+            "Basic dXNlcjp\x00wYXNzOTk=",
+            "Basic [REDACTED]",
+            "Basic [REDACTED]",
+            ("dXNlcjp", "wYXNzOTk"),
+        ),
+        (
+            "bearer_dq_6char_prefix_nul_tail",
+            'Bearer "abcdef\x00ghijkl99"',
+            "Bearer [REDACTED]",
+            "Bearer [REDACTED]",
+            ("abcdef", "ghijkl99"),
+        ),
+        (
+            "bearer_nul_tail_stops_before_nul_flag",
+            "Bearer aaaaaa\x00SECRET_TAIL_999\x00--verbose",
+            "Bearer [REDACTED]\x00--verbose",
+            "Bearer [REDACTED] --verbose",
+            ("aaaaaa", "SECRET_TAIL_999"),
+        ),
+        (
+            "bearer_nul_tail_stops_before_nul_safe_kv",
+            "Bearer aaaaaa\x00TAIL_XYZ_999\x00requests=7",
+            "Bearer [REDACTED]\x00requests=7",
+            "Bearer [REDACTED] requests=7",
+            ("aaaaaa", "TAIL_XYZ_999"),
         ),
     ):
       with self.subTest(quoted_bearer=label):
         self.assertEqual(
-            sanitize.sanitize_value({"message": raw}), {"message": expected}
+            sanitize.sanitize_value({"message": raw}), {"message": expected_rt}
         )
         rt = sanitize.redact_text(raw)
         rd = sanitize.redact_diagnostic(raw, max_chars=500)
-        self.assertEqual(rt, expected)
-        self.assertEqual(rd, expected)
-        self.assertNotIn("abcde", rt)
-        self.assertNotIn("fghijk", rt)
-        self.assertNotIn("abcde", rd)
-        self.assertNotIn("fghijk", rd)
+        self.assertEqual(rt, expected_rt)
+        self.assertEqual(rd, expected_rd)
+        self.assertEqual(sanitize.redact_text(rt), rt)
+        self.assertEqual(sanitize.redact_diagnostic(rd, max_chars=500), rd)
+        for sec in forbidden:
+          self.assertNotIn(sec, rt)
+          self.assertNotIn(sec, rd)
     # Prose control stays untouched.
     prose = 'Basic "getting started" guide\x00foo'
     self.assertEqual(sanitize.redact_text(prose), prose)
+    # O(n) linear scaling on repeated NULs inside a Bearer token (24k -> 96k, 4x step).
+    import time  # noqa: PLC0415
+
+    t0 = time.perf_counter()
+    out_24k = sanitize.redact_text("Bearer " + ("a\x00" * 24_000) + "z")
+    dt_24k = time.perf_counter() - t0
+    t1 = time.perf_counter()
+    out_96k = sanitize.redact_text("Bearer " + ("a\x00" * 96_000) + "z")
+    dt_96k = time.perf_counter() - t1
+    self.assertEqual(out_24k, "Bearer [REDACTED]")
+    self.assertEqual(out_96k, "Bearer [REDACTED]")
+    self.assertLess(dt_96k, 5.0, f"96k Bearer NUL scaling exceeded 5s: {dt_96k:.3f}s")
+    self.assertLess(
+        dt_96k,
+        max(dt_24k * 10.0, 0.5),
+        f"Non-linear Bearer NUL scaling: 24k={dt_24k:.3f}s 96k={dt_96k:.3f}s",
+    )
 
   def test_unicode_line_separators_and_inline_curl_header_flags(self) -> None:
     """U+2028/U+2029 terminate header lines and same-line `-H`/`--header`
@@ -7238,6 +7428,18 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "X-Api-Key: secret_val_123\u2028requests=7",
             "X-Api-Key: [REDACTED]\u2028requests=7",
             ("secret_val_123",),
+        ),
+        (
+            "u2028_line_separator_bare_auth_secret_preserves_requests",
+            "Authorization: secret\u2028requests=7",
+            "Authorization: [REDACTED]\u2028requests=7",
+            ("secret",),
+        ),
+        (
+            "u2028_line_separator_bare_auth_alnum_secret_preserves_requests",
+            "Authorization: secret123\u2028requests=7",
+            "Authorization: [REDACTED]\u2028requests=7",
+            ("secret123",),
         ),
         (
             "u2029_paragraph_separator_preserves_requests",
@@ -7293,6 +7495,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "X-Api-Key: [REDACTED]",
             ("abc", "not_a_header_secret"),
         ),
+        # Non-regression leak guards: U+2028/U+2029 inside quotes, JSON/Python
+        # mappings, or after bare schemes must remain fully redacted when
+        # unquoted U+2028/U+2029 header termination is active.
         (
             "u2028_inside_quoted_curl_header_fully_redacted",
             "curl -H 'X-Api-Key:\u2028abcdef1234567890'",
@@ -7419,7 +7624,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         idem = sanitize.SanitizeStats()
         self.assertEqual(sanitize.redact_text(out, stats=idem), out)
         self.assertEqual(idem.redactions, 0)
-        if label.startswith(("u2028_after_opening_", "u2028_inside_quoted_", "u2028_mid_", "u2028_inside_bearer_", "u2029_mid_", "u2028_inside_curl_", "u2028_after_unclosed_")):
+        if label.startswith(("u2028_line_", "u2029_paragraph_", "u2028_resets_", "u2028_after_opening_", "u2028_inside_quoted_", "u2028_mid_", "u2028_inside_bearer_", "u2029_mid_", "u2028_inside_curl_", "u2028_after_unclosed_")):
           rd = sanitize.redact_diagnostic(raw, max_chars=500)
           for secret in forbidden:
             self.assertNotIn(secret, rd)
@@ -7429,42 +7634,377 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           rd2 = sanitize.redact_diagnostic(rd, max_chars=500)
           for secret in forbidden:
             self.assertNotIn(secret, rd2)
-          if "requests=7" not in raw:
-            self.assertEqual(rd2, rd)
+          self.assertEqual(rd2, rd)
 
-    # Linear-time ReDoS guard: 50,000 interior spaces/tabs followed by a
-    # non-whitespace tail after sensitive headers (so trimmed_line_stop cannot
-    # strip them), and 50,000 repeated U+2028 separators after empty/scheme/
-    # trailing-'=' header prefixes, must never trigger quadratic behavior.
+    # Diagnostic pass-2 idempotence after U+2028 header lines with safe trailing
+    # fields, plus zero-leak negative controls on obs-fold continuations,
+    # Cookie headers, lowercase [redacted], trailing NULs, and secret tails.
+    for label, raw, expected in (
+        (
+            "diag_pass2_bearer_u2028_requests",
+            "Authorization: Bearer secret123\u2028requests=7",
+            "Authorization: Bearer [REDACTED] requests=7",
+        ),
+        (
+            "diag_pass2_bare_auth_u2028_requests",
+            "Authorization: secret\u2028requests=7",
+            "Authorization: [REDACTED] requests=7",
+        ),
+        (
+            "diag_pass2_bare_auth_alnum_u2028_requests",
+            "Authorization: secret123\u2028requests=7",
+            "Authorization: [REDACTED] requests=7",
+        ),
+        (
+            "diag_pass2_bare_auth_lf_requests",
+            "Authorization: secret\nrequests=7",
+            "Authorization: [REDACTED] requests=7",
+        ),
+        (
+            "diag_pass2_bare_auth_alnum_lf_requests",
+            "Authorization: secret123\nrequests=7",
+            "Authorization: [REDACTED] requests=7",
+        ),
+        (
+            "diag_pass2_custom_auth_u2028_requests",
+            "Authorization: CustomScheme secret123\u2028requests=7",
+            "Authorization: [REDACTED] requests=7",
+        ),
+        (
+            "diag_pass2_x_api_key_u2028_status_req",
+            "X-Api-Key: secret123\u2028status=401 request_id=req-17",
+            "X-Api-Key: [REDACTED] status=401 request_id=req-17",
+        ),
+        (
+            "diag_pass2_auth_status_200_preserved",
+            "Authorization: [REDACTED] status=200",
+            "Authorization: [REDACTED] status=200",
+        ),
+        (
+            "diag_pass2_custom_u2028_status_401_preserved",
+            "Authorization: Custom\u2028status=401",
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "diag_pass2_x_api_key_u2028_request_id_oauth_redacted_idempotent",
+            "X-Api-Key: secret123\u2028request_id="
+            + "ya29"
+            + ".a0AfB_byC1234567890abcdef1234567890",
+            "X-Api-Key: [REDACTED] request_id=[REDACTED:google-oauth-token]",
+        ),
+        (
+            "diag_pass2_auth_request_id_redacted_label_preserved",
+            "Authorization: [REDACTED] request_id=[REDACTED:google-oauth-token]",
+            "Authorization: [REDACTED] request_id=[REDACTED:google-oauth-token]",
+        ),
+        (
+            "diag_pass2_redacted_header_extra_secret_tail_still_masked",
+            "Authorization: [REDACTED] EXTRA_SECRET_TAIL",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_sensitive_kv_still_masked",
+            "X-Api-Key: [REDACTED] token=SECRET_2",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_mixed_safe_and_secret_tail_still_masked",
+            "X-Api-Key: [REDACTED] requests=7 EXTRA_SECRET",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_non_allowlisted_otp_masked",
+            "Authorization: [REDACTED] otp=123456",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_bearer_non_allowlisted_k_masked",
+            "Authorization: Bearer [REDACTED] k=ZZSECRET99",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_non_numeric_requests_masked",
+            "Authorization: [REDACTED] requests=ZZSECRET99",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_non_numeric_duration_ms_masked",
+            "Authorization: [REDACTED] duration_ms=ZZSECRET99",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_signature_kv_masked",
+            "Authorization: [REDACTED] Signature=abcdef0123456789",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_x_api_key_mac_kv_masked",
+            "X-Api-Key: [REDACTED] mac=ZZSECRET99",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_six_digit_code_otp_masked",
+            "Authorization: [REDACTED] code=123456",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_opaque_request_id_masked",
+            "Authorization: [REDACTED] request_id=ZZSECRET99",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_request_id_oauth_masked",
+            "Authorization: [REDACTED] request_id="
+            + "ya29"
+            + ".a0AfB_byC1234567890abcdef1234567890",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_request_id_redacted_suffix_masked",
+            "Authorization: [REDACTED] request_id=[REDACTED]extra",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_non_allowlisted_redacted_otp_masked",
+            "Authorization: [REDACTED] otp=[REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_cookie_fails_closed_on_second_cookie",
+            "Cookie: a=[REDACTED] sid=abc123secret",
+            "Cookie: a=[REDACTED]",
+        ),
+        (
+            "diag_pass2_lowercase_redacted_fails_closed",
+            "Authorization: [redacted] requests=7 x=SECRETLOW",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_trailing_nul_after_safe_kv_fails_closed",
+            "Authorization: [REDACTED] requests=7\x00SECRETNUL",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_obs_fold_lf_tab_after_redacted_safe_kv_masked",
+            "Authorization: [REDACTED] requests=7\n\tSECRETCONT",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_obs_fold_crlf_tab_after_redacted_safe_kv_masked",
+            "Authorization: [REDACTED] requests=7\r\n\tSECRETCONT",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_obs_fold_u2028_tab_after_redacted_safe_kv_masked",
+            "Authorization: [REDACTED] requests=7\u2028\tSECRETCONT",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_obs_fold_lf_spaces_after_redacted_safe_kv_masked",
+            "Authorization: [REDACTED] requests=7\n  SECRETCONT",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_obs_fold_proxy_auth_bearer_after_redacted_safe_kv_masked",
+            "Proxy-Authorization: Bearer [REDACTED] status=401\n  SECRETCONT",
+            "Proxy-Authorization: [REDACTED]",
+        ),
+        (
+            "diag_obs_fold_quoted_x_api_key_after_redacted_safe_kv_masked",
+            'X-Api-Key: "[REDACTED]" request_id=req-17\n\tSECRETCONT',
+            "X-Api-Key: [REDACTED]",
+        ),
+    ):
+      with self.subTest(diag_u2028_pass2=label):
+        p1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        p2 = sanitize.redact_diagnostic(p1, max_chars=500)
+        self.assertEqual(p1, expected)
+        self.assertEqual(p2, expected)
+        if label.startswith("diag_pass2_redacted_"):
+          self.assertEqual(sanitize.redact_text(raw), expected)
+          self.assertEqual(
+              sanitize.sanitize_value({"cmd": raw})["cmd"], expected
+          )
+
+    # Multi-line HTTP 401 dump with obs-fold continuation after [REDACTED]
+    # must never leak the continuation secret on Pass 1 or Pass 2.
+    http_401_obs = (
+        "HTTP/1.1 401\r\n"
+        "Authorization: Bearer [REDACTED] requests=7\r\n"
+        " continuationSECRET\r\n"
+        "X-Next: ok"
+    )
+    obs_p1 = sanitize.redact_diagnostic(http_401_obs, max_chars=500)
+    obs_p2 = sanitize.redact_diagnostic(obs_p1, max_chars=500)
+    self.assertNotIn("continuationSECRET", obs_p1)
+    self.assertNotIn("continuationSECRET", obs_p2)
+    self.assertIn("Authorization: [REDACTED]", obs_p1)
+
+    # Cookie headers intentionally skip the already-redacted safe-kv clamp on
+    # Pass 2 so a trailing cookie assignment after an earlier redacted cookie
+    # fails closed instead of leaking; pin Pass 1 vs Pass 2 explicitly.
+    cookie_u2028 = "Cookie: sid=secret123\u2028requests=7"
+    self.assertEqual(
+        sanitize.redact_text(cookie_u2028),
+        "Cookie: sid=[REDACTED]\u2028requests=7",
+    )
+    self.assertEqual(
+        sanitize.sanitize_value({"cmd": cookie_u2028})["cmd"],
+        "Cookie: sid=[REDACTED]\u2028requests=7",
+    )
+    cookie_p1 = sanitize.redact_diagnostic(cookie_u2028, max_chars=500)
+    cookie_p2 = sanitize.redact_diagnostic(cookie_p1, max_chars=500)
+    self.assertEqual(cookie_p1, "Cookie: sid=[REDACTED] requests=7")
+    self.assertEqual(cookie_p2, "Cookie: sid=[REDACTED]")
+    self.assertNotIn("secret123", cookie_p1)
+    self.assertNotIn("secret123", cookie_p2)
+
+    # Fail-closed bare-scheme U+2028/newline guards: known HTTP auth schemes,
+    # non-allow-listed keys (such as otp/k/id/keyId/mac), non-numeric values,
+    # trailing same-line secrets, and following obs-fold or bare secret lines
+    # must never leak across redact_text, sanitize_value, or redact_diagnostic.
+    for label, raw, forbidden in (
+        (
+            "custom_scheme_u2028_non_allowlisted_k",
+            "Authorization: CustomScheme\u2028k=secret",
+            ("k=secret", "secret"),
+        ),
+        (
+            "bearer_u2028_known_scheme_fails_closed_even_on_numeric_requests",
+            "Authorization: Bearer\u2028requests=7",
+            ("requests=7",),
+        ),
+        (
+            "bearer_u2028_non_numeric_requests_value",
+            "Authorization: Bearer\u2028requests=SECRETV",
+            ("SECRETV",),
+        ),
+        (
+            "bearer_u2028_requests_with_same_line_secret",
+            "Authorization: Bearer\u2028requests=7 SECRETSAME",
+            ("SECRETSAME",),
+        ),
+        (
+            "signature_u2028_keyid_and_signature",
+            'Authorization: Signature\u2028keyId="rsa-key-1",signature="SECRETSIG"',
+            ("SECRETSIG",),
+        ),
+        (
+            "hawk_u2028_id_and_mac",
+            'Authorization: Hawk\u2028id="dh37", mac="SECRETMAC"',
+            ("SECRETMAC",),
+        ),
+        (
+            "bearer_u2028_non_numeric_status_secret",
+            "Authorization: Bearer\u2028status=SECRETST",
+            ("SECRETST",),
+        ),
+        (
+            "bearer_u2028_status401_with_same_line_secret",
+            "Authorization: Bearer\u2028status=401 SECRETSAME",
+            ("SECRETSAME",),
+        ),
+        (
+            "bearer_u2028_status401_followed_by_obs_fold",
+            "Authorization: Bearer\u2028status=401\u2028\tSECRETFOLD",
+            ("SECRETFOLD",),
+        ),
+        (
+            "custom_u2028_non_allowlisted_numeric_otp",
+            "Authorization: Custom\u2028otp=123456",
+            ("123456",),
+        ),
+        (
+            "custom_lf_non_allowlisted_numeric_otp",
+            "Authorization: Custom\notp=123456",
+            ("123456",),
+        ),
+        (
+            "bare_otp_u2028_six_digit_code_fails_closed",
+            "Authorization: OTP\u2028code=123456",
+            ("123456",),
+        ),
+        (
+            "proxy_basic_u2028_requests_then_u2028_b64_secret",
+            "Proxy-Authorization: Basic\u2028requests=7\u2028dXNlcjpwYXNz",
+            ("dXNlcjpwYXNz",),
+        ),
+        (
+            "bearer_u2028_requests_then_lf_secret",
+            "Authorization: Bearer\u2028requests=7\nSECRETNL",
+            ("SECRETNL",),
+        ),
+        (
+            "bearer_u2028_requests_then_u2028_tab_fold_secret",
+            "Authorization: Bearer\u2028requests=7\u2028\tSECRETFOLD",
+            ("SECRETFOLD",),
+        ),
+        (
+            "bare_secret_u2028_requests_then_u2028_tab_fold_secret",
+            "Authorization: secret\u2028requests=7\u2028\tSECRETFOLD",
+            ("SECRETFOLD",),
+        ),
+        (
+            "bare_secret_u2028_requests_then_u2028_bare_secret",
+            "Authorization: secret\u2028requests=7\u2028SECRETFOLD",
+            ("SECRETFOLD",),
+        ),
+    ):
+      with self.subTest(bare_auth_fail_closed=label):
+        rt = sanitize.redact_text(raw)
+        sv = sanitize.sanitize_value({"cmd": raw})["cmd"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rd2, rd1)
+        for secret in forbidden:
+          self.assertNotIn(secret, rt)
+          self.assertNotIn(secret, sv)
+          self.assertNotIn(secret, rd1)
+          self.assertNotIn(secret, rd2)
+
+    # Linear-time ReDoS guard: interior spaces/tabs followed by a non-whitespace
+    # tail after sensitive headers, and repeated U+2028 separators after
+    # empty/scheme/trailing-'=' header prefixes, must scale linearly without
+    # quadratic blowups (using load-resilient ceilings + 12k -> 48k ratio).
     import time  # noqa: PLC0415
 
-    redos_cases = (
-        ("auth_50k_spaces", "Authorization: Bearer abcdefgh" + (" " * 50_000) + "x", "abcdefgh"),
-        ("auth_50k_tabs", "Authorization: Bearer abcdefgh" + ("\t" * 50_000) + "x", "abcdefgh"),
-        ("set_cookie_50k_spaces", "Set-Cookie: sid=1" + (" " * 50_000) + "x", "sid=1"),
-        ("set_cookie_50k_tabs", "Set-Cookie: sid=1" + ("\t" * 50_000) + "x", "sid=1"),
-        ("cookie_50k_spaces", "Cookie: a=" + (" " * 50_000) + "x", ""),
-        ("cookie_50k_tabs", "Cookie: a=" + ("\t" * 50_000) + "x", ""),
-        ("x_api_key_50k_u2028", "X-Api-Key: " + ("\u2028" * 50_000), ""),
-        ("bearer_50k_u2028", "Authorization: Bearer" + ("\u2028" * 50_000), ""),
-        ("cookie_eq_50k_u2028", "Cookie: a=" + ("\u2028" * 50_000), ""),
+    redos_builders = (
+        ("auth_spaces", lambda n: "Authorization: Bearer abcdefgh" + (" " * n) + "x", "abcdefgh"),
+        ("auth_tabs", lambda n: "Authorization: Bearer abcdefgh" + ("\t" * n) + "x", "abcdefgh"),
+        ("set_cookie_spaces", lambda n: "Set-Cookie: sid=1" + (" " * n) + "x", "sid=1"),
+        ("set_cookie_tabs", lambda n: "Set-Cookie: sid=1" + ("\t" * n) + "x", "sid=1"),
+        ("cookie_spaces", lambda n: "Cookie: a=" + (" " * n) + "x", ""),
+        ("cookie_tabs", lambda n: "Cookie: a=" + ("\t" * n) + "x", ""),
+        ("x_api_key_u2028", lambda n: "X-Api-Key: " + ("\u2028" * n), ""),
+        ("bearer_u2028", lambda n: "Authorization: Bearer" + ("\u2028" * n), ""),
+        ("cookie_eq_u2028", lambda n: "Cookie: a=" + ("\u2028" * n), ""),
     )
-    for label, payload, secret in redos_cases:
+    for label, builder, secret in redos_builders:
       with self.subTest(redos=label):
+        p_small = builder(12_000)
+        p_large = builder(48_000)
         t0 = time.perf_counter()
-        out_rt = sanitize.redact_text(payload)
-        dt_rt = time.perf_counter() - t0
+        sanitize.redact_text(p_small)
+        dt_small = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        out_rt = sanitize.redact_text(p_large)
+        dt_rt = time.perf_counter() - t1
         self.assertLess(
             dt_rt,
-            0.5,
+            5.0,
             f"redact_text ReDoS regression on {label}: {dt_rt:.3f}s",
         )
-        t1 = time.perf_counter()
-        out_sv = sanitize.sanitize_value({"line": payload}, max_chars=0)["line"]
-        dt_sv = time.perf_counter() - t1
+        self.assertLess(
+            dt_rt,
+            max(dt_small * 10.0, 0.5),
+            f"redact_text non-linear scaling on {label}: 12k={dt_small:.3f}s 48k={dt_rt:.3f}s",
+        )
+        t2 = time.perf_counter()
+        out_sv = sanitize.sanitize_value({"line": p_large}, max_chars=0)["line"]
+        dt_sv = time.perf_counter() - t2
         self.assertLess(
             dt_sv,
-            0.5,
+            5.0,
             f"sanitize_value ReDoS regression on {label}: {dt_sv:.3f}s",
         )
         if secret:

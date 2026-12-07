@@ -259,8 +259,14 @@ def _persist_drain_status(
     budget with a floor of ``2 * _LOCKED_STATUS_LOCK_WAIT_S`` (0.5 s) for the
     holder so a brief lock-loser cannot outlast an exhausted timeout; if
     ``.drain_status.lock`` still cannot be acquired within that bounded wait
-    (or hits an OS error), the holder falls back to a best-effort unlocked
-    atomic write before releasing ``.drainer.lock``.
+    (or hits a transient OS error), the holder falls back to a best-effort
+    unlocked atomic write before releasing ``.drainer.lock`` and then performs
+    a bounded follow-up lock/re-read check (with a floor of
+    ``4 * _LOCKED_STATUS_LOCK_WAIT_S`` = 1.0 s, for a worst-case combined wait
+    of ~1.5 s past an already-exhausted ``deadline`` under contention) to
+    repair any delayed ``locked`` overwrite for the same lease with a strictly
+    higher ``status_seq`` without overwriting any newer holder's lease observed
+    on disk or in ``.drainer.lock``.
     """
     base_wait_s = (
         _LOCKED_STATUS_LOCK_WAIT_S
@@ -279,16 +285,77 @@ def _persist_drain_status(
     else:
         wait_s = base_wait_s
 
-    def _build_record(effective_lease: str) -> dict[str, Any]:
-        prev_seq = 0
+    holder_lease = str(lease_id or "").strip()
+    expected_lease = str(expected_lease_id or "").strip()
+
+    def _should_repair_status(cur: Any, written_seq: int) -> tuple[bool, int]:
+        if not isinstance(cur, dict):
+            return True, 0
+        cur_seq = 0
+        raw_cur_seq = cur.get("status_seq")
+        if (
+            isinstance(raw_cur_seq, int)
+            and not isinstance(raw_cur_seq, bool)
+            and raw_cur_seq >= 0
+        ):
+            cur_seq = raw_cur_seq
+        cur_lease = str(cur.get("lease_id") or "").strip()
+        cur_outcome = cur.get("outcome")
+        if holder_lease:
+            if cur_lease == holder_lease:
+                if cur_outcome == "locked" or (
+                    cur_outcome != stats["outcome"] and cur_seq <= written_seq
+                ):
+                    return True, cur_seq
+            elif (
+                not cur_lease
+                and cur_outcome == "locked"
+                and cur_seq <= written_seq
+            ):
+                return True, cur_seq
+        elif (
+            not cur_lease
+            and cur_outcome == "locked"
+            and cur_seq <= written_seq
+        ):
+            return True, cur_seq
+        return False, cur_seq
+
+    def _build_record(
+        effective_lease: str,
+        *,
+        min_seq: int = 0,
+        repair_written_seq: int | None = None,
+    ) -> dict[str, Any] | None:
+        prev_seq = max(0, int(min_seq))
+        existing: Any = None
         try:
             existing = _spool.read_drain_status(dest_dir)
-            if isinstance(existing, dict):
-                raw_seq = existing.get("status_seq")
-                if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0:
-                    prev_seq = raw_seq
         except OSError:
-            pass
+            existing = None
+        if repair_written_seq is not None:
+            needs_repair, cur_seq = _should_repair_status(
+                existing, repair_written_seq
+            )
+            if not needs_repair:
+                return None
+            prev_seq = max(prev_seq, cur_seq)
+        if require_dest_lock_held and isinstance(existing, dict):
+            ex_lease = str(existing.get("lease_id") or "").strip()
+            if (
+                ex_lease
+                and ex_lease in (expected_lease, effective_lease)
+                and existing.get("outcome") != "locked"
+            ):
+                return None
+        if isinstance(existing, dict):
+            raw_seq = existing.get("status_seq")
+            if (
+                isinstance(raw_seq, int)
+                and not isinstance(raw_seq, bool)
+                and raw_seq > prev_seq
+            ):
+                prev_seq = raw_seq
         rec: dict[str, Any] = {
             "last_run_at": time.time(),
             "status_seq": prev_seq + 1,
@@ -306,9 +373,41 @@ def _persist_drain_status(
             rec["lease_id"] = effective_lease
         return rec
 
-    holder_lease = str(lease_id or "").strip()
-    expected_lease = str(expected_lease_id or "").strip()
+    def _followup_repair_unlocked_write(written_rec: Mapping[str, Any]) -> None:
+        """Bounded post-fallback check so a stalled loser cannot clobber terminal status."""
+        written_seq = int(written_rec.get("status_seq") or 0)
+        followup_remaining = (
+            max(0.0, float(deadline) - time.monotonic())
+            if deadline is not None
+            else base_wait_s
+        )
+        followup_wait_s = min(
+            base_wait_s,
+            max(followup_remaining, 4.0 * _LOCKED_STATUS_LOCK_WAIT_S),
+        )
+        try:
+            with _acquire_status_lock(
+                dest_dir, wait_s=followup_wait_s
+            ) as got_followup:
+                if not got_followup:
+                    return
+                live_lock_lease = _read_lock_lease_id(dest_dir)
+                if live_lock_lease and (
+                    not holder_lease or live_lock_lease != holder_lease
+                ):
+                    return
+                repaired = _build_record(
+                    holder_lease,
+                    min_seq=written_seq,
+                    repair_written_seq=written_seq,
+                )
+                if repaired is not None:
+                    _spool.write_drain_status(dest_dir, repaired)
+        except (_spool.SpoolSecurityError, OSError):
+            pass
+
     wrote_attempted = False
+    unlocked_fallback_rec: dict[str, Any] | None = None
     try:
         try:
             with _acquire_status_lock(dest_dir, wait_s=wait_s) as status_locked:
@@ -317,61 +416,73 @@ def _persist_drain_status(
                         return False
                     # Best-effort fallback when .drain_status.lock cannot be
                     # acquired within the bounded wait: write atomically before
-                    # releasing .drainer.lock.
+                    # releasing .drainer.lock, then run a bounded follow-up
+                    # lock/re-read check to repair any delayed loser overwrite.
+                    wrote_attempted = True
+                    written_rec = _build_record(holder_lease)
+                    assert written_rec is not None
+                    try:
+                        _spool.write_drain_status(dest_dir, written_rec)
+                        unlocked_fallback_rec = written_rec
+                    finally:
+                        if dest_lock_release is not None:
+                            dest_lock_release()
+                else:
+                    effective_lease = holder_lease
+                    if require_dest_lock_held:
+                        if fcntl is None:
+                            return False
+                        with acquire_dest_lock(
+                            dest_dir, wait_s=0.0, stamp_lease=False
+                        ) as dest_free:
+                            if dest_free:
+                                return False
+                            live_lease = getattr(dest_free, "holder_lease_id", "") or _read_lock_lease_id(dest_dir)
+                        if expected_lease and live_lease and live_lease != expected_lease:
+                            return False
+                        try:
+                            existing = _spool.read_drain_status(dest_dir)
+                        except OSError:
+                            existing = None
+                        if (
+                            isinstance(existing, dict)
+                            and expected_lease
+                            and existing.get("lease_id") == expected_lease
+                            and existing.get("outcome") != "locked"
+                        ):
+                            return False
+                        effective_lease = expected_lease or live_lease
+                    rec_to_write = _build_record(effective_lease)
+                    if rec_to_write is None:
+                        return False
                     wrote_attempted = True
                     try:
-                        _spool.write_drain_status(
-                            dest_dir, _build_record(holder_lease)
-                        )
+                        _spool.write_drain_status(dest_dir, rec_to_write)
                     finally:
                         if dest_lock_release is not None:
                             dest_lock_release()
                     return True
-                effective_lease = holder_lease
-                if require_dest_lock_held:
-                    if fcntl is None:
-                        return False
-                    with acquire_dest_lock(
-                        dest_dir, wait_s=0.0, stamp_lease=False
-                    ) as dest_free:
-                        if dest_free:
-                            return False
-                        live_lease = getattr(dest_free, "holder_lease_id", "") or _read_lock_lease_id(dest_dir)
-                    if expected_lease and live_lease and live_lease != expected_lease:
-                        return False
-                    try:
-                        existing = _spool.read_drain_status(dest_dir)
-                    except OSError:
-                        existing = None
-                    if (
-                        isinstance(existing, dict)
-                        and expected_lease
-                        and existing.get("lease_id") == expected_lease
-                        and existing.get("outcome") != "locked"
-                    ):
-                        return False
-                    effective_lease = expected_lease or live_lease
-                wrote_attempted = True
-                try:
-                    _spool.write_drain_status(
-                        dest_dir, _build_record(effective_lease)
-                    )
-                finally:
-                    if dest_lock_release is not None:
-                        dest_lock_release()
+            if unlocked_fallback_rec is not None:
+                _followup_repair_unlocked_write(unlocked_fallback_rec)
                 return True
+            return False
         except _spool.SpoolSecurityError:
             return False
         except OSError:
             if require_dest_lock_held or wrote_attempted:
                 return False
             # Best-effort fallback when .drain_status.lock hits a transient OS
-            # error: write atomically for the holder before releasing the lock.
+            # error: write atomically for the holder before releasing the lock,
+            # then run the bounded follow-up repair pass (which safely ignores
+            # any persistent OSError on .drain_status.lock).
+            fallback_rec = _build_record(holder_lease)
+            assert fallback_rec is not None
             try:
-                _spool.write_drain_status(dest_dir, _build_record(holder_lease))
+                _spool.write_drain_status(dest_dir, fallback_rec)
             finally:
                 if dest_lock_release is not None:
                     dest_lock_release()
+            _followup_repair_unlocked_write(fallback_rec)
             return True
     except OSError:
         return False

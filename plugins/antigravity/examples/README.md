@@ -345,15 +345,27 @@ without exposing raw prompt/response payloads in `agent_events`:
          ``SELECT option_value FROM `${PROJECT}`.`region-${REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS WHERE option_name = 'enable_fine_grained_dataset_acls_option'``
          (set `REGION` to match your dataset's BigQuery location, e.g. `us`,
          `eu`, or `us-central1`; `option_value` is a `STRING`, so compare
-         case-insensitively with `LOWER(option_value) = 'true'` for
-         fine-grained dataset ACLs. An empty result means no project- or
-         organization-level setting was returned—typically default/legacy
-         dataset ACLs, or a different/unrecognized `option_name`—so if unsure,
-         double-check active option names with
-         `WHERE LOWER(option_name) LIKE '%acl%'`).
+         case-insensitively with `LOWER(option_value) = 'true'` when a
+         matching row is returned. If the query returns no rows, either no
+         matching project- or organization-level option is set or the option
+         name differs in your environment, so check active options with
+         `WHERE LOWER(option_name) LIKE '%acl%'` or inspect the dataset's
+         access controls directly in the BigQuery Console or via
+         `bq show --format=prettyjson "${PROJECT}:${DATASET}"`).
 3. Grant dashboard viewers:
    - `roles/bigquery.jobUser` on the querying project, and
    - `roles/bigquery.dataViewer` on `agent_analytics_reporting` only.
+
+> **Analytical turn query windowing ([`sql/value_queries.sql`](../sql/value_queries.sql) Query 4)**:
+> Query 4 reads `{RAW_DATASET}.v_antigravity_events_dedup` (for privileged
+> analysts with raw-dataset access) over the scan window
+> `[@start - 1 DAY, @end + 1 DAY)` (a symmetric 24-hour lookback before
+> `@start` and 24-hour lookahead after `@end`) to keep midnight-crossing turns
+> intact and suppress duplicate `INVOCATION_COMPLETED` deliveries (guaranteed
+> within 24 hours of completion). Whether a duplicate Stop or late post-Stop
+> row is suppressed or folded depends on whether the original completion still
+> falls inside that run's scan window; it is evaluated on its own only when
+> the original completion lies outside `[@start - 1 DAY, @end + 1 DAY)`.
 
 ### Recipe D: Keyless Service Account Impersonation
 
