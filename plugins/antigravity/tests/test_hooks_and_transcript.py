@@ -31283,5 +31283,572 @@ class TestParityAndTranscript(unittest.TestCase):
         "Owner secret reply",
     )
 
+  def test_a_b_a_exec_less_and_transcript_backed_delayed_turn1_retry_suppressed(
+      self,
+  ) -> None:
+    ws = self.root / "ws_aba_delayed_t1"
+    ws.mkdir(parents=True)
+    env = self._hook_env("aba_delayed_t1")
+
+    def fire(
+        cid: str,
+        event: str,
+        *,
+        tx: Path | None,
+        rows_out: list[dict[str, object]] | None = None,
+        **extra: object,
+    ) -> None:
+      payload: dict[str, object] = {
+          "conversationId": cid,
+          "workspacePaths": [str(ws)],
+          **extra,
+      }
+      if tx is not None:
+        payload["transcriptPath"] = str(tx)
+      hook_entrypoint.handle_hook(
+          event,
+          payload,
+          env=env,
+          enqueue_fn=(
+              (lambda _c, r: rows_out.extend(r))
+              if rows_out is not None
+              else (lambda _c, _r: None)
+          ),
+          drainer_fn=lambda _c: False,
+      )
+
+    # (a) Exec-less Turn 1 (transcript-backed without fallback) -> Turn 2 on
+    #     tx_b -> delayed exec-less Turn-1 PostInvocation on tx_a MUST drop.
+    cid_ex = "conv-aba-exec-less"
+    tx_a1 = self.root / "aba_ex_a.jsonl"
+    tx_b1 = self.root / "aba_ex_b.jsonl"
+    tx_a1.write_text("", encoding="utf-8")
+    tx_b1.write_text("", encoding="utf-8")
+    fire(cid_ex, "SessionStart", tx=tx_a1)
+    fire(cid_ex, "PreInvocation", tx=tx_a1, invocationNum=0, lastUserInput="hello 1")
+    tx_a1.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hello 1"})
+        + "\n"
+        + json.dumps({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "content": "reply 1",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(cid_ex, "PostInvocation", tx=tx_a1, invocationNum=0, lastUserInput="hello 1")
+    fire(
+        cid_ex,
+        "Stop",
+        tx=tx_a1,
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+    )
+
+    fire(
+        cid_ex,
+        "PreInvocation",
+        tx=tx_b1,
+        invocationNum=0,
+        executionId="exec-2",
+        lastUserInput="hello 2",
+    )
+    fire(
+        cid_ex,
+        "PostInvocation",
+        tx=tx_b1,
+        invocationNum=0,
+        executionId="exec-2",
+        lastUserInput="hello 2",
+        modelOutput="reply 2",
+    )
+    fire(
+        cid_ex,
+        "Stop",
+        tx=tx_b1,
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+    )
+
+    rows_stale_ex: list[dict[str, object]] = []
+    fire(
+        cid_ex,
+        "PostInvocation",
+        tx=tx_a1,
+        rows_out=rows_stale_ex,
+        invocationNum=0,
+        lastUserInput="hello 1",
+        modelOutput="reply 1",
+    )
+    self.assertEqual(rows_stale_ex, [])
+    st_ex = json.loads(
+        (Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(cid_ex)}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    self.assertEqual(st_ex["transcript_path"], str(tx_b1))
+
+    # (b) Transcript-backed Turn 1 with executionId="exec-1" (no fallback /
+    #     no tool calls) -> Turn 2 on tx_b -> delayed Turn-1 PostInvocation
+    #     with executionId="exec-1" MUST drop, while fresh Turn 3 succeeds.
+    cid_tx = "conv-aba-tx-backed"
+    tx_a2 = self.root / "aba_tx_a.jsonl"
+    tx_b2 = self.root / "aba_tx_b.jsonl"
+    tx_a2.write_text("", encoding="utf-8")
+    tx_b2.write_text("", encoding="utf-8")
+    fire(cid_tx, "SessionStart", tx=tx_a2)
+    fire(
+        cid_tx,
+        "PreInvocation",
+        tx=tx_a2,
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="hello 1",
+    )
+    tx_a2.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hello 1"})
+        + "\n"
+        + json.dumps({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "content": "reply 1",
+        })
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(
+        cid_tx,
+        "PostInvocation",
+        tx=tx_a2,
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="hello 1",
+    )
+    fire(
+        cid_tx,
+        "Stop",
+        tx=tx_a2,
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+    )
+
+    fire(
+        cid_tx,
+        "PreInvocation",
+        tx=tx_b2,
+        invocationNum=0,
+        executionId="exec-2",
+        lastUserInput="hello 2",
+    )
+    for t2_idx in range(33):
+      with tx_b2.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({
+                "step_index": t2_idx,
+                "type": "PLANNER_RESPONSE",
+                "content": f"reply 2.{t2_idx}",
+            })
+            + "\n"
+        )
+      fire(
+          cid_tx,
+          "PostInvocation",
+          tx=tx_b2,
+          invocationNum=0,
+          executionId=f"exec-2-{t2_idx}",
+      )
+    fire(
+        cid_tx,
+        "Stop",
+        tx=tx_b2,
+        executionNum=1,
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+    )
+
+    rows_stale_tx: list[dict[str, object]] = []
+    fire(
+        cid_tx,
+        "PostInvocation",
+        tx=tx_a2,
+        rows_out=rows_stale_tx,
+        invocationNum=0,
+        executionId="exec-1",
+    )
+    self.assertEqual(rows_stale_tx, [])
+    st_mid = json.loads(
+        (Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(cid_tx)}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    self.assertEqual(st_mid["transcript_path"], str(tx_b2))
+
+    # Positive control: Turn 3 reuses tx_a2 with fresh prompt + executionId.
+    rows_t3: list[dict[str, object]] = []
+    fire(
+        cid_tx,
+        "PostInvocation",
+        tx=tx_a2,
+        rows_out=rows_t3,
+        invocationNum=0,
+        executionId="exec-3",
+        lastUserInput="hello 3",
+        modelOutput="reply 3",
+    )
+    llm_t3 = [r for r in rows_t3 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t3), 1)
+    self.assertEqual(llm_t3[0]["invocation_id"], f"{cid_tx}:inv-3")
+
+  def test_active_state_exec_less_delayed_retry_with_matching_prompt_suppressed(
+      self,
+  ) -> None:
+    ws = self.root / "ws_active_dup_prompt"
+    ws.mkdir(parents=True)
+    env = self._hook_env("active_dup_prompt")
+    cid = "conv-active-dup-prompt"
+    tx_a = self.root / "act_dup_a.jsonl"
+    tx_b = self.root / "act_dup_b.jsonl"
+    tx_a.write_text("", encoding="utf-8")
+    tx_b.write_text("", encoding="utf-8")
+
+    def fire(
+        event: str,
+        *,
+        tx: Path | None,
+        rows_out: list[dict[str, object]] | None = None,
+        **extra: object,
+    ) -> None:
+      payload: dict[str, object] = {
+          "conversationId": cid,
+          "workspacePaths": [str(ws)],
+          **extra,
+      }
+      if tx is not None:
+        payload["transcriptPath"] = str(tx)
+      hook_entrypoint.handle_hook(
+          event,
+          payload,
+          env=env,
+          enqueue_fn=(
+              (lambda _c, r: rows_out.extend(r))
+              if rows_out is not None
+              else (lambda _c, _r: None)
+          ),
+          drainer_fn=lambda _c: False,
+      )
+
+    # Turn 1 on tx_a with prompt "continue".
+    fire("PreInvocation", tx=tx_a, invocationNum=0, lastUserInput="continue")
+    fire(
+        "PostInvocation",
+        tx=tx_a,
+        invocationNum=0,
+        lastUserInput="continue",
+        modelOutput="step 1",
+    )
+    fire("Stop", tx=tx_a, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Turn 2 active on tx_b ALSO with prompt "continue".
+    fire(
+        "PreInvocation",
+        tx=tx_b,
+        invocationNum=0,
+        executionId="exec-2",
+        lastUserInput="continue",
+    )
+    rows_stale: list[dict[str, object]] = []
+    fire(
+        "PostInvocation",
+        tx=tx_a,
+        rows_out=rows_stale,
+        invocationNum=0,
+        lastUserInput="continue",
+        modelOutput="step 1",
+    )
+    self.assertEqual(rows_stale, [])
+    st_mid = json.loads(
+        (Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(cid)}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    self.assertEqual(st_mid["transcript_path"], str(tx_b))
+
+    # Finish Turn 2 cleanly, then Turn 3 reuses tx_a with fresh exec-3 even
+    # when repeating "continue".
+    fire(
+        "PostInvocation",
+        tx=tx_b,
+        invocationNum=0,
+        executionId="exec-2",
+        lastUserInput="continue",
+        modelOutput="step 2",
+    )
+    fire("Stop", tx=tx_b, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    fire(
+        "PreInvocation",
+        tx=None,
+        invocationNum=0,
+        executionId="exec-3",
+        lastUserInput="continue",
+    )
+    rows_t3: list[dict[str, object]] = []
+    fire(
+        "PostInvocation",
+        tx=tx_a,
+        rows_out=rows_t3,
+        invocationNum=0,
+        executionId="exec-3",
+        lastUserInput="continue",
+        modelOutput="step 3",
+    )
+    llm_t3 = [r for r in rows_t3 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t3), 1)
+    self.assertEqual(llm_t3[0]["invocation_id"], f"{cid}:inv-3")
+
+  def test_replay_checkpoint_two_hop_parity_with_symlinked_parent_root(
+      self,
+  ) -> None:
+    if not hasattr(os, "symlink"):
+      self.skipTest("symlinks unavailable")
+    real_parent = self.root / "real_parent_2hop"
+    alias_parent = self.root / "alias_parent_2hop"
+    real_ws = real_parent / "ws"
+    real_ws.mkdir(parents=True)
+    try:
+      os.symlink(real_parent, alias_parent)
+    except OSError as exc:
+      self.skipTest(f"symlink creation blocked: {exc}")
+    alias_ws = alias_parent / "ws"
+    (real_ws / ".agents").mkdir(parents=True)
+    (real_ws / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": True, "gcpProject": "proj-2hop", "dataset": "ds", "privacyMode": "full"}),
+        encoding="utf-8",
+    )
+
+    env = self._hook_env("two_hop_alias")
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    st_dir.mkdir(parents=True, exist_ok=True)
+    cid = "conv-two-hop-alias"
+    digest = state._conv_digest(cid)
+    conv_json = st_dir / f"conv-{digest}.json"
+    conv_lock = st_dir / f"conv-{digest}.lock"
+    legacy_doc = {
+        **state._default_state(cid),
+        "version": 2,
+        "privacy_mode": "full",
+        "workspace_root": str(alias_ws),
+        "workspace_root_hash": "",
+        "invocation_num": 1,
+        "max_invocation_num": 1,
+        "invocation_id": f"{cid}:inv-1",
+        "trace_id": "a" * 32,
+        "invocation_span_id": "b" * 16,
+        "last_stopped_turn": {
+            "i": f"{cid}:inv-1",
+            "t": "a" * 32,
+            "s": "b" * 16,
+            "x": "",
+            "has_x": False,
+            "c": None,
+            "empty_tx": False,
+            "rb": 12,
+            "rh": "2" * 32,
+            "emitted_fb": False,
+            "fb_event_id": "",
+        },
+    }
+    conv_json.write_text(json.dumps(legacy_doc), encoding="utf-8")
+    conv_lock.write_text("", encoding="utf-8")
+    old_ts = time.time() - 800_000
+    os.utime(conv_json, (old_ts, old_ts))
+    os.utime(conv_lock, (old_ts, old_ts))
+
+    # Hop 1 sweep: canonicalizes workspace_root_hash to real_ws and keeps full.
+    state.cleanup_stale_states(
+        st_dir,
+        ttl_s=60,
+        privacy_mode="full",
+        env=env,
+        config_path=env.get("BQAA_CONFIG_PATH"),
+    )
+    replay_path = st_dir / f"replay-{digest}.json"
+    replay_1 = json.loads(replay_path.read_text(encoding="utf-8"))
+    self.assertEqual(replay_1["privacy_mode"], "full")
+    self.assertEqual(replay_1["workspace_root_hash"], state.path_hash(str(real_ws)))
+    self.assertEqual(replay_1["last_stopped_turn"]["rh"], "2" * 32)
+
+    # Restore via locked_conversation_state and simulate Hop 2 sweep.
+    with state.locked_conversation_state(
+        st_dir, cid, privacy_mode="full", write_back=True
+    ) as restored:
+      self.assertEqual(restored["privacy_mode"], "full")
+      self.assertEqual(restored["last_stopped_turn"]["rh"], "2" * 32)
+    os.utime(conv_json, (old_ts, old_ts))
+    os.utime(conv_lock, (old_ts, old_ts))
+    state.cleanup_stale_states(
+        st_dir,
+        ttl_s=60,
+        privacy_mode="full",
+        env=env,
+        config_path=env.get("BQAA_CONFIG_PATH"),
+    )
+    replay_2 = json.loads(replay_path.read_text(encoding="utf-8"))
+    self.assertEqual(replay_2["privacy_mode"], "full")
+    self.assertEqual(replay_2["last_stopped_turn"]["rh"], "2" * 32)
+
+    # Legacy replay file carrying unhashed alias_ws in workspace_root also
+    # canonicalizes workspace_root_hash on restore and survives Hop 2 sweep.
+    cid_r = "conv-two-hop-legacy-replay"
+    digest_r = state._conv_digest(cid_r)
+    replay_r = st_dir / f"replay-{digest_r}.json"
+    replay_r.write_text(
+        json.dumps({
+            "version": 1,
+            "privacy_mode": "full",
+            "workspace_root": str(alias_ws),
+            "invocation_num": 1,
+            "max_invocation_num": 1,
+            "last_stopped_turn": {
+                "i": f"{cid_r}:inv-1",
+                "t": "a" * 32,
+                "s": "b" * 16,
+                "x": "",
+                "has_x": False,
+                "c": None,
+                "empty_tx": False,
+                "rb": 12,
+                "rh": "3" * 32,
+                "emitted_fb": False,
+                "fb_event_id": "",
+            },
+        }),
+        encoding="utf-8",
+    )
+    with state.locked_conversation_state(
+        st_dir, cid_r, privacy_mode="full", write_back=True
+    ) as restored_r:
+      self.assertEqual(
+          restored_r["workspace_root_hash"], state.path_hash(str(real_ws))
+      )
+      self.assertEqual(restored_r["last_stopped_turn"]["rh"], "3" * 32)
+    conv_r_json = st_dir / f"conv-{digest_r}.json"
+    conv_r_lock = st_dir / f"conv-{digest_r}.lock"
+    os.utime(conv_r_json, (old_ts, old_ts))
+    os.utime(conv_r_lock, (old_ts, old_ts))
+    state.cleanup_stale_states(
+        st_dir,
+        ttl_s=60,
+        privacy_mode="full",
+        env=env,
+        config_path=env.get("BQAA_CONFIG_PATH"),
+    )
+    replay_r2 = json.loads(replay_r.read_text(encoding="utf-8"))
+    self.assertEqual(replay_r2["privacy_mode"], "full")
+    self.assertEqual(replay_r2["last_stopped_turn"]["rh"], "3" * 32)
+
+  def test_legacy_unhashed_ancestor_state_matches_child_and_resists_unrelated_cwd(
+      self,
+  ) -> None:
+    ws_owner = self.root / "ws_leg_anc_owner"
+    ws_child = ws_owner / "sub"
+    ws_other = self.root / "ws_leg_anc_other"
+    ws_child.mkdir(parents=True)
+    ws_other.mkdir(parents=True)
+    (ws_owner / ".agents").mkdir(parents=True)
+    (ws_owner / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": True, "gcpProject": "proj-leg", "dataset": "ds", "privacyMode": "full"}),
+        encoding="utf-8",
+    )
+
+    env = self._hook_env("leg_anc")
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    # (a) Child cwd matches unhashed legacy ancestor ws_owner.
+    cid_child = "conv-leg-anc-child"
+    (st_dir / f"{state._state_prefix(cid_child)}.json").write_text(
+        json.dumps({
+            **state._default_state(cid_child),
+            "workspace_root": str(ws_owner),
+            "workspace_root_hash": "",
+            "privacy_mode": "full",
+        }),
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_child,
+            "cwd": str(ws_child),
+            "invocationNum": 0,
+            "lastUserInput": "hi",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_child = json.loads(
+        (st_dir / f"{state._state_prefix(cid_child)}.json").read_text(encoding="utf-8")
+    )
+    self.assertEqual(st_child["workspace_root"], str(ws_owner))
+    self.assertEqual(st_child["effective_workspace_root"], str(ws_child))
+    self.assertEqual(st_child["workspace_root_hash"], state.path_hash(str(ws_owner)))
+
+    # (b) Unrelated bare cwd does NOT overwrite unhashed legacy ws_owner.
+    cid_other = "conv-leg-anc-other"
+    (st_dir / f"{state._state_prefix(cid_other)}.json").write_text(
+        json.dumps({
+            **state._default_state(cid_other),
+            "workspace_root": str(ws_owner),
+            "workspace_root_hash": "",
+            "privacy_mode": "full",
+        }),
+        encoding="utf-8",
+    )
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_other,
+            "cwd": str(ws_other),
+            "invocationNum": 0,
+            "lastUserInput": "hi",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    st_other = json.loads(
+        (st_dir / f"{state._state_prefix(cid_other)}.json").read_text(encoding="utf-8")
+    )
+    self.assertEqual(st_other["workspace_root"], str(ws_owner))
+
+  def test_stop_retry_key_regex_rejects_trailing_newline_and_non_ascii_digits(
+      self,
+  ) -> None:
+    self.assertEqual(
+        state._scrub_stop_retry_key("conv-1:inv-12:exec-34", "conv-1"),
+        "inv-12:exec-34",
+    )
+    self.assertEqual(
+        state._restore_stop_retry_key("inv-12:exec-34", "conv-1"),
+        "conv-1:inv-12:exec-34",
+    )
+    self.assertEqual(
+        state._scrub_stop_retry_key("conv-1:inv-1:exec-2\n", "conv-1"),
+        "conv-1:inv-1:exec-2\n",
+    )
+    self.assertEqual(
+        state._restore_stop_retry_key("inv-1:exec-2\n", "conv-1"),
+        "inv-1:exec-2\n",
+    )
+    self.assertEqual(
+        state._restore_stop_retry_key("inv-\u0661:exec-\u0662", "conv-1"),
+        "inv-\u0661:exec-\u0662",
+    )
+
 if __name__ == "__main__":
   unittest.main()

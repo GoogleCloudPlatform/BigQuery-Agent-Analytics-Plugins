@@ -29,7 +29,7 @@ from pathlib import Path
 import socket
 import stat
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 import uuid
 
 
@@ -1983,6 +1983,13 @@ def handle_hook(
     saved_root_hash = str(st.get("workspace_root_hash") or "")
     saved_eff_root = str(st.get("effective_workspace_root") or "")
     saved_eff_root_hash = str(st.get("effective_workspace_root_hash") or "")
+    match_root_hash = saved_root_hash
+    if not match_root_hash and saved_root:
+      raw_saved_abs = os.path.normpath(os.path.abspath(saved_root))
+      if not os.path.islink(raw_saved_abs):
+        canon_saved_root = _canonical_workspace_path(saved_root, env=env_map)
+        if canon_saved_root and not os.path.islink(canon_saved_root):
+          match_root_hash = state_mod.path_hash(canon_saved_root)
     saved_cfg_path = str(st.get("config_path") or "")
     stored_pm = state_mod._sanitize_privacy_mode(st.get("privacy_mode"))
     stored_dry_run = bool(st.get("dry_run") is True)
@@ -2170,8 +2177,8 @@ def handle_hook(
       cand_ws = _canonical_workspace_path(explicit_ws_paths[0], env=env_map)
       cand_ws_hash = state_mod.path_hash(cand_ws)
       matched_anc = (
-          _find_matching_ancestor(cand_ws, saved_root_hash, state_mod.path_hash)
-          if saved_root_hash
+          _find_matching_ancestor(cand_ws, match_root_hash, state_mod.path_hash)
+          if match_root_hash
           else ""
       )
       if matched_anc and matched_anc != cand_ws:
@@ -2201,7 +2208,7 @@ def handle_hook(
               hashes_to_check=child_hashes_chk,
           )
         auth_root = matched_anc
-        auth_root_hash = saved_root_hash
+        auth_root_hash = saved_root_hash or match_root_hash
         eff_root, eff_root_hash = _pick_child_effective_root(cand_ws)
       else:
         auth_root = cand_ws
@@ -2247,8 +2254,8 @@ def handle_hook(
       cand_cwd = _canonical_workspace_path(cwd_clean, env=env_map)
       cand_cwd_hash = state_mod.path_hash(cand_cwd)
       matched_anc = (
-          _find_matching_ancestor(cand_cwd, saved_root_hash, state_mod.path_hash)
-          if saved_root_hash
+          _find_matching_ancestor(cand_cwd, match_root_hash, state_mod.path_hash)
+          if match_root_hash
           else ""
       )
       if matched_anc:
@@ -2284,7 +2291,7 @@ def handle_hook(
               hashes_to_check=child_hashes_chk,
           )
         st["workspace_root"] = matched_anc
-        st["workspace_root_hash"] = saved_root_hash
+        st["workspace_root_hash"] = saved_root_hash or match_root_hash
         st["effective_workspace_root"] = eff_root
         st["effective_workspace_root_hash"] = eff_root_hash
         if cfg.config_path:
@@ -2293,8 +2300,8 @@ def handle_hook(
         st["dry_run"] = bool(cfg.dry_run)
         st["owner_destination_key"] = config_mod.destination_key(cfg)
         owner_dest_verified = True
-        sweeper_workspace_hash = eff_root_hash or saved_root_hash
-      elif not saved_root_hash:
+        sweeper_workspace_hash = eff_root_hash or saved_root_hash or match_root_hash
+      elif not saved_root_hash and not saved_root:
         proj_owner = (
             _canonical_workspace_path(matched_proj_prefix, env=env_map)
             if has_project_policy
@@ -2429,6 +2436,101 @@ def handle_hook(
         for x in st.get("transcript_emitted_user_hashes", [])
         if isinstance(x, str)
     ]
+    prior_tx_user_hashes: list[str] = [
+        str(x)
+        for x in st.get("prior_tx_user_hashes", [])
+        if state_mod._is_hex_hash(x)
+    ]
+    prior_tx_exec_fps: list[str] = [
+        str(x)
+        for x in st.get("prior_tx_exec_fps", [])
+        if state_mod._is_hex_hash(x)
+    ]
+
+    def _record_prior_turn_identity(
+        user_hash: str = "",
+        exec_id: str = "",
+        *,
+        extra_user_hashes: Iterable[str] = (),
+        extra_exec_fps: Iterable[str] = (),
+    ) -> None:
+      for raw_uh in (user_hash, *extra_user_hashes):
+        uh = str(raw_uh or "")
+        if state_mod._is_hex_hash(uh):
+          if uh in prior_tx_user_hashes:
+            prior_tx_user_hashes.remove(uh)
+          prior_tx_user_hashes.append(uh)
+      del prior_tx_user_hashes[:-32]
+      fp_candidates: list[str] = list(extra_exec_fps)
+      ex = str(exec_id or "")
+      if ex:
+        fp_candidates.append(hashlib.sha256(ex.encode("utf-8")).hexdigest()[:12])
+      for raw_fp in fp_candidates:
+        fp_s = str(raw_fp or "")
+        if state_mod._is_hex_hash(fp_s):
+          if fp_s in prior_tx_exec_fps:
+            prior_tx_exec_fps.remove(fp_s)
+          prior_tx_exec_fps.append(fp_s)
+      del prior_tx_exec_fps[:-32]
+
+    def _snapshot_prior_turn_identity(
+        *,
+        extra_exec_id: str = "",
+        completed_steps: Iterable[Mapping[str, Any]] = (),
+    ) -> None:
+      prev_lst = st.get("last_stopped_turn")
+      prev_lst_uh = (
+          str(prev_lst.get("uh") or "")
+          if isinstance(prev_lst, Mapping)
+          else ""
+      )
+      prev_lst_x = (
+          str(prev_lst.get("x") or "")
+          if isinstance(prev_lst, Mapping)
+          else ""
+      )
+      steps_list = list(completed_steps)
+      step_uhs: list[str] = []
+      if steps_list and any(
+          str(s.get("type") or "").upper() == "PLANNER_RESPONSE"
+          for s in steps_list
+      ):
+        for s in steps_list:
+          if str(s.get("type") or "").upper() == "USER_INPUT":
+            txt = s.get("content")
+            if isinstance(txt, str) and txt.strip():
+              step_uhs.append(transcript_mod.user_input_hash(txt))
+      extra_fps: list[str] = [prev_lst_x]
+      for raw_ex in (extra_exec_id, str(st.get("turn_execution_id") or "")):
+        if raw_ex:
+          extra_fps.append(hashlib.sha256(raw_ex.encode("utf-8")).hexdigest()[:12])
+      for fb_item in recent_fallbacks:
+        if isinstance(fb_item, Mapping) and fb_item.get("x"):
+          extra_fps.append(str(fb_item.get("x") or ""))
+      for c_item in last_turn_completed_calls:
+        if isinstance(c_item, Mapping) and c_item.get("x"):
+          extra_fps.append(str(c_item.get("x") or ""))
+      fb_uhs = [
+          str(fb_item.get("uh") or "")
+          for fb_item in recent_fallbacks
+          if isinstance(fb_item, Mapping) and fb_item.get("uh")
+      ]
+      call_uhs = [
+          str(c_item.get("uh") or "")
+          for c_item in last_turn_completed_calls
+          if isinstance(c_item, Mapping) and c_item.get("uh")
+      ]
+      _record_prior_turn_identity(
+          str(st.get("turn_user_hash") or ""),
+          extra_user_hashes=(
+              *transcript_emitted_user_hashes,
+              prev_lst_uh,
+              *step_uhs,
+              *fb_uhs,
+              *call_uhs,
+          ),
+          extra_exec_fps=extra_fps,
+      )
     step_tool_meta: dict[str, Any] = st.setdefault("step_tool_meta", {})
     completed_spans: dict[str, Any] = st.setdefault("completed_tool_spans", {})
     pending_planner_tool_names: list[str] = [
@@ -2529,6 +2631,7 @@ def handle_hook(
         elif not session_last_user_hash or active_hash == session_last_user_hash:
           preserve_live_turn = True
       if transcript_rotated and not new_steps and not preserve_live_turn:
+        _snapshot_prior_turn_identity()
         awaiting_emitted_steps.clear()
         st["current_call_index"] = None
         pending_llm_call_indices.clear()
@@ -2633,6 +2736,9 @@ def handle_hook(
               f"agy:invspan:{conversation_id}:{seg_inv_num}", chars=16
           )
           if not preserve_live_turn:
+            _snapshot_prior_turn_identity(
+                completed_steps=() if preserve_turn_user_hash else seg_steps
+            )
             _clear_reply_text(st)
             _update_last_assistant_from_steps(
                 st, seg_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
@@ -2750,6 +2856,7 @@ def handle_hook(
               awaiting_emitted_steps.clear()
               _emit_backlog_turn(new_steps)
             else:
+              _snapshot_prior_turn_identity(completed_steps=new_steps)
               awaiting_emitted_steps.clear()
               st["current_call_index"] = None
               pending_llm_call_indices.clear()
@@ -2832,6 +2939,7 @@ def handle_hook(
             rows.extend(seg_rows)
         else:
           if transcript_rotated and not preserve_live_turn:
+            _snapshot_prior_turn_identity()
             st["current_call_index"] = None
             pending_llm_call_indices.clear()
             llm_call_bounds.clear()
@@ -3214,6 +3322,7 @@ def handle_hook(
                   transcript_mod,
               )
           ):
+            _snapshot_prior_turn_identity()
             _clear_reply_text(st)
             stop_retry_replies.clear()
             stop_retry_destinations.clear()
@@ -3532,6 +3641,7 @@ def handle_hook(
           inv_id = str(st["invocation_id"])
           inv_span = str(st["invocation_span_id"])
         else:
+          _snapshot_prior_turn_identity()
           if (
               bool(st.get("turn_preseeded", False))
               and preseed_hash
@@ -4349,6 +4459,7 @@ def handle_hook(
           exec_id_str
           and (
               has_prior_exec_record
+              or (exec_fp in prior_tx_exec_fps)
               or _has_completed_exec_call(
                   completed_exec_calls,
                   conversation_id,
@@ -4364,6 +4475,23 @@ def handle_hook(
               )
           )
       )
+      known_prior_user_hashes = set(prior_tx_user_hashes)
+      if lst_uh:
+        known_prior_user_hashes.add(lst_uh)
+      if is_stopped_state:
+        known_prior_user_hashes.update(
+            u for u in transcript_emitted_user_hashes if u
+        )
+      for prior_entry in (*recent_fallbacks, *last_turn_completed_calls):
+        if (
+            isinstance(prior_entry, Mapping)
+            and prior_entry.get("uh")
+            and (is_stopped_state or str(prior_entry.get("i") or "") != inv_id)
+        ):
+          known_prior_user_hashes.add(str(prior_entry.get("uh") or ""))
+      user_seen_in_prior_turn = bool(
+          raw_post_user_hash and raw_post_user_hash in known_prior_user_hashes
+      )
       turn_uh_cur = str(st.get("turn_user_hash") or "")
       has_fresh_tx_evidence = (
           is_fresh_active_exec
@@ -4372,13 +4500,23 @@ def handle_hook(
               and bool(turn_uh_cur)
               and bool(raw_post_user_hash)
               and raw_post_user_hash == turn_uh_cur
+              and not user_seen_in_prior_turn
               and not has_seen_exec
+          )
+          or (
+              not is_stopped_state
+              and not bool(st.get("turn_transcript_rotated", False))
+              and not turn_uh_cur
+              and bool(exec_id_str)
+              and not has_seen_exec
+              and not user_seen_in_prior_turn
           )
           or (
               is_stopped_state
               and matched_prior_turn_fb is None
               and matched_same_turn_fb is None
               and not has_seen_exec
+              and not user_seen_in_prior_turn
               and (
                   bool(exec_id_str)
                   or (
@@ -6043,6 +6181,7 @@ def handle_hook(
           last_turn_completed_calls[:] = [
               c for c in last_turn_completed_calls if c.get("x") and c.get("i")
           ]
+          _snapshot_prior_turn_identity()
           st["turn_active"] = True
           st["turn_execution_id"] = exec_id_str[:128]
           st["turn_user_hash"] = raw_post_user_hash
@@ -6811,6 +6950,7 @@ def handle_hook(
             **({"uh": str(st.get("turn_user_hash") or "")} if st.get("turn_user_hash") else {}),
             **({"dr": True} if cfg.dry_run else {}),
         }
+        _snapshot_prior_turn_identity(extra_exec_id=stop_exec_id)
         st["turn_had_post_inv"] = False
         st["turn_had_tx_planner"] = False
         st["turn_transcript_rotated"] = False
@@ -6853,6 +6993,8 @@ def handle_hook(
     st["pending_hook_user_hashes"] = pending_hook_user_hashes[-32:]
     st["pending_hook_turns"] = pending_hook_turns[-32:]
     st["transcript_emitted_user_hashes"] = transcript_emitted_user_hashes[-32:]
+    st["prior_tx_user_hashes"] = prior_tx_user_hashes[-32:]
+    st["prior_tx_exec_fps"] = prior_tx_exec_fps[-32:]
     st["step_tool_meta"] = step_tool_meta
     st["pending_planner_tool_names"] = pending_planner_tool_names[-64:]
     st["pending_llm_call_indices"] = pending_llm_call_indices[-64:]
