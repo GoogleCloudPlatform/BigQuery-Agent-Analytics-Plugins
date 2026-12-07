@@ -360,6 +360,11 @@ _REDACTED_VALUE_RE = re.compile(
 _LINE_BREAK_RE = re.compile(r"[\r\n]")
 _COOKIE_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _QUOTE_SCAN_RE = re.compile(r"[\"'`\\\r\n]")
+_INLINE_CURL_HEADER_FLAG_HEAD_RE = re.compile(r"(?:-H|(?i:--header))")
+_INLINE_CURL_HEADER_NAME_RE = re.compile(
+    r"(?i:Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token"
+    r"|X-Goog-Api-Key|Set-Cookie|Cookie)"
+)
 _CLOSER_BOUNDARY_CHARS = frozenset(" \t,}]\\)")
 _ESCAPED_HEADER_NAME_RE = re.compile(r"[A-Za-z0-9-]{1,64}:")
 _EXPIRES_DAY_RE = re.compile(r"[A-Za-z]{3,9}")
@@ -840,6 +845,7 @@ class _HeaderScanContext:
   __slots__ = (
       "quote_pos",
       "quote_stack",
+      "quote_open_positions",
       "line_start",
       "line_stop",
       "trimmed_line_stop",
@@ -849,6 +855,8 @@ class _HeaderScanContext:
       "http_blank_pos",
       "http_block_eol",
       "http_quote_depth",
+      "uni_sep_scan_pos",
+      "last_uni_sep",
       "boundaries",
       "earlier_starts",
       "earlier_ends",
@@ -862,6 +870,7 @@ class _HeaderScanContext:
   ) -> None:
     self.quote_pos = 0
     self.quote_stack: list[str] = []
+    self.quote_open_positions: list[int] = []
     self.line_start = 0
     self.line_stop = -1
     self.trimmed_line_stop = -1
@@ -871,9 +880,22 @@ class _HeaderScanContext:
     self.http_blank_pos = 0
     self.http_block_eol = ""
     self.http_quote_depth = 0
+    self.uni_sep_scan_pos = 0
+    self.last_uni_sep = -1
     self.boundaries = boundaries
     self.earlier_starts = earlier_starts or []
     self.earlier_ends = earlier_ends or []
+
+  def last_uni_sep_before(self, text: str, target: int) -> int:
+    """Returns the last U+2028/U+2029 index on the current line before `target`, else -1."""
+    if target > self.uni_sep_scan_pos:
+      ls = text.rfind("\u2028", self.uni_sep_scan_pos, target)
+      ps = text.rfind("\u2029", self.uni_sep_scan_pos, target)
+      best = max(ls, ps)
+      if best != -1:
+        self.last_uni_sep = best
+      self.uni_sep_scan_pos = target
+    return self.last_uni_sep
 
   def _advance_quotes(self, text: str, target: int) -> int:
     min_depth = len(self.quote_stack)
@@ -886,14 +908,24 @@ class _HeaderScanContext:
         if idx < len(self.earlier_starts) and self.earlier_starts[idx] < target:
           seg_end = self.earlier_starts[idx]
           self.quote_pos, seg_min = _advance_quote_state(
-              text, self.quote_pos, seg_end, self.quote_stack, self.boundaries
+              text,
+              self.quote_pos,
+              seg_end,
+              self.quote_stack,
+              self.boundaries,
+              self.quote_open_positions,
           )
           if seg_min < min_depth:
             min_depth = seg_min
           self.quote_pos = min(target, self.earlier_ends[idx])
           continue
       self.quote_pos, seg_min = _advance_quote_state(
-          text, self.quote_pos, target, self.quote_stack, self.boundaries
+          text,
+          self.quote_pos,
+          target,
+          self.quote_stack,
+          self.boundaries,
+          self.quote_open_positions,
       )
       if seg_min < min_depth:
         min_depth = seg_min
@@ -929,7 +961,10 @@ class _HeaderScanContext:
       self.trimmed_line_stop = trimmed
       self.char_cache.clear()
       self.quote_stack.clear()
+      self.quote_open_positions.clear()
       self.quote_pos = self.line_start
+      self.uni_sep_scan_pos = self.line_start
+      self.last_uni_sep = -1
       self.http_block_eol = ""
       self.http_quote_depth = 0
       self.line_has_http = text.find("HTTP/", self.line_start, self.line_stop) != -1
@@ -976,11 +1011,14 @@ def _find_cached(
     pos: int,
     stop: int,
     cache: dict[str, tuple[int, int]] | None,
+    *,
+    cache_key: str | None = None,
 ) -> int:
   """Monotonic per-line cached ``text.find(ch, pos, stop)`` for O(n) scans."""
   if cache is None:
     return text.find(ch, pos, stop)
-  entry = cache.get(ch)
+  key = ch if cache_key is None else cache_key
+  entry = cache.get(key)
   if entry is not None:
     cached_idx, cached_stop = entry
     if cached_idx >= pos:
@@ -988,7 +1026,64 @@ def _find_cached(
     if cached_idx == -1 and cached_stop >= stop:
       return -1
   found = text.find(ch, pos, stop)
-  cache[ch] = (found, stop)
+  cache[key] = (found, stop)
+  return found
+
+
+def _find_inline_curl_header_cached(
+    text: str,
+    pos: int,
+    stop: int,
+    cache: dict[str, tuple[int, int]] | None,
+) -> int:
+  """Monotonic O(n) cached search for a same-line ``-H``/``--header`` sensitive header."""
+  key = "-H_hdr"
+  if cache is not None:
+    entry = cache.get(key)
+    if entry is not None:
+      cached_idx, cached_stop = entry
+      if cached_idx >= pos:
+        return cached_idx if cached_idx < stop else -1
+      if cached_idx == -1 and cached_stop >= stop:
+        return -1
+  cur = pos
+  found = -1
+  while cur < stop:
+    m = _INLINE_CURL_HEADER_FLAG_HEAD_RE.search(text, cur, stop)
+    if m is None:
+      break
+    flag_start = m.start()
+    cur = m.end()
+    if flag_start <= pos or not _is_horiz_ws(text[flag_start - 1]):
+      continue
+    j = cur
+    if j < stop and text[j] == "=":
+      j += 1
+      while j < stop and _is_horiz_ws(text[j]):
+        j += 1
+    elif j < stop and _is_horiz_ws(text[j]):
+      while j < stop and _is_horiz_ws(text[j]):
+        j += 1
+    else:
+      continue
+    if j < stop and text[j] in ('"', "'"):
+      j += 1
+    hm = _INLINE_CURL_HEADER_NAME_RE.match(text, j, stop)
+    if hm is None:
+      cur = max(cur, j)
+      continue
+    k = hm.end()
+    while k < stop and _is_horiz_ws(text[k]):
+      k += 1
+    if k < stop and text[k] == ":":
+      ws_start = flag_start
+      while ws_start > pos and _is_horiz_ws(text[ws_start - 1]):
+        ws_start -= 1
+      found = ws_start
+      break
+    cur = max(cur, k)
+  if cache is not None:
+    cache[key] = (found, stop)
   return found
 
 
@@ -2062,6 +2157,7 @@ def _collect_sensitive_header_spans(
         continue
     ctx.advance_to(text, match_start)
     saved_quote_stack = list(ctx.quote_stack)
+    saved_quote_open_positions = list(ctx.quote_open_positions)
     closer = saved_quote_stack[-1] if saved_quote_stack else ""
     outer_closer = (
         saved_quote_stack[-2]
@@ -2088,6 +2184,7 @@ def _collect_sensitive_header_spans(
       ctx.advance_to(text, after_colon)
       if saved_quote_stack and not ctx.quote_stack:
         ctx.quote_stack[:] = saved_quote_stack
+        ctx.quote_open_positions[:] = saved_quote_open_positions
     hdr_stop = max(start, ctx.trimmed_line_stop)
     clamped_by_nul = False
     next_nul = len(text)
@@ -2134,6 +2231,7 @@ def _collect_sensitive_header_spans(
             ctx.advance_to(text, wrap_start)
             if saved_quote_stack and not ctx.quote_stack:
               ctx.quote_stack[:] = saved_quote_stack
+              ctx.quote_open_positions[:] = saved_quote_open_positions
             start = wrap_start
             hdr_stop = min(max(start, ctx.trimmed_line_stop), wrap_limit)
       if hdr_stop <= start:
@@ -2149,6 +2247,97 @@ def _collect_sensitive_header_spans(
         ctx.char_cache,
         ctx.http_block_eol,
     )
+    unclosed_pre_sep = False
+    if closer and end == hdr_stop and saved_quote_open_positions:
+      if ctx.last_uni_sep_before(text, match_start) > saved_quote_open_positions[-1]:
+        unclosed_pre_sep = True
+    if (not closer or unclosed_pre_sep) and end > start:
+      ls_at = _find_cached(text, "\u2028", start, end, ctx.char_cache)
+      ps_at = _find_cached(text, "\u2029", start, end, ctx.char_cache)
+      if ls_at != -1 or ps_at != -1:
+        is_auth_hdr = header in ("authorization", "proxy-authorization")
+        is_cookie_hdr = header in ("cookie", "set-cookie")
+        scan_pos = start
+        val_quote = ""
+        first_non_ws = -1
+        last_non_ws_char = ""
+        scheme_buf: list[str] = []
+        scheme_disqualified = not is_auth_hdr
+        scheme_had_ws_after = False
+        scheme_matched = False
+        sep_pos = start
+        while sep_pos < end:
+          if ls_at != -1 and ls_at < sep_pos:
+            ls_at = _find_cached(text, "\u2028", sep_pos, end, ctx.char_cache)
+          if ps_at != -1 and ps_at < sep_pos:
+            ps_at = _find_cached(text, "\u2029", sep_pos, end, ctx.char_cache)
+          if ls_at == -1 and ps_at == -1:
+            break
+          uni_brk = (
+              min(ls_at, ps_at)
+              if (ls_at != -1 and ps_at != -1)
+              else max(ls_at, ps_at)
+          )
+          while scan_pos < uni_brk:
+            ch = text[scan_pos]
+            if val_quote:
+              if ch == "\\" and val_quote == '"' and scan_pos + 1 < uni_brk:
+                last_non_ws_char = text[scan_pos + 1]
+                scheme_disqualified = True
+                scheme_matched = False
+                scan_pos += 2
+                continue
+              if ch == val_quote:
+                val_quote = ""
+            else:
+              if ch == '"':
+                val_quote = '"'
+              elif ch == "'" and (
+                  scan_pos == start or _is_single_quote_opener(text, scan_pos)
+              ):
+                val_quote = "'"
+            if ch not in ("\u2028", "\u2029") and not ch.isspace():
+              if first_non_ws == -1:
+                first_non_ws = scan_pos
+              last_non_ws_char = ch
+              if not scheme_disqualified:
+                if scheme_had_ws_after or len(scheme_buf) >= 32:
+                  scheme_disqualified = True
+                  scheme_matched = False
+                else:
+                  scheme_buf.append(ch)
+            elif first_non_ws != -1 and not scheme_disqualified:
+              scheme_had_ws_after = True
+            scan_pos += 1
+          if val_quote or first_non_ws == -1:
+            scan_pos = uni_brk + 1
+            sep_pos = uni_brk + 1
+            continue
+          if not scheme_disqualified:
+            if not scheme_matched:
+              if _AUTH_SCHEME_ONLY_RE.fullmatch("".join(scheme_buf)) is not None:
+                scheme_matched = True
+              else:
+                scheme_disqualified = True
+            if scheme_matched:
+              scheme_had_ws_after = True
+              scan_pos = uni_brk + 1
+              sep_pos = uni_brk + 1
+              continue
+          if is_cookie_hdr and last_non_ws_char == "=":
+            scan_pos = uni_brk + 1
+            sep_pos = uni_brk + 1
+            continue
+          end = uni_brk
+          while end > start and _is_horiz_ws(text[end - 1]):
+            end -= 1
+          break
+    if (not closer or unclosed_pre_sep) and end > start:
+      curl_hdr_at = _find_inline_curl_header_cached(
+          text, start, end, ctx.char_cache
+      )
+      if curl_hdr_at != -1:
+        end = curl_hdr_at
     rejected_scheme_wrap = False
     if allow_wrapped_value and not clamped_by_nul and end == hdr_stop:
       cont_delims = (
@@ -2378,6 +2567,7 @@ def _collect_sensitive_header_spans(
         ctx.advance_to(text, content_start)
         if saved_quote_stack and not ctx.quote_stack:
           ctx.quote_stack[:] = saved_quote_stack
+          ctx.quote_open_positions[:] = saved_quote_open_positions
         next_hdr_stop = min(max(content_start, ctx.trimmed_line_stop), next_nul)
         if next_hdr_stop <= content_start:
           if auth_scheme_only:
@@ -3857,9 +4047,11 @@ def _find_unescaped_dq_cached(
     pos: int,
     stop: int,
     cache: dict[str, tuple[int, int]] | None,
+    *,
+    cache_key: str | None = None,
 ) -> int:
   """Monotonic per-line cached search for the next unescaped '"' in [pos, stop)."""
-  key = 'u"'
+  key = 'u"' if cache_key is None else cache_key
   if cache is not None:
     entry = cache.get(key)
     if entry is not None:
@@ -3959,10 +4151,10 @@ def _scan_assign_val_end(
         not nul_bounds
         and no_quote_before is not None
         and val_start + 1 <= no_quote_before.get(first, -1)
+        and line_end == no_quote_before[first]
     ):
-      if line_end == no_quote_before[first]:
-        return val_start
-    if first == '"':
+      q_end = -1
+    elif first == '"':
       q_end = _find_unescaped_dq_cached(
           text, val_start + 1, line_end, quote_find_cache
       )
@@ -3971,7 +4163,130 @@ def _scan_assign_val_end(
     if q_end == -1:
       if not nul_bounds and no_quote_before is not None:
         no_quote_before[first] = line_end
-      return val_start
+      dq_open, sq_open = (
+          _advance_cli_quote_cursor(text, quote_cursor, val_start)
+          if quote_cursor is not None
+          else (0, 0)
+      )
+      if (
+          (first == '"' and dq_open) or (first == "'" and sq_open)
+      ) and _is_closing_boundary(text, val_start + 1, line_end, first):
+        return val_start
+      outer_q = (
+          "'"
+          if (first == '"' and sq_open)
+          else ('"' if (first == "'" and dq_open) else "")
+      )
+      if outer_q:
+        outer_end = (
+            _find_unescaped_dq_cached(
+                text, val_start + 1, line_end, quote_find_cache
+            )
+            if outer_q == '"'
+            else _find_cached(
+                text, outer_q, val_start + 1, line_end, quote_find_cache
+            )
+        )
+        if outer_end != -1:
+          return outer_end
+      if line_end < n and text[line_end] in "\r\n":
+        ml_start = line_end + (
+            2
+            if text[line_end] == "\r"
+            and line_end + 1 < n
+            and text[line_end + 1] == "\n"
+            else 1
+        )
+        if ml_start < n:
+          ml_limit = n
+          if outer_q:
+            ml_outer = (
+                _find_unescaped_dq_cached(
+                    text, ml_start, n, quote_find_cache, cache_key='ml_u"'
+                )
+                if outer_q == '"'
+                else _find_cached(
+                    text,
+                    outer_q,
+                    ml_start,
+                    n,
+                    quote_find_cache,
+                    cache_key="ml_'",
+                )
+            )
+            if ml_outer != -1:
+              ml_limit = ml_outer
+          ml_end = (
+              _find_unescaped_dq_cached(
+                  text, ml_start, ml_limit, quote_find_cache, cache_key='ml_u"'
+              )
+              if first == '"'
+              else _find_cached(
+                  text,
+                  first,
+                  ml_start,
+                  ml_limit,
+                  quote_find_cache,
+                  cache_key="ml_'",
+              )
+          )
+          if ml_end != -1:
+            after_ml = ml_end + 1
+            ml_is_closer = (
+                after_ml >= n
+                or text[after_ml].isspace()
+                or text[after_ml] in _CLOSER_BOUNDARY_CHARS
+                or text[after_ml] in ";|&<>"
+                or (bool(outer_q) and text[after_ml] == outer_q)
+            )
+            prev_ch = text[ml_end - 1]
+            is_opener_prev = prev_ch in (
+                "=",
+                ":",
+                " ",
+                "\t",
+                "\r",
+                "\n",
+                "(",
+                "[",
+                "{",
+                ",",
+                "+",
+                "/",
+                "-",
+                "'",
+                '"',
+            )
+            ml_valid = False
+            if ml_is_closer:
+              looks_like_line_opener = False
+              if prev_ch in ("=", ":", " ", "\t", "\r", "\n", "(", "[", "{", ","):
+                ml_line_end = min(_line_stop(text, after_ml), ml_limit)
+                same_line_pair = (
+                    _find_unescaped_dq_cached(text, after_ml, ml_line_end, None)
+                    if first == '"'
+                    else text.find(first, after_ml, ml_line_end)
+                )
+                if same_line_pair != -1:
+                  looks_like_line_opener = True
+              ml_valid = not looks_like_line_opener
+            elif not is_opener_prev:
+              ml_line_end = min(_line_stop(text, after_ml), ml_limit)
+              same_line_pair = (
+                  _find_unescaped_dq_cached(text, after_ml, ml_line_end, None)
+                  if first == '"'
+                  else text.find(first, after_ml, ml_line_end)
+              )
+              ml_valid = same_line_pair == -1
+            if ml_valid:
+              if quote_cursor is not None and ml_end + 1 > quote_cursor[0]:
+                quote_cursor[0] = ml_end + 1
+                quote_cursor[1] = 1 if outer_q == '"' else 0
+                quote_cursor[2] = 1 if outer_q == "'" else 0
+              return ml_end + 1
+      if val_start + 1 >= line_end:
+        return val_start
+      return line_end
     return q_end + 1
 
   i = val_start
@@ -4447,8 +4762,10 @@ def _collect_redaction_spans(
         pos = sm.end()
         continue
       val_end_limit = n
+      is_quoted_val = cur < n and text[cur] in ('"', "'")
+      min_payload_end = cur + (7 if is_quoted_val else 6)
       if nul_bounds:
-        nb_idx = bisect_left(nul_bounds, cur + 6)
+        nb_idx = bisect_left(nul_bounds, min_payload_end)
         if nb_idx < len(nul_bounds) and nul_bounds[nb_idx] < val_end_limit:
           val_end_limit = nul_bounds[nb_idx]
       vm = _BEARER_BASIC_VAL_RE.match(text, cur, val_end_limit)
@@ -4456,20 +4773,14 @@ def _collect_redaction_spans(
           vm is None
           and nul_bounds
           and val_end_limit < n
-          and cur < val_end_limit
-          and text[cur] in ('"', "'")
+          and is_quoted_val
       ):
         # Only when a NUL boundary clipped inside a quoted Bearer/Basic token
         # (e.g. 'Bearer "abcdef\x00"') match the unquoted token body up to that
         # NUL boundary, never partial words inside ordinary multi-word prose.
-        inner_limit = n
-        nb_inner = bisect_left(nul_bounds, cur + 7)
-        if nb_inner < len(nul_bounds) and nul_bounds[nb_inner] < inner_limit:
-          inner_limit = nul_bounds[nb_inner]
-        if inner_limit < n:
-          inner_vm = _BEARER_BASIC_VAL_RE.match(text, cur + 1, inner_limit)
-          if inner_vm is not None and inner_vm.end() == inner_limit:
-            vm = inner_vm
+        inner_vm = _BEARER_BASIC_VAL_RE.match(text, cur + 1, val_end_limit)
+        if inner_vm is not None and inner_vm.end() == val_end_limit:
+          vm = inner_vm
       if vm is None:
         pos = cur
         continue
@@ -4732,8 +5043,10 @@ def _collect_redaction_spans(
     prior_ends = [e for _, e in prior_intervals]
     n_prior = len(prior_starts)
     p_idx = 0
+    prev_env_end = 0
     env_line_cache = [-1]
     env_no_quote: dict[str, int] = {}
+    env_quote_cursor = [0, 0, 0]
     env_quote_find_cache: dict[str, tuple[int, int]] = {}
     pos = 0
     while pos < n:
@@ -4758,9 +5071,12 @@ def _collect_redaction_spans(
         ):
           break
         key_start -= 1
-      # Clamp past any preceding already-redacted span (e.g. ghp_...token=sec).
+      # Clamp past any preceding already-redacted span (e.g. ghp_...token=sec
+      # or a prior ENV secret value adjacent across a NUL record boundary).
       if p_idx > 0 and prior_ends[p_idx - 1] > key_start and prior_ends[p_idx - 1] <= key_end:
         key_start = max(key_start, prior_ends[p_idx - 1])
+      if prev_env_end > key_start and prev_env_end <= key_end:
+        key_start = prev_env_end
       if key_end - key_start < 2:
         pos = eq + 1
         continue
@@ -4828,6 +5144,7 @@ def _collect_redaction_spans(
           env_no_quote,
           nul_bounds,
           stop_at_start_nul=True,
+          quote_cursor=env_quote_cursor,
           quote_find_cache=env_quote_find_cache,
       )
       if val_end <= val_start:
@@ -4841,6 +5158,7 @@ def _collect_redaction_spans(
         pos = val_end
         continue
       spans.append((val_start, val_end, REDACTED, 1, 1))
+      prev_env_end = val_end
       pos = val_end
 
   if priority_offset:
@@ -4937,6 +5255,206 @@ def _collect_dual_view_spans(
   return all_spans
 
 
+def _preceding_token_is_argv_boundary(text: str, nul_pos: int) -> bool:
+  """True when the token before ``nul_pos`` is a completed flag/assignment/path/token."""
+  prev_end = nul_pos
+  while prev_end > 0 and text[prev_end - 1] == "\x00":
+    prev_end -= 1
+  if prev_end == 0:
+    return False
+  prev_ch = text[prev_end - 1]
+  if prev_ch not in _ENV_KEY_CHARS:
+    return True
+  arg_start = prev_end
+  arg_floor = max(0, prev_end - 128)
+  has_eq_or_sep = False
+  while arg_start > arg_floor:
+    ch = text[arg_start - 1]
+    if ch == "\x00" or ch.isspace():
+      break
+    if ch in ("=", "/", "\\"):
+      has_eq_or_sep = True
+    arg_start -= 1
+  if has_eq_or_sep:
+    return True
+  if text.startswith("--", arg_start) and prev_end - arg_start >= 4:
+    return True
+  if (
+      prev_end - arg_start >= 2
+      and text[arg_start] == "-"
+      and text[arg_start + 1].isalpha()
+  ):
+    return True
+  return False
+
+
+def _is_confirmed_nul_arg_boundary(
+    text: str, nul_pos: int, *, allow_redacted_sensitive_kv: bool = False
+) -> bool:
+  """True when a NUL outside quotes starts a confirmed CLI flag or safe key=val arg.
+
+  When ``allow_redacted_sensitive_kv`` is True (used post-redaction in
+  ``_replace_confirmed_nul_boundaries_with_space``), also treats a NUL before a
+  complete already-redacted sensitive assignment (including NUL-split keys like
+  ``API\\0KEY=[REDACTED]``) following a flag, assignment, path, or non-key token
+  as a space boundary while keeping NUL-split sensitive keys themselves
+  collapsed.
+  """
+  n = len(text)
+  nxt = nul_pos + 1
+  if nxt >= n:
+    return False
+  if _CLI_FLAG_NAME_RE.match(text, nxt) is not None:
+    return True
+  kv_key = _match_diag_kv_prefix(text, nxt, n)
+  if kv_key is None:
+    if not allow_redacted_sensitive_kv:
+      return False
+    if not text[nxt].isalnum():
+      return False
+    # Check if `nxt` begins a NUL-split already-redacted sensitive assignment
+    # such as `API\x00KEY=[REDACTED]` after a confirmed preceding argv token.
+    scan_i = nxt
+    scan_limit = min(n, nxt + 64)
+    fwd_chars: list[str] = []
+    saw_inner_nul = False
+    while scan_i < scan_limit:
+      ch = text[scan_i]
+      if ch in _ENV_KEY_CHARS:
+        fwd_chars.append(ch)
+        scan_i += 1
+      elif ch == "\x00":
+        saw_inner_nul = True
+        scan_i += 1
+      else:
+        break
+    if not saw_inner_nul or len(fwd_chars) < 2:
+      return False
+    while scan_i < n and _is_horiz_ws(text[scan_i]):
+      scan_i += 1
+    if scan_i >= n or text[scan_i] != "=":
+      return False
+    val_pos = scan_i + 1
+    while val_pos < n and _is_horiz_ws(text[val_pos]):
+      val_pos += 1
+    if not text.startswith("[REDACTED", val_pos):
+      return False
+    fwd_key = "".join(fwd_chars)
+    if not (is_sensitive_key(fwd_key) or is_sensitive_key(fwd_key.lower())):
+      return False
+    return _preceding_token_is_argv_boundary(text, nul_pos)
+  raw_kv = text[nxt : nxt + len(kv_key)]
+  if not is_sensitive_key(kv_key):
+    seg_end = nul_pos
+    prev_floor = max(0, nul_pos - 64)
+    prev_segs: list[str] = []
+    while seg_end > prev_floor:
+      while seg_end > prev_floor and text[seg_end - 1] == "\x00":
+        seg_end -= 1
+      seg_start = seg_end
+      while seg_start > prev_floor and text[seg_start - 1] in _ENV_KEY_CHARS:
+        seg_start -= 1
+      if seg_start == seg_end:
+        break
+      seg = text[seg_start:seg_end]
+      if seg.startswith("--"):
+        break
+      if (
+          seg_start > 0
+          and not text[seg_start - 1].isspace()
+          and text[seg_start - 1] != "\x00"
+      ):
+        break
+      prev_segs.append(seg)
+      combined_orig = "".join(reversed(prev_segs)) + raw_kv
+      if is_sensitive_key(combined_orig) or is_sensitive_key(
+          combined_orig.lower()
+      ):
+        return False
+      if seg_start == 0 or text[seg_start - 1] != "\x00":
+        break
+      seg_end = seg_start - 1
+    return True
+  if not allow_redacted_sensitive_kv:
+    return False
+  if not kv_key[0].isalnum():
+    return False
+  eq_pos = nxt + len(kv_key)
+  while eq_pos < n and _is_horiz_ws(text[eq_pos]):
+    eq_pos += 1
+  if eq_pos >= n or text[eq_pos] != "=":
+    return False
+  val_pos = eq_pos + 1
+  while val_pos < n and _is_horiz_ws(text[val_pos]):
+    val_pos += 1
+  if not text.startswith("[REDACTED", val_pos):
+    return False
+  return _preceding_token_is_argv_boundary(text, nul_pos)
+
+
+def _replace_confirmed_nul_boundaries_with_space(text: str) -> str:
+  """Replaces confirmed NUL argv boundaries outside quotes with spaces."""
+  if "\x00" not in text:
+    return text
+  out: list[str] = []
+  n = len(text)
+  dq_open = False
+  sq_open = False
+  escaped = False
+  prev_emitted = ""
+  for i, ch in enumerate(text):
+    if ch == "\x00" and not dq_open and not sq_open:
+      is_sep = _is_confirmed_nul_arg_boundary(
+          text, i, allow_redacted_sensitive_kv=True
+      )
+      if not is_sep and text.startswith("[REDACTED", i + 1):
+        close_b = text.find("]", i + 1, min(n, i + 80))
+        if close_b != -1:
+          after_r = close_b + 1
+          clean_after = (
+              after_r >= n
+              or text[after_r].isspace()
+              or (
+                  text[after_r] == "\x00"
+                  and _is_confirmed_nul_arg_boundary(
+                      text, after_r, allow_redacted_sensitive_kv=True
+                  )
+              )
+          )
+          if clean_after:
+            # Preserve space between a preceding `--flag` and `[REDACTED...]`.
+            prev_s = i
+            prev_floor = max(0, i - 68)
+            while prev_s > prev_floor and text[prev_s - 1] in _ENV_KEY_CHARS:
+              prev_s -= 1
+            if i - prev_s >= 4 and text.startswith("--", prev_s):
+              is_sep = True
+      if is_sep:
+        out.append(" ")
+        prev_emitted = " "
+        continue
+      out.append(ch)
+      continue
+    out.append(ch)
+    if ch in _VERT_WS_CHARS:
+      dq_open = False
+      sq_open = False
+      escaped = False
+    elif escaped:
+      escaped = False
+    elif ch == "\\" and not sq_open:
+      escaped = True
+    elif ch == '"' and not sq_open:
+      dq_open = not dq_open
+    elif ch == "'" and not dq_open:
+      if sq_open:
+        sq_open = False
+      elif not prev_emitted or not prev_emitted.isalnum():
+        sq_open = True
+    prev_emitted = ch
+  return "".join(out)
+
+
 def _strip_diagnostic_controls_with_map(text: str) -> tuple[str, list[int]]:
   """Strips ANSI escapes (to space) and control chars with orig-index map.
 
@@ -4996,8 +5514,7 @@ def _strip_diagnostic_controls_with_map(text: str) -> tuple[str, list[int]]:
             ch == "\x00"
             and not dq_open
             and not sq_open
-            and i + 1 < n
-            and _CLI_FLAG_NAME_RE.match(text, i + 1)
+            and _is_confirmed_nul_arg_boundary(text, i)
         ):
           out_chars.append("\n")
           char_to_orig.append(-1)
@@ -5136,6 +5653,68 @@ def sanitize_string(
   return redacted
 
 
+def _normalize_diagnostic_uni_line_seps(text: str) -> str:
+  """Converts U+2028/U+2029 to LF outside closed same-line quotes in O(n) time."""
+  if "\u2028" not in text and "\u2029" not in text:
+    return text
+  out: list[str] = []
+  val_quote = ""
+  quote_has_non_ws = False
+  escaped = False
+  line_end = -1
+  quote_cache: dict[str, tuple[int, int]] = {}
+  for i, ch in enumerate(text):
+    if ch in ("\r", "\n"):
+      val_quote = ""
+      quote_has_non_ws = False
+      escaped = False
+      line_end = -1
+      quote_cache.clear()
+      out.append(ch)
+      continue
+    if ch in ("\u2028", "\u2029"):
+      if not val_quote:
+        out.append("\n")
+        continue
+      if line_end <= i:
+        line_end = _line_stop(text, i + 1)
+      close_at = (
+          _find_unescaped_dq_cached(text, i + 1, line_end, quote_cache)
+          if val_quote == '"'
+          else _find_cached(text, "'", i + 1, line_end, quote_cache)
+      )
+      if close_at != -1 or not quote_has_non_ws:
+        out.append(ch)
+        escaped = False
+      else:
+        val_quote = ""
+        quote_has_non_ws = False
+        escaped = False
+        out.append("\n")
+      continue
+    if val_quote:
+      if escaped:
+        escaped = False
+        quote_has_non_ws = True
+      elif ch == "\\" and val_quote == '"':
+        escaped = True
+        quote_has_non_ws = True
+      elif ch == val_quote:
+        val_quote = ""
+        quote_has_non_ws = False
+      elif not ch.isspace():
+        quote_has_non_ws = True
+    else:
+      if ch == '"':
+        val_quote = '"'
+        quote_has_non_ws = False
+      elif ch == "'" and _is_single_quote_opener(text, i):
+        val_quote = "'"
+        quote_has_non_ws = False
+    out.append(ch)
+  return "".join(out)
+
+
 def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
   """Strips ANSI/control chars first, then redacts secrets for diagnostics."""
   if not text:
@@ -5148,14 +5727,15 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
     window = raw[:scan_limit]
     pre_cut = True
   # Pass 1: Normalize horizontal tabs and printable Unicode spaces while
-  # keeping line boundaries (\r, \n, U+2028/2029 -> \n) intact so line-bounded
-  # redactors (HTTP headers and clipped mapping previews) never swallow a
-  # following diagnostic line. Collapse contiguous UTF-16LE/BE NUL-interleaved
-  # runs while keeping remaining ANSI/inline control characters intact for
-  # dual-view + control-stripped span merging.
+  # keeping line boundaries (\r, \n, and unquoted/unclosed U+2028/2029 -> \n)
+  # intact so line-bounded redactors (HTTP headers and clipped mapping previews)
+  # never swallow a following diagnostic line while closed quoted values
+  # containing U+2028/2029 stay intact. Collapse contiguous UTF-16LE/BE
+  # NUL-interleaved runs while keeping remaining ANSI/inline control characters
+  # intact for dual-view + control-stripped span merging.
   cleaned = _DIAGNOSTIC_HWS_RE.sub(" ", window)
   if "\u2028" in cleaned or "\u2029" in cleaned:
-    cleaned = cleaned.replace("\u2028", "\n").replace("\u2029", "\n")
+    cleaned = _normalize_diagnostic_uni_line_seps(cleaned)
   if "\x00" in cleaned:
     cleaned = _collapse_nul_interleaved(cleaned)
   had_line_break = bool(_LINE_BREAK_RE.search(cleaned))
@@ -5172,6 +5752,8 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
     cleaned = _redact_diagnostic_pass(cleaned, include_headers=False)
   if "\x1b" in cleaned:
     cleaned = _ANSI_ESCAPE_RE.sub(" ", cleaned)
+  if "\x00" in cleaned:
+    cleaned = _replace_confirmed_nul_boundaries_with_space(cleaned)
   cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
   cleaned = " ".join(cleaned.split())
   if max_chars > 0 and (len(cleaned) > max_chars or pre_cut):

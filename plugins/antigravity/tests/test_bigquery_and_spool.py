@@ -2810,6 +2810,97 @@ class RedactDiagnosticTests(unittest.TestCase):
         self.assertNotIn(password_val, truncated)
         self.assertNotIn(token_val, truncated)
 
+    def test_token_command_stderr_utf16_bom_invalid_utf8_and_nul_retry_flags(
+        self,
+    ) -> None:
+        """Helper stderr with UTF-16 BOM, raw invalid UTF-8 bytes, or NUL-delimited
+        argv flags never raises UnicodeDecodeError, redacts secrets, and keeps
+        diagnostic flags intact across retry and error-log passes."""
+        import state as state_mod  # noqa: PLC0415
+
+        # 1. Real subprocess emitting UTF-16LE BOM, UTF-16BE BOM, and raw invalid UTF-8.
+        binary_cases = (
+            (
+                "utf16le_bom",
+                b"\xff\xfe" + "Authorization: Bearer utf16le_secret_999".encode("utf-16-le"),
+                "utf16le_secret_999",
+            ),
+            (
+                "utf16be_bom",
+                b"\xfe\xff" + "Authorization: Bearer utf16be_secret_888".encode("utf-16-be"),
+                "utf16be_secret_888",
+            ),
+            (
+                "raw_invalid_utf8",
+                b"\x80\xff helper failed --api-key=raw_bad_utf8_secret_777 \xfe\x81",
+                "raw_bad_utf8_secret_777",
+            ),
+        )
+        for label, raw_bytes, secret in binary_cases:
+            with self.subTest(stderr_case=label):
+                cmd = [
+                    sys.executable,
+                    "-c",
+                    f"import sys; sys.stderr.buffer.write({raw_bytes!r}); sys.exit(1)",
+                ]
+                tp = bigquery_rest.TokenProvider(access_token_command=cmd, env={})
+                with self.assertRaises(bigquery_rest.TokenError) as cm:
+                    tp.get_token(force_refresh=True)
+                msg = str(cm.exception)
+                self.assertNotIn(secret, msg)
+                self.assertIn("[REDACTED]", msg)
+
+        # 2. NUL-delimited helper stderr survives retry pass + append_error_log intact.
+        nul_stderr = b"--api-key=SUPER_SECRET_KEY\x00--project=demo\x00--verbose\x00requests=7"
+        cmd_nul = [
+            sys.executable,
+            "-c",
+            f"import sys; sys.stderr.buffer.write({nul_stderr!r}); sys.exit(1)",
+        ]
+        tp_nul = bigquery_rest.TokenProvider(access_token_command=cmd_nul, env={})
+        with self.assertRaises(bigquery_rest.TokenError) as cm_nul:
+            tp_nul.get_token(force_refresh=True)
+        pass1_msg = str(cm_nul.exception)
+        pass2_msg = bigquery_rest.redact_diagnostic(pass1_msg, max_chars=300)
+        for msg in (pass1_msg, pass2_msg):
+            self.assertNotIn("SUPER_SECRET_KEY", msg)
+            self.assertIn("--api-key=[REDACTED] --project=demo --verbose requests=7", msg)
+        with tempfile.TemporaryDirectory(prefix="bqaa_nul_retry_") as td:
+            state_mod.append_error_log(Path(td), pass2_msg)
+            log_txt = (Path(td) / "errors.log").read_text(encoding="utf-8")
+            self.assertNotIn("SUPER_SECRET_KEY", log_txt)
+            self.assertIn("--api-key=[REDACTED] --project=demo --verbose requests=7", log_txt)
+
+        # 3. UTF-8 BOM stripped cleanly while preserving UTF-32/16 BOM priority
+        # and replacement characters for truncated/invalid byte sequences.
+        self.assertEqual(
+            bigquery_rest._decode_process_output(b"\xef\xbb\xbftok\n").strip(),
+            "tok",
+        )
+        self.assertEqual(
+            bigquery_rest._decode_process_output(
+                b"\xff\xfe\x00\x00" + "ok32".encode("utf-32-le")
+            ),
+            "ok32",
+        )
+        self.assertIn(
+            "\ufffd",
+            bigquery_rest._decode_process_output(
+                b"\xff\xfe" + "ok".encode("utf-16-le") + b"\x41"
+            ),
+        )
+        self.assertIn(
+            "\ufffd",
+            bigquery_rest._decode_process_output(b"\x80\xffinvalid"),
+        )
+        cmd_utf8_bom = [
+            sys.executable,
+            "-c",
+            r"import sys; sys.stdout.buffer.write(b'\xef\xbb\xbfbom_tok_123\n')",
+        ]
+        tp_bom = bigquery_rest.TokenProvider(access_token_command=cmd_utf8_bom, env={})
+        self.assertEqual(tp_bom.get_token(force_refresh=True), "bom_tok_123")
+
 
 class SpoolSecurityAndLockTests(unittest.TestCase):
     def setUp(self) -> None:
