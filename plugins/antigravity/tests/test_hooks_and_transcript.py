@@ -14201,12 +14201,16 @@ class TestParityAndTranscript(unittest.TestCase):
         {"pending_files": 0, "quarantined_files": 4},
     )
 
-    # Also test O_CREAT|O_EXCL copy fallback when os.link raises EXDEV.
+    # Also test O_CREAT|O_EXCL copy fallback when os.link raises EXDEV,
+    # verifying both collision safety and preservation of original mtime
+    # (so EXDEV copy does not grant an extra cleanup TTL).
     exdev_name = f"outbox-{digest}-1700000020003-dead3333.json"
     exdev_existing = state_dir / f"quarantined-{exdev_name}"
     exdev_existing.write_text('{"preserve":"exdev"}\n', encoding="utf-8")
     exdev_src = state_dir / exdev_name
     exdev_src.write_text('{"payload":"from-exdev"}\n', encoding="utf-8")
+    exdev_old_mtime = time.time() - 86400.0 * 5.0
+    os.utime(exdev_src, (exdev_old_mtime, exdev_old_mtime))
     with mock.patch.object(
         state_mod.os, "link", side_effect=OSError(errno.EXDEV, "Cross-device link")
     ):
@@ -14216,10 +14220,55 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertFalse(exdev_src.exists())
     self.assertEqual(exdev_existing.read_text(encoding="utf-8"), '{"preserve":"exdev"}\n')
     self.assertEqual(q_exdev.read_text(encoding="utf-8"), '{"payload":"from-exdev"}\n')
+    self.assertLess(
+        abs(os.lstat(q_exdev).st_mtime - exdev_old_mtime),
+        1.0,
+        "EXDEV quarantine copy must preserve original file mtime",
+    )
     self.assertEqual(
         state_mod.outbox_status(state_dir),
         {"pending_files": 0, "quarantined_files": 6},
     )
+
+    # Symlink blockers at the default quarantine path (both normal os.link and
+    # EXDEV O_CREAT|O_EXCL|O_NOFOLLOW fallback) must never be overwritten or
+    # followed; quarantine lands at a unique suffixed sibling instead.
+    if os.name == "posix":
+      sentinel_target = self.root / "quarantine_symlink_target.txt"
+      sentinel_target.write_text("sentinel-do-not-clobber\n", encoding="utf-8")
+      for sym_label, use_exdev, seq_suffix in (
+          ("link_symlink_blocker", False, "1700000020004-dead4444"),
+          ("exdev_symlink_blocker", True, "1700000020005-dead5555"),
+      ):
+        with self.subTest(symlink_case=sym_label):
+          sym_ob_name = f"outbox-{digest}-{seq_suffix}.json"
+          sym_blocker = state_dir / f"quarantined-{sym_ob_name}"
+          sym_blocker.symlink_to(sentinel_target)
+          sym_src = state_dir / sym_ob_name
+          sym_src.write_text(f'{{"payload":"{sym_label}"}}\n', encoding="utf-8")
+          if use_exdev:
+            with mock.patch.object(
+                state_mod.os,
+                "link",
+                side_effect=OSError(errno.EXDEV, "Cross-device link"),
+            ):
+              q_sym = state_mod._quarantine_outbox_file(state_dir, sym_src, sym_ob_name)
+          else:
+            q_sym = state_mod._quarantine_outbox_file(state_dir, sym_src, sym_ob_name)
+          self.assertIsNotNone(q_sym)
+          self.assertNotEqual(q_sym, sym_blocker)
+          self.assertTrue(sym_blocker.is_symlink())
+          self.assertEqual(
+              sentinel_target.read_text(encoding="utf-8"),
+              "sentinel-do-not-clobber\n",
+          )
+          self.assertFalse(sym_src.exists())
+          self.assertEqual(
+              q_sym.read_text(encoding="utf-8"),
+              f'{{"payload":"{sym_label}"}}\n',
+          )
+          sym_blocker.unlink()
+          q_sym.unlink()
 
     # cleanup_stale_states reaps expired suffixed quarantined files cleanly.
     old_ts = time.time() - 3600.0

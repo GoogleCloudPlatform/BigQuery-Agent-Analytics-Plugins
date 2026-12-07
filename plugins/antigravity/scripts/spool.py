@@ -563,22 +563,37 @@ def enqueue_rows(
         # a crash between publish and cleanup is deduplicated by BigQuery insertId
         # and cleaned up on the next retry.
         #
-        # Legacy old_total probing stays strictly O(1) bounded per batch:
-        #   - Default range: [idx + 1, min(4096, max(len(rows), len(batches), 64))]
-        #   - High-index sibling window: for legacy batches with old_total > 4096
-        #     (or higher than the default range), probes a bounded 64-value window
-        #     starting at max_seen_idx + 1 (and idx + 1 for high-index entries)
-        #     in descending idx order so the highest surviving sibling discovers
-        #     matched_legacy_total first.
-        #   - Hard total probe cap: at most 8192 SHA-256 candidate probes across
-        #     all unmatched entries per enqueue_rows call (1-probe verification
-        #     against an already-discovered matched_legacy_total stays enabled).
+        # Legacy old_total probing stays strictly O(1) bounded per batch
+        # (at most 8192 SHA-256 candidate probes across all unmatched entries
+        # per enqueue_rows call; 1-probe verification against an already-
+        # discovered matched_legacy_total stays enabled):
+        #   1. Default-range pass FIRST (reserved budget <= 4096 probes):
+        #      scans low-index candidates (idx < default_max_legacy_total,
+        #      descending idx order) across [idx + 1, default_max_legacy_total]
+        #      so many non-matching high-index decoy files under the same
+        #      prefix cannot starve default-range legacy cleanup.
+        #   2. High-index sibling 64-wide window pass (descending idx order):
+        #      probes [idx + 1, idx + 64] per unmatched candidate so high-index
+        #      suffix survivors with old_total > 4096 discover
+        #      matched_legacy_total quickly even alongside an unrelated
+        #      larger-index colliding file.
+        #   2b. Default-range resume pass (remaining global 8192-probe budget):
+        #      resumes any low-index candidates paused at the 4096-probe Pass 1
+        #      cap before Pass 3 starts, preserving full 8192-probe default-
+        #      range reach when low-index decoys are present.
+        #   3. Contiguous extended pass shared round-robin across up to the top
+        #      3 unmatched candidates (descending idx): spends any remaining
+        #      probe budget upward above idx + 64 so partially drained batches
+        #      whose surviving siblings sit > 63 below old_total (e.g.
+        #      old_total=5000 with survivors at 0 and 2500/4935) still resolve
+        #      even alongside a higher-index colliding-prefix decoy.
         prefix = f"{clean_bid}-b"
         stale_targets: list[tuple[Path, int, int]] = []
         legacy_candidates: list[tuple[int, str, Path, int, int]] = []
         default_max_legacy_total = min(4096, max(len(rows), len(batches), 64))
         legacy_sibling_window = 64
         legacy_max_total_probes = 8192
+        default_pass_budget = min(legacy_max_total_probes // 2, 4096)
         try:
             with open_dir_entries(dest) as entries:
                 for entry in entries:
@@ -622,61 +637,126 @@ def enqueue_rows(
             stale_targets = []
             legacy_candidates = []
         if legacy_candidates:
-            # Scan descending by idx_val so the highest surviving sibling hits
-            # old_total == idx_val + 1 immediately even when old_total > 4096
-            # or an unrelated colliding-prefix file has a larger index.
             legacy_candidates.sort(key=lambda item: item[0], reverse=True)
-            max_seen_idx = legacy_candidates[0][0]
             matched_legacy_total: int | None = None
             probes_used = 0
-            for idx_val, digest_part, cand_path, cand_dev, cand_ino in legacy_candidates:
-                is_stale = False
+            probed_by_pos: list[set[int]] = [set() for _ in legacy_candidates]
+            stale_flags: list[bool] = [False] * len(legacy_candidates)
+
+            def _try_probe(pos: int, old_total: int, budget: int) -> bool:
+                nonlocal matched_legacy_total, probes_used
+                idx_v, dig_p = legacy_candidates[pos][0], legacy_candidates[pos][1]
                 if (
                     matched_legacy_total is not None
-                    and idx_val < matched_legacy_total
-                    and hashlib.sha256(
-                        f"{batch_id}:{idx_val}:{matched_legacy_total}".encode(
-                            "utf-8"
-                        )
-                    ).hexdigest()[:16]
-                    == digest_part
+                    or probes_used >= budget
+                    or old_total <= idx_v
+                    or old_total in probed_by_pos[pos]
                 ):
-                    is_stale = True
-                elif probes_used < legacy_max_total_probes:
-                    seen_totals: set[int] = set()
-                    probe_ranges: list[range] = []
-                    high_start = max(idx_val + 1, max_seen_idx + 1)
-                    probe_ranges.append(
-                        range(high_start, high_start + legacy_sibling_window)
-                    )
-                    if idx_val + 1 < high_start and idx_val >= default_max_legacy_total:
-                        probe_ranges.append(
-                            range(idx_val + 1, idx_val + 1 + legacy_sibling_window)
-                        )
-                    if idx_val < default_max_legacy_total:
-                        probe_ranges.append(
-                            range(idx_val + 1, default_max_legacy_total + 1)
-                        )
-                    for rng in probe_ranges:
-                        for old_total in rng:
-                            if old_total in seen_totals:
-                                continue
-                            if probes_used >= legacy_max_total_probes:
-                                break
-                            seen_totals.add(old_total)
-                            probes_used += 1
-                            legacy_digest = hashlib.sha256(
-                                f"{batch_id}:{idx_val}:{old_total}".encode(
-                                    "utf-8"
-                                )
-                            ).hexdigest()[:16]
-                            if digest_part == legacy_digest:
-                                matched_legacy_total = old_total
-                                is_stale = True
-                                break
-                        if is_stale or probes_used >= legacy_max_total_probes:
+                    return False
+                probed_by_pos[pos].add(old_total)
+                probes_used += 1
+                legacy_digest = hashlib.sha256(
+                    f"{batch_id}:{idx_v}:{old_total}".encode("utf-8")
+                ).hexdigest()[:16]
+                if dig_p == legacy_digest:
+                    matched_legacy_total = old_total
+                    stale_flags[pos] = True
+                    return True
+                return False
+
+            # Pass 1: default-range scan on low-index candidates first
+            # (descending idx) under its own reserved budget so high-index
+            # decoys cannot starve low-index legacy files.
+            low_positions = [
+                pos
+                for pos in range(len(legacy_candidates))
+                if legacy_candidates[pos][0] < default_max_legacy_total
+            ]
+            for pos in low_positions:
+                if matched_legacy_total is not None or probes_used >= default_pass_budget:
+                    break
+                idx_v = legacy_candidates[pos][0]
+                for old_total in range(idx_v + 1, default_max_legacy_total + 1):
+                    if _try_probe(pos, old_total, default_pass_budget):
+                        break
+                    if probes_used >= default_pass_budget:
+                        break
+
+            # Pass 2: bounded 64-wide window above each candidate (descending idx)
+            # so a suffix survivor above 4096 hits quickly even with an unrelated
+            # higher-index colliding file in the same directory.
+            if matched_legacy_total is None and probes_used < legacy_max_total_probes:
+                for pos, (idx_v, _, _, _, _) in enumerate(legacy_candidates):
+                    if matched_legacy_total is not None or probes_used >= legacy_max_total_probes:
+                        break
+                    for old_total in range(idx_v + 1, idx_v + 1 + legacy_sibling_window):
+                        if _try_probe(pos, old_total, legacy_max_total_probes):
                             break
-                if is_stale:
+                        if probes_used >= legacy_max_total_probes:
+                            break
+
+            # Pass 2b: resume any unfinished low-index default-range scans using
+            # the remaining global probe budget before Pass 3 starts.
+            if (
+                matched_legacy_total is None
+                and probes_used < legacy_max_total_probes
+                and low_positions
+            ):
+                for pos in low_positions:
+                    if matched_legacy_total is not None or probes_used >= legacy_max_total_probes:
+                        break
+                    idx_v = legacy_candidates[pos][0]
+                    for old_total in range(idx_v + 1, default_max_legacy_total + 1):
+                        if _try_probe(pos, old_total, legacy_max_total_probes):
+                            break
+                        if probes_used >= legacy_max_total_probes:
+                            break
+
+            # Pass 3: share remaining probe budget round-robin across up to the
+            # top 3 unmatched candidates contiguously upward above idx + 64 so a
+            # single higher-index decoy cannot monopolize Pass 3 and starve
+            # mid-batch survivors (e.g. old_total=5000 with {0, 2500} + b99999).
+            if matched_legacy_total is None and probes_used < legacy_max_total_probes:
+                pass3_positions = list(range(min(3, len(legacy_candidates))))
+                pass3_next = [
+                    legacy_candidates[pos][0] + 1 + legacy_sibling_window
+                    for pos in pass3_positions
+                ]
+                while (
+                    matched_legacy_total is None
+                    and probes_used < legacy_max_total_probes
+                ):
+                    for slot, pos in enumerate(pass3_positions):
+                        if (
+                            matched_legacy_total is not None
+                            or probes_used >= legacy_max_total_probes
+                        ):
+                            break
+                        cand_total = pass3_next[slot]
+                        while cand_total in probed_by_pos[pos]:
+                            cand_total += 1
+                        _try_probe(pos, cand_total, legacy_max_total_probes)
+                        pass3_next[slot] = cand_total + 1
+
+            # Final O(1)-per-entry verification against discovered matched_legacy_total.
+            if matched_legacy_total is not None:
+                for pos, (idx_v, dig_p, _, _, _) in enumerate(legacy_candidates):
+                    if stale_flags[pos] or idx_v >= matched_legacy_total:
+                        continue
+                    if (
+                        hashlib.sha256(
+                            f"{batch_id}:{idx_v}:{matched_legacy_total}".encode(
+                                "utf-8"
+                            )
+                        ).hexdigest()[:16]
+                        == dig_p
+                    ):
+                        stale_flags[pos] = True
+
+            for pos, (_, _, cand_path, cand_dev, cand_ino) in enumerate(
+                legacy_candidates
+            ):
+                if stale_flags[pos]:
                     stale_targets.append((cand_path, cand_dev, cand_ino))
         for stale_path, expected_dev, expected_ino in stale_targets:
             try:
