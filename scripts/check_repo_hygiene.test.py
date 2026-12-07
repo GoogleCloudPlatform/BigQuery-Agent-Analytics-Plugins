@@ -10868,9 +10868,12 @@ class TestWorkflowRunners(unittest.TestCase):
                         wrapper_strip_chars + "-–—/|=→*"
                     ).lower()
                     break
-                # Explicit tags and `branch<sep><name>` already returned above;
-                # gating the late generic-branch fallback on `not has_key_prefix`
-                # blocks bare/malformed key prefixes (e.g. `tag:`, `branch:`).
+                # Compact explicit tags and well-formed `branch<sep><name>`
+                # forms return above; any key-prefixed first token still
+                # reaching here is bare/malformed or already excluded by a
+                # later tag or version, so gating the generic-branch fallback
+                # on `not has_key_prefix` cannot suppress a real branch
+                # classification.
                 first_raw_key = first_tok.strip(explicit_tag_strip_chars).lower()
                 has_key_prefix = first_raw_key.startswith(
                     ("tag:", "tag=", "branch:", "branch=")
