@@ -12933,7 +12933,10 @@ class TestParityAndTranscript(unittest.TestCase):
     # Active Turn 2 state MUST remain completely uncorrupted.
     st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
     self.assertEqual(st_mid["current_call_index"], 1)
-    self.assertEqual(st_mid["llm_call_bounds"], {"0": {"min": 5}, "1": {"min": 7}})
+    self.assertEqual(
+        st_mid["llm_call_bounds"],
+        {"0": {"min": 5, "text_fallback": 1}, "1": {"min": 7}},
+    )
     self.assertEqual(st_mid["pending_llm_call_indices"], [0])
     self.assertEqual(st_mid["last_assistant_text"], "Call 0 reply.")
 

@@ -107,14 +107,17 @@ events:
 
 | Permission / Role | Scope | Why |
 | --- | --- | --- |
+| `bigquery.datasets.get` | Parent target dataset | Required for `tabledata.insertAll` streaming and `bqaa_agy.py doctor --live` (metadata-only; `doctor --live` requests `datasetView=METADATA`, so `bigquery.datasets.getIamPolicy` is not needed under fine-grained dataset ACLs) |
 | `bigquery.tables.updateData`, `bigquery.tables.get` | Target dataset or `agent_events` table | Stream rows via `tabledata.insertAll` |
 | `bigquery.tables.create` | Target dataset | Required only if `auto_create_table` is `true` (default) |
 
 If your administrator pre-creates `agent_events` using
 [`sql/agent_events_ddl.sql`](sql/agent_events_ddl.sql) and sets
-`"auto_create_table": false`, writers need only `bigquery.tables.updateData` and
-`bigquery.tables.get` (never `bigquery.tables.getData` if writers should not
-read team prompts).
+`"auto_create_table": false`, writers need `bigquery.datasets.get` on the
+parent dataset plus `bigquery.tables.updateData` and `bigquery.tables.get` on
+the `agent_events` table (never `bigquery.tables.getData` if writers should not
+read team prompts; see Recipe A in
+[`examples/README.md`](examples/README.md)).
 
 ## Installation
 

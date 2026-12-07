@@ -581,12 +581,16 @@ def dataset_url(
     dataset: str,
     *,
     api_base: str = DEFAULT_API_BASE,
+    dataset_view: str | None = None,
 ) -> str:
     base = api_base.rstrip("/")
-    return (
+    url = (
         f"{base}/projects/{quote(gcp_project, safe='')}"
         f"/datasets/{quote(dataset, safe='')}"
     )
+    if dataset_view:
+        url = f"{url}?{urlencode({'datasetView': dataset_view})}"
+    return url
 
 
 def table_url(
@@ -1229,7 +1233,12 @@ class BigQueryRestClient:
         try:
             ds_resp = self._authed_request(
                 "GET",
-                dataset_url(gcp_project, dataset, api_base=self.api_base),
+                dataset_url(
+                    gcp_project,
+                    dataset,
+                    api_base=self.api_base,
+                    dataset_view="METADATA",
+                ),
                 token=token,
             )
             if 200 <= ds_resp.status < 300:

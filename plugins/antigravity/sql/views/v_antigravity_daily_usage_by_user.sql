@@ -15,8 +15,9 @@
 -- Daily Antigravity usage rolled up by (event_date, user_id, agy_project).
 --
 -- Deploy `v_antigravity_events_dedup.sql` before deploying this view.
--- Replace {PROJECT} and {DATASET} before running with
--- `bq query --use_legacy_sql=false`.
+-- Replace {PROJECT}, {RAW_DATASET} (same as {DATASET} for single-dataset
+-- setups, or your raw dataset for separate Authorized Views isolation), and
+-- {DATASET} before running with `bq query --use_legacy_sql=false`.
 
 CREATE OR REPLACE VIEW `{PROJECT}.{DATASET}.v_antigravity_daily_usage_by_user`
 OPTIONS (
@@ -37,7 +38,7 @@ WITH user_events_cte AS (
     cache_creation_input_token_count,
     candidates_token_count,
     total_token_count
-  FROM `{PROJECT}.{DATASET}.v_antigravity_events_dedup`
+  FROM `{PROJECT}.{RAW_DATASET}.v_antigravity_events_dedup`
 )
 SELECT
   event_date,

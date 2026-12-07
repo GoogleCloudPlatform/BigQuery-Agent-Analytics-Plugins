@@ -330,7 +330,8 @@ def steps_to_rows(
     transcript_emitted_user_hashes: list[str] | None = None,
     step_tool_meta: Mapping[str, Mapping[str, Any]] | None = None,
     pending_planner_tool_names: list[str] | None = None,
-    planner_call_indices: list[int] | None = None,
+    planner_call_indices: list[int | None] | None = None,
+    planner_call_inferred: list[bool] | None = None,
     emitted_planner_meta: list[dict[str, int | None]] | None = None,
     hook_context: Mapping[str, Any] | None = None,
     writer_mode: str = "hook+transcript",
@@ -443,6 +444,7 @@ def steps_to_rows(
       t_id, inv_id, p_span = _ensure_turn_ids(bump=False)
       planner_tool_queue.clear()
       call_index_val: int | None = None
+      call_index_inferred = False
       raw_step_call = step.get("call_index")
       if (
           isinstance(raw_step_call, int)
@@ -453,12 +455,18 @@ def steps_to_rows(
       elif planner_call_indices is not None:
         if planner_call_indices:
           cand_call = planner_call_indices.pop(0)
+          cand_inferred = (
+              bool(planner_call_inferred.pop(0))
+              if planner_call_inferred
+              else False
+          )
           if (
               isinstance(cand_call, int)
               and not isinstance(cand_call, bool)
               and cand_call >= 0
           ):
             call_index_val = cand_call
+            call_index_inferred = cand_inferred
       elif isinstance(hook_context, Mapping):
         raw_ctx_call = hook_context.get("invocationNum")
         if (
@@ -532,6 +540,7 @@ def steps_to_rows(
         attrs["step_index"] = step_idx
       if call_index_val is not None:
         attrs["call_index"] = call_index_val
+        attrs["call_index_inferred"] = bool(call_index_inferred)
       model_name = str(step.get("model") or fallback_model or "")
       if model_name:
         attrs["model"] = model_name

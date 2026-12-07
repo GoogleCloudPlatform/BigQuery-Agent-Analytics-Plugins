@@ -656,6 +656,7 @@ def _record_llm_call_bound(
     *,
     min_step: int | None = None,
     exact_step: int | None = None,
+    text_fallback: bool = False,
 ) -> None:
   if call_idx is None or isinstance(call_idx, bool) or call_idx < 0:
     return
@@ -698,6 +699,8 @@ def _record_llm_call_bound(
     if not has_existing_min or exact_step >= existing_min:
       entry["exact"] = exact_step
       entry["min"] = exact_step
+  if text_fallback:
+    entry["text_fallback"] = 1
   if entry:
     llm_call_bounds[key] = entry
 
@@ -803,11 +806,20 @@ def _planner_call_indices_for_steps(
     emitted_planner_call_indices: set[int] | None = None,
     strict_ambiguous: bool = False,
     transcript_mod: Any = None,
+    inferred_out: list[bool] | None = None,
+    explicit_call_output: str = "",
+    explicit_call_thinking: str = "",
+    explicit_call_model: str = "",
+    min_explicit_step: int | None = None,
+    explicit_call_output_truncated: bool = False,
+    explicit_call_thinking_truncated: bool = False,
 ) -> list[int | None]:
   seen_step_indices: set[int] = set()
   explicit_call_indices: list[int] = []
   target_steps: list[int | None] = []
   tx_mod = transcript_mod
+  target_step_objs: list[dict[str, Any]] = []
+  target_is_tool_only: list[bool] = []
   for s in steps:
     s_idx = s.get("step_index")
     has_int_idx = isinstance(s_idx, int) and not isinstance(s_idx, bool)
@@ -845,10 +857,22 @@ def _planner_call_indices_for_steps(
       explicit_call_indices.append(raw_step_call)
       continue
     target_steps.append(s_idx if has_int_idx else None)
+    target_step_objs.append(s)
+    has_text = any(
+        str(s.get(k) or "").strip()
+        for k in ("content", "response", "text", "thinking")
+    )
+    target_is_tool_only.append(
+        bool(s.get("tool_calls"))
+        and not has_text
+        and not bool(s.get("truncated_fields"))
+    )
   for exp_call in explicit_call_indices:
     if exp_call in pending_llm_call_indices:
       pending_llm_call_indices.remove(exp_call)
   if not target_steps:
+    if inferred_out is not None:
+      inferred_out[:] = []
     return []
 
   already_emitted_calls: set[int] = (
@@ -875,15 +899,40 @@ def _planner_call_indices_for_steps(
   if valid_fill and fill not in candidates and fill not in already_emitted_calls:
     candidates.append(fill)
   if not candidates:
+    if inferred_out is not None:
+      inferred_out[:] = [False] * len(target_steps)
     return [None] * len(target_steps)
 
   bounds_map = _extract_bounds_map(state)
+  raw_bounds = state.get("llm_call_bounds")
+  text_fallback_calls: set[int] = set()
+  if isinstance(raw_bounds, Mapping):
+    for bk, bv in raw_bounds.items():
+      if isinstance(bv, Mapping) and bv.get("text_fallback") == 1:
+        try:
+          bi = int(bk)
+        except (TypeError, ValueError):
+          continue
+        if bi >= 0:
+          text_fallback_calls.add(bi)
+
+  def _cand_compatible(pos: int, cand: int) -> bool:
+    if target_is_tool_only[pos] and cand in text_fallback_calls:
+      return False
+    s_idx = target_steps[pos]
+    return s_idx is None or _step_in_interval(
+        s_idx, _call_step_interval(cand, bounds_map)
+    )
+
   assigned: list[int | None] = [None] * len(target_steps)
+  inferred: list[bool] = [False] * len(target_steps)
   used_calls: set[int] = set()
 
   # Phase 1: resolve planner steps uniquely constrained by recorded call step
   # boundaries (initialNumSteps / stepIdx) without shifting earlier calls onto
-  # later call indices.
+  # later call indices. text_fallback_calls acts strictly as a veto against
+  # binding a text-fallback call onto a tool-only step, never as a positive
+  # heuristic to narrow ambiguous candidates without step bounds.
   if bounds_map:
     while True:
       progress = False
@@ -911,6 +960,8 @@ def _planner_call_indices_for_steps(
           continue
         cand = cands[0]
         if cand in used_calls:
+          continue
+        if not _cand_compatible(pos, cand):
           continue
         is_exact = bounds_map.get(cand, {}).get("exact") == s_idx
         shared_with_other = any(
@@ -941,29 +992,254 @@ def _planner_call_indices_for_steps(
       match_cands = []
     if match_cands:
       all_compat = all(
-          target_steps[pos] is None
-          or _step_in_interval(
-              target_steps[pos], _call_step_interval(cand, bounds_map)
-          )
+          _cand_compatible(pos, cand)
           for pos, cand in zip(rem_pos, match_cands)
       )
       if all_compat:
+        is_ambig = len(rem_cands) > len(rem_pos)
         for pos, cand in zip(rem_pos, match_cands):
           assigned[pos] = cand
           used_calls.add(cand)
+          if is_ambig:
+            inferred[pos] = True
     elif not strict_ambiguous:
+      is_ambig = len(rem_cands) > len(rem_pos)
       for pos, cand in zip(rem_pos, rem_cands):
-        s_idx = target_steps[pos]
-        if s_idx is None or _step_in_interval(
-            s_idx, _call_step_interval(cand, bounds_map)
-        ):
+        if _cand_compatible(pos, cand):
           assigned[pos] = cand
           used_calls.add(cand)
+          if is_ambig:
+            inferred[pos] = True
+    elif explicit_call_num is not None and explicit_call_num in rem_cands:
+      exp_out = explicit_call_output.strip()
+      exp_think = explicit_call_thinking.strip()
+      exp_model = explicit_call_model.strip()
+
+      def _field_is_truncated(raw_trunc: Any, names: tuple[str, ...]) -> bool:
+        if not raw_trunc:
+          return False
+        if isinstance(raw_trunc, (list, tuple, set, frozenset)):
+          return any(
+              isinstance(item, str) and item.strip().lower() in names
+              for item in raw_trunc
+          )
+        if isinstance(raw_trunc, Mapping):
+          return any(
+              isinstance(k, str) and k.strip().lower() in names and bool(v)
+              for k, v in raw_trunc.items()
+          )
+        if isinstance(raw_trunc, str):
+          return raw_trunc.strip().lower() in names
+        return bool(raw_trunc)
+
+      def _step_text_field(step_obj: Mapping[str, Any]) -> str:
+        for key in ("content", "response", "text"):
+          val = str(step_obj.get(key) or "")
+          if val:
+            return val
+        return ""
+
+      def _strip_trunc_marker(
+          text: str, *, field_truncated: bool
+      ) -> tuple[str, bool]:
+        if text.endswith("...[TRUNCATED]"):
+          return text[: -len("...[TRUNCATED]")].rstrip(), True
+        if field_truncated:
+          if text.endswith("..."):
+            return text[:-3].rstrip(), True
+          return text, True
+        return text, False
+
+      def _text_matches(
+          step_text: str,
+          exp_text: str,
+          *,
+          step_truncated: bool,
+          exp_truncated: bool = False,
+      ) -> bool:
+        if step_text == exp_text:
+          return True
+        if not step_text or not exp_text:
+          return False
+        step_stem, step_is_trunc = _strip_trunc_marker(
+            step_text, field_truncated=step_truncated
+        )
+        exp_stem, exp_is_trunc = _strip_trunc_marker(
+            exp_text, field_truncated=exp_truncated
+        )
+        if (
+            step_is_trunc
+            and len(step_stem) >= 16
+            and exp_stem.startswith(step_stem)
+        ):
+          return True
+        if (
+            exp_is_trunc
+            and len(exp_stem) >= 16
+            and step_stem.startswith(exp_stem)
+        ):
+          return True
+        return False
+
+      def _matches_explicit(pos: int) -> bool:
+        if not _cand_compatible(pos, explicit_call_num):
+          return False
+        s_idx = target_steps[pos]
+        if (
+            min_explicit_step is not None
+            and s_idx is not None
+            and s_idx < min_explicit_step
+        ):
+          return False
+        step_obj = target_step_objs[pos]
+        s_model = str(step_obj.get("model") or "").strip()
+        if s_model and exp_model and s_model != exp_model:
+          return False
+        raw_trunc = step_obj.get("truncated_fields")
+        content_trunc = _field_is_truncated(
+            raw_trunc, ("content", "response", "text")
+        )
+        thinking_trunc = _field_is_truncated(raw_trunc, ("thinking",))
+        s_content = _step_text_field(step_obj)
+        s_thinking = str(step_obj.get("thinking") or "")
+        if exp_out:
+          if not _text_matches(
+              s_content.strip(),
+              exp_out,
+              step_truncated=content_trunc,
+              exp_truncated=explicit_call_output_truncated,
+          ):
+            return False
+          if (
+              exp_think
+              and s_thinking.strip()
+              and not _text_matches(
+                  s_thinking.strip(),
+                  exp_think,
+                  step_truncated=thinking_trunc,
+                  exp_truncated=explicit_call_thinking_truncated,
+              )
+          ):
+            return False
+          return True
+        if exp_think:
+          return not s_content.strip() and _text_matches(
+              s_thinking.strip(),
+              exp_think,
+              step_truncated=thinking_trunc,
+              exp_truncated=explicit_call_thinking_truncated,
+          )
+        if explicit_call_output:
+          return s_content == explicit_call_output
+        if explicit_call_thinking:
+          return not s_content and s_thinking == explicit_call_thinking
+        return False
+
+      def _contradicts_explicit(pos: int) -> bool:
+        if not _cand_compatible(pos, explicit_call_num):
+          return True
+        s_idx = target_steps[pos]
+        if (
+            min_explicit_step is not None
+            and s_idx is not None
+            and s_idx < min_explicit_step
+        ):
+          return True
+        step_obj = target_step_objs[pos]
+        s_model = str(step_obj.get("model") or "").strip()
+        if s_model and exp_model and s_model != exp_model:
+          return True
+        raw_trunc = step_obj.get("truncated_fields")
+        content_trunc = _field_is_truncated(
+            raw_trunc, ("content", "response", "text")
+        )
+        thinking_trunc = _field_is_truncated(raw_trunc, ("thinking",))
+        s_content = _step_text_field(step_obj)
+        s_thinking = str(step_obj.get("thinking") or "")
+        if exp_out:
+          if not content_trunc:
+            sc = s_content.strip()
+            if not _text_matches(
+                sc,
+                exp_out,
+                step_truncated=False,
+                exp_truncated=explicit_call_output_truncated,
+            ):
+              return True
+          if (
+              not thinking_trunc
+              and exp_think
+              and s_thinking.strip()
+              and not _text_matches(
+                  s_thinking.strip(),
+                  exp_think,
+                  step_truncated=False,
+                  exp_truncated=explicit_call_thinking_truncated,
+              )
+          ):
+            return True
+          return False
+        if exp_think:
+          if s_content.strip():
+            return True
+          if not thinking_trunc:
+            st_s = s_thinking.strip()
+            if not _text_matches(
+                st_s,
+                exp_think,
+                step_truncated=False,
+                exp_truncated=explicit_call_thinking_truncated,
+            ):
+              return True
+          return False
+        if explicit_call_output:
+          return bool(s_content.strip())
+        if explicit_call_thinking:
+          return bool(s_content.strip() or s_thinking.strip())
+        return False
+
+      matching_pos = [pos for pos in rem_pos if _matches_explicit(pos)]
+      if matching_pos:
+        match_pos = matching_pos[-1]
+        assigned[match_pos] = explicit_call_num
+        used_calls.add(explicit_call_num)
+        rem_pos_after = [i for i, a in enumerate(assigned) if a is None]
+        rem_cands_after = [c for c in candidates if c not in used_calls]
+        if (
+            rem_pos_after
+            and len(rem_pos_after) == len(rem_cands_after)
+            and all(
+                _cand_compatible(pos, cand)
+                for pos, cand in zip(rem_pos_after, rem_cands_after)
+            )
+        ):
+          for pos, cand in zip(rem_pos_after, rem_cands_after):
+            assigned[pos] = cand
+            used_calls.add(cand)
+      elif all(_contradicts_explicit(pos) for pos in rem_pos):
+        other_pending = [
+            c
+            for c in rem_cands
+            if c in pending_llm_call_indices and c != explicit_call_num
+        ]
+        if (
+            other_pending
+            and len(rem_pos) == len(other_pending)
+            and all(
+                _cand_compatible(pos, cand)
+                for pos, cand in zip(rem_pos, other_pending)
+            )
+        ):
+          for pos, cand in zip(rem_pos, other_pending):
+            assigned[pos] = cand
+            used_calls.add(cand)
 
   if used_calls and pending_llm_call_indices:
     pending_llm_call_indices[:] = [
         c for c in pending_llm_call_indices if c not in used_calls
     ]
+  if inferred_out is not None:
+    inferred_out[:] = inferred
   return assigned
 
 
@@ -2280,6 +2556,7 @@ def handle_hook(
             p_span: str | None,
             record_transcript_hashes: bool,
             planner_call_indices: list[int | None] | None = None,
+            planner_call_inferred: list[bool] | None = None,
             track_emitted_calls: bool = False,
             planner_meta_out: list[dict[str, int | None]] | None = None,
         ) -> list[dict[str, Any]]:
@@ -2306,6 +2583,7 @@ def handle_hook(
               step_tool_meta=step_tool_meta,
               pending_planner_tool_names=pending_planner_tool_names,
               planner_call_indices=planner_call_indices,
+              planner_call_inferred=planner_call_inferred,
               emitted_planner_meta=seg_planner_meta,
               hook_context=payload,
           )
@@ -2443,6 +2721,7 @@ def handle_hook(
               _update_last_assistant_from_steps(
                   st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
               )
+              seg_call_inferred: list[bool] = []
               seg_call_indices = (
                   _planner_call_indices_for_steps(
                       st,
@@ -2450,6 +2729,7 @@ def handle_hook(
                       pending_llm_call_indices,
                       emitted_steps=emitted_steps,
                       emitted_planner_call_indices=emitted_planner_call_indices,
+                      inferred_out=seg_call_inferred,
                   )
                   if has_existing_ids
                   else []
@@ -2461,6 +2741,7 @@ def handle_hook(
                   p_span=str(st["invocation_span_id"]) if has_existing_ids else None,
                   record_transcript_hashes=False,
                   planner_call_indices=seg_call_indices,
+                  planner_call_inferred=seg_call_inferred,
                   track_emitted_calls=has_existing_ids,
               )
               rows.extend(seg_rows)
@@ -2508,6 +2789,7 @@ def handle_hook(
             _update_last_assistant_from_steps(
                 st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
             )
+            seg_call_inferred = []
             seg_call_indices = (
                 _planner_call_indices_for_steps(
                     st,
@@ -2516,6 +2798,7 @@ def handle_hook(
                     emitted_steps=emitted_steps,
                     emitted_planner_call_indices=emitted_planner_call_indices,
                     strict_ambiguous=not bool(st.get("turn_active", False)),
+                    inferred_out=seg_call_inferred,
                 )
                 if has_existing_ids
                 else []
@@ -2528,6 +2811,7 @@ def handle_hook(
                 p_span=str(st["invocation_span_id"]) if has_existing_ids else None,
                 record_transcript_hashes=False,
                 planner_call_indices=seg_call_indices,
+                planner_call_inferred=seg_call_inferred,
                 track_emitted_calls=has_existing_ids,
             )
             if has_existing_ids and bool(st.get("turn_awaiting_user_input", False)):
@@ -2588,6 +2872,7 @@ def handle_hook(
               _update_last_assistant_from_steps(
                   st, prefix_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
               )
+              prefix_call_inferred: list[bool] = []
               prefix_call_indices = (
                   _planner_call_indices_for_steps(
                       st,
@@ -2596,6 +2881,7 @@ def handle_hook(
                       emitted_steps=emitted_steps,
                       emitted_planner_call_indices=emitted_planner_call_indices,
                       strict_ambiguous=not bool(st.get("turn_active", False)),
+                      inferred_out=prefix_call_inferred,
                   )
                   if has_existing_ids and (not transcript_rotated or prefix_matches_live_rot)
                   else []
@@ -2608,6 +2894,7 @@ def handle_hook(
                   p_span=str(st["invocation_span_id"]) if has_existing_ids else None,
                   record_transcript_hashes=False,
                   planner_call_indices=prefix_call_indices,
+                  planner_call_inferred=prefix_call_inferred,
                   track_emitted_calls=has_existing_ids,
               )
               if (
@@ -2659,6 +2946,7 @@ def handle_hook(
               _update_last_assistant_from_steps(
                   st, seg_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
               )
+              seg_call_inferred = []
               seg_call_indices = (
                   _planner_call_indices_for_steps(
                       st,
@@ -2666,6 +2954,7 @@ def handle_hook(
                       pending_llm_call_indices,
                       emitted_steps=emitted_steps,
                       emitted_planner_call_indices=emitted_planner_call_indices,
+                      inferred_out=seg_call_inferred,
                   )
                   if is_current_inv
                   else []
@@ -2678,6 +2967,7 @@ def handle_hook(
                       p_span=seg_span,
                       record_transcript_hashes=False,
                       planner_call_indices=seg_call_indices,
+                      planner_call_inferred=seg_call_inferred,
                       track_emitted_calls=is_current_inv,
                   )
               )
@@ -2703,12 +2993,14 @@ def handle_hook(
               _update_last_assistant_from_steps(
                   st, seg_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
               )
+              seg_call_inferred = []
               seg_call_indices = _planner_call_indices_for_steps(
                   st,
                   seg_steps,
                   pending_llm_call_indices,
                   emitted_steps=emitted_steps,
                   emitted_planner_call_indices=emitted_planner_call_indices,
+                  inferred_out=seg_call_inferred,
               )
               rows.extend(
                   _emit_segment(
@@ -2718,6 +3010,7 @@ def handle_hook(
                       p_span=str(st["invocation_span_id"]),
                       record_transcript_hashes=False,
                       planner_call_indices=seg_call_indices,
+                      planner_call_inferred=seg_call_inferred,
                       track_emitted_calls=True,
                   )
               )
@@ -2805,6 +3098,7 @@ def handle_hook(
             _update_last_assistant_from_steps(
                 st, live_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
             )
+            late_call_inferred: list[bool] = []
             late_call_indices = (
                 _planner_call_indices_for_steps(
                     st,
@@ -2812,6 +3106,7 @@ def handle_hook(
                     pending_llm_call_indices,
                     emitted_steps=emitted_steps,
                     emitted_planner_call_indices=emitted_planner_call_indices,
+                    inferred_out=late_call_inferred,
                 )
                 if is_current_inv
                 else []
@@ -2824,6 +3119,7 @@ def handle_hook(
                     p_span=late_span,
                     record_transcript_hashes=False,
                     planner_call_indices=late_call_indices,
+                    planner_call_inferred=late_call_inferred,
                     track_emitted_calls=is_current_inv,
                 )
             )
@@ -2849,12 +3145,14 @@ def handle_hook(
             _update_last_assistant_from_steps(
                 st, live_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
             )
+            live_call_inferred: list[bool] = []
             live_call_indices = _planner_call_indices_for_steps(
                 st,
                 live_steps,
                 pending_llm_call_indices,
                 emitted_steps=emitted_steps,
                 emitted_planner_call_indices=emitted_planner_call_indices,
+                inferred_out=live_call_inferred,
             )
             rows.extend(
                 _emit_segment(
@@ -2864,6 +3162,7 @@ def handle_hook(
                     p_span=str(st["invocation_span_id"]),
                     record_transcript_hashes=False,
                     planner_call_indices=live_call_indices,
+                    planner_call_inferred=live_call_inferred,
                     track_emitted_calls=True,
                 )
             )
@@ -3151,6 +3450,15 @@ def handle_hook(
         if new_steps:
           prev_emitted_before_pre = set(emitted_steps)
           pre_planner_meta: list[dict[str, int | None]] = []
+          pre_call_inferred: list[bool] = []
+          pre_call_indices = _planner_call_indices_for_steps(
+              st,
+              new_steps,
+              pending_llm_call_indices,
+              emitted_steps=emitted_steps,
+              emitted_planner_call_indices=emitted_planner_call_indices,
+              inferred_out=pre_call_inferred,
+          )
           emitted_pre_rows = transcript_mod.steps_to_rows(
               new_steps,
               cfg,
@@ -3164,13 +3472,8 @@ def handle_hook(
               transcript_emitted_user_hashes=transcript_emitted_user_hashes,
               step_tool_meta=step_tool_meta,
               pending_planner_tool_names=pending_planner_tool_names,
-              planner_call_indices=_planner_call_indices_for_steps(
-                  st,
-                  new_steps,
-                  pending_llm_call_indices,
-                  emitted_steps=emitted_steps,
-                  emitted_planner_call_indices=emitted_planner_call_indices,
-              ),
+              planner_call_indices=pre_call_indices,
+              planner_call_inferred=pre_call_inferred,
               emitted_planner_meta=pre_planner_meta,
               hook_context=payload,
           )
@@ -3334,6 +3637,18 @@ def handle_hook(
                     prior_turn_planner_floor, s_u_idx + 1
                 )
           pre_else_planner_meta: list[dict[str, int | None]] = []
+          pre_adopt_inferred: list[bool] = []
+          pre_adopt_indices = _planner_call_indices_for_steps(
+              st,
+              new_steps,
+              pending_llm_call_indices,
+              explicit_call_num=model_call_num
+              if model_call_num == 0
+              else None,
+              emitted_steps=emitted_steps,
+              emitted_planner_call_indices=emitted_planner_call_indices,
+              inferred_out=pre_adopt_inferred,
+          )
           emitted_pre_rows = transcript_mod.steps_to_rows(
               new_steps,
               cfg,
@@ -3347,16 +3662,8 @@ def handle_hook(
               turn_emitted_user_hashes=turn_emitted_user_hashes,
               step_tool_meta=step_tool_meta,
               pending_planner_tool_names=pending_planner_tool_names,
-              planner_call_indices=_planner_call_indices_for_steps(
-                  st,
-                  new_steps,
-                  pending_llm_call_indices,
-                  explicit_call_num=model_call_num
-                  if model_call_num == 0
-                  else None,
-                  emitted_steps=emitted_steps,
-                  emitted_planner_call_indices=emitted_planner_call_indices,
-              ),
+              planner_call_indices=pre_adopt_indices,
+              planner_call_inferred=pre_adopt_inferred,
               emitted_planner_meta=pre_else_planner_meta,
               hook_context=payload,
           )
@@ -3650,6 +3957,16 @@ def handle_hook(
       prev_emitted_before_pt = set(emitted_steps)
       if other_steps:
         pt_planner_meta: list[dict[str, int | None]] = []
+        pt_call_inferred: list[bool] = []
+        pt_call_indices = _planner_call_indices_for_steps(
+            st,
+            other_steps,
+            pending_llm_call_indices,
+            emitted_steps=emitted_steps,
+            emitted_planner_call_indices=emitted_planner_call_indices,
+            strict_ambiguous=True,
+            inferred_out=pt_call_inferred,
+        )
         emitted_other_rows = transcript_mod.steps_to_rows(
             other_steps,
             cfg,
@@ -3663,13 +3980,8 @@ def handle_hook(
             transcript_emitted_user_hashes=transcript_emitted_user_hashes,
             step_tool_meta=step_tool_meta,
             pending_planner_tool_names=pending_planner_tool_names,
-            planner_call_indices=_planner_call_indices_for_steps(
-                st,
-                other_steps,
-                pending_llm_call_indices,
-                emitted_steps=emitted_steps,
-                emitted_planner_call_indices=emitted_planner_call_indices,
-            ),
+            planner_call_indices=pt_call_indices,
+            planner_call_inferred=pt_call_inferred,
             emitted_planner_meta=pt_planner_meta,
             hook_context=payload,
         )
@@ -3860,6 +4172,32 @@ def handle_hook(
           hashlib.sha256(exec_id_str.encode("utf-8", errors="replace")).hexdigest()[:12]
           if exec_id_str
           else ""
+      )
+      raw_hook_trunc = (
+          payload.get("truncatedFields")
+          if payload.get("truncatedFields") is not None
+          else payload.get("truncated_fields")
+      )
+      hook_trunc_set: set[str] = set()
+      if isinstance(raw_hook_trunc, (list, tuple, set, frozenset)):
+        hook_trunc_set = {
+            item.strip().lower()
+            for item in raw_hook_trunc
+            if isinstance(item, str)
+        }
+      elif isinstance(raw_hook_trunc, Mapping):
+        hook_trunc_set = {
+            k.strip().lower()
+            for k, v in raw_hook_trunc.items()
+            if isinstance(k, str) and bool(v)
+        }
+      elif isinstance(raw_hook_trunc, str) and raw_hook_trunc.strip():
+        hook_trunc_set = {raw_hook_trunc.strip().lower()}
+      model_output_truncated = bool(payload.get("modelOutputTruncated")) or bool(
+          hook_trunc_set & {"modeloutput", "model_output", "content", "response", "text"}
+      )
+      model_thinking_truncated = bool(payload.get("modelThinkingTruncated")) or bool(
+          hook_trunc_set & {"modelthinking", "model_thinking", "thinking"}
       )
       raw_post_user = payload.get("lastUserInput")
       raw_post_user_hash = (
@@ -5732,6 +6070,23 @@ def handle_hook(
         post_planner_meta: list[dict[str, int | None]] = []
         if new_steps:
           prev_emitted_before_post = set(emitted_steps)
+          post_call_inferred: list[bool] = []
+          post_call_indices = _planner_call_indices_for_steps(
+              st,
+              new_steps,
+              pending_llm_call_indices,
+              explicit_call_num=eff_call_idx,
+              emitted_steps=emitted_steps,
+              emitted_planner_call_indices=emitted_planner_call_indices,
+              strict_ambiguous=True,
+              inferred_out=post_call_inferred,
+              explicit_call_output=model_output,
+              explicit_call_thinking=model_thinking,
+              explicit_call_model=model_name,
+              min_explicit_step=baseline,
+              explicit_call_output_truncated=model_output_truncated,
+              explicit_call_thinking_truncated=model_thinking_truncated,
+          )
           emitted_rows = transcript_mod.steps_to_rows(
               new_steps,
               cfg,
@@ -5745,14 +6100,8 @@ def handle_hook(
               transcript_emitted_user_hashes=transcript_emitted_user_hashes,
               step_tool_meta=step_tool_meta,
               pending_planner_tool_names=pending_planner_tool_names,
-              planner_call_indices=_planner_call_indices_for_steps(
-                  st,
-                  new_steps,
-                  pending_llm_call_indices,
-                  explicit_call_num=eff_call_idx,
-                  emitted_steps=emitted_steps,
-                  emitted_planner_call_indices=emitted_planner_call_indices,
-              ),
+              planner_call_indices=post_call_indices,
+              planner_call_inferred=post_call_inferred,
               emitted_planner_meta=post_planner_meta,
               hook_context=payload,
           )
@@ -5953,6 +6302,10 @@ def handle_hook(
         # Emit hook-only fallback ONLY if no transcript PLANNER_RESPONSE for this
         # invocation (>= pre_inv_step_baseline) has been emitted yet.
         if not saw_planner and (model_output or model_thinking):
+          if model_output.strip() or model_thinking.strip():
+            _record_llm_call_bound(
+                llm_call_bounds, eff_call_idx, text_fallback=True
+            )
           content_obj = {
               "content": model_output,
               "content_bytes": len(model_output.encode("utf-8", errors="replace")),
@@ -6166,6 +6519,16 @@ def handle_hook(
         )
         stop_planner_meta = []
         if new_steps:
+          stop_call_inferred: list[bool] = []
+          stop_call_indices = _planner_call_indices_for_steps(
+              st,
+              new_steps,
+              pending_llm_call_indices,
+              emitted_steps=emitted_steps,
+              emitted_planner_call_indices=emitted_planner_call_indices,
+              strict_ambiguous=True,
+              inferred_out=stop_call_inferred,
+          )
           stop_tx_rows = transcript_mod.steps_to_rows(
               new_steps,
               cfg,
@@ -6179,14 +6542,8 @@ def handle_hook(
               transcript_emitted_user_hashes=transcript_emitted_user_hashes,
               step_tool_meta=step_tool_meta,
               pending_planner_tool_names=pending_planner_tool_names,
-              planner_call_indices=_planner_call_indices_for_steps(
-                  st,
-                  new_steps,
-                  pending_llm_call_indices,
-                  emitted_steps=emitted_steps,
-                  emitted_planner_call_indices=emitted_planner_call_indices,
-                  strict_ambiguous=True,
-              ),
+              planner_call_indices=stop_call_indices,
+              planner_call_inferred=stop_call_inferred,
               emitted_planner_meta=stop_planner_meta,
               hook_context=payload,
           )
