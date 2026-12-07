@@ -1071,6 +1071,7 @@ def _planner_call_indices_for_steps(
         ):
           for pos, cand in zip(rem_pos, other_pending):
             assigned[pos] = cand
+            inferred[pos] = True
             used_calls.add(cand)
 
   if used_calls and pending_llm_call_indices:
