@@ -387,6 +387,7 @@ class _FallbackResolvedConfig:
     user_id: str = ""
     record_hostname: bool = False
     access_token_command: list[str] = dataclasses.field(default_factory=list)
+    access_token_command_malformed: bool = False
     spool_dir: str = ""
     state_dir: str = ""
     batch_size: int = 200
@@ -491,6 +492,28 @@ def _resolve_config(
             if key == "tags" and isinstance(val, dict):
                 cfg.tags.update({str(k): str(v) for k, v in val.items()})
                 applied = True
+            elif key == "access_token_command":
+                if isinstance(val, (list, tuple)):
+                    parts = [str(p) for p in val if str(p)]
+                    if parts:
+                        cfg.access_token_command = parts
+                        cfg.access_token_command_malformed = False
+                        applied = True
+                elif isinstance(val, str) and val.strip():
+                    parts, malformed = _split_command_parts(val)
+                    if malformed:
+                        cfg.access_token_command = []
+                        cfg.access_token_command_malformed = True
+                        cfg.warnings.append(
+                            "Ignored access_token_command: invalid shell quoting"
+                        )
+                        applied = True
+                    elif parts:
+                        cfg.access_token_command = parts
+                        cfg.access_token_command_malformed = False
+                        applied = True
+            elif key == "access_token_command_malformed":
+                continue
             elif hasattr(cfg, key):
                 setattr(cfg, key, val)
                 if key == "spool_dir" and isinstance(val, str) and val.strip():
@@ -539,7 +562,11 @@ def _resolve_config(
         try:
             env_layer["access_token_command"] = shlex.split(cmd_env)
         except ValueError:
-            env_layer["access_token_command"] = cmd_env
+            cfg.access_token_command = []
+            cfg.access_token_command_malformed = True
+            cfg.warnings.append(
+                "Ignored BQAA_ACCESS_TOKEN_COMMAND: invalid shell quoting"
+            )
     if env_layer:
         _apply_layer(env_layer, "env")
 
@@ -1217,13 +1244,12 @@ def _redacted_command(cmd: Any) -> list[str]:
 def _inspect_adc_file(adc_path: Path | None) -> tuple[bool, str | None]:
     """Checks whether an ADC JSON file can be refreshed in-process.
 
-    Checks the ``authorized_user`` shape used by
+    Matches the ``authorized_user`` shape enforced by
     ``bigquery_rest.TokenProvider._refresh_authorized_user_adc``
-    (``type == "authorized_user"`` plus ``client_id``, ``client_secret``, and
-    ``refresh_token``), but intentionally requires non-empty JSON string values
-    rather than ``str(...)`` coercion so malformed non-string fields fail
-    offline ``doctor``. Reads at most ``_MAX_ADC_FILE_BYTES`` bytes so
-    oversized files cannot OOM offline ``doctor``.
+    (``type == "authorized_user"`` plus non-empty JSON string ``client_id``,
+    ``client_secret``, and ``refresh_token`` fields). Reads at most
+    ``_MAX_ADC_FILE_BYTES`` bytes so oversized files cannot OOM offline
+    ``doctor``.
     """
     if adc_path is None:
         return False, None
@@ -1312,16 +1338,28 @@ def _cmd_status(args: argparse.Namespace) -> int:
         for w in (getattr(cfg, "warnings", []) or [])
     ]
     has_token_env = bool(os.environ.get("BQAA_ACCESS_TOKEN", "").strip())
-    token_cmd = _redacted_command(getattr(cfg, "access_token_command", []))
+    raw_token_cmd = getattr(cfg, "access_token_command", [])
+    _, token_cmd_malformed = _split_command_parts(raw_token_cmd)
+    if bool(getattr(cfg, "access_token_command_malformed", False)):
+        token_cmd_malformed = True
+    token_cmd = [] if token_cmd_malformed else _redacted_command(raw_token_cmd)
     if has_token_env:
         token_source = "BQAA_ACCESS_TOKEN"
         token_source_text = "BQAA_ACCESS_TOKEN (environment variable)"
+    elif token_cmd_malformed:
+        token_source = "access_token_command"
+        token_source_text = "access_token_command (invalid shell quoting)"
     elif token_cmd:
         token_source = "access_token_command"
         token_source_text = "access_token_command (" + " ".join(token_cmd) + ")"
     else:
         token_source = "built-in"
         token_source_text = "built-in (ADC file, gcloud)"
+
+    outbox_stats = {"pending_files": 0, "quarantined_files": 0}
+    state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
+    if _state is not None and state_dir_raw:
+        outbox_stats = _state.outbox_status(state_dir_raw)
 
     payload: dict[str, Any] = {
         "ok": not bool(spool_error),
@@ -1346,6 +1384,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             "source": _PLUGIN_DATA_INFO.get("source", "unset"),
         },
         "spool": stats,
+        "outbox": outbox_stats,
     }
     if spool_error:
         payload["error"] = spool_error
@@ -1380,6 +1419,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
         f"  spool pending : {stats['pending_files']} file(s), {stats['pending_rows']} row(s), {stats['pending_bytes']} bytes",
         f"  dead-letter   : {stats['dead_letter_files']} file(s), {stats['dead_letter_rows']} row(s)",
     ]
+    if outbox_stats["pending_files"] > 0 or outbox_stats["quarantined_files"] > 0:
+        lines.append(
+            f"  outbox        : {outbox_stats['pending_files']} pending, {outbox_stats['quarantined_files']} quarantined"
+        )
     for w in warnings:
         lines.append(f"  warning       : {_sanitize_terminal_text(w)}")
     if spool_error:
@@ -1597,6 +1640,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         has_token_env = bool(os.environ.get("BQAA_ACCESS_TOKEN", "").strip())
         raw_token_cmd = getattr(cfg, "access_token_command", None)
         token_cmd, token_cmd_malformed = _split_command_parts(raw_token_cmd)
+        if bool(getattr(cfg, "access_token_command_malformed", False)):
+            token_cmd_malformed = True
         if token_cmd_malformed:
             token_cmd = []
         # shutil.which also accepts a path to an executable file.
@@ -2173,6 +2218,18 @@ def _explicit_dest_path_is_dry_run(raw_dest: str, cfg: Any) -> bool:
 
 
 def _cmd_drain(args: argparse.Namespace) -> int:
+    """Run the drainer synchronously in the foreground.
+
+    Contract for ``ok`` vs exit code:
+    - Exit code ``0`` means the drainer completed a normal pass (outcomes
+      ``ok``, ``idle``, ``dry_run``, ``partial``, ``retry``, ``rejected`` — where
+      retryable envelopes remain queued for backoff and permanently rejected ones
+      have been quarantined to ``dead-letter/``). Exit code ``1`` signals an
+      operational/lock/timeout failure (``error``, ``timeout``, ``locked``).
+    - JSON ``ok`` is ``True`` only when no rows were retried, dead-lettered, or
+      blocked (outcomes ``ok``, ``idle``, ``dry_run``); automation needing strict
+      zero-retry/zero-dead-letter checks should inspect ``ok`` / ``outcome``.
+    """
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
@@ -2415,7 +2472,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--timeout", type=float, default=30.0)
     p_import.set_defaults(func=_cmd_import)
 
-    p_drain = subparsers.add_parser("drain", help="Run the drainer directly in the foreground.")
+    p_drain = subparsers.add_parser(
+        "drain",
+        help=(
+            "Run the drainer directly in the foreground (exit 0 on completed pass; "
+            "exit 1 on error/timeout/locked; JSON ok=true only on ok/idle/dry_run)."
+        ),
+    )
     _add_shared_flags(p_drain, is_subparser=True)
     p_drain.add_argument("--dest-dir", default=None)
     p_drain.add_argument("--once", action="store_true", default=False)

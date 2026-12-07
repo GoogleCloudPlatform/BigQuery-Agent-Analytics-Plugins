@@ -4511,12 +4511,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn(secret, out)
         self.assertEqual(out, expected)
 
-    # redact_text remains strictly single-line for headers (does not absorb
-    # following lines into line 1's header span).
+    # redact_text also folds indented header continuations on the row path
+    # while leaving subsequent non-continuation lines intact.
     rt_out = sanitize.redact_text(
         "Cookie: theme=dark;\n  note=public_line\nstatus=401"
     )
-    self.assertIn("note=public_line", rt_out)
+    self.assertNotIn("dark", rt_out)
+    self.assertNotIn("public_line", rt_out)
+    self.assertIn("note=[REDACTED]", rt_out)
     self.assertIn("status=401", rt_out)
 
     # End-to-end via state.append_error_log -> errors.log.
@@ -7468,6 +7470,181 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         if secret:
           self.assertNotIn(secret, out_rt)
           self.assertNotIn(secret, out_sv)
+
+  def test_row_path_redacts_wrapped_header_continuations_and_preserves_prose(
+      self,
+  ) -> None:
+    """Row-path redaction (redact_text, sanitize_string, sanitize_value) folds
+    wrapped HTTP header continuations without over-redacting normal prose."""
+    wrapped_bearer = sanitize.sanitize_value(
+        {"output": "Authorization: Bearer\n  SECRET_TOK_WRAP_1\nstatus=200"}
+    )
+    self.assertNotIn("SECRET_TOK_WRAP_1", wrapped_bearer["output"])
+    self.assertIn("Authorization: Bearer\n  [REDACTED]", wrapped_bearer["output"])
+    self.assertIn("status=200", wrapped_bearer["output"])
+
+    wrapped_cookie = sanitize.sanitize_value(
+        {"output": "Cookie:\n  sid=SECRET_VAL_1; other=SECRET_VAL_2\nstatus=200"}
+    )
+    self.assertNotIn("SECRET_VAL_1", wrapped_cookie["output"])
+    self.assertNotIn("SECRET_VAL_2", wrapped_cookie["output"])
+    self.assertIn("sid=[REDACTED]; other=[REDACTED]", wrapped_cookie["output"])
+    self.assertIn("status=200", wrapped_cookie["output"])
+
+    wrapped_key = sanitize.sanitize_string(
+        "X-Api-Key:\n  SECRET_KEY_WRAP_3\nnext=ok"
+    )
+    self.assertNotIn("SECRET_KEY_WRAP_3", wrapped_key)
+    self.assertIn("next=ok", wrapped_key)
+
+    # Normal multi-line prose and sibling HTTP headers stay intact.
+    prose = "Summary:\n  all checks passed\nstatus=200"
+    self.assertEqual(sanitize.redact_text(prose), prose)
+    sibling_hdr = "X-Api-Key:\nContent-Type: application/json\nstatus=401"
+    self.assertEqual(sanitize.redact_text(sibling_hdr), sibling_hdr)
+
+  def test_mapping_header_tuple_values_redacted_on_row_and_diagnostic_paths(
+      self,
+  ) -> None:
+    """Python dict reprs with tuple-valued sensitive headers are redacted on
+    both redact_text (row path) and redact_diagnostic while non-sensitive
+    tuple entries remain unchanged."""
+    cases = (
+        (
+            "single_elem_set_cookie_tuple",
+            "{'Set-Cookie': ('a=SECRET_TUP_1; Path=/',)}",
+            ("SECRET_TUP_1",),
+            "a=[REDACTED]; Path=/",
+        ),
+        (
+            "multi_elem_set_cookie_tuple",
+            "{'Set-Cookie': ('a=SECRET_TUP_2; Path=/', 'b=SECRET_TUP_3; HttpOnly')}",
+            ("SECRET_TUP_2", "SECRET_TUP_3"),
+            "b=[REDACTED]; HttpOnly",
+        ),
+        (
+            "authorization_and_x_api_key_tuples",
+            "{'Authorization': ('Bearer SECRET_TUP_4',), 'X-Api-Key': ('SECRET_TUP_5', 'SECRET_TUP_6')}",
+            ("SECRET_TUP_4", "SECRET_TUP_5", "SECRET_TUP_6"),
+            "Bearer [REDACTED]",
+        ),
+        (
+            "cookie_tuple_with_none_scalars",
+            "{'Set-Cookie': (None, 'sid=SECRET_TUP_7; Path=/', None)}",
+            ("SECRET_TUP_7",),
+            "sid=[REDACTED]; Path=/",
+        ),
+        (
+            "truncated_unclosed_tuple",
+            "{'Set-Cookie': ('a=SECRET_TUP_8; Path=/', 'b=SECRET_TUP_9",
+            ("SECRET_TUP_8", "SECRET_TUP_9"),
+            "b=[REDACTED]",
+        ),
+        (
+            "repr_wrapped_single_elem_tuple",
+            repr("{'Set-Cookie': ('a=SECRET_TUP_10; Path=/',)}"),
+            ("SECRET_TUP_10",),
+            "a=[REDACTED]; Path=/",
+        ),
+    )
+    for label, raw, forbidden, expected_substr in cases:
+      with self.subTest(tuple_case=label):
+        row_out = sanitize.redact_text(raw)
+        diag_out = sanitize.redact_diagnostic(raw)
+        for secret in forbidden:
+          self.assertNotIn(secret, row_out)
+          self.assertNotIn(secret, diag_out)
+        self.assertIn(expected_substr, row_out)
+        self.assertIn(expected_substr, diag_out)
+
+    benign = "{'Content-Type': ('text/plain', 'charset=utf-8')}"
+    self.assertEqual(sanitize.redact_text(benign), benign)
+    self.assertEqual(sanitize.redact_diagnostic(benign), benign)
+
+  def test_repr_escaped_inner_quotes_before_parens_stay_redacted(self) -> None:
+    """Escaped inner quotes followed by ')' or ', (' inside dict/list repr
+    strings must never prematurely close header redaction spans."""
+    cases = (
+        ("cookie_escaped_quote_rparen", r'{"m": "{\'Cookie\': \'sid=a\\\') S3CE1 more\'}"}', "S3CE1"),
+        ("auth_escaped_quote_rparen", r'{"m": "{\'Authorization\': \'Bearer ab\\\') S3CE4tok\'}"}', "S3CE4tok"),
+        ("cookie_list_escaped_quote_comma_lparen", r'{"m": "{\'Cookie\': [\'sid=a\\\', (S3CE5\']}"}', "S3CE5"),
+        ("x_api_key_json_escaped_quote_rparen", json.dumps({"content": "cfg = {'X-Api-Key': 'k\\') S3CS3key'}"}), "S3CS3key"),
+        ("cookie_list_json_escaped_quote_comma_lparen", json.dumps({"content": "h = {'Cookie': ['a=\\', (S3CS5']}"}), "S3CS5"),
+        ("set_cookie_list_escaped_quote_scalar_rparen", json.dumps({"h": repr({"Set-Cookie": ["a=SECRETX1', 5) SECRETX2\""]})}), "SECRETX2"),
+        ("auth_list_escaped_quote_none_rparen", json.dumps({"h": repr({"Authorization": ["Bearer SECRETX1', None) SECRETX2\""]})}), "SECRETX2"),
+        ("set_cookie_tuple_escaped_quote_scalar_rparen", json.dumps({"h": repr({"Set-Cookie": ("a=SECRETX1', 5) SECRETX2\"",)})}), "SECRETX2"),
+        ("set_cookie_tuple_escaped_quote_scalar_rbracket", json.dumps({"h": repr({"Set-Cookie": ("a=SECRETX1', 5] SECRETX2\"",)})}), "SECRETX2"),
+        ("set_cookie_tuple_backslash_scalar_next_elem", json.dumps({"m": "{'Set-Cookie': ('a=SECRETX1\\', 5, 'b=SECRETX2')}"}), "SECRETX2"),
+        ("cookie_tuple_backslash_scalar_next_elem", json.dumps({"m": "{'Cookie': ('a=SECRETX1\\', 5, 'b=SECRETX2')}"}), "SECRETX2"),
+        ("x_api_key_tuple_backslash_scalar_next_elem", json.dumps({"m": "{'X-Api-Key': ('SECRETX1\\', 5, 'SECRETX2')}"}), "SECRETX2"),
+        ("set_cookie_list_escaped_quote_scalar_rbracket_tail", json.dumps({"h": repr({"Set-Cookie": ["a=SECRETX1', 5] SECRETX2\""]})}), "SECRETX2"),
+        ("auth_list_escaped_quote_none_rbracket_tail", json.dumps({"h": repr({"Authorization": ["Bearer SECRETX1', None] SECRETX2\""]})}), "SECRETX2"),
+    )
+    for label, raw, secret in cases:
+      with self.subTest(repr_paren_case=label):
+        row_out = sanitize.redact_text(raw)
+        diag_out = sanitize.redact_diagnostic(raw)
+        val_out = sanitize.sanitize_value({"msg": raw})["msg"]
+        self.assertNotIn(secret, row_out)
+        self.assertNotIn(secret, diag_out)
+        self.assertNotIn(secret, sanitize.redact_diagnostic(diag_out))
+        self.assertNotIn(secret, val_out)
+
+  def test_wrapped_auth_header_redaction_is_idempotent_without_stray_bracket(
+      self,
+  ) -> None:
+    """Re-redacting wrapped Authorization/Proxy-Authorization headers with
+    [REDACTED] must be idempotent and never produce '[REDACTED]]'."""
+    cases = (
+        ("bearer_spaces", "Authorization: Bearer\n  [REDACTED]"),
+        ("bearer_tab", "Authorization: Bearer\n\t[REDACTED]"),
+        ("proxy_basic_spaces", "Proxy-Authorization: Basic\n  [REDACTED]"),
+    )
+    for label, already_redacted in cases:
+      with self.subTest(idempotent_case=label):
+        self.assertEqual(sanitize.redact_text(already_redacted), already_redacted)
+        self.assertNotIn("[REDACTED]]", sanitize.redact_text(already_redacted))
+        val_out = sanitize.sanitize_value({"msg": already_redacted})
+        self.assertEqual(val_out["msg"], already_redacted)
+        self.assertNotIn("[REDACTED]]", val_out["msg"])
+        diag_once = sanitize.redact_diagnostic(already_redacted)
+        self.assertNotIn("[REDACTED]]", diag_once)
+        self.assertEqual(sanitize.redact_diagnostic(diag_once), diag_once)
+
+    # First pass followed by second pass on raw wrapped secret must be identical.
+    raw = "Authorization: Bearer\n  SECRET_IDEMP_12345"
+    first = sanitize.redact_text(raw)
+    self.assertEqual(first, "Authorization: Bearer\n  [REDACTED]")
+    self.assertEqual(sanitize.redact_text(first), first)
+
+  def test_wrapped_auth_trailing_close_brackets_scale_linearly(self) -> None:
+    """Trailing ']' runs after wrapped Bearer/Basic tokens stay O(n) without
+    quadratic rfind('[REDACTED', start, pos) blowup."""
+    for label, prefix in (
+        ("bearer_spaces_brackets", "Authorization: Bearer\n  x"),
+        ("proxy_basic_tab_brackets", "Proxy-Authorization: Basic\n\tx"),
+    ):
+      for count in (48_000, 96_000):
+        with self.subTest(bracket_scaling=label, count=count):
+          payload = prefix + ("]" * count)
+          t0 = time.monotonic()
+          out_rt = sanitize.redact_text(payload)
+          elapsed_rt = time.monotonic() - t0
+          self.assertLess(
+              elapsed_rt,
+              0.25,
+              f"{label} redact_text({count} ']') took {elapsed_rt:.3f}s (expected < 0.25s)",
+          )
+          self.assertIn("[REDACTED]", out_rt)
+          t1 = time.monotonic()
+          out_ss = sanitize.sanitize_string(payload, max_chars=0)
+          elapsed_ss = time.monotonic() - t1
+          self.assertLess(
+              elapsed_ss,
+              0.25,
+              f"{label} sanitize_string({count} ']') took {elapsed_ss:.3f}s (expected < 0.25s)",
+          )
+          self.assertIn("[REDACTED]", out_ss)
 
 
 if __name__ == "__main__":

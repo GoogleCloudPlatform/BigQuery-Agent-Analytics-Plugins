@@ -354,7 +354,7 @@ _ESCAPED_HTTP_START_RE = re.compile(
 # A value that is already nothing but a redaction marker, optionally behind its
 # Bearer/Basic scheme. Only such values are left as they are.
 _REDACTED_VALUE_RE = re.compile(
-    rf"(?i)(?:(?:Bearer|Basic){_HORIZ_WS_RE_CLASS}+)?"
+    rf"(?i)(?:(?:Bearer|Basic)(?:{_HORIZ_WS_RE_CLASS}+|{_HORIZ_WS_RE_CLASS}*(?:\r\n|[\r\n]){_HORIZ_WS_RE_CLASS}*))?"
     r"(?:\[REDACTED(?::[^\]\r\n]{0,64})?\])+"
 )
 _LINE_BREAK_RE = re.compile(r"[\r\n]")
@@ -2005,16 +2005,24 @@ _LONE_CRED_TRAIL_PUNCT = ",;)}]>.!?:\"'`\\"
 _LONE_CRED_CLOSING_PUNCT = frozenset(")}]>.\"'!?:")
 
 
+_MAX_REDACTED_MARKER_LEN = 80
+
+
 def _strip_trailing_cred_punct_end(text: str, start: int, end: int) -> int:
   """Trims trailing wrapper/sentence punctuation and escape backslashes from [start, end)."""
   pos = end
   while pos > start and text[pos - 1] in _LONE_CRED_TRAIL_PUNCT:
+    if text[pos - 1] == "]":
+      lo = max(start, pos - _MAX_REDACTED_MARKER_LEN)
+      open_b = text.rfind("[REDACTED", lo, pos)
+      if open_b != -1 and _REDACTED_VALUE_RE.fullmatch(text, open_b, pos):
+        break
     pos -= 1
   return pos
 
 
 _BEARER_BASIC_WRAPPED_RE = re.compile(
-    rf"(?i)(Bearer|Basic)\s+(?:{_BEARER_BASIC_VAL_BODY})"
+    rf"(?i)(Bearer|Basic)(?:{_HORIZ_WS_RE_CLASS}|[\r\n])+(?:{_BEARER_BASIC_VAL_BODY})"
 )
 
 
@@ -3394,6 +3402,7 @@ def _is_repr_escaped_inner_quote(
     quote_char: str,
     outer_quote: str,
     in_list: bool = False,
+    close_delim: str = "]",
 ) -> bool:
   """True when a ``(4k+2)``-backslash quote inside a different-quote string is escaped."""
   after = q + 1
@@ -3424,10 +3433,30 @@ def _is_repr_escaped_inner_quote(
     c2 = text[after2]
     if c2 == quote_char:
       return False
-    if in_list and (
-        c2 in ("{", "[") or _scan_mapping_list_scalar(text, after2, stop) != -1
-    ):
-      return False
+    if in_list:
+      if c2 in ("{", "["):
+        return False
+      scalar_end = (
+          _scan_mapping_list_scalar(text, after2, stop)
+          if close_delim == "]"
+          else _scan_mapping_list_scalar(text, after2, stop, close_delim)
+      )
+      if scalar_end != -1:
+        delim_pos = scalar_end
+        while delim_pos < stop and _is_horiz_ws(text[delim_pos]):
+          delim_pos += 1
+        if delim_pos < stop and text[delim_pos] == ",":
+          return False
+        if delim_pos < stop and text[delim_pos] == close_delim:
+          after_close = delim_pos + 1
+          while after_close < stop and _is_horiz_ws(text[after_close]):
+            after_close += 1
+          if (
+              after_close >= stop
+              or text[after_close] in ",}])\r\n"
+              or (outer_quote and text[after_close] == outer_quote)
+          ):
+            return False
     return True
   return True
 
@@ -3442,6 +3471,7 @@ def _scan_mapping_quoted_value(
     *,
     raw_outer: bool = False,
     in_list: bool = False,
+    close_delim: str = "]",
 ) -> tuple[int, int, int, bool]:
   """Scans a quoted mapping value monotonically to its matching close quote.
 
@@ -3494,7 +3524,7 @@ def _scan_mapping_quoted_value(
           and (bs_cnt & 3) == 2
       ):
         if repr_bs_mode or _is_repr_escaped_inner_quote(
-            text, q, stop, quote_char, effective_outer, in_list
+            text, q, stop, quote_char, effective_outer, in_list, close_delim
         ):
           repr_bs_mode = True
           i = q + 1
@@ -3618,28 +3648,31 @@ def _skip_mapping_ws(text: str, pos: int, stop: int) -> int:
   return i
 
 
-def _scan_mapping_list_scalar(text: str, pos: int, stop: int) -> int:
-  """Scans one bounded non-string list scalar at ``pos`` in strictly O(1) time.
+def _scan_mapping_list_scalar(
+    text: str, pos: int, stop: int, close_delim: str = "]"
+) -> int:
+  """Scans one bounded non-string list/tuple scalar at ``pos`` in strictly O(1) time.
 
   Handles JSON/Python ``null``/``None``/booleans/``NaN``/``Infinity`` and
   bounded numeric literals. Returns the end index on match, or ``-1`` if
-  ``pos`` does not start a valid scalar terminated by whitespace, ``,``, ``]``,
-  an escaped-whitespace lead ``\\``, or ``stop``.
+  ``pos`` does not start a valid scalar terminated by whitespace, ``,``,
+  ``close_delim``, an escaped-whitespace lead ``\\``, or ``stop``.
   """
   if pos >= stop:
     return -1
+  term_chars = " \t\r\n," + close_delim + "\\"
   ch = text[pos]
   if ch in "nNtTfFI":
     for kw in _MAPPING_LIST_SCALAR_KW:
       end = pos + len(kw)
       if end <= stop and text.startswith(kw, pos):
-        if end == stop or text[end] in " \t\r\n,]\\":
+        if end == stop or text[end] in term_chars:
           return end
         return -1
     return -1
   if ch == "-" and pos + 9 <= stop and text.startswith("-Infinity", pos):
     end = pos + 9
-    return end if (end == stop or text[end] in " \t\r\n,]\\") else -1
+    return end if (end == stop or text[end] in term_chars) else -1
   if ch not in "+-.0123456789":
     return -1
   limit = min(stop, pos + _MAX_SCALAR_TOKEN_LEN)
@@ -3668,7 +3701,7 @@ def _scan_mapping_list_scalar(text: str, pos: int, stop: int) -> int:
       i += 1
     if i == exp_start:
       return -1
-  if i < stop and text[i] not in " \t\r\n,]\\":
+  if i < stop and text[i] not in term_chars:
     return -1
   return i
 
@@ -3837,8 +3870,10 @@ def _collect_mapping_header_spans(
       pos = max(next_pos, m.end())
       continue
 
-    # Support JSON / Python list-valued headers, e.g. {"Set-Cookie": ["a=1", "b=2"]}.
-    if text[val_open] == "[":
+    # Support JSON / Python list- or tuple-valued headers, e.g.
+    # {"Set-Cookie": ["a=1", "b=2"]} or {'Set-Cookie': ('a=1', 'b=2')}.
+    if text[val_open] in ("[", "("):
+      close_delim = "]" if text[val_open] == "[" else ")"
       cur = val_open + 1
       # Because val_open < hdr_stop <= nul_bounds[nul_idx], the monotonic cursor
       # nul_idx already points to the first NUL boundary strictly after val_open.
@@ -3847,7 +3882,7 @@ def _collect_mapping_header_spans(
         cur = _skip_mapping_ws(text, cur, list_limit)
         if cur >= list_limit:
           break
-        if text[cur] == "]":
+        if text[cur] == close_delim:
           cur += 1
           break
         if cur >= cached_line_stop:
@@ -3874,6 +3909,7 @@ def _collect_mapping_header_spans(
               outer_quote,
               raw_outer=raw_outer,
               in_list=True,
+              close_delim=close_delim,
           )
           _emit_mapping_header_value_spans(
               text, header, val_start, val_end, intervals, earlier_cursor, spans
@@ -3882,7 +3918,11 @@ def _collect_mapping_header_spans(
           if not closed:
             break
         else:
-          scalar_end = _scan_mapping_list_scalar(text, cur, elem_stop)
+          scalar_end = (
+              _scan_mapping_list_scalar(text, cur, elem_stop)
+              if close_delim == "]"
+              else _scan_mapping_list_scalar(text, cur, elem_stop, close_delim)
+          )
           if scalar_end == -1:
             break
           cur = scalar_end
@@ -3890,7 +3930,7 @@ def _collect_mapping_header_spans(
         if cur < list_limit and text[cur] == ",":
           cur += 1
           continue
-        if cur < list_limit and text[cur] == "]":
+        if cur < list_limit and text[cur] == close_delim:
           cur += 1
         break
       pos = max(cur, m.end())
@@ -5538,6 +5578,7 @@ def _redact_text_impl(
     stats: SanitizeStats | None = None,
     *,
     include_headers: bool = True,
+    allow_wrapped_header_value: bool = True,
 ) -> str:
   """Single-pass linear-time redaction with optional header/mapping passes."""
   if not text:
@@ -5546,7 +5587,12 @@ def _redact_text_impl(
 
   # Fast path: zero overhead when no ANSI escape or inline control char exists.
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
-    return _redact_text_core(text, st, include_headers=include_headers)
+    return _redact_text_core(
+        text,
+        st,
+        include_headers=include_headers,
+        allow_wrapped_header_value=allow_wrapped_header_value,
+    )
 
   # Dual-view O(n) path: collect spans on both the collapsed view (with
   # stripped ANSI/control boundary awareness for mid-token + prefix-adjacent
@@ -5554,7 +5600,10 @@ def _redact_text_impl(
   # into original `text` coordinates, and splice only masked spans so original
   # separators (e.g. NUL-delimited file lists) survive intact outside secrets.
   all_spans = _collect_dual_view_spans(
-      text, st, include_headers=include_headers
+      text,
+      st,
+      include_headers=include_headers,
+      allow_wrapped_header_value=allow_wrapped_header_value,
   )
   if all_spans:
     return _apply_merged_spans(text, all_spans, st)
