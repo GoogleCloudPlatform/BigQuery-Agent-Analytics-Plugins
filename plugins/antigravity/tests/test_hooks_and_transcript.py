@@ -26422,7 +26422,9 @@ class TestParityAndTranscript(unittest.TestCase):
         ).read_text(encoding="utf-8")
     )
     self.assertEqual(st_live.get("privacy_mode"), "full")
-    self.assertEqual(st_live.get("workspace_root"), str(real_ws))
+    self.assertEqual(
+        st_live.get("workspace_root"), os.path.realpath(str(real_ws))
+    )
     pm_after, _ = state._resolve_state_current_policy(st_live, env=env)
     self.assertEqual(pm_after, "full")
     ckpt_live = state._build_replay_checkpoint(
@@ -31963,6 +31965,61 @@ class TestParityAndTranscript(unittest.TestCase):
           self.assertEqual(
               [r for r in rows_stop3 if r["invocation_id"] == f"{cid}:inv-2"], []
           )
+
+  def test_rotated_turn2_first_postinvocation_on_prior_tx_with_matching_prompt_emits(
+      self,
+  ) -> None:
+    ws = self.root / "ws_rot_t2_match_prompt"
+    ws.mkdir(parents=True)
+    env = self._hook_env("rot_t2_match_prompt")
+    cid = "conv-rot-t2-match-prompt"
+    tx_a = self.root / "rot_t2_a.jsonl"
+    tx_b = self.root / "rot_t2_b.jsonl"
+    tx_a.write_text("", encoding="utf-8")
+    tx_b.write_text("", encoding="utf-8")
+
+    def fire(
+        event: str,
+        *,
+        tx: Path,
+        rows_out: list[dict[str, object]] | None = None,
+        **extra: object,
+    ) -> None:
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tx),
+              **extra,
+          },
+          env=env,
+          enqueue_fn=(
+              (lambda _c, r: rows_out.extend(r))
+              if rows_out is not None
+              else (lambda _c, _r: None)
+          ),
+          drainer_fn=lambda _c: False,
+      )
+
+    fire("PreInvocation", tx=tx_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1")
+    fire("PostInvocation", tx=tx_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1", modelOutput="reply 1")
+    fire("Stop", tx=tx_a, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    fire("PreInvocation", tx=tx_b, invocationNum=0, executionId="exec-2", lastUserInput="hello 2")
+    rows_t2: list[dict[str, object]] = []
+    fire(
+        "PostInvocation",
+        tx=tx_a,
+        rows_out=rows_t2,
+        invocationNum=0,
+        executionId="exec-2",
+        lastUserInput="hello 2",
+        modelOutput="reply 2",
+    )
+    llm_t2 = [r for r in rows_t2 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t2), 1)
+    self.assertEqual(llm_t2[0]["invocation_id"], f"{cid}:inv-2")
 
 if __name__ == "__main__":
   unittest.main()
