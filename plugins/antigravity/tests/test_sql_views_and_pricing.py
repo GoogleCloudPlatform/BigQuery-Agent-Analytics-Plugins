@@ -1644,23 +1644,51 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         r"WHERE\s+turn_end_timestamp\s*>=\s*@start\s+AND\s+turn_end_timestamp\s*<\s*@end",
     )
     # Query 4 header comments document reused-invocation timing caveats,
-    # microsecond-tie behavior, and the 24-hour cross-day dedup bound.
-    val_comment_norm = " ".join(
-        line.lstrip().lstrip("-").strip()
-        for line in text.splitlines()
-        if line.lstrip().startswith("--")
+    # microsecond-tie behavior, and the 24-hour cross-day dedup bound, with
+    # per-location pins for each "with no intervening turn-start" qualifier
+    # (file header note, Q4 main bullet, 30-hour example, and 48-hour example).
+    def _norm_sql_comments(sql_block: str) -> str:
+      return " ".join(
+          line.lstrip().lstrip("-").strip()
+          for line in sql_block.splitlines()
+          if line.lstrip().startswith("--")
+      )
+
+    val_comment_norm = _norm_sql_comments(text)
+    header_comment_norm = _norm_sql_comments(text.split("-- 1.", 1)[0])
+    q4_comment_norm = _norm_sql_comments(
+        text.split("-- 4.", 1)[1].split("WITH turn_window_events_cte", 1)[0]
     )
-    self.assertIn("merges into the preceding episode", val_comment_norm)
-    self.assertIn("counted as that turn's completion while the real completion is suppressed", val_comment_norm)
-    self.assertIn("exact same microsecond timestamp", val_comment_norm)
+    self.assertIn("merges into the preceding episode", q4_comment_norm)
+    self.assertIn(
+        "counted as that turn's completion while the real completion is suppressed",
+        q4_comment_norm,
+    )
+    self.assertIn("exact same microsecond timestamp", q4_comment_norm)
     self.assertIn(
         "the next turn merges into the previous episode, its completion is dropped as a duplicate, and the merged turn reports the first completion's latency",
-        val_comment_norm,
+        q4_comment_norm,
     )
-    self.assertIn("`[@start - 1 DAY, @end + 1 DAY)` scan window", val_comment_norm)
-    self.assertIn("within 24 hours of completion", val_comment_norm)
-    self.assertIn("with no intervening turn-start", val_comment_norm)
-    self.assertIn("falls outside that run's scan window", val_comment_norm)
+    self.assertIn("`[@start - 1 DAY, @end + 1 DAY)` scan window", header_comment_norm)
+    self.assertIn("`[@start - 1 DAY, @end + 1 DAY)` scan window", q4_comment_norm)
+    self.assertIn("within 24 hours of completion", header_comment_norm)
+    self.assertIn("within 24 hours of completion", q4_comment_norm)
+    self.assertIn(
+        "a duplicate Stop or late post-Stop row with no intervening turn-start is suppressed or folded whenever the original completion still falls inside that scan window",
+        header_comment_norm,
+    )
+    self.assertIn(
+        "a duplicate Stop, late post-Stop row, or reused-`invocation_id` completion with no intervening turn-start is evaluated on its own only when the original completion falls outside that run's scan window",
+        q4_comment_norm,
+    )
+    self.assertIn(
+        "a 30-hour-late duplicate with no intervening turn-start is still suppressed in a 1-day query when the original stays inside `[@start - 1 DAY, @end + 1 DAY)`",
+        q4_comment_norm,
+    )
+    self.assertIn(
+        "a 48-hour-late one with no intervening turn-start is suppressed in a multi-day query covering both",
+        q4_comment_norm,
+    )
     self.assertNotIn("more than 24 hours after the original completion", val_comment_norm)
     self.assertNotIn("more than 24 hours apart", val_comment_norm)
     # Queries 2, 3, 6 filter daily views with half-open event_date >= DATE(@start) AND < DATE(@end).
@@ -4563,12 +4591,15 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertNotIn("typically default/legacy dataset ACLs", recipe_c_norm)
     self.assertNotIn("no explicit project-level override", recipe_c_norm)
     self.assertNotIn("formats as lowercase", recipe_c_norm)
+    examples_full_norm = " ".join(text.split())
     self.assertIn("`[@start - 1 DAY, @end + 1 DAY)`", recipe_c_norm)
     self.assertIn("within 24 hours of completion", recipe_c_norm)
     self.assertIn("with no intervening turn-start", recipe_c_norm)
     self.assertIn("lies outside `[@start - 1 DAY, @end + 1 DAY)`", recipe_c_norm)
-    self.assertNotIn("more than 24 hours after the original completion", recipe_c_norm)
-    self.assertNotIn("more than 24 hours apart", recipe_c_norm)
+    self.assertNotIn(
+        "more than 24 hours after the original completion", examples_full_norm
+    )
+    self.assertNotIn("more than 24 hours apart", examples_full_norm)
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",

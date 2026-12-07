@@ -48,6 +48,19 @@ _MAX_PENDING_LLM_CALLS = 64
 _MAX_PLANNER_STEPS = 64
 _MAX_STEP_TOOL_META = 64
 _MAX_PLANNER_TOOL_NAMES = 64
+_MAX_RECENT_FALLBACKS = 16
+_MAX_COMPLETED_EXEC_CALLS = 32
+_MAX_STOP_RETRY_REPLIES = 8
+_MAX_COMPLETED_TURN_CALLS = 16
+_MAX_PRIOR_TRANSCRIPT_PATH_HASHES = 8
+_MAX_PRIOR_TRANSCRIPT_OFFSETS = 16
+_MAX_PRIOR_TX_META = 32
+_CALL_TRACKING_SCHEMA_KEYS = (
+    "pending_llm_call_indices",
+    "llm_call_bounds",
+    "emitted_planner_call_indices",
+    "emitted_planner_step_calls",
+)
 PRE_TOOL_LOCK_TIMEOUT_S = 0.1
 DEFAULT_LOCK_TIMEOUT_S = 0.5
 # Version 2: last_assistant_text holds only redacted, capped text (or nothing
@@ -189,10 +202,36 @@ def _is_hex_hash(value: Any) -> bool:
   )
 
 
+_ALLOWED_PRIVACY_MODES = frozenset({"full", "metadata_only"})
+
+
+def _sanitize_privacy_mode(raw: Any) -> str | None:
+  if not isinstance(raw, str):
+    return None
+  cleaned = raw.strip().lower()
+  return cleaned if cleaned in _ALLOWED_PRIVACY_MODES else None
+
+
+def _has_call_tracking_schema(parsed: Mapping[str, Any]) -> bool:
+  raw_flag = parsed.get("call_tracking_v2")
+  if raw_flag is True:
+    return True
+  return any(bool(parsed.get(k)) for k in _CALL_TRACKING_SCHEMA_KEYS)
+
+
 def _default_state(conversation_id: str) -> dict[str, Any]:
   return {
       "version": _STATE_VERSION,
+      "call_tracking_v2": True,
       "conversation_id": conversation_id,
+      "privacy_mode": "",
+      "dry_run": False,
+      "workspace_root": "",
+      "workspace_root_hash": "",
+      "effective_workspace_root": "",
+      "effective_workspace_root_hash": "",
+      "owner_destination_key": "",
+      "config_path": "",
       "updated_at": 0.0,
       "session_started": False,
       "invocation_num": 0,
@@ -207,7 +246,11 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "turn_preseed_textless": False,
       "turn_preseed_user_step_index": None,
       "backlog_post_inv_seen": False,
+      "turn_had_post_inv": False,
+      "turn_had_tx_planner": False,
+      "turn_transcript_rotated": False,
       "turn_user_hash": "",
+      "turn_execution_id": "",
       "pre_inv_step_baseline": 0,
       "fallback_seq": 0,
       "current_call_index": None,
@@ -215,6 +258,12 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "llm_call_bounds": {},
       "emitted_planner_call_indices": [],
       "emitted_planner_step_calls": {},
+      "recent_fallbacks": [],
+      "completed_exec_calls": [],
+      "last_turn_completed_calls": [],
+      "last_stopped_turn": {},
+      "stop_retry_replies": {},
+      "stop_retry_destinations": {},
       "last_assistant_text": "",
       "last_assistant_text_bytes": 0,
       "last_assistant_text_truncated": False,
@@ -225,8 +274,13 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "pending_planner_tool_names": [],
       "transcript_offset": 0,
       "transcript_inode": 0,
+      "transcript_prefix_digest": "",
       "transcript_path": "",
       "transcript_path_hash": "",
+      "prior_transcript_path_hashes": [],
+      "prior_transcript_offsets": {},
+      "prior_tx_user_hashes": [],
+      "prior_tx_exec_fps": [],
       "emitted_steps": [],
       "emitted_planner_steps": [],
       "awaiting_emitted_steps": [],
@@ -234,6 +288,183 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "pending_hook_turns": [],
       "transcript_emitted_user_hashes": [],
   }
+
+
+_EXEC_INV_SEP_RE = re.compile(r":inv-([0-9]+)\|(.*)$")
+
+
+def _split_inv_num(inv_id: Any) -> int | None:
+  if not isinstance(inv_id, str) or ":inv-" not in inv_id:
+    return None
+  tail = inv_id.rsplit(":inv-", 1)[1]
+  if tail.isascii() and tail.isdigit():
+    val = int(tail)
+    if val > 0:
+      return val
+  return None
+
+
+def _scrub_stopped_turn_for_checkpoint(lst: dict[str, Any]) -> dict[str, Any]:
+  if not lst:
+    return {}
+  inv_n = _split_inv_num(lst.get("i"))
+  if inv_n is None:
+    return {}
+  out = dict(lst)
+  out.pop("i", None)
+  out["inv_n"] = inv_n
+  return out
+
+
+def _scrub_inv_field_for_checkpoint(
+    item: dict[str, Any], *, key: str = "i"
+) -> dict[str, Any]:
+  out = dict(item)
+  if key not in out:
+    return out
+  inv_n = _split_inv_num(out.pop(key, None))
+  if inv_n is not None:
+    out["inv_n"] = inv_n
+  return out
+
+
+def _scrub_completed_exec_entry(entry: str, conv_id: Any = None) -> str:
+  if isinstance(conv_id, str) and conv_id:
+    prefix = f"{conv_id}:inv-"
+    if entry.startswith(prefix):
+      tail = entry[len(conv_id) + 1 :]
+      inv_part = tail.split("|", 1)[0][4:] if "|" in tail else ""
+      if inv_part.isascii() and inv_part.isdigit() and int(inv_part) > 0:
+        return tail
+  if "|" in entry:
+    m = _EXEC_INV_SEP_RE.search(entry)
+    if m and int(m.group(1)) > 0:
+      return f"inv-{int(m.group(1))}|{m.group(2)}"
+  return entry
+
+
+_STOP_RETRY_KEY_SUFFIX_RE = re.compile(r"inv-([0-9]+):exec-([0-9]+)\Z")
+
+
+def _scrub_stop_retry_key(key: str, conv_id: Any = None) -> str:
+  if isinstance(conv_id, str) and conv_id:
+    prefix = f"{conv_id}:inv-"
+    if key.startswith(prefix):
+      tail = key[len(conv_id) + 1 :]
+      if _STOP_RETRY_KEY_SUFFIX_RE.fullmatch(tail):
+        return tail
+  m = _STOP_RETRY_KEY_SUFFIX_RE.search(key)
+  if m:
+    prefix_end = m.start()
+    if prefix_end == 0 or key[prefix_end - 1] == ":":
+      return f"inv-{int(m.group(1))}:exec-{int(m.group(2))}"
+  return key
+
+
+def _restore_stop_retry_key(key: str, conversation_id: str) -> str:
+  if (
+      conversation_id
+      and key.startswith("inv-")
+      and _STOP_RETRY_KEY_SUFFIX_RE.fullmatch(key)
+  ):
+    return f"{conversation_id}:{key}"
+  return key
+
+
+def _sanitize_last_stopped_turn(
+    raw: Any, *, privacy_mode: str | None = None
+) -> dict[str, Any]:
+  if not isinstance(raw, Mapping):
+    return {}
+  inv_id = raw.get("i")
+  trace_id = raw.get("t")
+  span_id = raw.get("s")
+  if (
+      not isinstance(inv_id, str)
+      or not inv_id
+      or not _is_hex_hash(trace_id)
+      or not _is_hex_hash(span_id)
+  ):
+    return {}
+  raw_x = raw.get("x")
+  raw_c = _sanitize_call_index(raw.get("c"))
+  raw_rb = raw.get("rb")
+  rb = (
+      raw_rb
+      if isinstance(raw_rb, int) and not isinstance(raw_rb, bool) and raw_rb >= 0
+      else 0
+  )
+  raw_rh = raw.get("rh")
+  rh = ""
+  if isinstance(raw_rh, str) and raw_rh:
+    if raw_rh.startswith("bytes:") or (
+        privacy_mode != "metadata_only" and _is_hex_hash(raw_rh)
+    ):
+      rh = raw_rh[:64]
+  raw_fb_eid = raw.get("fb_event_id")
+  clean_unidx: list[dict[str, Any]] = []
+  raw_unidx = raw.get("unindexed_fbs")
+  if isinstance(raw_unidx, list):
+    for entry in raw_unidx[-8:]:
+      if not isinstance(entry, Mapping):
+        continue
+      u_e = entry.get("e")
+      if not _is_hex_hash(u_e):
+        continue
+      u_rb_raw = entry.get("rb")
+      u_rb = (
+          u_rb_raw
+          if isinstance(u_rb_raw, int)
+          and not isinstance(u_rb_raw, bool)
+          and u_rb_raw >= 0
+          else 0
+      )
+      u_rh_raw = entry.get("rh")
+      u_rh = ""
+      if isinstance(u_rh_raw, str) and u_rh_raw:
+        if u_rh_raw.startswith("bytes:") or (
+            privacy_mode != "metadata_only" and _is_hex_hash(u_rh_raw)
+        ):
+          u_rh = u_rh_raw[:64]
+      clean_unidx_entry: dict[str, Any] = {"rh": u_rh, "rb": u_rb, "e": str(u_e)}
+      u_p = entry.get("p")
+      if isinstance(u_p, int) and not isinstance(u_p, bool) and u_p >= 0:
+        clean_unidx_entry["p"] = u_p
+      if entry.get("dr") is True:
+        clean_unidx_entry["dr"] = True
+      u_m = entry.get("m")
+      if isinstance(u_m, str) and u_m.strip():
+        clean_unidx_entry["m"] = u_m.strip()[:64]
+      for tk in ("in", "out", "th", "ca", "tc"):
+        tv = entry.get(tk)
+        if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
+          clean_unidx_entry[tk] = tv
+      clean_unidx.append(clean_unidx_entry)
+  clean_lst: dict[str, Any] = {
+      "i": inv_id[:128],
+      "t": str(trace_id),
+      "s": str(span_id),
+      "x": str(raw_x) if _is_hex_hash(raw_x) else "",
+      "has_x": bool(raw.get("has_x") is True),
+      "c": raw_c,
+      "empty_tx": bool(raw.get("empty_tx") is True),
+      "rb": rb,
+      "rh": rh,
+      "emitted_fb": bool(raw.get("emitted_fb") is True),
+      "fb_event_id": str(raw_fb_eid) if _is_hex_hash(raw_fb_eid) else "",
+      "unindexed_fbs": clean_unidx,
+  }
+  if raw.get("dr") is True:
+    clean_lst["dr"] = True
+  if "du" in raw and isinstance(raw.get("du"), bool):
+    clean_lst["du"] = bool(raw.get("du"))
+  raw_uh = raw.get("uh")
+  if _is_hex_hash(raw_uh):
+    clean_lst["uh"] = str(raw_uh)
+  raw_tx = raw.get("tx")
+  if _is_hex_hash(raw_tx):
+    clean_lst["tx"] = str(raw_tx)
+  return clean_lst
 
 
 def _sanitize_open_tool_spans(raw: Any) -> dict[str, dict[str, Any]]:
@@ -433,6 +664,276 @@ def _sanitize_planner_tool_names(raw: Any) -> list[str]:
   ]
 
 
+def _sanitize_recent_fallbacks(raw: Any) -> list[dict[str, Any]]:
+  if not isinstance(raw, list):
+    return []
+  out: list[dict[str, Any]] = []
+  for item in raw[-_MAX_RECENT_FALLBACKS:]:
+    if not isinstance(item, dict):
+      continue
+    call_num = item.get("c")
+    inv_id = item.get("i")
+    trace_id = item.get("t")
+    span_id = item.get("s")
+    fp = item.get("f")
+    ev_id = item.get("e")
+    if (
+        isinstance(call_num, int)
+        and not isinstance(call_num, bool)
+        and call_num >= 0
+        and isinstance(inv_id, str)
+        and inv_id
+        and _is_hex_hash(trace_id)
+        and _is_hex_hash(span_id)
+        and _is_hex_hash(fp)
+        and _is_hex_hash(ev_id)
+    ):
+      clean_fb: dict[str, Any] = {
+          "c": call_num,
+          "i": inv_id[:128],
+          "t": trace_id,
+          "s": span_id,
+          "f": fp,
+          "e": ev_id,
+      }
+      raw_x = item.get("x")
+      if _is_hex_hash(raw_x):
+        clean_fb["x"] = str(raw_x)
+      raw_uh = item.get("uh")
+      if _is_hex_hash(raw_uh):
+        clean_fb["uh"] = str(raw_uh)
+      raw_p = item.get("p")
+      if isinstance(raw_p, int) and not isinstance(raw_p, bool) and raw_p >= 0:
+        clean_fb["p"] = raw_p
+      raw_o = item.get("o")
+      if isinstance(raw_o, str) and 0 < len(raw_o) <= 48:
+        clean_fb["o"] = raw_o
+      if item.get("dr") is True:
+        clean_fb["dr"] = True
+      raw_m = item.get("m")
+      if isinstance(raw_m, str) and raw_m.strip():
+        clean_fb["m"] = raw_m.strip()[:64]
+      for tk in ("in", "out", "th", "ca", "tc"):
+        tv = item.get(tk)
+        if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
+          clean_fb[tk] = tv
+      out.append(clean_fb)
+  return out
+
+
+def _sanitize_completed_exec_calls(raw: Any) -> list[str]:
+  if not isinstance(raw, list):
+    return []
+  out: list[str] = []
+  for item in raw[-_MAX_COMPLETED_EXEC_CALLS:]:
+    if isinstance(item, str) and 0 < len(item) <= 256 and item not in out:
+      out.append(item)
+  return out
+
+
+def _sanitize_prior_transcript_path_hashes(raw: Any) -> list[str]:
+  if not isinstance(raw, list):
+    return []
+  out: list[str] = []
+  for item in raw:
+    if _is_hex_hash(item):
+      val = str(item)
+      if val not in out:
+        out.append(val)
+  return out[-_MAX_PRIOR_TRANSCRIPT_PATH_HASHES:]
+
+
+def _sanitize_prior_transcript_offsets(
+    raw: Any,
+) -> dict[str, int | dict[str, int | str]]:
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, int | dict[str, int | str]] = {}
+  for k, v in raw.items():
+    if not _is_hex_hash(k):
+      continue
+    key = str(k)
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+      out.pop(key, None)
+      out[key] = v
+    elif isinstance(v, dict):
+      raw_off = v.get("o")
+      raw_ino = v.get("i", 0)
+      raw_dig = v.get("d")
+      has_dig = "d" in v and raw_dig not in (None, "")
+      if (
+          isinstance(raw_off, int)
+          and not isinstance(raw_off, bool)
+          and raw_off >= 0
+          and isinstance(raw_ino, int)
+          and not isinstance(raw_ino, bool)
+          and raw_ino >= 0
+          and (
+              not has_dig
+              or (_is_hex_hash(raw_dig) and len(str(raw_dig)) == 16)
+          )
+      ):
+        entry: dict[str, int | str] = {"o": raw_off}
+        if raw_ino > 0:
+          entry["i"] = raw_ino
+        if has_dig:
+          entry["d"] = str(raw_dig)
+        out.pop(key, None)
+        out[key] = entry
+  if len(out) > _MAX_PRIOR_TRANSCRIPT_OFFSETS:
+    keys = list(out.keys())[-_MAX_PRIOR_TRANSCRIPT_OFFSETS:]
+    out = {k: out[k] for k in keys}
+  return out
+
+
+def _sanitize_prior_tx_meta(raw: Any) -> list[str]:
+  if not isinstance(raw, list):
+    return []
+  out: list[str] = []
+  for item in raw:
+    if _is_hex_hash(item):
+      val = str(item)
+      if val not in out:
+        out.append(val)
+  return out[-_MAX_PRIOR_TX_META:]
+
+
+def _canonical_root_hash(raw: Any) -> str:
+  if not isinstance(raw, str):
+    return ""
+  cleaned = raw.strip()
+  if not cleaned:
+    return ""
+  expanded = os.path.expanduser(cleaned)
+  try:
+    abs_p = os.path.normpath(os.path.abspath(expanded))
+    if os.path.islink(abs_p):
+      parent_dir = os.path.dirname(abs_p)
+      leaf_name = os.path.basename(abs_p)
+      try:
+        real_parent = os.path.normpath(os.path.realpath(parent_dir))
+      except (OSError, ValueError):
+        real_parent = parent_dir
+      return path_hash(os.path.join(real_parent, leaf_name))
+    real_p = os.path.normpath(os.path.realpath(abs_p))
+    return path_hash(real_p)
+  except (OSError, ValueError):
+    return path_hash(expanded)
+
+
+def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:
+  if not isinstance(raw, list):
+    return []
+  out: list[dict[str, Any]] = []
+  for item in raw[-_MAX_COMPLETED_TURN_CALLS:]:
+    if not isinstance(item, dict):
+      continue
+    call_num = item.get("c")
+    full_sig = item.get("f")
+    out_sig = item.get("o")
+    if (
+        isinstance(call_num, int)
+        and not isinstance(call_num, bool)
+        and call_num >= -1
+        and isinstance(full_sig, str)
+        and 0 < len(full_sig) <= 48
+        and isinstance(out_sig, str)
+        and 0 < len(out_sig) <= 48
+    ):
+      clean: dict[str, Any] = {"c": call_num, "f": full_sig, "o": out_sig}
+      raw_m = item.get("m")
+      if isinstance(raw_m, str) and raw_m.strip():
+        clean["m"] = raw_m.strip()[:64]
+      raw_x = item.get("x")
+      if _is_hex_hash(raw_x):
+        clean["x"] = str(raw_x)
+      raw_i = item.get("i")
+      if isinstance(raw_i, str) and raw_i.strip():
+        clean["i"] = raw_i.strip()[:128]
+      raw_uh = item.get("uh")
+      if _is_hex_hash(raw_uh):
+        clean["uh"] = str(raw_uh)
+      for tk in ("in", "out", "th", "ca", "tc", "p"):
+        tv = item.get(tk)
+        if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
+          clean[tk] = tv
+      if item.get("dr") is True:
+        clean["dr"] = True
+      out.append(clean)
+  return out
+
+
+def _sanitize_stop_retry_replies(
+    raw: Any,
+    *,
+    privacy_mode: str | None = None,
+    is_legacy: bool = False,
+) -> dict[str, dict[str, Any]]:
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, dict[str, Any]] = {}
+  for key, val in list(raw.items())[-_MAX_STOP_RETRY_REPLIES:]:
+    if not isinstance(key, str) or not (0 < len(key) <= 160):
+      continue
+    if not isinstance(val, dict):
+      continue
+    raw_text = val.get("text")
+    text = raw_text if isinstance(raw_text, str) else ""
+    raw_bytes = val.get("bytes")
+    nbytes = (
+        raw_bytes
+        if isinstance(raw_bytes, int)
+        and not isinstance(raw_bytes, bool)
+        and raw_bytes >= 0
+        else 0
+    )
+    truncated = bool(val.get("truncated") is True)
+    if text and nbytes <= 0:
+      nbytes = len(text.encode("utf-8", errors="replace"))
+    if privacy_mode == "metadata_only":
+      text = ""
+      truncated = False
+    elif text:
+      tmp_reply = {
+          "last_assistant_text": text,
+          "last_assistant_text_truncated": truncated,
+      }
+      _re_redact_loaded_reply_text(tmp_reply, is_legacy=is_legacy)
+      text = str(tmp_reply.get("last_assistant_text") or "")
+      truncated = bool(tmp_reply.get("last_assistant_text_truncated"))
+    if text or nbytes > 0:
+      clean_retry: dict[str, Any] = {
+          "text": text,
+          "bytes": nbytes,
+          "truncated": truncated,
+      }
+      if val.get("dry_run") is True:
+        clean_retry["dry_run"] = True
+      out[key] = clean_retry
+  return out
+
+
+def _is_dest_key(val: Any) -> bool:
+  return (
+      isinstance(val, str)
+      and val.startswith("dest-")
+      and len(val) > 5
+      and _is_hex_hash(val[5:])
+  )
+
+
+def _sanitize_stop_retry_destinations(raw: Any) -> dict[str, str]:
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, str] = {}
+  for key, val in list(raw.items())[-_MAX_STOP_RETRY_REPLIES:]:
+    if not isinstance(key, str) or not (0 < len(key) <= 160):
+      continue
+    if _is_dest_key(val):
+      out[key] = str(val)
+  return out
+
+
 def _read_json_nofollow(
     path: Path,
     *,
@@ -522,9 +1023,24 @@ def _read_replay_file(
   inode = parsed.get("transcript_inode")
   if isinstance(inode, int) and not isinstance(inode, bool) and inode >= 0:
     merged["transcript_inode"] = inode
+  prefix_dig = parsed.get("transcript_prefix_digest")
+  if _is_hex_hash(prefix_dig) and len(str(prefix_dig)) == 16:
+    merged["transcript_prefix_digest"] = str(prefix_dig)
   tpath_hash = parsed.get("transcript_path_hash")
   if _is_hex_hash(tpath_hash):
     merged["transcript_path_hash"] = tpath_hash
+  merged["prior_transcript_path_hashes"] = _sanitize_prior_transcript_path_hashes(
+      parsed.get("prior_transcript_path_hashes")
+  )
+  merged["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
+      parsed.get("prior_transcript_offsets")
+  )
+  merged["prior_tx_user_hashes"] = _sanitize_prior_tx_meta(
+      parsed.get("prior_tx_user_hashes")
+  )
+  merged["prior_tx_exec_fps"] = _sanitize_prior_tx_meta(
+      parsed.get("prior_tx_exec_fps")
+  )
   inv_num = parsed.get("invocation_num")
   if isinstance(inv_num, int) and not isinstance(inv_num, bool) and inv_num >= 0:
     merged["invocation_num"] = inv_num
@@ -567,9 +1083,21 @@ def _read_replay_file(
   backlog_post = parsed.get("backlog_post_inv_seen")
   if isinstance(backlog_post, bool):
     merged["backlog_post_inv_seen"] = backlog_post
+  turn_had_post = parsed.get("turn_had_post_inv")
+  if isinstance(turn_had_post, bool):
+    merged["turn_had_post_inv"] = turn_had_post
+  turn_had_tx = parsed.get("turn_had_tx_planner")
+  if isinstance(turn_had_tx, bool):
+    merged["turn_had_tx_planner"] = turn_had_tx
+  turn_tx_rotated = parsed.get("turn_transcript_rotated")
+  if isinstance(turn_tx_rotated, bool):
+    merged["turn_transcript_rotated"] = turn_tx_rotated
   turn_user_hash = parsed.get("turn_user_hash")
   if _is_hex_hash(turn_user_hash):
     merged["turn_user_hash"] = turn_user_hash
+  raw_turn_exec = parsed.get("turn_execution_id")
+  if isinstance(raw_turn_exec, str) and raw_turn_exec:
+    merged["turn_execution_id"] = raw_turn_exec[:128]
   reply_bytes = parsed.get("last_assistant_text_bytes")
   if (
       isinstance(reply_bytes, int)
@@ -615,6 +1143,147 @@ def _read_replay_file(
   merged["emitted_planner_step_calls"] = _sanitize_step_call_map(
       parsed.get("emitted_planner_step_calls")
   )
+  merged["call_tracking_v2"] = _has_call_tracking_schema(parsed)
+  raw_recent_fb = parsed.get("recent_fallbacks")
+  if isinstance(raw_recent_fb, list):
+    expanded_fb: list[Any] = []
+    for item in raw_recent_fb:
+      if isinstance(item, Mapping) and not item.get("i"):
+        raw_inv_n = item.get("inv_n")
+        if (
+            isinstance(raw_inv_n, int)
+            and not isinstance(raw_inv_n, bool)
+            and raw_inv_n > 0
+        ):
+          item_copy = dict(item)
+          item_copy["i"] = f"{conversation_id}:inv-{raw_inv_n}"
+          expanded_fb.append(item_copy)
+          continue
+      expanded_fb.append(item)
+    merged["recent_fallbacks"] = _sanitize_recent_fallbacks(expanded_fb)
+  else:
+    merged["recent_fallbacks"] = []
+  raw_completed_exec = parsed.get("completed_exec_calls")
+  if isinstance(raw_completed_exec, list):
+    expanded_exec: list[Any] = []
+    for item in raw_completed_exec:
+      inv_part = item.split("|", 1)[0][4:] if isinstance(item, str) and "|" in item else ""
+      if (
+          isinstance(item, str)
+          and item.startswith("inv-")
+          and "|" in item
+          and inv_part.isascii()
+          and inv_part.isdigit()
+      ):
+        expanded_exec.append(f"{conversation_id}:{item}")
+      else:
+        expanded_exec.append(item)
+    merged["completed_exec_calls"] = _sanitize_completed_exec_calls(
+        expanded_exec
+    )
+  else:
+    merged["completed_exec_calls"] = []
+  raw_completed_turn = parsed.get("last_turn_completed_calls")
+  if isinstance(raw_completed_turn, list):
+    expanded_turn: list[Any] = []
+    for item in raw_completed_turn:
+      if isinstance(item, Mapping) and not item.get("i"):
+        raw_inv_n = item.get("inv_n")
+        if (
+            isinstance(raw_inv_n, int)
+            and not isinstance(raw_inv_n, bool)
+            and raw_inv_n > 0
+        ):
+          item_copy = dict(item)
+          item_copy["i"] = f"{conversation_id}:inv-{raw_inv_n}"
+          expanded_turn.append(item_copy)
+          continue
+      expanded_turn.append(item)
+    merged["last_turn_completed_calls"] = _sanitize_completed_turn_calls(
+        expanded_turn
+    )
+  else:
+    merged["last_turn_completed_calls"] = []
+  replay_pm = _sanitize_privacy_mode(parsed.get("privacy_mode"))
+  if replay_pm is not None:
+    merged["privacy_mode"] = replay_pm
+  if parsed.get("dry_run") is True:
+    merged["dry_run"] = True
+  replay_ws_hash = parsed.get("workspace_root_hash")
+  if _is_hex_hash(replay_ws_hash):
+    merged["workspace_root_hash"] = str(replay_ws_hash)
+  replay_eff_ws_hash = parsed.get("effective_workspace_root_hash")
+  if _is_hex_hash(replay_eff_ws_hash):
+    merged["effective_workspace_root_hash"] = str(replay_eff_ws_hash)
+  replay_owner_dest = parsed.get("owner_destination_key")
+  if _is_dest_key(replay_owner_dest):
+    merged["owner_destination_key"] = str(replay_owner_dest)
+  effective_replay_pm = (
+      "metadata_only"
+      if (privacy_mode == "metadata_only" or replay_pm == "metadata_only")
+      else (_sanitize_privacy_mode(privacy_mode) or replay_pm)
+  )
+  if effective_replay_pm != "metadata_only":
+    replay_ws_root = parsed.get("workspace_root")
+    if isinstance(replay_ws_root, str) and replay_ws_root.strip():
+      stripped_ws_root = replay_ws_root.strip()
+      merged["workspace_root"] = stripped_ws_root[:1024]
+      if not merged["workspace_root_hash"]:
+        merged["workspace_root_hash"] = _canonical_root_hash(stripped_ws_root)
+    replay_eff_ws = parsed.get("effective_workspace_root")
+    if isinstance(replay_eff_ws, str) and replay_eff_ws.strip():
+      stripped_eff_ws = replay_eff_ws.strip()
+      merged["effective_workspace_root"] = stripped_eff_ws[:1024]
+      if not merged["effective_workspace_root_hash"]:
+        merged["effective_workspace_root_hash"] = _canonical_root_hash(
+            stripped_eff_ws
+        )
+    replay_cfg_path = parsed.get("config_path")
+    if isinstance(replay_cfg_path, str) and replay_cfg_path.strip():
+      merged["config_path"] = replay_cfg_path.strip()[:1024]
+  raw_stop_retries = parsed.get("stop_retry_replies")
+  expanded_stop_retries = (
+      {
+          _restore_stop_retry_key(k, conversation_id): v
+          for k, v in raw_stop_retries.items()
+          if isinstance(k, str)
+      }
+      if isinstance(raw_stop_retries, Mapping)
+      else raw_stop_retries
+  )
+  merged["stop_retry_replies"] = _sanitize_stop_retry_replies(
+      expanded_stop_retries,
+      privacy_mode=effective_replay_pm,
+  )
+  raw_stop_dests = parsed.get("stop_retry_destinations")
+  expanded_stop_dests = (
+      {
+          _restore_stop_retry_key(k, conversation_id): v
+          for k, v in raw_stop_dests.items()
+          if isinstance(k, str)
+      }
+      if isinstance(raw_stop_dests, Mapping)
+      else raw_stop_dests
+  )
+  merged["stop_retry_destinations"] = _sanitize_stop_retry_destinations(
+      expanded_stop_dests
+  )
+  raw_lst = parsed.get("last_stopped_turn")
+  if isinstance(raw_lst, Mapping) and not raw_lst.get("i"):
+    raw_inv_n = raw_lst.get("inv_n")
+    if (
+        isinstance(raw_inv_n, int)
+        and not isinstance(raw_inv_n, bool)
+        and raw_inv_n > 0
+    ):
+      raw_lst = dict(raw_lst)
+      raw_lst["i"] = f"{conversation_id}:inv-{raw_inv_n}"
+  merged["last_stopped_turn"] = _sanitize_last_stopped_turn(
+      raw_lst,
+      privacy_mode=effective_replay_pm,
+  )
+  if effective_replay_pm == "metadata_only":
+    _drop_text_for_privacy_mode(merged, "metadata_only")
   emitted = parsed.get("emitted_steps")
   if isinstance(emitted, list):
     merged["emitted_steps"] = [
@@ -649,9 +1318,27 @@ def _read_replay_file(
   merged["open_tool_spans"] = _sanitize_open_tool_spans(
       parsed.get("open_tool_spans")
   )
-  merged["completed_tool_spans"] = _sanitize_completed_tool_spans(
-      parsed.get("completed_tool_spans")
-  )
+  raw_cts = parsed.get("completed_tool_spans")
+  if isinstance(raw_cts, Mapping):
+    expanded_cts: dict[str, Any] = {}
+    for k, v in raw_cts.items():
+      if isinstance(v, Mapping) and not v.get("invocation_id"):
+        raw_inv_n = v.get("inv_n")
+        if (
+            isinstance(raw_inv_n, int)
+            and not isinstance(raw_inv_n, bool)
+            and raw_inv_n > 0
+        ):
+          v_copy = dict(v)
+          v_copy["invocation_id"] = f"{conversation_id}:inv-{raw_inv_n}"
+          expanded_cts[k] = v_copy
+          continue
+      expanded_cts[k] = v
+    merged["completed_tool_spans"] = _sanitize_completed_tool_spans(
+        expanded_cts
+    )
+  else:
+    merged["completed_tool_spans"] = {}
   merged["step_tool_meta"] = _sanitize_step_tool_meta(
       parsed.get("step_tool_meta")
   )
@@ -684,6 +1371,72 @@ def _read_state_file(
     return _default_state(conversation_id)
   merged = _default_state(conversation_id)
   merged.update(parsed)
+  merged["call_tracking_v2"] = _has_call_tracking_schema(parsed)
+  merged["recent_fallbacks"] = _sanitize_recent_fallbacks(
+      merged.get("recent_fallbacks")
+  )
+  merged["completed_exec_calls"] = _sanitize_completed_exec_calls(
+      merged.get("completed_exec_calls")
+  )
+  merged["prior_transcript_path_hashes"] = _sanitize_prior_transcript_path_hashes(
+      merged.get("prior_transcript_path_hashes")
+  )
+  merged["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
+      merged.get("prior_transcript_offsets")
+  )
+  raw_tx_dig = merged.get("transcript_prefix_digest")
+  merged["transcript_prefix_digest"] = (
+      str(raw_tx_dig)
+      if _is_hex_hash(raw_tx_dig) and len(str(raw_tx_dig)) == 16
+      else ""
+  )
+  merged["prior_tx_user_hashes"] = _sanitize_prior_tx_meta(
+      merged.get("prior_tx_user_hashes")
+  )
+  merged["prior_tx_exec_fps"] = _sanitize_prior_tx_meta(
+      merged.get("prior_tx_exec_fps")
+  )
+  merged["last_turn_completed_calls"] = _sanitize_completed_turn_calls(
+      merged.get("last_turn_completed_calls")
+  )
+  merged["privacy_mode"] = _sanitize_privacy_mode(merged.get("privacy_mode")) or ""
+  merged["dry_run"] = bool(merged.get("dry_run") is True)
+  raw_ws_root = merged.get("workspace_root")
+  merged["workspace_root"] = (
+      raw_ws_root[:1024]
+      if isinstance(raw_ws_root, str) and raw_ws_root.strip()
+      else ""
+  )
+  raw_eff_ws = merged.get("effective_workspace_root")
+  merged["effective_workspace_root"] = (
+      raw_eff_ws[:1024]
+      if isinstance(raw_eff_ws, str) and raw_eff_ws.strip()
+      else ""
+  )
+  raw_cfg_path = merged.get("config_path")
+  merged["config_path"] = (
+      raw_cfg_path[:1024]
+      if isinstance(raw_cfg_path, str) and raw_cfg_path.strip()
+      else ""
+  )
+  raw_ws_hash = merged.get("workspace_root_hash")
+  if _is_hex_hash(raw_ws_hash):
+    merged["workspace_root_hash"] = str(raw_ws_hash)
+  else:
+    merged["workspace_root_hash"] = ""
+  raw_eff_ws_hash = merged.get("effective_workspace_root_hash")
+  if _is_hex_hash(raw_eff_ws_hash):
+    merged["effective_workspace_root_hash"] = str(raw_eff_ws_hash)
+  else:
+    merged["effective_workspace_root_hash"] = ""
+  raw_owner_dest = merged.get("owner_destination_key")
+  merged["owner_destination_key"] = (
+      str(raw_owner_dest) if _is_dest_key(raw_owner_dest) else ""
+  )
+  merged["last_stopped_turn"] = _sanitize_last_stopped_turn(
+      merged.get("last_stopped_turn"),
+      privacy_mode=merged.get("privacy_mode") or None,
+  )
   if not isinstance(merged.get("open_tool_spans"), dict):
     merged["open_tool_spans"] = {}
   if not isinstance(merged.get("completed_tool_spans"), dict):
@@ -727,6 +1480,12 @@ def _read_state_file(
   merged["current_call_index"] = _sanitize_call_index(
       merged.get("current_call_index")
   )
+  raw_turn_exec = merged.get("turn_execution_id")
+  merged["turn_execution_id"] = (
+      raw_turn_exec[:128]
+      if isinstance(raw_turn_exec, str) and raw_turn_exec
+      else ""
+  )
   merged["turn_awaiting_user_input"] = bool(
       merged.get("turn_awaiting_user_input") is True
   )
@@ -735,6 +1494,13 @@ def _read_state_file(
   )
   merged["turn_preseed_user_step_index"] = _sanitize_step_index(
       merged.get("turn_preseed_user_step_index")
+  )
+  merged["turn_had_post_inv"] = bool(merged.get("turn_had_post_inv") is True)
+  merged["turn_had_tx_planner"] = bool(
+      merged.get("turn_had_tx_planner") is True
+  )
+  merged["turn_transcript_rotated"] = bool(
+      merged.get("turn_transcript_rotated") is True
   )
   raw_inv_num = merged.get("invocation_num")
   inv_num_loaded = (
@@ -767,8 +1533,25 @@ def _read_state_file(
   )
   if is_legacy:
     merged["version"] = _STATE_VERSION
-  if privacy_mode == "metadata_only":
-    _drop_text_for_privacy_mode(merged, privacy_mode)
+  stored_pm = _sanitize_privacy_mode(merged.get("privacy_mode"))
+  effective_load_pm = (
+      "metadata_only"
+      if (
+          privacy_mode == "metadata_only"
+          or (privacy_mode is None and stored_pm == "metadata_only")
+      )
+      else (_sanitize_privacy_mode(privacy_mode) or stored_pm)
+  )
+  merged["stop_retry_replies"] = _sanitize_stop_retry_replies(
+      merged.get("stop_retry_replies"),
+      privacy_mode=effective_load_pm,
+      is_legacy=is_legacy,
+  )
+  merged["stop_retry_destinations"] = _sanitize_stop_retry_destinations(
+      merged.get("stop_retry_destinations")
+  )
+  if effective_load_pm == "metadata_only":
+    _drop_text_for_privacy_mode(merged, "metadata_only")
   else:
     # Re-redact idempotently on every load (bounded <= 32 KiB) so even a
     # downgrade/upgrade cycle (v2 -> 0.1.0 -> v2) cannot leave raw secrets.
@@ -838,10 +1621,32 @@ def remember_reply_text(
 def _drop_text_for_privacy_mode(
     state: dict[str, Any], privacy_mode: str | None
 ) -> None:
-  # metadata_only keeps only the byte count of the last reply.
+  # metadata_only keeps only byte counts and opaque hashes — never plaintext
+  # reply text or filesystem paths on disk.
   if privacy_mode == "metadata_only":
     state["last_assistant_text"] = ""
     state["last_assistant_text_truncated"] = False
+    for path_key, hash_key in (
+        ("workspace_root", "workspace_root_hash"),
+        ("effective_workspace_root", "effective_workspace_root_hash"),
+        ("transcript_path", "transcript_path_hash"),
+    ):
+      raw_val = state.get(path_key)
+      if isinstance(raw_val, str) and raw_val.strip():
+        if not _is_hex_hash(state.get(hash_key)):
+          state[hash_key] = path_hash(raw_val.strip())
+      state[path_key] = ""
+    state["config_path"] = ""
+    if state.get("last_stopped_turn"):
+      state["last_stopped_turn"] = _sanitize_last_stopped_turn(
+          state.get("last_stopped_turn"), privacy_mode="metadata_only"
+      )
+    retries = state.get("stop_retry_replies")
+    if isinstance(retries, dict):
+      for entry in retries.values():
+        if isinstance(entry, dict):
+          entry["text"] = ""
+          entry["truncated"] = False
 
 
 def _fsync_dir(target_dir: Path) -> None:
@@ -958,6 +1763,51 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
     keys = list(step_calls.keys())[-_MAX_PLANNER_STEPS:]
     state["emitted_planner_step_calls"] = {k: step_calls[k] for k in keys}
 
+  rec_fbs = state.get("recent_fallbacks")
+  if isinstance(rec_fbs, list) and len(rec_fbs) > _MAX_RECENT_FALLBACKS:
+    state["recent_fallbacks"] = rec_fbs[-_MAX_RECENT_FALLBACKS:]
+
+  comp_execs = state.get("completed_exec_calls")
+  if isinstance(comp_execs, list) and len(comp_execs) > _MAX_COMPLETED_EXEC_CALLS:
+    state["completed_exec_calls"] = comp_execs[-_MAX_COMPLETED_EXEC_CALLS:]
+
+  prior_tx_hashes = state.get("prior_transcript_path_hashes")
+  if (
+      isinstance(prior_tx_hashes, list)
+      and len(prior_tx_hashes) > _MAX_PRIOR_TRANSCRIPT_PATH_HASHES
+  ):
+    state["prior_transcript_path_hashes"] = prior_tx_hashes[
+        -_MAX_PRIOR_TRANSCRIPT_PATH_HASHES:
+    ]
+
+  prior_tx_offsets = state.get("prior_transcript_offsets")
+  if isinstance(prior_tx_offsets, dict):
+    state["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
+        prior_tx_offsets
+    )
+
+  prior_tx_uhs = state.get("prior_tx_user_hashes")
+  if isinstance(prior_tx_uhs, list) and len(prior_tx_uhs) > _MAX_PRIOR_TX_META:
+    state["prior_tx_user_hashes"] = prior_tx_uhs[-_MAX_PRIOR_TX_META:]
+
+  prior_tx_fps = state.get("prior_tx_exec_fps")
+  if isinstance(prior_tx_fps, list) and len(prior_tx_fps) > _MAX_PRIOR_TX_META:
+    state["prior_tx_exec_fps"] = prior_tx_fps[-_MAX_PRIOR_TX_META:]
+
+  comp_turn = state.get("last_turn_completed_calls")
+  if isinstance(comp_turn, list) and len(comp_turn) > _MAX_COMPLETED_TURN_CALLS:
+    state["last_turn_completed_calls"] = comp_turn[-_MAX_COMPLETED_TURN_CALLS:]
+
+  stop_retries = state.get("stop_retry_replies")
+  if isinstance(stop_retries, dict) and len(stop_retries) > _MAX_STOP_RETRY_REPLIES:
+    keys = list(stop_retries.keys())[-_MAX_STOP_RETRY_REPLIES:]
+    state["stop_retry_replies"] = {k: stop_retries[k] for k in keys}
+
+  stop_dests = state.get("stop_retry_destinations")
+  if isinstance(stop_dests, dict) and len(stop_dests) > _MAX_STOP_RETRY_REPLIES:
+    keys = list(stop_dests.keys())[-_MAX_STOP_RETRY_REPLIES:]
+    state["stop_retry_destinations"] = {k: stop_dests[k] for k in keys}
+
   await_steps = state.get("awaiting_emitted_steps")
   if isinstance(await_steps, list) and len(await_steps) > _MAX_PLANNER_STEPS:
     state["awaiting_emitted_steps"] = await_steps[-_MAX_PLANNER_STEPS:]
@@ -1054,7 +1904,21 @@ def commit_locked_state(
   directory = ensure_private_dir(state_dir)
   digest = _conv_digest(conversation_id or "default")
   state_path = directory / f"conv-{digest}.json"
-  _drop_text_for_privacy_mode(state, privacy_mode)
+  normalized_pm = _sanitize_privacy_mode(privacy_mode)
+  if normalized_pm is not None:
+    if _sanitize_privacy_mode(state.get("privacy_mode")) != "metadata_only":
+      state["privacy_mode"] = normalized_pm
+  save_pm = (
+      "metadata_only"
+      if (
+          normalized_pm == "metadata_only"
+          or _sanitize_privacy_mode(state.get("privacy_mode")) == "metadata_only"
+      )
+      else (normalized_pm or _sanitize_privacy_mode(state.get("privacy_mode")))
+  )
+  if save_pm == "metadata_only":
+    state["privacy_mode"] = "metadata_only"
+  _drop_text_for_privacy_mode(state, save_pm)
   written = _write_state_atomic(state_path, state)
   if unlink_replay:
     unlink_replay_if_present(state_dir, conversation_id)
@@ -2456,7 +3320,11 @@ def locked_conversation_state(
     )
     # Applied on load and again before saving, so neither an older file nor
     # a caller can put reply text on disk under metadata_only.
-    _drop_text_for_privacy_mode(state, privacy_mode)
+    load_pm = (
+        _sanitize_privacy_mode(privacy_mode)
+        or _sanitize_privacy_mode(state.get("privacy_mode"))
+    )
+    _drop_text_for_privacy_mode(state, load_pm)
     yield state
     if write_back:
       commit_locked_state(
@@ -2527,10 +3395,193 @@ def append_error_log(
     pass
 
 
+_SWEEP_PATH_ENV_KEYS = frozenset({
+    "HOME",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "PATH",
+    "USER",
+    "USERNAME",
+})
+
+
+def _matching_global_project_roots(
+    target_hashes: set[str],
+    *,
+    global_cfg: Mapping[str, Any] | None,
+    env: Mapping[str, str],
+    config_mod: Any,
+) -> tuple[list[str], bool]:
+  """Finds global.projects keys matching hashed state roots without storing paths."""
+  if not target_hashes or not isinstance(global_cfg, Mapping):
+    return [], False
+  projects_sec = global_cfg.get("projects")
+  if not isinstance(projects_sec, Mapping):
+    return [], False
+  matched: list[str] = []
+  has_symlink = False
+  for raw_prefix in projects_sec:
+    if not isinstance(raw_prefix, str) or not raw_prefix.strip():
+      continue
+    cleaned_raw = raw_prefix.strip()
+    expanded = str(config_mod._expand_path(cleaned_raw, env))
+    abs_norm = os.path.normpath(os.path.abspath(expanded))
+    real_norm = os.path.normpath(os.path.realpath(abs_norm))
+    if any(
+        path_hash(cand) in target_hashes
+        for cand in (real_norm, abs_norm, cleaned_raw)
+    ):
+      if (
+          os.path.islink(abs_norm)
+          or os.path.islink(real_norm)
+          or (real_norm != abs_norm and path_hash(real_norm) not in target_hashes)
+      ):
+        has_symlink = True
+      if real_norm not in matched and not os.path.islink(real_norm):
+        matched.append(real_norm)
+  matched.sort(key=lambda p: (len(Path(p).parts), len(p), p))
+  return matched, has_symlink
+
+
+def _resolve_state_current_policy(
+    raw_state: Mapping[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+    config_path: str | None = None,
+) -> tuple[str | None, bool]:
+  """Re-resolves current disk privacy_mode & dry_run for a paused conversation."""
+  owner_root = raw_state.get("workspace_root")
+  child_root = raw_state.get("effective_workspace_root")
+  saved_cfg = raw_state.get("config_path")
+  eff_cfg_path = (
+      saved_cfg.strip()
+      if isinstance(saved_cfg, str) and saved_cfg.strip()
+      else (
+          config_path.strip()
+          if isinstance(config_path, str) and config_path.strip()
+          else None
+      )
+  )
+  roots: list[str] = []
+  has_symlink_root = False
+  raw_owner_hash = raw_state.get("workspace_root_hash")
+  raw_eff_hash = raw_state.get("effective_workspace_root_hash")
+  covered_hashes: set[str] = set()
+  for raw_r, saved_h in ((owner_root, raw_owner_hash), (child_root, raw_eff_hash)):
+    if isinstance(raw_r, str) and raw_r.strip():
+      cleaned = raw_r.strip()
+      abs_cleaned = os.path.normpath(os.path.abspath(cleaned))
+      real_cleaned = os.path.normpath(os.path.realpath(abs_cleaned))
+      if os.path.islink(abs_cleaned) or os.path.islink(real_cleaned):
+        has_symlink_root = True
+      elif real_cleaned != abs_cleaned:
+        saved_h_str = saved_h.strip() if isinstance(saved_h, str) else ""
+        if saved_h_str and path_hash(real_cleaned) != saved_h_str:
+          has_symlink_root = True
+        else:
+          covered_hashes.add(path_hash(abs_cleaned))
+          if real_cleaned not in roots:
+            roots.append(real_cleaned)
+      else:
+        covered_hashes.add(path_hash(abs_cleaned))
+        if abs_cleaned not in roots:
+          roots.append(abs_cleaned)
+  try:
+    config_mod = importlib.import_module(f"{_pkg}.config" if _pkg else "config")
+  except Exception:
+    return "metadata_only", bool(raw_state.get("dry_run") is True)
+  live_pm: str | None = "metadata_only" if has_symlink_root else None
+  live_dry_run = False
+  # Isolate disk policy evaluation from the sweeping process's BQAA_* shell
+  # overrides so another conversation's sweep never flips this conversation's
+  # privacy_mode or dry_run against its own disk configs.
+  src_env = env if env is not None else os.environ
+  clean_env = {k: v for k, v in src_env.items() if k in _SWEEP_PATH_ENV_KEYS}
+  gpath = (
+      config_mod._expand_path(eff_cfg_path, clean_env)
+      if eff_cfg_path is not None
+      else config_mod.default_global_config_path(clean_env)
+  )
+  has_global_cfg = os.path.lexists(gpath)
+  global_cfg: dict[str, Any] | None = None
+  global_explicitly_disabled = False
+  if has_global_cfg:
+    global_cfg, _global_warn = config_mod._read_json_dict(
+        gpath, reject_symlink=False
+    )
+    if global_cfg is None:
+      # Fail closed on malformed/unreadable global config file.
+      return "metadata_only", bool(raw_state.get("dry_run") is True)
+    defaults_sec = global_cfg.get("defaults")
+    defaults_enabled = (
+        config_mod._parse_bool(defaults_sec.get("enabled"))
+        if isinstance(defaults_sec, Mapping) and "enabled" in defaults_sec
+        else None
+    )
+    top_enabled = (
+        config_mod._parse_bool(global_cfg.get("enabled"))
+        if "enabled" in global_cfg
+        else None
+    )
+    global_explicitly_disabled = (defaults_enabled is False) or (
+        top_enabled is False
+    )
+  covered_hashes.update(path_hash(r) for r in roots)
+  uncovered_hashes = {
+      str(h)
+      for h in (raw_owner_hash, raw_eff_hash)
+      if _is_hex_hash(h) and str(h) not in covered_hashes
+  }
+  if uncovered_hashes and global_cfg is not None:
+    hashed_roots, hashed_symlink = _matching_global_project_roots(
+        uncovered_hashes,
+        global_cfg=global_cfg,
+        env=clean_env,
+        config_mod=config_mod,
+    )
+    if hashed_symlink:
+      live_pm = "metadata_only"
+    for hr in hashed_roots:
+      if hr not in roots:
+        roots.append(hr)
+  probe_env = dict(clean_env)
+  if not global_explicitly_disabled:
+    probe_env["BQAA_TRACE_ENABLED"] = "true"
+  probe_env.setdefault("BQAA_PROJECT_ID", "probe-project")
+  resolve_targets: list[list[str] | None] = [[r] for r in roots] if roots else [None]
+  for ws_arg in resolve_targets:
+    try:
+      rcfg = config_mod.resolve_config(
+          workspace_paths=ws_arg, env=probe_env, config_path=eff_cfg_path
+      )
+    except Exception:
+      live_pm = "metadata_only"
+      continue
+    if rcfg.privacy_mode == "metadata_only" or not rcfg.enabled:
+      live_pm = "metadata_only"
+    elif live_pm is None and ws_arg is not None:
+      live_pm = _sanitize_privacy_mode(rcfg.privacy_mode)
+    if rcfg.dry_run:
+      live_dry_run = True
+  if not roots:
+    # Legacy owner-less state has no verifiable owner workspace on disk; fail
+    # closed to metadata_only so an upgraded tightened workspace never leaks.
+    live_pm = "metadata_only"
+  return live_pm, live_dry_run
+
+
 def _build_replay_checkpoint(
     raw_state: dict[str, Any],
     *,
     privacy_mode: str | None = None,
+    owner_workspace_hash: str | None = None,
+    env: Mapping[str, str] | None = None,
+    config_path: str | None = None,
 ) -> dict[str, Any] | None:
   """Extracts a replay checkpoint before expiring stale state."""
   offset_raw = raw_state.get("transcript_offset")
@@ -2544,6 +3595,12 @@ def _build_replay_checkpoint(
       inode_raw
       if isinstance(inode_raw, int) and not isinstance(inode_raw, bool) and inode_raw >= 0
       else 0
+  )
+  tx_dig_raw = raw_state.get("transcript_prefix_digest")
+  tx_prefix_dig = (
+      str(tx_dig_raw)
+      if _is_hex_hash(tx_dig_raw) and len(str(tx_dig_raw)) == 16
+      else ""
   )
   tpath_raw = raw_state.get("transcript_path")
   if isinstance(tpath_raw, str) and tpath_raw:
@@ -2605,6 +3662,12 @@ def _build_replay_checkpoint(
       if _is_hex_hash(raw_state.get("turn_user_hash"))
       else ""
   )
+  raw_turn_exec = raw_state.get("turn_execution_id")
+  turn_execution_id = (
+      raw_turn_exec[:128]
+      if isinstance(raw_turn_exec, str) and raw_turn_exec
+      else ""
+  )
   reply_bytes_raw = raw_state.get("last_assistant_text_bytes")
   reply_bytes = (
       reply_bytes_raw
@@ -2616,17 +3679,61 @@ def _build_replay_checkpoint(
   reply_truncated = bool(raw_state.get("last_assistant_text_truncated") is True)
   raw_reply = raw_state.get("last_assistant_text")
   replay_reply_text = ""
+  owner_privacy_mode = _sanitize_privacy_mode(raw_state.get("privacy_mode"))
+  sweeper_pm = _sanitize_privacy_mode(privacy_mode)
+  raw_owner_hash = raw_state.get("workspace_root_hash")
+  raw_owner_root = raw_state.get("workspace_root")
+  raw_eff_hash = raw_state.get("effective_workspace_root_hash")
+  raw_eff_root = raw_state.get("effective_workspace_root")
+  raw_cfg_path = raw_state.get("config_path")
+  if _is_hex_hash(raw_owner_hash):
+    saved_owner_hash = str(raw_owner_hash)
+  else:
+    saved_owner_hash = _canonical_root_hash(raw_owner_root)
+  if _is_hex_hash(raw_eff_hash):
+    saved_eff_hash = str(raw_eff_hash)
+  else:
+    saved_eff_hash = _canonical_root_hash(raw_eff_root)
+  sweeper_owner_hash = (
+      str(owner_workspace_hash) if _is_hex_hash(owner_workspace_hash) else ""
+  )
+  live_pm, live_dry_run = _resolve_state_current_policy(
+      raw_state, env=env, config_path=config_path
+  )
+  if owner_privacy_mode == "metadata_only":
+    effective_privacy_mode: str | None = "metadata_only"
+  elif live_pm == "metadata_only":
+    effective_privacy_mode = "metadata_only"
+  elif not saved_owner_hash and not saved_eff_hash:
+    effective_privacy_mode = "metadata_only"
+  elif live_pm == "full":
+    effective_privacy_mode = "full"
+  elif (
+      saved_owner_hash
+      and sweeper_owner_hash
+      and saved_owner_hash == sweeper_owner_hash
+      and sweeper_pm == "metadata_only"
+  ):
+    effective_privacy_mode = "metadata_only"
+  elif owner_privacy_mode is not None:
+    effective_privacy_mode = owner_privacy_mode
+  else:
+    effective_privacy_mode = sweeper_pm
+  effective_dry_run = bool(raw_state.get("dry_run") is True) or live_dry_run
+  raw_ver = raw_state.get("version")
+  is_legacy_src = (
+      not isinstance(raw_ver, int)
+      or isinstance(raw_ver, bool)
+      or raw_ver < _STATE_VERSION
+  )
   # Only a paused/active turn in full mode keeps redacted reply text for a
   # deferred Stop fallback; metadata_only drops reply text and keeps only bytes.
-  if privacy_mode == "metadata_only":
+  # Always prefer the owning conversation's saved privacy policy over the
+  # sweeping workspace's privacy_mode so another workspace's metadata_only Stop
+  # never wipes a full-mode conversation's saved reply.
+  if effective_privacy_mode == "metadata_only":
     reply_truncated = False
   elif (turn_active or turn_preseeded) and isinstance(raw_reply, str) and raw_reply:
-    raw_ver = raw_state.get("version")
-    is_legacy_src = (
-        not isinstance(raw_ver, int)
-        or isinstance(raw_ver, bool)
-        or raw_ver < _STATE_VERSION
-    )
     tmp_reply = {
         "last_assistant_text": raw_reply,
         "last_assistant_text_truncated": reply_truncated,
@@ -2663,6 +3770,50 @@ def _build_replay_checkpoint(
   emitted_planner_step_calls = _sanitize_step_call_map(
       raw_state.get("emitted_planner_step_calls")
   )
+  call_tracking_v2 = _has_call_tracking_schema(raw_state)
+  raw_conv_id = raw_state.get("conversation_id")
+  recent_fallbacks = [
+      _scrub_inv_field_for_checkpoint(fb, key="i")
+      for fb in _sanitize_recent_fallbacks(raw_state.get("recent_fallbacks"))
+  ]
+  completed_exec_calls = [
+      _scrub_completed_exec_entry(entry, conv_id=raw_conv_id)
+      for entry in _sanitize_completed_exec_calls(
+          raw_state.get("completed_exec_calls")
+      )
+  ]
+  prior_tx_path_hashes = _sanitize_prior_transcript_path_hashes(
+      raw_state.get("prior_transcript_path_hashes")
+  )
+  prior_tx_offsets = _sanitize_prior_transcript_offsets(
+      raw_state.get("prior_transcript_offsets")
+  )
+  prior_tx_user_hashes = _sanitize_prior_tx_meta(
+      raw_state.get("prior_tx_user_hashes")
+  )
+  prior_tx_exec_fps = _sanitize_prior_tx_meta(
+      raw_state.get("prior_tx_exec_fps")
+  )
+  completed_turn_calls = [
+      _scrub_inv_field_for_checkpoint(c_item, key="i")
+      for c_item in _sanitize_completed_turn_calls(
+          raw_state.get("last_turn_completed_calls")
+      )
+  ]
+  stop_retry_replies = {
+      _scrub_stop_retry_key(k, raw_conv_id): v
+      for k, v in _sanitize_stop_retry_replies(
+          raw_state.get("stop_retry_replies"),
+          privacy_mode=effective_privacy_mode,
+          is_legacy=is_legacy_src,
+      ).items()
+  }
+  stop_retry_destinations = {
+      _scrub_stop_retry_key(k, raw_conv_id): v
+      for k, v in _sanitize_stop_retry_destinations(
+          raw_state.get("stop_retry_destinations")
+      ).items()
+  }
   emitted_raw = raw_state.get("emitted_steps")
   emitted_steps = (
       [x for x in emitted_raw if isinstance(x, int) and not isinstance(x, bool)][-_MAX_EMITTED_STEPS:]
@@ -2699,12 +3850,26 @@ def _build_replay_checkpoint(
       else []
   )
   open_spans = _sanitize_open_tool_spans(raw_state.get("open_tool_spans"))
-  completed_spans = _sanitize_completed_tool_spans(
-      raw_state.get("completed_tool_spans")
-  )
+  completed_spans = {
+      k: _scrub_inv_field_for_checkpoint(v, key="invocation_id")
+      for k, v in _sanitize_completed_tool_spans(
+          raw_state.get("completed_tool_spans")
+      ).items()
+  }
   tool_meta = _sanitize_step_tool_meta(raw_state.get("step_tool_meta"))
   planner_tool_names = _sanitize_planner_tool_names(
       raw_state.get("pending_planner_tool_names")
+  )
+  turn_had_post_inv = bool(raw_state.get("turn_had_post_inv") is True)
+  turn_had_tx_planner = bool(raw_state.get("turn_had_tx_planner") is True)
+  turn_transcript_rotated = bool(
+      raw_state.get("turn_transcript_rotated") is True
+  )
+  last_stopped_turn = _scrub_stopped_turn_for_checkpoint(
+      _sanitize_last_stopped_turn(
+          raw_state.get("last_stopped_turn"),
+          privacy_mode=effective_privacy_mode,
+      )
   )
   if (
       offset == 0
@@ -2713,6 +3878,10 @@ def _build_replay_checkpoint(
       and not turn_active
       and not turn_preseeded
       and not backlog_post
+      and not turn_had_post_inv
+      and not turn_had_tx_planner
+      and not turn_transcript_rotated
+      and not last_stopped_turn
       and reply_bytes == 0
       and not replay_reply_text
       and not last_model
@@ -2722,6 +3891,14 @@ def _build_replay_checkpoint(
       and not llm_call_bounds
       and not emitted_planner_calls
       and not emitted_planner_step_calls
+      and not recent_fallbacks
+      and not completed_exec_calls
+      and not prior_tx_path_hashes
+      and not prior_tx_offsets
+      and not prior_tx_user_hashes
+      and not prior_tx_exec_fps
+      and not completed_turn_calls
+      and not stop_retry_replies
       and not emitted_steps
       and not emitted_planner_steps
       and not awaiting_emitted_steps
@@ -2736,7 +3913,12 @@ def _build_replay_checkpoint(
       "version": _REPLAY_VERSION,
       "transcript_offset": offset,
       "transcript_inode": inode,
+      "transcript_prefix_digest": tx_prefix_dig,
       "transcript_path_hash": tpath_hash,
+      "prior_transcript_path_hashes": prior_tx_path_hashes,
+      "prior_transcript_offsets": prior_tx_offsets,
+      "prior_tx_user_hashes": prior_tx_user_hashes,
+      "prior_tx_exec_fps": prior_tx_exec_fps,
       "invocation_num": inv_num,
       "max_invocation_num": max_inv_num,
       "invocation_start_ms": inv_start_ms,
@@ -2749,7 +3931,11 @@ def _build_replay_checkpoint(
       "turn_preseed_textless": turn_preseed_textless,
       "turn_preseed_user_step_index": turn_preseed_user_step_index,
       "backlog_post_inv_seen": backlog_post,
+      "turn_had_post_inv": turn_had_post_inv,
+      "turn_had_tx_planner": turn_had_tx_planner,
+      "turn_transcript_rotated": turn_transcript_rotated,
       "turn_user_hash": turn_user_hash,
+      "turn_execution_id": turn_execution_id,
       "last_assistant_text_bytes": reply_bytes,
       "last_assistant_text_truncated": reply_truncated,
       "last_model": last_model,
@@ -2759,6 +3945,12 @@ def _build_replay_checkpoint(
       "llm_call_bounds": llm_call_bounds,
       "emitted_planner_call_indices": emitted_planner_calls,
       "emitted_planner_step_calls": emitted_planner_step_calls,
+      "call_tracking_v2": call_tracking_v2,
+      "recent_fallbacks": recent_fallbacks,
+      "completed_exec_calls": completed_exec_calls,
+      "last_turn_completed_calls": completed_turn_calls,
+      "last_stopped_turn": last_stopped_turn,
+      "stop_retry_replies": stop_retry_replies,
       "emitted_steps": emitted_steps,
       "emitted_planner_steps": emitted_planner_steps,
       "awaiting_emitted_steps": awaiting_emitted_steps,
@@ -2772,6 +3964,31 @@ def _build_replay_checkpoint(
   }
   if replay_reply_text:
     ckpt["last_assistant_text"] = replay_reply_text
+  ckpt_pm = (
+      "metadata_only"
+      if effective_privacy_mode == "metadata_only"
+      else owner_privacy_mode
+  )
+  if ckpt_pm is not None:
+    ckpt["privacy_mode"] = ckpt_pm
+  if effective_dry_run:
+    ckpt["dry_run"] = True
+  if saved_owner_hash:
+    ckpt["workspace_root_hash"] = saved_owner_hash
+  if saved_eff_hash:
+    ckpt["effective_workspace_root_hash"] = saved_eff_hash
+  raw_owner_dest = raw_state.get("owner_destination_key")
+  if _is_dest_key(raw_owner_dest):
+    ckpt["owner_destination_key"] = str(raw_owner_dest)
+  if stop_retry_destinations:
+    ckpt["stop_retry_destinations"] = stop_retry_destinations
+  if ckpt_pm != "metadata_only":
+    if isinstance(raw_owner_root, str) and raw_owner_root.strip():
+      ckpt["workspace_root"] = raw_owner_root.strip()[:1024]
+    if isinstance(raw_eff_root, str) and raw_eff_root.strip():
+      ckpt["effective_workspace_root"] = raw_eff_root.strip()[:1024]
+    if isinstance(raw_cfg_path, str) and raw_cfg_path.strip():
+      ckpt["config_path"] = raw_cfg_path.strip()[:1024]
   return ckpt
 
 
@@ -2781,6 +3998,9 @@ def _preserve_replay_checkpoint(
     json_path: Path,
     *,
     privacy_mode: str | None = None,
+    owner_workspace_hash: str | None = None,
+    env: Mapping[str, str] | None = None,
+    config_path: str | None = None,
 ) -> bool:
   """Persists a replay checkpoint; returns False so callers keep source on failure."""
   if not digest:
@@ -2793,7 +4013,13 @@ def _preserve_replay_checkpoint(
     return False
   if parsed is None:
     return False
-  ckpt = _build_replay_checkpoint(parsed, privacy_mode=privacy_mode)
+  ckpt = _build_replay_checkpoint(
+      parsed,
+      privacy_mode=privacy_mode,
+      owner_workspace_hash=owner_workspace_hash,
+      env=env,
+      config_path=config_path,
+  )
   if ckpt is None:
     return True
   try:
@@ -2826,6 +4052,9 @@ def cleanup_stale_states(
     replay_ttl_s: int = _DEFAULT_REPLAY_TTL_S,
     *,
     privacy_mode: str | None = None,
+    owner_workspace_hash: str | None = None,
+    env: Mapping[str, str] | None = None,
+    config_path: str | None = None,
 ) -> int:
   """Expires stale conversation state/lock pairs into replay checkpoints."""
   removed = 0
@@ -2862,6 +4091,24 @@ def cleanup_stale_states(
       if not stat.S_ISREG(st.st_mode):
         continue
       groups.setdefault(prefix, {})[kind] = (full, st)
+
+    def _preserve(cur_digest: str, cur_json_path: Path) -> bool:
+      if (
+          privacy_mode is not None
+          or owner_workspace_hash is not None
+          or env is not None
+          or config_path is not None
+      ):
+        return _preserve_replay_checkpoint(
+            directory,
+            cur_digest,
+            cur_json_path,
+            privacy_mode=privacy_mode,
+            owner_workspace_hash=owner_workspace_hash,
+            env=env,
+            config_path=config_path,
+        )
+      return _preserve_replay_checkpoint(directory, cur_digest, cur_json_path)
 
     lock_open_flags = (
         os.O_RDWR
@@ -2942,13 +4189,7 @@ def cleanup_stale_states(
           except FileNotFoundError:
             has_json = False
           if has_json:
-            preserved = (
-                _preserve_replay_checkpoint(
-                    directory, digest, json_path, privacy_mode=privacy_mode
-                )
-                if privacy_mode is not None
-                else _preserve_replay_checkpoint(directory, digest, json_path)
-            )
+            preserved = _preserve(digest, json_path)
             if not preserved:
               if created_lock:
                 _unlink_lock_if_same_inode(lock_path, info)
@@ -2984,13 +4225,7 @@ def cleanup_stale_states(
             st = os.lstat(fpath)
             if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
               if fpath == json_path:
-                preserved = (
-                    _preserve_replay_checkpoint(
-                        directory, digest, json_path, privacy_mode=privacy_mode
-                    )
-                    if privacy_mode is not None
-                    else _preserve_replay_checkpoint(directory, digest, json_path)
-                )
+                preserved = _preserve(digest, json_path)
                 if not preserved:
                   break
               os.unlink(fpath)

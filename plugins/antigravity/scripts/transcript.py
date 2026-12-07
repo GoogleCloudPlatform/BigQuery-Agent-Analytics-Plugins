@@ -332,6 +332,7 @@ def steps_to_rows(
     pending_planner_tool_names: list[str] | None = None,
     planner_call_indices: list[int | None] | None = None,
     planner_call_inferred: list[bool] | None = None,
+    emitted_planner_meta: list[dict[str, int | None]] | None = None,
     hook_context: Mapping[str, Any] | None = None,
     writer_mode: str = "hook+transcript",
 ) -> list[dict[str, Any]]:
@@ -575,6 +576,11 @@ def steps_to_rows(
         emitted_steps.add(step_idx)
       if has_int_idx and emitted_planner_steps is not None:
         emitted_planner_steps.add(step_idx)
+      if emitted_planner_meta is not None:
+        emitted_planner_meta.append({
+            "step_index": step_idx if has_int_idx else None,
+            "call_index": call_index_val,
+        })
       return row
 
     if stype == "ERROR_MESSAGE":
@@ -589,6 +595,16 @@ def steps_to_rows(
       }
       if has_int_idx:
         attrs["step_index"] = step_idx
+      err_call_index: int | None = None
+      if not denied:
+        raw_err_call = step.get("call_index")
+        if (
+            isinstance(raw_err_call, int)
+            and not isinstance(raw_err_call, bool)
+            and raw_err_call >= 0
+        ):
+          err_call_index = raw_err_call
+          attrs["call_index"] = err_call_index
       if denied:
         attrs["denied"] = True
       if step.get("error_code"):
@@ -618,6 +634,15 @@ def steps_to_rows(
       )
       if has_int_idx and emitted_steps is not None:
         emitted_steps.add(step_idx)
+      if not denied:
+        if has_int_idx and emitted_planner_steps is not None:
+          emitted_planner_steps.add(step_idx)
+        if emitted_planner_meta is not None:
+          emitted_planner_meta.append({
+              "step_index": step_idx if has_int_idx else None,
+              "call_index": err_call_index,
+              "is_error": 1,
+          })
       return row
 
     if step_is_tool_step(step):
