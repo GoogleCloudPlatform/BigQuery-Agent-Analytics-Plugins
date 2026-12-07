@@ -32838,10 +32838,19 @@ class TestParityAndTranscript(unittest.TestCase):
           state_dir, cfg_b, conversation_id=conv_id
       )
       self.assertEqual(res_bad["failed_files"], 1)
+      self.assertEqual(res_bad["quarantined_files"], 1)
       self.assertEqual(res_bad["recovered_files"], 0)
       self.assertEqual(list(outside.iterdir()), [])
       self.assertEqual(spool.list_pending_files(dest_b), [])
-      bad_ob.unlink()
+      self.assertFalse(bad_ob.exists())
+      q_bad_ob = state_dir / f"quarantined-{bad_ob.name}"
+      self.assertTrue(q_bad_ob.is_file())
+      # Second drain skips the quarantined file cleanly (0 failed_files).
+      res_bad_again = state_mod.drain_pending_outbox(
+          state_dir, cfg_b, conversation_id=conv_id
+      )
+      self.assertEqual(res_bad_again["failed_files"], 0)
+      q_bad_ob.unlink()
 
       # Non-existent subdirectory under a symlink parent must fail closed and
       # never create the subdirectory inside the symlink target.
@@ -32867,10 +32876,12 @@ class TestParityAndTranscript(unittest.TestCase):
           state_dir, cfg_b, conversation_id=conv_id
       )
       self.assertEqual(res_sym_parent["failed_files"], 1)
+      self.assertEqual(res_sym_parent["quarantined_files"], 1)
       self.assertEqual(res_sym_parent["recovered_files"], 0)
       self.assertFalse((outside / "new_subdir").exists())
       self.assertEqual(spool.list_pending_files(dest_b), [])
-      bad_sub_ob.unlink()
+      self.assertFalse(bad_sub_ob.exists())
+      (state_dir / f"quarantined-{bad_sub_ob.name}").unlink()
 
       # Non-existent subdirectory under a world-writable (0o777) parent must
       # fail closed and never create the subdirectory.
@@ -32900,9 +32911,11 @@ class TestParityAndTranscript(unittest.TestCase):
             state_dir, cfg_b, conversation_id=conv_id
         )
         self.assertEqual(res_ww["failed_files"], 1)
+        self.assertEqual(res_ww["quarantined_files"], 1)
         self.assertEqual(res_ww["recovered_files"], 0)
         self.assertFalse((ww_parent / "new_subdir").exists())
-        bad_ww_ob.unlink()
+        self.assertFalse(bad_ww_ob.exists())
+        (state_dir / f"quarantined-{bad_ww_ob.name}").unlink()
       finally:
         os.chmod(ww_parent, 0o700)
 
@@ -33063,8 +33076,233 @@ class TestParityAndTranscript(unittest.TestCase):
           state_dir, cfg_leaf_sym, conversation_id=conv_id
       )
       self.assertEqual(res_leaf_sym["failed_files"], 1)
+      self.assertEqual(res_leaf_sym["quarantined_files"], 0)
       self.assertEqual(res_leaf_sym["recovered_files"], 0)
+      self.assertTrue(leaf_sym_ob.exists())
       leaf_sym_ob.unlink()
+
+  def test_own_spool_dir_fixable_permission_error_not_quarantined_and_recovers_after_chmod(
+      self,
+  ) -> None:
+    """Fixable errors on the caller's own cfg.spool_dir (e.g. 0o777) must NOT
+    quarantine outboxes; once chmod 700 is applied, the next drain recovers all
+    rows across both POSIX (fcntl) and non-POSIX (fcntl=None) paths."""
+    if os.name != "posix":
+      self.skipTest("POSIX chmod permission semantics")
+
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    for mode_label, disable_fcntl, stored_override in (
+        ("posix_exact_own_spool", False, None),
+        ("posix_relative_fallback_own_spool", False, "rel_legacy_spool"),
+        ("non_posix_exact_own_spool", True, None),
+    ):
+      with self.subTest(mode=mode_label):
+        env = self._hook_env(f"own_spool_fixable_{mode_label}")
+        own_spool = self.root / f"own_spool_{mode_label}"
+        own_spool.mkdir(mode=0o700)
+        env["BQAA_SPOOL_DIR"] = str(own_spool)
+        cfg = config.resolve_config(
+            workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+        )
+        state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+        conv_id = f"conv-own-{mode_label}"
+        digest = state_mod._conv_digest(conv_id)
+        ob_path = state_dir / f"outbox-{digest}-1700000003000-abcd1111.json"
+        ob_path.write_text(
+            json.dumps({
+                "version": 1,
+                "batch_id": "1700000003000-abcd1111",
+                "conversation_id": conv_id,
+                "privacy_mode": "full",
+                "dry_run": False,
+                "spool_dir": (
+                    stored_override
+                    if stored_override is not None
+                    else str(own_spool)
+                ),
+                "destination": {
+                    "project": cfg.gcp_project,
+                    "dataset": cfg.dataset,
+                    "table": cfg.table,
+                },
+                "rows": [{"event_id": f"evt-recover-{mode_label}"}],
+            }),
+            encoding="utf-8",
+        )
+        os.chmod(own_spool, 0o777)
+        try:
+          if disable_fcntl:
+            with mock.patch.object(state_mod, "fcntl", None):
+              res_fail = state_mod.drain_pending_outbox(
+                  state_dir, cfg, conversation_id=conv_id
+              )
+          else:
+            res_fail = state_mod.drain_pending_outbox(
+                state_dir, cfg, conversation_id=conv_id
+            )
+          self.assertEqual(res_fail["failed_files"], 1)
+          self.assertEqual(res_fail["quarantined_files"], 0)
+          self.assertEqual(res_fail["recovered_files"], 0)
+          self.assertTrue(ob_path.exists())
+          self.assertFalse((state_dir / f"quarantined-{ob_path.name}").exists())
+        finally:
+          os.chmod(own_spool, 0o700)
+
+        if disable_fcntl:
+          with mock.patch.object(state_mod, "fcntl", None):
+            res_ok = state_mod.drain_pending_outbox(
+                state_dir, cfg, conversation_id=conv_id
+            )
+        else:
+          res_ok = state_mod.drain_pending_outbox(
+              state_dir, cfg, conversation_id=conv_id
+          )
+        self.assertEqual(res_ok["failed_files"], 0)
+        self.assertEqual(res_ok["quarantined_files"], 0)
+        self.assertEqual(res_ok["recovered_files"], 1)
+        self.assertEqual(res_ok["recovered_rows"], 1)
+        self.assertFalse(ob_path.exists())
+        dest = spool.destination_dir(cfg)
+        ids = [
+            str(r.get("event_id") or "")
+            for p in spool.list_pending_files(dest)
+            for r in spool.read_envelope(p).get("rows", [])
+        ]
+        self.assertEqual(ids, [f"evt-recover-{mode_label}"])
+
+  def test_legacy_relative_outbox_spool_dir_recovers_and_invalid_quarantines_in_status(
+      self,
+  ) -> None:
+    """Legacy outboxes carrying a relative spool_dir recover into cfg.spool_dir,
+    while permanently invalid spool_dir outboxes quarantine once, clear later
+    drains, appear in status, and expire in cleanup_stale_states."""
+    import bqaa_agy  # noqa: PLC0415
+    import contextlib  # noqa: PLC0415
+    import io  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("legacy_rel_and_quarantine")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+    conv_id = "conv-rel-quar"
+    digest = state_mod._conv_digest(conv_id)
+
+    # 1. Legacy relative spool_dir ("spool" and "./rel/spool") recovers into cfg.spool_dir.
+    for idx, rel_spool in enumerate(("spool", "./rel/spool")):
+      rel_ob = state_dir / f"outbox-{digest}-170000000100{idx}-abcd000{idx}.json"
+      rel_ob.write_text(
+          json.dumps({
+              "version": 1,
+              "batch_id": f"170000000100{idx}-abcd000{idx}",
+              "conversation_id": conv_id,
+              "privacy_mode": "full",
+              "dry_run": False,
+              "spool_dir": rel_spool,
+              "destination": {
+                  "project": cfg.gcp_project,
+                  "dataset": cfg.dataset,
+                  "table": cfg.table,
+              },
+              "rows": [{"event_id": f"evt-rel-{idx}"}],
+          }),
+          encoding="utf-8",
+      )
+    res_rel = state_mod.drain_pending_outbox(state_dir, cfg)
+    self.assertEqual(res_rel["recovered_files"], 2)
+    self.assertEqual(res_rel["failed_files"], 0)
+    self.assertEqual(res_rel["quarantined_files"], 0)
+    dest = spool.destination_dir(cfg)
+    recovered_ids = sorted(
+        str(r.get("event_id") or "")
+        for p in spool.list_pending_files(dest)
+        for r in spool.read_envelope(p).get("rows", [])
+    )
+    self.assertEqual(recovered_ids, ["evt-rel-0", "evt-rel-1"])
+
+    # 2. Permanently invalid spool_dir (symlink) quarantines on run 1, clears on run 2,
+    #    shows up in state.outbox_status + bqaa_agy status --json, and expires in cleanup.
+    if os.name == "posix":
+      outside = self.root / "quar_outside_target"
+      outside.mkdir(mode=0o700)
+      sym_dir = self.root / "quar_symlink_spool"
+      os.symlink(outside, sym_dir)
+      bad_ob = state_dir / f"outbox-{digest}-1700000002000-deadbeef.json"
+      bad_ob.write_text(
+          json.dumps({
+              "version": 1,
+              "batch_id": "1700000002000-deadbeef",
+              "conversation_id": conv_id,
+              "privacy_mode": "full",
+              "dry_run": False,
+              "spool_dir": str(sym_dir),
+              "destination": {
+                  "project": cfg.gcp_project,
+                  "dataset": cfg.dataset,
+                  "table": cfg.table,
+              },
+              "rows": [{"event_id": "evt-quarantined"}],
+          }),
+          encoding="utf-8",
+      )
+      r1 = state_mod.drain_pending_outbox(state_dir, cfg, match_all_destinations=True)
+      self.assertEqual(r1["failed_files"], 1)
+      self.assertEqual(r1["quarantined_files"], 1)
+      q_file = state_dir / f"quarantined-{bad_ob.name}"
+      self.assertFalse(bad_ob.exists())
+      self.assertTrue(q_file.is_file())
+
+      # Second drain sees zero failures.
+      r2 = state_mod.drain_pending_outbox(state_dir, cfg, match_all_destinations=True)
+      self.assertEqual(r2["failed_files"], 0)
+      self.assertEqual(r2["quarantined_files"], 0)
+
+      # Both state.outbox_status and bqaa_agy status --json report quarantined_files == 1.
+      self.assertEqual(
+          state_mod.outbox_status(state_dir),
+          {"pending_files": 0, "quarantined_files": 1},
+      )
+      st_args = bqaa_agy.build_parser().parse_args([
+          "--workspace", str(self.ws), "status", "--json",
+      ])
+      with mock.patch.dict(os.environ, env, clear=True):
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+          rc = bqaa_agy._cmd_status(st_args)
+      self.assertEqual(rc, 0)
+      st_payload = json.loads(buf.getvalue())
+      self.assertEqual(st_payload["outbox"]["quarantined_files"], 1)
+
+      # cleanup_stale_states reaps expired quarantined outbox files.
+      old_ts = time.time() - 3600
+      os.utime(q_file, (old_ts, old_ts))
+      reaped = state_mod.cleanup_stale_states(state_dir, ttl_s=60)
+      self.assertGreaterEqual(reaped, 1)
+      self.assertFalse(q_file.exists())
+
+  def test_stage_inflight_outbox_empty_rows_tiny_max_bytes_raises_oversized(
+      self,
+  ) -> None:
+    """Empty rows with a max_bytes smaller than the empty envelope raises
+    _OversizedStateFileError rather than IndexError."""
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("empty_rows_tiny_cap")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+    with self.assertRaises(state_mod._OversizedStateFileError):
+      state_mod.stage_inflight_outbox(
+          state_dir,
+          "conv-empty-oversized",
+          [],
+          cfg=cfg,
+          max_bytes=16,
+      )
 
   def test_outbox_matches_cfg_destination_canonicalizes_symlinked_parent_only(
       self,

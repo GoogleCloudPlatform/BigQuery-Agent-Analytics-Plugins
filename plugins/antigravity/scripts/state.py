@@ -85,10 +85,17 @@ _OUTBOX_CLAIM_FILE_RE = re.compile(
 _OUTBOX_TMP_FILE_RE = re.compile(
     r"^\.outbox-[0-9a-f]{24}-[0-9]+-[0-9a-f]{8}\.[0-9]+\.[0-9a-f]{8}\.tmp$"
 )
+_OUTBOX_QUARANTINED_FILE_RE = re.compile(
+    r"^quarantined-outbox-([0-9a-f]{24})-([0-9]+-[0-9a-f]{8})(?:\.inflight)?\.json$"
+)
 
 
 class _OversizedStateFileError(OSError):
   """Raised when a state or replay file exceeds the safety byte cap."""
+
+
+class _PermanentOutboxSpoolError(ValueError):
+  """Raised when an outbox's stored spool_dir itself is permanently invalid."""
 
 
 def _euid() -> int | None:
@@ -2128,6 +2135,11 @@ def stage_inflight_outbox(
         directory, digest, first_batch_id, full_payload
     )
 
+  if not rows:
+    raise _OversizedStateFileError(
+        f"Empty outbox envelope ({len(full_payload)} bytes) exceeds {max_bytes} bytes"
+    )
+
   # Split oversized multi-row batches into chunks each <= max_bytes.
   chunk_payloads: list[tuple[str, bytes]] = []
   cur_rows: list[Mapping[str, Any]] = []
@@ -2203,6 +2215,10 @@ def stage_inflight_outbox(
     for sh in staged_handles:
       discard_inflight_outbox(sh)
     raise
+  if not staged_handles:
+    raise _OversizedStateFileError(
+        f"Staged outbox envelope exceeds {max_bytes} bytes"
+    )
   primary = staged_handles[0]
   primary.extra_handles = staged_handles[1:]
   return primary
@@ -2314,25 +2330,49 @@ def _resolve_validated_outbox_spool_dir(
   if not stored:
     return str(getattr(cfg, "spool_dir", "") or "")
   if "\x00" in stored:
-    raise PermissionError("Refusing outbox spool_dir containing NUL byte")
+    raise _PermanentOutboxSpoolError(
+        "Refusing outbox spool_dir containing NUL byte"
+    )
   expanded = os.path.expanduser(stored)
-  if not os.path.isabs(expanded):
-    raise PermissionError(f"Refusing non-absolute outbox spool_dir: {stored}")
   mod = spool_mod
   if mod is None:
     mod = importlib.import_module(f"{_pkg}.spool" if _pkg else "spool")
+  cfg_spool = _normalized_spool_dir_for_outbox(cfg)
+  if not os.path.isabs(expanded):
+    # Legacy outbox files written before config.py absolutized spool_dir can
+    # carry a relative spool_dir (e.g. "spool" or "./spool"). Recover them
+    # into the caller's validated configured spool_dir rather than failing.
+    # Validation failures on the caller's own cfg.spool_dir raise PermissionError
+    # (not _PermanentOutboxSpoolError) so fixing permissions recovers the rows.
+    if not cfg_spool:
+      return str(getattr(cfg, "spool_dir", "") or "")
+    cfg_target = Path(cfg_spool)
+    if os.path.islink(cfg_target):
+      raise PermissionError(f"Refusing symlink outbox spool_dir: {cfg_target}")
+    if os.path.lexists(cfg_target):
+      st = mod._validate_dir_no_symlink(cfg_target)
+      if os.name == "posix" and (stat.S_IMODE(st.st_mode) & stat.S_IWOTH):
+        raise PermissionError(
+            f"Refusing world-writable outbox spool_dir: {cfg_target}"
+        )
+    return cfg_spool
   target = Path(os.path.abspath(expanded))
+  target_abs = str(target)
   if os.path.islink(target):
-    raise PermissionError(f"Refusing symlink outbox spool_dir: {target}")
+    if cfg_spool and target_abs == cfg_spool:
+      raise PermissionError(f"Refusing symlink outbox spool_dir: {target}")
+    raise _PermanentOutboxSpoolError(
+        f"Refusing symlink outbox spool_dir: {target}"
+    )
 
   # When the stored spool_dir matches the caller's own configured cfg.spool_dir
   # (exact abspath or canonical non-leaf-symlink realpath), trust the user's
   # configured ancestor chain (e.g. symlinked $HOME or /var/tmp) identically to
   # normal enqueue while still rejecting leaf symlinks, non-directories, wrong
-  # ownership, and world-writable targets before returning cfg_spool.
-  cfg_spool = _normalized_spool_dir_for_outbox(cfg)
+  # ownership, and world-writable targets before returning cfg_spool. Failures
+  # here raise PermissionError/OSError (not _PermanentOutboxSpoolError) so
+  # fixable mistakes on the user's own spool_dir (e.g. chmod 700) recover rows.
   if cfg_spool and not os.path.islink(cfg_spool):
-    target_abs = str(target)
     matches_cfg_spool = target_abs == cfg_spool
     if not matches_cfg_spool:
       try:
@@ -2393,12 +2433,12 @@ def _resolve_validated_outbox_spool_dir(
     is_os_temp_or_ancestor = is_root or comp in temp_root_ancestors
     if stat.S_ISLNK(st.st_mode):
       if comp == target or not is_os_temp_or_ancestor:
-        raise PermissionError(
+        raise _PermanentOutboxSpoolError(
             f"Refusing symlink component in outbox spool_dir: {comp}"
         )
       continue
     if not stat.S_ISDIR(st.st_mode):
-      raise PermissionError(
+      raise _PermanentOutboxSpoolError(
           f"Refusing non-directory component in outbox spool_dir: {comp}"
       )
     if os.name == "posix":
@@ -2410,7 +2450,7 @@ def _resolve_validated_outbox_spool_dir(
             and comp in allowed_temp_roots
         )
         if not is_sticky_os_temp:
-          raise PermissionError(
+          raise _PermanentOutboxSpoolError(
               f"Refusing world-writable component in outbox spool_dir: {comp} ({oct(mode)})"
           )
       if euid is not None:
@@ -2418,11 +2458,11 @@ def _resolve_validated_outbox_spool_dir(
             comp == deepest_existing and not is_os_temp_or_ancestor
         ):
           if st.st_uid != euid:
-            raise PermissionError(
+            raise _PermanentOutboxSpoolError(
                 f"Outbox spool_dir component {comp} is owned by uid {st.st_uid}, expected {euid}"
             )
         elif not is_root and st.st_uid not in (0, euid):
-          raise PermissionError(
+          raise _PermanentOutboxSpoolError(
               f"Outbox spool_dir ancestor {comp} is owned by uid {st.st_uid}, expected 0 or {euid}"
           )
   return str(target)
@@ -2505,6 +2545,62 @@ def _outbox_matches_cfg_destination(cfg: Any, env: Mapping[str, Any]) -> bool:
   )
 
 
+def _quarantine_outbox_file(
+    directory: Path,
+    src_path: Path,
+    base_name: str,
+    *,
+    ino: int | None = None,
+    dev: int | None = None,
+) -> Path | None:
+  """Atomically renames a permanently invalid outbox file to a quarantined name."""
+  q_path = directory / f"quarantined-{base_name}"
+  try:
+    st = os.lstat(src_path)
+    if not stat.S_ISREG(st.st_mode):
+      return None
+    if ino is not None and dev is not None and (
+        st.st_ino != ino or st.st_dev != dev
+    ):
+      return None
+    if os.path.islink(q_path):
+      return None
+    os.replace(src_path, q_path)
+    _fsync_dir(directory)
+    return q_path
+  except OSError:
+    return None
+
+
+def outbox_status(state_dir: str | os.PathLike[str]) -> dict[str, int]:
+  """Returns counts of pending and quarantined outbox files in ``state_dir``."""
+  counts = {"pending_files": 0, "quarantined_files": 0}
+  target = Path(state_dir).expanduser()
+  if not os.path.lexists(target):
+    return counts
+  try:
+    directory = ensure_private_dir(target)
+    for entry in os.listdir(directory):
+      if _OUTBOX_QUARANTINED_FILE_RE.match(entry) is not None:
+        try:
+          if stat.S_ISREG(os.lstat(directory / entry).st_mode):
+            counts["quarantined_files"] += 1
+        except OSError:
+          pass
+      elif (
+          _OUTBOX_PENDING_FILE_RE.match(entry) is not None
+          or _OUTBOX_INFLIGHT_FILE_RE.match(entry) is not None
+      ):
+        try:
+          if stat.S_ISREG(os.lstat(directory / entry).st_mode):
+            counts["pending_files"] += 1
+        except OSError:
+          pass
+  except OSError:
+    return counts
+  return counts
+
+
 def drain_pending_outbox(
     state_dir: str | os.PathLike[str],
     cfg: Any,
@@ -2521,6 +2617,7 @@ def drain_pending_outbox(
       "recovered_rows": 0,
       "failed_files": 0,
       "skipped_files": 0,
+      "quarantined_files": 0,
   }
   target = Path(state_dir).expanduser()
   if not os.path.lexists(target):
@@ -2698,6 +2795,27 @@ def drain_pending_outbox(
           target_cfg = _build_outbox_target_cfg(
               cfg, env, spool_mod=spool_mod
           )
+        except _PermanentOutboxSpoolError as exc:
+          summary["failed_files"] += 1
+          q_path = _quarantine_outbox_file(
+              directory,
+              path,
+              claim_base_name,
+              ino=finfo.st_ino,
+              dev=finfo.st_dev,
+          )
+          if q_path is not None:
+            summary["quarantined_files"] += 1
+            append_error_log(
+                directory,
+                f"Outbox spool_dir validation error ({path.name}); quarantined as {q_path.name}: {exc}",
+            )
+          else:
+            append_error_log(
+                directory,
+                f"Outbox spool_dir validation error ({path.name}): {exc}",
+            )
+          continue
         except Exception as exc:
           summary["failed_files"] += 1
           append_error_log(
@@ -2793,6 +2911,7 @@ def drain_pending_outbox(
       except (OSError, NotImplementedError):
         pass
       restore_claim = True
+      quarantined_claim = False
       try:
         parsed_env = _read_json_nofollow(
             claim_path,
@@ -2828,9 +2947,36 @@ def drain_pending_outbox(
         if conversation_id is None and not match_all_destinations:
           if not _outbox_matches_cfg_destination(cfg, parsed_env):
             continue
-        target_cfg = _build_outbox_target_cfg(
-            cfg, parsed_env, spool_mod=spool_mod
-        )
+        try:
+          target_cfg = _build_outbox_target_cfg(
+              cfg, parsed_env, spool_mod=spool_mod
+          )
+        except _PermanentOutboxSpoolError as exc:
+          summary["failed_files"] += 1
+          q_path = _quarantine_outbox_file(
+              directory, claim_path, claim_base_name
+          )
+          if q_path is not None:
+            summary["quarantined_files"] += 1
+            restore_claim = False
+            quarantined_claim = True
+            append_error_log(
+                directory,
+                f"Outbox spool_dir validation error ({path.name}); quarantined as {q_path.name}: {exc}",
+            )
+          else:
+            append_error_log(
+                directory,
+                f"Outbox spool_dir validation error ({path.name}): {exc}",
+            )
+          continue
+        except Exception as exc:
+          summary["failed_files"] += 1
+          append_error_log(
+              directory,
+              f"Outbox spool_dir validation error ({path.name}): {exc}",
+          )
+          continue
         if not target_cfg.dry_run and (
             not target_cfg.gcp_project or not target_cfg.dataset
         ):
@@ -2882,7 +3028,7 @@ def drain_pending_outbox(
             os.replace(claim_path, path)
           except OSError:
             pass
-        else:
+        elif not quarantined_claim:
           try:
             os.unlink(claim_path)
           except OSError:
@@ -3895,6 +4041,7 @@ def cleanup_stale_states(
           and _OUTBOX_INFLIGHT_FILE_RE.match(entry) is None
           and _OUTBOX_CLAIM_FILE_RE.match(entry) is None
           and _OUTBOX_TMP_FILE_RE.match(entry) is None
+          and _OUTBOX_QUARANTINED_FILE_RE.match(entry) is None
       ):
         continue
       opath = directory / entry

@@ -338,6 +338,22 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py disable --global
 Shared flags (`--json`, `--config`, `--workspace`) work both before and after
 the subcommand.
 
+For `bqaa_agy.py drain`, exit code `0` indicates the drainer completed a pass
+(including `partial`, `retry`, and `rejected` outcomes where retryable batches
+remain queued for backoff and permanently rejected rows were moved to
+`dead-letter/`), while exit code `1` indicates an operational, timeout, or lock
+failure (`error`, `timeout`, `locked`). In `--json` output, `"ok": true` is
+reported only when the pass finished cleanly with no retries or dead-letters
+(`ok`, `idle`, or `dry_run`), so scripts requiring zero-retry / zero-dead-letter
+guarantees should check `ok` or `outcome`.
+
+`bqaa_agy.py status` also reports `outbox` counts (`pending_files` and
+`quarantined_files`). Outbox files whose stored `spool_dir` permanently fails
+validation are moved to `quarantined-outbox-<id>.json` inside the state
+directory so subsequent drains continue cleanly; after inspecting or fixing the
+file, restore it for replay with `mv quarantined-outbox-<id>.json outbox-<id>.json`
+and run `bqaa_agy.py flush`.
+
 ## BigQuery Schema and Sample Queries
 
 - **Table DDL**: [`sql/agent_events_ddl.sql`](sql/agent_events_ddl.sql) defines
