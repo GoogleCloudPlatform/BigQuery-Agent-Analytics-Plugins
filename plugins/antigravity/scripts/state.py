@@ -749,13 +749,13 @@ def _canonical_root_hash(raw: Any) -> str:
   expanded = os.path.expanduser(cleaned)
   abs_p = os.path.normpath(os.path.abspath(expanded))
   if os.path.islink(abs_p):
-    return path_hash(expanded)
+    return path_hash(abs_p)
   try:
     real_p = os.path.normpath(os.path.realpath(abs_p))
   except OSError:
     real_p = abs_p
   if os.path.islink(real_p):
-    return path_hash(expanded)
+    return path_hash(abs_p)
   return path_hash(real_p)
 
 

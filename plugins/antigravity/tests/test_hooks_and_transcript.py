@@ -32020,19 +32020,15 @@ class TestParityAndTranscript(unittest.TestCase):
               [r for r in rows_stop3 if r["invocation_id"] == f"{cid}:inv-2"], []
           )
 
-  def test_rotated_turn2_first_postinvocation_on_prior_tx_with_matching_prompt_emits(
+  def test_rotated_turn2_prior_tx_postinvocation_does_not_leak_turn1_reply(
       self,
   ) -> None:
-    ws = self.root / "ws_rot_t2_match_prompt"
+    ws = self.root / "ws_rot_t2_no_leak"
     ws.mkdir(parents=True)
-    env = self._hook_env("rot_t2_match_prompt")
-    cid = "conv-rot-t2-match-prompt"
-    tx_a = self.root / "rot_t2_a.jsonl"
-    tx_b = self.root / "rot_t2_b.jsonl"
-    tx_a.write_text("", encoding="utf-8")
-    tx_b.write_text("", encoding="utf-8")
+    env = self._hook_env("rot_t2_no_leak")
 
     def fire(
+        cid: str,
         event: str,
         *,
         tx: Path,
@@ -32056,24 +32052,126 @@ class TestParityAndTranscript(unittest.TestCase):
           drainer_fn=lambda _c: False,
       )
 
-    fire("PreInvocation", tx=tx_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1")
-    fire("PostInvocation", tx=tx_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1", modelOutput="reply 1")
-    fire("Stop", tx=tx_a, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    # Subcase 1: Rotated Turn 2 PreInvocation on tx_b followed by stale
+    # PostInvocation pointing at tx_a with matching exec-2 and "continue"
+    # MUST NOT re-tail tx_a / leak Turn-1 "reply 1" under inv-2, and Stop(tx_b)
+    # emits "reply 2" cleanly under inv-2.
+    cid_v3 = "conv-rot-t2-no-leak-v3"
+    tx_a1 = self.root / "rot_v3_a.jsonl"
+    tx_b1 = self.root / "rot_v3_b.jsonl"
+    tx_a1.write_text("", encoding="utf-8")
+    tx_b1.write_text("", encoding="utf-8")
 
-    fire("PreInvocation", tx=tx_b, invocationNum=0, executionId="exec-2", lastUserInput="hello 2")
-    rows_t2: list[dict[str, object]] = []
+    fire(cid_v3, "PreInvocation", tx=tx_a1, invocationNum=0, executionId="exec-1", lastUserInput="continue")
+    tx_a1.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "continue"})
+        + "\n"
+        + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1"})
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(cid_v3, "PostInvocation", tx=tx_a1, invocationNum=0, executionId="exec-1", lastUserInput="continue", modelOutput="reply 1")
+    fire(cid_v3, "Stop", tx=tx_a1, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    fire(cid_v3, "PreInvocation", tx=tx_b1, invocationNum=0, executionId="exec-2", lastUserInput="continue")
+    tx_b1.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "continue"})
+        + "\n"
+        + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 2"})
+        + "\n",
+        encoding="utf-8",
+    )
+    rows_v3: list[dict[str, object]] = []
     fire(
+        cid_v3,
         "PostInvocation",
-        tx=tx_a,
-        rows_out=rows_t2,
+        tx=tx_a1,
+        rows_out=rows_v3,
         invocationNum=0,
         executionId="exec-2",
-        lastUserInput="hello 2",
+        lastUserInput="continue",
         modelOutput="reply 2",
     )
-    llm_t2 = [r for r in rows_t2 if r["event_type"] == "LLM_RESPONSE"]
-    self.assertEqual(len(llm_t2), 1)
-    self.assertEqual(llm_t2[0]["invocation_id"], f"{cid}:inv-2")
+    self.assertEqual(rows_v3, [])
+    rows_v3_stop: list[dict[str, object]] = []
+    fire(
+        cid_v3,
+        "Stop",
+        tx=tx_b1,
+        rows_out=rows_v3_stop,
+        executionNum=1,
+        executionId="exec-2",
+        terminationReason="COMPLETED",
+        fullyIdle=True,
+    )
+    inv2_v3_contents = [
+        str(r.get("content") or "")
+        for r in rows_v3_stop
+        if r.get("invocation_id") == f"{cid_v3}:inv-2"
+    ]
+    self.assertTrue(any("reply 2" in c for c in inv2_v3_contents))
+    self.assertFalse(any("reply 1" in c for c in inv2_v3_contents))
+
+    # Subcase 2: Both PreInvocations omit executionId with matching prompt
+    # "continue"; late Turn-1 PostInvocation(tx_a, exec-1) after Turn-2
+    # PreInvocation(tx_b) MUST drop, and Turn-2 PostInvocation(tx_b, exec-2)
+    # emits "reply 2" under inv-2 (never "reply 1").
+    cid_s2 = "conv-rot-t2-no-leak-s2i"
+    tx_a2 = self.root / "rot_s2_a.jsonl"
+    tx_b2 = self.root / "rot_s2_b.jsonl"
+    tx_a2.write_text("", encoding="utf-8")
+    tx_b2.write_text("", encoding="utf-8")
+
+    fire(cid_s2, "PreInvocation", tx=tx_a2, invocationNum=0, lastUserInput="continue")
+    tx_a2.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "continue"})
+        + "\n"
+        + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1"})
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(cid_s2, "PreInvocation", tx=tx_b2, invocationNum=0, lastUserInput="continue")
+    rows_s2_late: list[dict[str, object]] = []
+    fire(
+        cid_s2,
+        "PostInvocation",
+        tx=tx_a2,
+        rows_out=rows_s2_late,
+        invocationNum=0,
+        executionId="exec-1",
+        lastUserInput="continue",
+        modelOutput="reply 1",
+    )
+    self.assertEqual(rows_s2_late, [])
+    rows_s2_t2: list[dict[str, object]] = []
+    tx_b2.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "continue"})
+        + "\n"
+        + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 2"})
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(
+        cid_s2,
+        "PostInvocation",
+        tx=tx_b2,
+        rows_out=rows_s2_t2,
+        invocationNum=0,
+        executionId="exec-2",
+        lastUserInput="continue",
+        modelOutput="reply 2",
+    )
+    llm_s2 = [
+        r
+        for r in rows_s2_t2
+        if r.get("event_type") == "LLM_RESPONSE"
+        and r.get("invocation_id") == f"{cid_s2}:inv-2"
+    ]
+    self.assertEqual(len(llm_s2), 1)
+    self.assertIn("reply 2", str(llm_s2[0].get("content") or ""))
+    self.assertFalse(
+        any("reply 1" in str(r.get("content") or "") for r in rows_s2_t2)
+    )
 
   def test_stage_inflight_outbox_splits_oversized_multibatch_and_rejects_oversized_row(
       self,

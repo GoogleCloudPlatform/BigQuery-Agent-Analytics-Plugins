@@ -4500,18 +4500,12 @@ def handle_hook(
           is_fresh_active_exec
           or (
               not is_stopped_state
+              and not bool(st.get("turn_transcript_rotated", False))
               and bool(exec_id_str)
               and not has_seen_exec
               and (
-                  (
-                      not bool(st.get("turn_transcript_rotated", False))
-                      and not turn_uh_cur
-                  )
-                  or (
-                      bool(turn_uh_cur)
-                      and bool(raw_post_user_hash)
-                      and raw_post_user_hash == turn_uh_cur
-                  )
+                  not turn_uh_cur
+                  or (bool(raw_post_user_hash) and raw_post_user_hash == turn_uh_cur)
               )
           )
           or (
