@@ -1323,6 +1323,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
         token_source = "built-in"
         token_source_text = "built-in (ADC file, gcloud)"
 
+    outbox_stats = {"pending_files": 0, "quarantined_files": 0}
+    state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
+    if _state is not None and state_dir_raw:
+        outbox_stats = _state.outbox_status(state_dir_raw)
+
     payload: dict[str, Any] = {
         "ok": not bool(spool_error),
         "workspace": str(workspace),
@@ -1346,6 +1351,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
             "source": _PLUGIN_DATA_INFO.get("source", "unset"),
         },
         "spool": stats,
+        "outbox": outbox_stats,
     }
     if spool_error:
         payload["error"] = spool_error
@@ -1380,6 +1386,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
         f"  spool pending : {stats['pending_files']} file(s), {stats['pending_rows']} row(s), {stats['pending_bytes']} bytes",
         f"  dead-letter   : {stats['dead_letter_files']} file(s), {stats['dead_letter_rows']} row(s)",
     ]
+    if outbox_stats["pending_files"] > 0 or outbox_stats["quarantined_files"] > 0:
+        lines.append(
+            f"  outbox        : {outbox_stats['pending_files']} pending, {outbox_stats['quarantined_files']} quarantined"
+        )
     for w in warnings:
         lines.append(f"  warning       : {_sanitize_terminal_text(w)}")
     if spool_error:
@@ -2173,6 +2183,18 @@ def _explicit_dest_path_is_dry_run(raw_dest: str, cfg: Any) -> bool:
 
 
 def _cmd_drain(args: argparse.Namespace) -> int:
+    """Run the drainer synchronously in the foreground.
+
+    Contract for ``ok`` vs exit code:
+    - Exit code ``0`` means the drainer completed a normal pass (outcomes
+      ``ok``, ``idle``, ``dry_run``, ``partial``, ``retry``, ``rejected`` — where
+      retryable envelopes remain queued for backoff and permanently rejected ones
+      have been quarantined to ``dead-letter/``). Exit code ``1`` signals an
+      operational/lock/timeout failure (``error``, ``timeout``, ``locked``).
+    - JSON ``ok`` is ``True`` only when no rows were retried, dead-lettered, or
+      blocked (outcomes ``ok``, ``idle``, ``dry_run``); automation needing strict
+      zero-retry/zero-dead-letter checks should inspect ``ok`` / ``outcome``.
+    """
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
@@ -2415,7 +2437,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--timeout", type=float, default=30.0)
     p_import.set_defaults(func=_cmd_import)
 
-    p_drain = subparsers.add_parser("drain", help="Run the drainer directly in the foreground.")
+    p_drain = subparsers.add_parser(
+        "drain",
+        help=(
+            "Run the drainer directly in the foreground (exit 0 on completed pass; "
+            "exit 1 on error/timeout/locked; JSON ok=true only on ok/idle/dry_run)."
+        ),
+    )
     _add_shared_flags(p_drain, is_subparser=True)
     p_drain.add_argument("--dest-dir", default=None)
     p_drain.add_argument("--once", action="store_true", default=False)

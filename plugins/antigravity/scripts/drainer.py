@@ -30,6 +30,7 @@ import random
 import shlex
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NamedTuple
 
@@ -189,46 +190,124 @@ _HOLDER_STATUS_LOCK_WAIT_S = 5.0
 _LOCKED_STATUS_LOCK_WAIT_S = 0.25
 
 
+def _read_lock_lease_id(dest_dir: Path) -> str:
+    """Best-effort read of the active holder lease token from ``.drainer.lock``."""
+    try:
+        lpath = _spool.lock_file(dest_dir)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(lpath), flags)
+        try:
+            raw = os.read(fd, 64)
+        finally:
+            os.close(fd)
+        return raw.decode("ascii", errors="ignore").strip()
+    except OSError:
+        return ""
+
+
+def _write_lock_lease_id(fd: int, lease_id: str) -> None:
+    """Writes the active holder's unique lease token into the locked ``.drainer.lock``."""
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, lease_id.encode("ascii"))
+    except OSError:
+        pass
+
+
+def _read_fd_lease_id(fd: int) -> str:
+    """Reads the active holder's lease token from an open ``.drainer.lock`` fd."""
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = os.read(fd, 64)
+        return raw.decode("ascii", errors="ignore").strip()
+    except OSError:
+        return ""
+
+
 def _persist_drain_status(
     dest_dir: Path,
     stats: Mapping[str, Any],
     *,
     require_dest_lock_held: bool = False,
     dest_lock_release: Callable[[], None] | None = None,
+    lease_id: str | None = None,
+    expected_lease_id: str | None = None,
+    deadline: float | None = None,
 ) -> bool:
     """Persist the latest drain summary to ``dest_dir/.drain_status.json``.
 
-    Serializes writes with a short-lived ``.drain_status.lock``. When
-    ``require_dest_lock_held`` is True (used by a lock-loser recording
-    ``outcome="locked"``), acquires ``.drain_status.lock`` first and then runs
-    a strictly non-blocking probe on ``.drainer.lock``: if the active drainer
-    already released ``.drainer.lock`` (after persisting its terminal status),
-    the lock-loser skips writing so it can never clobber that terminal status.
+    Serializes writes with a short-lived ``.drain_status.lock`` and stamps each
+    record with ``status_seq`` (monotonic while serialized under
+    ``.drain_status.lock``; best-effort if the unlocked fallback runs) plus the
+    active holder's ``lease_id`` (written into ``.drainer.lock`` upon lock
+    acquisition).
 
-    When ``dest_lock_release`` is supplied by the lock-holder on terminal lock
-    exit, performs hand-over-hand unlocking: writes ``.drain_status.json``
-    while holding both locks, releases ``.drainer.lock`` first via
-    ``dest_lock_release()``, and releases ``.drain_status.lock`` second so no
-    concurrent lock-loser can observe ``.drainer.lock`` held after the terminal
-    status has been written.
+    When ``require_dest_lock_held`` is True (used by a lock-loser recording
+    ``outcome="locked"``), acquires ``.drain_status.lock`` first, probes
+    ``.drainer.lock`` non-blockingly without stamping it, and verifies both
+    that the live lease in ``.drainer.lock`` still matches ``expected_lease_id``
+    (distinguishing the holder it lost to from a newer drainer) and that
+    ``.drain_status.json`` does not already hold a non-locked terminal record
+    for ``expected_lease_id``.
+
+    When ``dest_lock_release`` is supplied by the lock-holder on terminal exit,
+    performs hand-over-hand unlocking: writes ``.drain_status.json`` while
+    holding both locks, releases ``.drainer.lock`` first via
+    ``dest_lock_release()``, and releases ``.drain_status.lock`` second. Wait
+    time on ``.drain_status.lock`` is capped by the remaining ``deadline``
+    budget with a floor of ``2 * _LOCKED_STATUS_LOCK_WAIT_S`` (0.5 s) for the
+    holder so a brief lock-loser cannot outlast an exhausted timeout; if
+    ``.drain_status.lock`` still cannot be acquired within that bounded wait
+    (or hits an OS error), the holder falls back to a best-effort unlocked
+    atomic write before releasing ``.drainer.lock``.
     """
-    status_record = {
-        "last_run_at": time.time(),
-        "outcome": stats["outcome"],
-        "rows_sent": stats["rows_sent"],
-        "rows_dead_lettered": stats["rows_dead_lettered"],
-        "files_drained": stats["files_drained"],
-        "files_retried": stats["files_retried"],
-        "pending_remaining": stats["pending_remaining"],
-        "pending_count_complete": bool(stats.get("pending_count_complete", True)),
-        "scan_timed_out": bool(stats.get("scan_timed_out", False)),
-        "last_error": stats["last_error"],
-    }
-    wait_s = (
+    base_wait_s = (
         _LOCKED_STATUS_LOCK_WAIT_S
         if require_dest_lock_held
         else _HOLDER_STATUS_LOCK_WAIT_S
     )
+    if deadline is not None:
+        remaining = max(0.0, float(deadline) - time.monotonic())
+        if require_dest_lock_held:
+            wait_s = min(base_wait_s, remaining)
+        else:
+            wait_s = min(
+                base_wait_s,
+                max(remaining, 2.0 * _LOCKED_STATUS_LOCK_WAIT_S),
+            )
+    else:
+        wait_s = base_wait_s
+
+    def _build_record(effective_lease: str) -> dict[str, Any]:
+        prev_seq = 0
+        try:
+            existing = _spool.read_drain_status(dest_dir)
+            if isinstance(existing, dict):
+                raw_seq = existing.get("status_seq")
+                if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0:
+                    prev_seq = raw_seq
+        except OSError:
+            pass
+        rec: dict[str, Any] = {
+            "last_run_at": time.time(),
+            "status_seq": prev_seq + 1,
+            "outcome": stats["outcome"],
+            "rows_sent": stats["rows_sent"],
+            "rows_dead_lettered": stats["rows_dead_lettered"],
+            "files_drained": stats["files_drained"],
+            "files_retried": stats["files_retried"],
+            "pending_remaining": stats["pending_remaining"],
+            "pending_count_complete": bool(stats.get("pending_count_complete", True)),
+            "scan_timed_out": bool(stats.get("scan_timed_out", False)),
+            "last_error": stats["last_error"],
+        }
+        if effective_lease:
+            rec["lease_id"] = effective_lease
+        return rec
+
+    holder_lease = str(lease_id or "").strip()
+    expected_lease = str(expected_lease_id or "").strip()
     wrote_attempted = False
     try:
         try:
@@ -236,25 +315,47 @@ def _persist_drain_status(
                 if not status_locked:
                     if require_dest_lock_held:
                         return False
-                    # Authoritative lock-holder must never silently drop its
-                    # terminal status on status-lock contention; write
-                    # atomically before releasing .drainer.lock.
+                    # Best-effort fallback when .drain_status.lock cannot be
+                    # acquired within the bounded wait: write atomically before
+                    # releasing .drainer.lock.
                     wrote_attempted = True
                     try:
-                        _spool.write_drain_status(dest_dir, status_record)
+                        _spool.write_drain_status(
+                            dest_dir, _build_record(holder_lease)
+                        )
                     finally:
                         if dest_lock_release is not None:
                             dest_lock_release()
                     return True
+                effective_lease = holder_lease
                 if require_dest_lock_held:
                     if fcntl is None:
                         return False
-                    with acquire_dest_lock(dest_dir, wait_s=0.0) as dest_free:
+                    with acquire_dest_lock(
+                        dest_dir, wait_s=0.0, stamp_lease=False
+                    ) as dest_free:
                         if dest_free:
                             return False
+                        live_lease = getattr(dest_free, "holder_lease_id", "") or _read_lock_lease_id(dest_dir)
+                    if expected_lease and live_lease and live_lease != expected_lease:
+                        return False
+                    try:
+                        existing = _spool.read_drain_status(dest_dir)
+                    except OSError:
+                        existing = None
+                    if (
+                        isinstance(existing, dict)
+                        and expected_lease
+                        and existing.get("lease_id") == expected_lease
+                        and existing.get("outcome") != "locked"
+                    ):
+                        return False
+                    effective_lease = expected_lease or live_lease
                 wrote_attempted = True
                 try:
-                    _spool.write_drain_status(dest_dir, status_record)
+                    _spool.write_drain_status(
+                        dest_dir, _build_record(effective_lease)
+                    )
                 finally:
                     if dest_lock_release is not None:
                         dest_lock_release()
@@ -264,10 +365,10 @@ def _persist_drain_status(
         except OSError:
             if require_dest_lock_held or wrote_attempted:
                 return False
-            # If .drain_status.lock itself hit a transient error, still write
-            # atomically for the authoritative holder before releasing the lock.
+            # Best-effort fallback when .drain_status.lock hits a transient OS
+            # error: write atomically for the holder before releasing the lock.
             try:
-                _spool.write_drain_status(dest_dir, status_record)
+                _spool.write_drain_status(dest_dir, _build_record(holder_lease))
             finally:
                 if dest_lock_release is not None:
                     dest_lock_release()
@@ -309,16 +410,19 @@ def _open_lock_fd(dest_dir: Path) -> int:
 class _DestLockLease:
     """Bool-compatible lock result with an idempotent early-release handle."""
 
-    __slots__ = ("acquired", "_release_fn", "_released")
+    __slots__ = ("acquired", "_release_fn", "_released", "holder_lease_id")
 
     def __init__(
         self,
         acquired: bool,
         release_fn: Callable[[], None] | None = None,
+        *,
+        holder_lease_id: str = "",
     ) -> None:
         self.acquired = bool(acquired)
         self._release_fn = release_fn
         self._released = False
+        self.holder_lease_id = str(holder_lease_id or "")
 
     @property
     def released(self) -> bool:
@@ -354,15 +458,30 @@ class _DestLockLease:
 
 @contextlib.contextmanager
 def acquire_dest_lock(
-    dest_dir: Path, *, wait_s: float = 0.0
+    dest_dir: Path, *, wait_s: float = 0.0, stamp_lease: bool = True
 ) -> Iterator[_DestLockLease]:
     """Acquire an exclusive lock on ``dest_dir/.drainer.lock``.
 
     Yields a truthy :class:`_DestLockLease` when acquired (exposing an
     idempotent ``.release()`` method for hand-over-hand unlock before releasing
     ``.drain_status.lock``) and a falsy :class:`_DestLockLease` otherwise.
+    When ``stamp_lease`` is False (for read-only probes such as
+    :func:`is_drainer_locked`), never writes to or modifies ``.drainer.lock``.
     """
-    fd: int | None = _open_lock_fd(dest_dir)
+    if not stamp_lease and not os.path.lexists(_spool.lock_file(dest_dir)):
+        yield _DestLockLease(True)
+        return
+    if stamp_lease:
+        fd: int | None = _open_lock_fd(dest_dir)
+    else:
+        _spool.ensure_secure_dir(dest_dir, root_boundary=dest_dir)
+        lpath = _spool.lock_file(dest_dir)
+        ro_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(lpath), ro_flags)
+        except FileNotFoundError:
+            yield _DestLockLease(True)
+            return
     locked = False
 
     def _release() -> None:
@@ -386,7 +505,11 @@ def acquire_dest_lock(
     try:
         if fcntl is None:
             locked = True
-            yield _DestLockLease(True, _release)
+            lease_id = ""
+            if stamp_lease:
+                lease_id = uuid.uuid4().hex
+                _write_lock_lease_id(fd, lease_id)
+            yield _DestLockLease(True, _release, holder_lease_id=lease_id)
             return
         deadline = time.monotonic() + max(0.0, float(wait_s))
         while True:
@@ -396,10 +519,15 @@ def acquire_dest_lock(
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    yield _DestLockLease(False)
+                    observed_lease = _read_fd_lease_id(fd)
+                    yield _DestLockLease(False, holder_lease_id=observed_lease)
                     return
                 time.sleep(0.05)
-        yield _DestLockLease(True, _release)
+        lease_id = ""
+        if stamp_lease:
+            lease_id = uuid.uuid4().hex
+            _write_lock_lease_id(fd, lease_id)
+        yield _DestLockLease(True, _release, holder_lease_id=lease_id)
     finally:
         _release()
 
@@ -409,7 +537,7 @@ def is_drainer_locked(dest_dir: Path) -> bool:
     if fcntl is None or not dest_dir.is_dir():
         return False
     try:
-        with acquire_dest_lock(dest_dir, wait_s=0.0) as acquired:
+        with acquire_dest_lock(dest_dir, wait_s=0.0, stamp_lease=False) as acquired:
             return not acquired
     except OSError:
         return False
@@ -898,11 +1026,16 @@ def drain_destination(
                     )
                 if pass_num == 0:
                     _persist_drain_status(
-                        dest_dir, stats, require_dest_lock_held=True
+                        dest_dir,
+                        stats,
+                        require_dest_lock_held=True,
+                        expected_lease_id=getattr(acquired, "holder_lease_id", ""),
+                        deadline=overall_deadline,
                     )
                 return stats
 
             release_dest_lock = getattr(acquired, "release", None)
+            holder_lease_id = getattr(acquired, "holder_lease_id", "")
             initial_pending: list[Path] | None = None
             preflight_attempt = 0
             while not preflight_done:
@@ -915,7 +1048,11 @@ def drain_destination(
                     stats["pending_count_complete"] = False
                     stats["outcome"] = "error"
                     _persist_drain_status(
-                        dest_dir, stats, dest_lock_release=release_dest_lock
+                        dest_dir,
+                        stats,
+                        dest_lock_release=release_dest_lock,
+                        lease_id=holder_lease_id,
+                        deadline=overall_deadline,
                     )
                     return stats
                 except OSError as exc:
@@ -927,7 +1064,11 @@ def drain_destination(
                         stats["pending_count_complete"] = False
                         stats["outcome"] = "error"
                         _persist_drain_status(
-                            dest_dir, stats, dest_lock_release=release_dest_lock
+                            dest_dir,
+                            stats,
+                            dest_lock_release=release_dest_lock,
+                            lease_id=holder_lease_id,
+                            deadline=overall_deadline,
                         )
                         return stats
                     preflight_attempt += 1
@@ -945,7 +1086,11 @@ def drain_destination(
                     stats["pending_count_complete"] = False
                     stats["scan_timed_out"] = True
                     _persist_drain_status(
-                        dest_dir, stats, dest_lock_release=release_dest_lock
+                        dest_dir,
+                        stats,
+                        dest_lock_release=release_dest_lock,
+                        lease_id=holder_lease_id,
+                        deadline=overall_deadline,
                     )
                     return stats
                 if scan.has_dry_run:
@@ -957,7 +1102,11 @@ def drain_destination(
                     stats["pending_count_complete"] = True
                     stats["scan_timed_out"] = False
                     _persist_drain_status(
-                        dest_dir, stats, dest_lock_release=release_dest_lock
+                        dest_dir,
+                        stats,
+                        dest_lock_release=release_dest_lock,
+                        lease_id=holder_lease_id,
+                        deadline=overall_deadline,
                     )
                     return stats
                 initial_pending = scan.pending_files
@@ -1101,7 +1250,11 @@ def drain_destination(
                 stats["outcome"] = "idle"
 
             _persist_drain_status(
-                dest_dir, stats, dest_lock_release=release_dest_lock
+                dest_dir,
+                stats,
+                dest_lock_release=release_dest_lock,
+                lease_id=holder_lease_id,
+                deadline=overall_deadline,
             )
 
         # Close the idle-exit wake-up window: after releasing .drainer.lock,
