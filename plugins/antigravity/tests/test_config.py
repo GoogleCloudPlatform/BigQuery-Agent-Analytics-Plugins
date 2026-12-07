@@ -857,6 +857,58 @@ class TestConfigResolution(unittest.TestCase):
       finally:
         os.chmod(agents_dir, 0o700)
 
+  def test_explicit_spool_and_state_dirs_defer_default_temp_root(self) -> None:
+    """When both spool_dir and state_dir are configured via env or global
+    config, resolve_config never calls tempfile.gettempdir()."""
+    with tempfile.TemporaryDirectory() as td:
+      explicit_spool = str(Path(td) / "custom_spool")
+      explicit_state = str(Path(td) / "custom_state")
+      missing_cfg = str(Path(td) / "missing.json")
+
+      # 1. Explicit env BQAA_SPOOL_DIR + BQAA_STATE_DIR with unusable temp root.
+      with mock.patch.object(
+          config.tempfile,
+          "gettempdir",
+          side_effect=FileNotFoundError("no usable temporary directory"),
+      ) as gettemp_mock:
+        cfg_env = config.resolve_config(
+            env={
+                "HOME": td,
+                "BQAA_SPOOL_DIR": explicit_spool,
+                "BQAA_STATE_DIR": explicit_state,
+            },
+            config_path=missing_cfg,
+        )
+      self.assertEqual(cfg_env.spool_dir, explicit_spool)
+      self.assertEqual(cfg_env.state_dir, explicit_state)
+      self.assertEqual(cfg_env.spool_dir_source, "env")
+      gettemp_mock.assert_not_called()
+
+      # 2. Explicit global config defaults spool_dir + state_dir.
+      cfg_file = Path(td) / "global.json"
+      cfg_file.write_text(
+          json.dumps({
+              "defaults": {
+                  "spool_dir": explicit_spool,
+                  "state_dir": explicit_state,
+              }
+          }),
+          encoding="utf-8",
+      )
+      with mock.patch.object(
+          config.tempfile,
+          "gettempdir",
+          side_effect=FileNotFoundError("no usable temporary directory"),
+      ) as gettemp_mock_cfg:
+        cfg_global = config.resolve_config(
+            env={"HOME": td},
+            config_path=str(cfg_file),
+        )
+      self.assertEqual(cfg_global.spool_dir, explicit_spool)
+      self.assertEqual(cfg_global.state_dir, explicit_state)
+      self.assertEqual(cfg_global.spool_dir_source, "global:defaults")
+      gettemp_mock_cfg.assert_not_called()
+
 
 if __name__ == "__main__":
   unittest.main()
