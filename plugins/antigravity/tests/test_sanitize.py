@@ -8359,6 +8359,276 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "  Accept: */*",
         ),
         (
+            "col0_auth_custom_scheme_camelcase_secret",
+            "Authorization:\nCustom SecretKey\nAccept: */*",
+            "SecretKey",
+            "Accept: */*",
+        ),
+        (
+            "col0_auth_signature_scheme_camelcase_secret",
+            "Authorization:\nSignature MyPassword",
+            "MyPassword",
+            "",
+        ),
+        (
+            "equal_indent_auth_custom_scheme_camelcase_secret",
+            "  Authorization:\n  Custom SecretKey\n  Accept: */*",
+            "SecretKey",
+            "  Accept: */*",
+        ),
+        (
+            "col0_dash_auth_custom_scheme_camelcase_secret",
+            "Authorization:\n- Custom SecretKey",
+            "SecretKey",
+            "",
+        ),
+        (
+            "col0_bearer_then_custom_scheme_camelcase_secret",
+            "Authorization: Bearer\nCustom SecretKey",
+            "SecretKey",
+            "",
+        ),
+        (
+            "col0_auth_token_scheme_camelcase_trailing_word",
+            "Authorization:\nToken MyPassword expires",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_auth_hawk_scheme_allcaps_trailing_word",
+            "Authorization:\nHawk QWERTYUIOP extra",
+            "QWERTYUIOP",
+            "",
+        ),
+        (
+            "col0_x_api_key_colon_follow_value_abc",
+            "X-Api-Key:\nSecretKey value: abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_x_api_key_colon_follow_value_mypassword",
+            "X-Api-Key:\nSecretKey value: MyPassword",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_bearer_colon_follow_value_abc",
+            "Authorization: Bearer\nSecretKey value: abc",
+            "SecretKey",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_later_camelcase_secret",
+            "X-Api-Key:\nSecretKey is MyPassword",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_bearer_is_later_camelcase_secret",
+            "Authorization: Bearer\nSecretKey is MyPassword",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_later_hex_secret",
+            f"X-Api-Key:\nSecretKey is {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "col0_x_api_key_12char_allcaps_with_follow_word",
+            "X-Api-Key:\nQWERTYUIOPAS is missing",
+            "QWERTYUIOPAS",
+            "",
+        ),
+        (
+            "col0_auth_oauth_inline_comment_then_secret",
+            "Authorization:\nOAuth # comment\nsecret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_auth_oauth_inline_comment_then_indented_secret",
+            "Authorization:\nOAuth # comment\n  secret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_auth_negotiate_inline_comment_then_secret",
+            "Authorization:\nNEGOTIATE # comment\nsecret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_auth_apikey_inline_comment_then_secret",
+            "Authorization:\nApiKey # comment\nsecret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_dash_auth_oauth_inline_comment_then_dash_secret",
+            "Authorization:\n- OAuth # note\n- secret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_bearer_2char_post_scheme_secret",
+            "Authorization: Bearer\nhi",
+            "hi",
+            "",
+        ),
+        (
+            "col0_x_api_key_later_colon_header_value_abc",
+            "X-Api-Key:\nSecretKey header value: abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_x_api_key_allcaps_later_colon_header_value_abc",
+            "X-Api-Key:\nQWERTYUIOP header value: abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_later_colon_value_abc",
+            "X-Api-Key:\nSecretKey is value: abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_x_api_key_spaced_colon_value_abc",
+            "X-Api-Key:\nSecretKey value : abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_embedded_colon_val_secret",
+            "X-Api-Key:\nSecretKey is val:supersecret",
+            "supersecret",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_quoted_allcaps_secret",
+            'X-Api-Key:\nSecretKey is "QWERTYUIOP"',
+            "QWERTYUIOP",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_paren_allcaps_secret",
+            "X-Api-Key:\nSecretKey is (QWERTYUIOP)",
+            "QWERTYUIOP",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_quoted_alpha16_secret",
+            f'X-Api-Key:\nSecretKey is "{alpha16}"',
+            alpha16,
+            "",
+        ),
+        (
+            "col0_dash_bearer_dash_secretkey_is_paren_allcaps",
+            "Authorization:\n- Bearer\n- SecretKey is (QWERTYUIOP)",
+            "QWERTYUIOP",
+            "",
+        ),
+        (
+            "col0_auth_custom_placeholder_is_mypassword",
+            "Authorization:\nCustom PLACEHOLDER is MyPassword",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_gt_proxy_auth_signature_authenticate_is_mypassword",
+            "Proxy-Authorization:\n> Signature AUTHENTICATE is MyPassword",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_star_proxy_auth_token_authenticate_colon_tail",
+            "Proxy-Authorization:\n* Token AUTHENTICATE value: secTail88",
+            "secTail88",
+            "",
+        ),
+        (
+            "col0_dash_bearer_dash_short_alpha_abc",
+            "Authorization:\n- Bearer\n- abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_star_oauth_comment_star_secret",
+            "Authorization:\n* OAuth # note\n* secret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_star_oauth_star_secret",
+            "Authorization:\n* OAuth\n* secret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_plus_bearer_plus_secret",
+            "Authorization:\n+ Bearer\n+ secret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_gt_bearer_gt_secret",
+            "Authorization:\n> Bearer\n> secret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_dash_oauth_comment_col0_letmein",
+            "Authorization:\n- OAuth # note\nletmein",
+            "letmein",
+            "",
+        ),
+        (
+            "col0_dash_oauth_comment_col0_secretkey_extra",
+            "Authorization:\n- OAuth # note\nSecretKey extra",
+            "SecretKey",
+            "",
+        ),
+        (
+            "col0_gt_x_auth_token_basic_authenticate_idempotent",
+            "X-Auth-Token:\n> Basic AUTHENTICATE\nstatus=200",
+            "AUTHENTICATE",
+            "status=200",
+        ),
+        (
+            "indented_oauth_comment_then_bearer_unconfigured_value_secret",
+            "Authorization: OAuth # comment\n  Bearer unconfigured value: secTail88",
+            "secTail88",
+            "",
+        ),
+        (
+            "indented_oauth_comment_then_scram_alpha16_value_secret",
+            f"Authorization: OAuth # comment\n  SCRAM-SHA-1 {alpha16} value : secTail88",
+            "secTail88",
+            "",
+        ),
+        (
+            "indented_oauth_comment_then_apikey_allcaps_header_value_secret",
+            "Authorization: OAuth # comment\n  ApiKey QWERTYUIOP header value: secTail88",
+            "secTail88",
+            "",
+        ),
+        (
+            "indented_oauth_comment_then_signature_todo_value_secret",
+            "Authorization: OAuth # comment\n  Signature todo value: secTail88",
+            "secTail88",
+            "",
+        ),
+        (
+            "col0_dash_bearer_dash_paren_mypassword_is_value_secret",
+            "Authorization:\n- Bearer\n- (MyPassword) is value: secTail88",
+            "secTail88",
+            "",
+        ),
+        (
             "col0_x_api_key_trailing_words",
             f"X-Api-Key:\n{hex32} expires tomorrow",
             hex32,
@@ -8498,8 +8768,33 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertIn("[REDACTED]", out)
           if keep and out_label != "rd":
             self.assertIn(keep, out)
-        # Row-path redaction must be idempotent on wrapped short secrets/lists.
+        # Row-path redaction must be idempotent, and re-running redact_diagnostic
+        # must never leak the secret.
         self.assertEqual(sanitize.redact_text(rt), rt)
+        self.assertEqual(sanitize.sanitize_string(ss), ss)
+        self.assertNotIn(secret, sanitize.redact_diagnostic(rd))
+
+    # Complete Authorization line followed by short word 'hi' or multi-word
+    # prose containing ':' preserves the trailing line cleanly and idempotently.
+    for case_name, raw_complete, expected_complete in (
+        (
+            "complete_bearer_preserves_trailing_short_word",
+            "Authorization: Bearer abcdefghijklmnopqrst\nhi",
+            "Authorization: Bearer [REDACTED]\nhi",
+        ),
+        (
+            "complete_bearer_preserves_trailing_colon_prose",
+            "Authorization: Bearer my_secret_token_123456\nrequest failed: connection refused",
+            "Authorization: Bearer [REDACTED]\nrequest failed: connection refused",
+        ),
+    ):
+      with self.subTest(case=case_name):
+        self.assertEqual(sanitize.redact_text(raw_complete), expected_complete)
+        self.assertEqual(sanitize.sanitize_string(raw_complete), expected_complete)
+        self.assertEqual(
+            sanitize.redact_text(sanitize.redact_text(raw_complete)),
+            expected_complete,
+        )
 
     # Diagnostic path also masks multi-item column-0 YAML lists completely.
     diag_multi_yaml = sanitize.redact_diagnostic(
@@ -8517,6 +8812,20 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("bare_bearer_column0_prose", "Authorization: Bearer\nplease retry the request"),
         ("doubly_wrapped_bearer_prose", "Authorization:\nBearer\nplease retry the request"),
         ("doubly_wrapped_custom_prose", "Authorization:\nCustom\nplease retry the request"),
+        ("doubly_wrapped_oauth_prose", "Authorization:\nOAuth\nplease retry the request"),
+        ("doubly_wrapped_negotiate_prose", "Authorization:\nNEGOTIATE\nplease retry the request"),
+        ("doubly_wrapped_oauth_comment_prose", "Authorization:\nOAuth # comment\nplease retry the request"),
+        ("doubly_wrapped_dash_oauth_comment_dash_prose", "Authorization:\n- OAuth # note\n- please retry the request"),
+        ("empty_auth_multiword_please_retry_tomorrow", "Authorization:\nPlease retry tomorrow"),
+        ("empty_auth_multiword_custom_header_required", "Authorization:\nCustom header required"),
+        ("empty_auth_request_failed_colon_prose", "Authorization:\nrequest failed: connection refused"),
+        ("empty_auth_please_retry_paren_prose", "Authorization:\nplease retry (later)"),
+        ("bearer_please_retry_paren_prose", "Authorization: Bearer\nplease retry (later)"),
+        ("empty_auth_please_check_documentation_prose", "Authorization:\nplease check the documentation"),
+        ("bearer_please_check_documentation_prose", "Authorization: Bearer\nplease check the documentation"),
+        ("empty_auth_please_see_quoted_readme_prose", 'Authorization:\nplease see "readme" file'),
+        ("empty_auth_authenticate_prose", "Authorization:\nAUTHENTICATE is required"),
+        ("empty_api_key_single_word_todo", "X-Api-Key:\ntodo"),
         ("empty_auth_column0_prose", "Authorization:\nplease retry the request"),
         ("empty_auth_two_word_not_configured", "Authorization:\nnot configured"),
         ("empty_auth_two_word_please_retry", "Authorization:\nplease retry"),

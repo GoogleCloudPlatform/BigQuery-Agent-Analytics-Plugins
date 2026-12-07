@@ -2275,6 +2275,7 @@ _ROW_PROSE_SINGLE_WORDS = frozenset({
     "validated",
     "expires",
     "todo",
+    "authenticate",
 })
 _ROW_PROSE_FOLLOW_WORDS = frozenset({
     "is",
@@ -2351,36 +2352,28 @@ def _line_has_later_cred_token(text: str, start: int, end: int) -> bool:
     j = i
     while j < end and not _is_horiz_ws(text[j]):
       j += 1
+    if ":" in text[i:j] or "=" in text[i:j]:
+      return True
     if _REDACTED_VALUE_RE.fullmatch(text, i, j) is not None:
       return True
-    clean_j = _strip_trailing_cred_punct_end(text, i, j)
-    if clean_j > i:
-      tok = text[i:clean_j]
+    k = i
+    while k < j and text[k] in "\"'([{":
+      k += 1
+    clean_j = _strip_trailing_cred_punct_end(text, k, j)
+    if clean_j > k:
+      tok = text[k:clean_j]
       if tok.isalpha():
-        if tok.lower() not in _ROW_PROSE_SINGLE_WORDS and _is_high_entropy_alpha(tok):
+        if tok.lower() not in _ROW_PROSE_SINGLE_WORDS and (
+            len(tok) >= 12
+            or (k > i and len(tok) >= 4)
+            or _is_high_entropy_alpha(tok)
+            or _looks_like_wrapped_cred_fragment(tok)
+        ):
           return True
       elif _looks_like_wrapped_cred_fragment(tok):
         return True
     i = j
   return False
-
-
-def _prev_line_ends_with_colon(text: str, content_start: int) -> bool:
-  """True when the non-whitespace line immediately preceding `content_start` ends with `:`."""
-  i = content_start
-  while i > 0 and _is_horiz_ws(text[i - 1]):
-    i -= 1
-  if i > 0 and text[i - 1] == "\n":
-    i -= 1
-    if i > 0 and text[i - 1] == "\r":
-      i -= 1
-  elif i > 0 and text[i - 1] == "\r":
-    i -= 1
-  else:
-    return False
-  while i > 0 and _is_horiz_ws(text[i - 1]):
-    i -= 1
-  return i > 0 and text[i - 1] == ":"
 
 
 def _is_row_cred_token(
@@ -2462,11 +2455,6 @@ def _is_row_unindented_header_cont(
   only_inline_comment = rest_start < trimmed_end and text[rest_start] == "#"
   single_value_token = tok_end == trimmed_end or only_inline_comment
   is_auth_hdr = header in ("authorization", "proxy-authorization")
-  prev_ends_colon = (
-      _prev_line_ends_with_colon(text, content_start)
-      if (is_auth_hdr and not after_scheme)
-      else False
-  )
   clean_end = _strip_trailing_cred_punct_end(text, pos, tok_end)
   tok1_text = text[pos:clean_end] if clean_end > pos else ""
   tok1_low = tok1_text.lower()
@@ -2477,7 +2465,7 @@ def _is_row_unindented_header_cont(
   # non-auth headers / non-scheme list items), treat standalone alphabetic
   # secrets as credentials, and still mask standalone CamelCase / all-caps
   # fragments (e.g. "Authorization:\nSecretKey") that are not known schemes.
-  effective_after_scheme = after_scheme or (is_auth_hdr and not prev_ends_colon)
+  effective_after_scheme = after_scheme
   is_bare_auth_scheme = (
       is_auth_hdr
       and not effective_after_scheme
@@ -2516,8 +2504,13 @@ def _is_row_unindented_header_cont(
           if next_clean_end > rest_start
           else ""
       )
+      next_has_kv_sep = (
+          ":" in text[rest_start:next_tok_end]
+          or "=" in text[rest_start:next_tok_end]
+      )
       if (
-          next_tok_low not in _ROW_PROSE_FOLLOW_WORDS
+          next_has_kv_sep
+          or next_tok_low not in _ROW_PROSE_FOLLOW_WORDS
           or _line_has_later_cred_token(text, rest_start, trimmed_end)
       ):
         first_is_cred = True
@@ -2529,7 +2522,7 @@ def _is_row_unindented_header_cont(
   if first_is_cred:
     return True
   if tok_end < trimmed_end and not only_inline_comment:
-    if is_auth_hdr and _BEARER_BASIC_RE.match(text, pos, trimmed_end) is not None:
+    if _BEARER_BASIC_RE.match(text, pos, trimmed_end) is not None:
       return True
     tok1_is_known_scheme = tok1_low in _ROW_KNOWN_AUTH_SCHEMES
     scheme_ok = (
@@ -2556,18 +2549,33 @@ def _is_row_unindented_header_cont(
         tok2_single_value = tok2_end == trimmed_end or (
             tok2_rest < trimmed_end and text[tok2_rest] == "#"
         )
+        tok2_k = tok2_start
+        while tok2_k < tok2_end and text[tok2_k] in "\"'([{":
+          tok2_k += 1
         tok2_clean_end = _strip_trailing_cred_punct_end(
-            text, tok2_start, tok2_end
+            text, tok2_k, tok2_end
         )
-        if tok2_clean_end > tok2_start and _is_row_cred_token(
-            text[tok2_start:tok2_clean_end],
+        if tok2_clean_end > tok2_k and _is_row_cred_token(
+            text[tok2_k:tok2_clean_end],
             allow_long_alpha=tok2_single_value,
             allow_short_alpha=(
                 tok2_single_value
                 and tok1_is_known_scheme
                 and not effective_after_scheme
             ),
+            allow_alpha_cred_fragment=True,
             min_alpha_len=1,
+        ):
+          return True
+        if (
+            not tok2_single_value
+            and tok2_clean_end > tok2_k
+            and _looks_like_wrapped_cred_fragment(text[tok2_k:tok2_clean_end])
+            and (
+                ":" in text[tok2_start:tok2_end]
+                or "=" in text[tok2_start:tok2_end]
+                or _line_has_later_cred_token(text, tok2_rest, trimmed_end)
+            )
         ):
           return True
   return False
@@ -2609,7 +2617,10 @@ def _is_row_bare_scheme_followed_by_cred(
   tok_end = pos
   while tok_end < trimmed_end and not _is_horiz_ws(text[tok_end]):
     tok_end += 1
-  if tok_end != trimmed_end:
+  rest_start = tok_end
+  while rest_start < trimmed_end and _is_horiz_ws(text[rest_start]):
+    rest_start += 1
+  if rest_start < trimmed_end and text[rest_start] != "#":
     return False
   clean_end = _strip_trailing_cred_punct_end(text, pos, tok_end)
   if clean_end <= pos or _AUTH_SCHEME_ONLY_RE.fullmatch(text, pos, clean_end) is None:
@@ -3449,12 +3460,53 @@ def _collect_sensitive_header_spans(
             and text[prev_trim_end - 1] in cont_delims
         )
         auth_scheme_only = False
+        row_after_scheme = False
         if is_auth_hdr and not ends_with_delim and not consumed_scheme_cred:
           cur_val_len = prev_trim_end - start
           if 1 <= cur_val_len <= 32:
             cur_val_s = _strip_horiz_ws(text[start:prev_trim_end])
             if _AUTH_SCHEME_ONLY_RE.fullmatch(cur_val_s) is not None:
               auth_scheme_only = True
+              row_after_scheme = True
+          if not auth_scheme_only:
+            scheme_start = start
+            if (
+                scheme_start + 1 < prev_trim_end
+                and text[scheme_start] in "-*+>|:"
+                and _is_horiz_ws(text[scheme_start + 1])
+            ):
+              scheme_start += 1
+              while scheme_start < prev_trim_end and _is_horiz_ws(
+                  text[scheme_start]
+              ):
+                scheme_start += 1
+            if scheme_start < prev_trim_end and text[scheme_start] in ('"', "'"):
+              scheme_start += 1
+              while scheme_start < prev_trim_end and _is_horiz_ws(
+                  text[scheme_start]
+              ):
+                scheme_start += 1
+            scheme_end = prev_trim_end
+            tok1_e = scheme_start
+            while (
+                tok1_e < prev_trim_end
+                and not _is_horiz_ws(text[tok1_e])
+                and tok1_e - scheme_start <= 32
+            ):
+              tok1_e += 1
+            ws_after = tok1_e
+            while ws_after < prev_trim_end and _is_horiz_ws(text[ws_after]):
+              ws_after += 1
+            if ws_after < prev_trim_end and text[ws_after] == "#":
+              scheme_end = tok1_e
+            scheme_clean_end = _strip_trailing_cred_punct_end(
+                text, scheme_start, scheme_end
+            )
+            r_len = scheme_clean_end - scheme_start
+            if 1 <= r_len <= 32 and scheme_clean_end > scheme_start:
+              r_s = _strip_horiz_ws(text[scheme_start:scheme_clean_end])
+              if _AUTH_SCHEME_ONLY_RE.fullmatch(r_s) is not None:
+                row_after_scheme = True
         if line_start >= next_nul or text[line_start] in "\r\n":
           if auth_scheme_only and not strict_row_wrap:
             rejected_scheme_wrap = True
@@ -3477,7 +3529,11 @@ def _collect_sensitive_header_spans(
         if strict_row_wrap and next_indent <= base_indent:
           next_line_end = min(_line_stop(text, content_start), next_nul)
           if not _is_row_unindented_header_cont(
-              text, content_start, next_line_end, header
+              text,
+              content_start,
+              next_line_end,
+              header,
+              after_scheme=row_after_scheme,
           ):
             break
         auth_param_cont = False
@@ -3521,6 +3577,7 @@ def _collect_sensitive_header_spans(
             next_indent > base_indent
             or ends_with_delim
             or auth_scheme_only
+            or row_after_scheme
             or is_yaml_list_cont
         ):
           kv_cand = _match_diag_kv_prefix(
@@ -3586,7 +3643,7 @@ def _collect_sensitive_header_spans(
             rejected_scheme_wrap = True
           break
         leading_cookie_delim = False
-        if auth_scheme_only:
+        if auth_scheme_only or row_after_scheme:
           if (
               (closer and text.startswith(closer, content_start, next_nul))
               or text[content_start] in ")}],;"
@@ -4372,6 +4429,8 @@ def _collect_sensitive_header_spans(
         cur_line_start = line_start
         cur_line_end = next_end
         cur_hdr_stop = next_hdr_stop
+        if row_after_scheme:
+          consumed_scheme_cred = True
         wrapped_mid_token = False
         wrapped_delim_eol = False
     if (
