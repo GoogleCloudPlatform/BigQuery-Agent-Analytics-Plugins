@@ -2434,6 +2434,7 @@ def _collect_sensitive_header_spans(
             in_dq = param_in_dquote if can_continue_params else False
             tok_bs = 0
             tok_saw_dquote = False
+            last_close_dq_pos = -1
             first_ws_in_dq = -1
             while tok_k < next_end:
               tc = text[tok_k]
@@ -2458,6 +2459,8 @@ def _collect_sensitive_header_spans(
                     # not the closing quote of the wrapped header value.
                     tok_k = first_ws_in_dq
                     break
+                  if in_dq:
+                    last_close_dq_pos = tok_k
                   in_dq = not in_dq
                   tok_saw_dquote = True
                   tok_bs = 0
@@ -2509,17 +2512,19 @@ def _collect_sensitive_header_spans(
                 and after_ws < next_end
                 and text[after_ws] in cont_delims
             )
-            wrapper_closer_chars = (
-                ")}]>'"
-                if (closed_dquote_on_line or tok_closed_own_dquote)
-                else ")}]>'\""
+            closed_dq_ok = closed_dquote_on_line or tok_closed_own_dquote
+            wrapper_closer_chars = ")}]>'" if closed_dq_ok else ")}]>'\""
+            delim_slice_start = (
+                max(tok_end, last_close_dq_pos + 1)
+                if (closed_dq_ok and last_close_dq_pos >= 0)
+                else tok_end
             )
             delim_slice_end = tok_k - 1 if raw_has_cont_delim else tok_k
             has_wrapper_closer_before_delim = (
                 (raw_has_cont_delim or raw_spaced_cont_delim)
                 and any(
                     ch in wrapper_closer_chars
-                    for ch in text[tok_end:delim_slice_end]
+                    for ch in text[delim_slice_start:delim_slice_end]
                 )
             )
             has_cont_delim = (
@@ -2531,6 +2536,11 @@ def _collect_sensitive_header_spans(
             if (
                 tok_end < tok_k
                 and text[tok_end] == ":"
+                and not (
+                    closed_dq_ok
+                    and last_close_dq_pos >= 0
+                    and tok_end < last_close_dq_pos
+                )
                 and not (
                     can_continue_params
                     and is_cookie_hdr

@@ -6694,6 +6694,136 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertIn("Cookie: sid=[REDACTED];", out)
         self.assertIn(log_line, out)
 
+  def test_wrapped_quoted_values_with_inner_and_outer_closers(self) -> None:
+    """Characters inside closed double-quoted values (e.g. `)"`, `}"`, `:"`)
+    never terminate header folding, while outer closers after `"` still stop."""
+    cases = (
+        (
+            "digest_quoted_paren_eol",
+            'Authorization: Digest realm="Example Service (US-East Service With Long Name\nProd)",\nresponse="SECRET_DIGEST_HASH"',
+            ("Example", "Prod", "SECRET_DIGEST_HASH"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "digest_quoted_paren_inline",
+            'Authorization: Digest realm="Example Service (US-East Service With Long Name\nProd)", response="SECRET_DIGEST_HASH"',
+            ("Example", "Prod", "SECRET_DIGEST_HASH"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "digest_quoted_brace_eol",
+            'Authorization: Digest realm="Example Service {US-East Service With Long Name\nProd}",\nresponse="SECRET_DIGEST_HASH"',
+            ("Example", "Prod", "SECRET_DIGEST_HASH"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "digest_quoted_brace_inline",
+            'Authorization: Digest realm="Example Service {US-East Service With Long Name\nProd}", response="SECRET_DIGEST_HASH"',
+            ("Example", "Prod", "SECRET_DIGEST_HASH"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "digest_quoted_colon_eol",
+            'Authorization: Digest realm="Example Service US-East Service With Long Name\nProd:",\nresponse="SECRET_DIGEST_HASH"',
+            ("Example", "Prod", "SECRET_DIGEST_HASH"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "cookie_quoted_paren_eol",
+            'Cookie: a="' + ("x" * 65) + '\nbar baz)";\nc=SECRET_VALUE_999',
+            ("xxxx", "bar", "baz", "SECRET_VALUE_999"),
+            "Cookie: a=[REDACTED]; c=[REDACTED]",
+        ),
+        (
+            "cookie_quoted_paren_inline",
+            'Cookie: a="' + ("x" * 65) + '\nbar baz)"; c=SECRET_VALUE_999',
+            ("xxxx", "bar", "baz", "SECRET_VALUE_999"),
+            "Cookie: a=[REDACTED]; c=[REDACTED]",
+        ),
+        (
+            "cookie_quoted_brace_eol",
+            'Cookie: a="' + ("x" * 65) + '\nbar baz}";\nc=SECRET_VALUE_999',
+            ("xxxx", "bar", "baz", "SECRET_VALUE_999"),
+            "Cookie: a=[REDACTED]; c=[REDACTED]",
+        ),
+        (
+            "cookie_quoted_brace_inline",
+            'Cookie: a="' + ("x" * 65) + '\nbar baz}"; c=SECRET_VALUE_999',
+            ("xxxx", "bar", "baz", "SECRET_VALUE_999"),
+            "Cookie: a=[REDACTED]; c=[REDACTED]",
+        ),
+        (
+            "cookie_quoted_escaped_dquote_paren_inline",
+            'Cookie: a="' + ("x" * 65) + '\nbar \\")"; c=SECRET_VALUE_999',
+            ("xxxx", "bar", "SECRET_VALUE_999"),
+            "c=[REDACTED]",
+        ),
+        (
+            "own_dquote_paren_inline",
+            "Cookie: sid="
+            + ("a" * 65)
+            + '\nb="foo (bar)"; c=SECRET_VALUE_999',
+            ("aaaa", "foo", "bar", "SECRET_VALUE_999"),
+            "c=[REDACTED]",
+        ),
+        (
+            "own_dquote_brace_eol",
+            "Cookie: sid="
+            + ("a" * 65)
+            + '\nb="foo {bar}";\nc=SECRET_VALUE_999',
+            ("aaaa", "foo", "bar", "SECRET_VALUE_999"),
+            "c=[REDACTED]",
+        ),
+        (
+            "own_dquote_paren_spaced_semicolon",
+            "Cookie: sid="
+            + ("a" * 65)
+            + '\nb="foo (bar)" ; c=SECRET_VALUE_999',
+            ("aaaa", "foo", "bar", "SECRET_VALUE_999"),
+            "c=[REDACTED]",
+        ),
+        (
+            "outer_paren_after_dquote_digest_eol_stops",
+            '(Authorization: Digest realm="Example Service US-East Service With Long Name\nProd"),\nresponse="OUTSIDE_NOTE"',
+            ("Example", "Prod"),
+            '(Authorization: [REDACTED]"), response="OUTSIDE_NOTE"',
+        ),
+        (
+            "outer_paren_after_dquote_cookie_inline_stops",
+            '(Cookie: a="' + ("x" * 65) + '\nbar baz"); c=outside_note',
+            ("xxxx", "bar", "baz"),
+            '(Cookie: a=[REDACTED]"); c=outside_note',
+        ),
+        (
+            "outer_brace_after_dquote_cookie_eol_stops",
+            '{Cookie: a="' + ("x" * 65) + '\nbar baz"};\nc=outside_note',
+            ("xxxx", "bar", "baz"),
+            '{Cookie: a=[REDACTED]"}; c=outside_note',
+        ),
+        (
+            "own_dquote_outer_paren_stops",
+            '(Cookie: sid='
+            + ("a" * 65)
+            + '\nb="foo (bar)"); c=outside_note',
+            ("aaaa", "foo", "bar"),
+            '"); c=outside_note',
+        ),
+        (
+            "own_dquote_outer_brace_eol_stops",
+            '{Cookie: sid='
+            + ("a" * 65)
+            + '\nb="foo {bar}"};\nc=outside_note',
+            ("aaaa", "foo", "bar"),
+            '"}; c=outside_note',
+        ),
+    )
+    for label, raw, must_hide, must_keep in cases:
+      with self.subTest(quoted_closer_case=label):
+        out = sanitize.redact_diagnostic(raw)
+        for secret in must_hide:
+          self.assertNotIn(secret, out)
+        self.assertIn(must_keep, out)
+
   def test_metadata_only_drops_truncated_preview_and_keeps_byte_count(
       self,
   ) -> None:
