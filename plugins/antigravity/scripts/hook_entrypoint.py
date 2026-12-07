@@ -4334,12 +4334,66 @@ def handle_hook(
           )
           and not has_prior_exec_record
       )
+      lst_x = (
+          str(last_stopped.get("x") or "")
+          if isinstance(last_stopped, Mapping)
+          else ""
+      )
+      lst_uh = (
+          str(last_stopped.get("uh") or "")
+          if isinstance(last_stopped, Mapping)
+          else ""
+      )
+      has_seen_exec = bool(
+          exec_id_str
+          and (
+              has_prior_exec_record
+              or _has_completed_exec_call(
+                  completed_exec_calls,
+                  conversation_id,
+                  exec_id_str,
+                  None,
+                  allow_any_call_when_none=True,
+              )
+              or (bool(lst_x) and exec_fp == lst_x)
+              or (
+                  not is_stopped_state
+                  and bool(st.get("turn_execution_id"))
+                  and exec_id_str != str(st.get("turn_execution_id") or "")
+              )
+          )
+      )
+      turn_uh_cur = str(st.get("turn_user_hash") or "")
+      has_fresh_tx_evidence = (
+          is_fresh_active_exec
+          or (
+              not is_stopped_state
+              and bool(turn_uh_cur)
+              and bool(raw_post_user_hash)
+              and raw_post_user_hash == turn_uh_cur
+              and not has_seen_exec
+          )
+          or (
+              is_stopped_state
+              and matched_prior_turn_fb is None
+              and matched_same_turn_fb is None
+              and not has_seen_exec
+              and (
+                  bool(exec_id_str)
+                  or (
+                      bool(raw_post_user_hash)
+                      and bool(lst_uh)
+                      and raw_post_user_hash != lst_uh
+                  )
+              )
+          )
+      )
       is_stale_prior_tx = bool(
           incoming_tx_differs
           and incoming_tx_hash
           and incoming_tx_hash != str(st.get("transcript_path_hash") or "")
-          and not is_fresh_active_exec
           and incoming_tx_hash in (st.get("prior_transcript_path_hashes") or ())
+          and not has_fresh_tx_evidence
       )
       if is_delayed_prior_retry and isinstance(matched_prior_turn_fb, Mapping):
         raw_pm_prior = payload.get("modelName")
@@ -4516,9 +4570,12 @@ def handle_hook(
               pre_peek_saved = (p_path_d, p_hash_d, p_off_d, p_ino_d)
               has_pre_peek_tx_user = has_peek_d_user
               pre_peek_rotated = peek_d_rotated
-          elif peek_d and any(
-              str(s.get("type") or "").upper() != "CHECKPOINT"
-              for s in peek_d
+          elif peek_d_rotated or (
+              peek_d
+              and any(
+                  str(s.get("type") or "").upper() != "CHECKPOINT"
+                  for s in peek_d
+              )
           ):
             st["transcript_path"] = p_path_d
             st["transcript_path_hash"] = p_hash_d
@@ -4566,42 +4623,44 @@ def handle_hook(
           ):
             stop_tx_rotated = True
             eff_emitted_stop = set()
-          if peek_steps:
-            if any(
-                _is_unemitted_user_input(s, eff_emitted_stop)
-                for s in peek_steps
-            ):
-              has_unemitted_tx_user = True
-              pretailed_post_steps = peek_steps
-              raw_pm_same = payload.get("modelName")
-              cur_fb_tel = _extract_call_telemetry(
-                  payload,
-                  fallback_model=raw_pm_same
-                  if isinstance(raw_pm_same, str)
-                  else model_name,
+          if peek_steps and any(
+              _is_unemitted_user_input(s, eff_emitted_stop)
+              for s in peek_steps
+          ):
+            has_unemitted_tx_user = True
+            pretailed_post_steps = peek_steps
+            raw_pm_same = payload.get("modelName")
+            cur_fb_tel = _extract_call_telemetry(
+                payload,
+                fallback_model=raw_pm_same
+                if isinstance(raw_pm_same, str)
+                else model_name,
+            )
+            matched_same_turn_fb_content = (
+                cfg.privacy_mode != "metadata_only"
+                and _telemetry_compatible(matched_same_turn_fb, cur_fb_tel)
+                and (
+                    matched_same_turn_fb.get("f") == fb_fp
+                    or (
+                        bool(fb_out_sig)
+                        and matched_same_turn_fb.get("o") == fb_out_sig
+                    )
+                )
+            )
+            matched_same_turn_fb = None
+          elif stop_tx_rotated or (
+              peek_steps
+              and any(
+                  str(s.get("type") or "").upper() != "CHECKPOINT"
+                  for s in peek_steps
               )
-              matched_same_turn_fb_content = (
-                  cfg.privacy_mode != "metadata_only"
-                  and _telemetry_compatible(matched_same_turn_fb, cur_fb_tel)
-                  and (
-                      matched_same_turn_fb.get("f") == fb_fp
-                      or (
-                          bool(fb_out_sig)
-                          and matched_same_turn_fb.get("o") == fb_out_sig
-                      )
-                  )
-              )
-              matched_same_turn_fb = None
-            elif any(
-                str(s.get("type") or "").upper() != "CHECKPOINT"
-                for s in peek_steps
-            ):
-              st["transcript_path"] = pre_tail_path
-              st["transcript_path_hash"] = pre_tail_path_hash
-              st["transcript_offset"] = pre_tail_offset
-              st["transcript_inode"] = pre_tail_inode
-              stop_tx_rotated = False
-              eff_emitted_stop = emitted_steps
+          ):
+            st["transcript_path"] = pre_tail_path
+            st["transcript_path_hash"] = pre_tail_path_hash
+            st["transcript_offset"] = pre_tail_offset
+            st["transcript_inode"] = pre_tail_inode
+            stop_tx_rotated = False
+            eff_emitted_stop = emitted_steps
           if not has_unemitted_tx_user:
             is_stopped_turn_retry = True
             if (
@@ -5184,12 +5243,17 @@ def handle_hook(
                 matched_consumed_transcript_retry = True
                 break
           if (
-              is_stopped_turn_retry
+              (is_stopped_turn_retry or matched_stopped_empty_tx)
               and not emitted_pretailed_late
-              and pretailed_post_steps
-              and any(
-                  str(s.get("type") or "").upper() != "CHECKPOINT"
-                  for s in pretailed_post_steps
+              and (
+                  stop_tx_rotated
+                  or (
+                      pretailed_post_steps
+                      and any(
+                          str(s.get("type") or "").upper() != "CHECKPOINT"
+                          for s in pretailed_post_steps
+                      )
+                  )
               )
           ):
             st["transcript_path"] = pre_tail_path
@@ -5493,9 +5557,12 @@ def handle_hook(
                   )
               ):
                 is_stopped_turn_retry = True
-                if pretailed_post_steps and any(
-                    str(s.get("type") or "").upper() != "CHECKPOINT"
-                    for s in pretailed_post_steps
+                if b_rotated or (
+                    pretailed_post_steps
+                    and any(
+                        str(s.get("type") or "").upper() != "CHECKPOINT"
+                        for s in pretailed_post_steps
+                    )
                 ):
                   st["transcript_path"] = pre_tail_path_b
                   st["transcript_path_hash"] = pre_tail_path_hash_b
@@ -5506,10 +5573,15 @@ def handle_hook(
         if (
             is_stopped_turn_retry
             and pre_peek_saved is not None
-            and pretailed_post_steps
-            and any(
-                str(s.get("type") or "").upper() != "CHECKPOINT"
-                for s in pretailed_post_steps
+            and (
+                pre_peek_rotated
+                or (
+                    pretailed_post_steps
+                    and any(
+                        str(s.get("type") or "").upper() != "CHECKPOINT"
+                        for s in pretailed_post_steps
+                    )
+                )
             )
         ):
           (

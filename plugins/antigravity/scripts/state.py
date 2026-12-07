@@ -202,8 +202,8 @@ def _sanitize_privacy_mode(raw: Any) -> str | None:
 
 def _has_call_tracking_schema(parsed: Mapping[str, Any]) -> bool:
   raw_flag = parsed.get("call_tracking_v2")
-  if isinstance(raw_flag, bool):
-    return raw_flag
+  if raw_flag is True:
+    return True
   return any(bool(parsed.get(k)) for k in _CALL_TRACKING_SCHEMA_KEYS)
 
 
@@ -325,6 +325,34 @@ def _scrub_completed_exec_entry(entry: str, conv_id: Any = None) -> str:
     if m and int(m.group(1)) > 0:
       return f"inv-{int(m.group(1))}|{m.group(2)}"
   return entry
+
+
+_STOP_RETRY_KEY_SUFFIX_RE = re.compile(r"inv-(\d+):exec-(\d+)$")
+
+
+def _scrub_stop_retry_key(key: str, conv_id: Any = None) -> str:
+  if isinstance(conv_id, str) and conv_id:
+    prefix = f"{conv_id}:inv-"
+    if key.startswith(prefix):
+      tail = key[len(conv_id) + 1 :]
+      if _STOP_RETRY_KEY_SUFFIX_RE.match(tail):
+        return tail
+  m = _STOP_RETRY_KEY_SUFFIX_RE.search(key)
+  if m:
+    prefix_end = m.start()
+    if prefix_end == 0 or key[prefix_end - 1] == ":":
+      return f"inv-{int(m.group(1))}:exec-{int(m.group(2))}"
+  return key
+
+
+def _restore_stop_retry_key(key: str, conversation_id: str) -> str:
+  if (
+      conversation_id
+      and key.startswith("inv-")
+      and _STOP_RETRY_KEY_SUFFIX_RE.match(key)
+  ):
+    return f"{conversation_id}:{key}"
+  return key
 
 
 def _sanitize_last_stopped_turn(
@@ -1100,12 +1128,32 @@ def _read_replay_file(
     replay_cfg_path = parsed.get("config_path")
     if isinstance(replay_cfg_path, str) and replay_cfg_path.strip():
       merged["config_path"] = replay_cfg_path.strip()[:1024]
+  raw_stop_retries = parsed.get("stop_retry_replies")
+  expanded_stop_retries = (
+      {
+          _restore_stop_retry_key(k, conversation_id): v
+          for k, v in raw_stop_retries.items()
+          if isinstance(k, str)
+      }
+      if isinstance(raw_stop_retries, Mapping)
+      else raw_stop_retries
+  )
   merged["stop_retry_replies"] = _sanitize_stop_retry_replies(
-      parsed.get("stop_retry_replies"),
+      expanded_stop_retries,
       privacy_mode=effective_replay_pm,
   )
+  raw_stop_dests = parsed.get("stop_retry_destinations")
+  expanded_stop_dests = (
+      {
+          _restore_stop_retry_key(k, conversation_id): v
+          for k, v in raw_stop_dests.items()
+          if isinstance(k, str)
+      }
+      if isinstance(raw_stop_dests, Mapping)
+      else raw_stop_dests
+  )
   merged["stop_retry_destinations"] = _sanitize_stop_retry_destinations(
-      parsed.get("stop_retry_destinations")
+      expanded_stop_dests
   )
   raw_lst = parsed.get("last_stopped_turn")
   if isinstance(raw_lst, Mapping) and not raw_lst.get("i"):
@@ -2613,8 +2661,10 @@ def _matching_global_project_roots(
         path_hash(cand) in target_hashes
         for cand in (real_norm, abs_norm, cleaned_raw)
     ):
-      if os.path.islink(abs_norm) or (
-          real_norm != abs_norm and path_hash(real_norm) not in target_hashes
+      if (
+          os.path.islink(abs_norm)
+          or os.path.islink(real_norm)
+          or (real_norm != abs_norm and path_hash(real_norm) not in target_hashes)
       ):
         has_symlink = True
       if real_norm not in matched and not os.path.islink(real_norm):
@@ -2964,14 +3014,20 @@ def _build_replay_checkpoint(
           raw_state.get("last_turn_completed_calls")
       )
   ]
-  stop_retry_replies = _sanitize_stop_retry_replies(
-      raw_state.get("stop_retry_replies"),
-      privacy_mode=effective_privacy_mode,
-      is_legacy=is_legacy_src,
-  )
-  stop_retry_destinations = _sanitize_stop_retry_destinations(
-      raw_state.get("stop_retry_destinations")
-  )
+  stop_retry_replies = {
+      _scrub_stop_retry_key(k, raw_conv_id): v
+      for k, v in _sanitize_stop_retry_replies(
+          raw_state.get("stop_retry_replies"),
+          privacy_mode=effective_privacy_mode,
+          is_legacy=is_legacy_src,
+      ).items()
+  }
+  stop_retry_destinations = {
+      _scrub_stop_retry_key(k, raw_conv_id): v
+      for k, v in _sanitize_stop_retry_destinations(
+          raw_state.get("stop_retry_destinations")
+      ).items()
+  }
   emitted_raw = raw_state.get("emitted_steps")
   emitted_steps = (
       [x for x in emitted_raw if isinstance(x, int) and not isinstance(x, bool)][-_MAX_EMITTED_STEPS:]

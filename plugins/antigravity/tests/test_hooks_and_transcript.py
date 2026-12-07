@@ -21453,6 +21453,16 @@ class TestParityAndTranscript(unittest.TestCase):
                 "parent_span_id": span_h,
             }
         },
+        "stop_retry_replies": {
+            f"{cid}:inv-1:exec-1": {
+                "text": "Deferred stop reply",
+                "bytes": 19,
+                "truncated": False,
+            }
+        },
+        "stop_retry_destinations": {
+            f"{cid}:inv-1:exec-1": "dest-" + ("7" * 24),
+        },
     }
     ckpt = state._build_replay_checkpoint(
         raw_state,
@@ -21481,6 +21491,12 @@ class TestParityAndTranscript(unittest.TestCase):
     )
     self.assertEqual(
         loaded["completed_tool_spans"], raw_state["completed_tool_spans"]
+    )
+    self.assertEqual(
+        loaded["stop_retry_replies"], raw_state["stop_retry_replies"]
+    )
+    self.assertEqual(
+        loaded["stop_retry_destinations"], raw_state["stop_retry_destinations"]
     )
 
   def test_metadata_only_same_byte_length_turn2_emits_and_same_usage_retry_dedups(
@@ -26143,6 +26159,35 @@ class TestParityAndTranscript(unittest.TestCase):
     )
     self.assertFalse(has_sym)
     self.assertEqual(matched, [os.path.normpath(canon_real_repo)])
+
+    # Direct tilde-expanded path under a symlinked HOME parent also resolves
+    # cleanly without flagging has_sym, whereas a leaf symlink MUST fail closed.
+    env_home_sym = dict(env)
+    env_home_sym["HOME"] = str(alias_home)
+    matched_tilde, has_sym_tilde = state._matching_global_project_roots(
+        {canon_hash},
+        global_cfg={
+            **global_doc,
+            "projects": {"~/myrepo": global_doc["projects"][str(alias_repo)]},
+        },
+        env=env_home_sym,
+        config_mod=config_mod,
+    )
+    self.assertFalse(has_sym_tilde)
+    self.assertEqual(matched_tilde, [os.path.normpath(canon_real_repo)])
+
+    leaf_link = self.root / "leaf_link_myrepo"
+    os.symlink(str(real_repo), str(leaf_link))
+    _, has_sym_leaf = state._matching_global_project_roots(
+        {canon_hash},
+        global_cfg={
+            **global_doc,
+            "projects": {str(leaf_link): global_doc["projects"][str(alias_repo)]},
+        },
+        env=env,
+        config_mod=config_mod,
+    )
+    self.assertTrue(has_sym_leaf)
 
     # Legacy Stop with empty workspace_root, canonical hash matching the
     # symlinked-prefix alias in global.projects, and owner_destination_key="":
@@ -30871,6 +30916,372 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertFalse(abandoned_claim.exists())
     self.assertTrue(outside_victim.exists())
     self.assertEqual(outside_victim.read_text(encoding="utf-8"), "do-not-delete")
+
+  def test_has_call_tracking_schema_precedence(self) -> None:
+    self.assertFalse(state._has_call_tracking_schema({"call_tracking_v2": False}))
+    self.assertTrue(
+        state._has_call_tracking_schema({
+            "call_tracking_v2": False,
+            "llm_call_bounds": {"0": {"min": 1}},
+        })
+    )
+    self.assertTrue(state._has_call_tracking_schema({"call_tracking_v2": True}))
+
+  def test_a_b_a_postinvocation_stopped_state_fresh_execution_vs_stale_retry(
+      self,
+  ) -> None:
+    ws = self.root / "ws_aba_post_stop"
+    ws.mkdir(parents=True)
+    env = self._hook_env("aba_post_stop")
+    tx_a = self.root / "aba_post_a.jsonl"
+    tx_b = self.root / "aba_post_b.jsonl"
+    tx_a.write_text("", encoding="utf-8")
+    tx_b.write_text("", encoding="utf-8")
+    cid = "conv-aba-post-stop"
+
+    def fire(
+        event: str,
+        *,
+        tx: Path,
+        rows_out: list[dict[str, object]] | None = None,
+        **extra: object,
+    ) -> None:
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tx),
+              **extra,
+          },
+          env=env,
+          enqueue_fn=(
+              (lambda _c, r: rows_out.extend(r))
+              if rows_out is not None
+              else (lambda _c, _r: None)
+          ),
+          drainer_fn=lambda _c: False,
+      )
+
+    # Turn 1 on tx_a.
+    fire("PreInvocation", tx=tx_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1")
+    fire("PostInvocation", tx=tx_a, invocationNum=0, executionId="exec-1", modelOutput="reply 1")
+    fire("Stop", tx=tx_a, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Turn 2 on tx_b -> adds hash(tx_a) to prior_transcript_path_hashes.
+    fire("PreInvocation", tx=tx_b, invocationNum=0, executionId="exec-2", lastUserInput="hello 2")
+    fire("PostInvocation", tx=tx_b, invocationNum=0, executionId="exec-2", modelOutput="reply 2")
+    fire("Stop", tx=tx_b, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+    # Genuine delayed retry of Turn 1 on tx_a (executionId="exec-1") MUST be
+    # suppressed and keep cursor anchored on tx_b.
+    rows_stale: list[dict[str, object]] = []
+    fire(
+        "PostInvocation",
+        tx=tx_a,
+        rows_out=rows_stale,
+        invocationNum=0,
+        executionId="exec-1",
+        modelOutput="reply 1",
+    )
+    self.assertEqual(rows_stale, [])
+    st_mid = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_mid["transcript_path"], str(tx_b))
+
+    # Turn 3 reuses tx_a directly on PostInvocation (stopped state, fresh
+    # executionId="exec-3", new prompt "hello 3") -> MUST emit Turn 3 cleanly.
+    rows_t3: list[dict[str, object]] = []
+    fire(
+        "PostInvocation",
+        tx=tx_a,
+        rows_out=rows_t3,
+        invocationNum=0,
+        executionId="exec-3",
+        lastUserInput="hello 3",
+        modelOutput="reply 3",
+    )
+    llm_t3 = [r for r in rows_t3 if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_t3), 1)
+    self.assertEqual(llm_t3[0]["invocation_id"], f"{cid}:inv-3")
+    self.assertEqual(
+        json.loads(str(llm_t3[0]["content"])).get("content"), "reply 3"
+    )
+    st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+    self.assertEqual(st_after["last_assistant_text"], "reply 3")
+
+  def test_delayed_retry_empty_and_checkpoint_only_rotated_transcript_rolls_back_cursor(
+      self,
+  ) -> None:
+    for kind in ("empty", "checkpoint_only"):
+      with self.subTest(kind=kind):
+        ws = self.root / f"ws_rot_rb_{kind}"
+        ws.mkdir(parents=True)
+        env = self._hook_env(f"rot_rb_{kind}")
+        tx_a = self.root / f"rot_rb_{kind}_a.jsonl"
+        tx_b = self.root / f"rot_rb_{kind}_b.jsonl"
+        line_a = json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "Turn 1 prompt",
+        }) + "\n"
+        tx_a.write_text(line_a, encoding="utf-8")
+        if kind == "empty":
+          tx_b.write_text("", encoding="utf-8")
+        else:
+          tx_b.write_text(
+              json.dumps({"step_index": 0, "type": "CHECKPOINT", "content": ""})
+              + "\n",
+              encoding="utf-8",
+          )
+        cid = f"conv-rot-rb-{kind}"
+
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_a),
+                "invocationNum": 0,
+                "executionId": "exec-1",
+                "lastUserInput": "Turn 1 prompt",
+            },
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_a),
+                "invocationNum": 0,
+                "executionId": "exec-1",
+                "modelOutput": "Turn 1 reply",
+                "modelName": "gemini-2.5-pro",
+            },
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+        hook_entrypoint.handle_hook(
+            "Stop",
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_a),
+                "executionNum": 1,
+                "terminationReason": "COMPLETED",
+                "fullyIdle": True,
+            },
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+        st_before = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+
+        # Delayed retry of Turn 1 pointing to empty or checkpoint-only rotated
+        # tx_b MUST be treated as duplicate/retry AND restore tx_a cursor.
+        rows_retry: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_b),
+                "invocationNum": 0,
+                "executionId": "exec-1",
+                "modelOutput": "Turn 1 reply",
+                "modelName": "gemini-2.5-pro",
+            },
+            env=env,
+            enqueue_fn=lambda _c, r: rows_retry.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        self.assertEqual(st_after["transcript_path"], str(tx_a))
+        self.assertEqual(
+            st_after["transcript_path_hash"], st_before["transcript_path_hash"]
+        )
+        self.assertEqual(
+            st_after["transcript_offset"], st_before["transcript_offset"]
+        )
+        self.assertEqual(
+            st_after["transcript_inode"], st_before["transcript_inode"]
+        )
+
+  def test_deferred_stop_withholds_on_mismatched_destination_before_owner_restore(
+      self,
+  ) -> None:
+    import config as config_mod  # noqa: PLC0415
+
+    env = self._hook_env("dest_mismatch_defer")
+    for k in (
+        "BQAA_TRACE_ENABLED",
+        "BQAA_PROJECT_ID",
+        "BQAA_DATASET_ID",
+        "BQAA_TABLE_ID",
+        "BQAA_GCP_PROJECT",
+        "BQAA_DATASET",
+        "BQAA_TABLE",
+        "BQAA_PRIVACY_MODE",
+        "BQAA_DRY_RUN",
+    ):
+      env.pop(k, None)
+    cfg_global_path = config_mod.default_global_config_path(env)
+    cfg_global_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_global_path.write_text(
+        json.dumps({
+            "allow_workspace_destination_override": True,
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-global",
+                "dataset": "ds_global",
+                "table": "tbl_global",
+                "privacy_mode": "full",
+            },
+        }),
+        encoding="utf-8",
+    )
+    env["BQAA_CONFIG_PATH"] = str(cfg_global_path)
+
+    ws_owner = self.root / "ws_dest_owner"
+    ws_other = self.root / "ws_dest_other"
+    (ws_owner / ".agents").mkdir(parents=True)
+    (ws_other / ".agents").mkdir(parents=True)
+    owner_cfg = {
+        "enabled": True,
+        "gcp_project": "proj-owner",
+        "dataset": "ds_owner",
+        "table": "tbl_owner",
+        "privacy_mode": "full",
+    }
+    (ws_owner / ".agents" / "bqaa.json").write_text(
+        json.dumps(owner_cfg), encoding="utf-8"
+    )
+    (ws_other / ".agents" / "bqaa.json").write_text(
+        json.dumps({
+            "enabled": True,
+            "gcp_project": "proj-other",
+            "dataset": "ds_other",
+            "table": "tbl_other",
+            "privacy_mode": "full",
+        }),
+        encoding="utf-8",
+    )
+    cid = "conv-dest-mismatch-defer"
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_owner)],
+            "invocationNum": 0,
+            "lastUserInput": "Owner prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_owner)],
+            "invocationNum": 0,
+            "modelOutput": "Owner secret reply",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+
+    # Defer first Stop while owner workspace is unavailable.
+    shutil.rmtree(ws_owner)
+    rows_deferred: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_deferred.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_deferred, [])
+
+    # Retry Stop from unrelated cwd OR unrelated workspacePaths MUST still withhold.
+    rows_wrong_cwd: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "cwd": str(ws_other),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_wrong_cwd.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_wrong_cwd, [])
+
+    rows_wrong: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_other)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: rows_wrong.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(rows_wrong, [])
+    st_mid = json.loads(
+        (Path(env["BQAA_STATE_DIR"]) / f"{state._state_prefix(cid)}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    self.assertIn(f"{cid}:inv-1:exec-1", st_mid["stop_retry_replies"])
+    self.assertIn(f"{cid}:inv-1:exec-1", st_mid["stop_retry_destinations"])
+
+    # Restore owner workspace and retry Stop -> emits to proj-owner cleanly.
+    (ws_owner / ".agents").mkdir(parents=True)
+    (ws_owner / ".agents" / "bqaa.json").write_text(
+        json.dumps(owner_cfg), encoding="utf-8"
+    )
+    cfgs_ok: list[object] = []
+    rows_ok: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_owner)],
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (cfgs_ok.append(c), rows_ok.extend(r)),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertTrue(cfgs_ok)
+    self.assertEqual(cfgs_ok[-1].gcp_project, "proj-owner")
+    agent_ok = [r for r in rows_ok if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_ok), 1)
+    self.assertEqual(
+        json.loads(str(agent_ok[0]["content"])).get("response"),
+        "Owner secret reply",
+    )
 
 if __name__ == "__main__":
   unittest.main()
