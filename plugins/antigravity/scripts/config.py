@@ -113,6 +113,7 @@ class ResolvedConfig:
   http_endpoint: str = DEFAULT_HTTP_ENDPOINT
   config_path: str = ""
   warnings: list[str] = field(default_factory=list)
+  spool_dir_source: str = "default"
 
 
 def _get_env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -539,6 +540,8 @@ def _apply_trusted_layer(
     cfg: ResolvedConfig,
     layer: Mapping[str, Any],
     env: Mapping[str, str],
+    *,
+    layer_label: str = "config",
 ) -> bool:
   """Applies a trusted global config layer. Returns True if enabled was set."""
   enabled_set = False
@@ -600,6 +603,7 @@ def _apply_trusted_layer(
 
   if isinstance(layer.get("spool_dir"), str) and layer["spool_dir"].strip():
     cfg.spool_dir = str(_expand_path(layer["spool_dir"].strip(), env))
+    cfg.spool_dir_source = layer_label
 
   if isinstance(layer.get("state_dir"), str) and layer["state_dir"].strip():
     cfg.state_dir = str(_expand_path(layer["state_dir"].strip(), env))
@@ -796,6 +800,9 @@ def resolve_config(
       spool_dir=str(base_data / "spool"),
       state_dir=str(base_data / "state"),
       source_chain=["defaults"],
+      spool_dir_source=(
+          "plugin_data" if (env_map.get("PLUGIN_DATA") or "").strip() else "tmpdir"
+      ),
   )
 
   # Load user-global config file.
@@ -821,7 +828,9 @@ def resolve_config(
 
   defaults_section = global_cfg.get("defaults")
   if isinstance(defaults_section, dict):
-    _apply_trusted_layer(cfg, defaults_section, env_map)
+    _apply_trusted_layer(
+        cfg, defaults_section, env_map, layer_label="global:defaults"
+    )
     cfg.source_chain.append(f"global:defaults:{gpath}")
 
   # Layer 4: Environment variables (except emergency kill switch applied at Layer 1).
@@ -897,6 +906,7 @@ def resolve_config(
 
   if (env_map.get("BQAA_SPOOL_DIR") or "").strip():
     cfg.spool_dir = str(_expand_path(env_map["BQAA_SPOOL_DIR"].strip(), env_map))
+    cfg.spool_dir_source = "env"
     env_applied = True
 
   if (env_map.get("BQAA_STATE_DIR") or "").strip():
@@ -937,7 +947,9 @@ def resolve_config(
     matched = _match_project_rule(projects_section, primary_workspace, env_map)
     if matched is not None:
       matched_prefix, proj_cfg = matched
-      if _apply_trusted_layer(cfg, proj_cfg, env_map):
+      if _apply_trusted_layer(
+          cfg, proj_cfg, env_map, layer_label="global:project"
+      ):
         enabled_overridden_by_project = True
       cfg.source_chain.append(f"global:project:{matched_prefix}")
 

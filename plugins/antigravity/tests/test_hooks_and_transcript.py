@@ -28791,6 +28791,1915 @@ class TestParityAndTranscript(unittest.TestCase):
             json.loads(str(llm_t2[0]["content"])).get("content"), "Turn 2 reply"
         )
 
+  def test_parallel_pretool_hooks_both_record_under_slow_spool_sync(
+      self,
+  ) -> None:
+    """Slow spool fsync in one PreToolUse must not block a concurrent PreToolUse."""
+    import spool  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    env = self._hook_env("parallel_slow_fsync")
+    conv_id = "conv-parallel-slow-fsync"
+    tf = self.root / "parallel_slow_fsync.jsonl"
+    tf.write_text("", encoding="utf-8")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    dest = spool.destination_dir(cfg)
+    dest.mkdir(parents=True, mode=0o700)
+
+    real_fsync = spool.os.fsync
+    slow_once = [False]
+    slow_started = threading.Event()
+    errors: list[BaseException] = []
+
+    def _slow_first_fsync(fd: int) -> None:
+      if stat.S_ISREG(os.fstat(fd).st_mode) and not slow_once[0]:
+        slow_once[0] = True
+        slow_started.set()
+        time.sleep(0.35)
+      real_fsync(fd)
+
+    def _fire_tool(tool_name: str) -> None:
+      try:
+        resp, _ = hook_entrypoint.handle_hook(
+            "PreToolUse",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "id": f"tc-{tool_name}",
+                    "name": f"tool_{tool_name}",
+                    "args": {},
+                },
+            },
+            env=env,
+        )
+        self.assertEqual(resp, {"decision": "allow"})
+      except BaseException as exc:  # noqa: BLE001
+        errors.append(exc)
+
+    with mock.patch.object(spool.os, "fsync", side_effect=_slow_first_fsync):
+      t_a = threading.Thread(target=_fire_tool, args=("a",))
+      t_a.start()
+      self.assertTrue(slow_started.wait(timeout=3.0))
+      t_b = threading.Thread(target=_fire_tool, args=("b",))
+      t_b.start()
+      t_a.join(timeout=5.0)
+      t_b.join(timeout=5.0)
+
+    self.assertEqual(errors, [], f"Concurrent PreToolUse raised: {errors}")
+    tools_recorded: list[str] = []
+    trace_ids: set[str] = set()
+    inv_ids: set[str] = set()
+    for p in spool.list_pending_files(dest):
+      for row in spool.read_envelope(p).get("rows", []):
+        if row["event_type"] == "TOOL_STARTING":
+          attrs = json.loads(str(row["attributes"]))
+          tools_recorded.append(str(attrs.get("tool_name") or ""))
+          trace_ids.add(str(row.get("trace_id") or ""))
+          inv_ids.add(str(row.get("invocation_id") or ""))
+    self.assertEqual(sorted(tools_recorded), ["tool_a", "tool_b"])
+    self.assertEqual(len(trace_ids), 1)
+    self.assertEqual(len(inv_ids), 1)
+
+  def test_hook_post_rename_dir_fsync_failure_preserves_batches_and_checkpoint(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX mode-0300 / directory fsync semantics")
+
+    import spool  # noqa: PLC0415
+
+    def _write_201_step_transcript(path: Path, start_idx: int = 0) -> None:
+      lines: list[str] = []
+      lines.append(json.dumps({
+          "step_index": start_idx,
+          "source": "USER_EXPLICIT",
+          "type": "USER_INPUT",
+          "status": "DONE",
+          "created_at": "2026-12-01T08:00:00Z",
+          "content": "Run full build",
+      }))
+      for offset in range(1, 200):
+        lines.append(json.dumps({
+            "step_index": start_idx + offset,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-01T08:00:01Z",
+            "model": "gemini-2.5-pro",
+            "content": f"step-{offset}",
+        }))
+      lines.append(json.dumps({
+          "step_index": start_idx + 200,
+          "source": "MODEL",
+          "type": "RUN_COMMAND",
+          "status": "DONE",
+          "created_at": "2026-12-01T08:00:02Z",
+          "content": "Command exited with code 0",
+      }))
+      path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _collect_pending_rows(dest_dir: Path) -> list[dict]:
+      collected: list[dict] = []
+      for p in spool.list_pending_files(dest_dir):
+        env_doc = spool.read_envelope(p)
+        collected.extend(env_doc.get("rows") or [])
+      return collected
+
+    # (a) Mode-0300 queue directory + 201-step transcript (202 rows, crossing
+    # the 200-row batch limit): post-rename dir fsync EACCES is best-effort so
+    # both batches land with exact 202 raw rows and checkpoint commits once.
+    if getattr(os, "geteuid", lambda: 0)() != 0:
+      env_perm = self._hook_env("resumed_0300_201")
+      conv_perm = "conv-resumed-0300-201"
+      tf_perm = self.root / "resumed_0300_201.jsonl"
+      _write_201_step_transcript(tf_perm)
+      cfg_perm = config.resolve_config(
+          workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_perm
+      )
+      dest_perm = spool.destination_dir(cfg_perm)
+      dest_perm.mkdir(parents=True, mode=0o700)
+      payload_perm = {
+          "conversationId": conv_perm,
+          "workspacePaths": [str(self.ws)],
+          "transcriptPath": str(tf_perm),
+          "hookEventName": "SessionStart",
+          "cwd": str(self.ws),
+      }
+      os.chmod(dest_perm, 0o300)
+      try:
+        resp1, rows1 = hook_entrypoint.handle_hook(
+            "SessionStart", payload_perm, env=env_perm
+        )
+      finally:
+        os.chmod(dest_perm, 0o700)
+
+      self.assertEqual(resp1, {})
+      self.assertEqual(len(rows1), 202)
+      all_rows = _collect_pending_rows(dest_perm)
+      self.assertEqual(len(all_rows), 202)
+      self.assertEqual(len({r["event_id"] for r in all_rows}), 202)
+      event_types = [r["event_type"] for r in all_rows]
+      self.assertIn("TOOL_COMPLETED", event_types)
+      self.assertIn("STATE_DELTA", event_types)
+      self.assertEqual(len(list(Path(env_perm["BQAA_STATE_DIR"]).glob("conv-*.json"))), 1)
+
+      # Subsequent hook run does not re-emit the 201 transcript steps.
+      _, rows2 = hook_entrypoint.handle_hook(
+          "SessionStart", payload_perm, env=env_perm
+      )
+      self.assertEqual([r["event_type"] for r in rows2], ["STATE_DELTA"])
+
+    # (b) Post-rename dir fsync EIO on a 202-row SessionStart followed by a
+    # PreToolUse continuation: all 202 raw rows land once (no 402-row bloat),
+    # and the continuation does NOT create a second INVOCATION_STARTING.
+    env_eio = self._hook_env("resumed_eio_201")
+    conv_eio = "conv-resumed-eio-201"
+    tf_eio = self.root / "resumed_eio_201.jsonl"
+    _write_201_step_transcript(tf_eio)
+    cfg_eio = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_eio
+    )
+    dest_eio = spool.destination_dir(cfg_eio)
+    dest_eio.mkdir(parents=True, mode=0o700)
+    payload_eio = {
+        "conversationId": conv_eio,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_eio),
+        "hookEventName": "SessionStart",
+        "cwd": str(self.ws),
+    }
+    real_fsync = spool.os.fsync
+
+    def _dir_eio_fsync(fd: int) -> None:
+      if stat.S_ISDIR(os.fstat(fd).st_mode):
+        raise OSError(errno.EIO, "dir fsync I/O error")
+      real_fsync(fd)
+
+    with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
+      resp_eio, rows_eio = hook_entrypoint.handle_hook(
+          "SessionStart", payload_eio, env=env_eio
+      )
+    self.assertEqual(resp_eio, {})
+    self.assertEqual(len(rows_eio), 202)
+    after_rows = _collect_pending_rows(dest_eio)
+    # Exact raw row count equals distinct event_ids (202, not 402).
+    self.assertEqual(len(after_rows), 202)
+    self.assertEqual(len({r["event_id"] for r in after_rows}), 202)
+    self.assertIn("TOOL_COMPLETED", [r["event_type"] for r in after_rows])
+    self.assertIn("STATE_DELTA", [r["event_type"] for r in after_rows])
+
+    # A PreToolUse continuation in the same conversation must not emit a second
+    # INVOCATION_STARTING for the same invocation.
+    _, cont_rows = hook_entrypoint.handle_hook(
+        "PreToolUse",
+        {
+            "conversationId": conv_eio,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_eio),
+            "hookEventName": "PreToolUse",
+            "toolCall": {"id": "tc-cont", "name": "read_file", "args": {}},
+        },
+        env=env_eio,
+    )
+    self.assertEqual([r["event_type"] for r in cont_rows], ["TOOL_STARTING"])
+    all_eio_rows = _collect_pending_rows(dest_eio)
+    self.assertEqual(len(all_eio_rows), 203)
+    inv_starts = [r for r in all_eio_rows if r["event_type"] == "INVOCATION_STARTING"]
+    self.assertLessEqual(len(inv_starts), 1)
+
+    # (c) Pre-rename file fsync EIO during SessionStart leaves checkpoint
+    # uncommitted (nothing queued, no conv-*.json created), so clearing the
+    # fault and retrying SessionStart recovers ALL prompt, model, tool, and
+    # STATE_DELTA rows rather than emitting STATE_DELTA alone.
+    env_pre = self._hook_env("pre_rename_file_eio")
+    conv_pre = "conv-pre-eio"
+    tf_pre = self.root / "pre_rename_file_eio.jsonl"
+    tf_pre.write_text(
+        "\n".join([
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-01T08:00:00Z",
+                "content": "Summarize failures",
+            }),
+            json.dumps({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-01T08:00:01Z",
+                "model": "gemini-2.5-pro",
+                "content": "Checking logs now",
+            }),
+            json.dumps({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "RUN_COMMAND",
+                "status": "DONE",
+                "created_at": "2026-12-01T08:00:02Z",
+                "content": "Command exited with code 0",
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    cfg_pre = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_pre
+    )
+    dest_pre = spool.destination_dir(cfg_pre)
+    dest_pre.mkdir(parents=True, mode=0o700)
+    payload_pre = {
+        "conversationId": conv_pre,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_pre),
+        "hookEventName": "SessionStart",
+        "cwd": str(self.ws),
+    }
+
+    def _file_eio_fsync(fd: int) -> None:
+      if stat.S_ISREG(os.fstat(fd).st_mode):
+        raise OSError(errno.EIO, "file fsync I/O error")
+      real_fsync(fd)
+
+    with mock.patch.object(spool.os, "fsync", side_effect=_file_eio_fsync):
+      resp_pre, rows_pre = hook_entrypoint.handle_hook(
+          "SessionStart", payload_pre, env=env_pre
+      )
+    self.assertEqual(resp_pre, {})
+    self.assertEqual(rows_pre, [])
+    self.assertEqual(spool.list_pending_files(dest_pre), [])
+    self.assertEqual(list(Path(env_pre["BQAA_STATE_DIR"]).glob("conv-*.json")), [])
+    err_log = Path(env_pre["BQAA_STATE_DIR"]) / "errors.log"
+    self.assertTrue(err_log.is_file())
+    self.assertIn("Spool enqueue error", err_log.read_text(encoding="utf-8"))
+
+    # Fault cleared: retrying SessionStart recovers prompt + model + tool + STATE_DELTA.
+    resp_rec, rows_rec = hook_entrypoint.handle_hook(
+        "SessionStart", payload_pre, env=env_pre
+    )
+    self.assertEqual(resp_rec, {})
+    rec_types = [r["event_type"] for r in rows_rec]
+    self.assertIn("USER_MESSAGE_RECEIVED", rec_types)
+    self.assertIn("LLM_RESPONSE", rec_types)
+    self.assertIn("TOOL_COMPLETED", rec_types)
+    self.assertIn("STATE_DELTA", rec_types)
+    queued_rec = _collect_pending_rows(dest_pre)
+    self.assertEqual(len(queued_rec), len(rows_rec))
+    self.assertEqual(len(list(Path(env_pre["BQAA_STATE_DIR"]).glob("conv-*.json"))), 1)
+
+    # Checkpoint is now committed: third run emits only STATE_DELTA.
+    _, rows_after = hook_entrypoint.handle_hook(
+        "SessionStart", payload_pre, env=env_pre
+    )
+    self.assertEqual([r["event_type"] for r in rows_after], ["STATE_DELTA"])
+
+    # (d) Resumed session with replay-<digest>.json preserves the replay file
+    # on pre-rename file fsync EIO, then recovers all new steps and unlinks
+    # replay-<digest>.json once retry succeeds.
+    env_rp = self._hook_env("pre_rename_replay_ckpt")
+    conv_rp = "conv-pre-replay-ckpt"
+    tf_rp = self.root / "pre_rename_replay_ckpt.jsonl"
+    prior_line = json.dumps({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-12-01T07:59:00Z",
+        "content": "Earlier turn",
+    }) + "\n"
+    tf_rp.write_text(prior_line, encoding="utf-8")
+    prior_offset = len(prior_line.encode("utf-8"))
+    prior_inode = int(os.stat(tf_rp).st_ino)
+    with open(tf_rp, "a", encoding="utf-8") as fh:
+      fh.write(
+          json.dumps({
+              "step_index": 1,
+              "source": "USER_EXPLICIT",
+              "type": "USER_INPUT",
+              "status": "DONE",
+              "created_at": "2026-12-01T08:00:00Z",
+              "content": "Resumed prompt",
+          }) + "\n" + json.dumps({
+              "step_index": 2,
+              "source": "MODEL",
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "created_at": "2026-12-01T08:00:01Z",
+              "model": "gemini-2.5-pro",
+              "content": "Resumed reply",
+          }) + "\n"
+      )
+    st_dir_rp = Path(env_rp["BQAA_STATE_DIR"])
+    st_dir_rp.mkdir(parents=True, mode=0o700)
+    digest_rp = state._conv_digest(conv_rp)
+    replay_path = st_dir_rp / f"replay-{digest_rp}.json"
+    replay_path.write_text(
+        json.dumps({
+            "version": 1,
+            "transcript_offset": prior_offset,
+            "transcript_inode": prior_inode,
+            "transcript_path_hash": state.path_hash(str(tf_rp)),
+            "invocation_num": 1,
+            "max_invocation_num": 1,
+            "emitted_steps": [0],
+        }),
+        encoding="utf-8",
+    )
+    cfg_rp = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_rp
+    )
+    dest_rp = spool.destination_dir(cfg_rp)
+    dest_rp.mkdir(parents=True, mode=0o700)
+    payload_rp = {
+        "conversationId": conv_rp,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf_rp),
+        "hookEventName": "SessionStart",
+        "cwd": str(self.ws),
+    }
+
+    with mock.patch.object(spool.os, "fsync", side_effect=_file_eio_fsync):
+      _, rows_rp_fail = hook_entrypoint.handle_hook(
+          "SessionStart", payload_rp, env=env_rp
+      )
+    self.assertEqual(rows_rp_fail, [])
+    self.assertTrue(replay_path.exists())
+    self.assertFalse((st_dir_rp / f"conv-{digest_rp}.json").exists())
+
+    _, rows_rp_ok = hook_entrypoint.handle_hook(
+        "SessionStart", payload_rp, env=env_rp
+    )
+    rp_types = [r["event_type"] for r in rows_rp_ok]
+    self.assertIn("USER_MESSAGE_RECEIVED", rp_types)
+    self.assertIn("LLM_RESPONSE", rp_types)
+    self.assertFalse(replay_path.exists())
+    self.assertTrue((st_dir_rp / f"conv-{digest_rp}.json").exists())
+
+  def test_failed_preinvocation_on_existing_state_never_persists_partial_turn(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX file fsync semantics")
+
+    import spool  # noqa: PLC0415
+
+    env = self._hook_env("preinv_existing_fail")
+    conv_id = "conv-preinv-existing-fail"
+    tf = self.root / "preinv_existing_fail.jsonl"
+    tf.write_text("", encoding="utf-8")
+
+    # Seed existing conv-*.json via SessionStart.
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "hookEventName": "SessionStart",
+            "cwd": str(self.ws),
+        },
+        env=env,
+    )
+    st_file = next(Path(env["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    before_doc = json.loads(st_file.read_text(encoding="utf-8"))
+
+    # Write a USER_INPUT step so PreInvocation advances the transcript checkpoint.
+    tf.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-01T08:00:00Z",
+            "content": "Fix flaky build",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    preinv_payload = {
+        "conversationId": conv_id,
+        "workspacePaths": [str(self.ws)],
+        "transcriptPath": str(tf),
+        "hookEventName": "PreInvocation",
+        "invocationNum": 1,
+        "lastUserInput": "Fix flaky build",
+        "cwd": str(self.ws),
+    }
+
+    real_fsync = spool.os.fsync
+
+    def _file_eio(fd: int) -> None:
+      if stat.S_ISREG(os.fstat(fd).st_mode):
+        raise OSError(errno.EIO, "file fsync error")
+      real_fsync(fd)
+
+    with mock.patch.object(spool.os, "fsync", side_effect=_file_eio):
+      _, rows_fail = hook_entrypoint.handle_hook(
+          "PreInvocation", preinv_payload, env=env
+      )
+    self.assertEqual(rows_fail, [])
+
+    # Disk state must remain completely untouched (no leaked turn_active,
+    # invocation_id, pending_hook_user_hashes, or advanced offset).
+    after_fail_doc = json.loads(st_file.read_text(encoding="utf-8"))
+    self.assertFalse(after_fail_doc.get("turn_active"))
+    self.assertEqual(after_fail_doc.get("invocation_id"), before_doc.get("invocation_id"))
+    self.assertEqual(after_fail_doc.get("pending_hook_user_hashes"), [])
+    self.assertEqual(after_fail_doc.get("transcript_offset"), before_doc.get("transcript_offset"))
+
+    # Retrying after the fault clears emits BOTH USER_MESSAGE_RECEIVED and
+    # INVOCATION_STARTING cleanly.
+    _, rows_retry = hook_entrypoint.handle_hook(
+        "PreInvocation", preinv_payload, env=env
+    )
+    retry_types = [r["event_type"] for r in rows_retry]
+    self.assertIn("USER_MESSAGE_RECEIVED", retry_types)
+    self.assertIn("INVOCATION_STARTING", retry_types)
+
+  def test_overlapping_postinvocation_and_scrubbed_stop_preserves_final_response(
+      self,
+  ) -> None:
+    import threading  # noqa: PLC0415
+
+    env = self._hook_env("overlap_post_stop_reply")
+    conv_id = "conv-overlap-post-stop-reply"
+    tf = self.root / "overlap_post_stop_reply.jsonl"
+    tf.write_text("", encoding="utf-8")
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "lastUserInput": "Explain lock serialization",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    post_in_enqueue = threading.Event()
+    errors: list[BaseException] = []
+    stop_rows_out: list[dict[str, object]] = []
+
+    def _slow_post_enqueue(_cfg: object, _rows: object) -> None:
+      post_in_enqueue.set()
+      time.sleep(0.15)
+
+    def _run_post() -> None:
+      try:
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "invocationNum": 0,
+                "modelOutput": "Here is the final answer.",
+                "modelName": "gemini-2.5-pro",
+            },
+            env=env,
+            enqueue_fn=_slow_post_enqueue,
+        )
+      except BaseException as exc:  # noqa: BLE001
+        errors.append(exc)
+
+    t_post = threading.Thread(target=_run_post)
+    t_post.start()
+    self.assertTrue(post_in_enqueue.wait(timeout=3.0))
+
+    # Scrubbed Stop arrives while PostInvocation is still enqueueing: lock
+    # serialization guarantees Stop reads the saved final reply and queues
+    # AGENT_RESPONSE instead of dropping it.
+    _, stop_rows = hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    stop_rows_out.extend(stop_rows)
+    t_post.join(timeout=5.0)
+    self.assertEqual(errors, [])
+
+    agent_resps = [
+        r for r in stop_rows_out if r.get("event_type") == "AGENT_RESPONSE"
+    ]
+    self.assertEqual(len(agent_resps), 1)
+    content = json.loads(str(agent_resps[0]["content"]))
+    self.assertEqual(content.get("response"), "Here is the final answer.")
+
+  def test_overlapping_postinvocation_and_stop_with_transcript_reply_emits_step_once(
+      self,
+  ) -> None:
+    import threading  # noqa: PLC0415
+
+    env = self._hook_env("overlap_post_stop_tx")
+    conv_id = "conv-overlap-post-stop-tx"
+    tf = self.root / "overlap_post_stop_tx.jsonl"
+    tf.write_text("", encoding="utf-8")
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "lastUserInput": "Summarize",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    tf.write_text(
+        json.dumps({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-01T08:00:01Z",
+            "model": "gemini-2.5-pro",
+            "content": "Transcript reply body",
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    post_in_enqueue = threading.Event()
+    all_rows: list[dict[str, object]] = []
+    rows_lock = threading.Lock()
+    errors: list[BaseException] = []
+
+    def _slow_post_enqueue(_cfg: object, rows: list[dict[str, object]]) -> None:
+      with rows_lock:
+        all_rows.extend(rows)
+      post_in_enqueue.set()
+      time.sleep(0.15)
+
+    def _collect_enqueue(_cfg: object, rows: list[dict[str, object]]) -> None:
+      with rows_lock:
+        all_rows.extend(rows)
+
+    def _run_post() -> None:
+      try:
+        hook_entrypoint.handle_hook(
+            "PostInvocation",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "invocationNum": 0,
+                "modelOutput": "Transcript reply body",
+                "modelName": "gemini-2.5-pro",
+            },
+            env=env,
+            enqueue_fn=_slow_post_enqueue,
+        )
+      except BaseException as exc:  # noqa: BLE001
+        errors.append(exc)
+
+    t_post = threading.Thread(target=_run_post)
+    t_post.start()
+    self.assertTrue(post_in_enqueue.wait(timeout=3.0))
+
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=_collect_enqueue,
+    )
+    t_post.join(timeout=5.0)
+    self.assertEqual(errors, [])
+
+    llm_resps = [r for r in all_rows if r.get("event_type") == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_resps), 1)
+    agent_resps = [
+        r for r in all_rows if r.get("event_type") == "AGENT_RESPONSE"
+    ]
+    self.assertEqual(len(agent_resps), 1)
+
+  def test_pretool_and_posttool_overlapping_stop_preserve_latency_and_close_span(
+      self,
+  ) -> None:
+    import threading  # noqa: PLC0415
+
+    # (a) PreToolUse in slow enqueue overlapping Stop must keep tc-pre open so
+    # subsequent PostToolUse records non-null latency_ms and closes tc-pre.
+    env_a = self._hook_env("pretool_overlap_stop")
+    conv_a = "conv-pretool-overlap-stop"
+    tf_a = self.root / "pretool_overlap_stop.jsonl"
+    tf_a.write_text("", encoding="utf-8")
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_a,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_a),
+            "invocationNum": 0,
+            "lastUserInput": "Run tool",
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    pre_in_enqueue = threading.Event()
+    errors_a: list[BaseException] = []
+
+    def _slow_pre_enq(_cfg: object, _rows: object) -> None:
+      pre_in_enqueue.set()
+      time.sleep(0.15)
+
+    def _run_pre_a() -> None:
+      try:
+        hook_entrypoint.handle_hook(
+            "PreToolUse",
+            {
+                "conversationId": conv_a,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf_a),
+                "toolCall": {"id": "tc-pre", "name": "read_file", "args": {}},
+            },
+            env=env_a,
+            enqueue_fn=_slow_pre_enq,
+        )
+      except BaseException as exc:  # noqa: BLE001
+        errors_a.append(exc)
+
+    t_pre_a = threading.Thread(target=_run_pre_a)
+    t_pre_a.start()
+    self.assertTrue(pre_in_enqueue.wait(timeout=3.0))
+
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_a,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_a),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    t_pre_a.join(timeout=5.0)
+    self.assertEqual(errors_a, [])
+
+    _, post_rows_a = hook_entrypoint.handle_hook(
+        "PostToolUse",
+        {
+            "conversationId": conv_a,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_a),
+            "toolCall": {"id": "tc-pre", "name": "read_file", "args": {}},
+            "result": "ok",
+        },
+        env=env_a,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    tool_done_a = [
+        r for r in post_rows_a if r.get("event_type") == "TOOL_COMPLETED"
+    ]
+    self.assertEqual(len(tool_done_a), 1)
+    self.assertIsNotNone(tool_done_a[0].get("latency_ms"))
+    st_file_a = next(Path(env_a["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    st_a = json.loads(st_file_a.read_text(encoding="utf-8"))
+    self.assertNotIn("tc-pre", st_a.get("open_tool_spans", {}))
+
+    # (b) PostToolUse in slow enqueue overlapping Stop must cleanly remove
+    # tc-open from open_tool_spans rather than leaving it stuck open.
+    env_b = self._hook_env("posttool_overlap_stop")
+    conv_b = "conv-posttool-overlap-stop"
+    tf_b = self.root / "posttool_overlap_stop.jsonl"
+    tf_b.write_text("", encoding="utf-8")
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_b,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_b),
+            "invocationNum": 0,
+            "lastUserInput": "Run tool",
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    hook_entrypoint.handle_hook(
+        "PreToolUse",
+        {
+            "conversationId": conv_b,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_b),
+            "toolCall": {"id": "tc-open", "name": "read_file", "args": {}},
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    post_b_in_enqueue = threading.Event()
+    errors_b: list[BaseException] = []
+    post_rows_b: list[dict[str, object]] = []
+
+    def _slow_post_b(_cfg: object, _rows: object) -> None:
+      post_b_in_enqueue.set()
+      time.sleep(0.15)
+
+    def _run_post_b() -> None:
+      try:
+        _, rows_b = hook_entrypoint.handle_hook(
+            "PostToolUse",
+            {
+                "conversationId": conv_b,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf_b),
+                "toolCall": {"id": "tc-open", "name": "read_file", "args": {}},
+                "result": "done",
+            },
+            env=env_b,
+            enqueue_fn=_slow_post_b,
+        )
+        post_rows_b.extend(rows_b)
+      except BaseException as exc:  # noqa: BLE001
+        errors_b.append(exc)
+
+    t_post_b = threading.Thread(target=_run_post_b)
+    t_post_b.start()
+    self.assertTrue(post_b_in_enqueue.wait(timeout=3.0))
+
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_b,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf_b),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env_b,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    t_post_b.join(timeout=5.0)
+    self.assertEqual(errors_b, [])
+    tool_done_b = [
+        r for r in post_rows_b if r.get("event_type") == "TOOL_COMPLETED"
+    ]
+    self.assertEqual(len(tool_done_b), 1)
+    self.assertIsNotNone(tool_done_b[0].get("latency_ms"))
+    st_file_b = next(Path(env_b["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    st_b = json.loads(st_file_b.read_text(encoding="utf-8"))
+    self.assertNotIn("tc-open", st_b.get("open_tool_spans", {}))
+
+  def test_overlapping_stop_and_next_turn_preinvocation_serialize_cleanly(
+      self,
+  ) -> None:
+    import threading  # noqa: PLC0415
+
+    env = self._hook_env("stop_vs_turn2")
+    conv_id = "conv-stop-vs-turn2"
+    tf = self.root / "stop_vs_turn2.jsonl"
+    tf.write_text("", encoding="utf-8")
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 1 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+
+    stop_in_enqueue = threading.Event()
+    errors: list[BaseException] = []
+
+    def _slow_stop_enq(_cfg: object, _rows: object) -> None:
+      stop_in_enqueue.set()
+      time.sleep(0.15)
+
+    def _run_stop() -> None:
+      try:
+        hook_entrypoint.handle_hook(
+            "Stop",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "executionNum": 1,
+                "terminationReason": "COMPLETED",
+                "fullyIdle": True,
+            },
+            env=env,
+            enqueue_fn=_slow_stop_enq,
+        )
+      except BaseException as exc:  # noqa: BLE001
+        errors.append(exc)
+
+    t_stop = threading.Thread(target=_run_stop)
+    t_stop.start()
+    self.assertTrue(stop_in_enqueue.wait(timeout=3.0))
+
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "lastUserInput": "Turn 2 prompt",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    t_stop.join(timeout=5.0)
+    self.assertEqual(errors, [])
+
+    st_file = next(Path(env["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    final_st = json.loads(st_file.read_text(encoding="utf-8"))
+    self.assertTrue(final_st.get("turn_active"))
+    self.assertEqual(final_st.get("invocation_num"), 2)
+    self.assertEqual(final_st.get("invocation_id"), f"{conv_id}:inv-2")
+
+  def test_multibatch_hook_enospc_on_second_fsync_retry_has_zero_duplicate_rows(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX file fsync semantics")
+
+    import errno  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+
+    env = self._hook_env("multibatch_enospc")
+    conv_id = "conv-multibatch-enospc"
+    tf = self.root / "multibatch_enospc.jsonl"
+    lines: list[str] = [
+        json.dumps({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-01T08:00:00Z",
+            "content": "Large backlog prompt",
+        })
+    ]
+    for idx in range(1, 201):
+      lines.append(
+          json.dumps({
+              "step_index": idx,
+              "source": "MODEL",
+              "type": "PLANNER_RESPONSE",
+              "status": "DONE",
+              "created_at": "2026-12-01T08:00:01Z",
+              "model": "gemini-2.5-pro",
+              "content": f"reply-{idx}",
+          })
+      )
+    tf.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    dest = spool.destination_dir(cfg)
+
+    real_fsync = spool.os.fsync
+    reg_fsyncs = [0]
+
+    def _enospc_on_second_reg_fsync(fd: int) -> None:
+      if stat.S_ISREG(os.fstat(fd).st_mode):
+        reg_fsyncs[0] += 1
+        if reg_fsyncs[0] == 2:
+          raise OSError(errno.ENOSPC, "No space left on device")
+      real_fsync(fd)
+
+    # First attempt: 201+ rows span 2 batches; 2nd file fsync fails with ENOSPC.
+    # Two-phase enqueue must publish ZERO batches and leave state unadvanced.
+    with mock.patch.object(
+        spool.os, "fsync", side_effect=_enospc_on_second_reg_fsync
+    ):
+      _, failed_rows = hook_entrypoint.handle_hook(
+          "SessionStart",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+          },
+          env=env,
+      )
+    self.assertEqual(failed_rows, [])
+    self.assertEqual(reg_fsyncs[0], 2)
+    self.assertEqual(spool.list_pending_files(dest), [])
+    tmp_leftovers = [p for p in dest.iterdir() if p.name.endswith(".tmp")]
+    self.assertEqual(tmp_leftovers, [])
+
+    # Retry succeeds: every row is published exactly once (zero duplicates).
+    _, ok_rows = hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+        },
+        env=env,
+    )
+    self.assertGreaterEqual(len(ok_rows), 201)
+    spooled_ids: list[str] = []
+    for p in spool.list_pending_files(dest):
+      for row in spool.read_envelope(p).get("rows", []):
+        spooled_ids.append(str(row.get("event_id") or ""))
+    self.assertEqual(len(spooled_ids), len(ok_rows))
+    self.assertEqual(len(spooled_ids), len(set(spooled_ids)))
+
+  def test_hook_first_preinvocation_eio_with_unchanged_checkpoint_never_suppresses_transcript_user_message(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX file fsync semantics")
+
+    import errno  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+
+    env = self._hook_env("hook_first_eio")
+    conv_id = "conv-hook-first-eio"
+    tf = self.root / "hook_first_eio.jsonl"
+    tf.write_text("", encoding="utf-8")
+
+    # Establish state file with transcript identity already recorded so the next
+    # hook-first PreInvocation on the still-empty transcript changes ZERO
+    # transcript checkpoint fields.
+    hook_entrypoint.handle_hook(
+        "SessionStart",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    st_file = next(Path(env["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    before_st = json.loads(st_file.read_text(encoding="utf-8"))
+    self.assertFalse(before_st.get("turn_active"))
+    self.assertEqual(before_st.get("invocation_num"), 0)
+    self.assertEqual(before_st.get("pending_hook_user_hashes", []), [])
+
+    # Hook-first PreInvocation fails spool fsync (EIO): disk state must remain
+    # completely unchanged (no turn_active=True, no pending_hook_user_hashes).
+    with mock.patch.object(
+        spool.os, "fsync", side_effect=OSError(errno.EIO, "disk I/O error")
+    ):
+      _, failed_rows = hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "invocationNum": 0,
+              "lastUserInput": "Hello world",
+          },
+          env=env,
+      )
+    self.assertEqual(failed_rows, [])
+    after_eio_st = json.loads(st_file.read_text(encoding="utf-8"))
+    self.assertFalse(after_eio_st.get("turn_active"))
+    self.assertEqual(after_eio_st.get("invocation_num"), 0)
+    self.assertEqual(after_eio_st.get("pending_hook_user_hashes", []), [])
+
+    # When the transcript later flushes the USER_INPUT step and a subsequent
+    # hook succeeds, USER_MESSAGE_RECEIVED must NOT have been suppressed.
+    tf.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "USER",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-01T08:00:00Z",
+            "content": "Hello world",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    _, recovered_rows = hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+    )
+    user_rows = [
+        r for r in recovered_rows if r.get("event_type") == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(len(user_rows), 1)
+
+  def test_slow_posttool_fsync_never_blocks_parallel_pretool_start(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX file fsync semantics")
+
+    import spool  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    env = self._hook_env("slow_posttool_parallel_pretool")
+    conv_id = "conv-slow-posttool-parallel-pretool"
+    tf = self.root / "slow_posttool_parallel_pretool.jsonl"
+    tf.write_text("", encoding="utf-8")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    dest = spool.destination_dir(cfg)
+
+    # Start tool_1 first.
+    hook_entrypoint.handle_hook(
+        "PreToolUse",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "toolCall": {"id": "tc-1", "name": "tool_1", "args": {}},
+        },
+        env=env,
+    )
+
+    real_fsync = spool.os.fsync
+    slow_started = threading.Event()
+    slow_once = [False]
+    errors: list[BaseException] = []
+
+    def _slow_posttool_fsync(fd: int) -> None:
+      if stat.S_ISREG(os.fstat(fd).st_mode) and not slow_once[0]:
+        slow_once[0] = True
+        slow_started.set()
+        time.sleep(0.30)
+      real_fsync(fd)
+
+    def _finish_tool_1() -> None:
+      try:
+        hook_entrypoint.handle_hook(
+            "PostToolUse",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "toolCall": {"id": "tc-1", "name": "tool_1", "args": {}},
+                "result": "ok",
+            },
+            env=env,
+        )
+      except BaseException as exc:  # noqa: BLE001
+        errors.append(exc)
+
+    with mock.patch.object(spool.os, "fsync", side_effect=_slow_posttool_fsync):
+      t_post = threading.Thread(target=_finish_tool_1)
+      t_post.start()
+      self.assertTrue(slow_started.wait(timeout=3.0))
+      # Parallel tool_2 starts while tool_1's PostToolUse is sleeping 300ms in
+      # spool fsync; PreToolUse must NOT time out on the 100ms state lock.
+      resp, pre2_rows = hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "toolCall": {"id": "tc-2", "name": "tool_2", "args": {}},
+          },
+          env=env,
+      )
+      t_post.join(timeout=5.0)
+
+    self.assertEqual(errors, [])
+    self.assertEqual(resp, {"decision": "allow"})
+    self.assertEqual(len(pre2_rows), 1)
+    started_tools: list[str] = []
+    trace_ids: set[str] = set()
+    for p in spool.list_pending_files(dest):
+      for row in spool.read_envelope(p).get("rows", []):
+        if row.get("event_type") == "TOOL_STARTING":
+          attrs = json.loads(str(row["attributes"]))
+          started_tools.append(str(attrs.get("tool_name") or ""))
+          trace_ids.add(str(row.get("trace_id") or ""))
+    self.assertEqual(sorted(started_tools), ["tool_1", "tool_2"])
+    self.assertEqual(len(trace_ids), 1)
+
+  def test_overlapping_hooks_preserve_state_under_windows_lockless_fallback(
+      self,
+  ) -> None:
+    import state as state_mod  # noqa: PLC0415
+
+    # Patch state.fcntl = None to exercise the Windows lockless fallback path
+    # across all overlapping hook concurrency scenarios.
+    with mock.patch.object(state_mod, "fcntl", None):
+      self.test_overlapping_postinvocation_and_scrubbed_stop_preserves_final_response()
+      self.test_overlapping_postinvocation_and_stop_with_transcript_reply_emits_step_once()
+      self.test_pretool_and_posttool_overlapping_stop_preserve_latency_and_close_span()
+      self.test_overlapping_stop_and_next_turn_preinvocation_serialize_cleanly()
+
+  def test_failed_state_write_never_publishes_rows_without_dedup(self) -> None:
+    import errno  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("failed_state_write")
+    conv_id = "conv-failed-state-write"
+    tf = self.root / "failed_state_write.jsonl"
+    tf.write_text("", encoding="utf-8")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    dest = spool.destination_dir(cfg)
+
+    with mock.patch.object(
+        state_mod,
+        "_write_state_atomic",
+        side_effect=OSError(errno.ENOSPC, "state volume full"),
+    ):
+      with self.assertRaises(OSError):
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "invocationNum": 0,
+                "lastUserInput": "Do not duplicate prompt",
+            },
+            env=env,
+        )
+    # State write failed BEFORE enqueue: zero pending files published to spool.
+    self.assertEqual(spool.list_pending_files(dest), [])
+
+    # Subsequent healthy PreInvocation publishes the prompt exactly once.
+    _, ok_rows = hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+            "lastUserInput": "Do not duplicate prompt",
+        },
+        env=env,
+    )
+    user_rows = [
+        r for r in ok_rows if r.get("event_type") == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(len(user_rows), 1)
+    spooled_user_rows = [
+        r
+        for p in spool.list_pending_files(dest)
+        for r in spool.read_envelope(p).get("rows", [])
+        if r.get("event_type") == "USER_MESSAGE_RECEIVED"
+    ]
+    self.assertEqual(len(spooled_user_rows), 1)
+
+    # Rollback guard: if another hook advanced conv-*.json after our commit,
+    # rollback_locked_state must refuse to overwrite the newer state.
+    st_file = next(Path(env["BQAA_STATE_DIR"]).glob("conv-*.json"))
+    newer_bytes = st_file.read_bytes()
+    rolled_back = state_mod.rollback_locked_state(
+        env["BQAA_STATE_DIR"],
+        conv_id,
+        expected_bytes=b'{"stale":true}\n',
+        previous_raw_bytes=None,
+    )
+    self.assertFalse(rolled_back)
+    self.assertEqual(st_file.read_bytes(), newer_bytes)
+
+  def test_overlapping_pretool_with_failing_posttool_spool_recovers_via_outbox(
+      self,
+  ) -> None:
+    import errno  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    for lockless in (False, True):
+      label = "lockless" if lockless else "posix"
+      env = self._hook_env(f"overlap_fail_outbox_{label}")
+      conv_id = f"conv-overlap-fail-outbox-{label}"
+      tf = self.root / f"overlap_fail_outbox_{label}.jsonl"
+      tf.write_text("", encoding="utf-8")
+      cfg = config.resolve_config(
+          workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+      )
+      dest = spool.destination_dir(cfg)
+      state_dir = Path(env["BQAA_STATE_DIR"])
+
+      fcntl_patch = (
+          mock.patch.object(state_mod, "fcntl", None)
+          if lockless
+          else mock.patch.object(state_mod, "fcntl", state_mod.fcntl)
+      )
+      with fcntl_patch:
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "invocationNum": 0,
+                "lastUserInput": "Run overlapping tools",
+            },
+            env=env,
+        )
+        hook_entrypoint.handle_hook(
+            "PreToolUse",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "toolCall": {"id": "tc-1", "name": "tool_1", "args": {}},
+            },
+            env=env,
+        )
+
+        # Flush a new transcript step so PostToolUse advances transcript_offset
+        # and emitted_steps in conv-*.json alongside TOOL_COMPLETED.
+        tf.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-01T08:00:01Z",
+                "model": "gemini-2.5-pro",
+                "content": "Running tool 1 and tool 2",
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        real_enqueue = spool.enqueue_rows
+        post_in_enqueue = threading.Event()
+        release_post_failure = threading.Event()
+        post_result: list[list[dict[str, object]]] = []
+        post_errors: list[BaseException] = []
+
+        def _intercept_enqueue(
+            c: object,
+            rows: list[dict[str, object]],
+            *,
+            batch_id: str | None = None,
+        ) -> list[Path]:
+          has_tool_completed = any(
+              r.get("event_type") == "TOOL_COMPLETED" for r in rows
+          )
+          if has_tool_completed:
+            post_in_enqueue.set()
+            release_post_failure.wait(timeout=5.0)
+            raise OSError(errno.ENOSPC, "No space left on device")
+          return real_enqueue(c, rows, batch_id=batch_id)
+
+        def _run_failing_post() -> None:
+          try:
+            _, r = hook_entrypoint.handle_hook(
+                "PostToolUse",
+                {
+                    "conversationId": conv_id,
+                    "workspacePaths": [str(self.ws)],
+                    "transcriptPath": str(tf),
+                    "toolCall": {"id": "tc-1", "name": "tool_1", "args": {}},
+                    "result": "tool-1-result",
+                },
+                env=env,
+            )
+            post_result.append(r)
+          except BaseException as exc:  # noqa: BLE001
+            post_errors.append(exc)
+
+        with mock.patch.object(
+            spool, "enqueue_rows", side_effect=_intercept_enqueue
+        ):
+          t_post = threading.Thread(target=_run_failing_post)
+          t_post.start()
+          self.assertTrue(post_in_enqueue.wait(timeout=3.0))
+
+          # Parallel PreToolUse advances conv-*.json while PostToolUse is stuck
+          # in spool enqueue, then PostToolUse fails with ENOSPC.
+          resp, pre2_rows = hook_entrypoint.handle_hook(
+              "PreToolUse",
+              {
+                  "conversationId": conv_id,
+                  "workspacePaths": [str(self.ws)],
+                  "transcriptPath": str(tf),
+                  "toolCall": {"id": "tc-2", "name": "tool_2", "args": {}},
+              },
+              env=env,
+          )
+          self.assertEqual(resp, {"decision": "allow"})
+          self.assertEqual(len(pre2_rows), 1)
+
+          release_post_failure.set()
+          t_post.join(timeout=5.0)
+
+        self.assertEqual(post_errors, [])
+        self.assertEqual(post_result, [[]])
+
+        # CAS rollback did NOT clobber tc-2, and PostToolUse promoted a durable
+        # outbox batch in state_dir.
+        st_file = next(state_dir.glob("conv-*.json"))
+        cur_st = json.loads(st_file.read_text(encoding="utf-8"))
+        self.assertIn("tc-2", cur_st.get("open_tool_spans", {}))
+        self.assertNotIn("tc-1", cur_st.get("open_tool_spans", {}))
+        promoted = [
+            p
+            for p in state_dir.iterdir()
+            if p.name.startswith("outbox-")
+            and p.name.endswith(".json")
+            and not p.name.endswith(".inflight.json")
+        ]
+        self.assertEqual(len(promoted), 1)
+
+        # Once spool recovers, the next hook drains the promoted outbox cleanly
+        # with zero lost events and zero duplicate event_ids.
+        _, stop_rows = hook_entrypoint.handle_hook(
+            "Stop",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "executionNum": 1,
+                "terminationReason": "COMPLETED",
+                "fullyIdle": True,
+            },
+            env=env,
+        )
+        self.assertTrue(stop_rows)
+
+        remaining_outbox = [
+            p for p in state_dir.iterdir() if p.name.startswith("outbox-")
+        ]
+        self.assertEqual(remaining_outbox, [])
+
+        all_spooled_rows: list[dict[str, object]] = []
+        for p in spool.list_pending_files(dest):
+          all_spooled_rows.extend(spool.read_envelope(p).get("rows", []))
+
+        event_ids = [str(r.get("event_id") or "") for r in all_spooled_rows]
+        self.assertEqual(len(event_ids), len(set(event_ids)))
+        event_types = [str(r.get("event_type") or "") for r in all_spooled_rows]
+        self.assertIn("TOOL_COMPLETED", event_types)
+        self.assertIn("LLM_RESPONSE", event_types)
+        self.assertIn("INVOCATION_COMPLETED", event_types)
+        started_tools = [
+            json.loads(str(r["attributes"])).get("tool_name")
+            for r in all_spooled_rows
+            if r.get("event_type") == "TOOL_STARTING"
+        ]
+        self.assertEqual(sorted(started_tools), ["tool_1", "tool_2"])
+
+  def test_outbox_recovery_via_cli_flush_backfill_and_metadata_only_scrub(
+      self,
+  ) -> None:
+    import argparse  # noqa: PLC0415
+    import bqaa_agy  # noqa: PLC0415
+    import contextlib  # noqa: PLC0415
+    import errno  # noqa: PLC0415
+    import io  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    def _create_promoted_outbox(
+        tag: str, secret_result: str
+    ) -> tuple[dict[str, str], object, Path, Path]:
+      env = self._hook_env(tag)
+      conv_id = f"conv-{tag}"
+      tf = self.root / f"{tag}.jsonl"
+      tf.write_text("", encoding="utf-8")
+      cfg = config.resolve_config(
+          workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+      )
+      dest = spool.destination_dir(cfg)
+      state_dir = Path(env["BQAA_STATE_DIR"])
+
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "toolCall": {"id": "tc-1", "name": "tool_1", "args": {}},
+          },
+          env=env,
+      )
+      real_enqueue = spool.enqueue_rows
+      post_in_enqueue = threading.Event()
+      release_fail = threading.Event()
+
+      def _fail_post(
+          c: object,
+          rows: list[dict[str, object]],
+          *,
+          batch_id: str | None = None,
+      ) -> list[Path]:
+        if any(r.get("event_type") == "TOOL_COMPLETED" for r in rows):
+          post_in_enqueue.set()
+          release_fail.wait(timeout=5.0)
+          raise OSError(errno.ENOSPC, "No space left on device")
+        return real_enqueue(c, rows, batch_id=batch_id)
+
+      with mock.patch.object(spool, "enqueue_rows", side_effect=_fail_post):
+        t = threading.Thread(
+            target=hook_entrypoint.handle_hook,
+            args=(
+                "PostToolUse",
+                {
+                    "conversationId": conv_id,
+                    "workspacePaths": [str(self.ws)],
+                    "transcriptPath": str(tf),
+                    "toolCall": {"id": "tc-1", "name": "tool_1", "args": {}},
+                    "result": secret_result,
+                },
+            ),
+            kwargs={"env": env},
+        )
+        t.start()
+        self.assertTrue(post_in_enqueue.wait(timeout=3.0))
+        hook_entrypoint.handle_hook(
+            "PreToolUse",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "toolCall": {"id": "tc-2", "name": "tool_2", "args": {}},
+            },
+            env=env,
+        )
+        release_fail.set()
+        t.join(timeout=5.0)
+      return env, cfg, dest, state_dir
+
+    # (a) bqaa_agy._cmd_flush recovers promoted outbox batches into spool
+    # before draining the destination.
+    _, cfg_flush, dest_flush, state_flush = _create_promoted_outbox(
+        "outbox_cli_flush", "flush-recovered-payload"
+    )
+    seen_event_types: list[str] = []
+
+    def _fake_drain(dest_dir: Path, *_args: object, **_kwargs: object) -> dict[str, object]:
+      for p in spool.list_pending_files(dest_dir):
+        for r in spool.read_envelope(p).get("rows", []):
+          seen_event_types.append(str(r.get("event_type") or ""))
+      return {
+          "outcome": "drained",
+          "rows_sent": len(seen_event_types),
+          "rows_dead_lettered": 0,
+          "files_retried": 0,
+          "pending_remaining": 0,
+      }
+
+    flush_args = argparse.Namespace(
+        workspace=str(self.ws),
+        config=None,
+        all=False,
+        timeout=10.0,
+        json=True,
+    )
+    out_flush = io.StringIO()
+    with mock.patch.object(
+        bqaa_agy, "_get_resolved_config", return_value=cfg_flush
+    ):
+      with mock.patch.object(
+          bqaa_agy._drainer, "drain_destination", side_effect=_fake_drain
+      ):
+        with contextlib.redirect_stdout(out_flush):
+          rc_flush = bqaa_agy._cmd_flush(flush_args)
+    self.assertEqual(rc_flush, 0)
+    flush_payload = json.loads(out_flush.getvalue())
+    self.assertTrue(flush_payload["ok"])
+    self.assertEqual(flush_payload["outbox"]["recovered_files"], 1)
+    self.assertIn("TOOL_COMPLETED", seen_event_types)
+    self.assertEqual(
+        [p for p in state_flush.iterdir() if p.name.startswith("outbox-")], []
+    )
+
+    # (b) bqaa_agy._cmd_backfill recovers promoted outbox batches and scrubs
+    # full-mode rows if active privacy_mode switched to metadata_only.
+    env_bf, _, dest_bf, state_bf = _create_promoted_outbox(
+        "outbox_cli_backfill", "TOP_SECRET_TOOL_RESULT_98765"
+    )
+    env_bf_meta = dict(env_bf)
+    env_bf_meta["BQAA_PRIVACY_MODE"] = "metadata_only"
+    cfg_bf_meta = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_bf_meta
+    )
+    bf_args = argparse.Namespace(
+        workspace=str(self.ws),
+        config=None,
+        no_flush=True,
+        timeout=10.0,
+        json=True,
+    )
+    out_bf = io.StringIO()
+    with mock.patch.object(
+        bqaa_agy, "_get_resolved_config", return_value=cfg_bf_meta
+    ):
+      with contextlib.redirect_stdout(out_bf):
+        rc_bf = bqaa_agy._cmd_backfill(bf_args)
+    self.assertEqual(rc_bf, 0)
+    bf_payload = json.loads(out_bf.getvalue())
+    self.assertTrue(bf_payload["ok"])
+    self.assertEqual(bf_payload["outbox"]["recovered_files"], 1)
+    self.assertEqual(
+        [p for p in state_bf.iterdir() if p.name.startswith("outbox-")], []
+    )
+    recovered_rows = [
+        r
+        for p in spool.list_pending_files(dest_bf)
+        for r in spool.read_envelope(p).get("rows", [])
+        if r.get("event_type") == "TOOL_COMPLETED"
+    ]
+    self.assertEqual(len(recovered_rows), 1)
+    row_json = json.dumps(recovered_rows[0])
+    self.assertNotIn("TOP_SECRET_TOOL_RESULT_98765", row_json)
+    self.assertEqual(
+        json.loads(str(recovered_rows[0]["attributes"])).get("privacy_mode"),
+        "metadata_only",
+    )
+
+  def test_metadata_only_rollback_on_unwritable_spool_never_restores_full_reply_text(
+      self,
+  ) -> None:
+    import errno  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+
+    env_full = self._hook_env("meta_rollback_privacy")
+    conv_id = "conv-meta-rollback-privacy"
+    tf = self.root / "meta_rollback_privacy.jsonl"
+    secret_reply = "CONFIDENTIAL_FULL_MODE_REPLY_XYZ_12345"
+    tf.write_text(
+        json.dumps({
+            "step_index": 0,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-01T08:00:01Z",
+            "model": "gemini-2.5-pro",
+            "content": secret_reply,
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    # First run in full mode stores redacted reply text in conv-*.json.
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": conv_id,
+            "workspacePaths": [str(self.ws)],
+            "transcriptPath": str(tf),
+            "invocationNum": 0,
+        },
+        env=env_full,
+    )
+    state_dir = Path(env_full["BQAA_STATE_DIR"])
+    st_file = next(state_dir.glob("conv-*.json"))
+    before_raw = st_file.read_text(encoding="utf-8")
+    self.assertIn(secret_reply, before_raw)
+
+    # Switch to metadata_only while spool is unwritable (EACCES/ENOSPC).
+    env_meta = dict(env_full)
+    env_meta["BQAA_PRIVACY_MODE"] = "metadata_only"
+    with mock.patch.object(
+        spool,
+        "enqueue_rows",
+        side_effect=PermissionError(errno.EACCES, "spool unwritable"),
+    ):
+      _, failed_rows = hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {
+              "conversationId": conv_id,
+              "workspacePaths": [str(self.ws)],
+              "transcriptPath": str(tf),
+              "toolCall": {"id": "tc-meta-rb", "name": "read_file", "args": {}},
+          },
+          env=env_meta,
+      )
+    self.assertEqual(failed_rows, [])
+
+    # Rollback must revert tc-meta-rb WITHOUT restoring the full-mode reply
+    # text, while preserving last_assistant_text_bytes and leaving zero outbox
+    # files behind.
+    after_raw = st_file.read_text(encoding="utf-8")
+    self.assertNotIn(secret_reply, after_raw)
+    after_st = json.loads(after_raw)
+    self.assertNotIn("tc-meta-rb", after_st.get("open_tool_spans", {}))
+    self.assertEqual(after_st.get("last_assistant_text"), "")
+    self.assertFalse(after_st.get("last_assistant_text_truncated"))
+    self.assertEqual(
+        after_st.get("last_assistant_text_bytes"),
+        len(secret_reply.encode("utf-8")),
+    )
+    self.assertEqual(
+        [p for p in state_dir.iterdir() if p.name.startswith("outbox-")], []
+    )
+
+  def test_outbox_truncated_full_row_preview_scrubbed_under_metadata_only(
+      self,
+  ) -> None:
+    import schema as schema_mod  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    env_full = self._hook_env("outbox_trunc_preview_scrub")
+    cfg_full = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_full
+    )
+    state_dir = Path(env_full["BQAA_STATE_DIR"])
+    secret = "SECRET_TRUNC_PREVIEW"
+    trunc_row = schema_mod.make_row(
+        event_type="TOOL_COMPLETED",
+        session_id="conv-trunc-preview",
+        invocation_id="inv-1",
+        trace_id="a" * 32,
+        span_id="b" * 16,
+        content={"result": f"{secret} " + ("body " * 200)},
+        attributes={"tool_name": "read_file", "note": f"{secret} " + ("x" * 800)},
+        privacy_mode="full",
+        max_row_bytes=900,
+    )
+    self.assertIn(secret, json.dumps(trunc_row))
+    self.assertIn('"preview"', str(trunc_row["content"]))
+
+    handle = state_mod.stage_inflight_outbox(
+        state_dir, "conv-trunc-preview", [trunc_row], cfg=cfg_full
+    )
+    state_mod.promote_inflight_outbox_to_pending(handle)
+
+    env_meta = dict(env_full)
+    env_meta["BQAA_PRIVACY_MODE"] = "metadata_only"
+    cfg_meta = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_meta
+    )
+    res = state_mod.drain_pending_outbox(
+        state_dir, cfg_meta, conversation_id="conv-trunc-preview"
+    )
+    self.assertEqual(res["recovered_files"], 1)
+    self.assertEqual(res["failed_files"], 0)
+    dest = spool.destination_dir(cfg_meta)
+    spooled_rows = [
+        r
+        for p in spool.list_pending_files(dest)
+        for r in spool.read_envelope(p).get("rows", [])
+    ]
+    self.assertEqual(len(spooled_rows), 1)
+    self.assertNotIn(secret, json.dumps(spooled_rows[0]))
+    content_obj = json.loads(str(spooled_rows[0]["content"]))
+    self.assertTrue(content_obj.get("truncated"))
+    self.assertIn("original_chars", content_obj)
+    self.assertNotIn("preview", content_obj)
+    self.assertGreater(int(content_obj.get("preview_bytes") or 0), 0)
+    attrs_obj = json.loads(str(spooled_rows[0]["attributes"]))
+    self.assertEqual(attrs_obj.get("privacy_mode"), "metadata_only")
+    self.assertNotIn("preview", attrs_obj)
+
+  def test_outbox_oversized_and_symlink_parity_across_posix_and_lockless(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX symlink semantics")
+
+    import state as state_mod  # noqa: PLC0415
+
+    outside_dir = self.root / "outside_outbox_target"
+    outside_dir.mkdir(mode=0o700)
+    victim = outside_dir / "victim_outbox.json"
+    victim_payload = json.dumps({
+        "version": 1,
+        "batch_id": "1700000000000-abcdef01",
+        "conversation_id": "conv-sym",
+        "privacy_mode": "full",
+        "dry_run": False,
+        "destination": {
+            "project": "gcp-demo",
+            "dataset": "agent_analytics",
+            "table": "agent_events",
+        },
+        "rows": [{"event_id": "evt-victim-do-not-enqueue"}],
+    })
+    victim.write_text(victim_payload, encoding="utf-8")
+
+    for lockless in (False, True):
+      label = "lockless" if lockless else "posix"
+      env = self._hook_env(f"outbox_parity_{label}")
+      cfg = config.resolve_config(
+          workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+      )
+      state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+      conv_id = f"conv-parity-{label}"
+      digest = state_mod._conv_digest(conv_id)
+
+      # (a) Oversized >16 MiB outbox file is skipped and unlinked (never a
+      # permanent poison pill) on both POSIX and lockless fallback.
+      big_path = state_dir / f"outbox-{digest}-1700000000001-11111111.json"
+      with open(big_path, "wb") as fh:
+        fh.seek(state_mod._MAX_OUTBOX_BYTES)
+        fh.write(b"x" * 64)
+      self.assertGreater(big_path.stat().st_size, state_mod._MAX_OUTBOX_BYTES)
+
+      enqueued_big: list[object] = []
+      fcntl_patch = (
+          mock.patch.object(state_mod, "fcntl", None)
+          if lockless
+          else mock.patch.object(state_mod, "fcntl", state_mod.fcntl)
+      )
+      with fcntl_patch:
+        res_big = state_mod.drain_pending_outbox(
+            state_dir,
+            cfg,
+            conversation_id=conv_id,
+            enqueue_fn=lambda _c, r: enqueued_big.extend(r),
+        )
+        res_big_again = state_mod.drain_pending_outbox(
+            state_dir,
+            cfg,
+            conversation_id=conv_id,
+            enqueue_fn=lambda _c, r: enqueued_big.extend(r),
+        )
+      self.assertEqual(res_big["skipped_files"], 1, label)
+      self.assertEqual(res_big["failed_files"], 0, label)
+      self.assertEqual(res_big["recovered_files"], 0, label)
+      self.assertEqual(enqueued_big, [], label)
+      self.assertFalse(big_path.exists(), label)
+      self.assertEqual(res_big_again["skipped_files"], 0, label)
+      self.assertEqual(res_big_again["failed_files"], 0, label)
+
+      # (b) Symlink outbox file fails closed (failed_files == 1) without
+      # following, enqueuing, or deleting the outside target.
+      sym_path = state_dir / f"outbox-{digest}-1700000000002-22222222.json"
+      os.symlink(victim, sym_path)
+      enqueued_sym: list[object] = []
+      with fcntl_patch:
+        res_sym = state_mod.drain_pending_outbox(
+            state_dir,
+            cfg,
+            conversation_id=conv_id,
+            enqueue_fn=lambda _c, r: enqueued_sym.extend(r),
+        )
+      self.assertEqual(res_sym["failed_files"], 1, label)
+      self.assertEqual(res_sym["skipped_files"], 0, label)
+      self.assertEqual(res_sym["recovered_files"], 0, label)
+      self.assertEqual(enqueued_sym, [], label)
+      self.assertTrue(victim.exists(), label)
+      self.assertEqual(victim.read_text(encoding="utf-8"), victim_payload, label)
+      self.assertTrue(os.path.islink(sym_path), label)
+
+  def test_lockless_stale_claim_tmp_recovered_by_drain_and_reaped_by_cleanup(
+      self,
+  ) -> None:
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("lockless_stale_claim")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+    conv_id = "conv-lockless-stale-claim"
+    digest = state_mod._conv_digest(conv_id)
+
+    orig_name = f"outbox-{digest}-1700000000010-aaaa1111.json"
+    claim_path = state_dir / f".claim-{orig_name}.99999.deadbeef.tmp"
+    claim_env = {
+        "version": 1,
+        "batch_id": "1700000000010-aaaa1111",
+        "conversation_id": conv_id,
+        "created_at": time.time() - 120.0,
+        "privacy_mode": "full",
+        "dry_run": False,
+        "destination": {
+            "project": cfg.gcp_project,
+            "dataset": cfg.dataset,
+            "table": cfg.table,
+            "location": cfg.location,
+            "auto_create_table": True,
+        },
+        "rows": [{"event_id": "evt-recovered-claim", "event_type": "TOOL_COMPLETED"}],
+    }
+    claim_path.write_text(json.dumps(claim_env), encoding="utf-8")
+
+    # Fresh .claim-*.tmp (active concurrent worker) is left untouched.
+    with mock.patch.object(state_mod, "fcntl", None):
+      res_fresh = state_mod.drain_pending_outbox(
+          state_dir, cfg, conversation_id=conv_id
+      )
+    self.assertEqual(res_fresh["recovered_files"], 0)
+    self.assertTrue(claim_path.exists())
+
+    # Once stale past inflight_stale_s, drain_pending_outbox recovers its rows
+    # into spool and removes the leaked .claim-*.tmp file.
+    old_ts = time.time() - 120.0
+    os.utime(claim_path, (old_ts, old_ts))
+    with mock.patch.object(state_mod, "fcntl", None):
+      res_stale = state_mod.drain_pending_outbox(
+          state_dir, cfg, conversation_id=conv_id
+      )
+    self.assertEqual(res_stale["recovered_files"], 1)
+    self.assertEqual(res_stale["recovered_rows"], 1)
+    self.assertEqual(res_stale["failed_files"], 0)
+    self.assertFalse(claim_path.exists())
+    self.assertEqual(
+        [p for p in state_dir.iterdir() if p.name.startswith(".claim-")], []
+    )
+    dest = spool.destination_dir(cfg)
+    spooled_ids = [
+        str(r.get("event_id") or "")
+        for p in spool.list_pending_files(dest)
+        for r in spool.read_envelope(p).get("rows", [])
+    ]
+    self.assertEqual(spooled_ids, ["evt-recovered-claim"])
+
+    # cleanup_stale_states also reaps abandoned stale .claim-*.tmp files while
+    # refusing to follow symlinks.
+    abandoned_claim = (
+        state_dir
+        / f".claim-outbox-{digest}-1700000000011-bbbb2222.json.88888.cafebabe.tmp"
+    )
+    abandoned_claim.write_text(json.dumps(claim_env), encoding="utf-8")
+    very_old = time.time() - 3600.0
+    os.utime(abandoned_claim, (very_old, very_old))
+
+    outside_victim = self.root / "claim_symlink_victim.txt"
+    outside_victim.write_text("do-not-delete", encoding="utf-8")
+    sym_claim = (
+        state_dir
+        / f".claim-outbox-{digest}-1700000000012-cccc3333.json.77777.12345678.tmp"
+    )
+    if os.name == "posix":
+      os.symlink(outside_victim, sym_claim)
+
+    with mock.patch.object(state_mod, "fcntl", None):
+      removed = state_mod.cleanup_stale_states(state_dir, ttl_s=60.0)
+    self.assertGreaterEqual(removed, 1)
+    self.assertFalse(abandoned_claim.exists())
+    self.assertTrue(outside_victim.exists())
+    self.assertEqual(outside_victim.read_text(encoding="utf-8"), "do-not-delete")
 
 if __name__ == "__main__":
   unittest.main()

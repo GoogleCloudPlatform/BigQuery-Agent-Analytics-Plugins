@@ -1523,44 +1523,22 @@ def _rotated_steps_match_live_turn(
   return False
 
 
-def _dispatch_to_spool_and_drainer(
+def _spawn_drainer(
     cfg: Any,
     rows: list[dict[str, Any]],
     env_map: Mapping[str, str],
     *,
     state_mod: Any,
-    enqueue_fn: Callable[[Any, list[dict[str, Any]]], Any] | None = None,
     drainer_fn: Callable[[Any], Any] | None = None,
-    on_enqueue_failure: Callable[[], None] | None = None,
-) -> bool:
+) -> None:
   if not rows:
-    return True
+    return
   if not cfg.dry_run and (not cfg.gcp_project or not cfg.dataset):
-    return True
+    return
+  if cfg.dry_run or (env_map.get("BQAA_NO_SPAWN_DRAINER") or "").strip() == "1":
+    return
 
   pkg = __package__ or ""
-  if enqueue_fn is not None:
-    try:
-      enqueue_fn(cfg, rows)
-    except BaseException:
-      if on_enqueue_failure is not None:
-        on_enqueue_failure()
-      raise
-  else:
-    try:
-      spool_mod = importlib.import_module(f"{pkg}.spool" if pkg else "spool")
-      spool_mod.enqueue_rows(cfg, rows)
-    except Exception as exc:
-      state_mod.append_error_log(
-          cfg.state_dir, f"Spool enqueue error ({type(exc).__name__}): {exc}"
-      )
-      if on_enqueue_failure is not None:
-        on_enqueue_failure()
-      return False
-
-  if cfg.dry_run or (env_map.get("BQAA_NO_SPAWN_DRAINER") or "").strip() == "1":
-    return True
-
   if drainer_fn is not None:
     drainer_fn(cfg)
   else:
@@ -1573,6 +1551,41 @@ def _dispatch_to_spool_and_drainer(
       state_mod.append_error_log(
           cfg.state_dir, f"Drainer spawn error ({type(exc).__name__}): {exc}"
       )
+
+
+def _dispatch_to_spool_and_drainer(
+    cfg: Any,
+    rows: list[dict[str, Any]],
+    env_map: Mapping[str, str],
+    *,
+    state_mod: Any,
+    enqueue_fn: Callable[[Any, list[dict[str, Any]]], Any] | None = None,
+    drainer_fn: Callable[[Any], Any] | None = None,
+    spawn_drainer: bool = True,
+    batch_id: str | None = None,
+) -> bool:
+  if not rows:
+    return True
+  if not cfg.dry_run and (not cfg.gcp_project or not cfg.dataset):
+    return True
+
+  pkg = __package__ or ""
+  if enqueue_fn is not None:
+    enqueue_fn(cfg, rows)
+  else:
+    try:
+      spool_mod = importlib.import_module(f"{pkg}.spool" if pkg else "spool")
+      spool_mod.enqueue_rows(cfg, rows, batch_id=batch_id)
+    except Exception as exc:
+      state_mod.append_error_log(
+          cfg.state_dir, f"Spool enqueue error ({type(exc).__name__}): {exc}"
+      )
+      return False
+
+  if spawn_drainer:
+    _spawn_drainer(
+        cfg, rows, env_map, state_mod=state_mod, drainer_fn=drainer_fn
+    )
   return True
 
 
@@ -1674,12 +1687,20 @@ def handle_hook(
             min(_POST_TOOL_WAIT_POLL_S, max(0.0, wait_deadline - time.monotonic()))
         )
 
+  needs_enqueue = False
+  pre_raw_bytes: bytes | None = None
+  committed_bytes: bytes | None = None
+  outbox_handle: Any = None
   with state_mod.locked_conversation_state(
       cfg.state_dir,
       conversation_id,
       lock_timeout_s=lock_timeout_s,
       privacy_mode=None,
+      write_back=False,
   ) as st:
+    pre_raw_bytes = state_mod.snapshot_raw_state_file(
+        cfg.state_dir, conversation_id
+    )
     prev_inv_id_at_start = str(st.get("invocation_id") or "")
     saved_root = str(st.get("workspace_root") or "")
     saved_root_hash = str(st.get("workspace_root_hash") or "")
@@ -6393,17 +6414,92 @@ def handle_hook(
     st["stop_retry_replies"] = stop_retry_replies
     st["stop_retry_destinations"] = stop_retry_destinations
 
+    if not disabled_by_owner:
+      needs_enqueue = bool(rows) and (
+          bool(cfg.dry_run) or bool(cfg.gcp_project and cfg.dataset)
+      )
+      # Stage a durable 0o600 in-flight outbox batch and commit state atomically
+      # inside the short conversation lock BEFORE spool enqueue so:
+      # (1) slow spool fsync never holds conv_lock and blocks parallel PreToolUse,
+      # (2) overlapping hooks (including on Windows where fcntl is unavailable)
+      #     immediately observe updated reply/cursor/turn/span state without
+      #     stale post-enqueue overwrites,
+      # (3) a failed state write discards the staged outbox and aborts BEFORE
+      #     any rows are published to spool, and
+      # (4) if spool enqueue fails after another hook already advanced state (so
+      #     CAS rollback cannot revert), the staged outbox is promoted for
+      #     idempotent recovery by the next hook or bqaa_agy flush/backfill.
+      if needs_enqueue:
+        outbox_handle = state_mod.stage_inflight_outbox(
+            cfg.state_dir, conversation_id, rows, cfg=cfg
+        )
+    try:
+      committed_bytes = state_mod.commit_locked_state(
+          cfg.state_dir,
+          conversation_id,
+          st,
+          privacy_mode=cfg.privacy_mode,
+          unlink_replay=not needs_enqueue,
+      )
+    except BaseException:
+      if outbox_handle is not None:
+        state_mod.discard_inflight_outbox(outbox_handle)
+        outbox_handle = None
+      raise
+
   if disabled_by_owner:
     return response, []
 
-  def _restore_stop_reply() -> None:
+  def _apply_stop_backup_to_state(st_restore: dict[str, Any]) -> None:
+    if stop_reply_backup is None:
+      return
+    stored_pm = state_mod._sanitize_privacy_mode(
+        st_restore.get("privacy_mode")
+    )
+    effective_pm = (
+        "metadata_only"
+        if (stored_pm == "metadata_only" or cfg.privacy_mode == "metadata_only")
+        else (stored_pm or cfg.privacy_mode)
+    )
+    if effective_pm == "metadata_only":
+      st_restore["privacy_mode"] = "metadata_only"
+      restored_entry = {
+          "text": "",
+          "bytes": stop_reply_backup[1],
+          "truncated": False,
+      }
+    else:
+      restored_entry = {
+          "text": stop_reply_backup[0],
+          "bytes": stop_reply_backup[1],
+          "truncated": stop_reply_backup[2],
+      }
+    if cfg.dry_run:
+      st_restore["dry_run"] = True
+      restored_entry["dry_run"] = True
+    existing_dests = state_mod._sanitize_stop_retry_destinations(
+        st_restore.get("stop_retry_destinations")
+    )
+    if stop_reply_backup[3]:
+      existing_dests[stop_exec_key] = stop_reply_backup[3]
+      if not st_restore.get("owner_destination_key"):
+        st_restore["owner_destination_key"] = stop_reply_backup[3]
+    st_restore["stop_retry_destinations"] = existing_dests
+    existing_retries = state_mod._sanitize_stop_retry_replies(
+        st_restore.get("stop_retry_replies"),
+        privacy_mode=effective_pm,
+    )
+    existing_retries[stop_exec_key] = restored_entry
+    st_restore["stop_retry_replies"] = existing_retries
+
+  def _restore_stop_reply() -> bool:
     if (
         event_name != "Stop"
         or stop_reply_backup is None
         or not stop_inv_id
         or not stop_exec_key
     ):
-      return
+      return False
     try:
       with state_mod.locked_conversation_state(
           cfg.state_dir,
@@ -6416,59 +6512,138 @@ def handle_hook(
             and not bool(st_restore.get("turn_preseeded", False))
             and str(st_restore.get("invocation_id") or "") == stop_inv_id
         ):
-          stored_pm = state_mod._sanitize_privacy_mode(
-              st_restore.get("privacy_mode")
-          )
-          effective_pm = (
-              "metadata_only"
-              if (stored_pm == "metadata_only" or cfg.privacy_mode == "metadata_only")
-              else (stored_pm or cfg.privacy_mode)
-          )
-          if effective_pm == "metadata_only":
-            st_restore["privacy_mode"] = "metadata_only"
-            restored_entry = {
-                "text": "",
-                "bytes": stop_reply_backup[1],
-                "truncated": False,
-            }
-          else:
-            restored_entry = {
-                "text": stop_reply_backup[0],
-                "bytes": stop_reply_backup[1],
-                "truncated": stop_reply_backup[2],
-            }
-          if cfg.dry_run:
-            st_restore["dry_run"] = True
-            restored_entry["dry_run"] = True
-          existing_dests = state_mod._sanitize_stop_retry_destinations(
-              st_restore.get("stop_retry_destinations")
-          )
-          if stop_reply_backup[3]:
-            existing_dests[stop_exec_key] = stop_reply_backup[3]
-            if not st_restore.get("owner_destination_key"):
-              st_restore["owner_destination_key"] = stop_reply_backup[3]
-          st_restore["stop_retry_destinations"] = existing_dests
-          existing_retries = state_mod._sanitize_stop_retry_replies(
-              st_restore.get("stop_retry_replies"),
-              privacy_mode=effective_pm,
-          )
-          existing_retries[stop_exec_key] = restored_entry
-          st_restore["stop_retry_replies"] = existing_retries
+          _apply_stop_backup_to_state(st_restore)
+          return True
     except Exception:
       pass
+    return False
 
-  _dispatch_to_spool_and_drainer(
-      cfg,
-      rows,
-      env_map,
-      state_mod=state_mod,
-      enqueue_fn=enqueue_fn,
-      drainer_fn=drainer_fn,
-      on_enqueue_failure=_restore_stop_reply,
-  )
+  # Run prior-outbox recovery, spool enqueue, and drainer spawn strictly
+  # outside the conversation lock.
+  enqueued = False
+  try:
+    recovered_rows = 0
+    can_enqueue = bool(cfg.dry_run) or bool(cfg.gcp_project and cfg.dataset)
+    if can_enqueue:
+      try:
+        outbox_res = state_mod.drain_pending_outbox(
+            cfg.state_dir,
+            cfg,
+            conversation_id=conversation_id,
+            enqueue_fn=enqueue_fn,
+            exclude_paths=(
+                (outbox_handle.path,) if outbox_handle is not None else None
+            ),
+        )
+        recovered_rows = int(outbox_res.get("recovered_rows") or 0)
+      except Exception as exc:
+        state_mod.append_error_log(
+            cfg.state_dir,
+            f"Outbox drain error ({type(exc).__name__}): {exc}",
+        )
+
+    enqueued = (
+        _dispatch_to_spool_and_drainer(
+            cfg,
+            rows,
+            env_map,
+            state_mod=state_mod,
+            enqueue_fn=enqueue_fn,
+            drainer_fn=drainer_fn,
+            batch_id=(
+                outbox_handle.batch_id if outbox_handle is not None else None
+            ),
+        )
+        is not False
+    )
+    if recovered_rows > 0 and (not rows or not enqueued):
+      _spawn_drainer(
+          cfg, [{}], env_map, state_mod=state_mod, drainer_fn=drainer_fn
+      )
+    if needs_enqueue:
+      if enqueued:
+        if outbox_handle is not None:
+          state_mod.discard_inflight_outbox(outbox_handle)
+          outbox_handle = None
+        state_mod.unlink_replay_if_present(cfg.state_dir, conversation_id)
+      else:
+        rolled_back = False
+        if committed_bytes is not None:
+          # Spool enqueue failed before publishing any batches (two-phase
+          # staging); roll back conv-<digest>.json if no concurrent hook has
+          # advanced it, sanitizing restored bytes under the active privacy_mode.
+          try:
+            with state_mod.locked_conversation_state(
+                cfg.state_dir,
+                conversation_id,
+                lock_timeout_s=lock_timeout_s,
+                privacy_mode=cfg.privacy_mode,
+                write_back=False,
+            ) as st_rb:
+              rolled_back = state_mod.rollback_locked_state(
+                  cfg.state_dir,
+                  conversation_id,
+                  expected_bytes=committed_bytes,
+                  previous_raw_bytes=pre_raw_bytes,
+                  privacy_mode=cfg.privacy_mode,
+              )
+              if (
+                  rolled_back
+                  and event_name == "Stop"
+                  and stop_reply_backup is not None
+                  and stop_inv_id
+                  and stop_exec_key
+              ):
+                st_rb_path = (
+                    state_mod.ensure_private_dir(cfg.state_dir)
+                    / f"conv-{state_mod._conv_digest(conversation_id or 'default')}.json"
+                )
+                st_rb_doc = state_mod._read_state_file(
+                    st_rb_path, conversation_id, privacy_mode=None
+                )
+                if (
+                    pre_raw_bytes is None
+                    or str(st_rb_doc.get("invocation_id") or "") == stop_inv_id
+                ):
+                  if pre_raw_bytes is None and not st_rb_doc.get("invocation_id"):
+                    st_rb_doc["invocation_id"] = stop_inv_id
+                  st_rb_doc["turn_active"] = False
+                  st_rb_doc["turn_preseeded"] = False
+                  _clear_reply_text(st_rb_doc)
+                  _apply_stop_backup_to_state(st_rb_doc)
+                  state_mod.commit_locked_state(
+                      cfg.state_dir,
+                      conversation_id,
+                      st_rb_doc,
+                      privacy_mode=cfg.privacy_mode,
+                      unlink_replay=True,
+                  )
+          except Exception as exc:
+            state_mod.append_error_log(
+                cfg.state_dir,
+                f"State rollback error ({type(exc).__name__}): {exc}",
+            )
+        if outbox_handle is not None:
+          if rolled_back:
+            state_mod.discard_inflight_outbox(outbox_handle)
+          else:
+            state_mod.promote_inflight_outbox_to_pending(outbox_handle)
+          outbox_handle = None
+  except BaseException:
+    if enqueue_fn is not None:
+      _restore_stop_reply()
+      if outbox_handle is not None:
+        state_mod.discard_inflight_outbox(outbox_handle)
+        outbox_handle = None
+    raise
+  finally:
+    if outbox_handle is not None:
+      state_mod.promote_inflight_outbox_to_pending(outbox_handle)
+      outbox_handle = None
 
   if (
-      event_name == "Stop"
+      enqueued
+      and event_name == "Stop"
       and cfg.state_dir
       and os.path.lexists(cfg.state_dir)
       and not os.path.islink(cfg.state_dir)
@@ -6488,7 +6663,7 @@ def handle_hook(
       )
     except Exception:
       pass
-  return response, rows
+  return response, rows if enqueued else []
 
 
 def _write_stdout_fail_open(payload_str: str) -> None:
