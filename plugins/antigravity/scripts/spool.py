@@ -562,10 +562,23 @@ def enqueue_rows(
         # risk losing rows on a mid-publish crash, whereas any duplicate left by
         # a crash between publish and cleanup is deduplicated by BigQuery insertId
         # and cleaned up on the next retry.
+        #
+        # Legacy old_total probing stays strictly O(1) bounded per batch:
+        #   - Default range: [idx + 1, min(4096, max(len(rows), len(batches), 64))]
+        #   - High-index sibling window: for legacy batches with old_total > 4096
+        #     (or higher than the default range), probes a bounded 64-value window
+        #     starting at max_seen_idx + 1 (and idx + 1 for high-index entries)
+        #     in descending idx order so the highest surviving sibling discovers
+        #     matched_legacy_total first.
+        #   - Hard total probe cap: at most 8192 SHA-256 candidate probes across
+        #     all unmatched entries per enqueue_rows call (1-probe verification
+        #     against an already-discovered matched_legacy_total stays enabled).
         prefix = f"{clean_bid}-b"
         stale_targets: list[tuple[Path, int, int]] = []
-        max_legacy_total = min(4096, max(len(rows), len(batches), 64))
-        matched_legacy_total: int | None = None
+        legacy_candidates: list[tuple[int, str, Path, int, int]] = []
+        default_max_legacy_total = min(4096, max(len(rows), len(batches), 64))
+        legacy_sibling_window = 64
+        legacy_max_total_probes = 8192
         try:
             with open_dir_entries(dest) as entries:
                 for entry in entries:
@@ -584,47 +597,87 @@ def enqueue_rows(
                     expected_digest = hashlib.sha256(
                         f"{batch_id}:{idx_val}".encode("utf-8")
                     ).hexdigest()[:16]
-                    is_stale = False
-                    if digest_part == expected_digest:
-                        if idx_val >= len(batches):
-                            is_stale = True
-                    elif idx_val < max_legacy_total:
-                        if (
-                            matched_legacy_total is not None
-                            and idx_val < matched_legacy_total
-                            and hashlib.sha256(
-                                f"{batch_id}:{idx_val}:{matched_legacy_total}".encode(
-                                    "utf-8"
-                                )
-                            ).hexdigest()[:16]
-                            == digest_part
-                        ):
-                            is_stale = True
-                        else:
-                            for old_total in range(
-                                idx_val + 1, max_legacy_total + 1
-                            ):
-                                legacy_digest = hashlib.sha256(
-                                    f"{batch_id}:{idx_val}:{old_total}".encode(
-                                        "utf-8"
-                                    )
-                                ).hexdigest()[:16]
-                                if digest_part == legacy_digest:
-                                    matched_legacy_total = old_total
-                                    is_stale = True
-                                    break
-                    if not is_stale:
-                        continue
                     try:
                         st_entry = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    if stat.S_ISREG(st_entry.st_mode) and not entry.is_symlink():
-                        stale_targets.append(
-                            (Path(entry.path), st_entry.st_dev, st_entry.st_ino)
+                    if not (stat.S_ISREG(st_entry.st_mode) and not entry.is_symlink()):
+                        continue
+                    if digest_part == expected_digest:
+                        if idx_val >= len(batches):
+                            stale_targets.append(
+                                (Path(entry.path), st_entry.st_dev, st_entry.st_ino)
+                            )
+                    else:
+                        legacy_candidates.append(
+                            (
+                                idx_val,
+                                digest_part,
+                                Path(entry.path),
+                                st_entry.st_dev,
+                                st_entry.st_ino,
+                            )
                         )
         except OSError:
             stale_targets = []
+            legacy_candidates = []
+        if legacy_candidates:
+            # Scan descending by idx_val so the highest surviving sibling hits
+            # old_total == idx_val + 1 immediately even when old_total > 4096
+            # or an unrelated colliding-prefix file has a larger index.
+            legacy_candidates.sort(key=lambda item: item[0], reverse=True)
+            max_seen_idx = legacy_candidates[0][0]
+            matched_legacy_total: int | None = None
+            probes_used = 0
+            for idx_val, digest_part, cand_path, cand_dev, cand_ino in legacy_candidates:
+                is_stale = False
+                if (
+                    matched_legacy_total is not None
+                    and idx_val < matched_legacy_total
+                    and hashlib.sha256(
+                        f"{batch_id}:{idx_val}:{matched_legacy_total}".encode(
+                            "utf-8"
+                        )
+                    ).hexdigest()[:16]
+                    == digest_part
+                ):
+                    is_stale = True
+                elif probes_used < legacy_max_total_probes:
+                    seen_totals: set[int] = set()
+                    probe_ranges: list[range] = []
+                    high_start = max(idx_val + 1, max_seen_idx + 1)
+                    probe_ranges.append(
+                        range(high_start, high_start + legacy_sibling_window)
+                    )
+                    if idx_val + 1 < high_start and idx_val >= default_max_legacy_total:
+                        probe_ranges.append(
+                            range(idx_val + 1, idx_val + 1 + legacy_sibling_window)
+                        )
+                    if idx_val < default_max_legacy_total:
+                        probe_ranges.append(
+                            range(idx_val + 1, default_max_legacy_total + 1)
+                        )
+                    for rng in probe_ranges:
+                        for old_total in rng:
+                            if old_total in seen_totals:
+                                continue
+                            if probes_used >= legacy_max_total_probes:
+                                break
+                            seen_totals.add(old_total)
+                            probes_used += 1
+                            legacy_digest = hashlib.sha256(
+                                f"{batch_id}:{idx_val}:{old_total}".encode(
+                                    "utf-8"
+                                )
+                            ).hexdigest()[:16]
+                            if digest_part == legacy_digest:
+                                matched_legacy_total = old_total
+                                is_stale = True
+                                break
+                        if is_stale or probes_used >= legacy_max_total_probes:
+                            break
+                if is_stale:
+                    stale_targets.append((cand_path, cand_dev, cand_ino))
         for stale_path, expected_dev, expected_ino in stale_targets:
             try:
                 cur_st = os.lstat(stale_path)
