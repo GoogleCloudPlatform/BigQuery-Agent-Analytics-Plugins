@@ -6037,6 +6037,76 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "payload data here",
             "my_short_token_12345",
         ),
+        (
+            "cookie_first_tok_paren_before_semicolon_eol_preserves_line3",
+            "(Cookie: a=" + ("1" * 66) + "\n222222222222);\nc=outside_note",
+            "(Cookie: a=[REDACTED]); c=outside_note",
+            "222222222222",
+        ),
+        (
+            "cookie_first_tok_paren_before_semicolon_inline_preserves_outside",
+            "(Cookie: a=" + ("1" * 66) + "\n222222222222); c=outside_note",
+            "(Cookie: a=[REDACTED]); c=outside_note",
+            "222222222222",
+        ),
+        (
+            "cookie_first_tok_paren_before_spaced_semicolon_preserves_outside",
+            "(Cookie: a=" + ("1" * 66) + "\n222222222222) ; c=outside_note",
+            "(Cookie: a=[REDACTED]) ; c=outside_note",
+            "222222222222",
+        ),
+        (
+            "digest_first_tok_paren_before_comma_eol_preserves_line3_prose",
+            '(Authorization: Digest username="alice",nonce='
+            + ("a" * 16)
+            + "\n"
+            + ("b" * 12)
+            + "),\nnormal prose line",
+            "(Authorization: [REDACTED]), normal prose line",
+            "bbbb",
+        ),
+        (
+            "cookie_first_tok_bracket_before_semicolon_preserves_outside",
+            "[Cookie: a=" + ("1" * 66) + "\n222222222222]; c=outside_note",
+            "[Cookie: a=[REDACTED]]; c=outside_note",
+            "222222222222",
+        ),
+        (
+            "cookie_first_tok_brace_before_spaced_semicolon_preserves_outside",
+            "{Cookie: a=" + ("1" * 66) + "\n222222222222} ; c=outside_note",
+            "{Cookie: a=[REDACTED]} ; c=outside_note",
+            "222222222222",
+        ),
+        (
+            "cookie_first_tok_angle_before_semicolon_eol_preserves_line3",
+            "<Cookie: a=" + ("1" * 66) + "\n222222222222>;\nc=outside_note",
+            "<Cookie: a=[REDACTED]>; c=outside_note",
+            "222222222222",
+        ),
+        (
+            "cookie_first_tok_squote_before_semicolon_preserves_outside",
+            "'Cookie: a=" + ("1" * 66) + "\n222222222222'; c=outside_note",
+            "'Cookie: a=[REDACTED]'; c=outside_note",
+            "222222222222",
+        ),
+        (
+            "cookie_first_tok_unmatched_dquote_before_semicolon_preserves_outside",
+            "(Cookie: a=" + ("1" * 66) + '\n222222222222"; c=outside_note',
+            '(Cookie: a=[REDACTED]"; c=outside_note',
+            "222222222222",
+        ),
+        (
+            "cookie_first_tok_unmatched_dquote_before_semicolon_eol_preserves_line3",
+            "(Cookie: a=" + ("1" * 66) + '\n222222222222";\nc=outside_note',
+            '(Cookie: a=[REDACTED]"; c=outside_note',
+            "222222222222",
+        ),
+        (
+            "cookie_first_tok_closed_dquote_plus_paren_preserves_outside",
+            '(Cookie: a="' + ("x" * 65) + '\nbar baz"); c=outside_note',
+            '(Cookie: a=[REDACTED]"); c=outside_note',
+            "bar",
+        ),
     ):
       with self.subTest(stop_case=label):
         out = sanitize.redact_diagnostic(raw)
@@ -6545,6 +6615,24 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "Authorization: Bearer\neyJhbGciOiJIUzI1NiJ9.\neyJzdWIiOiIxMjM0NTY3ODkwIn0.\nabc123def456",
             ("eyJhbGci", "eyJzdWIi", "abc123def456"),
             "Authorization: [REDACTED]",
+        ),
+        (
+            "cookie_closed_dquote_before_semicolon_eol_folds_line3_cookie",
+            'Cookie: a="' + ("x" * 65) + '\nbar baz";\nc=SECRET_VALUE_999',
+            ("xxxx", "bar", "baz", "SECRET_VALUE_999"),
+            "c=[REDACTED]",
+        ),
+        (
+            "cookie_first_tok_bang_before_semicolon_inline_folds_cookie",
+            "Cookie: a=" + ("1" * 66) + "\n222222222222!; c=SECRET_VALUE_999",
+            ("1111", "222222222222", "SECRET_VALUE_999"),
+            "c=[REDACTED]",
+        ),
+        (
+            "cookie_first_tok_bang_before_semicolon_eol_folds_line3_cookie",
+            "Cookie: a=" + ("1" * 66) + "\n222222222222!;\nc=SECRET_VALUE_999",
+            ("1111", "222222222222", "SECRET_VALUE_999"),
+            "c=[REDACTED]",
         ),
     )
     with tempfile.TemporaryDirectory(prefix="bqaa_errlog_tails_") as td:

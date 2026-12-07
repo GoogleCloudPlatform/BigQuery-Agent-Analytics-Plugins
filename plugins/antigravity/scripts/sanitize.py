@@ -2432,6 +2432,7 @@ def _collect_sensitive_header_spans(
             tok_k = content_start
             in_dq = param_in_dquote if can_continue_params else False
             tok_bs = 0
+            tok_saw_dquote = False
             first_ws_in_dq = -1
             while tok_k < next_end:
               tc = text[tok_k]
@@ -2457,6 +2458,7 @@ def _collect_sensitive_header_spans(
                     tok_k = first_ws_in_dq
                     break
                   in_dq = not in_dq
+                  tok_saw_dquote = True
                   tok_bs = 0
                   tok_k += 1
                   continue
@@ -2482,23 +2484,48 @@ def _collect_sensitive_header_spans(
             closed_dquote_on_line = bool(
                 can_continue_params and param_in_dquote and not in_dq
             )
+            tok_closed_own_dquote = bool(
+                can_continue_params
+                and not param_in_dquote
+                and tok_saw_dquote
+                and not in_dq
+            )
             tok_end = _strip_trailing_cred_punct_end(text, content_start, tok_k)
             if tok_end == content_start:
               break
             after_ws = tok_k
             while after_ws < next_end and _is_horiz_ws(text[after_ws]):
               after_ws += 1
-            has_cont_delim = (
+            raw_has_cont_delim = (
                 can_continue_params
                 and tok_end < tok_k
                 and text[tok_k - 1] in cont_delims
             )
-            spaced_cont_delim = (
+            raw_spaced_cont_delim = (
                 can_continue_params
                 and is_cookie_hdr
-                and not has_cont_delim
+                and not raw_has_cont_delim
                 and after_ws < next_end
                 and text[after_ws] in cont_delims
+            )
+            wrapper_closer_chars = (
+                ")}]>'"
+                if (closed_dquote_on_line or tok_closed_own_dquote)
+                else ")}]>'\""
+            )
+            delim_slice_end = tok_k - 1 if raw_has_cont_delim else tok_k
+            has_wrapper_closer_before_delim = (
+                (raw_has_cont_delim or raw_spaced_cont_delim)
+                and any(
+                    ch in wrapper_closer_chars
+                    for ch in text[tok_end:delim_slice_end]
+                )
+            )
+            has_cont_delim = (
+                raw_has_cont_delim and not has_wrapper_closer_before_delim
+            )
+            spaced_cont_delim = (
+                raw_spaced_cont_delim and not has_wrapper_closer_before_delim
             )
             if (
                 tok_end < tok_k
@@ -2531,11 +2558,7 @@ def _collect_sensitive_header_spans(
                   )
               ):
                 break
-              if (
-                  can_continue_params
-                  and tok_end < tok_k
-                  and text[tok_k - 1] in cont_delims
-              ):
+              if has_cont_delim:
                 # Preserve trailing ';' / ',' at EOL for Cookie and parameterized
                 # Authorization headers so line 3 continues via ends_with_delim.
                 end = tok_k
