@@ -3463,6 +3463,449 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             "Unrelated colliding-prefix file must remain untouched",
         )
 
+    def test_legacy_digest_cleanup_handles_mid_batch_survivors_and_high_index_decoys(
+        self,
+    ) -> None:
+        """Contiguous extended probing resolves old_total=5000 when survivors
+        sit >63 below old_total (e.g. idx 2500 or 4935), and running the
+        default-range pass first prevents high-index decoy floods from starving
+        low-index legacy cleanup."""
+        import hashlib  # noqa: PLC0415
+
+        dest = spool.destination_dir(self.cfg)
+        dest.mkdir(parents=True, exist_ok=True)
+
+        # 1. old_total=5000 with survivors > 63 below old_total: (0, 2500) and (0, 4935).
+        for label, survivor_indices in (
+            ("mid_2500", (0, 2500)),
+            ("gap65_4935", (0, 4935)),
+        ):
+            with self.subTest(survivors=label):
+                bid = f"bid:legacy/{label}"
+                clean_bid = f"bidlegacy{label}"
+                old_total = 5000
+                legacy_files: list[Path] = []
+                for idx in survivor_indices:
+                    dig = hashlib.sha256(
+                        f"{bid}:{idx}:{old_total}".encode("utf-8")
+                    ).hexdigest()[:16]
+                    lpath = dest / f"{clean_bid}-b{idx:03d}-{dig}.json"
+                    lpath.write_text(
+                        json.dumps({
+                            "version": 1,
+                            "destination": {"project": "p", "dataset": "d", "table": "t"},
+                            "rows": [make_sample_row(f"evt-{label}-{idx}")],
+                        }),
+                        encoding="utf-8",
+                    )
+                    legacy_files.append(lpath)
+
+                published = spool.enqueue_rows(
+                    self.cfg, [make_sample_row(f"evt-new-{label}")], batch_id=bid
+                )
+                self.assertEqual(len(published), 1)
+                for lp in legacy_files:
+                    self.assertFalse(
+                        lp.exists(),
+                        f"Legacy survivor {lp.name} left behind for {label}",
+                    )
+                self.assertTrue(published[0].exists())
+
+        # 2. High-index decoy flood (160 non-matching files b10000..b10159,
+        #    which would exceed the 8192-probe cap if probed first at 64 each)
+        #    must NOT starve default-range cleanup of a low-index legacy file.
+        with self.subTest(case="high_index_decoys_do_not_starve_low_index"):
+            bid = "bid:legacy/decoyflood"
+            clean_bid = "bidlegacydecoyflood"
+            old_total = 10
+            low_dig = hashlib.sha256(
+                f"{bid}:0:{old_total}".encode("utf-8")
+            ).hexdigest()[:16]
+            low_legacy = dest / f"{clean_bid}-b000-{low_dig}.json"
+            low_legacy.write_text(
+                json.dumps({
+                    "version": 1,
+                    "destination": {"project": "p", "dataset": "d", "table": "t"},
+                    "rows": [make_sample_row("evt-low-legacy")],
+                }),
+                encoding="utf-8",
+            )
+            decoy_files: list[Path] = []
+            for d_idx in range(10000, 10160):
+                d_dig = hashlib.sha256(
+                    f"other!batch:{d_idx}:999999".encode("utf-8")
+                ).hexdigest()[:16]
+                dpath = dest / f"{clean_bid}-b{d_idx:03d}-{d_dig}.json"
+                dpath.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+                decoy_files.append(dpath)
+
+            published = spool.enqueue_rows(
+                self.cfg, [make_sample_row("evt-new-decoy")], batch_id=bid
+            )
+            self.assertEqual(len(published), 1)
+            self.assertFalse(
+                low_legacy.exists(),
+                "Low-index legacy file was starved by high-index decoys",
+            )
+            self.assertTrue(all(dp.exists() for dp in decoy_files))
+
+        # 3. Pass 3 round-robin sharing: a single higher-index colliding-prefix
+        #    decoy (b99999) must not monopolize Pass 3 and starve mid-batch
+        #    survivors {0, 2500} with old_total=5000 under one-row re-enqueue.
+        with self.subTest(case="pass3_high_decoy_does_not_starve_mid_batch_survivors"):
+            bid = "bid:legacy/pass3decoy"
+            clean_bid = "bidlegacypass3decoy"
+            old_total = 5000
+            legacy_mid: list[Path] = []
+            for idx in (0, 2500):
+                dig = hashlib.sha256(
+                    f"{bid}:{idx}:{old_total}".encode("utf-8")
+                ).hexdigest()[:16]
+                lpath = dest / f"{clean_bid}-b{idx:03d}-{dig}.json"
+                lpath.write_text(
+                    json.dumps({
+                        "version": 1,
+                        "destination": {"project": "p", "dataset": "d", "table": "t"},
+                        "rows": [make_sample_row(f"evt-p3-{idx}")],
+                    }),
+                    encoding="utf-8",
+                )
+                legacy_mid.append(lpath)
+            decoy_dig = hashlib.sha256(
+                b"other!batch:99999:100000"
+            ).hexdigest()[:16]
+            high_decoy = dest / f"{clean_bid}-b99999-{decoy_dig}.json"
+            high_decoy.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+
+            published = spool.enqueue_rows(
+                self.cfg, [make_sample_row("evt-new-p3decoy")], batch_id=bid
+            )
+            self.assertEqual(len(published), 1)
+            for lp in legacy_mid:
+                self.assertFalse(
+                    lp.exists(),
+                    f"Legacy mid-batch survivor {lp.name} starved by high decoy",
+                )
+            self.assertTrue(high_decoy.exists())
+
+        # 4. Pass 2b default-range resume: when low-index decoys fill the 4096
+        #    Pass 1 budget under large default_max_legacy_total (D=4096 and
+        #    D=1024), remaining default-range candidates resume after Pass 2
+        #    using the global 8192-probe cap and clean up the real survivor.
+        for label, n_rows, decoy_idxs, survivor_idx, old_total in (
+            ("d4096_decoys_0_2_survivor_1", 4096, (0, 2), 1, 100),
+            ("d1024_decoys_0_9_survivor_5", 1024, (0, 1, 2, 3, 4, 6, 7, 8, 9), 5, 500),
+        ):
+            with self.subTest(pass2b_case=label):
+                bid = f"bid:legacy/{label}"
+                clean_bid = f"bidlegacy{label}"
+                surv_dig = hashlib.sha256(
+                    f"{bid}:{survivor_idx}:{old_total}".encode("utf-8")
+                ).hexdigest()[:16]
+                surv_path = dest / f"{clean_bid}-b{survivor_idx:03d}-{surv_dig}.json"
+                surv_path.write_text(
+                    json.dumps({
+                        "version": 1,
+                        "destination": {"project": "p", "dataset": "d", "table": "t"},
+                        "rows": [make_sample_row(f"evt-surv-{label}")],
+                    }),
+                    encoding="utf-8",
+                )
+                decoys: list[Path] = []
+                for d_idx in decoy_idxs:
+                    d_dig = hashlib.sha256(
+                        f"other!batch:{d_idx}:777777".encode("utf-8")
+                    ).hexdigest()[:16]
+                    dpath = dest / f"{clean_bid}-b{d_idx:03d}-{d_dig}.json"
+                    dpath.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+                    decoys.append(dpath)
+
+                re_rows = [make_sample_row(f"evt-{label}-{i}") for i in range(n_rows)]
+                published = spool.enqueue_rows(self.cfg, re_rows, batch_id=bid)
+                self.assertGreaterEqual(len(published), 1)
+                self.assertFalse(
+                    surv_path.exists(),
+                    f"Low-index survivor {surv_path.name} missed under {label}",
+                )
+                self.assertTrue(all(dp.exists() for dp in decoys))
+
+    def test_followup_repair_single_read_guard_empty_lease_and_oserror_fallback(
+        self,
+    ) -> None:
+        """Follow-up status repair checks the lease atomically on its single
+        build read, never repairs another lease when holder_lease is empty,
+        and runs safely on the OSError fallback arm."""
+        import contextlib  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+
+        real_read = spool.read_drain_status
+        real_write = spool.write_drain_status
+        timeout_stats: dict[str, Any] = {
+            "outcome": "timeout",
+            "rows_sent": 0,
+            "rows_dead_lettered": 0,
+            "files_drained": 0,
+            "files_retried": 0,
+            "pending_remaining": 1,
+            "pending_count_complete": False,
+            "scan_timed_out": True,
+            "last_error": "drain_timeout",
+        }
+
+        # 1a. Interleaved newer-holder race during follow-up repair: repair
+        #     performs a single read inside _build_record (eliminating the
+        #     two-read TOCTOU window); if a second read ever occurred and saw a
+        #     newer holder, the newer holder's record must win.
+        with self.subTest(case="followup_repair_no_two_read_toctou"):
+            dest_race = Path(self.tmp.name) / "repair_toctou_dest"
+            dest_race.mkdir(mode=0o700)
+            acq_n = [0]
+            in_repair = [False]
+            repair_reads = [0]
+            injected_newer = [False]
+
+            @contextlib.contextmanager
+            def _miss_then_locked(d: Path, *, wait_s: float = 0.5) -> Any:
+                acq_n[0] += 1
+                if acq_n[0] == 1:
+                    yield False
+                    return
+                real_write(
+                    dest_race,
+                    {
+                        "last_run_at": time.time(),
+                        "status_seq": 2,
+                        "outcome": "locked",
+                        "rows_sent": 0,
+                        "rows_dead_lettered": 0,
+                        "files_drained": 0,
+                        "files_retried": 0,
+                        "pending_remaining": 1,
+                        "pending_count_complete": True,
+                        "scan_timed_out": False,
+                        "last_error": None,
+                        "lease_id": "lease-old-a",
+                    },
+                )
+                in_repair[0] = True
+                try:
+                    yield True
+                finally:
+                    in_repair[0] = False
+
+            def _watch_repair_reads(d: Path) -> Any:
+                if d == dest_race and in_repair[0]:
+                    repair_reads[0] += 1
+                    if repair_reads[0] == 2:
+                        injected_newer[0] = True
+                        real_write(
+                            dest_race,
+                            {
+                                "last_run_at": time.time(),
+                                "status_seq": 3,
+                                "outcome": "ok",
+                                "rows_sent": 9,
+                                "rows_dead_lettered": 0,
+                                "files_drained": 1,
+                                "files_retried": 0,
+                                "pending_remaining": 0,
+                                "pending_count_complete": True,
+                                "scan_timed_out": False,
+                                "last_error": None,
+                                "lease_id": "lease-newer-b",
+                            },
+                        )
+                return real_read(d)
+
+            with mock.patch.object(
+                drainer, "_acquire_status_lock", side_effect=_miss_then_locked
+            ):
+                with mock.patch.object(
+                    spool, "read_drain_status", side_effect=_watch_repair_reads
+                ):
+                    ok = drainer._persist_drain_status(
+                        dest_race,
+                        timeout_stats,
+                        lease_id="lease-old-a",
+                        deadline=time.monotonic() - 0.1,
+                    )
+            self.assertTrue(ok)
+            final_st = real_read(dest_race)
+            self.assertIsNotNone(final_st)
+            if injected_newer[0]:
+                self.assertEqual(final_st["lease_id"], "lease-newer-b")
+                self.assertEqual(final_st["outcome"], "ok")
+            else:
+                self.assertEqual(repair_reads[0], 1)
+                self.assertEqual(final_st["lease_id"], "lease-old-a")
+                self.assertEqual(final_st["outcome"], "timeout")
+
+        # 1b. Empty holder_lease must NOT repair another lease's locked record,
+        #     while an unlabeled locked record is still repaired.
+        for label, cur_lease_id, expect_outcome, expect_lease in (
+            ("foreign_lease_preserved", "other-holder-lease", "locked", "other-holder-lease"),
+            ("unlabeled_locked_repaired", "", "timeout", None),
+        ):
+            with self.subTest(empty_holder_case=label):
+                dest_empty = Path(self.tmp.name) / f"repair_empty_{label}"
+                dest_empty.mkdir(mode=0o700)
+                acq_n = [0]
+
+                @contextlib.contextmanager
+                def _miss_then_inject(
+                    d: Path,
+                    *,
+                    wait_s: float = 0.5,
+                    _dst: Path = dest_empty,
+                    _lid: str = cur_lease_id,
+                    _cnt: list[int] = acq_n,
+                ) -> Any:
+                    _cnt[0] += 1
+                    if _cnt[0] == 1:
+                        yield False
+                        return
+                    rec: dict[str, Any] = {
+                        "last_run_at": time.time(),
+                        "status_seq": 1,
+                        "outcome": "locked",
+                        "rows_sent": 0,
+                        "rows_dead_lettered": 0,
+                        "files_drained": 0,
+                        "files_retried": 0,
+                        "pending_remaining": 1,
+                        "pending_count_complete": True,
+                        "scan_timed_out": False,
+                        "last_error": None,
+                    }
+                    if _lid:
+                        rec["lease_id"] = _lid
+                    real_write(_dst, rec)
+                    yield True
+
+                with mock.patch.object(
+                    drainer, "_acquire_status_lock", side_effect=_miss_then_inject
+                ):
+                    ok = drainer._persist_drain_status(
+                        dest_empty,
+                        timeout_stats,
+                        lease_id="",
+                        deadline=time.monotonic() - 0.1,
+                    )
+                self.assertTrue(ok)
+                st_res = real_read(dest_empty)
+                self.assertIsNotNone(st_res)
+                self.assertEqual(st_res["outcome"], expect_outcome)
+                self.assertEqual(st_res.get("lease_id"), expect_lease)
+
+        # 2. OSError fallback arm: transient OSError triggers follow-up repair
+        #    and fixes a delayed locked overwrite; persistent OSError still
+        #    returns True cleanly after releasing dest_lock_release.
+        for label, persistent in (("transient_oserror_repairs", False), ("persistent_oserror_safe", True)):
+            with self.subTest(oserror_case=label):
+                dest_os = Path(self.tmp.name) / f"repair_{label}"
+                dest_os.mkdir(mode=0o700)
+                acq_n = [0]
+                released = [False]
+
+                @contextlib.contextmanager
+                def _oserror_acq(
+                    d: Path,
+                    *,
+                    wait_s: float = 0.5,
+                    _dst: Path = dest_os,
+                    _persist: bool = persistent,
+                    _cnt: list[int] = acq_n,
+                ) -> Any:
+                    _cnt[0] += 1
+                    if _cnt[0] == 1 or _persist:
+                        raise OSError("transient lock open failure")
+                    real_write(
+                        _dst,
+                        {
+                            "last_run_at": time.time(),
+                            "status_seq": 2,
+                            "outcome": "locked",
+                            "rows_sent": 0,
+                            "rows_dead_lettered": 0,
+                            "files_drained": 0,
+                            "files_retried": 0,
+                            "pending_remaining": 1,
+                            "pending_count_complete": True,
+                            "scan_timed_out": False,
+                            "last_error": None,
+                            "lease_id": "lease-os-1",
+                        },
+                    )
+                    yield True
+
+                with mock.patch.object(
+                    drainer, "_acquire_status_lock", side_effect=_oserror_acq
+                ):
+                    ok = drainer._persist_drain_status(
+                        dest_os,
+                        timeout_stats,
+                        dest_lock_release=lambda: released.__setitem__(0, True),
+                        lease_id="lease-os-1",
+                        deadline=time.monotonic() - 0.1,
+                    )
+                self.assertTrue(ok)
+                self.assertTrue(released[0])
+                self.assertEqual(acq_n[0], 2)
+                st_os = real_read(dest_os)
+                self.assertIsNotNone(st_os)
+                self.assertEqual(st_os["outcome"], "timeout")
+                self.assertEqual(st_os["lease_id"], "lease-os-1")
+                if not persistent:
+                    self.assertGreater(st_os["status_seq"], 2)
+
+        # 3. Active newer holder in .drainer.lock aborts follow-up repair even
+        #    before the newer holder has flushed .drain_status.json.
+        with self.subTest(case="live_drainer_lock_newer_lease_aborts_repair"):
+            dest_live = Path(self.tmp.name) / "repair_live_lock_dest"
+            dest_live.mkdir(mode=0o700)
+            acq_n = [0]
+
+            @contextlib.contextmanager
+            def _miss_then_new_lock_holder(d: Path, *, wait_s: float = 0.5) -> Any:
+                acq_n[0] += 1
+                if acq_n[0] == 1:
+                    yield False
+                    return
+                real_write(
+                    dest_live,
+                    {
+                        "last_run_at": time.time(),
+                        "status_seq": 2,
+                        "outcome": "locked",
+                        "rows_sent": 0,
+                        "rows_dead_lettered": 0,
+                        "files_drained": 0,
+                        "files_retried": 0,
+                        "pending_remaining": 1,
+                        "pending_count_complete": True,
+                        "scan_timed_out": False,
+                        "last_error": None,
+                        "lease_id": "lease-old-a",
+                    },
+                )
+                spool.lock_file(dest_live).write_text("lease-newer-live\n", encoding="ascii")
+                yield True
+
+            with mock.patch.object(
+                drainer, "_acquire_status_lock", side_effect=_miss_then_new_lock_holder
+            ):
+                ok = drainer._persist_drain_status(
+                    dest_live,
+                    timeout_stats,
+                    lease_id="lease-old-a",
+                    deadline=time.monotonic() - 0.1,
+                )
+            self.assertTrue(ok)
+            st_live = real_read(dest_live)
+            self.assertIsNotNone(st_live)
+            self.assertEqual(st_live["outcome"], "locked")
+            self.assertEqual(st_live["status_seq"], 2)
+
 
 class SqlArtifactsTests(unittest.TestCase):
     def test_ddl_has_exact_17_columns_partition_and_cluster(self) -> None:
