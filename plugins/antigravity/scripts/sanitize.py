@@ -2170,8 +2170,8 @@ def _collect_sensitive_header_spans(
       consumed_scheme_cred = False
       wrapped_mid_token = False
       wrapped_delim_eol = False
-      cookie_in_dquote = False
-      cookie_q_scanned_to = start
+      param_in_dquote = False
+      param_q_scanned_to = start
       while cur_line_end == cur_hdr_stop and cur_line_end < next_nul:
         brk = cur_line_end
         while brk < next_nul and _is_horiz_ws(text[brk]):
@@ -2251,36 +2251,35 @@ def _collect_sensitive_header_spans(
         if not (
             next_indent > base_indent or ends_with_delim or auth_scheme_only
         ):
-          if next_indent <= base_indent:
-            kv_cand = _match_diag_kv_prefix(
-                text, content_start, next_nul, closer
-            )
-            if is_auth_hdr and kv_cand in _AUTH_CONT_PARAM_KEYS:
-              if _is_param_auth():
-                auth_param_cont = True
-            elif (
-                prev_trim_end > start
-                and prev_trim_end == cur_line_end
-                and text[prev_trim_end - 1] in _WRAPPED_VAL_END_CHARS
+          kv_cand = _match_diag_kv_prefix(
+              text, content_start, next_nul, closer
+          )
+          if is_auth_hdr and kv_cand in _AUTH_CONT_PARAM_KEYS:
+            if _is_param_auth():
+              auth_param_cont = True
+          elif (
+              prev_trim_end > start
+              and prev_trim_end == cur_line_end
+              and text[prev_trim_end - 1] in _WRAPPED_VAL_END_CHARS
+          ):
+            mid_value_wrap = True
+            prev_tok_start = prev_trim_end
+            prev_tok_floor = max(start, prev_trim_end - 24)
+            while (
+                prev_tok_start > prev_tok_floor
+                and not _is_horiz_ws(text[prev_tok_start - 1])
+                and text[prev_tok_start - 1] not in "\r\n"
             ):
-              mid_value_wrap = True
-              prev_tok_start = prev_trim_end
-              prev_tok_floor = max(start, prev_trim_end - 24)
-              while (
-                  prev_tok_start > prev_tok_floor
-                  and not _is_horiz_ws(text[prev_tok_start - 1])
-                  and text[prev_tok_start - 1] not in "\r\n"
-              ):
-                prev_tok_start -= 1
-              prev_trailing_tok_len = prev_trim_end - prev_tok_start
-              prev_line_len = prev_trim_end - cur_line_start
-              prev_wrapped_col = (
-                  wrapped_mid_token
-                  or (prev_line_len >= 72 and prev_trailing_tok_len >= 12)
-              )
-              prev_mid_long_token = (
-                  prev_wrapped_col or prev_trailing_tok_len >= 20
-              )
+              prev_tok_start -= 1
+            prev_trailing_tok_len = prev_trim_end - prev_tok_start
+            prev_line_len = prev_trim_end - cur_line_start
+            prev_wrapped_col = (
+                wrapped_mid_token
+                or (prev_line_len >= 72 and prev_trailing_tok_len >= 12)
+            )
+            prev_mid_long_token = (
+                prev_wrapped_col or prev_trailing_tok_len >= 20
+            )
           if not (auth_param_cont or mid_value_wrap):
             break
         colon_cookie_delim = False
@@ -2415,10 +2414,10 @@ def _collect_sensitive_header_spans(
             param_scan_start = scan_p
             param_init_end = content_start
           else:
-            if can_continue_params and is_cookie_hdr:
+            if can_continue_params:
               # Track unescaped double-quote parity incrementally across the
-              # cookie header so tok_k never splits inside a quoted value.
-              q_i = cookie_q_scanned_to
+              # header so tok_k never splits inside a quoted value.
+              q_i = param_q_scanned_to
               q_bs = 0
               while q_i < prev_trim_end:
                 qc = text[q_i]
@@ -2426,32 +2425,49 @@ def _collect_sensitive_header_spans(
                   q_bs += 1
                 else:
                   if qc == '"' and (q_bs % 2 == 0):
-                    cookie_in_dquote = not cookie_in_dquote
+                    param_in_dquote = not param_in_dquote
                   q_bs = 0
                 q_i += 1
-              cookie_q_scanned_to = prev_trim_end
+              param_q_scanned_to = prev_trim_end
             tok_k = content_start
-            in_dq = (
-                cookie_in_dquote
-                if (can_continue_params and is_cookie_hdr)
-                else False
-            )
+            in_dq = param_in_dquote if can_continue_params else False
             tok_bs = 0
+            first_ws_in_dq = -1
             while tok_k < next_end:
               tc = text[tok_k]
-              if can_continue_params and is_cookie_hdr:
+              if can_continue_params:
                 if tc == "\\":
                   tok_bs += 1
                   tok_k += 1
                   continue
                 if tc == '"' and (tok_bs % 2 == 0):
+                  if (
+                      in_dq
+                      and first_ws_in_dq != -1
+                      and tok_k + 1 < next_end
+                      and not (
+                          _is_horiz_ws(text[tok_k + 1])
+                          or text[tok_k + 1] in cont_delims
+                          or text[tok_k + 1] in _LONE_CRED_TRAIL_PUNCT
+                      )
+                  ):
+                    # Quote immediately followed by a word after whitespace
+                    # (e.g. `err="bad request"`) is an opening prose quote,
+                    # not the closing quote of the wrapped header value.
+                    tok_k = first_ws_in_dq
+                    break
                   in_dq = not in_dq
                   tok_bs = 0
                   tok_k += 1
                   continue
                 tok_bs = 0
                 if _is_horiz_ws(tc):
-                  break
+                  if not in_dq:
+                    break
+                  if first_ws_in_dq == -1:
+                    first_ws_in_dq = tok_k
+                  tok_k += 1
+                  continue
                 if not in_dq and tc in cont_delims:
                   tok_k += 1
                   break
@@ -2459,6 +2475,13 @@ def _collect_sensitive_header_spans(
                 if _is_horiz_ws(tc):
                   break
               tok_k += 1
+            if in_dq and first_ws_in_dq != -1:
+              # Quote never closed on this line: rewind to first horizontal
+              # whitespace so unclosed-quote diagnostic prose is not absorbed.
+              tok_k = first_ws_in_dq
+            closed_dquote_on_line = bool(
+                can_continue_params and param_in_dquote and not in_dq
+            )
             tok_end = _strip_trailing_cred_punct_end(text, content_start, tok_k)
             if tok_end == content_start:
               break
@@ -2497,6 +2520,7 @@ def _collect_sensitive_header_spans(
             if tok_k == next_end:
               if (
                   not prev_mid_long_token
+                  and not closed_dquote_on_line
                   and len(first_tok) <= 12
                   and (
                       is_non_cred_keyword
@@ -2593,6 +2617,7 @@ def _collect_sensitive_header_spans(
             )
             accept_first_tok = (
                 after_is_stop
+                or closed_dquote_on_line
                 or (
                     not is_prose_starter
                     and (
@@ -2910,13 +2935,18 @@ def _collect_sensitive_header_spans(
               if auth_scheme_only and last_tok_end == content_start:
                 rejected_scheme_wrap = True
               break
-            if (
-                k == next_end
-                and tok_end < k
-                and all(ch in ",;" for ch in text[tok_end:k])
+            if k == next_end and tok_end < k and (
+                all(ch in ",;" for ch in text[tok_end:k])
+                or (
+                    continues_param_list
+                    and is_cookie_hdr
+                    and text[k - 1] in cont_delims
+                    and not any(ch in ")}]>\"'" for ch in text[tok_end : k - 1])
+                )
             ):
               # Preserve trailing ',' / ';' at EOL so multi-line parameterized
               # continuations (e.g. AWS4-HMAC-SHA256, vapid, Digest qop=auth,)
+              # and Cookie values ending in RFC 6265 punctuation before ';'
               # keep ends_with_delim active for lines 3+.
               last_tok_end = k
               scan = k
@@ -2967,7 +2997,10 @@ def _collect_sensitive_header_spans(
           if (
               auth_scheme_only
               and cur_line_end == next_hdr_stop
-              and last_tok_end - content_start >= 20
+              and (
+                  cur_line_end - line_start >= 72
+                  or line_trail_dot_end != -1
+              )
           ):
             wrapped_mid_token = True
           else:

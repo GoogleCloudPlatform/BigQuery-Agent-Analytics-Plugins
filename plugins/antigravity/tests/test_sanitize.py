@@ -5985,6 +5985,58 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "python3",
             "secret123",
         ),
+        (
+            "cookie_eol_bang_preserves_line3_prose",
+            "Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222; b=mysecret!;\nnormal prose line",
+            "normal prose line",
+            "mysecret",
+        ),
+        (
+            "cookie_eol_wrapper_paren_stops_before_line3",
+            "(Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222; b=mysecret);\nc=outside_note",
+            "c=outside_note",
+            "mysecret",
+        ),
+        (
+            "cookie_unclosed_quote_preserves_diagnostic_prose",
+            'Cookie: a="'
+            + ("x" * 70)
+            + "\n"
+            + ("y" * 10)
+            + " failed to connect to server",
+            "failed to connect to server",
+            "yyyy",
+        ),
+        (
+            "cookie_unclosed_quote_preserves_quoted_err_prose",
+            'Cookie: a="'
+            + ("x" * 70)
+            + "\n"
+            + ("y" * 10)
+            + ' failed err="bad request"',
+            'failed err="bad request"',
+            "yyyy",
+        ),
+        (
+            "digest_unclosed_quote_preserves_diagnostic_prose",
+            'Authorization: Digest username="alice",nonce="'
+            + ("a" * 70)
+            + "\n"
+            + ("b" * 10)
+            + " failed to connect to server",
+            "failed to connect to server",
+            "bbbb",
+        ),
+        (
+            "auth_scheme_only_short_line2_preserves_line3_prose",
+            "Authorization: Bearer\nmy_short_token_12345\npayload data here",
+            "payload data here",
+            "my_short_token_12345",
+        ),
     ):
       with self.subTest(stop_case=label):
         out = sanitize.redact_diagnostic(raw)
@@ -6431,6 +6483,68 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "Cookie: sid=" + ("a" * 60) + "\ndef456 ;\ns_ctx=SUPERSECRET12345",
             ("aaaa", "def456", "SUPERSECRET12345"),
             "s_ctx=[REDACTED]",
+        ),
+        (
+            "cookie_eol_bang_before_semicolon_folds_line3_cookie",
+            "Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222; b=mysecret!;\nc=ANOTHER_SECRET_12345",
+            ("mysecret", "ANOTHER_SECRET_12345"),
+            "c=[REDACTED]",
+        ),
+        (
+            "cookie_eol_dot_before_semicolon_folds_line3_cookie",
+            "Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222; b=mysecret.;\nc=ANOTHER_SECRET_12345",
+            ("mysecret", "ANOTHER_SECRET_12345"),
+            "c=[REDACTED]",
+        ),
+        (
+            "cookie_eol_qmark_before_semicolon_folds_line3_cookie",
+            "Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222; b=mysecret?;\nc=ANOTHER_SECRET_12345",
+            ("mysecret", "ANOTHER_SECRET_12345"),
+            "c=[REDACTED]",
+        ),
+        (
+            "cookie_eol_colon_before_semicolon_folds_line3_cookie",
+            "Cookie: a="
+            + ("1" * 66)
+            + "\n222222222222; b=mysecret:;\nc=ANOTHER_SECRET_12345",
+            ("mysecret", "ANOTHER_SECRET_12345"),
+            "c=[REDACTED]",
+        ),
+        (
+            "digest_compact_quoted_space_realm_redacts_response",
+            'Authorization: Digest username="alice",nonce="'
+            + ("a" * 16)
+            + "\n"
+            + ("b" * 12)
+            + '",realm="my api",response="deadbeef1234567890abcdef"',
+            ("alice", "aaaa", "bbbb", "my api", "deadbeef1234567890abcdef"),
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "cookie_quoted_space_redacts_following_s_ctx",
+            'Cookie: a="'
+            + ("x" * 65)
+            + '\nbar baz"; s_ctx=SUPERSECRET12345',
+            ("xxxx", "bar", "baz", "SUPERSECRET12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "cookie_short_quoted_space_redacts_following_s_ctx",
+            'Cookie: a="xx\nbar baz"; s_ctx=SUPERSECRET12345',
+            ("bar", "baz", "SUPERSECRET12345"),
+            "s_ctx=[REDACTED]",
+        ),
+        (
+            "auth_scheme_only_dot_wrapped_jwt_redacts_line3",
+            "Authorization: Bearer\neyJhbGciOiJIUzI1NiJ9.\neyJzdWIiOiIxMjM0NTY3ODkwIn0.\nabc123def456",
+            ("eyJhbGci", "eyJzdWIi", "abc123def456"),
+            "Authorization: [REDACTED]",
         ),
     )
     with tempfile.TemporaryDirectory(prefix="bqaa_errlog_tails_") as td:
