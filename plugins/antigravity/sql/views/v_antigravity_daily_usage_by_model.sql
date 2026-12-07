@@ -16,7 +16,12 @@
 -- (event_date, agy_project, model) from deduplicated LLM_RESPONSE and
 -- LLM_ERROR rows (preserving usage_metadata reported on errored LLM calls, and
 -- excluding hook-only fallback rows whose model is missing, empty, or the
--- '(unknown)' sentinel so they never surface as unpriced '(unknown)' spend).
+-- '(unknown)' sentinel so they never surface as unpriced '(unknown)' spend;
+-- unsuppressed `is_hook_fallback = TRUE` rows with a populated model—including
+-- unconfirmed `call_index_inferred = true` pairs retained by
+-- `v_antigravity_events_dedup`—remain counted in `llm_calls` for auditability
+-- while contributing no extra tokens when usage metadata is absent on hook
+-- fallbacks).
 --
 -- Deploy `v_antigravity_events_dedup.sql` before deploying this view.
 -- Replace {PROJECT}, {RAW_DATASET} (same as {DATASET} for single-dataset

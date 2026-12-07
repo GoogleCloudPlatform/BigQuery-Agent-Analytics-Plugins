@@ -3307,6 +3307,99 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             ["evt-det-0", "evt-det-1", "evt-det-2", "evt-other-bid"],
         )
 
+    def test_legacy_digest_upgrade_retry_cleans_duplicates_and_rechecks_inode(
+        self,
+    ) -> None:
+        """Upgrade-crossing retries remove legacy sha256(batch_id:idx:total)
+        files for both same-index and higher-index siblings without touching
+        unrelated colliding-prefix batches or files replaced before unlink."""
+        import hashlib  # noqa: PLC0415
+
+        dest = spool.destination_dir(self.cfg)
+        dest.mkdir(parents=True, exist_ok=True)
+        bid = "bid:legacy/upgrade-1"
+        clean_bid = "bidlegacyupgrade-1"
+        rows = [
+            make_sample_row("evt-leg-0"),
+            make_sample_row("evt-leg-1"),
+            make_sample_row("evt-leg-2"),
+        ]
+        # Seed legacy-format files written by an older version with total=3.
+        legacy_files: list[Path] = []
+        for idx, row in enumerate(rows):
+            old_dig = hashlib.sha256(
+                f"{bid}:{idx}:3".encode("utf-8")
+            ).hexdigest()[:16]
+            lpath = dest / f"{clean_bid}-b{idx:03d}-{old_dig}.json"
+            lpath.write_text(
+                json.dumps({
+                    "version": 1,
+                    "destination": {"project": "p", "dataset": "d", "table": "t"},
+                    "rows": [row],
+                }),
+                encoding="utf-8",
+            )
+            legacy_files.append(lpath)
+
+        # Unrelated batch_id whose sanitized clean_bid collides must stay untouched.
+        other_bid = "bid:legacy_upgrade-1"
+        other_clean = "".join(
+            ch for ch in other_bid if ch.isalnum() or ch in ("-", "_")
+        )[:48]
+        self.assertNotEqual(other_bid, bid)
+        # Force an exact clean_bid collision using punctuation stripped by sanitizer.
+        colliding_bid = "bid!legacy/upgrade-1"
+        colliding_dig = hashlib.sha256(
+            f"{colliding_bid}:0:1".encode("utf-8")
+        ).hexdigest()[:16]
+        colliding_file = dest / f"{clean_bid}-b000-{colliding_dig}.json"
+        colliding_file.write_text(
+            json.dumps({
+                "version": 1,
+                "destination": {"project": "p", "dataset": "d", "table": "t"},
+                "rows": [make_sample_row("evt-colliding-unrelated")],
+            }),
+            encoding="utf-8",
+        )
+
+        # Retry under new version with batch_size=200 (writes 1 new b000 file).
+        published = spool.enqueue_rows(self.cfg, rows, batch_id=bid)
+        self.assertEqual(len(published), 1)
+        for lp in legacy_files:
+            self.assertFalse(lp.exists(), f"Legacy file left behind: {lp.name}")
+        self.assertTrue(published[0].exists())
+        self.assertTrue(colliding_file.exists())
+
+        # Inode recheck guard: if a stale sibling is replaced with a fresh inode
+        # between directory scan and unlink, the new file must NOT be unlinked.
+        if os.name == "posix":
+            stale_dig = hashlib.sha256(f"{bid}:5".encode("utf-8")).hexdigest()[:16]
+            stale_path = dest / f"{clean_bid}-b005-{stale_dig}.json"
+            stale_path.write_text('{"rows":[]}', encoding="utf-8")
+            real_lstat = os.lstat
+            swapped = [False]
+
+            def _swap_before_recheck(path: Any, *args: Any, **kwargs: Any) -> Any:
+                if (
+                    not swapped[0]
+                    and str(path) == str(stale_path)
+                ):
+                    swapped[0] = True
+                    replacement = dest / ".swap_new_inode.tmp"
+                    replacement.write_text('{"rows":[{"event_id":"keep"}]}', encoding="utf-8")
+                    os.replace(replacement, stale_path)
+                return real_lstat(path, *args, **kwargs)
+
+            with mock.patch.object(spool.os, "lstat", side_effect=_swap_before_recheck):
+                spool.enqueue_rows(self.cfg, rows, batch_id=bid)
+            self.assertTrue(swapped[0])
+            self.assertTrue(
+                stale_path.exists(),
+                "Inode-swapped file should not have been unlinked",
+            )
+            stale_path.unlink()
+        del other_clean
+
 
 class SqlArtifactsTests(unittest.TestCase):
     def test_ddl_has_exact_17_columns_partition_and_cluster(self) -> None:

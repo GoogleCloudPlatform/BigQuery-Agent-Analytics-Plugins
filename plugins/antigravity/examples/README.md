@@ -343,8 +343,14 @@ without exposing raw prompt/response payloads in `agent_events`:
          Prerequisite #2 and §2).
        - **How to check which dataset ACL mode applies**: Query
          ``SELECT option_value FROM `${PROJECT}`.`region-${REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS WHERE option_name = 'enable_fine_grained_dataset_acls_option'``
-         (`TRUE` means fine-grained dataset ACLs are enabled at the project or
-         organization level; unset or `FALSE` means default dataset ACLs).
+         (set `REGION` to match your dataset's BigQuery location, e.g. `us`,
+         `eu`, or `us-central1`; `option_value` is a `STRING`, so compare
+         case-insensitively with `LOWER(option_value) = 'true'` for
+         fine-grained dataset ACLs. An empty result means no project- or
+         organization-level setting was returned—typically default/legacy
+         dataset ACLs, or a different/unrecognized `option_name`—so if unsure,
+         double-check active option names with
+         `WHERE LOWER(option_name) LIKE '%acl%'`).
 3. Grant dashboard viewers:
    - `roles/bigquery.jobUser` on the querying project, and
    - `roles/bigquery.dataViewer` on `agent_analytics_reporting` only.
