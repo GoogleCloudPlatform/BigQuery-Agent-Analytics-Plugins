@@ -8037,11 +8037,284 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertNotIn("SECRET_KEY_WRAP_3", wrapped_key)
     self.assertIn("next=ok", wrapped_key)
 
-    # Normal multi-line prose and sibling HTTP headers stay intact.
-    prose = "Summary:\n  all checks passed\nstatus=200"
-    self.assertEqual(sanitize.redact_text(prose), prose)
-    sibling_hdr = "X-Api-Key:\nContent-Type: application/json\nstatus=401"
-    self.assertEqual(sanitize.redact_text(sibling_hdr), sibling_hdr)
+    wrapped_tab_key = sanitize.redact_text("X-Api-Key:\n\tSECRET_TAB_KEY_4\nnext=ok")
+    self.assertNotIn("SECRET_TAB_KEY_4", wrapped_tab_key)
+    self.assertIn("next=ok", wrapped_tab_key)
+
+    # Column-0 and equal-indent credential-shaped continuations using
+    # prefix-free tokens (not matched standalone by generic token detectors)
+    # must fold and redact cleanly on the row path and redact_diagnostic.
+    hex32 = "3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c"
+    hex32_b = "9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a49"
+    hex40 = "3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c11223344"
+    hex64 = hex32 + "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    alpha16 = "abcdefghijklmnop"
+    b64_neg = "YIIFhQYGKwYBBQUCoIIFeTCCBXWgJDAiBgkqhkiC9xIBAgIG"
+    digest_resp = "9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a49"
+    # Verify standalone prefix-free secrets are NOT redacted without header context.
+    for standalone in (hex32, hex32_b, hex40, hex64, alpha16, b64_neg, digest_resp):
+      self.assertEqual(sanitize.redact_text(standalone), standalone)
+
+    short_jwt = (
+        "eyJhbGciOi"
+        + "JIUzI1NiIsInR5cCI6IkpXVCJ9."
+        + "eyJzdWIiOi"
+        + "IxMjM0NTY3ODkwIn0."
+        + "sig"
+    )
+    self.assertEqual(sanitize.redact_text(short_jwt), short_jwt)
+    wrapped_short_jwt = sanitize.redact_text(
+        f"Authorization: Bearer\n{short_jwt}\nstatus=200"
+    )
+    self.assertNotIn(short_jwt, wrapped_short_jwt)
+    self.assertIn("Authorization: Bearer\n[REDACTED]", wrapped_short_jwt)
+    self.assertIn("status=200", wrapped_short_jwt)
+
+    full_jwt = (
+        "eyJhbGciOi"
+        + "JIUzI1NiJ9."
+        + "eyJzdWIiOi"
+        + "IxMjM0NTY3ODkwIn0."
+        + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    wrapped_full_jwt = sanitize.redact_text(
+        f"Authorization: Bearer\n{full_jwt}\nstatus=200"
+    )
+    self.assertNotIn(full_jwt, wrapped_full_jwt)
+    self.assertIn("Authorization: Bearer\n[REDACTED:jwt]", wrapped_full_jwt)
+    self.assertIn("status=200", wrapped_full_jwt)
+
+    col0_cookie = sanitize.redact_text("Cookie:\nsid=SECRET_COL0_1; other=SECRET_COL0_2\nstatus=200")
+    self.assertNotIn("SECRET_COL0_1", col0_cookie)
+    self.assertNotIn("SECRET_COL0_2", col0_cookie)
+    self.assertIn("sid=[REDACTED]; other=[REDACTED]", col0_cookie)
+    self.assertIn("status=200", col0_cookie)
+
+    col0_cred_cases = (
+        ("col0_x_api_key_hex32", f"X-Api-Key:\n{hex32}\nstatus=200", hex32, "status=200"),
+        ("col0_x_api_key_alpha16", f"X-Api-Key:\n{alpha16}\nstatus=200", alpha16, "status=200"),
+        ("col0_x_api_key_token_hex32", f"X-Api-Key:\nToken {hex32}", hex32, ""),
+        ("col0_x_api_key_token_alpha16", f"X-Api-Key:\nToken {alpha16}", alpha16, ""),
+        ("col0_auth_token_scheme", f"Authorization:\nToken {hex32}", hex32, ""),
+        ("col0_auth_token_alpha16", f"Authorization:\nToken {alpha16}", alpha16, ""),
+        ("col0_auth_lowercase_token_hex40", f"Authorization:\ntoken {hex40}", hex40, ""),
+        ("equal_indent_auth_token", f"   Authorization:\n   Token {hex32}", hex32, ""),
+        ("doubly_wrapped_bearer", f"Authorization:\nBearer\n{hex32}", hex32, ""),
+        ("doubly_wrapped_basic", f"Authorization:\nBasic\n{hex32}", hex32, ""),
+        ("doubly_wrapped_token", f"Authorization:\nToken\n{hex32}", hex32, ""),
+        ("doubly_wrapped_custom_scheme", f"Authorization:\nCustom\n{hex32}", hex32, ""),
+        ("doubly_wrapped_alpha16", f"Authorization:\nBearer\n{alpha16}", alpha16, ""),
+        ("doubly_wrapped_equal_indent", f"   Authorization:\n   Bearer\n   {hex32}", hex32, ""),
+        ("doubly_wrapped_proxy_bearer", f"Proxy-Authorization:\nBearer\n{hex32}", hex32, ""),
+        (
+            "doubly_wrapped_bearer_preserves_line4_prose",
+            f"Authorization:\nBearer\n{hex32}\nplease retry the request",
+            hex32,
+            "please retry the request",
+        ),
+        ("col0_proxy_auth_bot", f"Proxy-Authorization:\nBot {hex32}", hex32, ""),
+        ("col0_proxy_auth_token", f"Proxy-Authorization:\nToken {hex32}", hex32, ""),
+        ("col0_auth_apikey_scheme", f"Authorization:\nApiKey {hex32}", hex32, ""),
+        ("col0_auth_ssws_scheme", f"Authorization:\nSSWS {hex32}", hex32, ""),
+        ("col0_auth_negotiate_b64", f"Authorization:\nNegotiate {b64_neg}", b64_neg, ""),
+        (
+            "col0_auth_digest_params",
+            f'Authorization:\nDigest username="u", response="{digest_resp}"',
+            digest_resp,
+            "",
+        ),
+        (
+            "col0_auth_aws4_params",
+            f"Authorization:\nAWS4-HMAC-SHA256 Credential=EXAMPLEID/20261207/us/s3/aws4_request, Signature={hex64}",
+            hex64,
+            "",
+        ),
+        (
+            "col0_bearer_trailing_words",
+            f"Authorization: Bearer\n{hex32} trailing words",
+            hex32,
+            "",
+        ),
+        (
+            "col0_x_api_key_inline_comment",
+            f"X-Api-Key:\n{hex32} # prod key",
+            hex32,
+            "",
+        ),
+        (
+            "col0_x_api_key_trailing_words",
+            f"X-Api-Key:\n{hex32} expires tomorrow",
+            hex32,
+            "",
+        ),
+        # VCR/vcrpy/YAML cassette sequence headers aligned at header indentation
+        # plus column-0 list/quote markers (-, *, +, >, |, :) and quoted YAML items.
+        (
+            "vcr_auth_token",
+            f"      Authorization:\n      - Token {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "vcr_x_api_key",
+            f"      X-Api-Key:\n      - {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "vcr_cookie",
+            f"      Cookie:\n      - sid={hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "vcr_set_cookie",
+            f"      Set-Cookie:\n      - JSESSIONID={hex32}; Path=/; HttpOnly",
+            hex32,
+            "Path=/; HttpOnly",
+        ),
+        (
+            "vcr_2item_set_cookie_second_item",
+            f"      Set-Cookie:\n      - a={hex32}; Path=/\n      - b={hex32_b}; HttpOnly",
+            hex32_b,
+            "HttpOnly",
+        ),
+        (
+            "indented_yaml_list_x_api_key_short_second",
+            f"X-Api-Key:\n  - {hex32}\n  - letmein",
+            "letmein",
+            "",
+        ),
+        (
+            "deep_indented_yaml_list_x_api_key_short_second",
+            f"    X-Api-Key:\n        - {hex32}\n        - letmein",
+            "letmein",
+            "",
+        ),
+        (
+            "indented_yaml_list_auth_token_short_second",
+            f"Authorization:\n  - Token {hex32}\n  - Token letmein",
+            "letmein",
+            "",
+        ),
+        (
+            "vcr_mixed_cred_then_prose_bullet",
+            f"X-Api-Key:\n- {hex32}\n- please rotate soon",
+            hex32,
+            "- please rotate soon",
+        ),
+        (
+            "vcr_x_auth_token",
+            f"      X-Auth-Token:\n      - {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "vcr_quoted_dq_x_api_key",
+            f'      X-Api-Key:\n      - "{hex32}"',
+            hex32,
+            "",
+        ),
+        (
+            "vcr_quoted_sq_auth_token",
+            f"      Authorization:\n      - 'Token {hex32}'",
+            hex32,
+            "",
+        ),
+        (
+            "vcr_quoted_sq_lowercase_token",
+            f"      Authorization:\n      - 'token {hex32}'",
+            hex32,
+            "",
+        ),
+        (
+            "col0_dash_auth_token",
+            f"Authorization:\n- Token {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "col0_dash_cookie",
+            f"Cookie:\n- sid={hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "col0_star_x_api_key",
+            f"X-Api-Key:\n* {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "col0_plus_x_api_key",
+            f"X-Api-Key:\n+ {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "col0_gt_auth_token",
+            f"Authorization:\n> Token {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "col0_pipe_x_api_key",
+            f"X-Api-Key:\n| {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "col0_colon_x_api_key",
+            f"X-Api-Key:\n: {hex32}",
+            hex32,
+            "",
+        ),
+    )
+    for label, raw_cred, secret, keep in col0_cred_cases:
+      with self.subTest(col0_cred=label):
+        rt = sanitize.redact_text(raw_cred)
+        ss = sanitize.sanitize_string(raw_cred)
+        sv = sanitize.sanitize_value({"out": raw_cred})["out"]
+        rd = sanitize.redact_diagnostic(raw_cred)
+        for out_label, out in (("rt", rt), ("ss", ss), ("sv", sv), ("rd", rd)):
+          self.assertNotIn(secret, out)
+          self.assertIn("[REDACTED]", out)
+          if keep and out_label != "rd":
+            self.assertIn(keep, out)
+
+    # Diagnostic path also masks multi-item column-0 YAML lists completely.
+    diag_multi_yaml = sanitize.redact_diagnostic(
+        f"X-Api-Key:\n- {hex32}\n- {hex32_b}"
+    )
+    self.assertNotIn(hex32, diag_multi_yaml)
+    self.assertNotIn(hex32_b, diag_multi_yaml)
+    self.assertIn("[REDACTED]", diag_multi_yaml)
+
+    # Ordinary column-0 and equal-indent prose lines after bare/empty sensitive
+    # headers (including list-marked prose) MUST NOT be swallowed on the row path.
+    for label, raw_prose in (
+        ("empty_api_key_column0_prose", "X-Api-Key:\nhello public world"),
+        ("equal_indent_api_key_prose", "  X-Api-Key:\n  hello public world"),
+        ("bare_bearer_column0_prose", "Authorization: Bearer\nplease retry the request"),
+        ("doubly_wrapped_bearer_prose", "Authorization:\nBearer\nplease retry the request"),
+        ("doubly_wrapped_custom_prose", "Authorization:\nCustom\nplease retry the request"),
+        ("empty_auth_column0_prose", "Authorization:\nplease retry the request"),
+        ("empty_api_key_not_configured", "X-Api-Key:\nnot configured"),
+        ("single_word_unconfigured", "X-Api-Key:\nunconfigured"),
+        ("dash_not_configured", "X-Api-Key:\n- not configured"),
+        ("markdown_2item_prose_bullets", "X-Api-Key:\n- not configured\n- please set in env"),
+        ("vcr_dash_not_configured", "      X-Api-Key:\n      - not configured"),
+        ("vcr_quoted_sq_prose", "      X-Api-Key:\n      - 'Not configured'"),
+        ("dash_hello_prose", "X-Api-Key:\n- hello public world"),
+        ("vcr_dash_hello_prose", "      X-Api-Key:\n      - hello public world"),
+        ("vcr_dash_bearer_retry", "      Authorization: Bearer\n      - please retry the request"),
+        ("summary_prose", "Summary:\n  all checks passed\nstatus=200"),
+        ("sibling_http_header", "X-Api-Key:\nContent-Type: application/json\nstatus=401"),
+    ):
+      with self.subTest(prose_case=label):
+        self.assertEqual(sanitize.redact_text(raw_prose), raw_prose)
+        self.assertEqual(sanitize.sanitize_string(raw_prose), raw_prose)
+        self.assertEqual(sanitize.sanitize_value({"out": raw_prose})["out"], raw_prose)
 
   def test_mapping_header_tuple_values_redacted_on_row_and_diagnostic_paths(
       self,
@@ -8160,31 +8433,62 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
   def test_wrapped_auth_trailing_close_brackets_scale_linearly(self) -> None:
     """Trailing ']' runs after wrapped Bearer/Basic tokens stay O(n) without
     quadratic rfind('[REDACTED', start, pos) blowup."""
+    def _min_elapsed(fn: Callable[[], str], reps: int = 3) -> tuple[float, str]:
+      best = float("inf")
+      last_out = ""
+      for _ in range(reps):
+        t0 = time.monotonic()
+        last_out = fn()
+        best = min(best, time.monotonic() - t0)
+      return best, last_out
+
     for label, prefix in (
         ("bearer_spaces_brackets", "Authorization: Bearer\n  x"),
         ("proxy_basic_tab_brackets", "Proxy-Authorization: Basic\n\tx"),
     ):
-      for count in (48_000, 96_000):
-        with self.subTest(bracket_scaling=label, count=count):
-          payload = prefix + ("]" * count)
-          t0 = time.monotonic()
-          out_rt = sanitize.redact_text(payload)
-          elapsed_rt = time.monotonic() - t0
-          self.assertLess(
-              elapsed_rt,
-              0.25,
-              f"{label} redact_text({count} ']') took {elapsed_rt:.3f}s (expected < 0.25s)",
-          )
-          self.assertIn("[REDACTED]", out_rt)
-          t1 = time.monotonic()
-          out_ss = sanitize.sanitize_string(payload, max_chars=0)
-          elapsed_ss = time.monotonic() - t1
-          self.assertLess(
-              elapsed_ss,
-              0.25,
-              f"{label} sanitize_string({count} ']') took {elapsed_ss:.3f}s (expected < 0.25s)",
-          )
-          self.assertIn("[REDACTED]", out_ss)
+      with self.subTest(bracket_scaling=label):
+        small_payload = prefix + ("]" * 24_000)
+        large_payload = prefix + ("]" * 96_000)
+
+        dt_rt_small, out_rt_small = _min_elapsed(
+            lambda p=small_payload: sanitize.redact_text(p)
+        )
+        dt_rt_large, out_rt_large = _min_elapsed(
+            lambda p=large_payload: sanitize.redact_text(p)
+        )
+
+        self.assertIn("[REDACTED]", out_rt_small)
+        self.assertIn("[REDACTED]", out_rt_large)
+        self.assertLess(
+            dt_rt_large,
+            5.0,
+            f"{label} redact_text(96k ']') took {dt_rt_large:.3f}s",
+        )
+        self.assertLessEqual(
+            dt_rt_large,
+            max(dt_rt_small * 6.5, 0.25),
+            f"{label} redact_text scaled super-linearly: 24k={dt_rt_small:.3f}s, 96k={dt_rt_large:.3f}s",
+        )
+
+        dt_ss_small, out_ss_small = _min_elapsed(
+            lambda p=small_payload: sanitize.sanitize_string(p, max_chars=0)
+        )
+        dt_ss_large, out_ss_large = _min_elapsed(
+            lambda p=large_payload: sanitize.sanitize_string(p, max_chars=0)
+        )
+
+        self.assertIn("[REDACTED]", out_ss_small)
+        self.assertIn("[REDACTED]", out_ss_large)
+        self.assertLess(
+            dt_ss_large,
+            5.0,
+            f"{label} sanitize_string(96k ']') took {dt_ss_large:.3f}s",
+        )
+        self.assertLessEqual(
+            dt_ss_large,
+            max(dt_ss_small * 6.5, 0.25),
+            f"{label} sanitize_string scaled super-linearly: 24k={dt_ss_small:.3f}s, 96k={dt_ss_large:.3f}s",
+        )
 
 
 if __name__ == "__main__":

@@ -1727,6 +1727,7 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertTrue(
                 any("invalid shell quoting" in w.lower() for w in resolved.warnings)
             )
+            self.assertEqual(bqaa_agy._split_command_parts(raw_bad_cmd), ([], True))
             self.assertEqual(bqaa_agy._command_parts(raw_bad_cmd), [])
             redacted = bqaa_agy._redacted_command(raw_bad_cmd)
             self.assertEqual(redacted, ["token-helper", "--api-key", "[REDACTED]"])
@@ -1862,6 +1863,150 @@ class CliAndE2ETests(unittest.TestCase):
                     )
                     self.assertTrue(resolved_empty_proj.access_token_command_malformed)
                     self.assertEqual(resolved_empty_proj.access_token_command, [])
+
+    def test_unified_token_command_normalization_across_config_and_fallbacks(
+        self,
+    ) -> None:
+        """config.py, bqaa_agy.py fallback, drainer.py fallback, and bigquery_rest
+        must agree on wrong-type, quoted-empty, and malformed-list commands."""
+        import bigquery_rest  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+
+        orig_bqaa_import = bqaa_agy._import_sibling
+        orig_drainer_import = drainer._import_sibling
+
+        def _no_cfg_bqaa(name: str) -> Any:
+            return None if name == "config" else orig_bqaa_import(name)
+
+        def _no_cfg_drainer(name: str) -> Any:
+            return None if name == "config" else orig_drainer_import(name)
+
+        malformed_values: tuple[tuple[str, Any], ...] = (
+            ("int_val", 123),
+            ("bool_true", True),
+            ("bool_false", False),
+            ("dict_val", {"a": 1}),
+            ("quoted_empty_dq", '""'),
+            ("quoted_empty_sq", "''"),
+            ("quoted_empty_pair", '"" ""'),
+            ("list_with_int", [123]),
+            ("list_with_empty_exec", [""]),
+            ("list_with_blank_exec", ["   ", "--flag"]),
+        )
+        base_env = {
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root),
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+        }
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        for label, bad_val in malformed_values:
+            with self.subTest(malformed_val=label):
+                self.config_path.write_text(
+                    json.dumps({
+                        "defaults": {
+                            "enabled": True,
+                            "gcp_project": "demo-gcp",
+                            "dataset": "agent_analytics",
+                            "access_token_command": bad_val,
+                        }
+                    }),
+                    encoding="utf-8",
+                )
+                cfg_norm = config.resolve_config(
+                    workspace_paths=[str(self.workspace)],
+                    config_path=str(self.config_path),
+                    env=base_env,
+                )
+                self.assertEqual(cfg_norm.access_token_command, [])
+                self.assertTrue(cfg_norm.access_token_command_malformed)
+
+                with mock.patch.object(
+                    bqaa_agy, "_import_sibling", side_effect=_no_cfg_bqaa
+                ):
+                    cfg_bqaa = bqaa_agy._resolve_config(
+                        self.workspace,
+                        config_path=self.config_path,
+                        env=base_env,
+                    )
+                self.assertEqual(cfg_bqaa.access_token_command, [])
+                self.assertTrue(cfg_bqaa.access_token_command_malformed)
+
+                with mock.patch.object(
+                    drainer, "_import_sibling", side_effect=_no_cfg_drainer
+                ):
+                    with mock.patch.dict(os.environ, base_env, clear=True):
+                        cfg_drainer = drainer._load_drainer_config(
+                            config_path=str(self.config_path),
+                            http_timeout=None,
+                            max_retry_age=None,
+                            batch_size=None,
+                            max_batch_bytes=None,
+                        )
+                self.assertEqual(cfg_drainer.access_token_command, [])
+                self.assertTrue(cfg_drainer.access_token_command_malformed)
+
+                client = bigquery_rest.BigQueryRestClient.from_config(
+                    cfg_norm, env=base_env
+                )
+                with self.assertRaises(bigquery_rest.TokenError):
+                    client.token_provider.get_token()
+
+        # Quoted-empty BQAA_ACCESS_TOKEN_COMMAND in env also marks malformed everywhere.
+        for env_label, env_bad in (("env_dq", '""'), ("env_sq", "''")):
+            with self.subTest(malformed_env=env_label):
+                self.config_path.write_text(
+                    json.dumps({
+                        "defaults": {
+                            "enabled": True,
+                            "gcp_project": "demo-gcp",
+                            "dataset": "agent_analytics",
+                        }
+                    }),
+                    encoding="utf-8",
+                )
+                bad_env = {**base_env, "BQAA_ACCESS_TOKEN_COMMAND": env_bad}
+                cfg_e = config.resolve_config(
+                    workspace_paths=[str(self.workspace)],
+                    config_path=str(self.config_path),
+                    env=bad_env,
+                )
+                self.assertEqual(cfg_e.access_token_command, [])
+                self.assertTrue(cfg_e.access_token_command_malformed)
+                with mock.patch.object(
+                    bqaa_agy, "_import_sibling", side_effect=_no_cfg_bqaa
+                ):
+                    cfg_be = bqaa_agy._resolve_config(
+                        self.workspace,
+                        config_path=self.config_path,
+                        env=bad_env,
+                    )
+                self.assertEqual(cfg_be.access_token_command, [])
+                self.assertTrue(cfg_be.access_token_command_malformed)
+                with mock.patch.object(
+                    drainer, "_import_sibling", side_effect=_no_cfg_drainer
+                ):
+                    with mock.patch.dict(os.environ, bad_env, clear=True):
+                        cfg_de = drainer._load_drainer_config(
+                            config_path=str(self.config_path),
+                            http_timeout=None,
+                            max_retry_age=None,
+                            batch_size=None,
+                            max_batch_bytes=None,
+                        )
+                self.assertEqual(cfg_de.access_token_command, [])
+                self.assertTrue(cfg_de.access_token_command_malformed)
+
+        # Direct TokenProvider.__init__ refuses str, bytes, non-sequences, and bad lists.
+        for bad_type in ("gcloud auth print-access-token", b"gcloud", 123, {"a": 1}):
+            with self.subTest(direct_type=type(bad_type).__name__):
+                with self.assertRaises(TypeError):
+                    bigquery_rest.TokenProvider(access_token_command=bad_type)  # type: ignore[arg-type]
+        for bad_seq in ([123], [""], ["   ", "--flag"]):
+            with self.subTest(direct_seq=bad_seq):
+                with self.assertRaises(ValueError):
+                    bigquery_rest.TokenProvider(access_token_command=bad_seq)  # type: ignore[arg-type]
 
     def test_doctor_and_token_provider_agree_on_nonstring_adc_fields(self) -> None:
         import bigquery_rest  # noqa: PLC0415

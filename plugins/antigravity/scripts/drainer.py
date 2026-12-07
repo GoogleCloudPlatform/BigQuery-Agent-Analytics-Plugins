@@ -658,6 +658,31 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+def _normalize_drainer_command(value: Any) -> tuple[list[str] | None, bool]:
+    """Normalize an access_token_command value identically to config.py."""
+    if value is None:
+        return None, False
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return None, False
+        if not all(isinstance(item, str) for item in value):
+            return None, True
+        if not value[0].strip():
+            return None, True
+        return list(value), False
+    if isinstance(value, str):
+        if not value.strip():
+            return None, False
+        try:
+            parts = shlex.split(value)
+        except ValueError:
+            return None, True
+        if not parts or not parts[0].strip():
+            return None, True
+        return parts, False
+    return None, True
+
+
 def ensure_drainer(cfg: Any) -> bool:
     """Spawn a detached single-instance drainer for ``cfg`` if not already running.
 
@@ -673,12 +698,16 @@ def ensure_drainer(cfg: Any) -> bool:
     has_env_token = bool((os.environ.get("BQAA_ACCESS_TOKEN") or "").strip())
     token_cmd = getattr(cfg, "access_token_command", None)
     cmd_malformed = bool(getattr(cfg, "access_token_command_malformed", False))
-    if (
-        token_cmd is not None
-        and not isinstance(token_cmd, (list, tuple))
-        and bool(str(token_cmd).strip())
-    ):
-        cmd_malformed = True
+    cleaned_cmd: list[str] = []
+    if token_cmd is not None:
+        if isinstance(token_cmd, (list, tuple)):
+            norm_cmd, norm_malformed = _normalize_drainer_command(token_cmd)
+            if norm_malformed:
+                cmd_malformed = True
+            elif norm_cmd:
+                cleaned_cmd = norm_cmd
+        elif not (isinstance(token_cmd, str) and not token_cmd.strip()):
+            cmd_malformed = True
     if cmd_malformed and not has_env_token:
         return False
 
@@ -716,10 +745,8 @@ def ensure_drainer(cfg: Any) -> bool:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if cmd_malformed:
         env.pop("BQAA_ACCESS_TOKEN_COMMAND", None)
-    elif isinstance(token_cmd, (list, tuple)):
-        cleaned_cmd = [str(part) for part in token_cmd if str(part)]
-        if cleaned_cmd:
-            env["BQAA_ACCESS_TOKEN_COMMAND"] = shlex.join(cleaned_cmd)
+    elif cleaned_cmd:
+        env["BQAA_ACCESS_TOKEN_COMMAND"] = shlex.join(cleaned_cmd)
     cfg_ep = getattr(cfg, "http_endpoint", None)
     if isinstance(cfg_ep, str) and cfg_ep.strip():
         cleaned_ep = cfg_ep.strip()
@@ -1439,19 +1466,16 @@ def _load_drainer_config(
                 raw = json.loads(Path(config_path).expanduser().read_text(encoding="utf-8"))
                 defaults = raw.get("defaults") if isinstance(raw, dict) else None
                 if isinstance(defaults, dict):
-                    raw_cmd = defaults.get("access_token_command")
-                    if isinstance(raw_cmd, list):
-                        cfg.access_token_command = [
-                            str(p) for p in raw_cmd if str(p)
-                        ]
-                        cfg.access_token_command_malformed = False
-                    elif isinstance(raw_cmd, str) and raw_cmd.strip():
-                        try:
-                            cfg.access_token_command = shlex.split(raw_cmd)
-                            cfg.access_token_command_malformed = False
-                        except ValueError:
+                    if "access_token_command" in defaults:
+                        norm_cmd, norm_malformed = _normalize_drainer_command(
+                            defaults.get("access_token_command")
+                        )
+                        if norm_malformed:
                             cfg.access_token_command = []
                             cfg.access_token_command_malformed = True
+                        elif norm_cmd is not None:
+                            cfg.access_token_command = norm_cmd
+                            cfg.access_token_command_malformed = False
                     if isinstance(defaults.get("http_endpoint"), str):
                         cfg.http_endpoint = defaults["http_endpoint"].strip()
                     if isinstance(defaults.get("http_timeout_s"), (int, float)):
@@ -1466,12 +1490,13 @@ def _load_drainer_config(
                 pass
         cmd_env = os.environ.get("BQAA_ACCESS_TOKEN_COMMAND", "").strip()
         if cmd_env:
-            try:
-                cfg.access_token_command = shlex.split(cmd_env)
-                cfg.access_token_command_malformed = False
-            except ValueError:
+            norm_cmd, norm_malformed = _normalize_drainer_command(cmd_env)
+            if norm_malformed:
                 cfg.access_token_command = []
                 cfg.access_token_command_malformed = True
+            elif norm_cmd is not None:
+                cfg.access_token_command = norm_cmd
+                cfg.access_token_command_malformed = False
         ep_env = (
             os.environ.get("BQAA_HTTP_ENDPOINT", "").strip()
             or os.environ.get("BQAA_BIGQUERY_API_BASE", "").strip()
