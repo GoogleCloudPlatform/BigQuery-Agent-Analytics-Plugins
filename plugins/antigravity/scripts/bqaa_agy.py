@@ -896,16 +896,10 @@ def _sanitize_terminal_text(text: str) -> str:
     return " ".join(cleaned.split())
 
 
-def _split_command_parts(cmd: Any) -> tuple[list[str], bool]:
-    """Splits an access_token_command into valid argv parts plus a malformed flag.
-
-    For shell-style strings, parses token-by-token with POSIX ``shlex`` so valid
-    prefix tokens stay intact while any unclosed quote, trailing escape, or
-    quoted-empty executable (e.g. ``'""'``) signals ``malformed=True`` instead
-    of re-splitting raw quote contents on whitespace. Wrong-type values (e.g.
-    ``int``, ``bool``, ``dict``) and lists with non-string or empty executable
-    elements also signal ``malformed=True``.
-    """
+def _split_command_parts_for_display(cmd: Any) -> tuple[list[str], bool]:
+    """Splits an access_token_command for redacted display, retaining valid
+    prefix tokens when POSIX shell quoting fails so ``_redacted_command`` can
+    display safe leading flags and mask the malformed tail."""
     if cmd is None:
         return [], False
     if isinstance(cmd, str):
@@ -935,6 +929,19 @@ def _split_command_parts(cmd: Any) -> tuple[list[str], bool]:
             return [], True
         return list(cmd), False
     return [], True
+
+
+def _split_command_parts(cmd: Any) -> tuple[list[str], bool]:
+    """Splits an access_token_command into valid argv parts plus a malformed flag.
+
+    Returns ``([], True)`` whenever shell quoting is invalid, a quoted-empty
+    executable (e.g. ``'""'``) is supplied, or a wrong-type / invalid-element
+    value is provided (matching ``config.py`` and ``drainer.py``).
+    """
+    parts, malformed = _split_command_parts_for_display(cmd)
+    if malformed:
+        return [], True
+    return parts, False
 
 
 def _command_parts(cmd: Any) -> list[str]:
@@ -1082,7 +1089,7 @@ _MAX_ADC_FILE_BYTES = 65_536
 
 def _redacted_command(cmd: Any) -> list[str]:
     from_sequence = isinstance(cmd, (list, tuple))
-    parts, malformed = _split_command_parts(cmd)
+    parts, malformed = _split_command_parts_for_display(cmd)
     if not parts and not malformed:
         return []
     out: list[str] = []

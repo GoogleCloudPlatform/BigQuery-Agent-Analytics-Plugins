@@ -1727,6 +1727,7 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertTrue(
                 any("invalid shell quoting" in w.lower() for w in resolved.warnings)
             )
+            self.assertEqual(bqaa_agy._split_command_parts(raw_bad_cmd), ([], True))
             self.assertEqual(bqaa_agy._command_parts(raw_bad_cmd), [])
             redacted = bqaa_agy._redacted_command(raw_bad_cmd)
             self.assertEqual(redacted, ["token-helper", "--api-key", "[REDACTED]"])

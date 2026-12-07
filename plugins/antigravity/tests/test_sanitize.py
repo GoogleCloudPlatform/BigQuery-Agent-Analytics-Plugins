@@ -7505,19 +7505,44 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     # prefix-free tokens (not matched standalone by generic token detectors)
     # must fold and redact cleanly on the row path and redact_diagnostic.
     hex32 = "3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c"
+    hex32_b = "9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a49"
     hex40 = "3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c11223344"
     hex64 = hex32 + "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    alpha16 = "abcdefghijklmnop"
     b64_neg = "YIIFhQYGKwYBBQUCoIIFeTCCBXWgJDAiBgkqhkiC9xIBAgIG"
     digest_resp = "9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a49"
     # Verify standalone prefix-free secrets are NOT redacted without header context.
-    for standalone in (hex32, hex40, hex64, b64_neg, digest_resp):
+    for standalone in (hex32, hex32_b, hex40, hex64, alpha16, b64_neg, digest_resp):
       self.assertEqual(sanitize.redact_text(standalone), standalone)
 
-    jwt_tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig"
-    wrapped_jwt = sanitize.redact_text(f"Authorization: Bearer\n{jwt_tok}\nstatus=200")
-    self.assertNotIn("eyJhbGci", wrapped_jwt)
-    self.assertIn("Authorization: Bearer\n[REDACTED]", wrapped_jwt)
-    self.assertIn("status=200", wrapped_jwt)
+    short_jwt = (
+        "eyJhbGciOi"
+        + "JIUzI1NiIsInR5cCI6IkpXVCJ9."
+        + "eyJzdWIiOi"
+        + "IxMjM0NTY3ODkwIn0."
+        + "sig"
+    )
+    self.assertEqual(sanitize.redact_text(short_jwt), short_jwt)
+    wrapped_short_jwt = sanitize.redact_text(
+        f"Authorization: Bearer\n{short_jwt}\nstatus=200"
+    )
+    self.assertNotIn(short_jwt, wrapped_short_jwt)
+    self.assertIn("Authorization: Bearer\n[REDACTED]", wrapped_short_jwt)
+    self.assertIn("status=200", wrapped_short_jwt)
+
+    full_jwt = (
+        "eyJhbGciOi"
+        + "JIUzI1NiJ9."
+        + "eyJzdWIiOi"
+        + "IxMjM0NTY3ODkwIn0."
+        + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    wrapped_full_jwt = sanitize.redact_text(
+        f"Authorization: Bearer\n{full_jwt}\nstatus=200"
+    )
+    self.assertNotIn(full_jwt, wrapped_full_jwt)
+    self.assertIn("Authorization: Bearer\n[REDACTED:jwt]", wrapped_full_jwt)
+    self.assertIn("status=200", wrapped_full_jwt)
 
     col0_cookie = sanitize.redact_text("Cookie:\nsid=SECRET_COL0_1; other=SECRET_COL0_2\nstatus=200")
     self.assertNotIn("SECRET_COL0_1", col0_cookie)
@@ -7527,9 +7552,26 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
 
     col0_cred_cases = (
         ("col0_x_api_key_hex32", f"X-Api-Key:\n{hex32}\nstatus=200", hex32, "status=200"),
+        ("col0_x_api_key_alpha16", f"X-Api-Key:\n{alpha16}\nstatus=200", alpha16, "status=200"),
+        ("col0_x_api_key_token_hex32", f"X-Api-Key:\nToken {hex32}", hex32, ""),
+        ("col0_x_api_key_token_alpha16", f"X-Api-Key:\nToken {alpha16}", alpha16, ""),
         ("col0_auth_token_scheme", f"Authorization:\nToken {hex32}", hex32, ""),
+        ("col0_auth_token_alpha16", f"Authorization:\nToken {alpha16}", alpha16, ""),
         ("col0_auth_lowercase_token_hex40", f"Authorization:\ntoken {hex40}", hex40, ""),
         ("equal_indent_auth_token", f"   Authorization:\n   Token {hex32}", hex32, ""),
+        ("doubly_wrapped_bearer", f"Authorization:\nBearer\n{hex32}", hex32, ""),
+        ("doubly_wrapped_basic", f"Authorization:\nBasic\n{hex32}", hex32, ""),
+        ("doubly_wrapped_token", f"Authorization:\nToken\n{hex32}", hex32, ""),
+        ("doubly_wrapped_custom_scheme", f"Authorization:\nCustom\n{hex32}", hex32, ""),
+        ("doubly_wrapped_alpha16", f"Authorization:\nBearer\n{alpha16}", alpha16, ""),
+        ("doubly_wrapped_equal_indent", f"   Authorization:\n   Bearer\n   {hex32}", hex32, ""),
+        ("doubly_wrapped_proxy_bearer", f"Proxy-Authorization:\nBearer\n{hex32}", hex32, ""),
+        (
+            "doubly_wrapped_bearer_preserves_line4_prose",
+            f"Authorization:\nBearer\n{hex32}\nplease retry the request",
+            hex32,
+            "please retry the request",
+        ),
         ("col0_proxy_auth_bot", f"Proxy-Authorization:\nBot {hex32}", hex32, ""),
         ("col0_proxy_auth_token", f"Proxy-Authorization:\nToken {hex32}", hex32, ""),
         ("col0_auth_apikey_scheme", f"Authorization:\nApiKey {hex32}", hex32, ""),
@@ -7590,6 +7632,36 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"      Set-Cookie:\n      - JSESSIONID={hex32}; Path=/; HttpOnly",
             hex32,
             "Path=/; HttpOnly",
+        ),
+        (
+            "vcr_2item_set_cookie_second_item",
+            f"      Set-Cookie:\n      - a={hex32}; Path=/\n      - b={hex32_b}; HttpOnly",
+            hex32_b,
+            "HttpOnly",
+        ),
+        (
+            "indented_yaml_list_x_api_key_short_second",
+            f"X-Api-Key:\n  - {hex32}\n  - letmein",
+            "letmein",
+            "",
+        ),
+        (
+            "deep_indented_yaml_list_x_api_key_short_second",
+            f"    X-Api-Key:\n        - {hex32}\n        - letmein",
+            "letmein",
+            "",
+        ),
+        (
+            "indented_yaml_list_auth_token_short_second",
+            f"Authorization:\n  - Token {hex32}\n  - Token letmein",
+            "letmein",
+            "",
+        ),
+        (
+            "vcr_mixed_cred_then_prose_bullet",
+            f"X-Api-Key:\n- {hex32}\n- please rotate soon",
+            hex32,
+            "- please rotate soon",
         ),
         (
             "vcr_x_auth_token",
@@ -7664,11 +7736,19 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ss = sanitize.sanitize_string(raw_cred)
         sv = sanitize.sanitize_value({"out": raw_cred})["out"]
         rd = sanitize.redact_diagnostic(raw_cred)
-        for out in (rt, ss, sv, rd):
+        for out_label, out in (("rt", rt), ("ss", ss), ("sv", sv), ("rd", rd)):
           self.assertNotIn(secret, out)
           self.assertIn("[REDACTED]", out)
-          if keep:
+          if keep and out_label != "rd":
             self.assertIn(keep, out)
+
+    # Diagnostic path also masks multi-item column-0 YAML lists completely.
+    diag_multi_yaml = sanitize.redact_diagnostic(
+        f"X-Api-Key:\n- {hex32}\n- {hex32_b}"
+    )
+    self.assertNotIn(hex32, diag_multi_yaml)
+    self.assertNotIn(hex32_b, diag_multi_yaml)
+    self.assertIn("[REDACTED]", diag_multi_yaml)
 
     # Ordinary column-0 and equal-indent prose lines after bare/empty sensitive
     # headers (including list-marked prose) MUST NOT be swallowed on the row path.
@@ -7676,9 +7756,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("empty_api_key_column0_prose", "X-Api-Key:\nhello public world"),
         ("equal_indent_api_key_prose", "  X-Api-Key:\n  hello public world"),
         ("bare_bearer_column0_prose", "Authorization: Bearer\nplease retry the request"),
+        ("doubly_wrapped_bearer_prose", "Authorization:\nBearer\nplease retry the request"),
+        ("doubly_wrapped_custom_prose", "Authorization:\nCustom\nplease retry the request"),
         ("empty_auth_column0_prose", "Authorization:\nplease retry the request"),
         ("empty_api_key_not_configured", "X-Api-Key:\nnot configured"),
+        ("single_word_unconfigured", "X-Api-Key:\nunconfigured"),
         ("dash_not_configured", "X-Api-Key:\n- not configured"),
+        ("markdown_2item_prose_bullets", "X-Api-Key:\n- not configured\n- please set in env"),
         ("vcr_dash_not_configured", "      X-Api-Key:\n      - not configured"),
         ("vcr_quoted_sq_prose", "      X-Api-Key:\n      - 'Not configured'"),
         ("dash_hello_prose", "X-Api-Key:\n- hello public world"),
@@ -7809,6 +7893,15 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
   def test_wrapped_auth_trailing_close_brackets_scale_linearly(self) -> None:
     """Trailing ']' runs after wrapped Bearer/Basic tokens stay O(n) without
     quadratic rfind('[REDACTED', start, pos) blowup."""
+    def _min_elapsed(fn: Callable[[], str], reps: int = 3) -> tuple[float, str]:
+      best = float("inf")
+      last_out = ""
+      for _ in range(reps):
+        t0 = time.monotonic()
+        last_out = fn()
+        best = min(best, time.monotonic() - t0)
+      return best, last_out
+
     for label, prefix in (
         ("bearer_spaces_brackets", "Authorization: Bearer\n  x"),
         ("proxy_basic_tab_brackets", "Proxy-Authorization: Basic\n\tx"),
@@ -7817,12 +7910,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         small_payload = prefix + ("]" * 24_000)
         large_payload = prefix + ("]" * 96_000)
 
-        t0 = time.monotonic()
-        out_rt_small = sanitize.redact_text(small_payload)
-        dt_rt_small = time.monotonic() - t0
-        t1 = time.monotonic()
-        out_rt_large = sanitize.redact_text(large_payload)
-        dt_rt_large = time.monotonic() - t1
+        dt_rt_small, out_rt_small = _min_elapsed(
+            lambda p=small_payload: sanitize.redact_text(p)
+        )
+        dt_rt_large, out_rt_large = _min_elapsed(
+            lambda p=large_payload: sanitize.redact_text(p)
+        )
 
         self.assertIn("[REDACTED]", out_rt_small)
         self.assertIn("[REDACTED]", out_rt_large)
@@ -7833,16 +7926,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         )
         self.assertLessEqual(
             dt_rt_large,
-            max(dt_rt_small * 10.0, 0.5),
+            max(dt_rt_small * 6.5, 0.25),
             f"{label} redact_text scaled super-linearly: 24k={dt_rt_small:.3f}s, 96k={dt_rt_large:.3f}s",
         )
 
-        t2 = time.monotonic()
-        out_ss_small = sanitize.sanitize_string(small_payload, max_chars=0)
-        dt_ss_small = time.monotonic() - t2
-        t3 = time.monotonic()
-        out_ss_large = sanitize.sanitize_string(large_payload, max_chars=0)
-        dt_ss_large = time.monotonic() - t3
+        dt_ss_small, out_ss_small = _min_elapsed(
+            lambda p=small_payload: sanitize.sanitize_string(p, max_chars=0)
+        )
+        dt_ss_large, out_ss_large = _min_elapsed(
+            lambda p=large_payload: sanitize.sanitize_string(p, max_chars=0)
+        )
 
         self.assertIn("[REDACTED]", out_ss_small)
         self.assertIn("[REDACTED]", out_ss_large)
@@ -7853,7 +7946,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         )
         self.assertLessEqual(
             dt_ss_large,
-            max(dt_ss_small * 10.0, 0.5),
+            max(dt_ss_small * 6.5, 0.25),
             f"{label} sanitize_string scaled super-linearly: 24k={dt_ss_small:.3f}s, 96k={dt_ss_large:.3f}s",
         )
 

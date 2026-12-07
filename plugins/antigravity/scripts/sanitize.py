@@ -2104,6 +2104,57 @@ def _is_sibling_http_header_line(
   )
 
 
+_ROW_KNOWN_AUTH_SCHEMES = frozenset({
+    "bearer",
+    "basic",
+    "token",
+    "digest",
+    "oauth",
+    "bot",
+    "apikey",
+    "api-key",
+    "key",
+    "secret",
+    "ssws",
+    "negotiate",
+    "ntlm",
+    "hawk",
+    "vapid",
+    "hoba",
+    "mutual",
+    "scram-sha-256",
+    "aws4-hmac-sha256",
+})
+_ROW_PROSE_SINGLE_WORDS = frozenset({
+    "unconfigured",
+    "unavailable",
+    "unauthorized",
+    "configuration",
+    "authenticated",
+    "authentication",
+    "authorization",
+    "unauthenticated",
+    "placeholder",
+    "unspecified",
+})
+
+
+def _is_row_cred_token(tok: str, *, allow_long_alpha: bool = False) -> bool:
+  """True when a wrapped row-path token looks like a credential rather than prose."""
+  if not tok:
+    return False
+  if _looks_like_wrapped_cred_fragment(tok):
+    return True
+  if (
+      allow_long_alpha
+      and len(tok) >= 12
+      and tok.isalpha()
+      and tok.lower() not in _ROW_PROSE_SINGLE_WORDS
+  ):
+    return True
+  return False
+
+
 def _is_row_unindented_header_cont(
     text: str, content_start: int, line_stop: int, header: str
 ) -> bool:
@@ -2142,12 +2193,15 @@ def _is_row_unindented_header_cont(
   tok_end = pos
   while tok_end < trimmed_end and not _is_horiz_ws(text[tok_end]):
     tok_end += 1
+  single_token = tok_end == trimmed_end
   clean_end = _strip_trailing_cred_punct_end(text, pos, tok_end)
   first_is_cred = (
       _REDACTED_VALUE_RE.fullmatch(text, pos, tok_end) is not None
       or (
           clean_end > pos
-          and _looks_like_wrapped_cred_fragment(text[pos:clean_end])
+          and _is_row_cred_token(
+              text[pos:clean_end], allow_long_alpha=single_token
+          )
       )
   )
   if header in ("cookie", "set-cookie"):
@@ -2157,15 +2211,22 @@ def _is_row_unindented_header_cont(
     return first_is_cred
   if first_is_cred:
     return True
-  if tok_end < trimmed_end and header in ("authorization", "proxy-authorization"):
-    if _BEARER_BASIC_RE.match(text, pos, trimmed_end) is not None:
+  if tok_end < trimmed_end:
+    is_auth_hdr = header in ("authorization", "proxy-authorization")
+    if is_auth_hdr and _BEARER_BASIC_RE.match(text, pos, trimmed_end) is not None:
       return True
-    if _AUTH_SCHEME_ONLY_RE.fullmatch(text, pos, tok_end) is not None:
+    tok1_low = text[pos:clean_end].lower() if clean_end > pos else ""
+    scheme_ok = (
+        _AUTH_SCHEME_ONLY_RE.fullmatch(text, pos, tok_end) is not None
+        if is_auth_hdr
+        else tok1_low in _ROW_KNOWN_AUTH_SCHEMES
+    )
+    if scheme_ok:
       tok2_start = tok_end
       while tok2_start < trimmed_end and _is_horiz_ws(text[tok2_start]):
         tok2_start += 1
       if tok2_start < trimmed_end:
-        if (
+        if is_auth_hdr and (
             _AUTH_PARAM_EQ_HEAD_RE.match(text, tok2_start, trimmed_end)
             is not None
         ):
@@ -2178,11 +2239,80 @@ def _is_row_unindented_header_cont(
         tok2_clean_end = _strip_trailing_cred_punct_end(
             text, tok2_start, tok2_end
         )
-        if tok2_clean_end > tok2_start and _looks_like_wrapped_cred_fragment(
-            text[tok2_start:tok2_clean_end]
+        if tok2_clean_end > tok2_start and _is_row_cred_token(
+            text[tok2_start:tok2_clean_end],
+            allow_long_alpha=(tok2_end == trimmed_end),
         ):
           return True
   return False
+
+
+def _is_row_bare_scheme_followed_by_cred(
+    text: str,
+    wrap_start: int,
+    wrap_line_end: int,
+    wrap_limit: int,
+    base_indent: int,
+    header: str,
+    header_re: re.Pattern[str],
+) -> bool:
+  """True when an empty Authorization header wraps to a bare scheme line whose
+  immediate next line is an indented or credential-shaped value."""
+  if header not in ("authorization", "proxy-authorization"):
+    return False
+  trimmed_end = wrap_line_end
+  while trimmed_end > wrap_start and _is_horiz_ws(text[trimmed_end - 1]):
+    trimmed_end -= 1
+  if trimmed_end <= wrap_start:
+    return False
+  pos = wrap_start
+  if (
+      pos + 1 < trimmed_end
+      and text[pos] in "-*+>|:"
+      and _is_horiz_ws(text[pos + 1])
+  ):
+    pos += 1
+    while pos < trimmed_end and _is_horiz_ws(text[pos]):
+      pos += 1
+  if pos < trimmed_end and text[pos] in ('"', "'"):
+    pos += 1
+    while pos < trimmed_end and _is_horiz_ws(text[pos]):
+      pos += 1
+  if pos >= trimmed_end:
+    return False
+  tok_end = pos
+  while tok_end < trimmed_end and not _is_horiz_ws(text[tok_end]):
+    tok_end += 1
+  if tok_end != trimmed_end:
+    return False
+  clean_end = _strip_trailing_cred_punct_end(text, pos, tok_end)
+  if clean_end <= pos or _AUTH_SCHEME_ONLY_RE.fullmatch(text, pos, clean_end) is None:
+    return False
+  brk = wrap_line_end
+  while brk < wrap_limit and _is_horiz_ws(text[brk]):
+    brk += 1
+  if brk >= wrap_limit or text[brk] not in "\r\n":
+    return False
+  if text[brk] == "\r" and brk + 1 < wrap_limit and text[brk + 1] == "\n":
+    l3_line_start = brk + 2
+  else:
+    l3_line_start = brk + 1
+  l3_start = l3_line_start
+  while l3_start < wrap_limit and _is_horiz_ws(text[l3_start]):
+    l3_start += 1
+  if l3_start >= wrap_limit or text[l3_start] in "\r\n":
+    return False
+  l3_indent = l3_start - l3_line_start
+  if _is_sibling_http_header_line(
+      text, l3_start, wrap_limit, l3_indent, base_indent, header_re
+  ):
+    return False
+  if _LOG_PREFIX_LINE_RE.match(text, l3_start, wrap_limit) is not None:
+    return False
+  if l3_indent > base_indent:
+    return True
+  l3_end = min(_line_stop(text, l3_start), wrap_limit)
+  return _is_row_unindented_header_cont(text, l3_start, l3_end, header)
 
 
 def _collect_sensitive_header_spans(
@@ -2285,12 +2415,14 @@ def _collect_sensitive_header_spans(
         if next_nul < hdr_stop:
           hdr_stop = next_nul
           clamped_by_nul = True
+    in_yaml_list = False
+    yaml_list_indent = 0
     if hdr_stop <= start:
       if allow_wrapped_value and not clamped_by_nul:
-        # In redact_diagnostic, a header whose value wrapped onto the next line
-        # (e.g. "X-Api-Key:\n<secret>" or "Cookie:\nsid=<secret>") has an empty
-        # first line; cross strictly ONE line break (\r\n, \n, or \r) so a
-        # blank line or subsequent HTTP header terminates an empty header.
+        # A header whose value wrapped onto the next line (e.g.
+        # "X-Api-Key:\n<secret>" or "Cookie:\nsid=<secret>") has an empty first
+        # line; cross strictly ONE line break (\r\n, \n, or \r) so a blank line
+        # or subsequent HTTP header terminates an empty header.
         wrap_limit = next_nul
         brk = start
         while brk < wrap_limit and _is_horiz_ws(text[brk]):
@@ -2322,8 +2454,24 @@ def _collect_sensitive_header_spans(
             wrap_line_end = min(_line_stop(text, wrap_start), wrap_limit)
             wrap_ok = _is_row_unindented_header_cont(
                 text, wrap_start, wrap_line_end, header
+            ) or _is_row_bare_scheme_followed_by_cred(
+                text,
+                wrap_start,
+                wrap_line_end,
+                wrap_limit,
+                base_indent,
+                header,
+                header_re,
             )
           if wrap_ok:
+            if (
+                wrap_indent <= base_indent
+                and text[wrap_start] == "-"
+                and wrap_start + 1 < wrap_limit
+                and _is_horiz_ws(text[wrap_start + 1])
+            ):
+              in_yaml_list = True
+              yaml_list_indent = wrap_indent
             ctx.advance_to(text, wrap_start)
             if saved_quote_stack and not ctx.quote_stack:
               ctx.quote_stack[:] = saved_quote_stack
@@ -2497,6 +2645,13 @@ def _collect_sensitive_header_spans(
             rejected_scheme_wrap = True
           break
         next_indent = content_start - line_start
+        is_yaml_list_cont = (
+            in_yaml_list
+            and next_indent == yaml_list_indent
+            and content_start + 1 < next_nul
+            and text[content_start] == "-"
+            and _is_horiz_ws(text[content_start + 1])
+        )
         if strict_row_wrap and next_indent <= base_indent:
           next_line_end = min(_line_stop(text, content_start), next_nul)
           if not _is_row_unindented_header_cont(
@@ -2541,7 +2696,10 @@ def _collect_sensitive_header_spans(
           return auth_has_eq
 
         if not (
-            next_indent > base_indent or ends_with_delim or auth_scheme_only
+            next_indent > base_indent
+            or ends_with_delim
+            or auth_scheme_only
+            or is_yaml_list_cont
         ):
           kv_cand = _match_diag_kv_prefix(
               text, content_start, next_nul, closer
