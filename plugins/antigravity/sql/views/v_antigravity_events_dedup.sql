@@ -66,9 +66,9 @@
 --      `is_hook_fallback = TRUE`. Current hook fallback writers populate
 --      `step_index` and/or `call_index` on `PostInvocation` fallback rows,
 --      while transcript `PLANNER_RESPONSE` rows carry `step_index`,
---      `call_index`, and `call_index_inferred` (`false` when confirmed) so
---      late-flush pairs collapse cleanly (and when a matched transcript omits
---      `model`, `model` is filled from the unambiguous matched hook while
+--      `call_index`, and `call_index_inferred` (`false` when confirmed) when
+--      resolved so late-flush pairs collapse cleanly (and when a matched
+--      transcript omits `model`, `model` is filled from the unambiguous matched hook while
 --      keeping the transcript's identity and tokens); older rows that omit
 --      correlation IDs stay visible, with model-less fallbacks filtered from
 --      `v_antigravity_daily_usage_by_model` via `is_hook_fallback`.
