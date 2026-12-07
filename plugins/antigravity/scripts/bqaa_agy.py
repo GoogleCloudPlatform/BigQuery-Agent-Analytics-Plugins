@@ -493,25 +493,18 @@ def _resolve_config(
                 cfg.tags.update({str(k): str(v) for k, v in val.items()})
                 applied = True
             elif key == "access_token_command":
-                if isinstance(val, (list, tuple)):
-                    parts = [str(p) for p in val if str(p)]
-                    if parts:
-                        cfg.access_token_command = parts
-                        cfg.access_token_command_malformed = False
-                        applied = True
-                elif isinstance(val, str) and val.strip():
-                    parts, malformed = _split_command_parts(val)
-                    if malformed:
-                        cfg.access_token_command = []
-                        cfg.access_token_command_malformed = True
-                        cfg.warnings.append(
-                            "Ignored access_token_command: invalid shell quoting"
-                        )
-                        applied = True
-                    elif parts:
-                        cfg.access_token_command = parts
-                        cfg.access_token_command_malformed = False
-                        applied = True
+                parts, malformed = _split_command_parts(val)
+                if malformed:
+                    cfg.access_token_command = []
+                    cfg.access_token_command_malformed = True
+                    cfg.warnings.append(
+                        "Ignored access_token_command: invalid shell quoting or type"
+                    )
+                    applied = True
+                elif parts:
+                    cfg.access_token_command = parts
+                    cfg.access_token_command_malformed = False
+                    applied = True
             elif key == "access_token_command_malformed":
                 continue
             elif hasattr(cfg, key):
@@ -559,14 +552,15 @@ def _resolve_config(
             env_layer[attr] = flag
     cmd_env = active_env.get("BQAA_ACCESS_TOKEN_COMMAND", "").strip()
     if cmd_env:
-        try:
-            env_layer["access_token_command"] = shlex.split(cmd_env)
-        except ValueError:
+        parts, malformed = _split_command_parts(cmd_env)
+        if malformed:
             cfg.access_token_command = []
             cfg.access_token_command_malformed = True
             cfg.warnings.append(
-                "Ignored BQAA_ACCESS_TOKEN_COMMAND: invalid shell quoting"
+                "Ignored BQAA_ACCESS_TOKEN_COMMAND: invalid shell quoting or type"
             )
+        elif parts:
+            env_layer["access_token_command"] = parts
     if env_layer:
         _apply_layer(env_layer, "env")
 
@@ -906,10 +900,14 @@ def _split_command_parts(cmd: Any) -> tuple[list[str], bool]:
     """Splits an access_token_command into valid argv parts plus a malformed flag.
 
     For shell-style strings, parses token-by-token with POSIX ``shlex`` so valid
-    prefix tokens stay intact while any unclosed quote or trailing escape halts
-    splitting and signals ``malformed=True`` instead of re-splitting raw quote
-    contents on whitespace.
+    prefix tokens stay intact while any unclosed quote, trailing escape, or
+    quoted-empty executable (e.g. ``'""'``) signals ``malformed=True`` instead
+    of re-splitting raw quote contents on whitespace. Wrong-type values (e.g.
+    ``int``, ``bool``, ``dict``) and lists with non-string or empty executable
+    elements also signal ``malformed=True``.
     """
+    if cmd is None:
+        return [], False
     if isinstance(cmd, str):
         if not cmd.strip():
             return [], False
@@ -925,10 +923,18 @@ def _split_command_parts(cmd: Any) -> tuple[list[str], bool]:
             if tok == lex.eof:
                 break
             parts.append(tok)
+        if not parts or not parts[0].strip():
+            return [], True
         return parts, False
     if isinstance(cmd, (list, tuple)):
-        return [str(part) for part in cmd if str(part)], False
-    return [], False
+        if not cmd:
+            return [], False
+        if not all(isinstance(part, str) for part in cmd):
+            return [], True
+        if not cmd[0].strip():
+            return [], True
+        return list(cmd), False
+    return [], True
 
 
 def _command_parts(cmd: Any) -> list[str]:

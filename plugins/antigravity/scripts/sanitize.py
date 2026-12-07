@@ -2104,6 +2104,87 @@ def _is_sibling_http_header_line(
   )
 
 
+def _is_row_unindented_header_cont(
+    text: str, content_start: int, line_stop: int, header: str
+) -> bool:
+  """True when an unindented line after a sensitive header looks like a header value.
+
+  Used on the stored-row path (``redact_text`` / ``sanitize_string``) so
+  ordinary column-0 multi-word prose (e.g. ``X-Api-Key:\\nhello public world``,
+  ``Authorization: Bearer\\nplease retry the request``) is preserved while
+  unindented credential tokens (standalone or followed by trailing words /
+  comments), VCR/YAML/Markdown list-marker values (``- ``, ``* ``, ``+ ``,
+  ``> ``, ``| ``, ``: ``), auth schemes with credentials or parameters, and
+  cookie pairs still fold. Unindented lines starting with arbitrary prose words
+  are deliberately preserved on the row path (``redact_diagnostic`` still masks
+  them).
+  """
+  trimmed_end = line_stop
+  while trimmed_end > content_start and _is_horiz_ws(text[trimmed_end - 1]):
+    trimmed_end -= 1
+  if trimmed_end <= content_start:
+    return False
+  pos = content_start
+  if (
+      pos + 1 < trimmed_end
+      and text[pos] in "-*+>|:"
+      and _is_horiz_ws(text[pos + 1])
+  ):
+    pos += 1
+    while pos < trimmed_end and _is_horiz_ws(text[pos]):
+      pos += 1
+  if pos < trimmed_end and text[pos] in ('"', "'"):
+    pos += 1
+    while pos < trimmed_end and _is_horiz_ws(text[pos]):
+      pos += 1
+  if pos >= trimmed_end:
+    return False
+  tok_end = pos
+  while tok_end < trimmed_end and not _is_horiz_ws(text[tok_end]):
+    tok_end += 1
+  clean_end = _strip_trailing_cred_punct_end(text, pos, tok_end)
+  first_is_cred = (
+      _REDACTED_VALUE_RE.fullmatch(text, pos, tok_end) is not None
+      or (
+          clean_end > pos
+          and _looks_like_wrapped_cred_fragment(text[pos:clean_end])
+      )
+  )
+  if header in ("cookie", "set-cookie"):
+    m_ck = _COOKIE_NAME_RE.match(text, pos, tok_end)
+    if m_ck is not None and m_ck.end() < tok_end and text[m_ck.end()] == "=":
+      return True
+    return first_is_cred
+  if first_is_cred:
+    return True
+  if tok_end < trimmed_end and header in ("authorization", "proxy-authorization"):
+    if _BEARER_BASIC_RE.match(text, pos, trimmed_end) is not None:
+      return True
+    if _AUTH_SCHEME_ONLY_RE.fullmatch(text, pos, tok_end) is not None:
+      tok2_start = tok_end
+      while tok2_start < trimmed_end and _is_horiz_ws(text[tok2_start]):
+        tok2_start += 1
+      if tok2_start < trimmed_end:
+        if (
+            _AUTH_PARAM_EQ_HEAD_RE.match(text, tok2_start, trimmed_end)
+            is not None
+        ):
+          return True
+        tok2_end = tok2_start
+        while tok2_end < trimmed_end and not _is_horiz_ws(text[tok2_end]):
+          tok2_end += 1
+        if _REDACTED_VALUE_RE.fullmatch(text, tok2_start, tok2_end) is not None:
+          return True
+        tok2_clean_end = _strip_trailing_cred_punct_end(
+            text, tok2_start, tok2_end
+        )
+        if tok2_clean_end > tok2_start and _looks_like_wrapped_cred_fragment(
+            text[tok2_start:tok2_clean_end]
+        ):
+          return True
+  return False
+
+
 def _collect_sensitive_header_spans(
     text: str,
     earlier_intervals: list[tuple[int, int]] | None = None,
@@ -2111,6 +2192,7 @@ def _collect_sensitive_header_spans(
     nul_bounds: tuple[int, ...] = (),
     *,
     allow_wrapped_value: bool = False,
+    strict_row_wrap: bool = False,
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects O(n) sensitive HTTP header value spans on ``text``."""
   spans: list[tuple[int, int, str, int, int]] = []
@@ -2222,7 +2304,7 @@ def _collect_sensitive_header_spans(
           while wrap_start < wrap_limit and _is_horiz_ws(text[wrap_start]):
             wrap_start += 1
           wrap_indent = wrap_start - wrap_line_start
-          if (
+          wrap_ok = (
               wrap_start < wrap_limit
               and text[wrap_start] not in "\r\n"
               and not _is_sibling_http_header_line(
@@ -2235,7 +2317,13 @@ def _collect_sensitive_header_spans(
               )
               and _LOG_PREFIX_LINE_RE.match(text, wrap_start, wrap_limit)
               is None
-          ):
+          )
+          if wrap_ok and strict_row_wrap and wrap_indent <= base_indent:
+            wrap_line_end = min(_line_stop(text, wrap_start), wrap_limit)
+            wrap_ok = _is_row_unindented_header_cont(
+                text, wrap_start, wrap_line_end, header
+            )
+          if wrap_ok:
             ctx.advance_to(text, wrap_start)
             if saved_quote_stack and not ctx.quote_stack:
               ctx.quote_stack[:] = saved_quote_stack
@@ -2398,17 +2486,23 @@ def _collect_sensitive_header_spans(
             if _AUTH_SCHEME_ONLY_RE.fullmatch(cur_val_s) is not None:
               auth_scheme_only = True
         if line_start >= next_nul or text[line_start] in "\r\n":
-          if auth_scheme_only:
+          if auth_scheme_only and not strict_row_wrap:
             rejected_scheme_wrap = True
           break
         content_start = line_start
         while content_start < next_nul and _is_horiz_ws(text[content_start]):
           content_start += 1
         if content_start >= next_nul or text[content_start] in "\r\n":
-          if auth_scheme_only:
+          if auth_scheme_only and not strict_row_wrap:
             rejected_scheme_wrap = True
           break
         next_indent = content_start - line_start
+        if strict_row_wrap and next_indent <= base_indent:
+          next_line_end = min(_line_stop(text, content_start), next_nul)
+          if not _is_row_unindented_header_cont(
+              text, content_start, next_line_end, header
+          ):
+            break
         auth_param_cont = False
         mid_value_wrap = False
         prev_mid_long_token = False
@@ -2501,14 +2595,14 @@ def _collect_sensitive_header_spans(
         if not colon_cookie_delim and _is_sibling_http_header_line(
             text, content_start, next_nul, next_indent, base_indent, header_re
         ):
-          if auth_scheme_only:
+          if auth_scheme_only and not strict_row_wrap:
             rejected_scheme_wrap = True
           break
         if (
             _LOG_PREFIX_LINE_RE.match(text, content_start, next_nul)
             is not None
         ):
-          if auth_scheme_only:
+          if auth_scheme_only and not strict_row_wrap:
             rejected_scheme_wrap = True
           break
         leading_cookie_delim = False
@@ -2517,11 +2611,13 @@ def _collect_sensitive_header_spans(
               (closer and text.startswith(closer, content_start, next_nul))
               or text[content_start] in ")}],;"
           ):
-            rejected_scheme_wrap = True
+            if not strict_row_wrap:
+              rejected_scheme_wrap = True
             break
           kv_key = _match_diag_kv_prefix(text, content_start, next_nul, closer)
           if kv_key in _DIAG_STOP_KEYS:
-            rejected_scheme_wrap = True
+            if not strict_row_wrap:
+              rejected_scheme_wrap = True
             break
         elif mid_value_wrap:
           leading_cookie_delim = (
@@ -2578,7 +2674,7 @@ def _collect_sensitive_header_spans(
           ctx.quote_open_positions[:] = saved_quote_open_positions
         next_hdr_stop = min(max(content_start, ctx.trimmed_line_stop), next_nul)
         if next_hdr_stop <= content_start:
-          if auth_scheme_only:
+          if auth_scheme_only and not strict_row_wrap:
             rejected_scheme_wrap = True
           break
         next_end = _header_value_stop(
@@ -3164,7 +3260,7 @@ def _collect_sensitive_header_spans(
               continue
             tok_end = _strip_trailing_cred_punct_end(text, scan, k)
             if tok_end == scan:
-              if auth_scheme_only and last_tok_end == content_start:
+              if auth_scheme_only and last_tok_end == content_start and not strict_row_wrap:
                 rejected_scheme_wrap = True
               break
             if k == next_end and tok_end < k and (
@@ -3216,7 +3312,7 @@ def _collect_sensitive_header_spans(
               ):
                 break
           if last_tok_end == content_start:
-            if auth_scheme_only:
+            if auth_scheme_only and not strict_row_wrap:
               rejected_scheme_wrap = True
             break
           end = last_tok_end
@@ -4663,6 +4759,7 @@ def _collect_redaction_spans(
     nul_bounds: tuple[int, ...] = (),
     include_headers: bool = True,
     allow_wrapped_header_value: bool = False,
+    strict_row_wrap: bool = False,
 ) -> tuple[list[tuple[int, int, str, int, int]], bool, int]:
   """Collects all O(n) redaction spans on ``text`` for single-pass splicing."""
   nul_bounds_set = frozenset(nul_bounds) if nul_bounds else frozenset()
@@ -5065,6 +5162,7 @@ def _collect_redaction_spans(
             all_bounds,
             nul_bounds,
             allow_wrapped_value=allow_wrapped_header_value,
+            strict_row_wrap=strict_row_wrap,
         )
     )
     spans.extend(
@@ -5214,12 +5312,14 @@ def _redact_text_core(
     *,
     include_headers: bool = True,
     allow_wrapped_header_value: bool = False,
+    strict_row_wrap: bool = False,
 ) -> str:
   """Single-pass linear-time redaction on text free of ANSI/inline controls."""
   spans, trunc, dropped = _collect_redaction_spans(
       text,
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
+      strict_row_wrap=strict_row_wrap,
   )
   return _apply_merged_spans(text, spans, st, trunc, dropped)
 
@@ -5230,6 +5330,7 @@ def _collect_dual_view_spans(
     *,
     include_headers: bool = True,
     allow_wrapped_header_value: bool = False,
+    strict_row_wrap: bool = False,
 ) -> list[tuple[int, int, str, int, int]]:
   """Collects redaction spans across collapsed/spaced views in original coordinates."""
   if "\x1b" not in text and _INLINE_CONTROL_CHARS_RE.search(text) is None:
@@ -5237,6 +5338,7 @@ def _collect_dual_view_spans(
         text,
         include_headers=include_headers,
         allow_wrapped_header_value=allow_wrapped_header_value,
+        strict_row_wrap=strict_row_wrap,
     )
     if trunc:
       st.truncated = True
@@ -5254,6 +5356,7 @@ def _collect_dual_view_spans(
       nul_bounds=c_nul_bounds,
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
+      strict_row_wrap=strict_row_wrap,
   )
   s_spans, s_trunc, s_drop = _collect_redaction_spans(
       spaced,
@@ -5261,6 +5364,7 @@ def _collect_dual_view_spans(
       nul_bounds=s_nul_bounds,
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
+      strict_row_wrap=strict_row_wrap,
   )
   if c_trunc or s_trunc:
     st.truncated = True
@@ -5579,6 +5683,7 @@ def _redact_text_impl(
     *,
     include_headers: bool = True,
     allow_wrapped_header_value: bool = True,
+    strict_row_wrap: bool = True,
 ) -> str:
   """Single-pass linear-time redaction with optional header/mapping passes."""
   if not text:
@@ -5592,6 +5697,7 @@ def _redact_text_impl(
         st,
         include_headers=include_headers,
         allow_wrapped_header_value=allow_wrapped_header_value,
+        strict_row_wrap=strict_row_wrap,
     )
 
   # Dual-view O(n) path: collect spans on both the collapsed view (with
@@ -5604,6 +5710,7 @@ def _redact_text_impl(
       st,
       include_headers=include_headers,
       allow_wrapped_header_value=allow_wrapped_header_value,
+      strict_row_wrap=strict_row_wrap,
   )
   if all_spans:
     return _apply_merged_spans(text, all_spans, st)

@@ -862,7 +862,21 @@ class TokenProvider:
         oauth_token_url: str = OAUTH_TOKEN_URL,
         token_fetcher: Callable[[], str] | None = None,
     ) -> None:
-        self._access_token_command = [str(a) for a in access_token_command if str(a)]
+        if isinstance(access_token_command, (str, bytes, bytearray)) or not isinstance(
+            access_token_command, Sequence
+        ):
+            raise TypeError(
+                "access_token_command must be a sequence of string arguments, not "
+                + type(access_token_command).__name__
+            )
+        cmd_list = list(access_token_command)
+        if cmd_list and (
+            not all(isinstance(a, str) for a in cmd_list) or not cmd_list[0].strip()
+        ):
+            raise ValueError(
+                "access_token_command must contain string arguments with a non-empty executable"
+            )
+        self._access_token_command = cmd_list
         self._access_token_command_malformed = bool(access_token_command_malformed)
         self._env = env
         self._token_ttl_s = max(1.0, float(token_ttl_s))
@@ -1068,11 +1082,15 @@ class BigQueryRestClient:
         timeout = float(getattr(cfg, "http_timeout_s", DEFAULT_HTTP_TIMEOUT_S))
         raw_cmd = getattr(cfg, "access_token_command", ())
         cmd_malformed = bool(getattr(cfg, "access_token_command_malformed", False))
-        if isinstance(raw_cmd, (list, tuple)):
-            cmd = list(raw_cmd)
-        else:
-            cmd = []
-            if raw_cmd is not None and bool(str(raw_cmd).strip()):
+        cmd: list[str] = []
+        if raw_cmd is not None:
+            if isinstance(raw_cmd, (list, tuple)):
+                if raw_cmd:
+                    if not all(isinstance(item, str) for item in raw_cmd) or not raw_cmd[0].strip():
+                        cmd_malformed = True
+                    else:
+                        cmd = list(raw_cmd)
+            elif not (isinstance(raw_cmd, str) and not raw_cmd.strip()):
                 cmd_malformed = True
         provider = token_provider or TokenProvider(
             access_token_command=cmd,
