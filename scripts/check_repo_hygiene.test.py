@@ -774,13 +774,10 @@ class TestRenovateRuntimePins(unittest.TestCase):
                     rest = pattern[idx + 2 :]
                     if rest.startswith(":"):
                         pass
-                    elif rest.startswith(("P<", "<")) and not rest.startswith(
-                        ("<=", "<!")
-                    ):
-                        name_start = 2 if rest.startswith("P<") else 1
-                        name_end = rest.find(">", name_start)
+                    elif rest.startswith("P<"):
+                        name_end = rest.find(">", 2)
                         if name_end == -1 or not re.fullmatch(
-                            r"[A-Za-z0-9_]+", rest[name_start:name_end]
+                            r"[A-Za-z0-9_]+", rest[2:name_end]
                         ):
                             return False
                     else:
@@ -2260,7 +2257,34 @@ class TestRenovateRuntimePins(unittest.TestCase):
         | None = None,
     ) -> bool:
         """Return True unless *rule* is provably scoped outside GitHub Actions."""
-        wf_targets = workflow_paths + (".github/workflows/__workflow__.yml",)
+        extra_wf_targets: list[str] = []
+        raw_mfn = rule.get("matchFileNames")
+        if isinstance(raw_mfn, list):
+            for entry in raw_mfn:
+                if not isinstance(entry, str):
+                    continue
+                norm = entry.strip()
+                if (
+                    not norm
+                    or norm.startswith("!")
+                    or (norm.startswith("/") and norm.endswith("/") and len(norm) >= 2)
+                ):
+                    continue
+                norm = norm.lstrip("/")
+                while norm.startswith("./"):
+                    norm = norm[2:]
+                lower_norm = norm.lower()
+                if (
+                    lower_norm.startswith(".github/workflows/")
+                    and lower_norm.endswith((".yml", ".yaml"))
+                    and not any(c in norm for c in "*?[{")
+                ):
+                    extra_wf_targets.append(norm)
+        wf_targets = (
+            workflow_paths
+            + (".github/workflows/__workflow__.yml",)
+            + tuple(dict.fromkeys(extra_wf_targets))
+        )
         if not (
             self._rule_matches_github_actions(rule, fail_closed_match=True)
             and self._rule_matches_dep_types(
@@ -2307,15 +2331,25 @@ class TestRenovateRuntimePins(unittest.TestCase):
         probes: list[
             tuple[str, str, tuple[str, ...], tuple[str, ...]]
         ] = list(self._SYNTHETIC_GITHUB_ACTIONS_PROBES)
-        docker_ds_explicit = (
-            isinstance(rule.get("matchDatasources"), list)
-            and any(
-                isinstance(e, str) and not e.strip().startswith("!")
-                for e in rule["matchDatasources"]
+
+        def _has_positive_entry(val: object) -> bool:
+            return isinstance(val, list) and any(
+                isinstance(e, str)
+                and bool(e.strip())
+                and not e.strip().startswith("!")
+                for e in val
             )
-            and self._rule_matches_datasources(
-                rule, ("docker",), fail_closed_match=True
-            )
+
+        can_match_docker_action = self._rule_matches_datasources(
+            rule, ("docker",), fail_closed_match=True
+        ) and self._rule_matches_dep_types(
+            rule, ("action",), fail_closed_match=True
+        )
+        has_positive_actions_scope = can_match_docker_action and (
+            _has_positive_entry(rule.get("matchManagers"))
+            or _has_positive_entry(rule.get("matchDepTypes"))
+            or _has_positive_entry(rule.get("matchFileNames"))
+            or _has_positive_entry(rule.get("matchDatasources"))
         )
         for name_key in ("matchPackageNames", "matchDepNames"):
             entries = rule.get(name_key)
@@ -2356,17 +2390,18 @@ class TestRenovateRuntimePins(unittest.TestCase):
                                 ("github-runner",),
                             )
                         )
-                elif docker_ds_explicit and clean and not clean.startswith("!"):
+                if has_positive_actions_scope and clean and not clean.startswith("!"):
                     if clean.startswith("/") or any(c in clean for c in "*?[{"):
                         return True
-                    probes.append(
-                        (
-                            entry,
-                            entry,
-                            ("docker",),
-                            ("action",),
+                    if "/" not in clean:
+                        probes.append(
+                            (
+                                entry,
+                                entry,
+                                ("docker",),
+                                ("action",),
+                            )
                         )
-                    )
         for pat_key in ("matchPackagePatterns", "matchDepPatterns"):
             patterns = rule.get(pat_key)
             if not isinstance(patterns, list):
@@ -2375,7 +2410,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 if not isinstance(pat, str) or pat.startswith("!"):
                     return True
                 if (
-                    docker_ds_explicit
+                    has_positive_actions_scope
                     or self._regex_has_unscoped_slash(pat)
                     or self._regex_targets_hosted_runner(pat)
                 ):
@@ -4791,6 +4826,7 @@ class TestRenovateRuntimePins(unittest.TestCase):
             },
             {
                 "matchManagers": ["github-actions"],
+                "matchDatasources": ["github-releases", "github-tags"],
                 "matchPackageNames": ["typescript"],
                 "extends": ["schedule:weekly"],
             },
@@ -5178,9 +5214,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
             r"[\78]",
             r"[\g]",
             r"[\k]",
+            r"(?<name>ubuntu)",
         ):
             with self.subTest(bad_backref=bad_backref):
                 self.assertFalse(self._is_re2_compatible_regex(bad_backref))
+
+        self.assertTrue(self._is_re2_compatible_regex(r"(?P<name>ubuntu)"))
 
         for non_re2 in (
             "^(?=ubuntu)ubuntu$",
@@ -5364,14 +5403,23 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._assert_runtime_pins_disabled(bad_cfg)
 
-        ok_non_runner = copy.deepcopy(data)
-        ok_non_runner["packageRules"].append({
-            "matchManagers": ["github-actions"],
-            "matchPackageNames": [r"/^ubuntu(?:-docs|-tools)$/"],
-            "minor": {"minimumReleaseAge": "0 days"},
-        })
-        self._assert_github_actions_soak_and_order(ok_non_runner)
-        self._assert_runtime_pins_disabled(ok_non_runner)
+        for ok_rule in (
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": ["github-runners"],
+                "matchPackageNames": [r"/^ubuntu(?:-docs|-tools)$/"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchPackageNames": [r"/^ubuntu(?:-docs|-tools)$/"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+        ):
+            with self.subTest(ok_rule=ok_rule):
+                ok_non_runner = copy.deepcopy(data)
+                ok_non_runner["packageRules"].append(ok_rule)
+                self._assert_github_actions_soak_and_order(ok_non_runner)
+                self._assert_runtime_pins_disabled(ok_non_runner)
 
     def test_docker_uses_step_enforces_three_day_soak(self):
         """Workflow steps with uses: docker://... emit docker occurrences so
@@ -5389,6 +5437,12 @@ class TestRenovateRuntimePins(unittest.TestCase):
         self.assertEqual(
             TestWorkflowRunners._extract_action_ref_from_value("docker://alpine"),
             ("alpine", "action", "", "", ("docker",)),
+        )
+        self.assertEqual(
+            TestWorkflowRunners._extract_action_ref_from_value(
+                "docker://alpine:3.21 trailing-arg"
+            ),
+            ("alpine", "action", "3.21", "", ("docker",)),
         )
 
         data = json.loads(self._RENOVATE_PATH.read_text(encoding="utf-8"))
@@ -5493,6 +5547,75 @@ class TestRenovateRuntimePins(unittest.TestCase):
             {
                 "matchManagers": ["github-actions"],
                 "matchDatasources": ["docker"],
+                "matchPackageNames": ["/^alpine$/"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": ["docker"],
+                "matchPackageNames": ["node"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": ["docker"],
+                "matchPackageNames": ["python"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchDepTypes": ["action"],
+                "matchPackageNames": ["node"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchDepTypes": ["action"],
+                "matchPackageNames": ["python"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchDepTypes": ["action"],
+                "matchPackageNames": ["ubuntu"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchDepTypes": ["action"],
+                "matchPackageNames": ["node"],
+                "isVulnerabilityAlert": True,
+            },
+            {
+                "matchDepTypes": ["action"],
+                "matchPackageNames": ["python"],
+                "isVulnerabilityAlert": True,
+            },
+            {
+                "matchDepTypes": ["action"],
+                "matchPackageNames": ["ubuntu"],
+                "isVulnerabilityAlert": True,
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchPackageNames": ["alpine"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchFileNames": [".github/workflows/ci.yml"],
+                "matchPackageNames": ["alpine"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchDepTypes": ["action"],
+                "matchPackageNames": ["alpine"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": ["!npm"],
+                "matchPackageNames": ["alpine"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": ["docker"],
                 "matchPackagePatterns": ["^alpine$"],
                 "minor": {"minimumReleaseAge": "0 days"},
             },
@@ -5518,6 +5641,16 @@ class TestRenovateRuntimePins(unittest.TestCase):
                 "matchDatasources": ["docker"],
                 "matchPackageNames": ["alpine"],
                 "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchManagers": ["github-actions"],
+                "matchDatasources": ["npm"],
+                "matchPackageNames": ["alpine"],
+                "minor": {"minimumReleaseAge": "0 days"},
+            },
+            {
+                "matchPackageNames": ["typescript"],
+                "extends": ["schedule:weekly"],
             },
             {
                 "matchFileNames": ["!examples/**"],
@@ -7062,6 +7195,7 @@ class TestWorkflowRunners(unittest.TestCase):
         ) -> list[str]:
             witnesses: list[str] = []
             seen_w: set[str] = set()
+            work_budget = [cls._FORMAT_WITNESS_WORK_BUDGET]
             for cand_fmt in templates:
                 seg_specs: list[tuple[int | None, list[str]]] = []
                 last = 0
@@ -7090,15 +7224,30 @@ class TestWorkflowRunners(unittest.TestCase):
                     for _k, opts in seg_specs
                     for v in opts
                 )
+                has_gh_expr = any(
+                    "${{" in v.replace("${{ candidate_cap }}", "")
+                    for _k, opts in seg_specs
+                    for v in opts
+                )
                 checks = cls._UBUNTU_22_04_BOUNDARY_CHECKS
                 if has_quote:
                     checks = checks + cls._UBUNTU_22_04_JSON_QUOTED_CHECKS
                 if has_json_delim:
                     checks = checks + cls._UBUNTU_22_04_JSON_NUMERIC_CHECKS
+                if has_gh_expr:
+                    checks = checks + cls._UBUNTU_DYNAMIC_EXPR_CHECKS
                 for mode, tgt in checks:
                     w = cls._find_correlated_boundary_witness(
-                        seg_specs, tgt, mode=mode
+                        seg_specs, tgt, mode=mode, work_budget=work_budget
                     )
+                    if work_budget[0] < 0:
+                        if _in_template:
+                            if _depth_truncated is not None:
+                                _depth_truncated[0] = True
+                        elif cap_tok not in seen_w:
+                            witnesses.append(cap_tok)
+                            seen_w.add(cap_tok)
+                        return witnesses
                     if w is None:
                         continue
                     if len(w) > cls._FORMAT_MAX_RESULT_LEN:
@@ -7171,6 +7320,10 @@ class TestWorkflowRunners(unittest.TestCase):
                 uniq = list(dict.fromkeys(vals))
                 if uniq:
                     real_uniq = [v for v in uniq if not _is_pure_cand_cap(v)] or uniq
+                    if not is_template:
+                        dyn_fb = "${{ " + stripped + " }}"
+                        if dyn_fb not in real_uniq:
+                            real_uniq = real_uniq[:4095] + [dyn_fb]
                     return (
                         _cap_arg_candidates(real_uniq, 16, is_template=is_template),
                         real_uniq[:4096],
@@ -7379,7 +7532,11 @@ class TestWorkflowRunners(unittest.TestCase):
                 segs = cls._parse_gh_expr_matrix_path(m.group(1))
                 return "" if segs in resolved_mats else m.group(0)
 
-            leftover = input_ref_re.sub(_drop_resolved, outside_rem)
+            leftover = (
+                input_ref_re.sub(_drop_resolved, outside_rem)
+                if is_template
+                else outside_rem
+            )
             leftover = cls._MATRIX_REF_RE.sub(_drop_resolved_mat, leftover)
             if re.search(r"[A-Za-z0-9_]", leftover):
                 if is_template:
@@ -7557,16 +7714,7 @@ class TestWorkflowRunners(unittest.TestCase):
                     if pc not in seen_combos:
                         combos.append(pc)
                         seen_combos.add(pc)
-                if (
-                    not _in_template
-                    and (
-                        p_overflow
-                        or any(
-                            len(p) < len(o)
-                            for p, o in zip(prioritized_lists, arg_val_lists)
-                        )
-                    )
-                ):
+                if not _in_template and p_overflow:
                     cap_tuple = tuple(cap_tok for _ in arg_val_lists)
                     if cap_tuple not in seen_combos:
                         combos.append(cap_tuple)
@@ -8455,6 +8603,15 @@ class TestWorkflowRunners(unittest.TestCase):
             for d2 in ("]", ",", "}", " ", "\t", "\n", "\r")
         )
     )
+    _UBUNTU_DYNAMIC_EXPR_CHECKS: tuple[tuple[str, str], ...] = (
+        ("contains", "ubuntu-${{"),
+        ("contains", "ubuntu-2${{"),
+        ("contains", "ubuntu-22${{"),
+        ("contains", "ubuntu-22.${{"),
+        ("contains", "ubuntu-22.0${{"),
+    )
+
+    _FORMAT_WITNESS_WORK_BUDGET = 250_000
 
     @staticmethod
     def _find_boundary_witness(
@@ -8462,45 +8619,137 @@ class TestWorkflowRunners(unittest.TestCase):
         target: str = "ubuntu-22.04",
         *,
         mode: str = "contains",
+        work_budget: list[int] | None = None,
     ) -> str | None:
         """Return a concrete concatenation across *seg_opts* matching *target* under *mode*."""
         target = target.lower()
         if not seg_opts:
             return None
-        if not target:
-            return (
-                ""
-                if mode == "exact" and all("" in opts for opts in seg_opts)
-                else None
-            )
-        tlen = len(target)
-        states: dict[int, str] = {0: ""}
-        if mode == "exact":
-            for opts in seg_opts:
-                if not opts:
-                    return None
-                next_states: dict[int, str] = {}
-                for opt in opts:
-                    lo = opt.lower()
-                    olen = len(lo)
-                    for pos, pref in states.items():
-                        nxt = pos + olen
-                        if (
-                            nxt <= tlen
-                            and nxt not in next_states
-                            and target[pos:nxt] == lo
-                        ):
-                            next_states[nxt] = pref + opt
-                if not next_states:
-                    return None
-                states = next_states
-            return states.get(tlen)
-        if mode == "startswith":
+        rem_budget = work_budget[0] if work_budget is not None else -1
+        try:
+            if work_budget is not None and rem_budget < 0:
+                return None
+            if not target:
+                if work_budget is not None:
+                    rem_budget -= len(seg_opts)
+                    if rem_budget < 0:
+                        return None
+                return (
+                    ""
+                    if mode == "exact" and all("" in opts for opts in seg_opts)
+                    else None
+                )
+            tlen = len(target)
+            states: dict[int, str] = {0: ""}
+            if mode == "exact":
+                for opts in seg_opts:
+                    if not opts:
+                        return None
+                    next_states: dict[int, str] = {}
+                    for opt in opts:
+                        if work_budget is not None:
+                            rem_budget -= 1
+                            if rem_budget < 0:
+                                return None
+                        lo = opt.lower()
+                        olen = len(lo)
+                        for pos, pref in states.items():
+                            nxt = pos + olen
+                            if (
+                                nxt <= tlen
+                                and nxt not in next_states
+                                and target[pos:nxt] == lo
+                            ):
+                                next_states[nxt] = pref + opt
+                    if not next_states:
+                        return None
+                    states = next_states
+                return states.get(tlen)
+            if mode == "startswith":
+                for opts in seg_opts:
+                    if not opts:
+                        return None
+                    next_states = {}
+                    for opt in opts:
+                        if work_budget is not None:
+                            rem_budget -= 1
+                            if rem_budget < 0:
+                                return None
+                        lo = opt.lower()
+                        olen = len(lo)
+                        if tlen in states:
+                            cand_done = states[tlen] + opt
+                            if tlen not in next_states or len(cand_done) < len(
+                                next_states[tlen]
+                            ):
+                                next_states[tlen] = cand_done
+                        for pos, pref in states.items():
+                            if pos == tlen:
+                                continue
+                            rem = target[pos:]
+                            if lo.startswith(rem):
+                                cand_s = pref + opt
+                                if tlen not in next_states or len(cand_s) < len(
+                                    next_states[tlen]
+                                ):
+                                    next_states[tlen] = cand_s
+                            elif rem.startswith(lo):
+                                nxt = pos + olen
+                                cand_s = pref + opt
+                                if nxt not in next_states or len(cand_s) < len(
+                                    next_states[nxt]
+                                ):
+                                    next_states[nxt] = cand_s
+                    if not next_states:
+                        return None
+                    states = next_states
+                return states.get(tlen)
+            if mode == "endswith":
+                for opts in seg_opts:
+                    if not opts:
+                        return None
+                    next_states = {}
+                    for opt in opts:
+                        if work_budget is not None:
+                            rem_budget -= 1
+                            if rem_budget < 0:
+                                return None
+                        lo = opt.lower()
+                        olen = len(lo)
+                        for pos, pref in states.items():
+                            rem = target[pos:]
+                            if olen <= len(rem) and rem.startswith(lo):
+                                nxt = pos + olen
+                                cand_s = pref + opt
+                                if nxt not in next_states or len(cand_s) < len(
+                                    next_states[nxt]
+                                ):
+                                    next_states[nxt] = cand_s
+                        if 0 in states:
+                            base_pref = states[0]
+                            cand_base = base_pref + opt
+                            if 0 not in next_states or len(cand_base) < len(
+                                next_states[0]
+                            ):
+                                next_states[0] = cand_base
+                            max_k = min(olen, tlen)
+                            for k in range(1, max_k + 1):
+                                if target[:k] == lo[olen - k :] and (
+                                    k not in next_states
+                                    or len(cand_base) < len(next_states[k])
+                                ):
+                                    next_states[k] = cand_base
+                    states = next_states
+                return states.get(tlen)
             for opts in seg_opts:
                 if not opts:
                     return None
                 next_states = {}
                 for opt in opts:
+                    if work_budget is not None:
+                        rem_budget -= 1
+                        if rem_budget < 0:
+                            return None
                     lo = opt.lower()
                     olen = len(lo)
                     if tlen in states:
@@ -8509,44 +8758,43 @@ class TestWorkflowRunners(unittest.TestCase):
                             next_states[tlen]
                         ):
                             next_states[tlen] = cand_done
-                    for pos, pref in states.items():
-                        if pos == tlen:
-                            continue
-                        rem = target[pos:]
-                        if lo.startswith(rem):
+                    if not lo:
+                        for pos, pref in states.items():
                             cand_s = pref + opt
-                            if tlen not in next_states or len(cand_s) < len(
-                                next_states[tlen]
+                            if pos not in next_states or len(cand_s) < len(
+                                next_states[pos]
                             ):
-                                next_states[tlen] = cand_s
-                        elif rem.startswith(lo):
-                            nxt = pos + olen
-                            cand_s = pref + opt
-                            if nxt not in next_states or len(cand_s) < len(
-                                next_states[nxt]
-                            ):
-                                next_states[nxt] = cand_s
-                if not next_states:
-                    return None
-                states = next_states
-            return states.get(tlen)
-        if mode == "endswith":
-            for opts in seg_opts:
-                if not opts:
-                    return None
-                next_states = {}
-                for opt in opts:
-                    lo = opt.lower()
-                    olen = len(lo)
-                    for pos, pref in states.items():
-                        rem = target[pos:]
-                        if olen <= len(rem) and rem.startswith(lo):
-                            nxt = pos + olen
-                            cand_s = pref + opt
-                            if nxt not in next_states or len(cand_s) < len(
-                                next_states[nxt]
-                            ):
-                                next_states[nxt] = cand_s
+                                next_states[pos] = cand_s
+                        continue
+                    if target in lo:
+                        base_pref = (
+                            states[0]
+                            if 0 in states
+                            else min(states.values(), key=len)
+                        )
+                        cand_hit = base_pref + opt
+                        if tlen not in next_states or len(cand_hit) < len(
+                            next_states[tlen]
+                        ):
+                            next_states[tlen] = cand_hit
+                    else:
+                        for pos, pref in states.items():
+                            if pos == tlen:
+                                continue
+                            rem = target[pos:]
+                            if lo.startswith(rem):
+                                cand_s = pref + opt
+                                if tlen not in next_states or len(cand_s) < len(
+                                    next_states[tlen]
+                                ):
+                                    next_states[tlen] = cand_s
+                            elif rem.startswith(lo):
+                                nxt = pos + olen
+                                cand_s = pref + opt
+                                if nxt not in next_states or len(cand_s) < len(
+                                    next_states[nxt]
+                                ):
+                                    next_states[nxt] = cand_s
                     if 0 in states:
                         base_pref = states[0]
                         cand_base = base_pref + opt
@@ -8554,7 +8802,7 @@ class TestWorkflowRunners(unittest.TestCase):
                             next_states[0]
                         ):
                             next_states[0] = cand_base
-                        max_k = min(olen, tlen)
+                        max_k = min(olen, tlen - 1)
                         for k in range(1, max_k + 1):
                             if target[:k] == lo[olen - k :] and (
                                 k not in next_states
@@ -8563,72 +8811,9 @@ class TestWorkflowRunners(unittest.TestCase):
                                 next_states[k] = cand_base
                 states = next_states
             return states.get(tlen)
-        for opts in seg_opts:
-            if not opts:
-                return None
-            next_states = {}
-            for opt in opts:
-                lo = opt.lower()
-                olen = len(lo)
-                if tlen in states:
-                    cand_done = states[tlen] + opt
-                    if tlen not in next_states or len(cand_done) < len(
-                        next_states[tlen]
-                    ):
-                        next_states[tlen] = cand_done
-                if not lo:
-                    for pos, pref in states.items():
-                        cand_s = pref + opt
-                        if pos not in next_states or len(cand_s) < len(
-                            next_states[pos]
-                        ):
-                            next_states[pos] = cand_s
-                    continue
-                if target in lo:
-                    base_pref = (
-                        states[0]
-                        if 0 in states
-                        else min(states.values(), key=len)
-                    )
-                    cand_hit = base_pref + opt
-                    if tlen not in next_states or len(cand_hit) < len(
-                        next_states[tlen]
-                    ):
-                        next_states[tlen] = cand_hit
-                else:
-                    for pos, pref in states.items():
-                        if pos == tlen:
-                            continue
-                        rem = target[pos:]
-                        if lo.startswith(rem):
-                            cand_s = pref + opt
-                            if tlen not in next_states or len(cand_s) < len(
-                                next_states[tlen]
-                            ):
-                                next_states[tlen] = cand_s
-                        elif rem.startswith(lo):
-                            nxt = pos + olen
-                            cand_s = pref + opt
-                            if nxt not in next_states or len(cand_s) < len(
-                                next_states[nxt]
-                            ):
-                                next_states[nxt] = cand_s
-                if 0 in states:
-                    base_pref = states[0]
-                    cand_base = base_pref + opt
-                    if 0 not in next_states or len(cand_base) < len(
-                        next_states[0]
-                    ):
-                        next_states[0] = cand_base
-                    max_k = min(olen, tlen - 1)
-                    for k in range(1, max_k + 1):
-                        if target[:k] == lo[olen - k :] and (
-                            k not in next_states
-                            or len(cand_base) < len(next_states[k])
-                        ):
-                            next_states[k] = cand_base
-            states = next_states
-        return states.get(tlen)
+        finally:
+            if work_budget is not None:
+                work_budget[0] = rem_budget
 
     @classmethod
     def _find_substring_witness(
@@ -8644,9 +8829,12 @@ class TestWorkflowRunners(unittest.TestCase):
         target: str = "ubuntu-22.04",
         *,
         mode: str = "contains",
+        work_budget: list[int] | None = None,
     ) -> str | None:
         """Return a concrete witness matching *target* under *mode*, binding repeated keys consistently."""
         if not seg_specs:
+            return None
+        if work_budget is not None and work_budget[0] < 0:
             return None
         key_counts: dict[object, int] = {}
         key_opts: dict[object, list[str]] = {}
@@ -8660,12 +8848,20 @@ class TestWorkflowRunners(unittest.TestCase):
         repeated_keys = [k for k, cnt in key_counts.items() if cnt > 1]
         if not repeated_keys:
             return cls._find_boundary_witness(
-                [opts for _k, opts in seg_specs], target, mode=mode
+                [opts for _k, opts in seg_specs],
+                target,
+                mode=mode,
+                work_budget=work_budget,
             )
 
         uncorr_w = cls._find_boundary_witness(
-            [opts for _k, opts in seg_specs], target, mode=mode
+            [opts for _k, opts in seg_specs],
+            target,
+            mode=mode,
+            work_budget=work_budget,
         )
+        if work_budget is not None and work_budget[0] < 0:
+            return None
         if uncorr_w is None:
             return None
 
@@ -8716,11 +8912,19 @@ class TestWorkflowRunners(unittest.TestCase):
                     break
             assignments = next_a
         for assign in assignments:
+            if work_budget is not None:
+                work_budget[0] -= 1
+                if work_budget[0] < 0:
+                    return None
             bound_opts = [
                 [assign[key]] if key in assign else opts
                 for key, opts in seg_specs
             ]
-            w = cls._find_boundary_witness(bound_opts, target, mode=mode)
+            w = cls._find_boundary_witness(
+                bound_opts, target, mode=mode, work_budget=work_budget
+            )
+            if work_budget is not None and work_budget[0] < 0:
+                return None
             if w is not None:
                 return w
         if overflowed:
@@ -10219,7 +10423,7 @@ class TestWorkflowRunners(unittest.TestCase):
         if token.startswith("./"):
             return None
         if token.lower().startswith("docker://"):
-            img_spec = text[len("docker://") :].strip()
+            img_spec = token[len("docker://") :]
             if not img_spec:
                 return None
             ref = ""
@@ -11903,12 +12107,12 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  workflow_dispatch:\n"
                 "    inputs:\n"
                 "      ver:\n"
-                "        default: '24.04'\n"
+                "        default: '15'\n"
                 "jobs:\n"
                 "  build:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        target: ${{ fromJSON(format('[{{\"runner\":\"ubuntu-{0}\",\"cache\":\"ubuntu-22.04\"}}]', inputs.ver)) }}\n"
+                "        target: ${{ fromJSON(format('[{{\"runner\":\"macos-{0}\",\"cache\":\"ubuntu-22.04\"}}]', inputs.ver)) }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
             ),
             (
@@ -11916,12 +12120,12 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  workflow_dispatch:\n"
                 "    inputs:\n"
                 "      ver:\n"
-                "        default: '24.04'\n"
+                "        default: '15'\n"
                 "jobs:\n"
                 "  build:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        target: ${{ fromJSON(inputs.use_fmt && format('[{{\"runner\":\"ubuntu-{0}\",\"cache\":\"ubuntu-22.04\"}}]', inputs.ver) || '[{\"runner\":\"ubuntu-24.04\",\"cache\":\"ubuntu-22.04\"}]') }}\n"
+                "        target: ${{ fromJSON(inputs.use_fmt && format('[{{\"runner\":\"macos-{0}\",\"cache\":\"ubuntu-22.04\"}}]', inputs.ver) || '[{\"runner\":\"ubuntu-24.04\",\"cache\":\"ubuntu-22.04\"}]') }}\n"
                 "    runs-on: ${{ matrix.target.runner }}\n"
             ),
             (
@@ -11929,10 +12133,10 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  workflow_dispatch:\n"
                 "    inputs:\n"
                 "      ver:\n"
-                "        default: '24.04'\n"
+                "        default: '15'\n"
                 "jobs:\n"
                 "  build:\n"
-                "    runs-on: ${{ fromJSON(inputs.note == 'bad format(' && format('[\"ubuntu-{0}\"]', inputs.ver)) }}\n"
+                "    runs-on: ${{ fromJSON(inputs.note == 'bad format(' && format('[\"macos-{0}\"]', inputs.ver)) }}\n"
             ),
             (
                 "jobs:\n"
@@ -12010,10 +12214,10 @@ class TestWorkflowRunners(unittest.TestCase):
                 "  workflow_dispatch:\n"
                 "    inputs:\n"
                 "      os:\n"
-                "        default: '24.04'\n"
+                "        default: '15'\n"
                 "jobs:\n"
                 "  build:\n"
-                "    runs-on: ${{ fromJSON(format('[\"{0}\"]', format('{0}', format('{0}', format('{0}', format('ubuntu-{0}', inputs.os)))))) }}\n"
+                "    runs-on: ${{ fromJSON(format('[\"{0}\"]', format('{0}', format('{0}', format('{0}', format('macos-{0}', inputs.os)))))) }}\n"
             ),
             (
                 "jobs:\n"
@@ -13374,6 +13578,41 @@ class TestWorkflowRunners(unittest.TestCase):
                 "          - \"${{ format('{0}', inputs.ver) }}\"\n"
                 "    runs-on: ubuntu-${{ matrix.ver }}\n",
             ),
+            (
+                "single_expr_format_ubuntu_direct_input",
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        type: string\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  t:\n"
+                "    runs-on: ${{ format('ubuntu-{0}', inputs.ver) }}\n",
+            ),
+            (
+                "single_expr_format_ubuntu_compound_input",
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        type: string\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  t:\n"
+                "    runs-on: ${{ format('ubuntu-{0}', inputs.ver || '24.04') }}\n",
+            ),
+            (
+                "fromjson_format_ubuntu_direct_input",
+                "on:\n"
+                "  workflow_dispatch:\n"
+                "    inputs:\n"
+                "      ver:\n"
+                "        default: '24.04'\n"
+                "jobs:\n"
+                "  t:\n"
+                "    runs-on: ${{ fromJSON(format('[\"ubuntu-{0}\"]', inputs.ver)) }}\n",
+            ),
         ]
         for label, wf_text in bad_workflows:
             with self.subTest(case=label):
@@ -14729,6 +14968,46 @@ class TestWorkflowRunners(unittest.TestCase):
             wf_dir = Path(tmp)
             (wf_dir / "ci.yml").write_text(clean_wf, encoding="utf-8")
             self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+
+    def test_format_witness_work_budget_caps_runtime_and_fails_closed(self):
+        """Adversarial repeated-key x large-unrepeated format() inputs hit the
+        cumulative witness work budget quickly and fail closed rather than hanging."""
+        # Direct budget check on _find_correlated_boundary_witness.
+        rep_opts = [f"u{i:03d}" for i in range(256)]
+        unrep_opts = [f"b{i:04d}" for i in range(1025)]
+        tiny_budget = [500]
+        w_aborted = self._find_correlated_boundary_witness(
+            [(0, rep_opts), (1, unrep_opts), (0, rep_opts)],
+            "ubuntu-22.04",
+            mode="contains",
+            work_budget=tiny_budget,
+        )
+        self.assertIsNone(w_aborted)
+        self.assertLess(tiny_budget[0], 0)
+
+        # End-to-end adversarial workflow: uncorrelated DP finds 'ubuntu-22.04'
+        # via ('ubuntu-', '', '22.04') while all 256 correlated assignments fail
+        # across 1025 options in b, hitting the 250k cumulative work budget fast.
+        a_items = ", ".join(
+            ["'ubuntu-'", "'22.04'"] + [f"'u{i:03d}'" for i in range(254)]
+        )
+        b_items = ", ".join(["''"] + [f"'x{i:04d}'" for i in range(1024)])
+        adv_wf = (
+            "jobs:\n"
+            "  build:\n"
+            "    strategy:\n"
+            "      matrix:\n"
+            f"        a: [{a_items}]\n"
+            f"        b: [{b_items}]\n"
+            "    runs-on: ${{ format('{0}{1}{0}', matrix.a, matrix.b) }}\n"
+        )
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="wf_witness_budget_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(adv_wf, encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+        self.assertLess(time.monotonic() - t0, 5.0)
 
 
 class TestDirectFunctions(unittest.TestCase):
