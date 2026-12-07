@@ -44,10 +44,10 @@
 --     guaranteed for turns whose start, late post-Stop rows, and any duplicate
 --     Stop fall within 24 hours of completion; more generally, each run
 --     evaluates only rows inside its `[@start - 1 DAY, @end + 1 DAY)` scan
---     window, so a duplicate Stop or late post-Stop row is suppressed or
---     folded whenever the original completion still falls inside that scan
---     window, and is evaluated on its own only when the original falls outside
---     it).
+--     window, so a duplicate Stop or late post-Stop row with no intervening
+--     turn-start is suppressed or folded whenever the original completion
+--     still falls inside that scan window, and is evaluated on its own only
+--     when the original falls outside it).
 --   - Query 1 buckets by `WEEK(MONDAY)`: the first and last weeks may be
 --     partial boundary weeks when `@start` or `@end` falls mid-week.
 --   - Queries 1 and 6 exclude unattributed `(unknown)` / empty `user_id` rows
@@ -230,12 +230,14 @@ ORDER BY failures DESC, nonzero_exit_codes DESC, calls DESC;
 --        (`TIMESTAMP_SUB(@start, INTERVAL 1 DAY)` to
 --        `TIMESTAMP_ADD(@end, INTERVAL 1 DAY)`). That guarantees dedup and
 --        folding within 24 hours of completion; a duplicate Stop, late
---        post-Stop row, or reused-`invocation_id` completion is evaluated on
---        its own only when the original completion falls outside that run's
---        scan window (for example, a 30-hour-late duplicate is still
---        suppressed in a 1-day query when the original stays inside
---        `[@start - 1 DAY, @end + 1 DAY)`, and a 48-hour-late one is
---        suppressed in a multi-day query covering both).
+--        post-Stop row, or reused-`invocation_id` completion with no
+--        intervening turn-start is evaluated on its own only when the
+--        original completion falls outside that run's scan window (for
+--        example, a 30-hour-late duplicate with no intervening turn-start is
+--        still suppressed in a 1-day query when the original stays inside
+--        `[@start - 1 DAY, @end + 1 DAY)`, and a 48-hour-late one with no
+--        intervening turn-start is suppressed in a multi-day query covering
+--        both).
 WITH turn_window_events_cte AS (
   SELECT
     agy_project,
