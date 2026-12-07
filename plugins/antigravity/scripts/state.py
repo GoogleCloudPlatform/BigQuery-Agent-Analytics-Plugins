@@ -1243,17 +1243,11 @@ def _read_state_file(
   raw_ws_hash = merged.get("workspace_root_hash")
   if _is_hex_hash(raw_ws_hash):
     merged["workspace_root_hash"] = str(raw_ws_hash)
-  elif merged["workspace_root"]:
-    merged["workspace_root_hash"] = path_hash(merged["workspace_root"])
   else:
     merged["workspace_root_hash"] = ""
   raw_eff_ws_hash = merged.get("effective_workspace_root_hash")
   if _is_hex_hash(raw_eff_ws_hash):
     merged["effective_workspace_root_hash"] = str(raw_eff_ws_hash)
-  elif merged["effective_workspace_root"]:
-    merged["effective_workspace_root_hash"] = path_hash(
-        merged["effective_workspace_root"]
-    )
   else:
     merged["effective_workspace_root_hash"] = ""
   raw_owner_dest = merged.get("owner_destination_key")
@@ -2647,17 +2641,28 @@ def _resolve_state_current_policy(
   )
   roots: list[str] = []
   has_symlink_root = False
-  for raw_r in (owner_root, child_root):
+  raw_owner_hash = raw_state.get("workspace_root_hash")
+  raw_eff_hash = raw_state.get("effective_workspace_root_hash")
+  covered_hashes: set[str] = set()
+  for raw_r, saved_h in ((owner_root, raw_owner_hash), (child_root, raw_eff_hash)):
     if isinstance(raw_r, str) and raw_r.strip():
       cleaned = raw_r.strip()
-      if (
-          os.path.islink(cleaned)
-          or os.path.normpath(os.path.realpath(cleaned))
-          != os.path.normpath(os.path.abspath(cleaned))
-      ):
+      abs_cleaned = os.path.normpath(os.path.abspath(cleaned))
+      real_cleaned = os.path.normpath(os.path.realpath(abs_cleaned))
+      if os.path.islink(abs_cleaned) or os.path.islink(real_cleaned):
         has_symlink_root = True
-      elif cleaned not in roots:
-        roots.append(cleaned)
+      elif real_cleaned != abs_cleaned:
+        saved_h_str = saved_h.strip() if isinstance(saved_h, str) else ""
+        if saved_h_str and path_hash(real_cleaned) != saved_h_str:
+          has_symlink_root = True
+        else:
+          covered_hashes.add(path_hash(abs_cleaned))
+          if real_cleaned not in roots:
+            roots.append(real_cleaned)
+      else:
+        covered_hashes.add(path_hash(abs_cleaned))
+        if abs_cleaned not in roots:
+          roots.append(abs_cleaned)
   try:
     config_mod = importlib.import_module(f"{_pkg}.config" if _pkg else "config")
   except Exception:
@@ -2698,9 +2703,7 @@ def _resolve_state_current_policy(
     global_explicitly_disabled = (defaults_enabled is False) or (
         top_enabled is False
     )
-  raw_owner_hash = raw_state.get("workspace_root_hash")
-  raw_eff_hash = raw_state.get("effective_workspace_root_hash")
-  covered_hashes = {path_hash(r) for r in roots}
+  covered_hashes.update(path_hash(r) for r in roots)
   uncovered_hashes = {
       str(h)
       for h in (raw_owner_hash, raw_eff_hash)

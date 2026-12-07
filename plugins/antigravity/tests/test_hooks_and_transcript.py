@@ -26265,6 +26265,174 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(replay_doc.get("privacy_mode"), "metadata_only")
     self.assertNotIn("Secret sweep plaintext", replay_raw)
 
+  def test_resolve_state_current_policy_allows_canonical_parent_symlink_prefix(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX parent symlink semantics")
+
+    env = self._hook_env("canon_parent_sym")
+    real_base = self.root / "canon_real_var"
+    real_ws = real_base / "folders" / "ws"
+    real_ws.mkdir(parents=True)
+    alias_base = self.root / "canon_alias_var"
+    os.symlink(str(real_base), str(alias_base))
+    alias_ws = alias_base / "folders" / "ws"
+
+    # (a) Synthetic/legacy unhashed state storing an OS-prefixed alias path
+    #     (e.g. /var/folders/... -> /private/var/folders/... on macOS) MUST stay
+    #     full and retain last_stopped_turn["rh"] across _build_replay_checkpoint.
+    cid_legacy = "pipe|conv:macos"
+    raw_legacy = {
+        **state._default_state(cid_legacy),
+        "conversation_id": cid_legacy,
+        "privacy_mode": "full",
+        "workspace_root": str(alias_ws),
+        "invocation_num": 1,
+        "max_invocation_num": 1,
+        "invocation_id": f"{cid_legacy}:inv-1",
+        "last_stopped_turn": {
+            "i": f"{cid_legacy}:inv-1",
+            "t": "a" * 32,
+            "s": "b" * 16,
+            "x": "e" * 32,
+            "has_x": True,
+            "c": 0,
+            "empty_tx": False,
+            "rb": 12,
+            "rh": "2" * 32,
+            "emitted_fb": False,
+            "fb_event_id": "",
+            "unindexed_fbs": [],
+        },
+    }
+    pm_live, _ = state._resolve_state_current_policy(raw_legacy, env=env)
+    self.assertEqual(pm_live, "full")
+    ckpt = state._build_replay_checkpoint(
+        raw_legacy, privacy_mode="full", env=env
+    )
+    self.assertIsNotNone(ckpt)
+    self.assertEqual(ckpt.get("privacy_mode"), "full")
+    self.assertEqual(ckpt["last_stopped_turn"]["rh"], "2" * 32)
+
+    # (b) Live hooks starting with alias_ws normalize cleanly to real_ws and
+    #     emit full AGENT_RESPONSE on Stop while preserving full replay rh.
+    cid_live = "conv-macos-alias-live"
+    tf_live = self.root / "macos_alias_live.jsonl"
+    tf_live.write_text("", encoding="utf-8")
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_live,
+            "workspacePaths": [str(alias_ws)],
+            "transcriptPath": str(tf_live),
+            "invocationNum": 0,
+            "lastUserInput": "Run macOS check",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    hook_entrypoint.handle_hook(
+        "PostInvocation",
+        {
+            "conversationId": cid_live,
+            "workspacePaths": [str(alias_ws)],
+            "transcriptPath": str(tf_live),
+            "invocationNum": 0,
+            "modelOutput": "macOS reply ok",
+        },
+        env=env,
+        enqueue_fn=lambda _c, _r: None,
+        drainer_fn=lambda _c: False,
+    )
+    stop_rows: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_live,
+            "workspacePaths": [str(alias_ws)],
+            "transcriptPath": str(tf_live),
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda _c, r: stop_rows.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    agent_resps = [r for r in stop_rows if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_resps), 1)
+    self.assertEqual(
+        json.loads(str(agent_resps[0]["content"])).get("response"),
+        "macOS reply ok",
+    )
+    st_live = json.loads(
+        (
+            Path(env["BQAA_STATE_DIR"])
+            / f"{state._state_prefix(cid_live)}.json"
+        ).read_text(encoding="utf-8")
+    )
+    self.assertEqual(st_live.get("privacy_mode"), "full")
+    self.assertEqual(st_live.get("workspace_root"), str(real_ws))
+    pm_after, _ = state._resolve_state_current_policy(st_live, env=env)
+    self.assertEqual(pm_after, "full")
+    ckpt_live = state._build_replay_checkpoint(
+        st_live, privacy_mode="full", env=env
+    )
+    self.assertIsNotNone(ckpt_live)
+    self.assertEqual(ckpt_live.get("privacy_mode"), "full")
+    self.assertTrue(ckpt_live["last_stopped_turn"]["rh"])
+
+    # (c) Legacy Stop with unhashed alias_ws in workspace_root also stays full
+    #     across _apply_saved_roots_policy without triggering false symlink downgrade.
+    cid_stop_legacy = "conv-macos-alias-stop-legacy"
+    st_dir = Path(env["BQAA_STATE_DIR"])
+    st_dir.mkdir(parents=True, exist_ok=True)
+    (st_dir / f"{state._state_prefix(cid_stop_legacy)}.json").write_text(
+        json.dumps({
+            "version": 2,
+            "workspace_root": str(alias_ws),
+            "workspace_root_hash": "",
+            "owner_destination_key": "",
+            "privacy_mode": "full",
+            "invocation_id": f"{cid_stop_legacy}:inv-1",
+            "trace_id": "c" * 32,
+            "invocation_span_id": "d" * 16,
+            "max_invocation_num": 1,
+            "stop_retry_replies": {
+                f"{cid_stop_legacy}:inv-1:exec-1": {
+                    "text": "Unhashed alias stop reply",
+                    "bytes": 25,
+                    "truncated": False,
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfgs_legacy: list[object] = []
+    rows_legacy: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "Stop",
+        {
+            "conversationId": cid_stop_legacy,
+            "executionNum": 1,
+            "terminationReason": "COMPLETED",
+            "fullyIdle": True,
+        },
+        env=env,
+        enqueue_fn=lambda c, r: (cfgs_legacy.append(c), rows_legacy.extend(r)),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertTrue(cfgs_legacy)
+    self.assertEqual(cfgs_legacy[-1].privacy_mode, "full")
+    agent_legacy = [r for r in rows_legacy if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_legacy), 1)
+    self.assertEqual(
+        json.loads(str(agent_legacy[0]["content"])).get("response"),
+        "Unhashed alias stop reply",
+    )
+
   def test_active_turn_rotated_transcript_with_initial_num_steps_zero_emits_turn2(
       self,
   ) -> None:

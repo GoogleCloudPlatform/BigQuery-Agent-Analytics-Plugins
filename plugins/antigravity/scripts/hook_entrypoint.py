@@ -1747,12 +1747,25 @@ def handle_hook(
     ) -> Any:
       res = cur_cfg
       candidate_roots: list[str] = []
+      root_expected_hashes: dict[str, str] = {}
       covered_hashes: set[str] = set()
       all_roots_verified = True
       verified_count = 0
-      for rpath in roots_to_check:
+      for idx, rpath in enumerate(roots_to_check):
         if rpath:
-          covered_hashes.add(state_mod.path_hash(rpath))
+          exp_h = (
+              str(hashes_to_check[idx] or "").strip()
+              if idx < len(hashes_to_check)
+              else ""
+          )
+          root_expected_hashes.setdefault(rpath, exp_h)
+          abs_r = os.path.normpath(os.path.abspath(rpath))
+          real_r = os.path.normpath(os.path.realpath(abs_r))
+          if not os.path.islink(abs_r) and not os.path.islink(real_r) and (
+              real_r == abs_r or not exp_h or state_mod.path_hash(real_r) == exp_h
+          ):
+            covered_hashes.add(state_mod.path_hash(rpath))
+            covered_hashes.add(state_mod.path_hash(real_r))
           if rpath not in candidate_roots:
             candidate_roots.append(rpath)
       uncovered_hashes = {
@@ -1788,6 +1801,7 @@ def handle_hook(
               key=lambda p: (len(Path(p).parts), len(p), p),
           ):
             resolved_hashed.add(state_mod.path_hash(hpath))
+            root_expected_hashes.setdefault(hpath, state_mod.path_hash(hpath))
             if hpath not in candidate_roots:
               candidate_roots.append(hpath)
         except Exception:
@@ -1799,10 +1813,17 @@ def handle_hook(
       for rpath in candidate_roots:
         if not rpath:
           continue
+        abs_r = os.path.normpath(os.path.abspath(rpath))
+        real_r = os.path.normpath(os.path.realpath(abs_r))
+        exp_h = root_expected_hashes.get(rpath, "")
         if (
-            os.path.islink(rpath)
-            or os.path.normpath(os.path.realpath(rpath))
-            != os.path.normpath(os.path.abspath(rpath))
+            os.path.islink(abs_r)
+            or os.path.islink(real_r)
+            or (
+                real_r != abs_r
+                and exp_h
+                and state_mod.path_hash(real_r) != exp_h
+            )
         ):
           all_roots_verified = False
           if res.privacy_mode != "metadata_only":
@@ -1810,12 +1831,12 @@ def handle_hook(
           if meta_flag_out is not None:
             meta_flag_out.append(True)
           continue
-        if os.path.isdir(rpath):
+        if os.path.isdir(real_r):
           verified_count += 1
         else:
           all_roots_verified = False
         rcfg = config_mod.resolve_config(
-            workspace_paths=[rpath],
+            workspace_paths=[real_r],
             env=env_map,
             config_path=eff_cfg_path,
         )
