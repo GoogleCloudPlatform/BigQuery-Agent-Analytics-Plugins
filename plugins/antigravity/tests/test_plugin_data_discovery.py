@@ -1527,6 +1527,7 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             *,
             require_dest_lock_held: bool = False,
             dest_lock_release: Any = None,
+            **extra_kwargs: Any,
         ) -> bool:
             wrapped_release = dest_lock_release
             if (
@@ -1551,6 +1552,7 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 st,
                 require_dest_lock_held=require_dest_lock_held,
                 dest_lock_release=wrapped_release,
+                **extra_kwargs,
             )
             if target_dir == handover_dest and not require_dest_lock_held:
                 probe_had_release_cb.append(callable(dest_lock_release))
@@ -1617,6 +1619,96 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertIsNotNone(ho_persisted)
         self.assertEqual(ho_persisted["outcome"], "ok")
         self.assertEqual(ho_persisted["rows_sent"], 1)
+
+        # (d) Holder handoff protection: Holder A writes terminal 'ok' with
+        # lease_A and releases .drainer.lock, then Holder C immediately acquires
+        # .drainer.lock (lease_C != lease_A) before stale Loser B (which lost to
+        # lease_A) tries to persist 'locked'. Loser B must skip writing.
+        handoff_dest = self.root / "lease_handoff_dest"
+        handoff_dest.mkdir(mode=0o700)
+        with drainer.acquire_dest_lock(handoff_dest, wait_s=0.0) as lease_a:
+            self.assertTrue(lease_a)
+            with drainer.acquire_dest_lock(handoff_dest, wait_s=0.0) as loser_b:
+                self.assertFalse(loser_b)
+                observed_a = loser_b.holder_lease_id
+            self.assertTrue(observed_a)
+            self.assertEqual(observed_a, lease_a.holder_lease_id)
+            drainer._persist_drain_status(
+                handoff_dest,
+                {
+                    "outcome": "ok",
+                    "rows_sent": 9,
+                    "rows_dead_lettered": 0,
+                    "files_drained": 1,
+                    "files_retried": 0,
+                    "pending_remaining": 0,
+                    "pending_count_complete": True,
+                    "scan_timed_out": False,
+                    "last_error": None,
+                },
+                lease_id=lease_a.holder_lease_id,
+            )
+        # Holder C acquires lock right after A releases it.
+        with drainer.acquire_dest_lock(handoff_dest, wait_s=0.0) as lease_c:
+            self.assertTrue(lease_c)
+            self.assertNotEqual(lease_c.holder_lease_id, observed_a)
+            wrote_stale = drainer._persist_drain_status(
+                handoff_dest,
+                {
+                    "outcome": "locked",
+                    "rows_sent": 0,
+                    "rows_dead_lettered": 0,
+                    "files_drained": 0,
+                    "files_retried": 0,
+                    "pending_remaining": 1,
+                    "pending_count_complete": True,
+                    "scan_timed_out": False,
+                    "last_error": None,
+                },
+                require_dest_lock_held=True,
+                expected_lease_id=observed_a,
+            )
+            self.assertFalse(wrote_stale)
+        final_ho = spool.read_drain_status(handoff_dest)
+        self.assertIsNotNone(final_ho)
+        self.assertEqual(final_ho["outcome"], "ok")
+        self.assertEqual(final_ho["rows_sent"], 9)
+        self.assertEqual(final_ho["lease_id"], observed_a)
+        self.assertGreaterEqual(final_ho["status_seq"], 1)
+
+        # (e) Terminal status lock wait is capped by the caller's deadline
+        # budget rather than blocking for the full 5s _HOLDER_STATUS_LOCK_WAIT_S.
+        cap_dest = self.root / "status_wait_cap_dest"
+        cap_dest.mkdir(mode=0o700)
+        with drainer._acquire_status_lock(cap_dest, wait_s=1.0) as held_status:
+            self.assertTrue(held_status)
+            t0 = time.monotonic()
+            wrote_cap = drainer._persist_drain_status(
+                cap_dest,
+                {
+                    "outcome": "timeout",
+                    "rows_sent": 0,
+                    "rows_dead_lettered": 0,
+                    "files_drained": 0,
+                    "files_retried": 0,
+                    "pending_remaining": 1,
+                    "pending_count_complete": True,
+                    "scan_timed_out": False,
+                    "last_error": "drain_timeout",
+                },
+                lease_id="lease-cap-test",
+                deadline=t0 + 0.12,
+            )
+            elapsed = time.monotonic() - t0
+        self.assertTrue(wrote_cap)
+        self.assertLess(
+            elapsed,
+            1.5,
+            f"Terminal status persistence exceeded deadline cap: {elapsed:.2f}s",
+        )
+        cap_rec = spool.read_drain_status(cap_dest)
+        self.assertIsNotNone(cap_rec)
+        self.assertEqual(cap_rec["outcome"], "timeout")
 
         # Verify early-return terminal paths (dry_run detection) also release
         # .drainer.lock hand-over-hand before releasing .drain_status.lock.
@@ -1749,6 +1841,160 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertIsNotNone(to_st)
         self.assertEqual(to_st["outcome"], "ok")
         self.assertEqual(to_st["rows_sent"], 11)
+
+    def test_foreground_drain_ok_vs_exit_code_contract(self) -> None:
+        """Foreground drain exits 0 on completed passes (including partial,
+        retry, and rejected) and 1 on error/timeout/locked, while JSON ok is
+        True only on ok/idle/dry_run."""
+        import bqaa_agy  # noqa: PLC0415
+        import contextlib  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        dest = self.root / "drain_contract_dest"
+        dest.mkdir(mode=0o700)
+        matrix = (
+            ("ok", True, 0),
+            ("idle", True, 0),
+            ("dry_run", True, 0),
+            ("partial", False, 0),
+            ("retry", False, 0),
+            ("rejected", False, 0),
+            ("locked", False, 1),
+            ("timeout", False, 1),
+            ("error", False, 1),
+        )
+        for outcome, exp_ok, exp_rc in matrix:
+            with self.subTest(outcome=outcome):
+                fake_res = {
+                    "outcome": outcome,
+                    "dest_dir": str(dest),
+                    "rows_sent": 1 if outcome in ("ok", "partial") else 0,
+                    "rows_dead_lettered": 1 if outcome in ("rejected", "partial") else 0,
+                    "files_drained": 1 if outcome == "ok" else 0,
+                    "files_retried": 1 if outcome in ("retry", "partial") else 0,
+                    "pending_remaining": 1 if outcome in ("retry", "partial", "locked", "timeout") else 0,
+                    "last_error": "err" if outcome in ("error", "timeout") else None,
+                }
+                if outcome == "dry_run":
+                    fake_res["dry_run"] = True
+                args = bqaa_agy.build_parser().parse_args([
+                    "--workspace", str(self.workspace),
+                    "drain", "--once", "--dest-dir", str(dest), "--json",
+                ])
+                with mock.patch.dict(os.environ, self._env(), clear=True):
+                    with mock.patch.object(
+                        drainer, "drain_destination", return_value=fake_res
+                    ):
+                        with contextlib.redirect_stdout(io.StringIO()) as buf:
+                            rc = bqaa_agy._cmd_drain(args)
+                self.assertEqual(rc, exp_rc)
+                payload = json.loads(buf.getvalue())
+                self.assertIs(payload["ok"], exp_ok)
+                self.assertEqual(payload["outcome"], outcome)
+
+    def test_holder_wait_floor_prevents_timeout_clobber_and_is_drainer_locked_readonly(
+        self,
+    ) -> None:
+        """When deadline is already exhausted, the holder still waits up to
+        2 * _LOCKED_STATUS_LOCK_WAIT_S (0.5s) on .drain_status.lock so a brief
+        lock-loser cannot clobber timeout with locked; and is_drainer_locked is
+        strictly read-only on .drainer.lock."""
+        if os.name != "posix":
+            self.skipTest("POSIX flock semantics")
+
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+        import threading  # noqa: PLC0415
+
+        # 1. Exhausted deadline still waits for brief (~0.15s) loser hold.
+        dest = self.root / "exhausted_deadline_floor_dest"
+        dest.mkdir(mode=0o700)
+        loser_holds_status = threading.Event()
+        loser_err: list[BaseException] = []
+        real_write_status = spool.write_drain_status
+
+        def _slow_loser_write(d: Path, rec: Mapping[str, Any]) -> None:
+            if d == dest and rec.get("outcome") == "locked":
+                loser_holds_status.set()
+                time.sleep(0.15)
+            real_write_status(d, rec)
+
+        with drainer.acquire_dest_lock(dest, wait_s=0.0) as holder_lease:
+            self.assertTrue(holder_lease)
+            holder_id = holder_lease.holder_lease_id
+
+            def _loser_thread() -> None:
+                try:
+                    drainer._persist_drain_status(
+                        dest,
+                        {
+                            "outcome": "locked",
+                            "rows_sent": 0,
+                            "rows_dead_lettered": 0,
+                            "files_drained": 0,
+                            "files_retried": 0,
+                            "pending_remaining": 1,
+                            "pending_count_complete": True,
+                            "scan_timed_out": False,
+                            "last_error": None,
+                        },
+                        require_dest_lock_held=True,
+                        expected_lease_id=holder_id,
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    loser_err.append(exc)
+
+            with mock.patch.object(
+                spool, "write_drain_status", side_effect=_slow_loser_write
+            ):
+                t_loser = threading.Thread(target=_loser_thread)
+                t_loser.start()
+                self.assertTrue(loser_holds_status.wait(timeout=3.0))
+                # Deadline already elapsed (-0.1s), yet holder waits under 0.5s
+                # floor so loser finishes first and holder's timeout wins.
+                wrote_timeout = drainer._persist_drain_status(
+                    dest,
+                    {
+                        "outcome": "timeout",
+                        "rows_sent": 0,
+                        "rows_dead_lettered": 0,
+                        "files_drained": 0,
+                        "files_retried": 0,
+                        "pending_remaining": 1,
+                        "pending_count_complete": False,
+                        "scan_timed_out": True,
+                        "last_error": "drain_timeout",
+                    },
+                    dest_lock_release=holder_lease.release,
+                    lease_id=holder_id,
+                    deadline=time.monotonic() - 0.1,
+                )
+            t_loser.join(timeout=3.0)
+        self.assertEqual(loser_err, [])
+        self.assertTrue(wrote_timeout)
+        final_st = spool.read_drain_status(dest)
+        self.assertIsNotNone(final_st)
+        self.assertEqual(final_st["outcome"], "timeout")
+        self.assertEqual(final_st["lease_id"], holder_id)
+
+        # 2. is_drainer_locked is strictly read-only on .drainer.lock.
+        ro_fresh = self.root / "readonly_probe_fresh"
+        ro_fresh.mkdir(mode=0o700)
+        self.assertFalse(drainer.is_drainer_locked(ro_fresh))
+        self.assertFalse(spool.lock_file(ro_fresh).exists())
+
+        ro_existing = self.root / "readonly_probe_existing"
+        ro_existing.mkdir(mode=0o700)
+        lpath = spool.lock_file(ro_existing)
+        lpath.write_text("sentinel-lease-unchanged", encoding="utf-8")
+        fixed_ts = 1_700_000_000.0
+        os.utime(lpath, (fixed_ts, fixed_ts))
+        before_st = os.lstat(lpath)
+        self.assertFalse(drainer.is_drainer_locked(ro_existing))
+        after_st = os.lstat(lpath)
+        self.assertEqual(lpath.read_text(encoding="utf-8"), "sentinel-lease-unchanged")
+        self.assertEqual(after_st.st_mtime_ns, before_st.st_mtime_ns)
 
     def test_drain_non_dry_run_oserror_returns_structured_json_error(self) -> None:
         if os.name != "posix":

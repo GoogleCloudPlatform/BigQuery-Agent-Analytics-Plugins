@@ -1720,11 +1720,22 @@ class CliAndE2ETests(unittest.TestCase):
                 config_path=self.config_path,
                 env=env,
             )
-            self.assertEqual(resolved.access_token_command, raw_bad_cmd)
-            self.assertEqual(bqaa_agy._command_parts(resolved.access_token_command), [])
-            redacted = bqaa_agy._redacted_command(resolved.access_token_command)
+            self.assertIsInstance(resolved.access_token_command, list)
+            self.assertEqual(resolved.access_token_command, [])
+            self.assertEqual(list(resolved.access_token_command), [])
+            self.assertTrue(resolved.access_token_command_malformed)
+            self.assertTrue(
+                any("invalid shell quoting" in w.lower() for w in resolved.warnings)
+            )
+            self.assertEqual(bqaa_agy._command_parts(raw_bad_cmd), [])
+            redacted = bqaa_agy._redacted_command(raw_bad_cmd)
             self.assertEqual(redacted, ["token-helper", "--api-key", "[REDACTED]"])
             self.assertNotIn("unclosed_env_secret_987", " ".join(redacted))
+
+            import bigquery_rest  # noqa: PLC0415
+
+            client = bigquery_rest.BigQueryRestClient.from_config(resolved, env=env)
+            self.assertEqual(client.token_provider._access_token_command, [])
 
             # Exercise doctor --json end-to-end against the malformed env fallback.
             buf = io.StringIO()
@@ -1747,6 +1758,155 @@ class CliAndE2ETests(unittest.TestCase):
             self.assertEqual(len(cred_checks), 1)
             self.assertFalse(cred_checks[0]["ok"])
             self.assertIn("invalid shell quoting", cred_checks[0]["detail"].lower())
+
+            # status --json must agree with doctor (never report built-in when malformed).
+            buf_st = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", buf_st):
+                rc_st = bqaa_agy.main([
+                    "status",
+                    "--json",
+                    "--config",
+                    str(self.config_path),
+                    "--workspace",
+                    str(self.workspace),
+                ])
+            self.assertEqual(rc_st, 0)
+            st_out = buf_st.getvalue()
+            self.assertNotIn("unclosed_env_secret_987", st_out)
+            st_payload = json.loads(st_out)
+            self.assertEqual(st_payload["access_token_source"], "access_token_command")
+            self.assertEqual(st_payload["access_token_command"], [])
+            self.assertTrue(
+                any("invalid shell quoting" in w.lower() for w in st_payload["warnings"])
+            )
+
+            # Runtime TokenProvider must fail closed instead of falling back to ADC/gcloud,
+            # while still honoring an explicit BQAA_ACCESS_TOKEN override.
+            adc_path = self.root / "unused_adc.json"
+            adc_path.write_text(
+                json.dumps({
+                    "type": "authorized_user",
+                    "client_id": "cid",
+                    "client_secret": "csec",
+                    "refresh_token": "rtok",
+                }),
+                encoding="utf-8",
+            )
+            env_with_adc = {**env, "GOOGLE_APPLICATION_CREDENTIALS": str(adc_path)}
+            client_mal = bigquery_rest.BigQueryRestClient.from_config(
+                resolved, env=env_with_adc
+            )
+            with mock.patch.object(
+                bigquery_rest,
+                "http_request",
+                side_effect=AssertionError("must not fall back to ADC on malformed command"),
+            ):
+                with self.assertRaises(bigquery_rest.TokenError) as ctx:
+                    client_mal.token_provider.get_token()
+            self.assertIn("invalid shell quoting", str(ctx.exception).lower())
+
+            env_with_tok = {**env_with_adc, "BQAA_ACCESS_TOKEN": "explicit-env-tok"}
+            client_env_tok = bigquery_rest.BigQueryRestClient.from_config(
+                resolved, env=env_with_tok
+            )
+            self.assertEqual(client_env_tok.token_provider.get_token(), "explicit-env-tok")
+
+            # Fallback _apply_layer must not let a JSON key "access_token_command_malformed": false
+            # clear the internal malformed flag set by invalid shell quoting.
+            self.config_path.write_text(
+                json.dumps({
+                    "defaults": {
+                        "enabled": True,
+                        "gcp_project": "demo-gcp",
+                        "dataset": "agent_analytics",
+                        "access_token_command": raw_bad_cmd,
+                        "access_token_command_malformed": False,
+                    }
+                }),
+                encoding="utf-8",
+            )
+            env_no_cmd = {k: v for k, v in env.items() if k != "BQAA_ACCESS_TOKEN_COMMAND"}
+            resolved_spoof = bqaa_agy._resolve_config(
+                self.workspace,
+                config_path=self.config_path,
+                env=env_no_cmd,
+            )
+            self.assertTrue(resolved_spoof.access_token_command_malformed)
+            self.assertEqual(resolved_spoof.access_token_command, [])
+
+            # A later project layer with empty access_token_command: [] or whitespace
+            # string "   " must NOT clear access_token_command_malformed set by an
+            # earlier malformed layer (matching config.py's no-op handling).
+            for empty_override in ([], "   "):
+                with self.subTest(empty_override=empty_override):
+                    self.config_path.write_text(
+                        json.dumps({
+                            "defaults": {
+                                "enabled": True,
+                                "gcp_project": "demo-gcp",
+                                "dataset": "agent_analytics",
+                                "access_token_command": raw_bad_cmd,
+                            },
+                            "projects": {
+                                str(self.workspace): {
+                                    "access_token_command": empty_override,
+                                }
+                            },
+                        }),
+                        encoding="utf-8",
+                    )
+                    resolved_empty_proj = bqaa_agy._resolve_config(
+                        self.workspace,
+                        config_path=self.config_path,
+                        env=env_no_cmd,
+                    )
+                    self.assertTrue(resolved_empty_proj.access_token_command_malformed)
+                    self.assertEqual(resolved_empty_proj.access_token_command, [])
+
+    def test_doctor_and_token_provider_agree_on_nonstring_adc_fields(self) -> None:
+        import bigquery_rest  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+
+        bad_payloads = (
+            {
+                "type": "authorized_user",
+                "client_id": 12345,
+                "client_secret": "sec",
+                "refresh_token": "ref",
+            },
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": True,
+                "refresh_token": "ref",
+            },
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "sec",
+                "refresh_token": ["ref"],
+            },
+            {
+                "type": "authorized_user",
+                "client_id": "cid",
+                "client_secret": "sec",
+                "refresh_token": {"token": "ref"},
+            },
+        )
+        provider = bigquery_rest.TokenProvider(env={})
+        for idx, doc in enumerate(bad_payloads):
+            with self.subTest(adc_case=idx):
+                adc_path = self.root / f"nonstring_adc_{idx}.json"
+                adc_path.write_text(json.dumps(doc), encoding="utf-8")
+                ok, note = bqaa_agy._inspect_adc_file(adc_path)
+                self.assertFalse(ok)
+                self.assertIsNotNone(note)
+                with mock.patch.object(
+                    bigquery_rest,
+                    "http_request",
+                    side_effect=AssertionError("must not call OAuth for non-string ADC fields"),
+                ):
+                    self.assertIsNone(provider._refresh_authorized_user_adc(adc_path))
 
 
 if __name__ == "__main__":
