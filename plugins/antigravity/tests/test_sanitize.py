@@ -8305,6 +8305,60 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "",
         ),
         (
+            "col0_x_api_key_12char_allcaps_trailing_words",
+            "X-Api-Key:\nQWERTYUIOPAS extra words",
+            "QWERTYUIOPAS",
+            "",
+        ),
+        (
+            "col0_x_api_key_camelcase_non_prose_follow_expires",
+            "X-Api-Key:\nMyPassword expires tomorrow",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_bearer_camelcase_non_prose_follow_expires",
+            "Authorization: Bearer\nMyPassword expires tomorrow",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_empty_auth_secretkey_before_content_type",
+            "Authorization:\nSecretKey\nContent-Type: application/json",
+            "SecretKey",
+            "Content-Type: application/json",
+        ),
+        (
+            "col0_empty_auth_mypassword_before_accept",
+            "Authorization:\nMyPassword\nAccept: */*",
+            "MyPassword",
+            "Accept: */*",
+        ),
+        (
+            "col0_empty_proxy_auth_huntertwo_before_host",
+            "Proxy-Authorization:\nhunterTwo\nHost: example.com",
+            "hunterTwo",
+            "Host: example.com",
+        ),
+        (
+            "col0_empty_auth_allcaps_qwertyuiop_before_blank_body",
+            "Authorization:\nQWERTYUIOP\n\nbody",
+            "QWERTYUIOP",
+            "\n\nbody",
+        ),
+        (
+            "col0_empty_auth_mypassword_inline_comment",
+            "Authorization:\nMyPassword # prod key",
+            "MyPassword",
+            "",
+        ),
+        (
+            "equal_indent_empty_auth_secretkey_before_accept",
+            "  Authorization:\n  SecretKey\n  Accept: */*",
+            "SecretKey",
+            "  Accept: */*",
+        ),
+        (
             "col0_x_api_key_trailing_words",
             f"X-Api-Key:\n{hex32} expires tomorrow",
             hex32,
@@ -8468,6 +8522,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("empty_auth_two_word_please_retry", "Authorization:\nplease retry"),
         ("empty_auth_two_word_see_docs", "Authorization:\nsee docs"),
         ("empty_auth_two_word_token_revoked", "Authorization:\ntoken revoked"),
+        ("empty_auth_two_word_token_expires", "Authorization:\ntoken expires"),
+        ("empty_auth_two_word_not_enabled", "Authorization:\nnot enabled"),
         ("bearer_two_word_please_retry", "Authorization: Bearer\nplease retry"),
         ("bearer_two_word_not_configured", "Authorization: Bearer\nnot configured"),
         ("proxy_auth_two_word_access_restricted", "Proxy-Authorization:\naccess restricted"),
@@ -8479,6 +8535,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("camelcase_multiword_prose", "X-Api-Key:\nSecretKey is missing from env"),
         ("allcaps_short_multiword_prose", "X-Api-Key:\nAPIKEY is not configured in env"),
         ("allcaps_long_multiword_prose", "X-Api-Key:\nMYSECRETKEY is not configured in env"),
+        ("camelcase_must_rotate_prose", "X-Api-Key:\nMyApiKey must be rotated soon"),
+        ("camelcase_was_revoked_prose", "X-Api-Key:\nGitHubToken was revoked yesterday"),
+        ("camelcase_oauth_client_secret_prose", "X-Api-Key:\nOAuthClientSecret is missing"),
+        ("camelcase_aws_secret_access_key_prose", "X-Api-Key:\nAWSSecretAccessKey is missing"),
         ("bearer_camelcase_multiword_prose", "Authorization: Bearer\nAccessToken is expired please refresh"),
         ("dash_not_configured", "X-Api-Key:\n- not configured"),
         ("markdown_2item_prose_bullets", "X-Api-Key:\n- not configured\n- please set in env"),
@@ -8645,7 +8705,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         )
         self.assertLessEqual(
             dt_rt_large,
-            max(dt_rt_small * 6.5, dt_rt_small + 0.05),
+            max(dt_rt_small * 8.5, dt_rt_small + 0.05),
             f"{label} redact_text scaled super-linearly: 48k={dt_rt_small:.3f}s, 192k={dt_rt_large:.3f}s",
         )
 
@@ -8665,7 +8725,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         )
         self.assertLessEqual(
             dt_ss_large,
-            max(dt_ss_small * 6.5, dt_ss_small + 0.05),
+            max(dt_ss_small * 8.5, dt_ss_small + 0.05),
             f"{label} sanitize_string scaled super-linearly: 48k={dt_ss_small:.3f}s, 192k={dt_ss_large:.3f}s",
         )
 

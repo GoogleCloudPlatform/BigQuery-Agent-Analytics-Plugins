@@ -2273,6 +2273,54 @@ _ROW_PROSE_SINGLE_WORDS = frozenset({
     "detected",
     "verified",
     "validated",
+    "expires",
+    "todo",
+})
+_ROW_PROSE_FOLLOW_WORDS = frozenset({
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "must",
+    "should",
+    "shall",
+    "would",
+    "could",
+    "can",
+    "cannot",
+    "may",
+    "might",
+    "does",
+    "do",
+    "did",
+    "has",
+    "have",
+    "had",
+    "will",
+    "not",
+    "missing",
+    "expired",
+    "invalid",
+    "required",
+    "configured",
+    "unconfigured",
+    "unset",
+    "empty",
+    "unavailable",
+    "unauthorized",
+    "revoked",
+    "failed",
+    "needed",
+    "absent",
+    "omitted",
+    "header",
+    "value",
+    "field",
+    "env",
+    "variable",
+    "parameter",
 })
 
 
@@ -2281,7 +2329,7 @@ def _is_high_entropy_alpha(tok: str) -> bool:
   n = len(tok)
   if n >= 20:
     return True
-  if tok.isupper() and n >= 13:
+  if tok.isupper() and n >= 12:
     return True
   lower_to_upper = 0
   for i in range(1, n):
@@ -2340,6 +2388,7 @@ def _is_row_cred_token(
     *,
     allow_long_alpha: bool = False,
     allow_short_alpha: bool = False,
+    allow_alpha_cred_fragment: bool = False,
     min_alpha_len: int = 4,
 ) -> bool:
   """True when a wrapped row-path token looks like a credential rather than prose."""
@@ -2350,6 +2399,8 @@ def _is_row_cred_token(
     if low in _ROW_PROSE_SINGLE_WORDS:
       return False
     if _is_high_entropy_alpha(tok):
+      return True
+    if allow_alpha_cred_fragment and _looks_like_wrapped_cred_fragment(tok):
       return True
     if allow_short_alpha and len(tok) >= min_alpha_len:
       return True
@@ -2424,7 +2475,8 @@ def _is_row_unindented_header_cont(
   # defer bare schemes to _is_row_bare_scheme_followed_by_cred so bare schemes
   # before prose stay unredacted; once a scheme word is already present (or on
   # non-auth headers / non-scheme list items), treat standalone alphabetic
-  # secrets as credentials.
+  # secrets as credentials, and still mask standalone CamelCase / all-caps
+  # fragments (e.g. "Authorization:\nSecretKey") that are not known schemes.
   effective_after_scheme = after_scheme or (is_auth_hdr and not prev_ends_colon)
   is_bare_auth_scheme = (
       is_auth_hdr
@@ -2444,6 +2496,7 @@ def _is_row_unindented_header_cont(
         tok1_text,
         allow_long_alpha=single_value_token,
         allow_short_alpha=allow_short_first,
+        allow_alpha_cred_fragment=(single_value_token and not is_bare_auth_scheme),
         min_alpha_len=min_first_alpha,
     )
     if (
@@ -2451,9 +2504,23 @@ def _is_row_unindented_header_cont(
         and not single_value_token
         and tok1_text.isalpha()
         and _looks_like_wrapped_cred_fragment(tok1_text)
-        and _line_has_later_cred_token(text, rest_start, trimmed_end)
     ):
-      first_is_cred = True
+      next_tok_end = rest_start
+      while next_tok_end < trimmed_end and not _is_horiz_ws(text[next_tok_end]):
+        next_tok_end += 1
+      next_clean_end = _strip_trailing_cred_punct_end(
+          text, rest_start, next_tok_end
+      )
+      next_tok_low = (
+          text[rest_start:next_clean_end].lower()
+          if next_clean_end > rest_start
+          else ""
+      )
+      if (
+          next_tok_low not in _ROW_PROSE_FOLLOW_WORDS
+          or _line_has_later_cred_token(text, rest_start, trimmed_end)
+      ):
+        first_is_cred = True
   if header in ("cookie", "set-cookie"):
     m_ck = _COOKIE_NAME_RE.match(text, pos, tok_end)
     if m_ck is not None and m_ck.end() < tok_end and text[m_ck.end()] == "=":
