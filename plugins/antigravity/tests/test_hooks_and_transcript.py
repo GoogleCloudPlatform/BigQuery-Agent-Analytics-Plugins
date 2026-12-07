@@ -29009,6 +29009,43 @@ class TestParityAndTranscript(unittest.TestCase):
             json.loads(str(llm_t2[0]["content"])).get("content"), "Turn 2 reply"
         )
 
+  def _patch_spool_fsync(self, spool_mod: object, side_effect: object) -> object:
+    """Patches os.fsync only while the current thread is inside spool.enqueue_rows."""
+    import contextlib  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+
+    real_enqueue = spool_mod.enqueue_rows
+    real_fsync = spool_mod.os.fsync
+    tls = threading.local()
+
+    def _wrapped_enqueue(*args: object, **kwargs: object) -> object:
+      prev = getattr(tls, "active", False)
+      tls.active = True
+      try:
+        return real_enqueue(*args, **kwargs)
+      finally:
+        tls.active = prev
+
+    def _scoped_fsync(fd: int) -> None:
+      if getattr(tls, "active", False):
+        if callable(side_effect):
+          side_effect(fd)
+          return
+        raise side_effect  # type: ignore[misc]
+      real_fsync(fd)
+
+    @contextlib.contextmanager
+    def _cm() -> object:
+      with mock.patch.object(
+          spool_mod, "enqueue_rows", side_effect=_wrapped_enqueue
+      ):
+        with mock.patch.object(
+            spool_mod.os, "fsync", side_effect=_scoped_fsync
+        ):
+          yield
+
+    return _cm()
+
   def test_parallel_pretool_hooks_both_record_under_slow_spool_sync(
       self,
   ) -> None:
@@ -29059,7 +29096,7 @@ class TestParityAndTranscript(unittest.TestCase):
       except BaseException as exc:  # noqa: BLE001
         errors.append(exc)
 
-    with mock.patch.object(spool.os, "fsync", side_effect=_slow_first_fsync):
+    with self._patch_spool_fsync(spool, _slow_first_fsync):
       t_a = threading.Thread(target=_fire_tool, args=("a",))
       t_a.start()
       self.assertTrue(slow_started.wait(timeout=3.0))
@@ -29285,7 +29322,7 @@ class TestParityAndTranscript(unittest.TestCase):
         raise OSError(errno.EIO, "file fsync I/O error")
       real_fsync(fd)
 
-    with mock.patch.object(spool.os, "fsync", side_effect=_file_eio_fsync):
+    with self._patch_spool_fsync(spool, _file_eio_fsync):
       resp_pre, rows_pre = hook_entrypoint.handle_hook(
           "SessionStart", payload_pre, env=env_pre
       )
@@ -29382,7 +29419,7 @@ class TestParityAndTranscript(unittest.TestCase):
         "cwd": str(self.ws),
     }
 
-    with mock.patch.object(spool.os, "fsync", side_effect=_file_eio_fsync):
+    with self._patch_spool_fsync(spool, _file_eio_fsync):
       _, rows_rp_fail = hook_entrypoint.handle_hook(
           "SessionStart", payload_rp, env=env_rp
       )
@@ -29456,7 +29493,7 @@ class TestParityAndTranscript(unittest.TestCase):
         raise OSError(errno.EIO, "file fsync error")
       real_fsync(fd)
 
-    with mock.patch.object(spool.os, "fsync", side_effect=_file_eio):
+    with self._patch_spool_fsync(spool, _file_eio):
       _, rows_fail = hook_entrypoint.handle_hook(
           "PreInvocation", preinv_payload, env=env
       )
@@ -29955,9 +29992,7 @@ class TestParityAndTranscript(unittest.TestCase):
 
     # First attempt: 201+ rows span 2 batches; 2nd file fsync fails with ENOSPC.
     # Two-phase enqueue must publish ZERO batches and leave state unadvanced.
-    with mock.patch.object(
-        spool.os, "fsync", side_effect=_enospc_on_second_reg_fsync
-    ):
+    with self._patch_spool_fsync(spool, _enospc_on_second_reg_fsync):
       _, failed_rows = hook_entrypoint.handle_hook(
           "SessionStart",
           {
@@ -30026,8 +30061,8 @@ class TestParityAndTranscript(unittest.TestCase):
 
     # Hook-first PreInvocation fails spool fsync (EIO): disk state must remain
     # completely unchanged (no turn_active=True, no pending_hook_user_hashes).
-    with mock.patch.object(
-        spool.os, "fsync", side_effect=OSError(errno.EIO, "disk I/O error")
+    with self._patch_spool_fsync(
+        spool, OSError(errno.EIO, "disk I/O error")
     ):
       _, failed_rows = hook_entrypoint.handle_hook(
           "PreInvocation",
@@ -30108,15 +30143,17 @@ class TestParityAndTranscript(unittest.TestCase):
     )
 
     real_fsync = spool.os.fsync
-    slow_started = threading.Event()
+    fsync_entered = threading.Event()
+    allow_fsync_finish = threading.Event()
     slow_once = [False]
     errors: list[BaseException] = []
+    barrier_released_cleanly = [False]
 
-    def _slow_posttool_fsync(fd: int) -> None:
+    def _barrier_posttool_fsync(fd: int) -> None:
       if stat.S_ISREG(os.fstat(fd).st_mode) and not slow_once[0]:
         slow_once[0] = True
-        slow_started.set()
-        time.sleep(0.30)
+        fsync_entered.set()
+        barrier_released_cleanly[0] = allow_fsync_finish.wait(timeout=5.0)
       real_fsync(fd)
 
     def _finish_tool_1() -> None:
@@ -30135,24 +30172,30 @@ class TestParityAndTranscript(unittest.TestCase):
       except BaseException as exc:  # noqa: BLE001
         errors.append(exc)
 
-    with mock.patch.object(spool.os, "fsync", side_effect=_slow_posttool_fsync):
+    with self._patch_spool_fsync(spool, _barrier_posttool_fsync):
       t_post = threading.Thread(target=_finish_tool_1)
       t_post.start()
-      self.assertTrue(slow_started.wait(timeout=3.0))
-      # Parallel tool_2 starts while tool_1's PostToolUse is sleeping 300ms in
-      # spool fsync; PreToolUse must NOT time out on the 100ms state lock.
-      resp, pre2_rows = hook_entrypoint.handle_hook(
-          "PreToolUse",
-          {
-              "conversationId": conv_id,
-              "workspacePaths": [str(self.ws)],
-              "transcriptPath": str(tf),
-              "toolCall": {"id": "tc-2", "name": "tool_2", "args": {}},
-          },
-          env=env,
-      )
+      self.assertTrue(fsync_entered.wait(timeout=3.0))
+      # Parallel tool_2 starts while tool_1's PostToolUse is blocked on the
+      # spool fsync barrier; PreToolUse MUST acquire conv_lock and complete
+      # BEFORE allow_fsync_finish is set (proving conv_lock was released).
+      try:
+        resp, pre2_rows = hook_entrypoint.handle_hook(
+            "PreToolUse",
+            {
+                "conversationId": conv_id,
+                "workspacePaths": [str(self.ws)],
+                "transcriptPath": str(tf),
+                "toolCall": {"id": "tc-2", "name": "tool_2", "args": {}},
+            },
+            env=env,
+        )
+        self.assertTrue(t_post.is_alive())
+      finally:
+        allow_fsync_finish.set()
       t_post.join(timeout=5.0)
 
+    self.assertTrue(barrier_released_cleanly[0])
     self.assertEqual(errors, [])
     self.assertEqual(resp, {"decision": "allow"})
     self.assertEqual(len(pre2_rows), 1)
@@ -30773,13 +30816,22 @@ class TestParityAndTranscript(unittest.TestCase):
       conv_id = f"conv-parity-{label}"
       digest = state_mod._conv_digest(conv_id)
 
-      # (a) Oversized >16 MiB outbox file is skipped and unlinked (never a
-      # permanent poison pill) on both POSIX and lockless fallback.
+      # (a) Oversized >16 MiB and corrupt JSON outbox files fail closed
+      # (failed_files == 1) so flush/backfill do not exit 0 while dropping rows,
+      # and are unlinked so they do not become permanent poison pills on run 2.
       big_path = state_dir / f"outbox-{digest}-1700000000001-11111111.json"
       with open(big_path, "wb") as fh:
         fh.seek(state_mod._MAX_OUTBOX_BYTES)
         fh.write(b"x" * 64)
       self.assertGreater(big_path.stat().st_size, state_mod._MAX_OUTBOX_BYTES)
+
+      corrupt_path = state_dir / f"outbox-{digest}-1700000000001-33333333.json"
+      corrupt_path.write_text("{corrupt-outbox", encoding="utf-8")
+
+      empty_path = state_dir / f"outbox-{digest}-1700000000001-44444444.json"
+      empty_path.write_text(
+          json.dumps({"version": 1, "rows": []}), encoding="utf-8"
+      )
 
       enqueued_big: list[object] = []
       fcntl_patch = (
@@ -30800,11 +30852,13 @@ class TestParityAndTranscript(unittest.TestCase):
             conversation_id=conv_id,
             enqueue_fn=lambda _c, r: enqueued_big.extend(r),
         )
+      self.assertEqual(res_big["failed_files"], 2, label)
       self.assertEqual(res_big["skipped_files"], 1, label)
-      self.assertEqual(res_big["failed_files"], 0, label)
       self.assertEqual(res_big["recovered_files"], 0, label)
       self.assertEqual(enqueued_big, [], label)
       self.assertFalse(big_path.exists(), label)
+      self.assertFalse(corrupt_path.exists(), label)
+      self.assertFalse(empty_path.exists(), label)
       self.assertEqual(res_big_again["skipped_files"], 0, label)
       self.assertEqual(res_big_again["failed_files"], 0, label)
 
@@ -32020,6 +32074,612 @@ class TestParityAndTranscript(unittest.TestCase):
     llm_t2 = [r for r in rows_t2 if r["event_type"] == "LLM_RESPONSE"]
     self.assertEqual(len(llm_t2), 1)
     self.assertEqual(llm_t2[0]["invocation_id"], f"{cid}:inv-2")
+
+  def test_stage_inflight_outbox_splits_oversized_multibatch_and_rejects_oversized_row(
+      self,
+  ) -> None:
+    import argparse  # noqa: PLC0415
+    import bqaa_agy  # noqa: PLC0415
+    import contextlib  # noqa: PLC0415
+    import io  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("outbox_stage_split")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+    conv_id = "conv-stage-split"
+    rows = [
+        {"event_id": f"evt-split-{i}", "payload": "x" * 200} for i in range(4)
+    ]
+
+    # Multi-row batch exceeding max_bytes splits cleanly into multiple handles.
+    handle = state_mod.stage_inflight_outbox(
+        state_dir, conv_id, rows, cfg=cfg, max_bytes=750
+    )
+    self.assertGreaterEqual(len(handle.extra_handles), 1)
+    all_staged = handle.all_paths()
+    for p in all_staged:
+      self.assertTrue(p.exists())
+      self.assertLessEqual(p.stat().st_size, 750)
+
+    state_mod.promote_inflight_outbox_to_pending(handle)
+    res = state_mod.drain_pending_outbox(state_dir, cfg, conversation_id=conv_id)
+    self.assertEqual(res["failed_files"], 0)
+    self.assertEqual(res["recovered_files"], len(all_staged))
+    self.assertEqual(res["recovered_rows"], 4)
+    dest = spool.destination_dir(cfg)
+    spooled_ids = sorted(
+        str(r.get("event_id") or "")
+        for p in spool.list_pending_files(dest)
+        for r in spool.read_envelope(p).get("rows", [])
+    )
+    self.assertEqual(
+        spooled_ids, ["evt-split-0", "evt-split-1", "evt-split-2", "evt-split-3"]
+    )
+
+    # Discarding a split handle unlinks every chunk cleanly.
+    handle2 = state_mod.stage_inflight_outbox(
+        state_dir, conv_id, rows, cfg=cfg, max_bytes=750
+    )
+    self.assertGreaterEqual(len(handle2.extra_handles), 1)
+    paths2 = handle2.all_paths()
+    state_mod.discard_inflight_outbox(handle2)
+    for p in paths2:
+      self.assertFalse(p.exists())
+
+    # Single row exceeding max_bytes fails closed before writing any file.
+    with self.assertRaises(state_mod._OversizedStateFileError):
+      state_mod.stage_inflight_outbox(
+          state_dir,
+          conv_id,
+          [{"event_id": "evt-too-big", "payload": "z" * 1000}],
+          cfg=cfg,
+          max_bytes=500,
+      )
+    self.assertEqual(
+        [p for p in state_dir.iterdir() if p.name.startswith("outbox-")], []
+    )
+
+    # Corrupt outbox file causes bqaa_agy._cmd_backfill to exit 1 (ok=False).
+    digest = state_mod._conv_digest(conv_id)
+    corrupt_ob = state_dir / f"outbox-{digest}-1700000000099-11223344.json"
+    corrupt_ob.write_text("{not-json", encoding="utf-8")
+    bf_args = argparse.Namespace(
+        workspace=str(self.ws),
+        config=None,
+        no_flush=True,
+        timeout=10.0,
+        json=True,
+    )
+    out_buf = io.StringIO()
+    with mock.patch.object(bqaa_agy, "_get_resolved_config", return_value=cfg):
+      with contextlib.redirect_stdout(out_buf):
+        rc = bqaa_agy._cmd_backfill(bf_args)
+    self.assertEqual(rc, 1)
+    bf_payload = json.loads(out_buf.getvalue())
+    self.assertFalse(bf_payload["ok"])
+    self.assertEqual(bf_payload["outbox"]["failed_files"], 1)
+    self.assertIn("outbox_drain_error", bf_payload["error"])
+    self.assertFalse(corrupt_ob.exists())
+
+  def test_state_and_outbox_atomic_writes_fsync_file_replace_dir_order(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX file and directory fsync semantics")
+
+    import errno  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("state_fsync_durability")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+    dir_stat = os.lstat(state_dir)
+    real_fsync = state_mod.os.fsync
+    real_replace = state_mod.os.replace
+
+    # (a) _write_raw_bytes_atomic / commit_locked_state: exact order
+    # ["fsync_file", "replace", "fsync_dir"].
+    events_st: list[tuple[object, ...]] = []
+
+    def _rec_fsync_st(fd: int) -> None:
+      st = os.fstat(fd)
+      if stat.S_ISREG(st.st_mode):
+        events_st.append(("fsync_file", (st.st_dev, st.st_ino)))
+      elif stat.S_ISDIR(st.st_mode):
+        events_st.append(("fsync_dir", (st.st_dev, st.st_ino)))
+      real_fsync(fd)
+
+    def _rec_replace_st(src: object, dst: object) -> None:
+      src_st = os.lstat(src)
+      events_st.append(("replace", (src_st.st_dev, src_st.st_ino), str(dst)))
+      real_replace(src, dst)
+
+    with mock.patch.object(state_mod.os, "fsync", side_effect=_rec_fsync_st):
+      with mock.patch.object(
+          state_mod.os, "replace", side_effect=_rec_replace_st
+      ):
+        state_mod.commit_locked_state(
+            state_dir,
+            "conv-fsync-order",
+            state_mod._default_state("conv-fsync-order"),
+        )
+    conv_file = next(state_dir.glob("conv-*.json"))
+    conv_stat = os.lstat(conv_file)
+    self.assertEqual([e[0] for e in events_st], ["fsync_file", "replace", "fsync_dir"])
+    self.assertEqual(events_st[0][1], (conv_stat.st_dev, conv_stat.st_ino))
+    self.assertEqual(events_st[1][1], (conv_stat.st_dev, conv_stat.st_ino))
+    self.assertEqual(events_st[2][1], (dir_stat.st_dev, dir_stat.st_ino))
+
+    # (b) stage_inflight_outbox: exact order ["fsync_file", "replace", "fsync_dir"].
+    events_ob: list[tuple[object, ...]] = []
+
+    def _rec_fsync_ob(fd: int) -> None:
+      st = os.fstat(fd)
+      if stat.S_ISREG(st.st_mode):
+        events_ob.append(("fsync_file", (st.st_dev, st.st_ino)))
+      elif stat.S_ISDIR(st.st_mode):
+        events_ob.append(("fsync_dir", (st.st_dev, st.st_ino)))
+      real_fsync(fd)
+
+    def _rec_replace_ob(src: object, dst: object) -> None:
+      src_st = os.lstat(src)
+      events_ob.append(("replace", (src_st.st_dev, src_st.st_ino), str(dst)))
+      real_replace(src, dst)
+
+    with mock.patch.object(state_mod.os, "fsync", side_effect=_rec_fsync_ob):
+      with mock.patch.object(
+          state_mod.os, "replace", side_effect=_rec_replace_ob
+      ):
+        ob_handle = state_mod.stage_inflight_outbox(
+            state_dir, "conv-fsync-order", [{"event_id": "e1"}], cfg=cfg
+        )
+    try:
+      ob_stat = os.lstat(ob_handle.path)
+      self.assertEqual(
+          [e[0] for e in events_ob], ["fsync_file", "replace", "fsync_dir"]
+      )
+      self.assertEqual(events_ob[0][1], (ob_stat.st_dev, ob_stat.st_ino))
+      self.assertEqual(events_ob[1][1], (ob_stat.st_dev, ob_stat.st_ino))
+      self.assertEqual(events_ob[2][1], (dir_stat.st_dev, dir_stat.st_ino))
+    finally:
+      state_mod.discard_inflight_outbox(ob_handle)
+
+    # (c) Pre-rename file fsync EIO raises and leaves zero outbox/tmp files;
+    # post-rename dir fsync EIO is best-effort.
+    def _file_eio(fd: int) -> None:
+      if stat.S_ISREG(os.fstat(fd).st_mode):
+        raise OSError(errno.EIO, "file fsync error")
+      real_fsync(fd)
+
+    with mock.patch.object(state_mod.os, "fsync", side_effect=_file_eio):
+      with self.assertRaises(OSError):
+        state_mod.stage_inflight_outbox(
+            state_dir, "conv-fsync-fail", [{"event_id": "e2"}], cfg=cfg
+        )
+    self.assertEqual(
+        [
+            p
+            for p in state_dir.iterdir()
+            if p.name.startswith("outbox-") or p.name.startswith(".outbox-")
+        ],
+        [],
+    )
+
+    def _dir_eio(fd: int) -> None:
+      if stat.S_ISDIR(os.fstat(fd).st_mode):
+        raise OSError(errno.EIO, "dir fsync error")
+      real_fsync(fd)
+
+    with mock.patch.object(state_mod.os, "fsync", side_effect=_dir_eio):
+      ob_dir_eio = state_mod.stage_inflight_outbox(
+          state_dir, "conv-fsync-dir-eio", [{"event_id": "e3"}], cfg=cfg
+      )
+    try:
+      self.assertTrue(ob_dir_eio.path.exists())
+    finally:
+      state_mod.discard_inflight_outbox(ob_dir_eio)
+
+  def test_outbox_recovery_honors_stored_spool_dir_and_rejects_unsafe_spool_dir(
+      self,
+  ) -> None:
+    import spool  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    env_a = self._hook_env("outbox_stored_spool_a")
+    spool_a = self.root / "stored_spool_a"
+    spool_b = self.root / "current_spool_b"
+    spool_a.mkdir(mode=0o700)
+    spool_b.mkdir(mode=0o700)
+    env_a["BQAA_SPOOL_DIR"] = str(spool_a)
+    env_b = dict(env_a)
+    env_b["BQAA_SPOOL_DIR"] = str(spool_b)
+
+    cfg_a = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_a
+    )
+    cfg_b = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_b
+    )
+    state_dir = state_mod.ensure_private_dir(env_a["BQAA_STATE_DIR"])
+    conv_id = "conv-stored-spool"
+
+    # Stage & promote under spool_a, then drain using cfg_b (pointing at spool_b).
+    handle = state_mod.stage_inflight_outbox(
+        state_dir,
+        conv_id,
+        [{"event_id": "evt-into-spool-a", "event_type": "TOOL_COMPLETED"}],
+        cfg=cfg_a,
+    )
+    state_mod.promote_inflight_outbox_to_pending(handle)
+
+    res = state_mod.drain_pending_outbox(
+        state_dir, cfg_b, conversation_id=conv_id
+    )
+    self.assertEqual(res["recovered_files"], 1)
+    self.assertEqual(res["failed_files"], 0)
+    dest_a = spool.destination_dir(cfg_a)
+    dest_b = spool.destination_dir(cfg_b)
+    ids_a = [
+        str(r.get("event_id") or "")
+        for p in spool.list_pending_files(dest_a)
+        for r in spool.read_envelope(p).get("rows", [])
+    ]
+    self.assertEqual(ids_a, ["evt-into-spool-a"])
+    self.assertEqual(spool.list_pending_files(dest_b), [])
+
+    # An outbox envelope with a tampered symlink spool_dir fails closed without
+    # touching the target or redirecting into cfg_b's spool_b.
+    if os.name == "posix":
+      outside = self.root / "outside_spool_target"
+      outside.mkdir(mode=0o700)
+      sym_spool = self.root / "symlink_spool_dir"
+      os.symlink(outside, sym_spool)
+      digest = state_mod._conv_digest(conv_id)
+      bad_ob = state_dir / f"outbox-{digest}-1700000000123-abcd1234.json"
+      bad_ob.write_text(
+          json.dumps({
+              "version": 1,
+              "batch_id": "1700000000123-abcd1234",
+              "conversation_id": conv_id,
+              "privacy_mode": "full",
+              "dry_run": False,
+              "spool_dir": str(sym_spool),
+              "destination": {
+                  "project": cfg_b.gcp_project,
+                  "dataset": cfg_b.dataset,
+                  "table": cfg_b.table,
+              },
+              "rows": [{"event_id": "evt-bad-spool"}],
+          }),
+          encoding="utf-8",
+      )
+      res_bad = state_mod.drain_pending_outbox(
+          state_dir, cfg_b, conversation_id=conv_id
+      )
+      self.assertEqual(res_bad["failed_files"], 1)
+      self.assertEqual(res_bad["recovered_files"], 0)
+      self.assertEqual(list(outside.iterdir()), [])
+      self.assertEqual(spool.list_pending_files(dest_b), [])
+      bad_ob.unlink()
+
+      # Non-existent subdirectory under a symlink parent must fail closed and
+      # never create the subdirectory inside the symlink target.
+      bad_sub_ob = state_dir / f"outbox-{digest}-1700000000124-abcd1235.json"
+      bad_sub_ob.write_text(
+          json.dumps({
+              "version": 1,
+              "batch_id": "1700000000124-abcd1235",
+              "conversation_id": conv_id,
+              "privacy_mode": "full",
+              "dry_run": False,
+              "spool_dir": str(sym_spool / "new_subdir"),
+              "destination": {
+                  "project": cfg_b.gcp_project,
+                  "dataset": cfg_b.dataset,
+                  "table": cfg_b.table,
+              },
+              "rows": [{"event_id": "evt-bad-sym-parent"}],
+          }),
+          encoding="utf-8",
+      )
+      res_sym_parent = state_mod.drain_pending_outbox(
+          state_dir, cfg_b, conversation_id=conv_id
+      )
+      self.assertEqual(res_sym_parent["failed_files"], 1)
+      self.assertEqual(res_sym_parent["recovered_files"], 0)
+      self.assertFalse((outside / "new_subdir").exists())
+      self.assertEqual(spool.list_pending_files(dest_b), [])
+      bad_sub_ob.unlink()
+
+      # Non-existent subdirectory under a world-writable (0o777) parent must
+      # fail closed and never create the subdirectory.
+      ww_parent = self.root / "ww_0777_spool_parent"
+      ww_parent.mkdir(mode=0o700)
+      os.chmod(ww_parent, 0o777)
+      bad_ww_ob = state_dir / f"outbox-{digest}-1700000000125-abcd1236.json"
+      try:
+        bad_ww_ob.write_text(
+            json.dumps({
+                "version": 1,
+                "batch_id": "1700000000125-abcd1236",
+                "conversation_id": conv_id,
+                "privacy_mode": "full",
+                "dry_run": False,
+                "spool_dir": str(ww_parent / "new_subdir"),
+                "destination": {
+                    "project": cfg_b.gcp_project,
+                    "dataset": cfg_b.dataset,
+                    "table": cfg_b.table,
+                },
+                "rows": [{"event_id": "evt-bad-ww-parent"}],
+            }),
+            encoding="utf-8",
+        )
+        res_ww = state_mod.drain_pending_outbox(
+            state_dir, cfg_b, conversation_id=conv_id
+        )
+        self.assertEqual(res_ww["failed_files"], 1)
+        self.assertEqual(res_ww["recovered_files"], 0)
+        self.assertFalse((ww_parent / "new_subdir").exists())
+        bad_ww_ob.unlink()
+      finally:
+        os.chmod(ww_parent, 0o700)
+
+      # Non-existent subdirectory under a legitimate 0o700 parent recovers cleanly.
+      good_parent = self.root / "good_0700_spool_parent"
+      good_parent.mkdir(mode=0o700)
+      good_new_spool = good_parent / "new_nested" / "spool"
+      good_ob = state_dir / f"outbox-{digest}-1700000000126-abcd1237.json"
+      good_ob.write_text(
+          json.dumps({
+              "version": 1,
+              "batch_id": "1700000000126-abcd1237",
+              "conversation_id": conv_id,
+              "privacy_mode": "full",
+              "dry_run": False,
+              "spool_dir": str(good_new_spool),
+              "destination": {
+                  "project": cfg_b.gcp_project,
+                  "dataset": cfg_b.dataset,
+                  "table": cfg_b.table,
+              },
+              "rows": [{"event_id": "evt-good-new-subdir"}],
+          }),
+          encoding="utf-8",
+      )
+      res_good = state_mod.drain_pending_outbox(
+          state_dir, cfg_b, conversation_id=conv_id
+      )
+      self.assertEqual(res_good["failed_files"], 0)
+      self.assertEqual(res_good["recovered_files"], 1)
+      self.assertTrue(good_new_spool.is_dir())
+
+      # Non-existent subdir under a macOS-style symlinked TMPDIR root
+      # (/fake_var -> /fake_private_var) recovers cleanly.
+      fake_priv = self.root / "fake_private_var"
+      fake_tmp_real = fake_priv / "folders" / "T"
+      fake_tmp_real.mkdir(parents=True, mode=0o700)
+      fake_var = self.root / "fake_var"
+      os.symlink(fake_priv, fake_var)
+      run_dir = fake_var / "folders" / "T" / "run1"
+      run_dir.mkdir(mode=0o700)
+      mac_new_spool = run_dir / "new_spool"
+      mac_ob = state_dir / f"outbox-{digest}-1700000000127-abcd1238.json"
+      mac_ob.write_text(
+          json.dumps({
+              "version": 1,
+              "batch_id": "1700000000127-abcd1238",
+              "conversation_id": conv_id,
+              "privacy_mode": "full",
+              "dry_run": False,
+              "spool_dir": str(mac_new_spool),
+              "destination": {
+                  "project": cfg_b.gcp_project,
+                  "dataset": cfg_b.dataset,
+                  "table": cfg_b.table,
+              },
+              "rows": [{"event_id": "evt-macos-tmp-root"}],
+          }),
+          encoding="utf-8",
+      )
+      with mock.patch.dict(
+          os.environ, {"TMPDIR": str(fake_var / "folders" / "T")}, clear=False
+      ):
+        res_mac = state_mod.drain_pending_outbox(
+            state_dir, cfg_b, conversation_id=conv_id
+        )
+      self.assertEqual(res_mac["failed_files"], 0)
+      self.assertEqual(res_mac["recovered_files"], 1)
+      self.assertTrue(mac_new_spool.is_dir())
+
+      # Legitimate explicit cfg.spool_dir under a symlinked $HOME / parent
+      # outside TMPDIR recovers cleanly when stored spool_dir matches
+      # cfg.spool_dir (either exact abspath or canonical realpath match),
+      # while direct leaf symlinks on cfg.spool_dir still fail closed.
+      real_home = self.root / "real_home_dir"
+      real_home.mkdir(mode=0o700)
+      sym_home = self.root / "symlink_home_dir"
+      os.symlink(real_home, sym_home)
+      sym_cfg_spool = sym_home / "bqaa" / "spool"
+      env_sym_home = dict(env_a)
+      env_sym_home["BQAA_SPOOL_DIR"] = str(sym_cfg_spool)
+      cfg_sym_home = config.resolve_config(
+          workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_sym_home
+      )
+      handle_sym_cfg = state_mod.stage_inflight_outbox(
+          state_dir,
+          conv_id,
+          [{"event_id": "evt-sym-home-exact", "event_type": "TOOL_COMPLETED"}],
+          cfg=cfg_sym_home,
+      )
+      state_mod.promote_inflight_outbox_to_pending(handle_sym_cfg)
+      res_sym_cfg = state_mod.drain_pending_outbox(
+          state_dir, cfg_sym_home, conversation_id=conv_id
+      )
+      self.assertEqual(res_sym_cfg["failed_files"], 0)
+      self.assertEqual(res_sym_cfg["recovered_files"], 1)
+      self.assertTrue(sym_cfg_spool.is_dir())
+
+      # Canonical realpath match (stored canonical path vs configured symlinked
+      # parent) also recovers cleanly.
+      canon_ob = state_dir / f"outbox-{digest}-1700000000128-abcd1239.json"
+      canon_ob.write_text(
+          json.dumps({
+              "version": 1,
+              "batch_id": "1700000000128-abcd1239",
+              "conversation_id": conv_id,
+              "privacy_mode": "full",
+              "dry_run": False,
+              "spool_dir": str(real_home / "bqaa" / "spool"),
+              "destination": {
+                  "project": cfg_sym_home.gcp_project,
+                  "dataset": cfg_sym_home.dataset,
+                  "table": cfg_sym_home.table,
+              },
+              "rows": [{"event_id": "evt-sym-home-realpath"}],
+          }),
+          encoding="utf-8",
+      )
+      res_canon_cfg = state_mod.drain_pending_outbox(
+          state_dir, cfg_sym_home, conversation_id=conv_id
+      )
+      self.assertEqual(res_canon_cfg["failed_files"], 0)
+      self.assertEqual(res_canon_cfg["recovered_files"], 1)
+      sym_ids = sorted(
+          str(r.get("event_id") or "")
+          for p in spool.list_pending_files(spool.destination_dir(cfg_sym_home))
+          for r in spool.read_envelope(p).get("rows", [])
+      )
+      self.assertEqual(
+          sym_ids, ["evt-sym-home-exact", "evt-sym-home-realpath"]
+      )
+
+      # Direct leaf symlink still fails closed even if it matches cfg.spool_dir.
+      env_leaf_sym = dict(env_a)
+      env_leaf_sym["BQAA_SPOOL_DIR"] = str(sym_spool)
+      cfg_leaf_sym = config.resolve_config(
+          workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_leaf_sym
+      )
+      leaf_sym_ob = state_dir / f"outbox-{digest}-1700000000129-abcd1240.json"
+      leaf_sym_ob.write_text(
+          json.dumps({
+              "version": 1,
+              "batch_id": "1700000000129-abcd1240",
+              "conversation_id": conv_id,
+              "privacy_mode": "full",
+              "dry_run": False,
+              "spool_dir": str(sym_spool),
+              "destination": {
+                  "project": cfg_leaf_sym.gcp_project,
+                  "dataset": cfg_leaf_sym.dataset,
+                  "table": cfg_leaf_sym.table,
+              },
+              "rows": [{"event_id": "evt-leaf-sym-rejected"}],
+          }),
+          encoding="utf-8",
+      )
+      res_leaf_sym = state_mod.drain_pending_outbox(
+          state_dir, cfg_leaf_sym, conversation_id=conv_id
+      )
+      self.assertEqual(res_leaf_sym["failed_files"], 1)
+      self.assertEqual(res_leaf_sym["recovered_files"], 0)
+      leaf_sym_ob.unlink()
+
+  def test_outbox_matches_cfg_destination_canonicalizes_symlinked_parent_only(
+      self,
+  ) -> None:
+    if os.name != "posix":
+      self.skipTest("POSIX symlink semantics")
+
+    import state as state_mod  # noqa: PLC0415
+
+    real_root = self.root / "real_private_var"
+    real_spool = real_root / "folders" / "spool"
+    real_spool.mkdir(parents=True, mode=0o700)
+    alias_root = self.root / "alias_var"
+    os.symlink(real_root, alias_root)
+    alias_spool = alias_root / "folders" / "spool"
+
+    leaf_sym = self.root / "leaf_symlink_spool"
+    os.symlink(real_spool, leaf_sym)
+
+    env_cfg = self._hook_env("dest_canon_match")
+    env_cfg["BQAA_SPOOL_DIR"] = str(real_spool)
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env_cfg
+    )
+    base_dest = {
+        "project": cfg.gcp_project,
+        "dataset": cfg.dataset,
+        "table": cfg.table,
+    }
+
+    # Symlinked ancestor (like macOS /var vs /private/var) canonicalizes and matches.
+    self.assertTrue(
+        state_mod._outbox_matches_cfg_destination(
+            cfg,
+            {
+                "dry_run": False,
+                "spool_dir": str(alias_spool),
+                "destination": base_dest,
+            },
+        )
+    )
+    # Direct leaf symlink pointing to real_spool must NOT falsely match.
+    self.assertFalse(
+        state_mod._outbox_matches_cfg_destination(
+            cfg,
+            {
+                "dry_run": False,
+                "spool_dir": str(leaf_sym),
+                "destination": base_dest,
+            },
+        )
+    )
+
+  def test_cleanup_stale_states_reaps_stale_outbox_tmp_leftovers_and_keeps_fresh(
+      self,
+  ) -> None:
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("cleanup_outbox_tmp")
+    state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+    digest = state_mod._conv_digest("conv-tmp-leftover")
+    stale_tmp = (
+        state_dir
+        / f".outbox-{digest}-1700000000001-1234abcd.99999.deadbeef.tmp"
+    )
+    fresh_tmp = (
+        state_dir
+        / f".outbox-{digest}-1700000000002-5678ef01.99999.cafebabe.tmp"
+    )
+    stale_tmp.write_text('{"partial":true}', encoding="utf-8")
+    fresh_tmp.write_text('{"fresh":true}', encoding="utf-8")
+    old_ts = time.time() - 3600.0
+    os.utime(stale_tmp, (old_ts, old_ts))
+
+    victim = self.root / "outbox_tmp_symlink_victim.txt"
+    victim.write_text("keep-me", encoding="utf-8")
+    sym_tmp = (
+        state_dir
+        / f".outbox-{digest}-1700000000003-9999aaaa.99999.11223344.tmp"
+    )
+    if os.name == "posix":
+      os.symlink(victim, sym_tmp)
+
+    removed = state_mod.cleanup_stale_states(state_dir, ttl_s=60.0)
+    self.assertGreaterEqual(removed, 1)
+    self.assertFalse(stale_tmp.exists())
+    self.assertTrue(fresh_tmp.exists())
+    self.assertTrue(victim.exists())
+    self.assertEqual(victim.read_text(encoding="utf-8"), "keep-me")
+
 
 if __name__ == "__main__":
   unittest.main()

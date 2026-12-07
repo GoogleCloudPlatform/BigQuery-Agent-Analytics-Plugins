@@ -25,6 +25,7 @@ deliberate failure mode are covered.
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import importlib.util
 import json
@@ -7070,6 +7071,9 @@ class TestWorkflowRunners(unittest.TestCase):
 
     _FORMAT_MAX_DEPTH = 16
     _FORMAT_MAX_RESULT_LEN = 16384
+    _WORK_STATS: contextvars.ContextVar[Optional[dict[str, int]]] = (
+        contextvars.ContextVar("wf_work_stats", default=None)
+    )
     _MATRIX_REF_RE = re.compile(
         r"\bmatrix((?:\.[A-Za-z0-9_-]+|\[\s*(?:'(?:[^']|'')*'|\"(?:\\.|[^\"\\])*\")\s*\])+)",
         re.IGNORECASE,
@@ -7137,8 +7141,9 @@ class TestWorkflowRunners(unittest.TestCase):
         _in_template: bool = False,
     ) -> tuple[list[str], list[tuple[int, int]]]:
         """Expand ``format('...', arg0, ...)`` calls using literals, inputs, or matrix values."""
+        work_stats = cls._WORK_STATS.get()
         if _depth >= cls._FORMAT_MAX_DEPTH:
-            if _depth_truncated is not None:
+            if _depth_truncated is not None or work_stats is not None:
                 l_txt = arg_text.lower()
                 p = 0
                 n = len(arg_text)
@@ -7166,7 +7171,12 @@ class TestWorkflowRunners(unittest.TestCase):
                         while s < n and arg_text[s] in (" ", "\t", "\r", "\n"):
                             s += 1
                         if s < n and arg_text[s] == "(":
-                            _depth_truncated[0] = True
+                            if _depth_truncated is not None:
+                                _depth_truncated[0] = True
+                            if work_stats is not None:
+                                work_stats["format_depth_truncated"] = (
+                                    work_stats.get("format_depth_truncated", 0) + 1
+                                )
                             break
                         p += 6
                     else:
@@ -7242,6 +7252,14 @@ class TestWorkflowRunners(unittest.TestCase):
                         seg_specs, tgt, mode=mode, work_budget=work_budget
                     )
                     if work_budget[0] < 0:
+                        if work_stats is not None:
+                            work_stats["witness_budget_exhausted"] = (
+                                work_stats.get("witness_budget_exhausted", 0) + 1
+                            )
+                            work_stats["witness_work_used"] = (
+                                work_stats.get("witness_work_used", 0)
+                                + (cls._FORMAT_WITNESS_WORK_BUDGET - work_budget[0])
+                            )
                         if _in_template:
                             if _depth_truncated is not None:
                                 _depth_truncated[0] = True
@@ -7252,6 +7270,10 @@ class TestWorkflowRunners(unittest.TestCase):
                     if w is None:
                         continue
                     if len(w) > cls._FORMAT_MAX_RESULT_LEN:
+                        if work_stats is not None:
+                            work_stats["format_result_len_capped"] = (
+                                work_stats.get("format_result_len_capped", 0) + 1
+                            )
                         if _in_template:
                             if _depth_truncated is not None:
                                 _depth_truncated[0] = True
@@ -7261,6 +7283,11 @@ class TestWorkflowRunners(unittest.TestCase):
                     elif w not in seen_w:
                         witnesses.append(w)
                         seen_w.add(w)
+            if work_stats is not None:
+                work_stats["witness_work_used"] = (
+                    work_stats.get("witness_work_used", 0)
+                    + (cls._FORMAT_WITNESS_WORK_BUDGET - work_budget[0])
+                )
             return witnesses
 
         def _cap_arg_candidates(
@@ -7753,6 +7780,10 @@ class TestWorkflowRunners(unittest.TestCase):
                                         oversized = True
                                         break
                     if oversized:
+                        if work_stats is not None:
+                            work_stats["format_result_len_capped"] = (
+                                work_stats.get("format_result_len_capped", 0) + 1
+                            )
                         if _in_template:
                             if _depth_truncated is not None:
                                 _depth_truncated[0] = True
@@ -7772,6 +7803,15 @@ class TestWorkflowRunners(unittest.TestCase):
                         return _vals[idx] if 0 <= idx < len(_vals) else tok
 
                     formatted_out.append(fmt_tok_re.sub(_sub_fmt, cand_fmt))
+        if work_stats is not None:
+            work_stats["format_calls"] = work_stats.get("format_calls", 0) + 1
+            work_stats["format_max_cands"] = max(
+                work_stats.get("format_max_cands", 0), len(formatted_out)
+            )
+            max_len = max((len(v) for v in formatted_out), default=0)
+            work_stats["format_max_result_len"] = max(
+                work_stats.get("format_max_result_len", 0), max_len
+            )
         return formatted_out, expanded_spans
 
     @classmethod
@@ -8114,12 +8154,17 @@ class TestWorkflowRunners(unittest.TestCase):
             excluded_spans.append((call_start, direct_end))
 
             if call_nodes:
+                work_stats = cls._WORK_STATS.get()
                 cur_end = direct_end
                 raw_enc = call_enclosing[call_idx]
                 node_id = eff_target[raw_enc] if raw_enc >= 0 else -1
                 while node_id >= 0:
                     if _delim_walk_steps is not None:
                         _delim_walk_steps[0] += 1
+                    if work_stats is not None:
+                        work_stats["delim_walk_steps"] = (
+                            work_stats.get("delim_walk_steps", 0) + 1
+                        )
                     if not delim_is_group[node_id]:
                         break
                     c_pos = delim_close[node_id]
@@ -9727,9 +9772,21 @@ class TestWorkflowRunners(unittest.TestCase):
 
     @classmethod
     def _collect_workflow_runs_on_scalars(
-        cls, text: str, *, skip_self_hosted_arrays: bool = False
+        cls,
+        text: str,
+        *,
+        skip_self_hosted_arrays: bool = False,
+        _work_stats: Optional[dict[str, int]] = None,
     ) -> list[tuple[int, str]]:
         """Resolve all effective ``runs-on`` scalars (incl. aliases, inputs, matrix paths) in a workflow."""
+        if _work_stats is not None:
+            token = cls._WORK_STATS.set(_work_stats)
+            try:
+                return cls._collect_workflow_runs_on_scalars(
+                    text, skip_self_hosted_arrays=skip_self_hosted_arrays
+                )
+            finally:
+                cls._WORK_STATS.reset(token)
         input_ref_re = re.compile(
             r"\b(?:github\.event\.)?inputs(?:\.([A-Za-z0-9_-]+)|\[\s*(['\"])([A-Za-z0-9_-]+)\2\s*\])",
             re.IGNORECASE,
@@ -10388,6 +10445,14 @@ class TestWorkflowRunners(unittest.TestCase):
                     idx += 1
                     continue
                 if at_node_start:
+                    if (
+                        idx == 0
+                        and raw_line[:3] in ("---", "...")
+                        and (length == 3 or raw_line[3] in (" ", "\t"))
+                    ):
+                        just_closed_quote = False
+                        idx = 3
+                        continue
                     if ch in ('"', "'"):
                         quote = ch
                         at_node_start = False
@@ -10402,6 +10467,21 @@ class TestWorkflowRunners(unittest.TestCase):
                         continue
                     if ch in ("&", "!"):
                         just_closed_quote = False
+                        if (
+                            ch == "!"
+                            and idx + 1 < length
+                            and raw_line[idx + 1] == "<"
+                        ):
+                            idx += 2
+                            while idx < length and raw_line[idx] not in (
+                                ">",
+                                " ",
+                                "\t",
+                            ):
+                                idx += 1
+                            if idx < length and raw_line[idx] == ">":
+                                idx += 1
+                            continue
                         idx += 1
                         while idx < length and raw_line[idx] not in (
                             " ",
@@ -10458,10 +10538,42 @@ class TestWorkflowRunners(unittest.TestCase):
     def _uses_ref_datasources(
         dep_type: str, ref: str, comment: str
     ) -> tuple[str, ...]:
-        """Map a GitHub Actions/reusable-workflow ``uses:`` ref + tracking comment to datasources."""
+        """Map a GitHub Actions/reusable-workflow ``uses:`` ref + tracking comment to datasources.
+
+        Intentional heuristic trade-offs: calendar dates/years/short SHAs stay
+        on ``github-digest`` beside explicit branch cues, and ``tracked`` /
+        ``tracking`` require a known branch name or branch prefix
+        (``main``/``release/...``/``refs/heads/...``) so prose like
+        ``issue tracking #123`` stays on ``github-releases``/``github-tags``.
+        """
+        wrapper_strip_chars = "()[]{}<>.,:;@'\""
+        explicit_tag_strip_chars = "()[]{}<>.,;@'\""
+
+        def _has_explicit_tag_override(tokens: list[str]) -> bool:
+            n_tok = len(tokens)
+            for i, tok in enumerate(tokens):
+                low = tok.strip(explicit_tag_strip_chars).lower()
+                if low.startswith(("tag=", "tag:", "refs/tags/")):
+                    if low in ("tag=", "tag:"):
+                        if (
+                            i + 1 < n_tok
+                            and tokens[i + 1].strip(wrapper_strip_chars)
+                        ):
+                            return True
+                    else:
+                        return True
+                elif (
+                    low == "tag"
+                    and i + 2 < n_tok
+                    and tokens[i + 1] in (":", "=")
+                    and tokens[i + 2].strip(wrapper_strip_chars)
+                ):
+                    return True
+            return False
+
         def _is_tag_or_version(tok: str) -> bool:
             clean = tok.strip()
-            if clean.startswith(("tag=", "refs/tags/")):
+            if clean.lower().startswith(("tag=", "tag:", "refs/tags/")):
                 return True
             return bool(
                 re.fullmatch(
@@ -10469,29 +10581,57 @@ class TestWorkflowRunners(unittest.TestCase):
                 )
             )
 
-        def _is_branch(tok: str) -> bool:
-            clean = tok.strip()
+        def _is_trailing_tag_or_version(tok: str) -> bool:
+            clean = tok.strip(wrapper_strip_chars)
+            if not clean:
+                return False
+            if clean.lower().startswith(("tag=", "tag:", "refs/tags/")):
+                return True
+            if re.fullmatch(r"v\d+[-._A-Za-z0-9+]*", clean, re.IGNORECASE):
+                return True
             return bool(
-                clean
-                and not _is_tag_or_version(clean)
-                and re.fullmatch(r"(?:refs/heads/)?[A-Za-z0-9._/-]+", clean)
+                re.fullmatch(
+                    r"\d+\.(?:\d+|x)[-._A-Za-z0-9+]*", clean, re.IGNORECASE
+                )
             )
 
-        common_branch_names = frozenset(
-            {
-                "main",
-                "master",
-                "develop",
-                "dev",
-                "trunk",
-                "canary",
-                "nightly",
-                "stable",
-                "next",
-                "head",
-            }
-        )
+        def _is_branch(tok: str) -> bool:
+            clean = tok.strip()
+            if not clean or _is_tag_or_version(clean):
+                return False
+            if clean.lower().startswith("refs/heads/"):
+                clean = clean[len("refs/heads/") :]
+                if not clean:
+                    return False
+            return bool(
+                any(c.isalnum() for c in clean)
+                and re.fullmatch(r"[A-Za-z0-9._/-]+", clean)
+            )
 
+        tracking_branch_cues = frozenset({"tracked", "tracking"})
+        known_branch_names = frozenset({
+            "main",
+            "master",
+            "develop",
+            "dev",
+            "development",
+            "trunk",
+            "default",
+            "staging",
+            "stage",
+            "prod",
+            "production",
+            "canary",
+            "nightly",
+            "beta",
+            "alpha",
+            "next",
+            "stable",
+            "latest",
+            "release",
+            "releases",
+            "head",
+        })
         common_branch_prefixes = (
             "release/",
             "releases/",
@@ -10508,41 +10648,74 @@ class TestWorkflowRunners(unittest.TestCase):
         )
 
         if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
-            comment_tokens = comment.strip().split()
+            comment_str = comment.strip()
+            comment_tokens = comment_str.split()
             if comment_tokens:
                 first_tok = comment_tokens[0]
-                first_clean = first_tok.rstrip(",;")
-                if _is_tag_or_version(first_clean):
+                first_clean = first_tok.strip("()[]{}<>.,:;")
+                if _is_tag_or_version(first_clean.lstrip("@")):
                     return ("github-releases", "github-tags")
-                if first_clean.lower().startswith("branch="):
-                    if _is_branch(first_clean[len("branch=") :]):
+                has_later_explicit_tag = _has_explicit_tag_override(
+                    comment_tokens[1:]
+                )
+                has_later_tag_or_version = has_later_explicit_tag or any(
+                    _is_trailing_tag_or_version(tok) for tok in comment_tokens[1:]
+                )
+                m_branch_prefix = re.match(
+                    r"^[(\[]*branch(?:\s*[:=]\s*|\s+)(\S+)(?:\s+(.*))?$",
+                    comment_str,
+                    re.IGNORECASE,
+                )
+                if m_branch_prefix is not None:
+                    branch_target = m_branch_prefix.group(1).strip(
+                        "()[]{}<>.,:;"
+                    )
+                    tail_tokens = (
+                        m_branch_prefix.group(2).split()
+                        if m_branch_prefix.group(2)
+                        else []
+                    )
+                    target_is_refs_heads = branch_target.lower().startswith(
+                        "refs/heads/"
+                    )
+                    tail_has_explicit_tag = _has_explicit_tag_override(
+                        tail_tokens
+                    )
+                    tail_has_tag = (
+                        tail_has_explicit_tag
+                        if target_is_refs_heads
+                        else (
+                            tail_has_explicit_tag
+                            or any(
+                                _is_trailing_tag_or_version(tok)
+                                for tok in tail_tokens
+                            )
+                        )
+                    )
+                    if _is_branch(branch_target) and not tail_has_tag:
                         return ("github-digest",)
-                elif (
-                    first_tok.lower() in ("branch", "branch:")
-                    and len(comment_tokens) >= 2
-                    and _is_branch(comment_tokens[1].rstrip(",;"))
+                is_explicit_refs_heads = first_clean.lower().startswith(
+                    "refs/heads/"
+                )
+                if (
+                    is_explicit_refs_heads
+                    and _is_branch(first_clean)
+                    and not has_later_explicit_tag
                 ):
                     return ("github-digest",)
-                second_clean = (
-                    comment_tokens[1].strip("()[].,:;").lower()
-                    if len(comment_tokens) >= 2
-                    else ""
-                )
-                second_is_tag = bool(
-                    second_clean and _is_tag_or_version(second_clean)
-                )
-                if _is_branch(first_clean) and (
+                next_word = ""
+                for tok in comment_tokens[1:]:
+                    if not any(ch.isalnum() for ch in tok):
+                        continue
+                    next_word = tok.strip(wrapper_strip_chars + "-–—/|").lower()
+                    break
+                if _is_branch(first_clean) and not has_later_tag_or_version and (
                     len(comment_tokens) == 1
-                    or first_clean.startswith("refs/heads/")
+                    or first_clean.lower().startswith(common_branch_prefixes)
+                    or next_word == "branch"
                     or (
-                        not second_is_tag
-                        and (
-                            first_clean.lower() in common_branch_names
-                            or first_clean.lower().startswith(
-                                common_branch_prefixes
-                            )
-                            or second_clean == "branch"
-                        )
+                        next_word in tracking_branch_cues
+                        and first_clean.lower() in known_branch_names
                     )
                 ):
                     return ("github-digest",)
@@ -10864,7 +11037,12 @@ class TestWorkflowRunners(unittest.TestCase):
                 idx += 1
         return depth, in_expr, expr_quote
 
-    def _assert_no_deprecated_ubuntu_22_04(self, workflows_dir: Path) -> None:
+    def _assert_no_deprecated_ubuntu_22_04(
+        self,
+        workflows_dir: Path,
+        *,
+        _work_stats: Optional[dict[str, int]] = None,
+    ) -> None:
         workflow_files = sorted(
             p
             for p in workflows_dir.iterdir()
@@ -10887,7 +11065,9 @@ class TestWorkflowRunners(unittest.TestCase):
                 r"|(?:^|[^a-z0-9_-])u(?:b(?:u(?:n(?:t(?:u)?)?)?)?)?"
                 r"\$\{\{\s*format_depth_cap\s*\}\}"
             )
-            for lineno, val_text in self._collect_workflow_runs_on_scalars(text):
+            for lineno, val_text in self._collect_workflow_runs_on_scalars(
+                text, _work_stats=_work_stats
+            ):
                 lower_val = val_text.lower()
                 if (
                     "ubuntu-22.04" in lower_val
@@ -12565,10 +12745,20 @@ class TestWorkflowRunners(unittest.TestCase):
                 with tempfile.TemporaryDirectory(prefix="wf_fj_20deep_") as tmp:
                     wf_dir = Path(tmp)
                     (wf_dir / "ci.yml").write_text(wf_deep, encoding="utf-8")
+                    deep_stats: dict[str, int] = {}
                     t_start = time.monotonic()
                     with self.assertRaises(AssertionError):
-                        self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+                        self._assert_no_deprecated_ubuntu_22_04(
+                            wf_dir, _work_stats=deep_stats
+                        )
                     self.assertLess(time.monotonic() - t_start, 10.0)
+                    self.assertGreater(
+                        deep_stats.get("format_depth_truncated", 0), 0
+                    )
+                    self.assertGreater(deep_stats.get("format_calls", 0), 0)
+                    self.assertLessEqual(
+                        deep_stats.get("format_max_cands", 0), 64
+                    )
 
         dt_tpl = [False]
         vals_tpl, spans_tpl = self._expand_gh_expr_format_calls(
@@ -12832,10 +13022,22 @@ class TestWorkflowRunners(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="wf_fj_blowup_") as tmp:
             wf_dir = Path(tmp)
             (wf_dir / "ci.yml").write_text(wf_blowup, encoding="utf-8")
+            blowup_stats: dict[str, int] = {}
             t0 = time.monotonic()
             with self.assertRaises(AssertionError):
-                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+                self._assert_no_deprecated_ubuntu_22_04(
+                    wf_dir, _work_stats=blowup_stats
+                )
             self.assertLess(time.monotonic() - t0, 5.0)
+            self.assertGreater(
+                blowup_stats.get("format_result_len_capped", 0), 0
+            )
+            self.assertGreater(blowup_stats.get("format_calls", 0), 0)
+            self.assertLessEqual(blowup_stats.get("format_max_cands", 0), 64)
+            self.assertLessEqual(
+                blowup_stats.get("format_max_result_len", 0),
+                self._FORMAT_MAX_RESULT_LEN,
+            )
 
         # (c) 5x16 combo overflow (80 > 64) still catches trailing 'ubuntu' + '22.04',
         # and 3-arg 9x8x1 combo overflow preserves trailing '.04' suffix on all
@@ -13691,14 +13893,18 @@ class TestWorkflowRunners(unittest.TestCase):
         self.assertEqual(walk_steps[0], 1)
         self.assertTrue(deep_nodes)
         wf_deep = f"jobs:\n  build:\n    runs-on: ${{{{ {deep_expr} }}}}\n"
+        deep_walk_stats: dict[str, int] = {}
         t0 = time.monotonic()
         scalars_deep = [
             s
             for _ln, s in self._collect_workflow_runs_on_scalars(
-                wf_deep, skip_self_hosted_arrays=True
+                wf_deep,
+                skip_self_hosted_arrays=True,
+                _work_stats=deep_walk_stats,
             )
         ]
         self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertEqual(deep_walk_stats.get("delim_walk_steps"), 1)
         self.assertIn("windows-2025", scalars_deep)
 
     def test_runtime_inputs_inside_format_preserve_dynamic_ubuntu_rejection(self):
@@ -14397,7 +14603,8 @@ class TestWorkflowRunners(unittest.TestCase):
 
         vals_a_4k = [f"x{i:04d}" for i in range(4095)] + ["2"]
         vals_b_4k = [f"y{i:04d}" for i in range(4095)] + ["0"]
-        budget_4k = [100_000]
+        # Measured deterministic cost: 16,395 steps (~2x budget = 35,000).
+        budget_4k = [35_000]
         t0_4k = time.monotonic()
         w_4k = self._find_correlated_boundary_witness(
             [
@@ -14414,6 +14621,7 @@ class TestWorkflowRunners(unittest.TestCase):
             work_budget=budget_4k,
         )
         self.assertGreaterEqual(budget_4k[0], 0)
+        self.assertLess(budget_4k[0], 35_000)
         self.assertLess(time.monotonic() - t0_4k, 5.0)
         self.assertEqual(w_4k, "ubuntu-22.04-0")
 
@@ -14421,7 +14629,8 @@ class TestWorkflowRunners(unittest.TestCase):
         # non-empty uncorrelated witness with disjoint equivalence collapse).
         benign_a_4k = [f"p{i:04d}" for i in range(4096)]
         benign_b_4k = [f"q{i:04d}" for i in range(4096)]
-        budget_b1 = [100_000]
+        # Measured deterministic cost: 12,292 steps (~2x budget = 26,000).
+        budget_b1 = [26_000]
         t1_4k = time.monotonic()
         self.assertIsNone(
             self._find_correlated_boundary_witness(
@@ -14440,11 +14649,13 @@ class TestWorkflowRunners(unittest.TestCase):
             )
         )
         self.assertGreaterEqual(budget_b1[0], 0)
+        self.assertLess(budget_b1[0], 26_000)
         self.assertLess(time.monotonic() - t1_4k, 5.0)
 
         ub_a_4k = [f"x{i:04d}" for i in range(4094)] + ["u", "b"]
         ub_b_4k = [f"y{i:04d}" for i in range(4095)] + [""]
-        budget_b2 = [100_000]
+        # Measured deterministic cost: 24,585 steps (~2x budget = 52,000).
+        budget_b2 = [52_000]
         t2_4k = time.monotonic()
         self.assertIsNone(
             self._find_correlated_boundary_witness(
@@ -14455,6 +14666,7 @@ class TestWorkflowRunners(unittest.TestCase):
             )
         )
         self.assertGreaterEqual(budget_b2[0], 0)
+        self.assertLess(budget_b2[0], 52_000)
         self.assertLess(time.monotonic() - t2_4k, 5.0)
 
         # Leaf-level candidate_cap stripping keeps valid sibling elements ("22.04").
@@ -15178,13 +15390,25 @@ class TestWorkflowRunners(unittest.TestCase):
             f"        b: [{b_items}]\n"
             "    runs-on: ${{ format('{0}{1}{0}', matrix.a, matrix.b) }}\n"
         )
+        budget_stats: dict[str, int] = {}
         t0 = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="wf_witness_budget_") as tmp:
             wf_dir = Path(tmp)
             (wf_dir / "ci.yml").write_text(adv_wf, encoding="utf-8")
             with self.assertRaises(AssertionError):
-                self._assert_no_deprecated_ubuntu_22_04(wf_dir)
+                self._assert_no_deprecated_ubuntu_22_04(
+                    wf_dir, _work_stats=budget_stats
+                )
         self.assertLess(time.monotonic() - t0, 10.0)
+        self.assertGreater(budget_stats.get("witness_budget_exhausted", 0), 0)
+        self.assertGreater(
+            budget_stats.get("witness_work_used", 0),
+            self._FORMAT_WITNESS_WORK_BUDGET,
+        )
+        self.assertLess(
+            budget_stats.get("witness_work_used", 0),
+            2 * self._FORMAT_WITNESS_WORK_BUDGET,
+        )
 
     def test_yaml_line_comment_ignores_apostrophe_in_plain_scalars(self):
         """Mid-scalar apostrophes and quotes inside unquoted YAML plain scalars
@@ -15192,6 +15416,7 @@ class TestWorkflowRunners(unittest.TestCase):
         still shield inner `#` characters."""
         cases = [
             ("name: Bob's build # note", "note"),
+            # Preserve check: paired mid-scalar apostrophes do not hide trailing `#`.
             ("name: rock 'n' roll # comment", "comment"),
             ("name: Bob's build", ""),
             (
@@ -15213,6 +15438,10 @@ class TestWorkflowRunners(unittest.TestCase):
                 "anchor comment",
             ),
             ("uses: !!str 'a # b' # tag comment", "tag comment"),
+            ("--- 'a # b' # c", "c"),
+            ("... 'a # b' # c", "c"),
+            ("--- # doc start", "doc start"),
+            ("k: !<tag:yaml.org,2002:str> 'x # y' # z", "z"),
             ("# whole line comment", "whole line comment"),
             ("  # indented comment", "indented comment"),
             ('key: "unterminated # not a comment', ""),
@@ -15235,15 +15464,42 @@ class TestWorkflowRunners(unittest.TestCase):
         sha = "0123456789abcdef0123456789abcdef01234567"
         branch_comments = [
             "main branch",
+            "(main) branch",
+            "main {branch}",
+            "main <tracked>",
             "master branch",
             "develop (tracking)",
             "main - tracked",
+            "main, tracked",
+            "main , tracked",
+            "main ; tracked",
+            "main -> tracked",
+            "main => tracked",
+            "main → tracked",
+            "main * tracked",
+            "main ( tracked )",
+            "main branch 2024-01-01",
+            "main branch (2024)",
+            "main tracked since 2024-01-01",
+            "main tracked at 1a2b3c4",
+            "branch=main tracked since 2024-01-01",
+            "branch=main tracked at 1a2b3c4",
+            "refs/heads/main v4.2.0",
+            "branch=refs/heads/main v4.2.0",
+            "staging tracked",
+            "Refs/heads/main tracked",
+            "Refs/heads/main (pinned)",
+            "Refs/heads/main",
             "release/v1 branch",
             "release/v1 (tracked)",
+            "release/v2 tracked",
+            "feature/foo tracking",
             "staging branch",
             "staging (branch)",
             "branch=main",
             "branch=main (pinned)",
+            "branch:main",
+            "branch = main",
             "branch: main",
             "branch main",
         ]
@@ -15261,6 +15517,7 @@ class TestWorkflowRunners(unittest.TestCase):
             "v4.2.0 pinned",
             "v4.2.0 (branch)",
             "tag=v4.2.0 pinned",
+            "tag:v4.2.0 pinned",
             "refs/tags/v4.2.0 (release)",
             "actions/checkout v4",
             "owner/repo v4.2.0",
@@ -15269,6 +15526,58 @@ class TestWorkflowRunners(unittest.TestCase):
             "owner/repo refs/tags/v4.2.0",
             "actions/checkout pinned for security",
             "main v4.2.0",
+            "main v4",
+            "main 1.2.3",
+            "main 'v4.2.0'",
+            'main "v4.2.0"',
+            "main refs/tags/v4.2.0",
+            "main tag=v4.2.0",
+            "main pinned v4.2.0",
+            "main - v4.2.0",
+            "main @ v4.2.0",
+            "main @v4.2.0",
+            "main # v4.2.0",
+            "main branch v4.2.0",
+            "main branch 4.x",
+            "main branch 'v4.2.0'",
+            'main branch "v4.2.0"',
+            "main branch @v4.2.0",
+            "main branch tag:v4.2.0",
+            "main {branch} {v4.2.0}",
+            "main <branch> <v4.2.0>",
+            "main <tracked> <v4.2.0>",
+            "main branch {v4.2.0}",
+            "main branch <v4.2.0>",
+            "main tracked v4.2.0",
+            "refs/heads/main refs/tags/v4.2.0",
+            "refs/heads/main 'refs/tags/v4.2.0'",
+            'refs/heads/main "tag:v4.2.0"',
+            "refs/heads/main tag:v4.2.0",
+            "refs/heads/main tag: v4.2.0",
+            "refs/heads/main (tag: v4.2.0)",
+            "refs/heads/main, tag: v4.2.0",
+            "refs/heads/main tag = v4.2.0",
+            "branch=refs/heads/main tag: v4.2.0",
+            "branch: refs/heads/main (tag: v4.2.0)",
+            "release/v1 @v4.2.0",
+            "release/v1 pinned v4.2.0",
+            "branch: v4.2.0",
+            "branch:v4.2.0",
+            "branch = v4.2.0",
+            "branch=v4.2.0",
+            "branch v4.2.0",
+            "branch=main v4.2.0",
+            "branch=main 'v4.2.0'",
+            'branch=main "v4.2.0"',
+            "branch=main pinned v4.2.0",
+            "branch=main @v4.2.0",
+            "issue tracking #123",
+            "renovate tracked",
+            "dependency tracked",
+            "next release",
+            "stable pin",
+            "head commit",
+            "dev only",
             "pinned for security",
             "release note",
         ]

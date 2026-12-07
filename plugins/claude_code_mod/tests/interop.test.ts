@@ -16219,44 +16219,48 @@ test('interop: readLiveJournal requires supersedesV1 to match every corroboratin
   }
 })
 
-test('interop: winner-takes-all journal slot and pickJournalSlots paths preserve preserveUnlistedChildren without mutating inputs', async () => {
-  type SlotSource = {
-    dir: string
-    name: string
-    kind: 'spill' | 'retry' | 'rejected'
-    size: number
-    fnv1a?: string
-    strictFnv1a?: boolean
-    recordKey: string
-    recordFiles: readonly string[]
-    v2RecordKey: string
-    v2RecordFiles: readonly string[]
-    live: boolean
-  }
-  type SlotResult = { found?: { journal: Record<string, unknown>; filed: boolean; v2?: boolean } }
-  type SlotReader = {
-    readJournalSlot: (
-      source: SlotSource,
-      key: string,
-      files: readonly string[],
-      v2: boolean,
-    ) => Promise<SlotResult>
-  }
+type SlotSourceForTest = {
+  dir: string
+  name: string
+  kind: 'spill' | 'retry' | 'rejected'
+  size: number
+  fnv1a?: string
+  strictFnv1a?: boolean
+  recordKey: string
+  recordFiles: readonly string[]
+  v2RecordKey: string
+  v2RecordFiles: readonly string[]
+  live: boolean
+}
+type SlotResultForTest = { found?: { journal: Record<string, unknown>; filed: boolean; v2?: boolean } }
+type SlotReaderForTest = {
+  readJournalSlot: (
+    source: SlotSourceForTest,
+    key: string,
+    files: readonly string[],
+    v2: boolean,
+  ) => Promise<SlotResultForTest>
+  readJournal: (source: SlotSourceForTest) => Promise<{ journal: Record<string, unknown>; filed: boolean; markBy?: string } | 'torn' | 'conflict' | undefined>
+  doneMarks: (
+    source: SlotSourceForTest,
+    entries: readonly { name: string; kind?: string; size: number }[],
+  ) => Promise<{ done?: Record<string, unknown>; markBy?: string; torn: boolean }>
+}
 
-  const makeSource = (p: string, size: number, digest?: string): SlotSource => ({
-    dir: PART_DIR,
-    name: p,
-    kind: 'spill',
-    size,
-    ...(digest !== undefined ? { fnv1a: digest } : {}),
-    recordKey: `replayed:${TABLE}/${p}`,
-    recordFiles: [`${PART_DIR}/outcome-${p}`, `${PART_DIR}/outcome-b-${p}`],
-    v2RecordKey: `replayed:v2:${TABLE}/${p}`,
-    v2RecordFiles: [`${PART_DIR}/outcome2-${p}`, `${PART_DIR}/outcome2-b-${p}`],
-    live: true,
-  })
+const makeSlotSourceForTest = (p: string, size: number, digest?: string): SlotSourceForTest => ({
+  dir: PART_DIR,
+  name: p,
+  kind: 'spill',
+  size,
+  ...(digest !== undefined ? { fnv1a: digest } : {}),
+  recordKey: `replayed:${TABLE}/${p}`,
+  recordFiles: [`${PART_DIR}/outcome-${p}`, `${PART_DIR}/outcome-b-${p}`],
+  v2RecordKey: `replayed:v2:${TABLE}/${p}`,
+  v2RecordFiles: [`${PART_DIR}/outcome2-${p}`, `${PART_DIR}/outcome2-b-${p}`],
+  live: true,
+})
 
-  // 1. `readJournalSlot` differing `files` winner path (v2 stored wins, v2 filed wins, v1 filed wins).
+test('interop: readJournalSlot differing files winner preserves preserveUnlistedChildren without mutating stored record', async () => {
   for (const subcase of ['v2-stored-wins', 'v2-filed-wins', 'v1-filed-wins'] as const) {
     const h = makeInteropHarness()
     const tag = `winner-files-${subcase}`
@@ -16307,11 +16311,11 @@ test('interop: winner-takes-all journal slot and pickJournalSlots paths preserve
             files: [c1, c2],
             written: [true, false],
           }
-    const src = makeSource(p, pSize, isV2 ? pDigest : undefined)
+    const src = makeSlotSourceForTest(p, pSize, isV2 ? pDigest : undefined)
     h.store.set(isV2 ? src.v2RecordKey : src.recordKey, storedRec)
     h.files.set((isV2 ? src.v2RecordFiles[0] : src.recordFiles[0])!, sealFile(`${JSON.stringify(filedRec)}\n`))
 
-    const reader = h.newCurrent(`cur-${tag}`) as unknown as SlotReader
+    const reader = h.newCurrent(`cur-${tag}`) as unknown as SlotReaderForTest
     const res = await reader.readJournalSlot(src, isV2 ? src.v2RecordKey : src.recordKey, isV2 ? src.v2RecordFiles : src.recordFiles, isV2)
     expect(res.found?.journal.preserveUnlistedChildren).toBe(true)
     expect(res.found?.journal.seq).toBe(3)
@@ -16321,8 +16325,9 @@ test('interop: winner-takes-all journal slot and pickJournalSlots paths preserve
       expect(storedRec.preserveUnlistedChildren).toBeUndefined()
     }
   }
+})
 
-  // 2. `readJournalSlot` differing `fates` (v2) and differing `sourceFnv1a` winner path.
+test('interop: readJournalSlot differing fates and sourceFnv1a winner preserves preserveUnlistedChildren without mutating stored record', async () => {
   for (const subcase of ['v2-diff-fates', 'v2-diff-digest'] as const) {
     const h = makeInteropHarness()
     const tag = `winner-meta-${subcase}`
@@ -16361,11 +16366,11 @@ test('interop: winner-takes-all journal slot and pickJournalSlots paths preserve
             preserveUnlistedChildren: true,
           }
         : { size: pSize, sourceFnv1a: otherDigest, fates: 'L', reasons: [], refusals: [], waits: false, seq: 3, files: [], written: [] }
-    const src = makeSource(p, pSize, subcase === 'v2-diff-fates' ? pDigest : undefined)
+    const src = makeSlotSourceForTest(p, pSize, subcase === 'v2-diff-fates' ? pDigest : undefined)
     h.store.set(src.v2RecordKey, storedRec)
     h.files.set(src.v2RecordFiles[0]!, sealFile(`${JSON.stringify(filedRec)}\n`))
 
-    const reader = h.newCurrent(`cur-${tag}`) as unknown as SlotReader
+    const reader = h.newCurrent(`cur-${tag}`) as unknown as SlotReaderForTest
     const res = await reader.readJournalSlot(src, src.v2RecordKey, src.v2RecordFiles, true)
     expect(res.found?.journal.preserveUnlistedChildren).toBe(true)
     expect(res.found?.journal.seq).toBe(3)
@@ -16374,133 +16379,669 @@ test('interop: winner-takes-all journal slot and pickJournalSlots paths preserve
       expect(storedRec.preserveUnlistedChildren).toBeUndefined()
     }
   }
+})
 
-  // 3. `pickJournalSlots` `matchesSupersededV1` early return carries `preserveUnlistedChildren`
-  // from superseded v1 onto a shallow copy of v2 without mutating inputs, and persists end-to-end.
-  {
+test('interop: pickJournalSlots matchesSupersededV1 carries preserveUnlistedChildren without mutating inputs and persists end-to-end', async () => {
+  const h = makeInteropHarness()
+  const tag = 'winner-pick-supv1'
+  const p = `spill-20200101T000000001Z-${tag}-p.jsonl`
+  const c = `retry-20200101T000000002Z-${tag}-c.jsonl`
+  const parentPath = `${PART_DIR}/${p}`
+  const childPath = `${PART_DIR}/${c}`
+  const pT = packFiles([dlLine('spill', null, `WP_P_${tag}`, `${p}#0`)])[0]!
+  const cT = packFiles([dlLine('retry', null, `WP_UNSENT_${tag}`, `${p}#1`)], p)[0]!
+  const pSize = utf8Length(pT)
+  const pDigest = fnv1a(pT)
+
+  const v1Journal: Record<string, unknown> = {
+    size: pSize,
+    fates: 'L',
+    reasons: [],
+    refusals: [],
+    waits: false,
+    seq: 2,
+    files: [],
+    written: [],
+    preserveUnlistedChildren: true,
+  }
+  const v2Journal: Record<string, unknown> = {
+    size: pSize,
+    sourceFnv1a: pDigest,
+    fates: 'L',
+    reasons: [],
+    refusals: [],
+    waits: false,
+    seq: 3,
+    files: [],
+    written: [],
+    supersedesV1: { size: pSize, seq: 2, fates: 'L', files: [] },
+  }
+  const v1Found = { journal: v1Journal, filed: false }
+  const v2Found = { journal: v2Journal, filed: false, v2: true }
+  const pick = (CurrentWriter as unknown as {
+    pickJournalSlots: (
+      v1: { found?: typeof v1Found; torn: boolean },
+      v2: { found?: typeof v2Found; torn: boolean },
+    ) => { journal: Record<string, unknown>; filed: boolean; v2?: boolean } | 'conflict' | undefined
+  }).pickJournalSlots
+  const picked = pick({ found: v1Found, torn: false }, { found: v2Found, torn: false })
+  expect(typeof picked === 'object' && picked !== null).toBe(true)
+  const pickedObj = picked as { journal: Record<string, unknown>; filed: boolean; v2?: boolean }
+  expect(pickedObj.journal.preserveUnlistedChildren).toBe(true)
+  expect(pickedObj).not.toBe(v2Found)
+  expect(pickedObj.journal).not.toBe(v2Journal)
+  expect(v2Journal.preserveUnlistedChildren).toBeUndefined()
+
+  // End-to-end persistence through `auto` retirement -> `parentFate` preserves late unlisted child.
+  h.files.set(parentPath, pT)
+  h.store.set(`replayed:${TABLE}/${p}`, { ...v1Journal })
+  h.store.set(`replayed:v2:${TABLE}/${p}`, { ...v2Journal })
+  const rAuto1 = await h.newCurrent(`cur-${tag}-auto1`).backfill(['spill'], 'auto')
+  expect(rAuto1.error).toBeNull()
+  expect(rAuto1.held).toBeNull()
+  expect(h.files.get(parentPath)).toBe('')
+  expect(
+    [...h.files.entries()].some(
+      ([k, v]) => k.startsWith(`${PART_DIR}/outcome-done-`) && k.endsWith(`-${p}`) && v.includes('"preserveUnlistedChildren":true'),
+    ),
+  ).toBe(true)
+
+  h.files.set(childPath, cT)
+  const rAuto2 = await h.newCurrent(`cur-${tag}-auto2`).backfill(['retry'], 'auto')
+  expect(rAuto2.skippedFiles).toBe(1)
+  expect(rAuto2.held ?? '').toContain('conflicting replay records')
+  expect(h.files.get(childPath)).toBe(cT)
+  expect(h.count(`WP_UNSENT_${tag}`)).toBe(0)
+
+  const rForce = await h.newCurrent(`cur-${tag}-force`).backfill(['retry'], 'force')
+  expect(rForce.error).toBeNull()
+  expect(h.count(`WP_UNSENT_${tag}`)).toBe(1)
+  expect(h.liveDataFiles()).toEqual([])
+})
+
+test('interop: readJournalSlot multi-file companion selection carries preserveUnlistedChildren to higher-seq winner', async () => {
+  const h = makeInteropHarness()
+  const tag = 'winner-companions'
+  const p = `spill-20200101T000000001Z-${tag}-p.jsonl`
+  const pT = packFiles([dlLine('spill', null, `WC_${tag}`, `${p}#0`)])[0]!
+  const pSize = utf8Length(pT)
+  const pDigest = fnv1a(pT)
+  const src = makeSlotSourceForTest(p, pSize, pDigest)
+  h.files.set(
+    src.v2RecordFiles[0]!,
+    sealFile(
+      `${JSON.stringify({
+        size: pSize,
+        sourceFnv1a: pDigest,
+        fates: 'L',
+        reasons: [],
+        refusals: [],
+        waits: false,
+        seq: 1,
+        files: [],
+        written: [],
+        preserveUnlistedChildren: true,
+      })}\n`,
+    ),
+  )
+  h.files.set(
+    src.v2RecordFiles[1]!,
+    sealFile(
+      `${JSON.stringify({
+        size: pSize,
+        sourceFnv1a: pDigest,
+        fates: 'L',
+        reasons: [],
+        refusals: [],
+        waits: false,
+        seq: 2,
+        files: [],
+        written: [],
+      })}\n`,
+    ),
+  )
+  const reader = h.newCurrent(`cur-${tag}`) as unknown as SlotReaderForTest
+  const res = await reader.readJournalSlot(src, src.v2RecordKey, src.v2RecordFiles, true)
+  expect(res.found?.journal.seq).toBe(2)
+  expect(res.found?.journal.preserveUnlistedChildren).toBe(true)
+})
+
+// Guards `mergeSameSlot`'s differing-files preserve carry directly now that `resolveSubGroup` reads merged slot outputs instead of a raw subgroup scan.
+test('interop: parentFate mergeSameSlot preserves preserveUnlistedChildren across disagreeing v2 companion files in both seq orders', async () => {
+  for (const order of ['b-higher-seq', 'a-higher-seq'] as const) {
     const h = makeInteropHarness()
-    const tag = 'winner-pick-supv1'
+    const tag = `pf-merge-v2-${order}`
     const p = `spill-20200101T000000001Z-${tag}-p.jsonl`
-    const c = `retry-20200101T000000002Z-${tag}-c.jsonl`
+    const c1 = `retry-20200101T000000002Z-${tag}-c1.jsonl`
+    const c2 = `retry-20200101T000000003Z-${tag}-c2.jsonl`
+    const unlisted = `retry-20200101T000000004Z-${tag}-unlisted.jsonl`
     const parentPath = `${PART_DIR}/${p}`
-    const childPath = `${PART_DIR}/${c}`
-    const pT = packFiles([dlLine('spill', null, `WP_P_${tag}`, `${p}#0`)])[0]!
-    const cT = packFiles([dlLine('retry', null, `WP_UNSENT_${tag}`, `${p}#1`)], p)[0]!
+    const unlistedPath = `${PART_DIR}/${unlisted}`
+    const pT = packFiles([dlLine('spill', null, `PFM_P_${tag}`, `${p}#0`)])[0]!
+    const uT = packFiles([dlLine('retry', null, `PFM_UNSENT_${tag}`, `${p}#1`)], p)[0]!
     const pSize = utf8Length(pT)
     const pDigest = fnv1a(pT)
+    const put = (name: string, value: unknown) =>
+      h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
 
-    const v1Journal: Record<string, unknown> = {
-      size: pSize,
-      fates: 'L',
-      reasons: [],
-      refusals: [],
-      waits: false,
-      seq: 2,
-      files: [],
-      written: [],
-      preserveUnlistedChildren: true,
-    }
-    const v2Journal: Record<string, unknown> = {
+    // Emptied parent with a certified retired done mark lacking `preserveUnlistedChildren`,
+    // plus two v2 companion files disagreeing on `files` where ONLY the lower-seq losing
+    // companion carries `preserveUnlistedChildren: true`.
+    h.files.set(parentPath, '')
+    h.files.set(unlistedPath, uT)
+    put(`outcome-done-curd-${p}`, {
       size: pSize,
       sourceFnv1a: pDigest,
-      fates: 'L',
+      fates: 'W',
       reasons: [],
       refusals: [],
       waits: false,
       seq: 3,
-      files: [],
-      written: [],
-      supersedesV1: { size: pSize, seq: 2, fates: 'L', files: [] },
+      files: [c1, c2],
+      written: [true, true],
+      retired: true,
+      retiredAt: h.io.now(),
+    })
+    const loserV2 = {
+      size: pSize,
+      sourceFnv1a: pDigest,
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      waits: true,
+      seq: 1,
+      files: [c1],
+      written: [true],
+      preserveUnlistedChildren: true,
     }
-    const v1Found = { journal: v1Journal, filed: false }
-    const v2Found = { journal: v2Journal, filed: false, v2: true }
-    const pick = (CurrentWriter as unknown as {
-      pickJournalSlots: (
-        v1: { found?: typeof v1Found; torn: boolean },
-        v2: { found?: typeof v2Found; torn: boolean },
-      ) => { journal: Record<string, unknown>; filed: boolean; v2?: boolean } | 'conflict' | undefined
-    }).pickJournalSlots
-    const picked = pick({ found: v1Found, torn: false }, { found: v2Found, torn: false })
-    expect(typeof picked === 'object' && picked !== null).toBe(true)
-    const pickedObj = picked as { journal: Record<string, unknown>; filed: boolean; v2?: boolean }
-    expect(pickedObj.journal.preserveUnlistedChildren).toBe(true)
-    expect(pickedObj).not.toBe(v2Found)
-    expect(pickedObj.journal).not.toBe(v2Journal)
-    expect(v2Journal.preserveUnlistedChildren).toBeUndefined()
+    const winnerV2 = {
+      size: pSize,
+      sourceFnv1a: pDigest,
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      waits: true,
+      seq: 2,
+      files: [c1, c2],
+      written: [true, true],
+    }
+    if (order === 'b-higher-seq') {
+      put(`outcome2-${p}`, loserV2)
+      put(`outcome2-b-${p}`, winnerV2)
+    } else {
+      put(`outcome2-${p}`, winnerV2)
+      put(`outcome2-b-${p}`, loserV2)
+    }
 
-    // End-to-end persistence through `auto` retirement -> `parentFate` preserves late unlisted child.
-    h.files.set(parentPath, pT)
-    h.store.set(`replayed:${TABLE}/${p}`, { ...v1Journal })
-    h.store.set(`replayed:v2:${TABLE}/${p}`, { ...v2Journal })
-    const rAuto1 = await h.newCurrent(`cur-${tag}-auto1`).backfill(['spill'], 'auto')
-    expect(rAuto1.error).toBeNull()
-    expect(rAuto1.held).toBeNull()
-    expect(h.files.get(parentPath)).toBe('')
-    expect(
-      [...h.files.entries()].some(
-        ([k, v]) => k.startsWith(`${PART_DIR}/outcome-done-`) && k.endsWith(`-${p}`) && v.includes('"preserveUnlistedChildren":true'),
-      ),
-    ).toBe(true)
-
-    h.files.set(childPath, cT)
-    const rAuto2 = await h.newCurrent(`cur-${tag}-auto2`).backfill(['retry'], 'auto')
-    expect(rAuto2.skippedFiles).toBe(1)
-    expect(rAuto2.held ?? '').toContain('conflicting replay records')
-    expect(h.files.get(childPath)).toBe(cT)
-    expect(h.count(`WP_UNSENT_${tag}`)).toBe(0)
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['retry'], 'auto')
+    expect(rAuto.skippedFiles).toBe(1)
+    expect(rAuto.held ?? '').toContain('conflicting replay records')
+    expect(h.files.get(unlistedPath)).toBe(uT)
+    expect(h.count(`PFM_UNSENT_${tag}`)).toBe(0)
 
     const rForce = await h.newCurrent(`cur-${tag}-force`).backfill(['retry'], 'force')
     expect(rForce.error).toBeNull()
-    expect(h.count(`WP_UNSENT_${tag}`)).toBe(1)
+    expect(h.count(`PFM_UNSENT_${tag}`)).toBe(1)
     expect(h.liveDataFiles()).toEqual([])
   }
+})
 
-  // 4. `readJournalSlot` sibling multi-file companion selection carries `preserveUnlistedChildren`
-  // from a lower-seq companion file onto the higher-seq companion winner.
-  {
+test('interop: parentFate resolveSubGroup carries preserveUnlistedChildren across done-record seq and digest tie-breaks', async () => {
+  for (const mode of ['ds-gt-bs', 'ds-lt-bs', 'eq-seq-dhas', 'eq-seq-bhas-only'] as const) {
     const h = makeInteropHarness()
-    const tag = 'winner-companions'
+    const tag = `pf-done-carry-${mode}`
     const p = `spill-20200101T000000001Z-${tag}-p.jsonl`
-    const pT = packFiles([dlLine('spill', null, `WC_${tag}`, `${p}#0`)])[0]!
+    const unlisted = `retry-20200101T000000002Z-${tag}-unlisted.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const unlistedPath = `${PART_DIR}/${unlisted}`
+    const pT = packFiles([dlLine('spill', null, `PFDC_P_${tag}`, `${p}#0`)])[0]!
+    const uT = packFiles([dlLine('retry', null, `PFDC_UNSENT_${tag}`, `${p}#1`)], p)[0]!
     const pSize = utf8Length(pT)
     const pDigest = fnv1a(pT)
-    const src = makeSource(p, pSize, pDigest)
-    h.files.set(
-      src.v2RecordFiles[0]!,
-      sealFile(
-        `${JSON.stringify({
-          size: pSize,
-          sourceFnv1a: pDigest,
-          fates: 'L',
-          reasons: [],
-          refusals: [],
-          waits: false,
-          seq: 1,
-          files: [],
-          written: [],
-          preserveUnlistedChildren: true,
-        })}\n`,
-      ),
-    )
-    h.files.set(
-      src.v2RecordFiles[1]!,
-      sealFile(
-        `${JSON.stringify({
-          size: pSize,
-          sourceFnv1a: pDigest,
-          fates: 'L',
-          reasons: [],
-          refusals: [],
-          waits: false,
-          seq: 2,
-          files: [],
-          written: [],
-        })}\n`,
-      ),
-    )
-    const reader = h.newCurrent(`cur-${tag}`) as unknown as SlotReader
-    const res = await reader.readJournalSlot(src, src.v2RecordKey, src.v2RecordFiles, true)
-    expect(res.found?.journal.seq).toBe(2)
-    expect(res.found?.journal.preserveUnlistedChildren).toBe(true)
+    const put = (name: string, value: unknown) =>
+      h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+
+    h.files.set(parentPath, '')
+    h.files.set(unlistedPath, uT)
+    const baseDone = {
+      size: pSize,
+      fates: 'L',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      files: [],
+      written: [],
+      retired: true,
+      retiredAt: h.io.now(),
+    }
+    if (mode === 'ds-gt-bs') {
+      put(`outcome-done-a1-${p}`, { ...baseDone, sourceFnv1a: pDigest, seq: 1, preserveUnlistedChildren: true })
+      put(`outcome-done-b2-${p}`, { ...baseDone, sourceFnv1a: pDigest, seq: 2 })
+    } else if (mode === 'ds-lt-bs') {
+      put(`outcome-done-a1-${p}`, { ...baseDone, sourceFnv1a: pDigest, seq: 2 })
+      put(`outcome-done-b2-${p}`, { ...baseDone, sourceFnv1a: pDigest, seq: 1, preserveUnlistedChildren: true })
+    } else if (mode === 'eq-seq-dhas') {
+      put(`outcome-done-a1-${p}`, { ...baseDone, sourceFnv1a: pDigest, seq: 2, preserveUnlistedChildren: true })
+      put(`outcome-done-b2-${p}`, { ...baseDone, sourceFnv1a: pDigest, seq: 2 })
+    } else {
+      put(`outcome-done-a1-${p}`, { ...baseDone, sourceFnv1a: pDigest, seq: 2 })
+      put(`outcome-done-b2-${p}`, { ...baseDone, seq: 2, preserveUnlistedChildren: true })
+    }
+
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['retry'], 'auto')
+    expect(rAuto.skippedFiles).toBe(1)
+    expect(rAuto.held ?? '').toContain('conflicting replay records')
+    expect(h.files.get(unlistedPath)).toBe(uT)
+    expect(h.count(`PFDC_UNSENT_${tag}`)).toBe(0)
+
+    const rForce = await h.newCurrent(`cur-${tag}-force`).backfill(['retry'], 'force')
+    expect(rForce.error).toBeNull()
+    expect(h.count(`PFDC_UNSENT_${tag}`)).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
   }
+})
+
+test('interop: parentFate mergeDoneRecords preserves preserveUnlistedChildren through an equal-seq tie superseded by a higher-seq done mark', async () => {
+  for (const order of ['other-first', 'winner-first'] as const) {
+    const h = makeInteropHarness()
+    const tag = `pf-merge-done-${order}`
+    const p = `spill-20200101T000000001Z-${tag}-p.jsonl`
+    const c1 = `retry-20200101T000000002Z-${tag}-c1.jsonl`
+    const c2 = `retry-20200101T000000003Z-${tag}-c2.jsonl`
+    const unlisted = `retry-20200101T000000004Z-${tag}-unlisted.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const unlistedPath = `${PART_DIR}/${unlisted}`
+    const pT = packFiles([dlLine('spill', null, `PFMD_P_${tag}`, `${p}#0`)])[0]!
+    const uT = packFiles([dlLine('retry', null, `PFMD_UNSENT_${tag}`, `${p}#1`)], p)[0]!
+    const pSize = utf8Length(pT)
+    const pDigest = fnv1a(pT)
+    const put = (name: string, value: unknown) =>
+      h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+
+    // Two equal-seq (seq: 2) cross-version marks disagree on `files`, invoking `mergeDoneRecords`
+    // where ONLY the digest-less losing mark carries `preserveUnlistedChildren: true`. A third
+    // higher-seq (seq: 3) mark clears `doneConflict`, so only `mergeDoneRecords`'s OR preserves
+    // `preserveUnlistedChildren` and keeps the unlisted retry child from being dropped.
+    h.files.set(parentPath, '')
+    h.files.set(unlistedPath, uT)
+    const flaggedOther = {
+      size: pSize,
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 2,
+      files: [c1],
+      written: [true],
+      retired: true,
+      retiredAt: h.io.now(),
+      preserveUnlistedChildren: true,
+    }
+    const unflaggedWinner = {
+      size: pSize,
+      sourceFnv1a: pDigest,
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 2,
+      files: [c1, c2],
+      written: [true, true],
+      retired: true,
+      retiredAt: h.io.now(),
+    }
+    if (order === 'other-first') {
+      put(`outcome-done-a1-${p}`, flaggedOther)
+      put(`outcome-done-a2-${p}`, unflaggedWinner)
+    } else {
+      put(`outcome-done-a1-${p}`, unflaggedWinner)
+      put(`outcome-done-a2-${p}`, flaggedOther)
+    }
+    put(`outcome-done-z3-${p}`, {
+      size: pSize,
+      sourceFnv1a: pDigest,
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 3,
+      files: [c1, c2],
+      written: [true, true],
+      retired: true,
+      retiredAt: h.io.now(),
+    })
+
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['retry'], 'auto')
+    expect(rAuto.skippedFiles).toBe(1)
+    expect(rAuto.held ?? '').toContain('conflicting replay records')
+    expect(h.files.get(unlistedPath)).toBe(uT)
+    expect(h.count(`PFMD_UNSENT_${tag}`)).toBe(0)
+
+    const rForce = await h.newCurrent(`cur-${tag}-force`).backfill(['retry'], 'force')
+    expect(rForce.error).toBeNull()
+    expect(h.count(`PFMD_UNSENT_${tag}`)).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+})
+
+test('interop: parentFate carries preserveUnlistedChildren across v1 retired-shadow companions and v1 stored-to-filed retirement', async () => {
+  for (const mode of ['f-retired-wins', 'v1filed-retired-wins', 'stored-to-filed-shadow'] as const) {
+    const h = makeInteropHarness()
+    const tag = `pf-v1-shadow-${mode}`
+    const p = `spill-20200101T000000001Z-${tag}-p.jsonl`
+    const c1 = `retry-20200101T000000002Z-${tag}-c1.jsonl`
+    const c2 = `retry-20200101T000000003Z-${tag}-c2.jsonl`
+    const unlisted = `retry-20200101T000000004Z-${tag}-unlisted.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const unlistedPath = `${PART_DIR}/${unlisted}`
+    const pT = packFiles([dlLine('spill', null, `PFV1_P_${tag}`, `${p}#0`)])[0]!
+    const uT = packFiles([dlLine('retry', null, `PFV1_UNSENT_${tag}`, `${p}#1`)], p)[0]!
+    const pSize = utf8Length(pT)
+    const put = (name: string, value: unknown) =>
+      h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+
+    h.files.set(parentPath, '')
+    h.files.set(unlistedPath, uT)
+    const unretiredFlagged = {
+      size: pSize,
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      waits: true,
+      seq: 1,
+      files: [c1],
+      written: [true],
+      preserveUnlistedChildren: true,
+    }
+    const retiredShadow = {
+      size: pSize,
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 2,
+      files: [c1, c2],
+      written: [true, true],
+      retired: true,
+      retiredAt: h.io.now(),
+    }
+    if (mode === 'f-retired-wins') {
+      put(`outcome-${p}`, unretiredFlagged)
+      put(`outcome-b-${p}`, retiredShadow)
+    } else if (mode === 'v1filed-retired-wins') {
+      put(`outcome-${p}`, retiredShadow)
+      put(`outcome-b-${p}`, unretiredFlagged)
+    } else {
+      h.store.set(`replayed:${TABLE}/${p}`, unretiredFlagged)
+      put(`outcome-${p}`, retiredShadow)
+    }
+
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['retry'], 'auto')
+    expect(rAuto.skippedFiles).toBe(1)
+    expect(rAuto.held ?? '').toContain('conflicting replay records')
+    expect(h.files.get(unlistedPath)).toBe(uT)
+    expect(h.count(`PFV1_UNSENT_${tag}`)).toBe(0)
+
+    const rForce = await h.newCurrent(`cur-${tag}-force`).backfill(['retry'], 'force')
+    expect(rForce.error).toBeNull()
+    expect(h.count(`PFV1_UNSENT_${tag}`)).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+})
+
+test('interop: parentFate mergeSameSlot preserves preserveUnlistedChildren across same-files v2 companions and stored-vs-filed merges', async () => {
+  for (const mode of ['b-higher-seq', 'a-higher-seq', 'stored-vs-filed'] as const) {
+    const h = makeInteropHarness()
+    const tag = `pf-same-files-v2-${mode}`
+    const p = `spill-20200101T000000001Z-${tag}-p.jsonl`
+    const c1 = `retry-20200101T000000002Z-${tag}-c1.jsonl`
+    const unlisted = `retry-20200101T000000003Z-${tag}-unlisted.jsonl`
+    const parentPath = `${PART_DIR}/${p}`
+    const unlistedPath = `${PART_DIR}/${unlisted}`
+    const pT = packFiles([dlLine('spill', null, `PFSF_P_${tag}`, `${p}#0`)])[0]!
+    const uT = packFiles([dlLine('retry', null, `PFSF_UNSENT_${tag}`, `${p}#1`)], p)[0]!
+    const pSize = utf8Length(pT)
+    const pDigest = fnv1a(pT)
+    const put = (name: string, value: unknown) =>
+      h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+
+    h.files.set(parentPath, '')
+    h.files.set(unlistedPath, uT)
+    put(`outcome-done-curd-${p}`, {
+      size: pSize,
+      sourceFnv1a: pDigest,
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      waits: false,
+      seq: 3,
+      files: [c1],
+      written: [true],
+      retired: true,
+      retiredAt: h.io.now(),
+    })
+    const loserV2 = {
+      size: pSize,
+      sourceFnv1a: pDigest,
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      waits: true,
+      seq: 1,
+      files: [c1],
+      written: [true],
+      preserveUnlistedChildren: true,
+    }
+    const winnerV2 = {
+      size: pSize,
+      sourceFnv1a: pDigest,
+      fates: 'W',
+      reasons: [],
+      refusals: [],
+      waits: true,
+      seq: 2,
+      files: [c1],
+      written: [true],
+    }
+    if (mode === 'b-higher-seq') {
+      put(`outcome2-${p}`, loserV2)
+      put(`outcome2-b-${p}`, winnerV2)
+    } else if (mode === 'a-higher-seq') {
+      put(`outcome2-${p}`, winnerV2)
+      put(`outcome2-b-${p}`, loserV2)
+    } else {
+      h.store.set(`replayed:v2:${TABLE}/${p}`, loserV2)
+      put(`outcome2-${p}`, winnerV2)
+    }
+
+    const rAuto = await h.newCurrent(`cur-${tag}-auto`).backfill(['retry'], 'auto')
+    expect(rAuto.skippedFiles).toBe(1)
+    expect(rAuto.held ?? '').toContain('conflicting replay records')
+    expect(h.files.get(unlistedPath)).toBe(uT)
+    expect(h.count(`PFSF_UNSENT_${tag}`)).toBe(0)
+
+    const rForce = await h.newCurrent(`cur-${tag}-force`).backfill(['retry'], 'force')
+    expect(rForce.error).toBeNull()
+    expect(h.count(`PFSF_UNSENT_${tag}`)).toBe(1)
+    expect(h.liveDataFiles()).toEqual([])
+  }
+})
+
+test('interop: doneMarks and readJournal carry preserveUnlistedChildren from lower-seq and lower-digestRank marks without mutating inputs', async () => {
+  // Higher-seq mark and higher-digestRank marks (both with `source.fnv1a` via `legacyResumed`
+  // rank 1 vs certified rank 3, and without `source.fnv1a` via digest-less rank 0 vs certified
+  // rank 3) carry `preserveUnlistedChildren: true` from the losing candidate in both filename
+  // sort orders without losing `markBy` or mutating inputs.
+  for (const mode of ['higher-seq', 'higher-digest-rank', 'higher-digest-rank-no-fnv1a'] as const) {
+    for (const order of ['low-first', 'high-first'] as const) {
+      const h = makeInteropHarness()
+      const tag = `donemarks-preserve-${mode}-${order}`
+      const p = `spill-20200101T000000001Z-${tag}-p.jsonl`
+      const pT = packFiles([dlLine('spill', null, `DMP_${tag}`, `${p}#0`)])[0]!
+      const pSize = utf8Length(pT)
+      const pDigest = fnv1a(pT)
+      const put = (name: string, value: unknown) =>
+        h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+
+      const lowMarkBy = order === 'low-first' ? 'alow' : 'zlow'
+      const highMarkBy = order === 'low-first' ? 'zhigh' : 'ahigh'
+      put(`outcome-done-${lowMarkBy}-${p}`, {
+        size: pSize,
+        ...(mode !== 'higher-digest-rank-no-fnv1a' ? { sourceFnv1a: pDigest } : {}),
+        ...(mode === 'higher-digest-rank' ? { legacyResumed: true } : {}),
+        fates: 'L',
+        reasons: [],
+        refusals: [],
+        waits: false,
+        seq: 2,
+        files: [],
+        written: [],
+        retired: true,
+        retiredAt: h.io.now(),
+        preserveUnlistedChildren: true,
+      })
+      put(`outcome-done-${highMarkBy}-${p}`, {
+        size: pSize,
+        sourceFnv1a: pDigest,
+        fates: 'L',
+        reasons: [],
+        refusals: [],
+        waits: false,
+        seq: mode === 'higher-seq' ? 3 : 2,
+        files: [],
+        written: [],
+        retired: true,
+        retiredAt: h.io.now(),
+      })
+
+      const src = makeSlotSourceForTest(p, pSize, mode === 'higher-digest-rank-no-fnv1a' ? undefined : pDigest)
+      const reader = h.newCurrent(`cur-${tag}`) as unknown as SlotReaderForTest & {
+        doneMarksAll: (
+          source: SlotSourceForTest,
+          entries: readonly { name: string; kind?: string; size: number }[],
+        ) => Promise<{ records: Record<string, unknown>[]; torn: boolean; markBys: (string | undefined)[] }>
+      }
+      const entries = await h.io.listDir(PART_DIR)
+
+      // Freeze every record returned by `doneMarksAll` so any in-place mutation throws.
+      const origDoneMarksAll = reader.doneMarksAll.bind(reader)
+      const frozenRecords: Record<string, unknown>[] = []
+      reader.doneMarksAll = async (s, e) => {
+        const res = await origDoneMarksAll(s, e)
+        for (const rec of res.records) {
+          Object.freeze(rec)
+          frozenRecords.push(rec)
+        }
+        return res
+      }
+
+      const dm = await reader.doneMarks(src, entries)
+      expect(dm.torn).toBe(false)
+      expect(dm.done?.seq).toBe(mode === 'higher-seq' ? 3 : 2)
+      expect(dm.done?.preserveUnlistedChildren).toBe(true)
+      expect(dm.markBy).toBe(highMarkBy)
+      const rawHigh = frozenRecords.find(r => r.preserveUnlistedChildren !== true)
+      expect(rawHigh).toBeDefined()
+      expect(rawHigh?.preserveUnlistedChildren).toBeUndefined()
+      expect(dm.done).not.toBe(rawHigh)
+
+      reader.doneMarksAll = origDoneMarksAll
+      const rj = await reader.readJournal(src)
+      expect(typeof rj === 'object' && rj !== null).toBe(true)
+      const found = rj as { journal: Record<string, unknown>; filed: boolean; markBy?: string }
+      expect(found.journal.seq).toBe(mode === 'higher-seq' ? 3 : 2)
+      expect(found.journal.preserveUnlistedChildren).toBe(true)
+      expect(found.markBy).toBe(highMarkBy)
+    }
+  }
+})
+
+test('interop: doneMarks preserves preserveUnlistedChildren across rewrite recovery when lower-seq mark disappears', async () => {
+  // `readLiveJournal` reads `seq: 2` (`preserveUnlistedChildren: true`) alongside `seq: 3` (no
+  // flag). When the `seq: 2` mark is removed before `writeOut` checks the retired marks,
+  // `writeOut` still holds `rewrite.preserveUnlistedChildren === true`, writes a new done mark
+  // carrying `preserveUnlistedChildren: true`, empties `p`, preserves a late unlisted retry child
+  // under `auto`, and delivers it once under `force`.
+  const h = makeInteropHarness()
+  const tag = 'donemarks-preserve-e2e'
+  const p = `spill-20200101T000000001Z-${tag}-p.jsonl`
+  const c = `retry-20200101T000000002Z-${tag}-c.jsonl`
+  const parentPath = `${PART_DIR}/${p}`
+  const childPath = `${PART_DIR}/${c}`
+  const lowMarkPath = `${PART_DIR}/outcome-done-low-${p}`
+  const pT = packFiles([dlLine('spill', null, `DMPE_P_${tag}`, `${p}#0`)])[0]!
+  const cT = packFiles([dlLine('retry', null, `DMPE_UNSENT_${tag}`, `${p}#1`)], p)[0]!
+  const pSize = utf8Length(pT)
+  const pDigest = fnv1a(pT)
+  const put = (name: string, value: unknown) =>
+    h.files.set(`${PART_DIR}/${name}`, sealFile(`${JSON.stringify(value)}\n`))
+
+  h.files.set(parentPath, pT)
+  put(`outcome-done-low-${p}`, {
+    size: pSize,
+    sourceFnv1a: pDigest,
+    fates: 'L',
+    reasons: [],
+    refusals: [],
+    waits: false,
+    seq: 2,
+    files: [],
+    written: [],
+    retired: true,
+    retiredAt: h.io.now(),
+    preserveUnlistedChildren: true,
+  })
+  put(`outcome-done-high-${p}`, {
+    size: pSize,
+    sourceFnv1a: pDigest,
+    fates: 'L',
+    reasons: [],
+    refusals: [],
+    waits: false,
+    seq: 3,
+    files: [],
+    written: [],
+    retired: true,
+    retiredAt: h.io.now(),
+  })
+
+  // Simulate concurrent cleanup removing the older `seq: 2` done mark immediately after
+  // `readLiveJournal` has read it (leaving only `seq: 3` without `preserveUnlistedChildren`).
+  let lowReads = 0
+  h.setRead(async path => {
+    if (path === lowMarkPath) {
+      lowReads += 1
+      if (lowReads === 1) {
+        const text = h.files.get(lowMarkPath)
+        h.files.delete(lowMarkPath)
+        return text
+      }
+    }
+    return undefined
+  })
+
+  const rAuto1 = await h.newCurrent(`cur-${tag}-auto1`).backfill(['spill'], 'auto')
+  h.setRead(null)
+  expect(lowReads).toBe(1)
+  expect(rAuto1.error).toBeNull()
+  expect(rAuto1.held).toBeNull()
+  expect(h.files.get(parentPath)).toBe('')
+  expect(h.files.has(lowMarkPath)).toBe(false)
+  expect(
+    [...h.files.entries()].some(
+      ([k, v]) => k.startsWith(`${PART_DIR}/outcome-done-`) && k.endsWith(`-${p}`) && v.includes('"preserveUnlistedChildren":true'),
+    ),
+  ).toBe(true)
+
+  h.files.set(childPath, cT)
+  const rAuto2 = await h.newCurrent(`cur-${tag}-auto2`).backfill(['retry'], 'auto')
+  expect(rAuto2.skippedFiles).toBe(1)
+  expect(rAuto2.held ?? '').toContain('conflicting replay records')
+  expect(h.files.get(childPath)).toBe(cT)
+  expect(h.count(`DMPE_UNSENT_${tag}`)).toBe(0)
+
+  const rForce = await h.newCurrent(`cur-${tag}-force`).backfill(['retry'], 'force')
+  expect(rForce.error).toBeNull()
+  expect(h.count(`DMPE_UNSENT_${tag}`)).toBe(1)
+  expect(h.liveDataFiles()).toEqual([])
 })

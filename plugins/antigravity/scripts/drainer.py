@@ -31,7 +31,7 @@ import shlex
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Iterator, Mapping, NamedTuple
+from typing import Any, Callable, Iterator, Mapping, NamedTuple
 
 try:
     import fcntl
@@ -139,8 +139,79 @@ def _scan_pending_for_dry_run(
     )
 
 
-def _persist_drain_status(dest_dir: Path, stats: Mapping[str, Any]) -> None:
-    """Persist the latest drain summary to ``dest_dir/.drain_status.json``."""
+def _open_status_lock_fd(dest_dir: Path) -> int:
+    _spool.ensure_secure_dir(dest_dir, root_boundary=dest_dir)
+    lpath = _spool.status_lock_file(dest_dir)
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    return os.open(str(lpath), flags, 0o600)
+
+
+@contextlib.contextmanager
+def _acquire_status_lock(dest_dir: Path, *, wait_s: float = 0.5) -> Iterator[bool]:
+    """Acquire a short-lived exclusive lock on ``dest_dir/.drain_status.lock``."""
+    fd = _open_status_lock_fd(dest_dir)
+    locked = False
+    try:
+        if fcntl is None:
+            locked = True
+            yield True
+            return
+        deadline = time.monotonic() + max(0.0, float(wait_s))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.005)
+        yield True
+    finally:
+        if locked and fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+_HOLDER_STATUS_LOCK_WAIT_S = 5.0
+_LOCKED_STATUS_LOCK_WAIT_S = 0.25
+
+
+def _persist_drain_status(
+    dest_dir: Path,
+    stats: Mapping[str, Any],
+    *,
+    require_dest_lock_held: bool = False,
+    dest_lock_release: Callable[[], None] | None = None,
+) -> bool:
+    """Persist the latest drain summary to ``dest_dir/.drain_status.json``.
+
+    Serializes writes with a short-lived ``.drain_status.lock``. When
+    ``require_dest_lock_held`` is True (used by a lock-loser recording
+    ``outcome="locked"``), acquires ``.drain_status.lock`` first and then runs
+    a strictly non-blocking probe on ``.drainer.lock``: if the active drainer
+    already released ``.drainer.lock`` (after persisting its terminal status),
+    the lock-loser skips writing so it can never clobber that terminal status.
+
+    When ``dest_lock_release`` is supplied by the lock-holder on terminal lock
+    exit, performs hand-over-hand unlocking: writes ``.drain_status.json``
+    while holding both locks, releases ``.drainer.lock`` first via
+    ``dest_lock_release()``, and releases ``.drain_status.lock`` second so no
+    concurrent lock-loser can observe ``.drainer.lock`` held after the terminal
+    status has been written.
+    """
     status_record = {
         "last_run_at": time.time(),
         "outcome": stats["outcome"],
@@ -149,12 +220,60 @@ def _persist_drain_status(dest_dir: Path, stats: Mapping[str, Any]) -> None:
         "files_drained": stats["files_drained"],
         "files_retried": stats["files_retried"],
         "pending_remaining": stats["pending_remaining"],
+        "pending_count_complete": bool(stats.get("pending_count_complete", True)),
+        "scan_timed_out": bool(stats.get("scan_timed_out", False)),
         "last_error": stats["last_error"],
     }
+    wait_s = (
+        _LOCKED_STATUS_LOCK_WAIT_S
+        if require_dest_lock_held
+        else _HOLDER_STATUS_LOCK_WAIT_S
+    )
+    wrote_attempted = False
     try:
-        _spool.write_drain_status(dest_dir, status_record)
+        try:
+            with _acquire_status_lock(dest_dir, wait_s=wait_s) as status_locked:
+                if not status_locked:
+                    if require_dest_lock_held:
+                        return False
+                    # Authoritative lock-holder must never silently drop its
+                    # terminal status on status-lock contention; write
+                    # atomically before releasing .drainer.lock.
+                    wrote_attempted = True
+                    try:
+                        _spool.write_drain_status(dest_dir, status_record)
+                    finally:
+                        if dest_lock_release is not None:
+                            dest_lock_release()
+                    return True
+                if require_dest_lock_held:
+                    if fcntl is None:
+                        return False
+                    with acquire_dest_lock(dest_dir, wait_s=0.0) as dest_free:
+                        if dest_free:
+                            return False
+                wrote_attempted = True
+                try:
+                    _spool.write_drain_status(dest_dir, status_record)
+                finally:
+                    if dest_lock_release is not None:
+                        dest_lock_release()
+                return True
+        except _spool.SpoolSecurityError:
+            return False
+        except OSError:
+            if require_dest_lock_held or wrote_attempted:
+                return False
+            # If .drain_status.lock itself hit a transient error, still write
+            # atomically for the authoritative holder before releasing the lock.
+            try:
+                _spool.write_drain_status(dest_dir, status_record)
+            finally:
+                if dest_lock_release is not None:
+                    dest_lock_release()
+            return True
     except OSError:
-        pass
+        return False
 
 
 def _scan_dir_for_dry_run_envelopes(
@@ -187,15 +306,87 @@ def _open_lock_fd(dest_dir: Path) -> int:
     return os.open(str(lpath), flags, 0o600)
 
 
+class _DestLockLease:
+    """Bool-compatible lock result with an idempotent early-release handle."""
+
+    __slots__ = ("acquired", "_release_fn", "_released")
+
+    def __init__(
+        self,
+        acquired: bool,
+        release_fn: Callable[[], None] | None = None,
+    ) -> None:
+        self.acquired = bool(acquired)
+        self._release_fn = release_fn
+        self._released = False
+
+    @property
+    def released(self) -> bool:
+        return self._released
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        fn = self._release_fn
+        self._release_fn = None
+        if fn is not None:
+            fn()
+
+    def __bool__(self) -> bool:
+        return self.acquired
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, bool):
+            return self.acquired is other
+        if isinstance(other, _DestLockLease):
+            return self.acquired is other.acquired
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self.acquired)
+
+    def __repr__(self) -> str:
+        return (
+            f"_DestLockLease(acquired={self.acquired!r}, released={self._released!r})"
+        )
+
+
 @contextlib.contextmanager
-def acquire_dest_lock(dest_dir: Path, *, wait_s: float = 0.0) -> Iterator[bool]:
-    """Acquire an exclusive lock on ``dest_dir/.drainer.lock``."""
-    fd = _open_lock_fd(dest_dir)
+def acquire_dest_lock(
+    dest_dir: Path, *, wait_s: float = 0.0
+) -> Iterator[_DestLockLease]:
+    """Acquire an exclusive lock on ``dest_dir/.drainer.lock``.
+
+    Yields a truthy :class:`_DestLockLease` when acquired (exposing an
+    idempotent ``.release()`` method for hand-over-hand unlock before releasing
+    ``.drain_status.lock``) and a falsy :class:`_DestLockLease` otherwise.
+    """
+    fd: int | None = _open_lock_fd(dest_dir)
     locked = False
+
+    def _release() -> None:
+        nonlocal fd, locked
+        cur_fd = fd
+        was_locked = locked
+        fd = None
+        locked = False
+        if cur_fd is None:
+            return
+        if was_locked and fcntl is not None:
+            try:
+                fcntl.flock(cur_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+
     try:
         if fcntl is None:
             locked = True
-            yield True
+            yield _DestLockLease(True, _release)
             return
         deadline = time.monotonic() + max(0.0, float(wait_s))
         while True:
@@ -205,20 +396,12 @@ def acquire_dest_lock(dest_dir: Path, *, wait_s: float = 0.0) -> Iterator[bool]:
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    yield False
+                    yield _DestLockLease(False)
                     return
                 time.sleep(0.05)
-        yield True
+        yield _DestLockLease(True, _release)
     finally:
-        if locked and fcntl is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        _release()
 
 
 def is_drainer_locked(dest_dir: Path) -> bool:
@@ -655,6 +838,8 @@ def drain_destination(
             "files_retried": 0,
             "files_dead_lettered": 0,
             "pending_remaining": 0,
+            "pending_count_complete": True,
+            "scan_timed_out": False,
             "last_error": None,
         }
 
@@ -671,6 +856,8 @@ def drain_destination(
         "files_retried": 0,
         "files_dead_lettered": 0,
         "pending_remaining": 0,
+        "pending_count_complete": True,
+        "scan_timed_out": False,
         "last_error": None,
     }
 
@@ -705,11 +892,17 @@ def drain_destination(
                 try:
                     stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
                 except OSError as exc:
+                    stats["pending_count_complete"] = False
                     stats["last_error"] = _bq_rest.redact_diagnostic(
                         f"queue_dir_unreadable: {exc}", 1000
                     )
+                if pass_num == 0:
+                    _persist_drain_status(
+                        dest_dir, stats, require_dest_lock_held=True
+                    )
                 return stats
 
+            release_dest_lock = getattr(acquired, "release", None)
             initial_pending: list[Path] | None = None
             preflight_attempt = 0
             while not preflight_done:
@@ -719,8 +912,11 @@ def drain_destination(
                     stats["last_error"] = _bq_rest.redact_diagnostic(
                         f"queue_dir_unreadable: {exc}", 1000
                     )
+                    stats["pending_count_complete"] = False
                     stats["outcome"] = "error"
-                    _persist_drain_status(dest_dir, stats)
+                    _persist_drain_status(
+                        dest_dir, stats, dest_lock_release=release_dest_lock
+                    )
                     return stats
                 except OSError as exc:
                     stats["last_error"] = _bq_rest.redact_diagnostic(
@@ -728,8 +924,11 @@ def drain_destination(
                     )
                     remaining_budget = overall_deadline - time.monotonic()
                     if once or remaining_budget <= 0:
+                        stats["pending_count_complete"] = False
                         stats["outcome"] = "error"
-                        _persist_drain_status(dest_dir, stats)
+                        _persist_drain_status(
+                            dest_dir, stats, dest_lock_release=release_dest_lock
+                        )
                         return stats
                     preflight_attempt += 1
                     wait_for = min(compute_backoff_s(preflight_attempt), remaining_budget, 2.0)
@@ -743,7 +942,11 @@ def drain_destination(
                     stats["outcome"] = "timeout"
                     stats["last_error"] = "dry_run_scan_timeout"
                     stats["pending_remaining"] = scan.pending_count
-                    _persist_drain_status(dest_dir, stats)
+                    stats["pending_count_complete"] = False
+                    stats["scan_timed_out"] = True
+                    _persist_drain_status(
+                        dest_dir, stats, dest_lock_release=release_dest_lock
+                    )
                     return stats
                 if scan.has_dry_run:
                     stats["dry_run"] = True
@@ -751,7 +954,11 @@ def drain_destination(
                     stats["last_error"] = "dry_run_envelope_detected"
                     stats["pending_remaining"] = scan.pending_count
                     stats["pending_files"] = scan.pending_count
-                    _persist_drain_status(dest_dir, stats)
+                    stats["pending_count_complete"] = True
+                    stats["scan_timed_out"] = False
+                    _persist_drain_status(
+                        dest_dir, stats, dest_lock_release=release_dest_lock
+                    )
                     return stats
                 initial_pending = scan.pending_files
                 preflight_done = True
@@ -870,6 +1077,7 @@ def drain_destination(
                     stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
                 except OSError as exc:
                     queue_error = True
+                    stats["pending_count_complete"] = False
                     stats["last_error"] = _bq_rest.redact_diagnostic(
                         f"queue_dir_unreadable: {exc}", 1000
                     )
@@ -892,7 +1100,9 @@ def drain_destination(
             else:
                 stats["outcome"] = "idle"
 
-            _persist_drain_status(dest_dir, stats)
+            _persist_drain_status(
+                dest_dir, stats, dest_lock_release=release_dest_lock
+            )
 
         # Close the idle-exit wake-up window: after releasing .drainer.lock,
         # check once whether a producer enqueued a new envelope while we still
@@ -1024,7 +1234,7 @@ def main(argv: list[str] | None = None) -> int:
         ignore_backoff=args.ignore_backoff,
         idle_exit_s=args.idle_exit,
     )
-    return 1 if res.get("outcome") in ("error", "timeout") else 0
+    return 1 if res.get("outcome") in ("error", "timeout", "locked") else 0
 
 
 if __name__ == "__main__":

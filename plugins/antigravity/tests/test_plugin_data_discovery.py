@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from typing import Any
@@ -873,13 +874,18 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                             "drain", "--once", "--dest-dir", str(dest),
                             "--timeout", "0.05", "--json",
                         ])
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         payload = json.loads(out_buf.getvalue())
+        self.assertFalse(payload["ok"])
         self.assertEqual(payload["outcome"], "locked")
         self.assertEqual(payload["rows_sent"], 0)
         self.assertEqual(payload["pending_remaining"], 10)
         self.assertEqual(read_calls, [])
         self.assertEqual(self.server.inserted_rows, [])
+        persisted = spool.read_drain_status(dest)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted["outcome"], "locked")
+        self.assertEqual(persisted["pending_remaining"], 10)
 
     def test_drain_dry_run_scan_respects_timeout_before_sending(self) -> None:
         import bqaa_agy  # noqa: PLC0415
@@ -1032,10 +1038,13 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                                         ])
                 self.assertEqual(rc, 1)
                 payload = json.loads(out_buf.getvalue())
+                self.assertFalse(payload["ok"])
                 self.assertEqual(payload["outcome"], "timeout")
                 self.assertEqual(payload["last_error"], "dry_run_scan_timeout")
                 self.assertEqual(payload["rows_sent"], 0)
                 self.assertEqual(payload["pending_remaining"], exp_pending)
+                self.assertFalse(payload["pending_count_complete"])
+                self.assertTrue(payload["scan_timed_out"])
                 self.assertEqual(scandir_calls[0], 1)
                 self.assertEqual(list_pending_calls[0], 0)
                 self.assertEqual(len(next_start_times), exp_next)
@@ -1059,12 +1068,15 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 self.assertEqual(persisted["outcome"], "timeout")
                 self.assertEqual(persisted["last_error"], "dry_run_scan_timeout")
                 self.assertEqual(persisted["pending_remaining"], exp_pending)
+                self.assertFalse(persisted["pending_count_complete"])
+                self.assertTrue(persisted["scan_timed_out"])
 
-        # Direct drainer.main() exit-code contract: non-zero on timeout/error,
+        # Direct drainer.main() exit-code contract: non-zero on timeout/error/locked,
         # zero on ok/idle.
         for outcome_val, expected_rc in (
             ("timeout", 1),
             ("error", 1),
+            ("locked", 1),
             ("ok", 0),
             ("idle", 0),
         ):
@@ -1147,6 +1159,630 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                         "--dest-dir", str(dest), "--once", "--deadline", "0.1",
                     ])
         self.assertEqual(rc_drainer, 1)
+
+    def test_dry_run_scan_timeout_on_first_marked_file_records_partial_count_flags(
+        self,
+    ) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        self.server = LoopbackBQServer()
+        self._enable()
+        dest = self.root / "dry_run_3_files_timeout_first_read"
+        dest.mkdir(mode=0o700)
+        for i in range(3):
+            spool.write_envelope_atomic(
+                dest,
+                {
+                    "version": 1,
+                    "dry_run": True,
+                    "destination": {
+                        "project": "demo-gcp",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                    },
+                    "rows": [{"event_id": f"dry-mark-{i}"}],
+                },
+                filename=f"dry-mark-{i:04d}.json",
+            )
+
+        real_read = spool.read_envelope
+        fake_now = [100.0]
+
+        def _timeout_during_first_read(path: Path) -> dict[str, Any]:
+            # Deadline (100.1) is crossed during the 1st marked-file read so
+            # files 2 and 3 are never inspected.
+            fake_now[0] += 0.15
+            return real_read(path)
+
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with mock.patch.object(
+                spool, "read_envelope", side_effect=_timeout_during_first_read
+            ):
+                with mock.patch.object(
+                    drainer.time, "monotonic", side_effect=lambda: fake_now[0]
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                        rc = bqaa_agy.main([
+                            "--workspace", str(self.workspace),
+                            "drain", "--once", "--dest-dir", str(dest),
+                            "--timeout", "0.1", "--json",
+                        ])
+        self.assertEqual(rc, 1)
+        payload = json.loads(out_buf.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["outcome"], "timeout")
+        self.assertEqual(payload["last_error"], "dry_run_scan_timeout")
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["pending_remaining"], 1)
+        self.assertEqual(payload["pending_files"], 1)
+        self.assertFalse(payload["pending_count_complete"])
+        self.assertTrue(payload["scan_timed_out"])
+        self.assertEqual(self.server.inserted_rows, [])
+
+        persisted = spool.read_drain_status(dest)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted["outcome"], "timeout")
+        self.assertEqual(persisted["pending_remaining"], 1)
+        self.assertFalse(persisted["pending_count_complete"])
+        self.assertTrue(persisted["scan_timed_out"])
+
+    def test_mid_drain_dry_run_message_and_unreadable_status_and_dry_skip_fail_closed(
+        self,
+    ) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        self.server = LoopbackBQServer()
+        self._enable()
+
+        # (a) Mid-drain dry-run marker discovered after sending rows must NOT
+        # claim the entire network drain was skipped.
+        dest_mid = self.root / "mid_drain_dry_run_dest"
+        dest_mid.mkdir(mode=0o700)
+        spool.write_envelope_atomic(
+            dest_mid,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [{"event_id": "live-row-before-dry"}],
+            },
+            filename="001-live.json",
+        )
+        spool.write_envelope_atomic(
+            dest_mid,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [{"event_id": "mid-dry-row"}],
+            },
+            filename="002-arriving-dry.json",
+        )
+        real_read = spool.read_envelope
+        read_seen = [0]
+
+        def _mark_second_file_dry_after_preflight(path: Path) -> dict[str, Any]:
+            doc = real_read(path)
+            if path.name == "002-arriving-dry.json":
+                read_seen[0] += 1
+                if read_seen[0] >= 2:
+                    doc = dict(doc)
+                    doc["dry_run"] = True
+            return doc
+
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with mock.patch.object(
+                spool, "read_envelope", side_effect=_mark_second_file_dry_after_preflight
+            ):
+                with contextlib.redirect_stdout(io.StringIO()) as out_mid:
+                    rc_mid = bqaa_agy.main([
+                        "--workspace", str(self.workspace),
+                        "drain", "--once", "--dest-dir", str(dest_mid), "--json",
+                    ])
+        self.assertEqual(rc_mid, 0, out_mid.getvalue())
+        mid_payload = json.loads(out_mid.getvalue())
+        self.assertTrue(mid_payload["ok"])
+        self.assertTrue(mid_payload["dry_run"])
+        self.assertEqual(mid_payload["rows_sent"], 1)
+        self.assertEqual(mid_payload["pending_remaining"], 1)
+        self.assertIn("after sending rows", mid_payload["message"])
+        self.assertNotIn("skipped network drain", mid_payload["message"])
+
+        # (b) Unreadable queue dir in _cmd_status and path-based dry-run skip
+        # returns a structured JSON error + rc=1 instead of an unhandled traceback.
+        if os.name == "posix" and getattr(os, "geteuid", lambda: 0)() != 0:
+            host = self._host_dir("app-unreadable-status")
+            self._spool_rows_into(host)
+            st_dest = Path(self._status(extra_env={"PLUGIN_DATA": str(host)})["spool"]["dest_dir"])
+            dry_dest = st_dest.parent / "dry-run" / st_dest.name
+            dry_dest.mkdir(parents=True, mode=0o700)
+            os.chmod(st_dest, 0o300)
+            os.chmod(dry_dest, 0o300)
+            try:
+                env_unreadable = self._env(extra_env={"PLUGIN_DATA": str(host)})
+                st_args = bqaa_agy.build_parser().parse_args([
+                    "--workspace", str(self.workspace), "status", "--json",
+                ])
+                with mock.patch.dict(os.environ, env_unreadable, clear=True):
+                    with contextlib.redirect_stdout(io.StringIO()) as st_buf:
+                        rc_st = bqaa_agy._cmd_status(st_args)
+                self.assertEqual(rc_st, 1)
+                st_payload = json.loads(st_buf.getvalue())
+                self.assertFalse(st_payload["ok"])
+                self.assertIn("spool_stats_error", st_payload["error"])
+
+                dr_args = bqaa_agy.build_parser().parse_args([
+                    "--workspace", str(self.workspace),
+                    "drain", "--once", "--dest-dir", str(dry_dest), "--json",
+                ])
+                with mock.patch.dict(os.environ, env_unreadable, clear=True):
+                    with contextlib.redirect_stdout(io.StringIO()) as dr_buf:
+                        rc_dr = bqaa_agy._cmd_drain(dr_args)
+                self.assertEqual(rc_dr, 1)
+                dr_payload = json.loads(dr_buf.getvalue())
+                self.assertFalse(dr_payload["ok"])
+                self.assertTrue(dr_payload["dry_run"])
+                self.assertIn("queue_dir_unreadable", dr_payload["error"])
+            finally:
+                os.chmod(st_dest, 0o700)
+                os.chmod(dry_dest, 0o700)
+
+    def test_drain_locked_status_never_clobbers_holder_terminal_status(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX flock semantics")
+
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+        import threading  # noqa: PLC0415
+
+        dest = self.root / "locked_clobber_guard_dest"
+        dest.mkdir(mode=0o700)
+        (dest / "001-pending.json").write_text(
+            json.dumps({
+                "version": 1,
+                "destination": {
+                    "project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [{"event_id": "e-1"}],
+            }),
+            encoding="utf-8",
+        )
+
+        # (a) Interleaving where Holder A persists terminal outcome='ok' and
+        # releases .drainer.lock after Drainer B's initial acquire_dest_lock
+        # failed but before B enters _persist_drain_status. B must NOT clobber
+        # A's terminal status with outcome='locked'.
+        b_lost_lock = threading.Event()
+        a_finished = threading.Event()
+        real_list_pending = spool.list_pending_files
+        b_result: list[dict[str, Any]] = []
+        b_errors: list[BaseException] = []
+
+        def _pause_b_before_persist(path: Path) -> list[Path]:
+            res = real_list_pending(path)
+            if path == dest:
+                b_lost_lock.set()
+                a_finished.wait(timeout=5.0)
+            return res
+
+        def _run_b() -> None:
+            try:
+                b_result.append(
+                    drainer.drain_destination(
+                        dest, once=True, deadline_s=0.05
+                    )
+                )
+            except BaseException as exc:  # noqa: BLE001
+                b_errors.append(exc)
+
+        with drainer.acquire_dest_lock(dest, wait_s=0.0) as holder_a_ok:
+            self.assertTrue(holder_a_ok)
+            with mock.patch.object(
+                spool, "list_pending_files", side_effect=_pause_b_before_persist
+            ):
+                t_b = threading.Thread(target=_run_b)
+                t_b.start()
+                self.assertTrue(b_lost_lock.wait(timeout=3.0))
+            # Holder A writes terminal status while still holding .drainer.lock,
+            # then exits the `with` block to release .drainer.lock.
+            drainer._persist_drain_status(
+                dest,
+                {
+                    "outcome": "ok",
+                    "rows_sent": 5,
+                    "rows_dead_lettered": 0,
+                    "files_drained": 1,
+                    "files_retried": 0,
+                    "pending_remaining": 0,
+                    "pending_count_complete": True,
+                    "scan_timed_out": False,
+                    "last_error": None,
+                },
+            )
+        # .drainer.lock is now released; unblock B to run its persist step.
+        a_finished.set()
+        t_b.join(timeout=5.0)
+        self.assertEqual(b_errors, [])
+        self.assertEqual(len(b_result), 1)
+        self.assertEqual(b_result[0]["outcome"], "locked")
+
+        persisted = spool.read_drain_status(dest)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted["outcome"], "ok")
+        self.assertEqual(persisted["rows_sent"], 5)
+
+        # (b) Overlap while Holder A holds .drainer.lock and B holds
+        # .drain_status.lock: B's non-blocking probe sees .drainer.lock held,
+        # writes 'locked' and releases .drain_status.lock without deadlock;
+        # Holder A then immediately writes its terminal status 'ok' (rows=7).
+        b_writing_status = threading.Event()
+        allow_b_finish_write = threading.Event()
+        real_write_status = spool.write_drain_status
+        a_done_err: list[BaseException] = []
+        b_wrote: list[bool] = []
+
+        def _staged_write_status(d: Path, rec: Mapping[str, Any]) -> None:
+            if d == dest and rec.get("outcome") == "locked":
+                b_writing_status.set()
+                allow_b_finish_write.wait(timeout=5.0)
+            real_write_status(d, rec)
+
+        def _holder_a_thread() -> None:
+            try:
+                drainer._persist_drain_status(
+                    dest,
+                    {
+                        "outcome": "ok",
+                        "rows_sent": 7,
+                        "rows_dead_lettered": 0,
+                        "files_drained": 1,
+                        "files_retried": 0,
+                        "pending_remaining": 0,
+                        "pending_count_complete": True,
+                        "scan_timed_out": False,
+                        "last_error": None,
+                    },
+                )
+            except BaseException as exc:  # noqa: BLE001
+                a_done_err.append(exc)
+
+        with drainer.acquire_dest_lock(dest, wait_s=0.0) as held2:
+            self.assertTrue(held2)
+            with mock.patch.object(
+                spool, "write_drain_status", side_effect=_staged_write_status
+            ):
+                t_b2 = threading.Thread(
+                    target=lambda: b_wrote.append(
+                        drainer._persist_drain_status(
+                            dest,
+                            {
+                                "outcome": "locked",
+                                "rows_sent": 0,
+                                "rows_dead_lettered": 0,
+                                "files_drained": 0,
+                                "files_retried": 0,
+                                "pending_remaining": 1,
+                                "pending_count_complete": True,
+                                "scan_timed_out": False,
+                                "last_error": None,
+                            },
+                            require_dest_lock_held=True,
+                        )
+                    )
+                )
+                t_b2.start()
+                self.assertTrue(b_writing_status.wait(timeout=3.0))
+                t_a2 = threading.Thread(target=_holder_a_thread)
+                t_a2.start()
+                allow_b_finish_write.set()
+                t_b2.join(timeout=5.0)
+                t_a2.join(timeout=5.0)
+        self.assertEqual(a_done_err, [])
+        self.assertEqual(b_wrote, [True])
+        final_st = spool.read_drain_status(dest)
+        self.assertIsNotNone(final_st)
+        self.assertEqual(final_st["outcome"], "ok")
+        self.assertEqual(final_st["rows_sent"], 7)
+
+        # (c) Hand-over-hand unlock window: right after Holder A's terminal
+        # _persist_drain_status returns inside drain_destination — BEFORE the
+        # outer `with acquire_dest_lock(...)` exits — .drainer.lock must
+        # ALREADY be released so a concurrent Lock-Loser B probing during that
+        # window sees dest_free=True and never clobbers A's terminal status.
+        handover_dest = self.root / "handover_clobber_dest"
+        handover_dest.mkdir(mode=0o700)
+        (handover_dest / "001-pending.json").write_text(
+            json.dumps({
+                "version": 1,
+                "destination": {
+                    "project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [{"event_id": "evt-handover-1"}],
+            }),
+            encoding="utf-8",
+        )
+        real_persist = drainer._persist_drain_status
+        probe_locked_after_persist: list[bool] = []
+        probe_b_wrote: list[bool] = []
+        probe_had_release_cb: list[bool] = []
+        probe_status_lock_held_at_dest_unlock: list[bool] = []
+
+        def _intercept_holder_persist(
+            target_dir: Path,
+            st: Mapping[str, Any],
+            *,
+            require_dest_lock_held: bool = False,
+            dest_lock_release: Any = None,
+        ) -> bool:
+            wrapped_release = dest_lock_release
+            if (
+                target_dir == handover_dest
+                and not require_dest_lock_held
+                and callable(dest_lock_release)
+            ):
+                def _observing_release() -> None:
+                    # Hand-over-hand invariant: .drain_status.lock MUST still
+                    # be held at the exact instant .drainer.lock is released.
+                    with drainer._acquire_status_lock(
+                        handover_dest, wait_s=0.0
+                    ) as status_free:
+                        probe_status_lock_held_at_dest_unlock.append(
+                            not status_free
+                        )
+                    dest_lock_release()
+
+                wrapped_release = _observing_release
+            ok = real_persist(
+                target_dir,
+                st,
+                require_dest_lock_held=require_dest_lock_held,
+                dest_lock_release=wrapped_release,
+            )
+            if target_dir == handover_dest and not require_dest_lock_held:
+                probe_had_release_cb.append(callable(dest_lock_release))
+                probe_locked_after_persist.append(
+                    drainer.is_drainer_locked(handover_dest)
+                )
+                probe_b_wrote.append(
+                    real_persist(
+                        handover_dest,
+                        {
+                            "outcome": "locked",
+                            "rows_sent": 0,
+                            "rows_dead_lettered": 0,
+                            "files_drained": 0,
+                            "files_retried": 0,
+                            "pending_remaining": 1,
+                            "pending_count_complete": True,
+                            "scan_timed_out": False,
+                            "last_error": None,
+                        },
+                        require_dest_lock_held=True,
+                    )
+                )
+            return ok
+
+        class _OkClient:
+            def insert_rows(
+                self,
+                project: str,
+                dataset: str,
+                table: str,
+                rows: list[dict[str, Any]],
+                *,
+                auto_create_table: bool = True,
+            ) -> Any:
+                del project, dataset, table, rows, auto_create_table
+                return types.SimpleNamespace(kind="ok")
+
+        with mock.patch.object(
+            drainer, "_persist_drain_status", side_effect=_intercept_holder_persist
+        ):
+            ho_stats = drainer.drain_destination(
+                handover_dest,
+                types.SimpleNamespace(
+                    gcp_project="demo-gcp",
+                    dataset="agent_analytics",
+                    table="agent_events",
+                    location="US",
+                    auto_create_table=True,
+                    batch_size=200,
+                    max_batch_bytes=3 * 1024 * 1024,
+                    max_retry_age_s=3600,
+                ),
+                once=True,
+                deadline_s=5.0,
+                client=_OkClient(),
+            )
+        self.assertEqual(ho_stats["outcome"], "ok")
+        self.assertEqual(probe_had_release_cb, [True])
+        self.assertEqual(probe_status_lock_held_at_dest_unlock, [True])
+        self.assertEqual(probe_locked_after_persist, [False])
+        self.assertEqual(probe_b_wrote, [False])
+        ho_persisted = spool.read_drain_status(handover_dest)
+        self.assertIsNotNone(ho_persisted)
+        self.assertEqual(ho_persisted["outcome"], "ok")
+        self.assertEqual(ho_persisted["rows_sent"], 1)
+
+        # Verify early-return terminal paths (dry_run detection) also release
+        # .drainer.lock hand-over-hand before releasing .drain_status.lock.
+        (handover_dest / "002-dryrun.json").write_text(
+            json.dumps({
+                "version": 1,
+                "dry_run": True,
+                "destination": {
+                    "project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [{"event_id": "evt-handover-dry"}],
+            }),
+            encoding="utf-8",
+        )
+        probe_had_release_cb.clear()
+        probe_status_lock_held_at_dest_unlock.clear()
+        probe_locked_after_persist.clear()
+        probe_b_wrote.clear()
+        with mock.patch.object(
+            drainer, "_persist_drain_status", side_effect=_intercept_holder_persist
+        ):
+            dry_stats = drainer.drain_destination(
+                handover_dest, once=True, deadline_s=5.0
+            )
+        self.assertEqual(dry_stats["outcome"], "dry_run")
+        self.assertEqual(probe_had_release_cb, [True])
+        self.assertEqual(probe_status_lock_held_at_dest_unlock, [True])
+        self.assertEqual(probe_locked_after_persist, [False])
+        self.assertEqual(probe_b_wrote, [False])
+        dry_persisted = spool.read_drain_status(handover_dest)
+        self.assertIsNotNone(dry_persisted)
+        self.assertEqual(dry_persisted["outcome"], "dry_run")
+
+        # (d) Holder A waits patiently (>0.25s) on .drain_status.lock and even
+        # on hard timeout still writes its terminal status atomically rather
+        # than silently dropping it and leaving a stale 'locked' status behind.
+        status_lock_held = threading.Event()
+        release_status_lock = threading.Event()
+
+        def _hold_status_lock_briefly() -> None:
+            with drainer._acquire_status_lock(dest, wait_s=2.0) as got:
+                if got:
+                    status_lock_held.set()
+                    release_status_lock.wait(timeout=5.0)
+
+        t_hold = threading.Thread(target=_hold_status_lock_briefly)
+        t_hold.start()
+        self.assertTrue(status_lock_held.wait(timeout=3.0))
+        try:
+            def _release_later() -> None:
+                time.sleep(0.35)
+                release_status_lock.set()
+
+            t_rel = threading.Thread(target=_release_later)
+            t_rel.start()
+            with drainer.acquire_dest_lock(dest, wait_s=0.0) as lease_wait:
+                self.assertTrue(lease_wait)
+                wrote_wait = drainer._persist_drain_status(
+                    dest,
+                    {
+                        "outcome": "ok",
+                        "rows_sent": 9,
+                        "rows_dead_lettered": 0,
+                        "files_drained": 1,
+                        "files_retried": 0,
+                        "pending_remaining": 0,
+                        "pending_count_complete": True,
+                        "scan_timed_out": False,
+                        "last_error": None,
+                    },
+                    dest_lock_release=lease_wait.release,
+                )
+                self.assertTrue(wrote_wait)
+                self.assertTrue(lease_wait.released)
+            t_rel.join(timeout=5.0)
+        finally:
+            release_status_lock.set()
+            t_hold.join(timeout=5.0)
+        wait_st = spool.read_drain_status(dest)
+        self.assertIsNotNone(wait_st)
+        self.assertEqual(wait_st["outcome"], "ok")
+        self.assertEqual(wait_st["rows_sent"], 9)
+
+        # Even if .drain_status.lock stays contended past the holder's wait
+        # budget, Holder A falls back to atomic write and releases .drainer.lock
+        # while a lock-loser still skips on status-lock timeout.
+        with drainer._acquire_status_lock(dest, wait_s=2.0) as pinned_status_lock:
+            self.assertTrue(pinned_status_lock)
+            with mock.patch.object(drainer, "_HOLDER_STATUS_LOCK_WAIT_S", 0.02):
+                with mock.patch.object(drainer, "_LOCKED_STATUS_LOCK_WAIT_S", 0.02):
+                    with drainer.acquire_dest_lock(dest, wait_s=0.0) as lease_to:
+                        self.assertTrue(lease_to)
+                        loser_wrote = drainer._persist_drain_status(
+                            dest,
+                            {
+                                "outcome": "locked",
+                                "rows_sent": 0,
+                                "rows_dead_lettered": 0,
+                                "files_drained": 0,
+                                "files_retried": 0,
+                                "pending_remaining": 1,
+                                "pending_count_complete": True,
+                                "scan_timed_out": False,
+                                "last_error": None,
+                            },
+                            require_dest_lock_held=True,
+                        )
+                        self.assertFalse(loser_wrote)
+                        holder_wrote = drainer._persist_drain_status(
+                            dest,
+                            {
+                                "outcome": "ok",
+                                "rows_sent": 11,
+                                "rows_dead_lettered": 0,
+                                "files_drained": 1,
+                                "files_retried": 0,
+                                "pending_remaining": 0,
+                                "pending_count_complete": True,
+                                "scan_timed_out": False,
+                                "last_error": None,
+                            },
+                            dest_lock_release=lease_to.release,
+                        )
+                        self.assertTrue(holder_wrote)
+                        self.assertTrue(lease_to.released)
+                        self.assertFalse(drainer.is_drainer_locked(dest))
+        to_st = spool.read_drain_status(dest)
+        self.assertIsNotNone(to_st)
+        self.assertEqual(to_st["outcome"], "ok")
+        self.assertEqual(to_st["rows_sent"], 11)
+
+    def test_drain_non_dry_run_oserror_returns_structured_json_error(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX symlink and permission semantics")
+
+        import bqaa_agy  # noqa: PLC0415
+
+        self._enable()
+        outside = self.root / "outside_drain_target"
+        outside.mkdir(mode=0o700)
+        sym_dest = self.root / "symlink_drain_dest"
+        os.symlink(outside, sym_dest)
+
+        ww_dest = self.root / "world_writable_drain_dest"
+        ww_dest.mkdir(mode=0o700)
+        os.chmod(ww_dest, 0o777)
+        try:
+            for label, bad_dest in (("symlink", sym_dest), ("world_writable", ww_dest)):
+                with self.subTest(bad_dest=label):
+                    args = bqaa_agy.build_parser().parse_args([
+                        "--workspace", str(self.workspace),
+                        "drain", "--once", "--dest-dir", str(bad_dest), "--json",
+                    ])
+                    with mock.patch.dict(os.environ, self._env(), clear=True):
+                        with contextlib.redirect_stdout(io.StringIO()) as buf:
+                            rc = bqaa_agy._cmd_drain(args)
+                    self.assertEqual(rc, 1)
+                    payload = json.loads(buf.getvalue())
+                    self.assertEqual(payload["action"], "drain")
+                    self.assertFalse(payload["ok"])
+                    self.assertEqual(payload["outcome"], "error")
+                    self.assertIn("drain_error", payload["error"])
+        finally:
+            os.chmod(ww_dest, 0o700)
 
     def test_unreadable_queue_dir_propagates_and_fails_flush(self) -> None:
         import bqaa_agy  # noqa: PLC0415
