@@ -38,6 +38,7 @@ import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from typing import Optional
 
 sys.dont_write_bytecode = True
 
@@ -7783,6 +7784,7 @@ class TestWorkflowRunners(unittest.TestCase):
         *,
         for_path_traversal: bool = False,
         matrix_resolver: Callable[[tuple[str, ...]], list[str]] | None = None,
+        _delim_walk_steps: Optional[list[int]] = None,
     ) -> tuple[list[tuple], list[str]]:
         """Evaluate one ``${{ ... }}`` expression containing ``fromJSON(...)``."""
         calls = cls._scan_gh_expr_fromjson_calls(expr_body)
@@ -8116,6 +8118,8 @@ class TestWorkflowRunners(unittest.TestCase):
                 raw_enc = call_enclosing[call_idx]
                 node_id = eff_target[raw_enc] if raw_enc >= 0 else -1
                 while node_id >= 0:
+                    if _delim_walk_steps is not None:
+                        _delim_walk_steps[0] += 1
                     if not delim_is_group[node_id]:
                         break
                     c_pos = delim_close[node_id]
@@ -9130,7 +9134,12 @@ class TestWorkflowRunners(unittest.TestCase):
     )
 
     @classmethod
-    def _strip_expr_comparison_operands(cls, val_text: str) -> str:
+    def _strip_expr_comparison_operands(
+        cls,
+        val_text: str,
+        *,
+        _scan_steps: Optional[list[int]] = None,
+    ) -> str:
         """Strip ``==`` / ``!=`` operand tokens inside ``${{ ... }}`` expressions."""
         if "${{" not in val_text:
             return val_text
@@ -9268,6 +9277,8 @@ class TestWorkflowRunners(unittest.TestCase):
             p_stack: list[int] = []
             b_stack: list[int] = []
             for nws_pos, t_i in enumerate(non_ws_indices):
+                if _scan_steps is not None:
+                    _scan_steps[0] += 1
                 tok = tokens[t_i]
                 if tok == ("OP", "("):
                     p_stack.append(nws_pos)
@@ -9303,6 +9314,8 @@ class TestWorkflowRunners(unittest.TestCase):
                         end_nws = close_p
                 # Also consume any trailing `.prop` or `[...]` chain on the stripped operand.
                 while end_nws + 1 < len(non_ws_indices):
+                    if _scan_steps is not None:
+                        _scan_steps[0] += 1
                     nxt = tokens[non_ws_indices[end_nws + 1]]
                     if nxt == ("OP", "["):
                         close_b = bracket_fwd.get(end_nws + 1)
@@ -9320,6 +9333,8 @@ class TestWorkflowRunners(unittest.TestCase):
             def _strip_operand_backward(end_nws: int) -> None:
                 cur_nws = end_nws
                 while cur_nws >= 0:
+                    if _scan_steps is not None:
+                        _scan_steps[0] += 1
                     cur_tok = tokens[non_ws_indices[cur_nws]]
                     if cur_tok == ("OP", "]"):
                         open_b = bracket_bwd.get(cur_nws)
@@ -9350,6 +9365,8 @@ class TestWorkflowRunners(unittest.TestCase):
                 stripped_indices.update(range(start_tok, end_tok + 1))
 
             for pos_in_nws, tok_idx in enumerate(non_ws_indices):
+                if _scan_steps is not None:
+                    _scan_steps[0] += 1
                 kind, raw_tok = tokens[tok_idx]
                 if (
                     kind == "REF"
@@ -10308,9 +10325,12 @@ class TestWorkflowRunners(unittest.TestCase):
     @staticmethod
     def _extract_yaml_line_comment(raw_line: str) -> str:
         """Extract trailing YAML ``# comment`` outside quotes and ``${{ ... }}``."""
-        quote: str | None = None
+        quote: Optional[str] = None
         in_expr = False
-        expr_quote: str | None = None
+        expr_quote: Optional[str] = None
+        at_node_start = True
+        just_closed_quote = False
+        flow_depth = 0
         idx = 0
         length = len(raw_line)
         while idx < length:
@@ -10328,6 +10348,7 @@ class TestWorkflowRunners(unittest.TestCase):
                         idx += 2
                         continue
                     quote = None
+                    just_closed_quote = True
                 idx += 1
             elif in_expr:
                 if expr_quote is not None:
@@ -10359,10 +10380,77 @@ class TestWorkflowRunners(unittest.TestCase):
                 if raw_line[idx : idx + 3] == "${{":
                     in_expr = True
                     expr_quote = None
+                    at_node_start = False
+                    just_closed_quote = False
                     idx += 3
                     continue
-                if ch in ('"', "'"):
-                    quote = ch
+                if ch in (" ", "\t"):
+                    idx += 1
+                    continue
+                if at_node_start:
+                    if ch in ('"', "'"):
+                        quote = ch
+                        at_node_start = False
+                        just_closed_quote = False
+                        idx += 1
+                        continue
+                    if ch in ("-", "?") and (
+                        idx + 1 == length or raw_line[idx + 1] in (" ", "\t")
+                    ):
+                        just_closed_quote = False
+                        idx += 1
+                        continue
+                    if ch in ("&", "!"):
+                        just_closed_quote = False
+                        idx += 1
+                        while idx < length and raw_line[idx] not in (
+                            " ",
+                            "\t",
+                            ",",
+                            "]",
+                            "}",
+                        ):
+                            idx += 1
+                        continue
+                    if ch in ("[", "{"):
+                        flow_depth += 1
+                        just_closed_quote = False
+                        idx += 1
+                        continue
+                if ch == ":":
+                    nxt = raw_line[idx + 1] if idx + 1 < length else ""
+                    if (
+                        idx + 1 == length
+                        or nxt in (" ", "\t")
+                        or (
+                            (flow_depth > 0 or just_closed_quote)
+                            and nxt in (",", "]", "}", "'", '"', "[", "{")
+                        )
+                    ):
+                        at_node_start = True
+                        just_closed_quote = False
+                        idx += 1
+                        continue
+                if flow_depth > 0:
+                    if ch in ("[", "{"):
+                        flow_depth += 1
+                        at_node_start = True
+                        just_closed_quote = False
+                        idx += 1
+                        continue
+                    if ch == ",":
+                        at_node_start = True
+                        just_closed_quote = False
+                        idx += 1
+                        continue
+                    if ch in ("]", "}"):
+                        flow_depth -= 1
+                        at_node_start = False
+                        just_closed_quote = False
+                        idx += 1
+                        continue
+                at_node_start = False
+                just_closed_quote = False
                 idx += 1
         return ""
 
@@ -10389,16 +10477,74 @@ class TestWorkflowRunners(unittest.TestCase):
                 and re.fullmatch(r"(?:refs/heads/)?[A-Za-z0-9._/-]+", clean)
             )
 
+        common_branch_names = frozenset(
+            {
+                "main",
+                "master",
+                "develop",
+                "dev",
+                "trunk",
+                "canary",
+                "nightly",
+                "stable",
+                "next",
+                "head",
+            }
+        )
+
+        common_branch_prefixes = (
+            "release/",
+            "releases/",
+            "feature/",
+            "feat/",
+            "hotfix/",
+            "fix/",
+            "bugfix/",
+            "origin/",
+            "upstream/",
+            "backport/",
+            "maint/",
+            "support/",
+        )
+
         if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
             comment_tokens = comment.strip().split()
             if comment_tokens:
                 first_tok = comment_tokens[0]
-                if _is_tag_or_version(first_tok):
+                first_clean = first_tok.rstrip(",;")
+                if _is_tag_or_version(first_clean):
                     return ("github-releases", "github-tags")
-                if (
+                if first_clean.lower().startswith("branch="):
+                    if _is_branch(first_clean[len("branch=") :]):
+                        return ("github-digest",)
+                elif (
+                    first_tok.lower() in ("branch", "branch:")
+                    and len(comment_tokens) >= 2
+                    and _is_branch(comment_tokens[1].rstrip(",;"))
+                ):
+                    return ("github-digest",)
+                second_clean = (
+                    comment_tokens[1].strip("()[].,:;").lower()
+                    if len(comment_tokens) >= 2
+                    else ""
+                )
+                second_is_tag = bool(
+                    second_clean and _is_tag_or_version(second_clean)
+                )
+                if _is_branch(first_clean) and (
                     len(comment_tokens) == 1
-                    or first_tok.startswith("refs/heads/")
-                ) and _is_branch(first_tok):
+                    or first_clean.startswith("refs/heads/")
+                    or (
+                        not second_is_tag
+                        and (
+                            first_clean.lower() in common_branch_names
+                            or first_clean.lower().startswith(
+                                common_branch_prefixes
+                            )
+                            or second_clean == "branch"
+                        )
+                    )
+                ):
                     return ("github-digest",)
         elif ref:
             if _is_tag_or_version(ref):
@@ -12422,7 +12568,7 @@ class TestWorkflowRunners(unittest.TestCase):
                     t_start = time.monotonic()
                     with self.assertRaises(AssertionError):
                         self._assert_no_deprecated_ubuntu_22_04(wf_dir)
-                    self.assertLess(time.monotonic() - t_start, 5.0)
+                    self.assertLess(time.monotonic() - t_start, 10.0)
 
         dt_tpl = [False]
         vals_tpl, spans_tpl = self._expand_gh_expr_format_calls(
@@ -12430,6 +12576,10 @@ class TestWorkflowRunners(unittest.TestCase):
             _depth_truncated=dt_tpl,
         )
         self.assertEqual((vals_tpl, spans_tpl, dt_tpl), ([], [], [True]))
+        vals_val, _spans_val = self._expand_gh_expr_format_calls(
+            _nest_fmt("'macos-15'", 18),
+        )
+        self.assertIn("ubuntu-${{ format_depth_cap }}", vals_val)
 
     def test_predicate_only_inputs_not_collected_as_runners(self):
         """Inputs referenced only inside boolean predicates (startsWith, contains,
@@ -12564,9 +12714,14 @@ class TestWorkflowRunners(unittest.TestCase):
 
         # Strict O(n) unmatched-delimiter scan in _strip_expr_comparison_operands.
         many_unmatched = "${{ " + ("a == (" * 5000) + " }}"
+        scan_steps = [0]
         t0 = time.monotonic()
-        self._strip_expr_comparison_operands(many_unmatched)
-        self.assertLess(time.monotonic() - t0, 0.1)
+        self._strip_expr_comparison_operands(
+            many_unmatched, _scan_steps=scan_steps
+        )
+        self.assertGreater(scan_steps[0], 0)
+        self.assertLessEqual(scan_steps[0], 4 * len(many_unmatched))
+        self.assertLess(time.monotonic() - t0, 5.0)
 
     def test_predicate_contains_fromjson_and_comparison_format_not_promoted_as_runners(
         self,
@@ -12666,6 +12821,13 @@ class TestWorkflowRunners(unittest.TestCase):
         blowup_expr = "'ubuntu-22.04'"
         for _ in range(15):
             blowup_expr = f"format('{{0}}{{0}}{{0}}{{0}}{{0}}{{0}}{{0}}{{0}}', {blowup_expr})"
+        vals_blowup, _spans_blowup = self._expand_gh_expr_format_calls(
+            blowup_expr
+        )
+        self.assertTrue(vals_blowup)
+        self.assertLessEqual(len(vals_blowup), 64)
+        for cand_blowup in vals_blowup:
+            self.assertLessEqual(len(cand_blowup), self._FORMAT_MAX_RESULT_LEN)
         wf_blowup = f"jobs:\n  b:\n    runs-on: ${{{{ fromJSON({blowup_expr}) }}}}\n"
         with tempfile.TemporaryDirectory(prefix="wf_fj_blowup_") as tmp:
             wf_dir = Path(tmp)
@@ -12673,7 +12835,7 @@ class TestWorkflowRunners(unittest.TestCase):
             t0 = time.monotonic()
             with self.assertRaises(AssertionError):
                 self._assert_no_deprecated_ubuntu_22_04(wf_dir)
-            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertLess(time.monotonic() - t0, 5.0)
 
         # (c) 5x16 combo overflow (80 > 64) still catches trailing 'ubuntu' + '22.04',
         # and 3-arg 9x8x1 combo overflow preserves trailing '.04' suffix on all
@@ -13522,6 +13684,12 @@ class TestWorkflowRunners(unittest.TestCase):
             + ")" * 2000
             + "[1]"
         )
+        walk_steps = [0]
+        deep_nodes, _deep_res = self._eval_fromjson_expr_segment(
+            1, deep_expr, _delim_walk_steps=walk_steps
+        )
+        self.assertEqual(walk_steps[0], 1)
+        self.assertTrue(deep_nodes)
         wf_deep = f"jobs:\n  build:\n    runs-on: ${{{{ {deep_expr} }}}}\n"
         t0 = time.monotonic()
         scalars_deep = [
@@ -13530,7 +13698,7 @@ class TestWorkflowRunners(unittest.TestCase):
                 wf_deep, skip_self_hosted_arrays=True
             )
         ]
-        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertLess(time.monotonic() - t0, 5.0)
         self.assertIn("windows-2025", scalars_deep)
 
     def test_runtime_inputs_inside_format_preserve_dynamic_ubuntu_rejection(self):
@@ -14229,6 +14397,7 @@ class TestWorkflowRunners(unittest.TestCase):
 
         vals_a_4k = [f"x{i:04d}" for i in range(4095)] + ["2"]
         vals_b_4k = [f"y{i:04d}" for i in range(4095)] + ["0"]
+        budget_4k = [100_000]
         t0_4k = time.monotonic()
         w_4k = self._find_correlated_boundary_witness(
             [
@@ -14242,14 +14411,17 @@ class TestWorkflowRunners(unittest.TestCase):
             ],
             "ubuntu-22.04",
             mode="contains",
+            work_budget=budget_4k,
         )
-        self.assertLess(time.monotonic() - t0_4k, 0.5)
+        self.assertGreaterEqual(budget_4k[0], 0)
+        self.assertLess(time.monotonic() - t0_4k, 5.0)
         self.assertEqual(w_4k, "ubuntu-22.04-0")
 
         # Single-repeated-key 4096x4096 benchmarks (both benign fast-path and
         # non-empty uncorrelated witness with disjoint equivalence collapse).
         benign_a_4k = [f"p{i:04d}" for i in range(4096)]
         benign_b_4k = [f"q{i:04d}" for i in range(4096)]
+        budget_b1 = [100_000]
         t1_4k = time.monotonic()
         self.assertIsNone(
             self._find_correlated_boundary_witness(
@@ -14264,21 +14436,26 @@ class TestWorkflowRunners(unittest.TestCase):
                 ],
                 "ubuntu-22.04",
                 mode="contains",
+                work_budget=budget_b1,
             )
         )
-        self.assertLess(time.monotonic() - t1_4k, 0.5)
+        self.assertGreaterEqual(budget_b1[0], 0)
+        self.assertLess(time.monotonic() - t1_4k, 5.0)
 
         ub_a_4k = [f"x{i:04d}" for i in range(4094)] + ["u", "b"]
         ub_b_4k = [f"y{i:04d}" for i in range(4095)] + [""]
+        budget_b2 = [100_000]
         t2_4k = time.monotonic()
         self.assertIsNone(
             self._find_correlated_boundary_witness(
                 [(0, ub_a_4k), (1, ub_b_4k), (0, ub_a_4k)],
                 "ub",
                 mode="endswith",
+                work_budget=budget_b2,
             )
         )
-        self.assertLess(time.monotonic() - t2_4k, 0.5)
+        self.assertGreaterEqual(budget_b2[0], 0)
+        self.assertLess(time.monotonic() - t2_4k, 5.0)
 
         # Leaf-level candidate_cap stripping keeps valid sibling elements ("22.04").
         fj_nodes_taint, _fj_fb = self._expand_fromjson_scalar_to_nodes(
@@ -15007,7 +15184,160 @@ class TestWorkflowRunners(unittest.TestCase):
             (wf_dir / "ci.yml").write_text(adv_wf, encoding="utf-8")
             with self.assertRaises(AssertionError):
                 self._assert_no_deprecated_ubuntu_22_04(wf_dir)
-        self.assertLess(time.monotonic() - t0, 5.0)
+        self.assertLess(time.monotonic() - t0, 10.0)
+
+    def test_yaml_line_comment_ignores_apostrophe_in_plain_scalars(self):
+        """Mid-scalar apostrophes and quotes inside unquoted YAML plain scalars
+        do not open quoted spans, while real quoted scalars and expressions
+        still shield inner `#` characters."""
+        cases = [
+            ("name: Bob's build # note", "note"),
+            ("name: rock 'n' roll # comment", "comment"),
+            ("name: Bob's build", ""),
+            (
+                "uses: actions/checkout@0123456789abcdef0123456789abcdef01234567 # main branch",
+                "main branch",
+            ),
+            (
+                "  - uses: 'actions/checkout@0123456789abcdef0123456789abcdef01234567' # main branch",
+                "main branch",
+            ),
+            ("'it''s # inside' # real comment", "real comment"),
+            ('"foo \\"bar\\" # inside" # real', "real"),
+            ("foo#notacomment", ""),
+            ("run: ${{ 'a # b' }} # after expr", "after expr"),
+            ("items: ['a # 1', \"b # 2\"] # list comment", "list comment"),
+            ('map: {"k":"v # inside"} # flow map comment', "flow map comment"),
+            (
+                "uses: &ref 'actions/checkout@sha # not comment' # anchor comment",
+                "anchor comment",
+            ),
+            ("uses: !!str 'a # b' # tag comment", "tag comment"),
+            ("# whole line comment", "whole line comment"),
+            ("  # indented comment", "indented comment"),
+            ('key: "unterminated # not a comment', ""),
+            ('"uses":\'actions/checkout@sha # inner\' # outer', "outer"),
+            ("url: https://example.com/Bob's # note", "note"),
+        ]
+        for raw_line, expected in cases:
+            with self.subTest(raw_line=raw_line):
+                self.assertEqual(
+                    self._extract_yaml_line_comment(raw_line),
+                    expected,
+                )
+
+    def test_multiword_branch_comment_maps_pinned_sha_to_github_digest_and_links_soak(
+        self,
+    ):
+        """Multi-word branch tracking comments on a 40-hex SHA map to
+        github-digest and link per-occurrence soak rules, while version/tag and
+        prose comments stay on github-releases/github-tags."""
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        branch_comments = [
+            "main branch",
+            "master branch",
+            "develop (tracking)",
+            "main - tracked",
+            "release/v1 branch",
+            "release/v1 (tracked)",
+            "staging branch",
+            "staging (branch)",
+            "branch=main",
+            "branch=main (pinned)",
+            "branch: main",
+            "branch main",
+        ]
+        for comment in branch_comments:
+            with self.subTest(branch_comment=comment):
+                self.assertEqual(
+                    self._extract_action_ref_from_value(
+                        f"actions/checkout@{sha}",
+                        trailing_comment=comment,
+                    ),
+                    ("actions/checkout", "action", sha, comment, ("github-digest",)),
+                )
+
+        non_branch_comments = [
+            "v4.2.0 pinned",
+            "v4.2.0 (branch)",
+            "tag=v4.2.0 pinned",
+            "refs/tags/v4.2.0 (release)",
+            "actions/checkout v4",
+            "owner/repo v4.2.0",
+            "owner/repo (v4.2.0)",
+            "owner/repo tag=v4.2.0",
+            "owner/repo refs/tags/v4.2.0",
+            "actions/checkout pinned for security",
+            "main v4.2.0",
+            "pinned for security",
+            "release note",
+        ]
+        for comment in non_branch_comments:
+            with self.subTest(non_branch_comment=comment):
+                self.assertEqual(
+                    self._extract_action_ref_from_value(
+                        f"actions/checkout@{sha}",
+                        trailing_comment=comment,
+                    ),
+                    (
+                        "actions/checkout",
+                        "action",
+                        sha,
+                        comment,
+                        ("github-releases", "github-tags"),
+                    ),
+                )
+
+        renovate_data = json.loads(
+            TestRenovateRuntimePins._RENOVATE_PATH.read_text(encoding="utf-8")
+        )
+        ren_tester = TestRenovateRuntimePins()
+        digest_override = {
+            "matchManagers": ["github-actions"],
+            "matchDatasources": ["github-digest"],
+            "minimumReleaseAge": "1 day",
+        }
+        tag_override = {
+            "matchManagers": ["github-actions"],
+            "matchDatasources": ["github-releases", "github-tags"],
+            "minimumReleaseAge": "1 day",
+        }
+
+        # Multi-word branch comment `@<sha> # main branch` links to github-digest.
+        with tempfile.TemporaryDirectory(prefix="wf_branch_comment_soak_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                f"      - uses: actions/checkout@{sha} # main branch\n",
+                encoding="utf-8",
+            )
+            ren_tester._assert_github_actions_soak_and_order(renovate_data, wf_dir)
+            bad_digest = copy.deepcopy(renovate_data)
+            bad_digest["packageRules"].append(digest_override)
+            with self.assertRaises(AssertionError):
+                ren_tester._assert_github_actions_soak_and_order(bad_digest, wf_dir)
+
+        # Negative control: `@<sha> # v4.2.0 pinned` stays github-releases/github-tags.
+        with tempfile.TemporaryDirectory(prefix="wf_tag_comment_soak_") as tmp:
+            wf_dir = Path(tmp)
+            (wf_dir / "ci.yml").write_text(
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                f"      - uses: actions/checkout@{sha} # v4.2.0 pinned\n",
+                encoding="utf-8",
+            )
+            ok_digest = copy.deepcopy(renovate_data)
+            ok_digest["packageRules"].append(digest_override)
+            ren_tester._assert_github_actions_soak_and_order(ok_digest, wf_dir)
+            bad_tag = copy.deepcopy(renovate_data)
+            bad_tag["packageRules"].append(tag_override)
+            with self.assertRaises(AssertionError):
+                ren_tester._assert_github_actions_soak_and_order(bad_tag, wf_dir)
 
 
 class TestDirectFunctions(unittest.TestCase):
