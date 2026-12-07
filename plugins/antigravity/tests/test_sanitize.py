@@ -100,6 +100,27 @@ class _CountingRegex:
       self.matched_chars += m.end() - m.start()
       yield m
 
+  def fullmatch(self, string: str, pos: int = 0, endpos: int | None = None) -> object:
+    self.calls += 1
+    hi = len(string) if endpos is None else min(len(string), endpos)
+    self.window_chars += max(0, hi - pos)
+    m = self._pat.fullmatch(string, pos) if endpos is None else self._pat.fullmatch(string, pos, endpos)
+    if m is not None:
+      self.matched_chars += m.end() - m.start()
+    return m
+
+  def sub(self, repl: object, string: str, count: int = 0) -> str:
+    self.calls += 1
+    self.window_chars += len(string)
+
+    def _wrap_repl(m: object) -> str:
+      self.matched_chars += m.end() - m.start()  # type: ignore[union-attr]
+      if callable(repl):
+        return str(repl(m))
+      return m.expand(repl)  # type: ignore[union-attr]
+
+    return self._pat.sub(_wrap_repl, string, count)
+
   def __getattr__(self, name: str) -> object:
     return getattr(self._pat, name)
 
@@ -8980,6 +9001,524 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertIn(sec, raw)
           self.assertNotIn(sec, rt)
           self.assertNotIn(sec, rd1)
+
+  def test_quoted_msg_allowlist_first_tok_continuation_delim_clamp_token_path_and_cookie_attrs(
+      self,
+  ) -> None:
+    """Blocks non-allowlisted key=val and non-benign key: inside quoted
+    diagnostic messages, validates remainder on first-token wrapped
+    continuations, preserves Pass-2 idempotence across [REDACTED][,; ] tails,
+    blocks numeric OTP segments in token-route paths, counts fullmatch/sub on
+    _CountingRegex, and hardens Set-Cookie attributes and hyphenated uppercase
+    hosts."""
+    # 1. Quoted-message interior allowlist: reject otp=, sid=, session=, pass:
+    #    while preserving ordinary prose messages and safe diag KVs.
+    quoted_blocked = (
+        ("x_api_key_quoted_otp", 'X-Api-Key: secret123\nstatus=401 err="otp=654321"', "X-Api-Key: [REDACTED]", ("secret123", "654321")),
+        ("cookie_quoted_sid", 'Cookie: sid=secret123\nstatus=401 err="invalid sid=secret123"', "Cookie: sid=[REDACTED]", ("secret123",)),
+        ("bearer_quoted_session", 'Authorization: Bearer abc\nstatus=401 err="session=SECRET_Q"', "Authorization: [REDACTED]", ("SECRET_Q",)),
+        ("x_api_key_quoted_pass_colon", 'X-Api-Key: secret123\nstatus=401 err="pass: hunter2pass"', "X-Api-Key: [REDACTED]", ("secret123", "hunter2pass")),
+    )
+    for label, raw, expected, forbidden in quoted_blocked:
+      with self.subTest(quoted_msg_allowlist=label):
+        rt = sanitize.redact_text(raw)
+        sv = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt, expected)
+        self.assertEqual(sv, expected)
+        self.assertEqual(rd1, expected)
+        self.assertEqual(rd2, expected)
+        for sec in forbidden:
+          self.assertIn(sec, raw)
+          self.assertNotIn(sec, rt)
+          self.assertNotIn(sec, sv)
+          self.assertNotIn(sec, rd1)
+
+    for label, tail in (
+        ("password_reset_prose", 'err="password reset required"'),
+        ("error_colon_prose", 'msg="Error: connection refused"'),
+        ("safe_status_kv_in_msg", 'err="status=401"'),
+    ):
+      with self.subTest(quoted_msg_benign=label):
+        raw = f"X-Api-Key: secret123\nstatus=401 {tail}"
+        self.assertEqual(sanitize.redact_text(raw), f"X-Api-Key: [REDACTED]\nstatus=401 {tail}")
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(rd1, f"X-Api-Key: [REDACTED] status=401 {tail}")
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 2. First-token wrapped continuation validates remainder before stopping.
+    first_tok_cases = (
+        ("bearer_first_tok_unsafe_otp", "Authorization: Bearer my_secret_token_123456\nXYZ123 status=401 otp=987654", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("my_secret_token_123456", "XYZ123", "987654")),
+        ("x_api_key_first_tok_unsafe_otp", "X-Api-Key: secret123\nXYZ123 status=401 otp=987654", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("secret123", "XYZ123", "987654")),
+        ("bearer_first_tok_obs_fold", "Authorization: Bearer my_secret_token_123456\nXYZ123 status=401\n  SECRET_OBS", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("my_secret_token_123456", "XYZ123", "SECRET_OBS")),
+        ("bearer_first_tok_safe_method", "Authorization: Bearer my_secret_token_123456\nXYZ123 status=401 method=GET", "Authorization: [REDACTED] status=401 method=GET", "Authorization: [REDACTED] status=401 method=GET", ("my_secret_token_123456", "XYZ123")),
+    )
+    for label, raw, expected_rt, expected_rd, forbidden in first_tok_cases:
+      with self.subTest(first_tok_cont=label):
+        rt = sanitize.redact_text(raw)
+        sv = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt, expected_rt)
+        self.assertEqual(sv, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(rd2, rd1)
+        for sec in forbidden:
+          self.assertIn(sec, raw)
+          self.assertNotIn(sec, rt)
+          self.assertNotIn(sec, sv)
+          self.assertNotIn(sec, rd1)
+
+    # 3. Delimiter (',' or ';') immediately after [REDACTED] before a retained
+    #    safe diagnostic tail stays Pass-2 idempotent while unsafe tails fail closed.
+    for label, raw, expected_rd in (
+        ("bearer_semicolon_retained_req_id", 'Authorization: Bearer\nmethod=GET; err="token=X"; request_id="req-17"', 'Authorization: [REDACTED]; request_id="req-17"'),
+        ("digest_comma_retained_err", 'Authorization: Digest realm="x"\nuser_id=X, err="bad"', 'Authorization: [REDACTED], err="bad"'),
+        ("redacted_comma_unsafe_otp_clamped", "Authorization: [REDACTED], otp=654321", "Authorization: [REDACTED]"),
+    ):
+      with self.subTest(delim_clamp=label):
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(rd2, rd1)
+
+    # 4. Numeric OTP segments in token-route paths fail closed while regular
+    #    numeric path IDs remain preserved.
+    for label, raw, secret in (
+        ("path_verify_numeric_otp", "X-Api-Key: secret123\nstatus=401 path=/verify/987654", "987654"),
+        ("path_reset_numeric_otp", "X-Api-Key: secret123\nstatus=401 path=/reset/12345678", "12345678"),
+    ):
+      with self.subTest(token_route_otp=label):
+        rt = sanitize.redact_text(raw)
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(rt, "X-Api-Key: [REDACTED]")
+        self.assertEqual(rd1, "X-Api-Key: [REDACTED]")
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+        self.assertIn(secret, raw)
+        self.assertNotIn(secret, rt)
+        self.assertNotIn(secret, rd1)
+
+    # 5. _CountingRegex explicitly counts fullmatch and sub (calls, matched, window).
+    c_fm = _CountingRegex(sanitize._BEARER_BASIC_RE)
+    self.assertIsNotNone(c_fm.fullmatch("Bearer abcdefgh"))
+    self.assertEqual(c_fm.calls, 1)
+    self.assertEqual(c_fm.window_chars, len("Bearer abcdefgh"))
+    self.assertEqual(c_fm.matched_chars, len("Bearer abcdefgh"))
+    c_sub = _CountingRegex(sanitize._BEARER_BASIC_RE)
+    self.assertEqual(c_sub.sub("[M]", "x Bearer abcdefgh y"), "x [M] y")
+    self.assertEqual(c_sub.calls, 1)
+    self.assertEqual(c_sub.window_chars, len("x Bearer abcdefgh y"))
+    self.assertEqual(c_sub.matched_chars, len("Bearer abcdefgh"))
+
+    # 6. Set-Cookie attribute hardening & hyphenated uppercase host rejection.
+    for label, raw, expected, secret in (
+        ("set_cookie_secret_path", "Set-Cookie: sid=[REDACTED]; Path=/SECRETPATHabc123 status=401", "Set-Cookie: sid=[REDACTED]; Path=[REDACTED]", "SECRETPATHabc123"),
+        ("set_cookie_secret_domain", "Set-Cookie: sid=[REDACTED]; Domain=SECRETTOKEN123 status=401", "Set-Cookie: sid=[REDACTED]; Domain=[REDACTED]", "SECRETTOKEN123"),
+        ("set_cookie_secret_samesite", "Set-Cookie: sid=[REDACTED]; SameSite=SECRETVAL status=401", "Set-Cookie: sid=[REDACTED]; SameSite=[REDACTED]", "SECRETVAL"),
+        ("set_cookie_secret_priority", "Set-Cookie: sid=[REDACTED]; Priority=SECRETVAL status=401", "Set-Cookie: sid=[REDACTED]; Priority=[REDACTED]", "SECRETVAL"),
+        ("host_hyphenated_upper_secret", "X-Api-Key: secret123\nstatus=401 host=ZZSECRET-PASSWORD.COM", "X-Api-Key: [REDACTED]", "ZZSECRET-PASSWORD"),
+    ):
+      with self.subTest(p3_hardening=label):
+        rt = sanitize.redact_text(raw)
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt, expected)
+        self.assertEqual(rd1, expected)
+        self.assertEqual(rd2, expected)
+        self.assertIn(secret, raw)
+        self.assertNotIn(secret, rt)
+        self.assertNotIn(secret, rd1)
+
+    safe_sc = "Set-Cookie: sid=[REDACTED]; Path=/; Domain=.example.com; SameSite=Lax; Priority=High status=401"
+    self.assertEqual(sanitize.redact_diagnostic(safe_sc, max_chars=500), safe_sc)
+
+  def test_quoted_msg_secret_echo_and_multi_token_continuation_stop_keys(
+      self,
+  ) -> None:
+    """Blocks quoted diagnostic messages that echo redacted header secrets or
+    contain bare mixed-alphanumeric secret tokens, and validates multi-token
+    leading continuations before _DIAG_STOP_KEYS linearly with Pass-2 parity."""
+    # 1. Quoted message echoing the redacted header secret must fail closed.
+    echo_cases = (
+        ("x_api_key_exact_echo", 'X-Api-Key: secret123\nstatus=401 err="secret123"', "X-Api-Key: [REDACTED]", ("secret123",)),
+        ("cookie_prefix_echo", 'Cookie: sid=secret123\nstatus=401 err="secret123 rejected"', "Cookie: sid=[REDACTED]", ("secret123",)),
+        ("cookie_suffix_echo", 'Cookie: sid=secret123\nstatus=401 err="invalid secret123"', "Cookie: sid=[REDACTED]", ("secret123",)),
+        ("bearer_echo", 'Authorization: Bearer abcdefTOKEN99\nstatus=401 err="abcdefTOKEN99"', "Authorization: [REDACTED]", ("abcdefTOKEN99",)),
+        ("proxy_basic_echo", 'Proxy-Authorization: Basic dXNlcjpwYXNz\nstatus=401 err="bad creds dXNlcjpwYXNz"', "Proxy-Authorization: [REDACTED]", ("dXNlcjpwYXNz",)),
+        ("x_api_key_prose_echo", 'X-Api-Key: secret123\nstatus=401 err="API key secret123 is invalid"', "X-Api-Key: [REDACTED]", ("secret123",)),
+        ("bare_alnum_hunter2pass", 'X-Api-Key: secret123\nstatus=401 err="Error: hunter2pass"', "X-Api-Key: [REDACTED]", ("secret123", "hunter2pass")),
+        ("bare_alnum_abc123def456", 'X-Api-Key: secret123\nstatus=401 err="Error: abc123def456"', "X-Api-Key: [REDACTED]", ("secret123", "abc123def456")),
+    )
+    for label, raw, expected, forbidden in echo_cases:
+      with self.subTest(secret_echo=label):
+        rt = sanitize.redact_text(raw)
+        sv = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt, expected)
+        self.assertEqual(sv, expected)
+        self.assertEqual(rd1, expected)
+        self.assertEqual(rd2, expected)
+        for sec in forbidden:
+          self.assertIn(sec, raw)
+          self.assertNotIn(sec, rt)
+          self.assertNotIn(sec, sv)
+          self.assertNotIn(sec, rd1)
+
+    for label, tail in (
+        ("bad", 'err="bad"'),
+        ("connection_refused", 'err="connection refused"'),
+        ("upstream_timeout", 'err="upstream timeout"'),
+        ("password_reset", 'err="password reset required"'),
+        ("error_colon", 'msg="Error: connection refused"'),
+        ("safe_status_kv", 'err="status=401"'),
+    ):
+      with self.subTest(benign_msg=label):
+        raw = f"X-Api-Key: secret123\nstatus=401 {tail}"
+        self.assertEqual(sanitize.redact_text(raw), f"X-Api-Key: [REDACTED]\nstatus=401 {tail}")
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(rd1, f"X-Api-Key: [REDACTED] status=401 {tail}")
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 2. Multi-token leading continuations before _DIAG_STOP_KEYS redact unsafe
+    #    tails on Pass 1 and collapse all leading tokens cleanly on safe tails.
+    multi_tok_cases = (
+        ("x_api_key_2tok_unsafe_otp", "X-Api-Key: secret123\nXYZ123 XYZ456 status=401 otp=987654", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("secret123", "XYZ123", "XYZ456", "987654")),
+        ("bearer_3tok_unsafe_otp", "Authorization: Bearer tok\nA1 B2 C3 status=401 otp=987654", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("A1", "B2", "C3", "987654")),
+        ("x_api_key_2tok_secret_echo", 'X-Api-Key: secret123\nXYZ123 XYZ456 status=401 err="secret123"', "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("secret123", "XYZ123", "XYZ456")),
+        ("x_api_key_2tok_safe_method", "X-Api-Key: secret123\nXYZ123 XYZ456 status=401 method=GET", "X-Api-Key: [REDACTED] status=401 method=GET", "X-Api-Key: [REDACTED] status=401 method=GET", ("secret123", "XYZ123", "XYZ456")),
+        ("bearer_3tok_safe_method", "Authorization: Bearer tok\nA1 B2 C3 status=401 method=GET", "Authorization: [REDACTED] status=401 method=GET", "Authorization: [REDACTED] status=401 method=GET", ("A1", "B2", "C3")),
+    )
+    for label, raw, expected_rt, expected_rd, forbidden in multi_tok_cases:
+      with self.subTest(multi_tok_cont=label):
+        rt = sanitize.redact_text(raw)
+        sv = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt, expected_rt)
+        self.assertEqual(sv, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(rd2, rd1)
+        for sec in forbidden:
+          self.assertIn(sec, raw)
+          self.assertNotIn(sec, rt)
+          self.assertNotIn(sec, sv)
+          self.assertNotIn(sec, rd1)
+
+    # 3. Linear scaling work-counter guard for long multi-token continuations.
+    for kind, tail, expected in (
+        ("safe_tail", "status=401 method=GET", "X-Api-Key: [REDACTED] status=401 method=GET"),
+        ("unsafe_tail", "status=401 otp=987654", "X-Api-Key: [REDACTED]"),
+    ):
+      with self.subTest(multi_tok_linear=kind):
+        works: list[int] = []
+        for n in (1_000, 4_000):
+          payload = "X-Api-Key: secret123\n" + ("A1 " * n) + tail
+          c_kv = _CountingRegex(sanitize._DIAG_KV_KEY_RE)
+          with mock.patch.object(sanitize, "_DIAG_KV_KEY_RE", c_kv):
+            out = sanitize.redact_text(payload)
+          self.assertEqual(out, expected)
+          works.append(c_kv.calls + c_kv.matched_chars + c_kv.window_chars)
+        self.assertGreater(works[0], 0)
+        self.assertLessEqual(
+            works[1] / works[0],
+            5.0,
+            f"Non-linear multi-token continuation work ({kind}): w1k={works[0]} w4k={works[1]}",
+        )
+
+  def test_set_cookie_attr_unification_quoted_msg_bypasses_cookie_auth_remainders_and_path_otp_runs(
+      self,
+  ) -> None:
+    """Unifies Set-Cookie attribute validation across Pass 1, Pass 2, and secret
+    extraction; closes glued/quoted-key/comma-joined/same-line quoted-message
+    bypasses; closes wrapped Cookie/Auth continuation and obs-fold gaps;
+    handles repeated delimiters cleanly; and blocks hyphenated/compound
+    token-route numeric OTP paths."""
+    # 1. Unified Set-Cookie attribute validation across Pass 1, Pass 2, and
+    #    secret-token extraction.
+    sc_cases = (
+        ("samesite_secret", 'Set-Cookie: sid=secret123; SameSite=SECRETVAL\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; SameSite=[REDACTED]\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; SameSite=[REDACTED] status=401 err="bad"', ("secret123", "SECRETVAL")),
+        ("priority_secret", 'Set-Cookie: sid=secret123; Priority=SECRETVAL\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Priority=[REDACTED]\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Priority=[REDACTED] status=401 err="bad"', ("secret123", "SECRETVAL")),
+        ("path_secret", 'Set-Cookie: sid=secret123; Path=/SECRETPATHabc123\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Path=[REDACTED]\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Path=[REDACTED] status=401 err="bad"', ("secret123", "SECRETPATHabc123")),
+        ("domain_secret", 'Set-Cookie: sid=secret123; Domain=SECRETTOKEN123\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Domain=[REDACTED]\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Domain=[REDACTED] status=401 err="bad"', ("secret123", "SECRETTOKEN123")),
+        ("path_verify_otp", 'Set-Cookie: sid=secret123; Path=/verify/987654\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Path=[REDACTED]\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Path=[REDACTED] status=401 err="bad"', ("secret123", "987654")),
+        ("expires_invalid_echoed", 'Set-Cookie: sid=ok12; Expires=my_secret_val\nstatus=401 err="my_secret_val"', "Set-Cookie: sid=[REDACTED]; Expires=[REDACTED]", "Set-Cookie: sid=[REDACTED]; Expires=[REDACTED]", ("ok12", "my_secret_val")),
+        ("benign_attrs_kept", 'Set-Cookie: sid=secret123; Path=/; HttpOnly; SameSite=Lax\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Path=/; HttpOnly; SameSite=Lax\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Path=/; HttpOnly; SameSite=Lax status=401 err="bad"', ("secret123",)),
+    )
+    for label, raw, expected_rt, expected_rd, forbidden in sc_cases:
+      with self.subTest(set_cookie_unified=label):
+        rt1 = sanitize.redact_text(raw)
+        rt2 = sanitize.redact_text(rt1)
+        sv = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt1, expected_rt)
+        self.assertEqual(rt2, rt1)
+        self.assertEqual(sv, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(rd2, rd1)
+        for sec in forbidden:
+          self.assertIn(sec, raw)
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, sv)
+          self.assertNotIn(sec, rd1)
+
+    # 2. Quoted-message & secret-extraction bypasses (glued labels, code: OTP,
+    #    non-alpha LHS, quoted JSON/dict keys, comma-joined Digest params, and
+    #    same-line wrapped continuation secret echoes).
+    quoted_bypass_cases = (
+        ("glued_error_alnum", 'X-Api-Key: secret123\nstatus=401 err="Error:hunter2pass"', "X-Api-Key: [REDACTED]", ("secret123", "hunter2pass")),
+        ("glued_error_secret_prefix", 'X-Api-Key: secret123\nstatus=401 err="Error:sk_12345"', "X-Api-Key: [REDACTED]", ("secret123", "sk_12345")),
+        ("colon_code_otp", 'X-Api-Key: secret123\nstatus=401 err="code: 654321"', "X-Api-Key: [REDACTED]", ("secret123", "654321")),
+        ("non_alpha_eq_lhs", 'X-Api-Key: secret123\nstatus=401 err="0=hunter2pass"', "X-Api-Key: [REDACTED]", ("secret123", "hunter2pass")),
+        ("non_alpha_colon_lhs", 'X-Api-Key: secret123\nstatus=401 err="123:hunter2pass"', "X-Api-Key: [REDACTED]", ("secret123", "hunter2pass")),
+        ("quoted_dict_otp", 'X-Api-Key: secret123\nstatus=401 err="{\'otp\': \'654321\'}"', "X-Api-Key: [REDACTED]", ("secret123", "654321")),
+        ("quoted_json_sid", 'X-Api-Key: secret123\nstatus=401 err="{\\"sid\\": \\"my_secret\\"}"', "X-Api-Key: [REDACTED]", ("secret123", "my_secret")),
+        ("digest_comma_joined_echo", 'Authorization: Digest realm="api",nonce="secret99",response="99887766"\nstatus=401 err="secret99 99887766"', "Authorization: [REDACTED]", ("secret99", "99887766")),
+        ("same_line_cont_echo_xapikey", 'X-Api-Key: secret123\nXYZ123 XYZ456 status=401 err="XYZ456"', "X-Api-Key: [REDACTED]", ("secret123", "XYZ123", "XYZ456")),
+        ("same_line_cont_echo_bearer", 'Authorization: Bearer\nmy_secret_token status=401 err="my_secret_token"', "Authorization: [REDACTED]", ("my_secret_token",)),
+    )
+    for label, raw, expected, forbidden in quoted_bypass_cases:
+      with self.subTest(quoted_bypass=label):
+        rt1 = sanitize.redact_text(raw)
+        rt2 = sanitize.redact_text(rt1)
+        sv = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt1, expected)
+        self.assertEqual(rt2, rt1)
+        self.assertEqual(sv, expected)
+        self.assertEqual(rd1, expected)
+        self.assertEqual(rd2, rd1)
+        for sec in forbidden:
+          self.assertIn(sec, raw)
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, sv)
+          self.assertNotIn(sec, rd1)
+
+    benign_code_colon = 'X-Api-Key: secret123\nstatus=401 err="code: 401"'
+    self.assertEqual(
+        sanitize.redact_text(benign_code_colon),
+        'X-Api-Key: [REDACTED]\nstatus=401 err="code: 401"',
+    )
+    rd_bc = sanitize.redact_diagnostic(benign_code_colon, max_chars=500)
+    self.assertEqual(rd_bc, 'X-Api-Key: [REDACTED] status=401 err="code: 401"')
+    self.assertEqual(sanitize.redact_diagnostic(rd_bc, max_chars=500), rd_bc)
+
+    # 3. Wrapped continuation & Cookie/Auth remainder + obs-fold validation.
+    cont_cases = (
+        ("digest_quoted_end_multi_tok_otp", 'Authorization: Digest realm="x",nonce="secNonce88"\nXYZ123 XYZ456 status=401 otp=654321', "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("secNonce88", "XYZ123", "XYZ456", "654321")),
+        ("cookie_70_param_list_otp", "Cookie: " + ("a" * 70) + "=secret123\ntok=abc456; c=def789 status=401 otp=987654", "Cookie: " + ("a" * 70) + "=[REDACTED]; c=[REDACTED]", "Cookie: " + ("a" * 70) + "=[REDACTED]; c=[REDACTED]", ("secret123", "abc456", "def789", "987654")),
+        ("cookie_leading_semi_otp_diag", "Cookie: sid=secret123\n; tok=abc456 status=401 otp=987654", "Cookie: sid=[REDACTED]; tok=[REDACTED]", "Cookie: sid=[REDACTED]; tok=[REDACTED]", ("secret123", "abc456", "987654")),
+        ("digest_param_cont_obs_fold", 'Authorization: Digest realm="x"\nnonce="secret1" status=401\n  SECRET_OBS', "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("secret1", "SECRET_OBS")),
+        ("bearer_mid_nonce_unsafe_diag", 'Authorization: Bearer myBearerSecret99\nnonce="secMid44", status=401 err="otp=654321"', "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("myBearerSecret99", "secMid44", "654321")),
+    )
+    for label, raw, expected_rt, expected_rd, forbidden in cont_cases:
+      with self.subTest(cont_remainder=label):
+        rt1 = sanitize.redact_text(raw)
+        rt2 = sanitize.redact_text(rt1)
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt2, rt1)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(rd2, rd1)
+        if expected_rt is not None:
+          self.assertEqual(rt1, expected_rt)
+          self.assertEqual(sanitize.sanitize_value({"m": raw})["m"], expected_rt)
+          for sec in forbidden:
+            self.assertIn(sec, raw)
+            self.assertNotIn(sec, rt1)
+        for sec in forbidden:
+          self.assertIn(sec, raw)
+          self.assertNotIn(sec, rd1)
+
+    # 4. Repeated delimiters (,, / ;;) after [REDACTED] stay Pass-2 idempotent.
+    for label, raw, expected in (
+        ("digest_double_comma", 'Authorization: Digest realm="x"\nnonce="secret",, status=401', "Authorization: [REDACTED],, status=401"),
+        ("bearer_double_semi", 'Authorization: Bearer\nerr="token=X";; request_id="req-17"', 'Authorization: [REDACTED];; request_id="req-17"'),
+    ):
+      with self.subTest(repeated_delim=label):
+        rt1 = sanitize.redact_text(raw)
+        rt2 = sanitize.redact_text(rt1)
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt1, expected)
+        self.assertEqual(rt2, rt1)
+        self.assertEqual(rd1, expected)
+        self.assertEqual(rd2, rd1)
+
+    # 5. Hyphenated numeric OTPs, >20-digit hyphenated runs, and compound/OTP
+    #    token-route paths fail closed while short non-token paths stay kept.
+    for label, raw, secret in (
+        ("hyphenated_verify_otp", "X-Api-Key: secret123\nstatus=401 path=/verify/123-456", "123-456"),
+        ("over20_hyphenated_digits", "X-Api-Key: secret123\nstatus=401 path=/v1/123456789012345678901234-567890", "567890"),
+        ("compound_password_reset_otp", "X-Api-Key: secret123\nstatus=401 path=/password-reset/987654", "987654"),
+        ("compound_verify_email_otp", "X-Api-Key: secret123\nstatus=401 path=/verify-email/987654", "987654"),
+        ("otp_route_numeric", "X-Api-Key: secret123\nstatus=401 path=/otp/987654", "987654"),
+    ):
+      with self.subTest(path_otp_hardening=label):
+        rt1 = sanitize.redact_text(raw)
+        rt2 = sanitize.redact_text(rt1)
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt1, "X-Api-Key: [REDACTED]")
+        self.assertEqual(rt2, rt1)
+        self.assertEqual(rd1, "X-Api-Key: [REDACTED]")
+        self.assertEqual(rd2, rd1)
+        self.assertIn(secret, raw)
+        self.assertNotIn(secret, rt1)
+        self.assertNotIn(secret, rd1)
+
+    for label, path_val in (("users_42", "/v1/users/42"), ("items_123_45", "/v1/items/123-45")):
+      with self.subTest(path_benign=label):
+        raw = f"X-Api-Key: secret123\nstatus=401 path={path_val}"
+        self.assertEqual(sanitize.redact_text(raw), f"X-Api-Key: [REDACTED]\nstatus=401 path={path_val}")
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(rd1, f"X-Api-Key: [REDACTED] status=401 path={path_val}")
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+  def test_set_cookie_partial_overlap_prose_before_diag_cookie_lead_semi_json_quotes_and_key_wrappers(
+      self,
+  ) -> None:
+    """Validates reconstructed Set-Cookie paths on partial inner overlaps,
+    absorbs unsafe diag tails after prose/paren tokens on wrapped continuations,
+    folds Cookie leading-semicolon continuations across redact_text and
+    sanitize_value, blocks Set-Cookie path sub-segment echoes, handles
+    JSON-escaped inner quotes in tail checks, and rejects wrapped quoted keys
+    and standalone 6+ digit OTPs in quoted diagnostic messages."""
+    ghp = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+
+    # 1. Set-Cookie Path= partial-overlap validation (reconstructed full path).
+    sc_overlap_cases = (
+        ("secret_seg_before_ghp", f'Set-Cookie: sid=sec1; Path=/SECRETPATHabc123/{ghp}\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Path=[REDACTED]\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Path=[REDACTED] status=401 err="bad"', ("sec1", "SECRETPATHabc123", ghp)),
+        ("verify_otp_before_ghp", f'Set-Cookie: sid=sec1; Path=/verify/987654/{ghp}\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Path=[REDACTED]\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Path=[REDACTED] status=401 err="bad"', ("sec1", "987654", ghp)),
+        ("benign_prefix_before_ghp", f'Set-Cookie: sid=sec1; Path=/api/v1/{ghp}\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Path=/api/v1/[REDACTED:github-token]\nstatus=401 err="bad"', 'Set-Cookie: sid=[REDACTED]; Path=/api/v1/[REDACTED:github-token] status=401 err="bad"', ("sec1", ghp)),
+    )
+    for label, raw, expected_rt, expected_rd, forbidden in sc_overlap_cases:
+      with self.subTest(sc_partial_overlap=label):
+        rt1 = sanitize.redact_text(raw)
+        rt2 = sanitize.redact_text(rt1)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        sv2 = sanitize.sanitize_value({"m": sv1})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt1, expected_rt)
+        self.assertEqual(rt2, rt1)
+        self.assertEqual(sv1, expected_rt)
+        self.assertEqual(sv2, sv1)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(rd2, rd1)
+        for sec in forbidden:
+          self.assertIn(sec, raw)
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, sv1)
+          self.assertNotIn(sec, rd1)
+
+    # 2. Prose/parenthesized tokens before unsafe _DIAG_STOP_KEYS on wrapped
+    #    continuation lines fail closed on Pass 1 with rt1 == rt2 and rd1 == rd2.
+    prose_diag_cases = (
+        ("bearer_warning_unsafe_otp", "Authorization: Bearer myTok\nXYZ123 Warning status=401 otp=654321", "Authorization: [REDACTED]", ("myTok", "XYZ123", "654321")),
+        ("x_api_key_warning_echo", 'X-Api-Key: secret123\nXYZ123 Warning status=401 err="secret123"', "X-Api-Key: [REDACTED]", ("secret123", "XYZ123")),
+        ("x_api_key_paren_echo", 'X-Api-Key: secret123\nXYZ123 (debug) status=401 err="secret123"', "X-Api-Key: [REDACTED]", ("secret123", "XYZ123")),
+    )
+    for label, raw, expected, forbidden in prose_diag_cases:
+      with self.subTest(prose_before_diag=label):
+        rt1 = sanitize.redact_text(raw)
+        rt2 = sanitize.redact_text(rt1)
+        sv = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt1, expected)
+        self.assertEqual(rt2, rt1)
+        self.assertEqual(sv, expected)
+        self.assertEqual(rd1, expected)
+        self.assertEqual(rd2, rd1)
+        for sec in forbidden:
+          self.assertIn(sec, raw)
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, sv)
+          self.assertNotIn(sec, rd1)
+
+    # Benign prose after opaque continuation token without _DIAG_STOP_KEYS stays intact on Pass 1.
+    benign_prose_cont = "X-Api-Key: secret123\nXYZ123 Warning retrying later"
+    self.assertEqual(
+        sanitize.redact_text(benign_prose_cont),
+        "X-Api-Key: [REDACTED] Warning retrying later",
+    )
+
+    # 3. Cookie newline-wrapped leading-semicolon continuations fold across
+    #    redact_text, sanitize_value, and redact_diagnostic.
+    for label, raw, expected, forbidden in (
+        ("cookie_lead_semi_tok_otp", "Cookie: sid=secret123\n; tok=abc456 status=401 otp=987654", "Cookie: sid=[REDACTED]; tok=[REDACTED]", ("secret123", "abc456", "987654")),
+        ("cookie_lead_semi_status_echo", 'Cookie: sid=secret123\n; status=401 err="secret123"', "Cookie: sid=[REDACTED]; status=[REDACTED]", ("secret123",)),
+    ):
+      with self.subTest(cookie_lead_semi=label):
+        rt1 = sanitize.redact_text(raw)
+        rt2 = sanitize.redact_text(rt1)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        sv2 = sanitize.sanitize_value({"m": sv1})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt1, expected)
+        self.assertEqual(rt2, rt1)
+        self.assertEqual(sv1, expected)
+        self.assertEqual(sv2, sv1)
+        self.assertEqual(rd1, expected)
+        self.assertEqual(rd2, rd1)
+        for sec in forbidden:
+          self.assertIn(sec, raw)
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, sv1)
+          self.assertNotIn(sec, rd1)
+
+    # 4. Invalid Set-Cookie Path sub-segment echo fails closed across all entrypoints.
+    with self.subTest(set_cookie_sub_seg_echo="verify_987654"):
+      sc_sub_echo = 'Set-Cookie: sid=secret123; Path=/verify/987654\nstatus=401 err="987654"'
+      self.assertEqual(sanitize.redact_text(sc_sub_echo), "Set-Cookie: sid=[REDACTED]; Path=[REDACTED]")
+      self.assertEqual(sanitize.sanitize_value({"m": sc_sub_echo})["m"], "Set-Cookie: sid=[REDACTED]; Path=[REDACTED]")
+      rd_sc_echo = sanitize.redact_diagnostic(sc_sub_echo, max_chars=500)
+      self.assertEqual(rd_sc_echo, "Set-Cookie: sid=[REDACTED]; Path=[REDACTED]")
+      self.assertEqual(sanitize.redact_diagnostic(rd_sc_echo, max_chars=500), rd_sc_echo)
+
+    # 5. JSON-escaped inner quotes in _line_has_unsafe_diag_stop_tail fail closed.
+    with self.subTest(json_escaped_inner_quotes="bearer_nonce_otp"):
+      json_esc = '{"err": "Authorization: Bearer myBearerSecret99\nnonce=\\"secMid44\\", status=401 otp=654321"}'
+      rt_je1 = sanitize.redact_text(json_esc)
+      rt_je2 = sanitize.redact_text(rt_je1)
+      rd_je1 = sanitize.redact_diagnostic(json_esc, max_chars=500)
+      rd_je2 = sanitize.redact_diagnostic(rd_je1, max_chars=500)
+      self.assertEqual(rt_je1, '{"err": "Authorization: [REDACTED]"}')
+      self.assertEqual(rt_je2, rt_je1)
+      self.assertEqual(sanitize.sanitize_value({"m": json_esc})["m"], '{"err": "Authorization: [REDACTED]"}')
+      self.assertEqual(rd_je1, '{"err": "Authorization: [REDACTED]"}')
+      self.assertEqual(rd_je2, rd_je1)
+      for sec in ("myBearerSecret99", "secMid44", "654321"):
+        self.assertNotIn(sec, rt_je1)
+        self.assertNotIn(sec, rd_je1)
+
+    # 6. Quoted-message key wrappers (`otp`:, [otp]=, 'otp ':) and multi-word
+    #    `code: ok <otp>` fail closed while benign messages stay kept.
+    for label, raw, secret in (
+        ("backtick_key", 'X-Api-Key: secret123\nstatus=401 err="`otp`: 654321"', "654321"),
+        ("bracket_key", 'X-Api-Key: secret123\nstatus=401 err="[otp]=654321"', "654321"),
+        ("padded_squote_key", 'X-Api-Key: secret123\nstatus=401 err="\'otp \': \'654321\'"', "654321"),
+        ("multi_word_code_otp", 'X-Api-Key: secret123\nstatus=401 err="code: ok 654321"', "654321"),
+    ):
+      with self.subTest(quoted_key_wrapper=label):
+        rt1 = sanitize.redact_text(raw)
+        rt2 = sanitize.redact_text(rt1)
+        sv = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        rd2 = sanitize.redact_diagnostic(rd1, max_chars=500)
+        self.assertEqual(rt1, "X-Api-Key: [REDACTED]")
+        self.assertEqual(rt2, rt1)
+        self.assertEqual(sv, "X-Api-Key: [REDACTED]")
+        self.assertEqual(rd1, "X-Api-Key: [REDACTED]")
+        self.assertEqual(rd2, rd1)
+        self.assertIn(secret, raw)
+        self.assertNotIn(secret, rt1)
+        self.assertNotIn(secret, rd1)
 
 
 if __name__ == "__main__":
