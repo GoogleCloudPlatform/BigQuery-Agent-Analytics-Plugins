@@ -101,6 +101,7 @@ class ResolvedConfig:
   access_token_command: list[str] = field(
       default_factory=lambda: list(DEFAULT_ACCESS_TOKEN_COMMAND)
   )
+  access_token_command_malformed: bool = False
   spool_dir: str = ""
   state_dir: str = ""
   batch_size: int = 200
@@ -215,17 +216,22 @@ def _parse_tags(value: Any) -> dict[str, str] | None:
   return out
 
 
-def _parse_command(value: Any) -> list[str] | None:
+def _parse_command_with_status(value: Any) -> tuple[list[str] | None, bool]:
   if isinstance(value, list):
     parts = [str(item) for item in value if str(item)]
-    return parts or None
+    return (parts or None), False
   if isinstance(value, str) and value.strip():
     try:
       parts = shlex.split(value)
-      return parts or None
+      return (parts or None), False
     except ValueError:
-      return None
-  return None
+      return None, True
+  return None, False
+
+
+def _parse_command(value: Any) -> list[str] | None:
+  parts, _ = _parse_command_with_status(value)
+  return parts
 
 
 def _parse_privacy_mode(value: Any) -> Literal["full", "metadata_only"] | None:
@@ -597,9 +603,19 @@ def _apply_trusted_layer(
     if b is not None:
       cfg.record_hostname = b
 
-  cmd = _parse_command(layer.get("access_token_command"))
-  if cmd is not None:
-    cfg.access_token_command = cmd
+  if "access_token_command" in layer:
+    cmd, cmd_malformed = _parse_command_with_status(
+        layer.get("access_token_command")
+    )
+    if cmd_malformed:
+      cfg.access_token_command = []
+      cfg.access_token_command_malformed = True
+      cfg.warnings.append(
+          f"Ignored access_token_command in {layer_label}: invalid shell quoting"
+      )
+    elif cmd is not None:
+      cfg.access_token_command = cmd
+      cfg.access_token_command_malformed = False
 
   if isinstance(layer.get("spool_dir"), str) and layer["spool_dir"].strip():
     cfg.spool_dir = str(_expand_path(layer["spool_dir"].strip(), env))
@@ -898,9 +914,19 @@ def resolve_config(
       env_applied = True
 
   if (env_map.get("BQAA_ACCESS_TOKEN_COMMAND") or "").strip():
-    cmd = _parse_command(env_map["BQAA_ACCESS_TOKEN_COMMAND"])
-    if cmd is not None:
+    cmd, cmd_malformed = _parse_command_with_status(
+        env_map["BQAA_ACCESS_TOKEN_COMMAND"]
+    )
+    if cmd_malformed:
+      cfg.access_token_command = []
+      cfg.access_token_command_malformed = True
+      cfg.warnings.append(
+          "Ignored BQAA_ACCESS_TOKEN_COMMAND: invalid shell quoting"
+      )
+      env_applied = True
+    elif cmd is not None:
       cfg.access_token_command = cmd
+      cfg.access_token_command_malformed = False
       env_applied = True
 
   if (env_map.get("BQAA_SPOOL_DIR") or "").strip():

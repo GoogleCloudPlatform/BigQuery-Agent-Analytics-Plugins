@@ -349,10 +349,17 @@ guarantees should check `ok` or `outcome`.
 
 `bqaa_agy.py status` also reports `outbox` counts (`pending_files` and
 `quarantined_files`). Outbox files whose stored `spool_dir` permanently fails
-validation are moved to `quarantined-outbox-<id>.json` inside the state
-directory so subsequent drains continue cleanly; after inspecting or fixing the
-file, restore it for replay with `mv quarantined-outbox-<id>.json outbox-<id>.json`
-and run `bqaa_agy.py flush`.
+validation are moved to `quarantined-outbox-<id>.json` (or
+`quarantined-outbox-<id>.inflight.json` for in-flight batches, with an optional
+collision-avoidance `-<hex>` suffix before `.json`/`.inflight.json`) inside the
+state directory so subsequent drains continue cleanly; after inspecting or
+fixing the file, restore it for replay with
+`mv quarantined-outbox-<id>.json outbox-<id>.json` (or
+`mv quarantined-outbox-<id>.inflight.json outbox-<id>.json`, dropping any
+collision `-<hex>` suffix so the restored name matches
+`outbox-<digest>-<batch_id>.json`) and run `bqaa_agy.py flush` (or
+`bqaa_agy.py flush --all` when restoring outboxes whose destination differs
+from the current workspace).
 
 ## BigQuery Schema and Sample Queries
 

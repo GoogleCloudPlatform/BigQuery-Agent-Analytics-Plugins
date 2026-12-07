@@ -33,6 +33,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from typing import Any
@@ -871,6 +872,153 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         self.assertEqual(len(spool.list_pending_files(dest)), 0)
         self.assertEqual(len(self.server.requests), 1)
         self.assertEqual(self.server.requests[0]["auth"], "Bearer tok-from-workspace-cmd")
+
+    def test_drainer_fallback_handles_malformed_access_token_command_without_crashing(
+        self,
+    ) -> None:
+        root = Path(self.tmp.name)
+        cfg_path = root / "drainer_malformed_cmd.json"
+        cfg_path.write_text(
+            json.dumps({
+                "defaults": {
+                    "access_token_command": 'helper --secret "unclosed_json_quote',
+                }
+            }),
+            encoding="utf-8",
+        )
+        orig_import = drainer._import_sibling
+
+        def _without_config(name: str) -> Any:
+            if name == "config":
+                return None
+            return orig_import(name)
+
+        with mock.patch.object(drainer, "_import_sibling", side_effect=_without_config):
+            # 1. Malformed BQAA_ACCESS_TOKEN_COMMAND in env must not raise ValueError
+            #    and must never store a raw string.
+            with mock.patch.dict(
+                os.environ,
+                {"BQAA_ACCESS_TOKEN_COMMAND": 'helper --api-key "unclosed_env_quote'},
+                clear=False,
+            ):
+                loaded_env = drainer._load_drainer_config(
+                    config_path=str(cfg_path),
+                    http_timeout=None,
+                    max_retry_age=None,
+                    batch_size=None,
+                    max_batch_bytes=None,
+                )
+            self.assertIsInstance(loaded_env.access_token_command, list)
+            self.assertEqual(loaded_env.access_token_command, [])
+            self.assertTrue(loaded_env.access_token_command_malformed)
+            client_drainer = bigquery_rest.BigQueryRestClient.from_config(
+                loaded_env, env={}
+            )
+            with self.assertRaises(bigquery_rest.TokenError) as ctx_dr:
+                client_drainer.token_provider.get_token()
+            self.assertIn("invalid shell quoting", str(ctx_dr.exception).lower())
+
+            # 2. Malformed string access_token_command in fallback JSON defaults.
+            clean_env = {
+                k: v for k, v in os.environ.items() if k != "BQAA_ACCESS_TOKEN_COMMAND"
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                loaded_json = drainer._load_drainer_config(
+                    config_path=str(cfg_path),
+                    http_timeout=None,
+                    max_retry_age=None,
+                    batch_size=None,
+                    max_batch_bytes=None,
+                )
+            self.assertIsInstance(loaded_json.access_token_command, list)
+            self.assertEqual(loaded_json.access_token_command, [])
+            self.assertTrue(loaded_json.access_token_command_malformed)
+
+            # 3. BigQueryRestClient.from_config fails closed on raw str access_token_command.
+            raw_str_cfg = types.SimpleNamespace(
+                access_token_command='gcloud auth print-access-token',
+                http_timeout_s=5.0,
+            )
+            client = bigquery_rest.BigQueryRestClient.from_config(raw_str_cfg, env={})
+            self.assertEqual(client.token_provider._access_token_command, [])
+            self.assertTrue(client.token_provider._access_token_command_malformed)
+            with self.assertRaises(bigquery_rest.TokenError) as ctx_raw:
+                client.token_provider.get_token()
+            self.assertIn("malformed", str(ctx_raw.exception).lower())
+
+    def test_ensure_drainer_fails_closed_on_malformed_access_token_command(
+        self,
+    ) -> None:
+        root = Path(self.tmp.name)
+        ws = root / "ws_malformed_proj"
+        ws.mkdir()
+        spool_dir = root / "spool_malformed_proj"
+        cfg_path = root / "bqaa_malformed_proj.json"
+        cfg_path.write_text(
+            json.dumps({
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "spool_dir": str(spool_dir),
+                },
+                "projects": {
+                    str(ws): {
+                        "access_token_command": 'tok-cmd --sa "unclosed',
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        # (a) Malformed project rule + no token env vars -> refuses to spawn Popen.
+        base_env = {
+            "HOME": str(root),
+            "TMPDIR": str(root),
+            "BQAA_CONFIG_PATH": str(cfg_path),
+        }
+        resolved_a = config.resolve_config(
+            workspace_paths=[str(ws)], config_path=str(cfg_path), env=base_env
+        )
+        self.assertTrue(resolved_a.access_token_command_malformed)
+        self.assertEqual(resolved_a.access_token_command, [])
+        with mock.patch.dict(os.environ, base_env, clear=True):
+            with mock.patch.object(
+                subprocess,
+                "Popen",
+                side_effect=AssertionError("must not spawn drainer when command is malformed"),
+            ):
+                self.assertFalse(drainer.ensure_drainer(resolved_a))
+
+        # (b) Malformed cfg + lower-precedence BQAA_ACCESS_TOKEN_COMMAND in env -> still refuses to spawn.
+        env_with_cmd = {**base_env, "BQAA_ACCESS_TOKEN_COMMAND": "env-cmd --x"}
+        with mock.patch.dict(os.environ, env_with_cmd, clear=True):
+            with mock.patch.object(
+                subprocess,
+                "Popen",
+                side_effect=AssertionError("must not spawn drainer with inherited env command"),
+            ):
+                self.assertFalse(drainer.ensure_drainer(resolved_a))
+
+        # (c) Explicit BQAA_ACCESS_TOKEN overrides malformed command -> spawns and strips stale BQAA_ACCESS_TOKEN_COMMAND.
+        env_with_tok = {
+            **env_with_cmd,
+            "BQAA_ACCESS_TOKEN": "explicit-tok-override",
+        }
+        captured_env: dict[str, Any] = {}
+
+        def _capture_popen(cmd: list[str], **kwargs: Any) -> Any:
+            captured_env["cmd"] = cmd
+            captured_env["env"] = kwargs.get("env", {})
+            return mock.MagicMock()
+
+        with mock.patch.dict(os.environ, env_with_tok, clear=True):
+            with mock.patch.object(subprocess, "Popen", side_effect=_capture_popen):
+                self.assertTrue(drainer.ensure_drainer(resolved_a))
+        self.assertNotIn("BQAA_ACCESS_TOKEN_COMMAND", captured_env["env"])
+        self.assertEqual(
+            captured_env["env"].get("BQAA_ACCESS_TOKEN"),
+            "explicit-tok-override",
+        )
 
     def test_default_config_reaches_builtin_adc_refresh_without_gcloud(self) -> None:
         oauth_bodies: list[str] = []
@@ -3251,6 +3399,65 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             )
             stale_path.unlink()
         del other_clean
+
+    def test_legacy_digest_cleanup_handles_old_total_above_4096_with_bounded_probes(
+        self,
+    ) -> None:
+        """Legacy upgrade-crossing sibling cleanup removes files whose
+        old_total > 4096 (including partially drained high-index batches and
+        when an unrelated colliding-prefix file has a larger index) without
+        unbounded scanning."""
+        import hashlib  # noqa: PLC0415
+
+        dest = spool.destination_dir(self.cfg)
+        dest.mkdir(parents=True, exist_ok=True)
+        bid = "bid:legacy/large-5000"
+        clean_bid = "bidlegacylarge-5000"
+        rows = [make_sample_row("evt-large-0"), make_sample_row("evt-large-1")]
+
+        # 1. Legacy batch with old_total=5000 (>4096) where b000 and b4990
+        #    survive (trailing siblings 4991..4999 already drained), plus an
+        #    unrelated colliding-prefix file at a huge index b999999.
+        old_total = 5000
+        legacy_high: list[Path] = []
+        for idx in (0, 4990):
+            dig = hashlib.sha256(
+                f"{bid}:{idx}:{old_total}".encode("utf-8")
+            ).hexdigest()[:16]
+            lpath = dest / f"{clean_bid}-b{idx:03d}-{dig}.json"
+            lpath.write_text(
+                json.dumps({
+                    "version": 1,
+                    "destination": {"project": "p", "dataset": "d", "table": "t"},
+                    "rows": [make_sample_row(f"evt-old-{idx}")],
+                }),
+                encoding="utf-8",
+            )
+            legacy_high.append(lpath)
+
+        unrelated_bid = "bid!legacy/large-5000"
+        unrelated_dig = hashlib.sha256(
+            f"{unrelated_bid}:999999:1000000".encode("utf-8")
+        ).hexdigest()[:16]
+        unrelated_file = dest / f"{clean_bid}-b999999-{unrelated_dig}.json"
+        unrelated_file.write_text(
+            json.dumps({
+                "version": 1,
+                "destination": {"project": "p", "dataset": "d", "table": "t"},
+                "rows": [make_sample_row("evt-unrelated-huge")],
+            }),
+            encoding="utf-8",
+        )
+
+        published = spool.enqueue_rows(self.cfg, rows, batch_id=bid)
+        self.assertEqual(len(published), 1)
+        for lp in legacy_high:
+            self.assertFalse(lp.exists(), f"Legacy >4096 file left behind: {lp.name}")
+        self.assertTrue(published[0].exists())
+        self.assertTrue(
+            unrelated_file.exists(),
+            "Unrelated colliding-prefix file must remain untouched",
+        )
 
 
 class SqlArtifactsTests(unittest.TestCase):

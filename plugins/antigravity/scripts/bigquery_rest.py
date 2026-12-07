@@ -855,6 +855,7 @@ class TokenProvider:
         self,
         *,
         access_token_command: Sequence[str] = (),
+        access_token_command_malformed: bool = False,
         env: Mapping[str, str] | None = None,
         token_ttl_s: float = TOKEN_CACHE_TTL_S,
         http_timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
@@ -862,6 +863,7 @@ class TokenProvider:
         token_fetcher: Callable[[], str] | None = None,
     ) -> None:
         self._access_token_command = [str(a) for a in access_token_command if str(a)]
+        self._access_token_command_malformed = bool(access_token_command_malformed)
         self._env = env
         self._token_ttl_s = max(1.0, float(token_ttl_s))
         self._http_timeout_s = max(1.0, float(http_timeout_s))
@@ -901,6 +903,12 @@ class TokenProvider:
         env_token = env.get("BQAA_ACCESS_TOKEN", "").strip()
         if env_token:
             return env_token
+
+        if self._access_token_command_malformed:
+            raise TokenError(
+                "Configured access_token_command is malformed (invalid shell quoting or type); "
+                "refusing to fall back to built-in credentials."
+            )
 
         if self._access_token_command:
             return self._run_token_command(self._access_token_command, env)
@@ -962,9 +970,18 @@ class TokenProvider:
         raw = json.loads(adc_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict) or raw.get("type") != "authorized_user":
             return None
-        client_id = str(raw.get("client_id") or "").strip()
-        client_secret = str(raw.get("client_secret") or "").strip()
-        refresh_token = str(raw.get("refresh_token") or "").strip()
+        raw_client_id = raw.get("client_id")
+        raw_client_secret = raw.get("client_secret")
+        raw_refresh_token = raw.get("refresh_token")
+        if not (
+            isinstance(raw_client_id, str)
+            and isinstance(raw_client_secret, str)
+            and isinstance(raw_refresh_token, str)
+        ):
+            return None
+        client_id = raw_client_id.strip()
+        client_secret = raw_client_secret.strip()
+        refresh_token = raw_refresh_token.strip()
         if not (client_id and client_secret and refresh_token):
             return None
         form = urlencode({
@@ -1049,9 +1066,17 @@ class BigQueryRestClient:
         token_provider: TokenProvider | None = None,
     ) -> BigQueryRestClient:
         timeout = float(getattr(cfg, "http_timeout_s", DEFAULT_HTTP_TIMEOUT_S))
-        cmd = list(getattr(cfg, "access_token_command", ()) or ())
+        raw_cmd = getattr(cfg, "access_token_command", ())
+        cmd_malformed = bool(getattr(cfg, "access_token_command_malformed", False))
+        if isinstance(raw_cmd, (list, tuple)):
+            cmd = list(raw_cmd)
+        else:
+            cmd = []
+            if raw_cmd is not None and bool(str(raw_cmd).strip()):
+                cmd_malformed = True
         provider = token_provider or TokenProvider(
             access_token_command=cmd,
+            access_token_command_malformed=cmd_malformed,
             env=env,
             http_timeout_s=timeout,
         )
