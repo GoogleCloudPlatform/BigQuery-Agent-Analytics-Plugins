@@ -860,6 +860,23 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         "JSON_VALUE(attributes, '$.writer.plugin') = 'bigquery-agent-analytics-antigravity'",
         text,
     )
+    # Header comment accurately distinguishes hook fallback correlation fields
+    # (`step_index` / `call_index`) from transcript `PLANNER_RESPONSE` rows
+    # (`call_index_inferred`).
+    dedup_comment_norm = " ".join(
+        line.lstrip().lstrip("-").strip()
+        for line in text.splitlines()
+        if line.lstrip().startswith("--")
+    )
+    self.assertIn(
+        "Current hook fallback writers populate `step_index` and/or `call_index` on `PostInvocation` fallback rows",
+        dedup_comment_norm,
+    )
+    self.assertIn(
+        "transcript `PLANNER_RESPONSE` rows carry `step_index`, `call_index`, and `call_index_inferred`",
+        dedup_comment_norm,
+    )
+    self.assertNotIn("Current hook writers populate confirmed", dedup_comment_norm)
     # Step 1: event_id deduplication with legacy-normalized usage_metadata token
     # totals ranked strictly ahead of explicit schema field presence, model
     # presence, user_id attribution, and serialized attributes length so
@@ -1626,6 +1643,18 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         stmts[3],
         r"WHERE\s+turn_end_timestamp\s*>=\s*@start\s+AND\s+turn_end_timestamp\s*<\s*@end",
     )
+    # Query 4 header comments document reused-invocation timing caveats,
+    # microsecond-tie behavior, and the 24-hour cross-day dedup bound.
+    val_comment_norm = " ".join(
+        line.lstrip().lstrip("-").strip()
+        for line in text.splitlines()
+        if line.lstrip().startswith("--")
+    )
+    self.assertIn("merges into the preceding episode", val_comment_norm)
+    self.assertIn("counted as that turn's completion while the real completion is suppressed", val_comment_norm)
+    self.assertIn("exact same microsecond timestamp", val_comment_norm)
+    self.assertIn("more than 24 hours after the original completion", val_comment_norm)
+    self.assertIn("reused-`invocation_id` completions more than 24 hours apart", val_comment_norm)
     # Queries 2, 3, 6 filter daily views with half-open event_date >= DATE(@start) AND < DATE(@end).
     for idx in (2, 3, 6):
       self.assertRegex(
@@ -3487,6 +3516,464 @@ class TestSqlViewsAndPricing(unittest.TestCase):
       )
       self.assertEqual(s4m_pre_both, s4m_dec3)
 
+  def test_value_query_4_causal_tiebreak_orders_equal_timestamp_rows_ahead_of_event_id(
+      self,
+  ) -> None:
+    """Q4 orders equal-timestamp rows causally ahead of event_id across all 4
+    window ORDER BY clauses so tied work rows stay in Turn 2 and 0ms turns
+    complete cleanly."""
+    stmts = _split_sql_statements(_VALUE_QUERIES_SQL.read_text(encoding="utf-8"))
+    q4_sql = stmts[3]
+
+    # Structural check: turn_window_events_cte defines causal event_order_rank
+    # and all 4 Q4 window OVER (...) clauses use the same causal tie-break.
+    base_cte = _extract_cte_body(q4_sql, "turn_window_events_cte")
+    self.assertRegex(
+        base_cte,
+        r"WHEN\s+event_type\s*=\s*'USER_MESSAGE_RECEIVED'\s+THEN\s+0"
+        r"[\s\S]*WHEN\s+event_type\s*=\s*'INVOCATION_STARTING'\s+THEN\s+1"
+        r"[\s\S]*WHEN\s+event_type\s*=\s*'INVOCATION_COMPLETED'\s+THEN\s+3"
+        r"[\s\S]*ELSE\s+2\s+END\s+AS\s+event_order_rank",
+    )
+    q4_windows = _find_over_windows(_strip_sql_comments_and_strings(q4_sql))
+    self.assertEqual(len(q4_windows), 4)
+    for win in q4_windows:
+      self.assertRegex(
+          win,
+          r"ORDER\s+BY\s+timestamp\s+ASC,\s*"
+          r"event_order_rank\s+ASC,\s*"
+          r"CASE\s+WHEN\s+step_index\s+IS\s+NOT\s+NULL\s+THEN\s+0\s+ELSE\s+1\s+END\s+ASC,\s*"
+          r"step_index\s+ASC,\s*"
+          r"COALESCE\(event_id,\s*''\)\s+ASC",
+      )
+
+    def _run_q4_rows(
+        q4_bq_sql: str,
+        rows: list[dict[str, object]],
+        start_ts: str,
+        lookback_ts: str,
+        end_ts: str,
+    ) -> list[dict[str, object]]:
+      lookahead_ts = (
+          datetime.strptime(end_ts, "%Y-%m-%dT%H:%M:%S.%fZ") + timedelta(days=1)
+      ).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+      conn = _open_sqlite_with_agent_events(rows)
+      try:
+        dedup_src = (_VIEWS_DIR / "v_antigravity_events_dedup.sql").read_text(
+            encoding="utf-8"
+        )
+        conn.execute(
+            "CREATE VIEW v_antigravity_events_dedup AS "
+            + _transpile_bq_view_to_sqlite(dedup_src)
+        )
+        q4_clean = _strip_sql_comments_preserving_strings(q4_bq_sql)
+        q4_clean = re.sub(
+            r"TIMESTAMP_SUB\(@start,\s*INTERVAL\s+1\s+DAY\)",
+            f"'{lookback_ts}'",
+            q4_clean,
+        )
+        q4_clean = re.sub(
+            r"TIMESTAMP_ADD\(@end,\s*INTERVAL\s+1\s+DAY\)",
+            f"'{lookahead_ts}'",
+            q4_clean,
+        )
+        q4_clean = q4_clean.replace("@start", f"'{start_ts}'").replace(
+            "@end", f"'{end_ts}'"
+        )
+        q4_sqlite = _transpile_bq_query_to_sqlite(q4_clean)
+        return [dict(r) for r in conn.execute(q4_sqlite).fetchall()]
+      finally:
+        conn.close()
+
+    with self.subTest("tied_work_row_vs_user_message_stays_in_turn_2"):
+      rows = [
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-tie",
+              invocation_id="sess-tie:inv-reused",
+              user_id="dev@example.com",
+              event_id="evt-t1-user",
+              timestamp="2026-12-03T10:00:00.000000Z",
+              content={"text_summary": "Turn 1"},
+              attributes={"source": "hook", "agy_project": "proj-tie"},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-tie",
+              invocation_id="sess-tie:inv-reused",
+              user_id="dev@example.com",
+              event_id="evt-t1-llm",
+              timestamp="2026-12-03T10:00:02.000000Z",
+              content={"content": "Turn 1 answer", "content_bytes": 13},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 1,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-tie",
+                  "usage_metadata": {
+                      "prompt_token_count": 20,
+                      "uncached_input_token_count": 20,
+                      "candidates_token_count": 10,
+                      "total_token_count": 30,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-tie",
+              invocation_id="sess-tie:inv-reused",
+              user_id="dev@example.com",
+              event_id="evt-t1-done",
+              timestamp="2026-12-03T10:00:05.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-tie"},
+              latency_ms={"total_ms": 5000},
+          ),
+          # Turn 2: LLM_RESPONSE shares the EXACT same timestamp as
+          # USER_MESSAGE_RECEIVED, has an earlier event_id ('evt-000-...')
+          # AND a non-null step_index, while USER_MESSAGE_RECEIVED has a later
+          # event_id ('evt-999-...') and NULL step_index.
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-tie",
+              invocation_id="sess-tie:inv-reused",
+              user_id="dev@example.com",
+              event_id="evt-000-t2-llm",
+              timestamp="2026-12-04T10:00:00.000000Z",
+              content={"content": "Turn 2 answer", "content_bytes": 13},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 4,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-tie",
+                  "usage_metadata": {
+                      "prompt_token_count": 50,
+                      "uncached_input_token_count": 50,
+                      "candidates_token_count": 20,
+                      "total_token_count": 70,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-tie",
+              invocation_id="sess-tie:inv-reused",
+              user_id="dev@example.com",
+              event_id="evt-999-t2-user",
+              timestamp="2026-12-04T10:00:00.000000Z",
+              content={"text_summary": "Turn 2"},
+              attributes={"source": "hook", "agy_project": "proj-tie"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-tie",
+              invocation_id="sess-tie:inv-reused",
+              user_id="dev@example.com",
+              event_id="evt-t2-done",
+              timestamp="2026-12-04T10:00:05.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-tie"},
+              latency_ms={"total_ms": 8000},
+          ),
+      ]
+      dec3 = _run_q4_rows(
+          q4_sql,
+          rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-04T00:00:00.000000Z",
+      )
+      dec4 = _run_q4_rows(
+          q4_sql,
+          rows,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      both = _run_q4_rows(
+          q4_sql,
+          rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(dec3), 1)
+      self.assertEqual(dec3[0]["completed_turns"], 1)
+      self.assertEqual(dec3[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(dec3[0]["avg_tokens_per_turn"], 30.0)
+      self.assertEqual(len(dec4), 1)
+      self.assertEqual(dec4[0]["completed_turns"], 1)
+      self.assertEqual(dec4[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(dec4[0]["avg_tokens_per_turn"], 70.0)
+      self.assertEqual(len(both), 1)
+      self.assertEqual(both[0]["completed_turns"], 2)
+      self.assertEqual(both[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(both[0]["avg_tokens_per_turn"], 50.0)
+
+      # Mutant check (#check-can-fail): collapsing turn-start and work rows into
+      # the same tie-break rank causes Turn 1 to steal Turn 2's tied LLM row.
+      q4_no_causal_rank = re.sub(
+          r"CASE\s+WHEN\s+event_type\s*=\s*'USER_MESSAGE_RECEIVED'\s+THEN\s+0"
+          r"[\s\S]*?END\s+AS\s+event_order_rank",
+          "CASE WHEN event_type = 'INVOCATION_COMPLETED' THEN 1 ELSE 0 END AS event_order_rank",
+          q4_sql,
+          count=1,
+      )
+      self.assertNotEqual(q4_no_causal_rank, q4_sql)
+      mut_dec3 = _run_q4_rows(
+          q4_no_causal_rank,
+          rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-04T00:00:00.000000Z",
+      )
+      mut_dec4 = _run_q4_rows(
+          q4_no_causal_rank,
+          rows,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(mut_dec3[0]["avg_llm_calls_per_turn"], 2.0)
+      self.assertEqual(mut_dec3[0]["avg_tokens_per_turn"], 100.0)
+      self.assertEqual(mut_dec4[0]["avg_llm_calls_per_turn"], 0.0)
+      self.assertEqual(mut_dec4[0]["avg_tokens_per_turn"], 0.0)
+
+    with self.subTest("tied_indexed_tools_vs_invocation_starting_stay_in_turn_2"):
+      rows = [
+          schema.make_row(
+              event_type="INVOCATION_STARTING",
+              session_id="sess-tie-inv",
+              invocation_id="sess-tie-inv:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-t1-start",
+              timestamp="2026-12-03T11:00:00.000000Z",
+              attributes={"source": "hook", "agy_project": "proj-tie-inv"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-tie-inv",
+              invocation_id="sess-tie-inv:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-t1-done",
+              timestamp="2026-12-03T11:00:05.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-tie-inv"},
+              latency_ms={"total_ms": 5000},
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-tie-inv",
+              invocation_id="sess-tie-inv:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-000-tool1",
+              timestamp="2026-12-04T11:00:00.000000Z",
+              content={"tool": "read_file"},
+              attributes={"tool_name": "read_file", "step_index": 2, "agy_project": "proj-tie-inv"},
+              latency_ms={"total_ms": 100},
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-tie-inv",
+              invocation_id="sess-tie-inv:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-001-tool2",
+              timestamp="2026-12-04T11:00:00.000000Z",
+              content={"tool": "run_command"},
+              attributes={"tool_name": "run_command", "step_index": 3, "agy_project": "proj-tie-inv"},
+              latency_ms={"total_ms": 150},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_STARTING",
+              session_id="sess-tie-inv",
+              invocation_id="sess-tie-inv:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-zzz-t2-start",
+              timestamp="2026-12-04T11:00:00.000000Z",
+              attributes={"source": "hook", "agy_project": "proj-tie-inv"},
+          ),
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-tie-inv",
+              invocation_id="sess-tie-inv:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-t2-done",
+              timestamp="2026-12-04T11:00:04.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-tie-inv"},
+              latency_ms={"total_ms": 4000},
+          ),
+      ]
+      dec3 = _run_q4_rows(
+          q4_sql,
+          rows,
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-02T00:00:00.000000Z",
+          "2026-12-04T00:00:00.000000Z",
+      )
+      dec4 = _run_q4_rows(
+          q4_sql,
+          rows,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(dec3[0]["completed_turns"], 1)
+      self.assertEqual(dec3[0]["multi_step_turns"], 0)
+      self.assertEqual(dec3[0]["avg_tool_calls_per_turn"], 0.0)
+      self.assertEqual(dec4[0]["completed_turns"], 1)
+      self.assertEqual(dec4[0]["multi_step_turns"], 1)
+      self.assertEqual(dec4[0]["avg_tool_calls_per_turn"], 2.0)
+
+    with self.subTest("zero_ms_single_and_reused_turns_keep_causal_order"):
+      zero_ms_t1 = [
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-0ms",
+              invocation_id="sess-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-000-done",
+              timestamp="2026-12-04T12:00:00.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-0ms"},
+              latency_ms={"total_ms": 0},
+          ),
+          schema.make_row(
+              event_type="AGENT_RESPONSE",
+              session_id="sess-0ms",
+              invocation_id="sess-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-300-resp",
+              timestamp="2026-12-04T12:00:00.000000Z",
+              content={"text": "Done"},
+              attributes={"agy_project": "proj-0ms"},
+          ),
+          schema.make_row(
+              event_type="TOOL_COMPLETED",
+              session_id="sess-0ms",
+              invocation_id="sess-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-400-tool",
+              timestamp="2026-12-04T12:00:00.000000Z",
+              content={"tool": "read_file"},
+              attributes={"tool_name": "read_file", "step_index": 1, "agy_project": "proj-0ms"},
+              latency_ms={"total_ms": 0},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-0ms",
+              invocation_id="sess-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-500-llm",
+              timestamp="2026-12-04T12:00:00.000000Z",
+              content={"content": "Quick reply", "content_bytes": 11},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 0,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-0ms",
+                  "usage_metadata": {
+                      "prompt_token_count": 30,
+                      "uncached_input_token_count": 30,
+                      "candidates_token_count": 10,
+                      "total_token_count": 40,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="INVOCATION_STARTING",
+              session_id="sess-0ms",
+              invocation_id="sess-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-888-start",
+              timestamp="2026-12-04T12:00:00.000000Z",
+              attributes={"source": "hook", "agy_project": "proj-0ms"},
+          ),
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-0ms",
+              invocation_id="sess-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-999-user",
+              timestamp="2026-12-04T12:00:00.000000Z",
+              content={"text_summary": "Instant turn"},
+              attributes={"source": "hook", "agy_project": "proj-0ms"},
+          ),
+      ]
+      res_single = _run_q4_rows(
+          q4_sql,
+          zero_ms_t1,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(res_single), 1)
+      self.assertEqual(res_single[0]["completed_turns"], 1)
+      self.assertEqual(res_single[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(res_single[0]["avg_tool_calls_per_turn"], 1.0)
+      self.assertEqual(res_single[0]["avg_tokens_per_turn"], 40.0)
+      self.assertEqual(res_single[0]["p50_turn_latency_ms"], 0.0)
+
+      zero_ms_t2 = [
+          schema.make_row(
+              event_type="INVOCATION_COMPLETED",
+              session_id="sess-0ms",
+              invocation_id="sess-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-0-t2-done",
+              timestamp="2026-12-04T12:01:00.000000Z",
+              content={"termination_reason": "COMPLETED"},
+              attributes={"agy_project": "proj-0ms"},
+              latency_ms={"total_ms": 0},
+          ),
+          schema.make_row(
+              event_type="LLM_RESPONSE",
+              session_id="sess-0ms",
+              invocation_id="sess-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-a-t2-llm",
+              timestamp="2026-12-04T12:01:00.000000Z",
+              content={"content": "Second 0ms reply", "content_bytes": 16},
+              attributes={
+                  "step_type": "PLANNER_RESPONSE",
+                  "source": "MODEL",
+                  "step_index": 2,
+                  "model": "gemini-2.5-pro",
+                  "agy_project": "proj-0ms",
+                  "usage_metadata": {
+                      "prompt_token_count": 45,
+                      "uncached_input_token_count": 45,
+                      "candidates_token_count": 15,
+                      "total_token_count": 60,
+                  },
+              },
+          ),
+          schema.make_row(
+              event_type="USER_MESSAGE_RECEIVED",
+              session_id="sess-0ms",
+              invocation_id="sess-0ms:inv-1",
+              user_id="dev@example.com",
+              event_id="evt-z-t2-user",
+              timestamp="2026-12-04T12:01:00.000000Z",
+              content={"text_summary": "Second instant turn"},
+              attributes={"source": "hook", "agy_project": "proj-0ms"},
+          ),
+      ]
+      res_two = _run_q4_rows(
+          q4_sql,
+          zero_ms_t1 + zero_ms_t2,
+          "2026-12-04T00:00:00.000000Z",
+          "2026-12-03T00:00:00.000000Z",
+          "2026-12-05T00:00:00.000000Z",
+      )
+      self.assertEqual(len(res_two), 1)
+      self.assertEqual(res_two[0]["completed_turns"], 2)
+      self.assertEqual(res_two[0]["avg_llm_calls_per_turn"], 1.0)
+      self.assertEqual(res_two[0]["avg_tokens_per_turn"], 50.0)
+
   def test_sql_window_over_clauses_always_partition_by(self) -> None:
     sql_files = sorted((_PLUGIN_ROOT / "sql").rglob("*.sql"))
     self.assertTrue(sql_files)
@@ -3899,9 +4386,18 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("`us-central1`", recipe_c_norm)
     self.assertIn("WHERE LOWER(option_name) LIKE '%acl%'", recipe_c_norm)
     self.assertIn("case-insensitively", recipe_c_norm)
-    self.assertIn("no project- or organization-level setting was returned", recipe_c_norm)
+    self.assertIn(
+        "either no matching project- or organization-level option is set or the option name differs in your environment",
+        recipe_c_norm,
+    )
+    self.assertIn("BigQuery Console", recipe_c_norm)
+    self.assertIn("bq show --format=prettyjson", recipe_c_norm)
+    self.assertNotIn("An empty result means", recipe_c_norm)
+    self.assertNotIn("typically default/legacy dataset ACLs", recipe_c_norm)
     self.assertNotIn("no explicit project-level override", recipe_c_norm)
     self.assertNotIn("formats as lowercase", recipe_c_norm)
+    self.assertIn("symmetric 24-hour lookback", recipe_c_norm)
+    self.assertIn("more than 24 hours after the original completion", recipe_c_norm)
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
@@ -6661,7 +7157,14 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("`us-central1`", prereq_norm)
     self.assertIn("WHERE LOWER(option_name) LIKE '%acl%'", prereq_norm)
     self.assertIn("case-insensitively", prereq_norm)
-    self.assertIn("no project- or organization-level setting was returned", prereq_norm)
+    self.assertIn(
+        "either no matching project- or organization-level option is set or the option name differs in your environment",
+        prereq_norm,
+    )
+    self.assertIn("BigQuery Console", prereq_norm)
+    self.assertIn("bq show --format=prettyjson", prereq_norm)
+    self.assertNotIn("An empty result means", prereq_norm)
+    self.assertNotIn("typically default/legacy dataset ACLs", prereq_norm)
     self.assertNotIn("no explicit project-level override", prereq_norm)
     self.assertNotIn("formats as lowercase", prereq_norm)
     self.assertNotRegex(" ".join(text.split()).lower(), r"bq update[^`\"')]*--dataset_view")
@@ -6712,9 +7215,19 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("`us-central1`", deploy_norm)
     self.assertIn("WHERE LOWER(option_name) LIKE '%acl%'", deploy_norm)
     self.assertIn("case-insensitively", deploy_norm)
-    self.assertIn("no project- or organization-level setting was returned", deploy_norm)
+    self.assertIn(
+        "either no matching project- or organization-level option is set or the option name differs in your environment",
+        deploy_norm,
+    )
+    self.assertIn("BigQuery Console", deploy_norm)
+    self.assertIn("bq show --format=prettyjson", deploy_norm)
+    self.assertNotIn("An empty result means", deploy_norm)
+    self.assertNotIn("typically default/legacy dataset ACLs", deploy_norm)
     self.assertNotIn("no explicit project-level override", deploy_norm)
     self.assertNotIn("formatted as lowercase", deploy_norm)
+    looker_full_norm = " ".join(text.split())
+    self.assertIn("symmetric 24-hour lookback/lookahead window", looker_full_norm)
+    self.assertIn("more than 24 hours after the original completion", looker_full_norm)
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
         deploy_norm,
