@@ -10538,14 +10538,60 @@ class TestWorkflowRunners(unittest.TestCase):
     def _uses_ref_datasources(
         dep_type: str, ref: str, comment: str
     ) -> tuple[str, ...]:
-        """Map a GitHub Actions/reusable-workflow ``uses:`` ref + tracking comment to datasources."""
+        """Map a GitHub Actions/reusable-workflow ``uses:`` ref + tracking comment to datasources.
+
+        Intentional heuristic trade-offs: calendar dates/years/short SHAs stay
+        on ``github-digest`` beside explicit branch cues, and ``tracked`` /
+        ``tracking`` require a known branch name or branch prefix
+        (``main``/``release/...``/``refs/heads/...``) so prose like
+        ``issue tracking #123`` stays on ``github-releases``/``github-tags``.
+        """
+        wrapper_strip_chars = "()[]{}<>.,:;@'\""
+        explicit_tag_strip_chars = "()[]{}<>.,;@'\""
+
+        def _has_explicit_tag_override(tokens: list[str]) -> bool:
+            n_tok = len(tokens)
+            for i, tok in enumerate(tokens):
+                low = tok.strip(explicit_tag_strip_chars).lower()
+                if low.startswith(("tag=", "tag:", "refs/tags/")):
+                    if low in ("tag=", "tag:"):
+                        if (
+                            i + 1 < n_tok
+                            and tokens[i + 1].strip(wrapper_strip_chars)
+                        ):
+                            return True
+                    else:
+                        return True
+                elif (
+                    low == "tag"
+                    and i + 2 < n_tok
+                    and tokens[i + 1] in (":", "=")
+                    and tokens[i + 2].strip(wrapper_strip_chars)
+                ):
+                    return True
+            return False
+
         def _is_tag_or_version(tok: str) -> bool:
             clean = tok.strip()
-            if clean.lower().startswith(("tag=", "refs/tags/")):
+            if clean.lower().startswith(("tag=", "tag:", "refs/tags/")):
                 return True
             return bool(
                 re.fullmatch(
                     r"v?\d[-._A-Za-z0-9+]*", clean, re.IGNORECASE
+                )
+            )
+
+        def _is_trailing_tag_or_version(tok: str) -> bool:
+            clean = tok.strip(wrapper_strip_chars)
+            if not clean:
+                return False
+            if clean.lower().startswith(("tag=", "tag:", "refs/tags/")):
+                return True
+            if re.fullmatch(r"v\d+[-._A-Za-z0-9+]*", clean, re.IGNORECASE):
+                return True
+            return bool(
+                re.fullmatch(
+                    r"\d+\.(?:\d+|x)[-._A-Za-z0-9+]*", clean, re.IGNORECASE
                 )
             )
 
@@ -10562,7 +10608,30 @@ class TestWorkflowRunners(unittest.TestCase):
                 and re.fullmatch(r"[A-Za-z0-9._/-]+", clean)
             )
 
-        explicit_branch_cues = frozenset({"branch", "tracked", "tracking"})
+        tracking_branch_cues = frozenset({"tracked", "tracking"})
+        known_branch_names = frozenset({
+            "main",
+            "master",
+            "develop",
+            "dev",
+            "development",
+            "trunk",
+            "default",
+            "staging",
+            "stage",
+            "prod",
+            "production",
+            "canary",
+            "nightly",
+            "beta",
+            "alpha",
+            "next",
+            "stable",
+            "latest",
+            "release",
+            "releases",
+            "head",
+        })
         common_branch_prefixes = (
             "release/",
             "releases/",
@@ -10577,21 +10646,20 @@ class TestWorkflowRunners(unittest.TestCase):
             "maint/",
             "support/",
         )
-        sep_chars = frozenset("-–—:/|")
 
         if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
             comment_str = comment.strip()
             comment_tokens = comment_str.split()
             if comment_tokens:
                 first_tok = comment_tokens[0]
-                first_clean = first_tok.strip("()[].,:;")
+                first_clean = first_tok.strip("()[]{}<>.,:;")
                 if _is_tag_or_version(first_clean.lstrip("@")):
                     return ("github-releases", "github-tags")
-                has_later_tag_or_version = any(
-                    _is_tag_or_version(stripped)
-                    for tok in comment_tokens[1:]
-                    for stripped in (tok.strip("()[].,:;@"),)
-                    if stripped
+                has_later_explicit_tag = _has_explicit_tag_override(
+                    comment_tokens[1:]
+                )
+                has_later_tag_or_version = has_later_explicit_tag or any(
+                    _is_trailing_tag_or_version(tok) for tok in comment_tokens[1:]
                 )
                 m_branch_prefix = re.match(
                     r"^[(\[]*branch(?:\s*[:=]\s*|\s+)(\S+)(?:\s+(.*))?$",
@@ -10599,31 +10667,56 @@ class TestWorkflowRunners(unittest.TestCase):
                     re.IGNORECASE,
                 )
                 if m_branch_prefix is not None:
-                    branch_target = m_branch_prefix.group(1).strip("()[].,:;")
+                    branch_target = m_branch_prefix.group(1).strip(
+                        "()[]{}<>.,:;"
+                    )
                     tail_tokens = (
                         m_branch_prefix.group(2).split()
                         if m_branch_prefix.group(2)
                         else []
                     )
-                    tail_has_tag = any(
-                        _is_tag_or_version(stripped)
-                        for tok in tail_tokens
-                        for stripped in (tok.strip("()[].,:;@"),)
-                        if stripped
+                    target_is_refs_heads = branch_target.lower().startswith(
+                        "refs/heads/"
+                    )
+                    tail_has_explicit_tag = _has_explicit_tag_override(
+                        tail_tokens
+                    )
+                    tail_has_tag = (
+                        tail_has_explicit_tag
+                        if target_is_refs_heads
+                        else (
+                            tail_has_explicit_tag
+                            or any(
+                                _is_trailing_tag_or_version(tok)
+                                for tok in tail_tokens
+                            )
+                        )
                     )
                     if _is_branch(branch_target) and not tail_has_tag:
                         return ("github-digest",)
+                is_explicit_refs_heads = first_clean.lower().startswith(
+                    "refs/heads/"
+                )
+                if (
+                    is_explicit_refs_heads
+                    and _is_branch(first_clean)
+                    and not has_later_explicit_tag
+                ):
+                    return ("github-digest",)
                 next_word = ""
                 for tok in comment_tokens[1:]:
-                    if all(c in sep_chars for c in tok):
+                    if not any(ch.isalnum() for ch in tok):
                         continue
-                    next_word = tok.strip("()[].,:;").lower()
+                    next_word = tok.strip(wrapper_strip_chars + "-–—/|").lower()
                     break
                 if _is_branch(first_clean) and not has_later_tag_or_version and (
                     len(comment_tokens) == 1
-                    or first_clean.lower().startswith("refs/heads/")
                     or first_clean.lower().startswith(common_branch_prefixes)
-                    or next_word in explicit_branch_cues
+                    or next_word == "branch"
+                    or (
+                        next_word in tracking_branch_cues
+                        and first_clean.lower() in known_branch_names
+                    )
                 ):
                     return ("github-digest",)
         elif ref:
@@ -15372,16 +15465,35 @@ class TestWorkflowRunners(unittest.TestCase):
         branch_comments = [
             "main branch",
             "(main) branch",
+            "main {branch}",
+            "main <tracked>",
             "master branch",
             "develop (tracking)",
             "main - tracked",
             "main, tracked",
+            "main , tracked",
+            "main ; tracked",
+            "main -> tracked",
+            "main => tracked",
+            "main → tracked",
+            "main * tracked",
+            "main ( tracked )",
+            "main branch 2024-01-01",
+            "main branch (2024)",
+            "main tracked since 2024-01-01",
+            "main tracked at 1a2b3c4",
+            "branch=main tracked since 2024-01-01",
+            "branch=main tracked at 1a2b3c4",
+            "refs/heads/main v4.2.0",
+            "branch=refs/heads/main v4.2.0",
             "staging tracked",
             "Refs/heads/main tracked",
             "Refs/heads/main (pinned)",
             "Refs/heads/main",
             "release/v1 branch",
             "release/v1 (tracked)",
+            "release/v2 tracked",
+            "feature/foo tracking",
             "staging branch",
             "staging (branch)",
             "branch=main",
@@ -15405,6 +15517,7 @@ class TestWorkflowRunners(unittest.TestCase):
             "v4.2.0 pinned",
             "v4.2.0 (branch)",
             "tag=v4.2.0 pinned",
+            "tag:v4.2.0 pinned",
             "refs/tags/v4.2.0 (release)",
             "actions/checkout v4",
             "owner/repo v4.2.0",
@@ -15413,13 +15526,39 @@ class TestWorkflowRunners(unittest.TestCase):
             "owner/repo refs/tags/v4.2.0",
             "actions/checkout pinned for security",
             "main v4.2.0",
+            "main v4",
+            "main 1.2.3",
+            "main 'v4.2.0'",
+            'main "v4.2.0"',
+            "main refs/tags/v4.2.0",
+            "main tag=v4.2.0",
             "main pinned v4.2.0",
             "main - v4.2.0",
             "main @ v4.2.0",
             "main @v4.2.0",
             "main # v4.2.0",
             "main branch v4.2.0",
+            "main branch 4.x",
+            "main branch 'v4.2.0'",
+            'main branch "v4.2.0"',
             "main branch @v4.2.0",
+            "main branch tag:v4.2.0",
+            "main {branch} {v4.2.0}",
+            "main <branch> <v4.2.0>",
+            "main <tracked> <v4.2.0>",
+            "main branch {v4.2.0}",
+            "main branch <v4.2.0>",
+            "main tracked v4.2.0",
+            "refs/heads/main refs/tags/v4.2.0",
+            "refs/heads/main 'refs/tags/v4.2.0'",
+            'refs/heads/main "tag:v4.2.0"',
+            "refs/heads/main tag:v4.2.0",
+            "refs/heads/main tag: v4.2.0",
+            "refs/heads/main (tag: v4.2.0)",
+            "refs/heads/main, tag: v4.2.0",
+            "refs/heads/main tag = v4.2.0",
+            "branch=refs/heads/main tag: v4.2.0",
+            "branch: refs/heads/main (tag: v4.2.0)",
             "release/v1 @v4.2.0",
             "release/v1 pinned v4.2.0",
             "branch: v4.2.0",
@@ -15428,8 +15567,13 @@ class TestWorkflowRunners(unittest.TestCase):
             "branch=v4.2.0",
             "branch v4.2.0",
             "branch=main v4.2.0",
+            "branch=main 'v4.2.0'",
+            'branch=main "v4.2.0"',
             "branch=main pinned v4.2.0",
             "branch=main @v4.2.0",
+            "issue tracking #123",
+            "renovate tracked",
+            "dependency tracked",
             "next release",
             "stable pin",
             "head commit",
