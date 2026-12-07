@@ -331,7 +331,8 @@ without exposing raw prompt/response payloads in `agent_events`:
          `agent_analytics_reporting` (add `roles/bigquery.dataEditor` on
          `agent_analytics_raw` as well if also deploying or updating
          `v_antigravity_events_dedup`). For CLI ACL-only reads/updates under
-         fine-grained dataset ACLs, use `bq show --dataset_view=ACL`
+         fine-grained dataset ACLs, use
+         `bq show --dataset_view=ACL "${PROJECT}:${RAW_DATASET}"`
          (`datasets.get` with `datasetView=ACL`) and `bq update
          --update_mode=UPDATE_ACL` (`datasets.patch` with
          `updateMode=UPDATE_ACL`); full-resource `datasets.update` (unlike
@@ -351,7 +352,7 @@ without exposing raw prompt/response payloads in `agent_events`:
          name differs in your environment, so check active options with
          `WHERE LOWER(option_name) LIKE '%acl%'` or inspect the dataset's
          access controls directly in the BigQuery Console or via
-         `bq show --format=prettyjson "${PROJECT}:${DATASET}"`).
+         `bq show --format=prettyjson "${PROJECT}:${RAW_DATASET}"`).
 3. Grant dashboard viewers:
    - `roles/bigquery.jobUser` on the querying project, and
    - `roles/bigquery.dataViewer` on `agent_analytics_reporting` only.
@@ -363,9 +364,10 @@ without exposing raw prompt/response payloads in `agent_events`:
 > `@start` and 24-hour lookahead after `@end`) to keep midnight-crossing turns
 > intact and suppress duplicate `INVOCATION_COMPLETED` deliveries (guaranteed
 > within 24 hours of completion). Whether a duplicate Stop or late post-Stop
-> row is suppressed or folded depends on whether the original completion still
-> falls inside that run's scan window; it is evaluated on its own only when
-> the original completion lies outside `[@start - 1 DAY, @end + 1 DAY)`.
+> row with no intervening turn-start is suppressed or folded depends on
+> whether the original completion still falls inside that run's scan window;
+> it is evaluated on its own only when the original completion
+> lies outside `[@start - 1 DAY, @end + 1 DAY)`.
 
 ### Recipe D: Keyless Service Account Impersonation
 
