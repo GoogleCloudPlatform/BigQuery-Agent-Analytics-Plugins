@@ -763,7 +763,6 @@ def resolve_config(
   if not primary_workspace and isinstance(cwd, str) and cwd.strip():
     primary_workspace = cwd.strip()
 
-  base_data = _default_base_data_dir(env_map)
   default_user = (
       env_map.get("USER") or env_map.get("USERNAME") or ""
   ).strip()
@@ -782,7 +781,9 @@ def resolve_config(
     if base_name:
       default_agy_project = _sanitize_agy_project(base_name)
 
-  # Layer 6: Built-in defaults (off by default).
+  # Layer 6: Built-in defaults (off by default). Defer resolving default data
+  # root until after explicit config/env overrides so explicit spool_dir and
+  # state_dir do not fail when the default temp root is unusable.
   cfg = ResolvedConfig(
       enabled=False,
       dry_run=False,
@@ -797,12 +798,10 @@ def resolve_config(
       user_id=default_user,
       record_hostname=False,
       access_token_command=list(DEFAULT_ACCESS_TOKEN_COMMAND),
-      spool_dir=str(base_data / "spool"),
-      state_dir=str(base_data / "state"),
+      spool_dir="",
+      state_dir="",
       source_chain=["defaults"],
-      spool_dir_source=(
-          "plugin_data" if (env_map.get("PLUGIN_DATA") or "").strip() else "tmpdir"
-      ),
+      spool_dir_source="",
   )
 
   # Load user-global config file.
@@ -996,5 +995,15 @@ def resolve_config(
   if env_kill_switch:
     cfg.enabled = False
     cfg.source_chain.append("env:kill_switch")
+
+  if not cfg.spool_dir or not cfg.state_dir:
+    base_data = _default_base_data_dir(env_map)
+    if not cfg.spool_dir:
+      cfg.spool_dir = str(base_data / "spool")
+      cfg.spool_dir_source = (
+          "plugin_data" if (env_map.get("PLUGIN_DATA") or "").strip() else "tmpdir"
+      )
+    if not cfg.state_dir:
+      cfg.state_dir = str(base_data / "state")
 
   return cfg
