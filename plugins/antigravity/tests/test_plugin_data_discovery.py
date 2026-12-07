@@ -1677,38 +1677,109 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertGreaterEqual(final_ho["status_seq"], 1)
 
         # (e) Terminal status lock wait is capped by the caller's deadline
-        # budget rather than blocking for the full 5s _HOLDER_STATUS_LOCK_WAIT_S.
+        # budget rather than blocking for the full 5s _HOLDER_STATUS_LOCK_WAIT_S
+        # (verified deterministically via the exact wait_s passed to
+        # _acquire_status_lock).
         cap_dest = self.root / "status_wait_cap_dest"
         cap_dest.mkdir(mode=0o700)
-        with drainer._acquire_status_lock(cap_dest, wait_s=1.0) as held_status:
-            self.assertTrue(held_status)
-            t0 = time.monotonic()
-            wrote_cap = drainer._persist_drain_status(
-                cap_dest,
-                {
-                    "outcome": "timeout",
-                    "rows_sent": 0,
-                    "rows_dead_lettered": 0,
-                    "files_drained": 0,
-                    "files_retried": 0,
-                    "pending_remaining": 1,
-                    "pending_count_complete": True,
-                    "scan_timed_out": False,
-                    "last_error": "drain_timeout",
-                },
-                lease_id="lease-cap-test",
-                deadline=t0 + 0.12,
-            )
-            elapsed = time.monotonic() - t0
+        recorded_waits: list[float] = []
+
+        @contextlib.contextmanager
+        def _fake_unacquired_status_lock(
+            d: Path, *, wait_s: float = 0.5
+        ) -> Any:
+            recorded_waits.append(wait_s)
+            yield False
+
+        fixed_now = 1000.0
+        with mock.patch.object(drainer.time, "monotonic", return_value=fixed_now):
+            with mock.patch.object(
+                drainer,
+                "_acquire_status_lock",
+                side_effect=_fake_unacquired_status_lock,
+            ):
+                # Remaining 0.12s < 0.5s holder floor -> initial wait uses 0.5s
+                # floor and follow-up uses 1.0s cap (both << 5.0s default).
+                wrote_cap = drainer._persist_drain_status(
+                    cap_dest,
+                    {
+                        "outcome": "timeout",
+                        "rows_sent": 0,
+                        "rows_dead_lettered": 0,
+                        "files_drained": 0,
+                        "files_retried": 0,
+                        "pending_remaining": 1,
+                        "pending_count_complete": True,
+                        "scan_timed_out": False,
+                        "last_error": "drain_timeout",
+                    },
+                    lease_id="lease-cap-test",
+                    deadline=fixed_now + 0.12,
+                )
         self.assertTrue(wrote_cap)
-        self.assertLess(
-            elapsed,
-            1.5,
-            f"Terminal status persistence exceeded deadline cap: {elapsed:.2f}s",
+        self.assertEqual(len(recorded_waits), 2)
+        self.assertAlmostEqual(
+            recorded_waits[0],
+            2.0 * drainer._LOCKED_STATUS_LOCK_WAIT_S,
+            places=6,
         )
+        self.assertAlmostEqual(
+            recorded_waits[1],
+            4.0 * drainer._LOCKED_STATUS_LOCK_WAIT_S,
+            places=6,
+        )
+        self.assertLess(recorded_waits[0], drainer._HOLDER_STATUS_LOCK_WAIT_S)
+        self.assertLess(recorded_waits[1], drainer._HOLDER_STATUS_LOCK_WAIT_S)
         cap_rec = spool.read_drain_status(cap_dest)
         self.assertIsNotNone(cap_rec)
         self.assertEqual(cap_rec["outcome"], "timeout")
+
+        # Remaining 1.25s between floor (0.5s) and base (5.0s) caps directly at 1.25s;
+        # lock-loser with remaining 0.05s caps strictly at 0.05s with no floor.
+        recorded_waits.clear()
+        with mock.patch.object(drainer.time, "monotonic", return_value=fixed_now):
+            with mock.patch.object(
+                drainer,
+                "_acquire_status_lock",
+                side_effect=_fake_unacquired_status_lock,
+            ):
+                drainer._persist_drain_status(
+                    cap_dest,
+                    {
+                        "outcome": "timeout",
+                        "rows_sent": 0,
+                        "rows_dead_lettered": 0,
+                        "files_drained": 0,
+                        "files_retried": 0,
+                        "pending_remaining": 1,
+                        "pending_count_complete": True,
+                        "scan_timed_out": False,
+                        "last_error": "drain_timeout",
+                    },
+                    lease_id="lease-cap-mid",
+                    deadline=fixed_now + 1.25,
+                )
+                loser_cap = drainer._persist_drain_status(
+                    cap_dest,
+                    {
+                        "outcome": "locked",
+                        "rows_sent": 0,
+                        "rows_dead_lettered": 0,
+                        "files_drained": 0,
+                        "files_retried": 0,
+                        "pending_remaining": 1,
+                        "pending_count_complete": True,
+                        "scan_timed_out": False,
+                        "last_error": None,
+                    },
+                    require_dest_lock_held=True,
+                    deadline=fixed_now + 0.05,
+                )
+        self.assertFalse(loser_cap)
+        self.assertEqual(len(recorded_waits), 3)
+        self.assertAlmostEqual(recorded_waits[0], 1.25, places=6)
+        self.assertAlmostEqual(recorded_waits[1], 1.25, places=6)
+        self.assertAlmostEqual(recorded_waits[2], 0.05, places=6)
 
         # Verify early-return terminal paths (dry_run detection) also release
         # .drainer.lock hand-over-hand before releasing .drain_status.lock.
@@ -1896,9 +1967,11 @@ class PluginDataDiscoveryTest(unittest.TestCase):
     def test_holder_wait_floor_prevents_timeout_clobber_and_is_drainer_locked_readonly(
         self,
     ) -> None:
-        """When deadline is already exhausted, the holder still waits up to
-        2 * _LOCKED_STATUS_LOCK_WAIT_S (0.5s) on .drain_status.lock so a brief
-        lock-loser cannot clobber timeout with locked; and is_drainer_locked is
+        """When deadline is already exhausted, the holder still passes the
+        2 * _LOCKED_STATUS_LOCK_WAIT_S (0.5s) floor to _acquire_status_lock,
+        recovers deterministically when a slow loser stalls past the floor and
+        overwrites unlocked timeout with locked, aborts late loser writes
+        before writing, preserves newer leases, and keeps is_drainer_locked
         strictly read-only on .drainer.lock."""
         if os.name != "posix":
             self.skipTest("POSIX flock semantics")
@@ -1907,27 +1980,93 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         import spool  # noqa: PLC0415
         import threading  # noqa: PLC0415
 
-        # 1. Exhausted deadline still waits for brief (~0.15s) loser hold.
-        dest = self.root / "exhausted_deadline_floor_dest"
-        dest.mkdir(mode=0o700)
-        loser_holds_status = threading.Event()
+        # 1a. Deterministic floor verification: exhausted deadline passes the
+        # exact 2 * _LOCKED_STATUS_LOCK_WAIT_S (0.5s) wait_s to _acquire_status_lock.
+        floor_dest = self.root / "exhausted_deadline_floor_dest"
+        floor_dest.mkdir(mode=0o700)
+        floor_waits: list[float] = []
+        real_acquire_status = drainer._acquire_status_lock
+
+        @contextlib.contextmanager
+        def _record_acquire_status(d: Path, *, wait_s: float = 0.5) -> Any:
+            if d == floor_dest:
+                floor_waits.append(wait_s)
+            with real_acquire_status(d, wait_s=wait_s) as got:
+                yield got
+
+        fixed_now = 2000.0
+        with mock.patch.object(drainer.time, "monotonic", return_value=fixed_now):
+            with mock.patch.object(
+                drainer, "_acquire_status_lock", side_effect=_record_acquire_status
+            ):
+                with drainer.acquire_dest_lock(floor_dest, wait_s=0.0) as holder_lease:
+                    self.assertTrue(holder_lease)
+                    holder_id = holder_lease.holder_lease_id
+                    wrote_floor = drainer._persist_drain_status(
+                        floor_dest,
+                        {
+                            "outcome": "timeout",
+                            "rows_sent": 0,
+                            "rows_dead_lettered": 0,
+                            "files_drained": 0,
+                            "files_retried": 0,
+                            "pending_remaining": 1,
+                            "pending_count_complete": False,
+                            "scan_timed_out": True,
+                            "last_error": "drain_timeout",
+                        },
+                        dest_lock_release=holder_lease.release,
+                        lease_id=holder_id,
+                        deadline=fixed_now - 0.1,
+                    )
+        self.assertTrue(wrote_floor)
+        self.assertEqual(len(floor_waits), 1)
+        self.assertAlmostEqual(
+            floor_waits[0],
+            2.0 * drainer._LOCKED_STATUS_LOCK_WAIT_S,
+            places=6,
+        )
+        floor_st = spool.read_drain_status(floor_dest)
+        self.assertIsNotNone(floor_st)
+        self.assertEqual(floor_st["outcome"], "timeout")
+        self.assertEqual(floor_st["lease_id"], holder_id)
+
+        # 1b. Event-synchronized stalled loser racing PAST the holder floor:
+        # Loser builds rec (outcome="locked", status_seq=1) while holding
+        # .drain_status.lock and stalls inside write_drain_status until AFTER
+        # holder times out on initial .drain_status.lock, writes unlocked
+        # timeout (status_seq=1), and releases .drainer.lock; loser then
+        # overwrites timeout with locked (same status_seq=1). Holder's
+        # follow-up lock/re-read check must detect the clobber, bump status_seq
+        # strictly higher (>1), and restore outcome="timeout".
+        race_dest = self.root / "stalled_loser_race_dest"
+        race_dest.mkdir(mode=0o700)
+        loser_entered_write = threading.Event()
+        holder_wrote_unlocked = threading.Event()
+        loser_seq_seen: list[int] = []
         loser_err: list[BaseException] = []
         real_write_status = spool.write_drain_status
 
-        def _slow_loser_write(d: Path, rec: Mapping[str, Any]) -> None:
-            if d == dest and rec.get("outcome") == "locked":
-                loser_holds_status.set()
-                time.sleep(0.15)
+        def _coordinated_write_status(d: Path, rec: Mapping[str, Any]) -> None:
+            if d == race_dest and rec.get("outcome") == "locked":
+                loser_seq_seen.append(int(rec.get("status_seq") or 0))
+                loser_entered_write.set()
+                # Wait until holder has performed its unlocked fallback write.
+                self.assertTrue(holder_wrote_unlocked.wait(timeout=5.0))
+                real_write_status(d, rec)
+                return
             real_write_status(d, rec)
+            if d == race_dest and rec.get("outcome") == "timeout":
+                holder_wrote_unlocked.set()
 
-        with drainer.acquire_dest_lock(dest, wait_s=0.0) as holder_lease:
-            self.assertTrue(holder_lease)
-            holder_id = holder_lease.holder_lease_id
+        with drainer.acquire_dest_lock(race_dest, wait_s=0.0) as race_lease:
+            self.assertTrue(race_lease)
+            race_holder_id = race_lease.holder_lease_id
 
-            def _loser_thread() -> None:
+            def _stalled_loser_thread() -> None:
                 try:
                     drainer._persist_drain_status(
-                        dest,
+                        race_dest,
                         {
                             "outcome": "locked",
                             "rows_sent": 0,
@@ -1940,45 +2079,176 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                             "last_error": None,
                         },
                         require_dest_lock_held=True,
-                        expected_lease_id=holder_id,
+                        expected_lease_id=race_holder_id,
                     )
                 except BaseException as exc:  # noqa: BLE001
                     loser_err.append(exc)
 
+            with mock.patch.object(drainer, "_LOCKED_STATUS_LOCK_WAIT_S", 0.03):
+                with mock.patch.object(
+                    spool, "write_drain_status", side_effect=_coordinated_write_status
+                ):
+                    t_loser = threading.Thread(target=_stalled_loser_thread)
+                    t_loser.start()
+                    self.assertTrue(loser_entered_write.wait(timeout=3.0))
+                    wrote_timeout = drainer._persist_drain_status(
+                        race_dest,
+                        {
+                            "outcome": "timeout",
+                            "rows_sent": 0,
+                            "rows_dead_lettered": 0,
+                            "files_drained": 0,
+                            "files_retried": 0,
+                            "pending_remaining": 1,
+                            "pending_count_complete": False,
+                            "scan_timed_out": True,
+                            "last_error": "drain_timeout",
+                        },
+                        dest_lock_release=race_lease.release,
+                        lease_id=race_holder_id,
+                        deadline=time.monotonic() - 0.1,
+                    )
+                    t_loser.join(timeout=5.0)
+        self.assertEqual(loser_err, [])
+        self.assertTrue(wrote_timeout)
+        self.assertEqual(len(loser_seq_seen), 1)
+        final_st = spool.read_drain_status(race_dest)
+        self.assertIsNotNone(final_st)
+        self.assertEqual(final_st["outcome"], "timeout")
+        self.assertEqual(final_st["lease_id"], race_holder_id)
+        self.assertGreater(final_st["status_seq"], loser_seq_seen[0])
+
+        # 1c. Loser-side re-check inside _build_record aborts if a terminal
+        # record for the same lease appears between initial read and record build.
+        recheck_dest = self.root / "loser_recheck_dest"
+        recheck_dest.mkdir(mode=0o700)
+        real_read_status = spool.read_drain_status
+        read_calls = [0]
+
+        with drainer.acquire_dest_lock(recheck_dest, wait_s=0.0) as recheck_lease:
+            self.assertTrue(recheck_lease)
+            recheck_id = recheck_lease.holder_lease_id
+
+            def _inject_terminal_before_build(d: Path) -> Any:
+                if d == recheck_dest:
+                    read_calls[0] += 1
+                    if read_calls[0] == 2:
+                        # Simulate holder writing unlocked timeout right before
+                        # loser builds its record.
+                        real_write_status(
+                            recheck_dest,
+                            {
+                                "last_run_at": time.time(),
+                                "status_seq": 1,
+                                "outcome": "timeout",
+                                "rows_sent": 0,
+                                "rows_dead_lettered": 0,
+                                "files_drained": 0,
+                                "files_retried": 0,
+                                "pending_remaining": 1,
+                                "pending_count_complete": False,
+                                "scan_timed_out": True,
+                                "last_error": "drain_timeout",
+                                "lease_id": recheck_id,
+                            },
+                        )
+                return real_read_status(d)
+
             with mock.patch.object(
-                spool, "write_drain_status", side_effect=_slow_loser_write
+                spool, "read_drain_status", side_effect=_inject_terminal_before_build
             ):
-                t_loser = threading.Thread(target=_loser_thread)
-                t_loser.start()
-                self.assertTrue(loser_holds_status.wait(timeout=3.0))
-                # Deadline already elapsed (-0.1s), yet holder waits under 0.5s
-                # floor so loser finishes first and holder's timeout wins.
-                wrote_timeout = drainer._persist_drain_status(
-                    dest,
+                loser_aborted = drainer._persist_drain_status(
+                    recheck_dest,
                     {
-                        "outcome": "timeout",
+                        "outcome": "locked",
                         "rows_sent": 0,
                         "rows_dead_lettered": 0,
                         "files_drained": 0,
                         "files_retried": 0,
                         "pending_remaining": 1,
-                        "pending_count_complete": False,
-                        "scan_timed_out": True,
-                        "last_error": "drain_timeout",
+                        "pending_count_complete": True,
+                        "scan_timed_out": False,
+                        "last_error": None,
                     },
-                    dest_lock_release=holder_lease.release,
-                    lease_id=holder_id,
-                    deadline=time.monotonic() - 0.1,
+                    require_dest_lock_held=True,
+                    expected_lease_id=recheck_id,
                 )
-            t_loser.join(timeout=3.0)
-        self.assertEqual(loser_err, [])
-        self.assertTrue(wrote_timeout)
-        final_st = spool.read_drain_status(dest)
-        self.assertIsNotNone(final_st)
-        self.assertEqual(final_st["outcome"], "timeout")
-        self.assertEqual(final_st["lease_id"], holder_id)
+        self.assertFalse(loser_aborted)
+        recheck_st = spool.read_drain_status(recheck_dest)
+        self.assertIsNotNone(recheck_st)
+        self.assertEqual(recheck_st["outcome"], "timeout")
+        self.assertEqual(recheck_st["lease_id"], recheck_id)
 
-        # 2. is_drainer_locked is strictly read-only on .drainer.lock.
+        # 1d. Follow-up repair must NOT overwrite a newer lease's terminal record.
+        newer_dest = self.root / "followup_newer_lease_dest"
+        newer_dest.mkdir(mode=0o700)
+        acquire_call_idx = [0]
+
+        @contextlib.contextmanager
+        def _miss_first_then_newer_lease(d: Path, *, wait_s: float = 0.5) -> Any:
+            acquire_call_idx[0] += 1
+            if acquire_call_idx[0] == 1:
+                yield False
+                return
+            # Before follow-up inspects disk, a newer holder wrote outcome="ok".
+            real_write_status(
+                newer_dest,
+                {
+                    "last_run_at": time.time(),
+                    "status_seq": 2,
+                    "outcome": "ok",
+                    "rows_sent": 7,
+                    "rows_dead_lettered": 0,
+                    "files_drained": 1,
+                    "files_retried": 0,
+                    "pending_remaining": 0,
+                    "pending_count_complete": True,
+                    "scan_timed_out": False,
+                    "last_error": None,
+                    "lease_id": "lease-newer-c",
+                },
+            )
+            yield True
+
+        with mock.patch.object(
+            drainer, "_acquire_status_lock", side_effect=_miss_first_then_newer_lease
+        ):
+            wrote_old = drainer._persist_drain_status(
+                newer_dest,
+                {
+                    "outcome": "timeout",
+                    "rows_sent": 0,
+                    "rows_dead_lettered": 0,
+                    "files_drained": 0,
+                    "files_retried": 0,
+                    "pending_remaining": 1,
+                    "pending_count_complete": False,
+                    "scan_timed_out": True,
+                    "last_error": "drain_timeout",
+                },
+                lease_id="lease-older-a",
+                deadline=time.monotonic() - 0.1,
+            )
+        self.assertTrue(wrote_old)
+        newer_st = spool.read_drain_status(newer_dest)
+        self.assertIsNotNone(newer_st)
+        self.assertEqual(newer_st["outcome"], "ok")
+        self.assertEqual(newer_st["lease_id"], "lease-newer-c")
+        self.assertEqual(newer_st["rows_sent"], 7)
+
+        # 2. README documents quarantined .json and .inflight.json restore plus flush --all.
+        readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+            encoding="utf-8"
+        )
+        readme_norm = " ".join(readme_text.split())
+        self.assertIn("mv quarantined-outbox-<id>.json outbox-<id>.json", readme_norm)
+        self.assertIn(
+            "mv quarantined-outbox-<id>.inflight.json outbox-<id>.json",
+            readme_norm,
+        )
+        self.assertIn("bqaa_agy.py flush --all", readme_norm)
+
+        # 3. is_drainer_locked is strictly read-only on .drainer.lock.
         ro_fresh = self.root / "readonly_probe_fresh"
         ro_fresh.mkdir(mode=0o700)
         self.assertFalse(drainer.is_drainer_locked(ro_fresh))

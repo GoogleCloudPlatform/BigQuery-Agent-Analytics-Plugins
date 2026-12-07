@@ -3404,6 +3404,65 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             stale_path.unlink()
         del other_clean
 
+    def test_legacy_digest_cleanup_handles_old_total_above_4096_with_bounded_probes(
+        self,
+    ) -> None:
+        """Legacy upgrade-crossing sibling cleanup removes files whose
+        old_total > 4096 (including partially drained high-index batches and
+        when an unrelated colliding-prefix file has a larger index) without
+        unbounded scanning."""
+        import hashlib  # noqa: PLC0415
+
+        dest = spool.destination_dir(self.cfg)
+        dest.mkdir(parents=True, exist_ok=True)
+        bid = "bid:legacy/large-5000"
+        clean_bid = "bidlegacylarge-5000"
+        rows = [make_sample_row("evt-large-0"), make_sample_row("evt-large-1")]
+
+        # 1. Legacy batch with old_total=5000 (>4096) where b000 and b4990
+        #    survive (trailing siblings 4991..4999 already drained), plus an
+        #    unrelated colliding-prefix file at a huge index b999999.
+        old_total = 5000
+        legacy_high: list[Path] = []
+        for idx in (0, 4990):
+            dig = hashlib.sha256(
+                f"{bid}:{idx}:{old_total}".encode("utf-8")
+            ).hexdigest()[:16]
+            lpath = dest / f"{clean_bid}-b{idx:03d}-{dig}.json"
+            lpath.write_text(
+                json.dumps({
+                    "version": 1,
+                    "destination": {"project": "p", "dataset": "d", "table": "t"},
+                    "rows": [make_sample_row(f"evt-old-{idx}")],
+                }),
+                encoding="utf-8",
+            )
+            legacy_high.append(lpath)
+
+        unrelated_bid = "bid!legacy/large-5000"
+        unrelated_dig = hashlib.sha256(
+            f"{unrelated_bid}:999999:1000000".encode("utf-8")
+        ).hexdigest()[:16]
+        unrelated_file = dest / f"{clean_bid}-b999999-{unrelated_dig}.json"
+        unrelated_file.write_text(
+            json.dumps({
+                "version": 1,
+                "destination": {"project": "p", "dataset": "d", "table": "t"},
+                "rows": [make_sample_row("evt-unrelated-huge")],
+            }),
+            encoding="utf-8",
+        )
+
+        published = spool.enqueue_rows(self.cfg, rows, batch_id=bid)
+        self.assertEqual(len(published), 1)
+        for lp in legacy_high:
+            self.assertFalse(lp.exists(), f"Legacy >4096 file left behind: {lp.name}")
+        self.assertTrue(published[0].exists())
+        self.assertTrue(
+            unrelated_file.exists(),
+            "Unrelated colliding-prefix file must remain untouched",
+        )
+
 
 class SqlArtifactsTests(unittest.TestCase):
     def test_ddl_has_exact_17_columns_partition_and_cluster(self) -> None:
