@@ -7051,6 +7051,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "--api-token=[REDACTED]",
         ),
         (
+            "nul_after_underscore_in_long_flag_access_token_collapses",
+            "--access_\x00token=secret_val_4b",
+            ("secret_val_4b",),
+            "--access_token=[REDACTED]",
+        ),
+        (
             "nul_inside_long_flag_password_collapses",
             "--pass\x00word=secret_val_5",
             ("secret_val_5",),
@@ -7670,6 +7676,28 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "X-Api-Key: [REDACTED] status=401 request_id=req-17",
         ),
         (
+            "diag_pass2_auth_status_200_preserved",
+            "Authorization: [REDACTED] status=200",
+            "Authorization: [REDACTED] status=200",
+        ),
+        (
+            "diag_pass2_custom_u2028_status_401_preserved",
+            "Authorization: Custom\u2028status=401",
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "diag_pass2_x_api_key_u2028_request_id_oauth_redacted_idempotent",
+            "X-Api-Key: secret123\u2028request_id="
+            + "ya29"
+            + ".a0AfB_byC1234567890abcdef1234567890",
+            "X-Api-Key: [REDACTED] request_id=[REDACTED:google-oauth-token]",
+        ),
+        (
+            "diag_pass2_auth_request_id_redacted_label_preserved",
+            "Authorization: [REDACTED] request_id=[REDACTED:google-oauth-token]",
+            "Authorization: [REDACTED] request_id=[REDACTED:google-oauth-token]",
+        ),
+        (
             "diag_pass2_redacted_header_extra_secret_tail_still_masked",
             "Authorization: [REDACTED] EXTRA_SECRET_TAIL",
             "Authorization: [REDACTED]",
@@ -7683,6 +7711,63 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "diag_pass2_redacted_header_mixed_safe_and_secret_tail_still_masked",
             "X-Api-Key: [REDACTED] requests=7 EXTRA_SECRET",
             "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_non_allowlisted_otp_masked",
+            "Authorization: [REDACTED] otp=123456",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_bearer_non_allowlisted_k_masked",
+            "Authorization: Bearer [REDACTED] k=ZZSECRET99",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_non_numeric_requests_masked",
+            "Authorization: [REDACTED] requests=ZZSECRET99",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_non_numeric_duration_ms_masked",
+            "Authorization: [REDACTED] duration_ms=ZZSECRET99",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_signature_kv_masked",
+            "Authorization: [REDACTED] Signature=abcdef0123456789",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_x_api_key_mac_kv_masked",
+            "X-Api-Key: [REDACTED] mac=ZZSECRET99",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_six_digit_code_otp_masked",
+            "Authorization: [REDACTED] code=123456",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_opaque_request_id_masked",
+            "Authorization: [REDACTED] request_id=ZZSECRET99",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_request_id_oauth_masked",
+            "Authorization: [REDACTED] request_id="
+            + "ya29"
+            + ".a0AfB_byC1234567890abcdef1234567890",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_request_id_redacted_suffix_masked",
+            "Authorization: [REDACTED] request_id=[REDACTED]extra",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "diag_pass2_redacted_header_non_allowlisted_redacted_otp_masked",
+            "Authorization: [REDACTED] otp=[REDACTED]",
+            "Authorization: [REDACTED]",
         ),
         (
             "diag_pass2_cookie_fails_closed_on_second_cookie",
@@ -7735,6 +7820,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         p2 = sanitize.redact_diagnostic(p1, max_chars=500)
         self.assertEqual(p1, expected)
         self.assertEqual(p2, expected)
+        if label.startswith("diag_pass2_redacted_"):
+          self.assertEqual(sanitize.redact_text(raw), expected)
+          self.assertEqual(
+              sanitize.sanitize_value({"cmd": raw})["cmd"], expected
+          )
 
     # Multi-line HTTP 401 dump with obs-fold continuation after [REDACTED]
     # must never leak the continuation secret on Pass 1 or Pass 2.
@@ -7827,6 +7917,11 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "custom_lf_non_allowlisted_numeric_otp",
             "Authorization: Custom\notp=123456",
+            ("123456",),
+        ),
+        (
+            "bare_otp_u2028_six_digit_code_fails_closed",
+            "Authorization: OTP\u2028code=123456",
             ("123456",),
         ),
         (

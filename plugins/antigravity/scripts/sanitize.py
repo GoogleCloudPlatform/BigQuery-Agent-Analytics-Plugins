@@ -238,9 +238,6 @@ _HORIZ_WS_RE_CLASS = r"[^\S\r\n\x0b\x0c\x1c-\x1f\x85\u2028\u2029]"
 _GLUED_ASSIGN_START_RE = re.compile(
     rf"[A-Za-z_][A-Za-z0-9_.-]{{0,63}}{_HORIZ_WS_RE_CLASS}*[:=]"
 )
-_SAFE_DIAG_KV_VAL_RE = re.compile(
-    r"(?:\[REDACTED(?::[a-z0-9-]+)?\]|[A-Za-z0-9._:/+-]+)"
-)
 _EXACT_REDACTED_VALUE_RE = re.compile(
     rf"(?:(?i:Bearer|Basic){_HORIZ_WS_RE_CLASS}+)?"
     r"(?:\[REDACTED(?::[a-z0-9-]+)?\])+"
@@ -2050,6 +2047,23 @@ _BARE_AUTH_SAFE_NUMERIC_KEYS = frozenset({
     "rc",
     "exit_code",
 })
+_CLAMP_SAFE_HTTP_CODE_KEYS = frozenset({
+    "status",
+    "status_code",
+    "code",
+})
+_CLAMP_SAFE_ID_KEYS = frozenset({
+    "request_id",
+    "trace_id",
+    "span_id",
+})
+_EXACT_REDACTED_TOKEN_RE = re.compile(r"\[REDACTED(?::[a-z0-9-]+)?\]")
+_UUID_ID_VAL_RE = re.compile(
+    r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+_REQ_ID_VAL_RE = re.compile(r"req[-_][A-Za-z0-9._-]{1,60}")
+_HEX_TRACE_ID_VAL_RE = re.compile(r"(?i)[0-9a-f]{16}(?:[0-9a-f]{16})?")
+_HEX_SPAN_ID_VAL_RE = re.compile(r"(?i)[0-9a-f]{16}")
 _DIAG_KV_KEY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]{0,63})=")
 _LONE_CRED_TRAIL_PUNCT = ",;)}]>.!?:\"'`\\"
 _LONE_CRED_CLOSING_PUNCT = frozenset(")}]>.\"'!?:")
@@ -2175,6 +2189,47 @@ def _hard_line_stop_bounded(
   return i
 
 
+def _is_valid_safe_diag_kv(
+    key_lower: str,
+    val: str,
+    *,
+    allow_id_keys: bool = False,
+    allow_redacted_val: bool = False,
+) -> bool:
+  """Validates an allow-listed safe diagnostic `key=val` pair."""
+  if not val or "\x00" in val or any(c in ",;\"'" for c in val):
+    return False
+  is_http_code_key = key_lower in _CLAMP_SAFE_HTTP_CODE_KEYS
+  is_numeric_key = key_lower in _BARE_AUTH_SAFE_NUMERIC_KEYS
+  is_id_key = allow_id_keys and key_lower in _CLAMP_SAFE_ID_KEYS
+  if not (is_http_code_key or is_numeric_key or is_id_key):
+    return False
+  if allow_redacted_val and _EXACT_REDACTED_TOKEN_RE.fullmatch(val) is not None:
+    return True
+  if is_http_code_key:
+    return (
+        len(val) == 3
+        and val.isascii()
+        and val.isdigit()
+        and 100 <= int(val) <= 599
+    )
+  if is_numeric_key:
+    return val.isascii() and val.isdigit()
+  if key_lower == "request_id":
+    return (
+        _REQ_ID_VAL_RE.fullmatch(val) is not None
+        or _UUID_ID_VAL_RE.fullmatch(val) is not None
+    )
+  if key_lower == "trace_id":
+    return (
+        _HEX_TRACE_ID_VAL_RE.fullmatch(val) is not None
+        or _UUID_ID_VAL_RE.fullmatch(val) is not None
+    )
+  if key_lower == "span_id":
+    return _HEX_SPAN_ID_VAL_RE.fullmatch(val) is not None
+  return False
+
+
 def _is_safe_diag_kv_line(
     text: str, pos: int, line_end: int, closer: str = ""
 ) -> bool:
@@ -2192,7 +2247,7 @@ def _is_safe_diag_kv_line(
     if tokens > 16:
       return False
     key = _match_diag_kv_prefix(text, scan, line_end, closer)
-    if key is None or key not in _BARE_AUTH_SAFE_NUMERIC_KEYS:
+    if key is None:
       return False
     eq_pos = scan + len(key)
     if eq_pos >= line_end or text[eq_pos] != "=":
@@ -2202,9 +2257,9 @@ def _is_safe_diag_kv_line(
     while val_end < line_end and not _is_horiz_ws(text[val_end]):
       val_end += 1
     val = text[val_start:val_end]
-    if not val or "\x00" in val or any(c in ",;\"'" for c in val):
-      return False
-    if not (val.isascii() and val.isdigit()):
+    if not _is_valid_safe_diag_kv(
+        key, val, allow_id_keys=False, allow_redacted_val=False
+    ):
       return False
     scan = val_end
   return tokens > 0
@@ -2281,13 +2336,14 @@ def _is_bare_auth_safe_diag_stop_line(
 def _clamp_already_redacted_header_before_safe_kv(
     text: str, start: int, end: int
 ) -> int:
-  """Clamps an already-redacted non-cookie diagnostic header before trailing safe key=val fields.
+  """Clamps an already-redacted non-cookie diagnostic header before allow-listed safe key=val fields.
 
   Preserves Pass-2 idempotence on ``redact_diagnostic`` outputs such as
-  ``Authorization: [REDACTED] requests=7`` or ``X-Api-Key: "[REDACTED]" requests=7``
-  while failing closed if the leading marker is not exact-case ``[REDACTED]``,
-  if any NUL byte appears in the span, or if any trailing token is not a
-  non-sensitive diagnostic ``key=val`` assignment.
+  ``Authorization: [REDACTED] requests=7`` or
+  ``X-Api-Key: [REDACTED] status=401 request_id=req-17`` while failing closed
+  if the leading marker is not exact-case ``[REDACTED]``, if any NUL byte
+  appears in the span, or if any trailing token falls outside the explicit
+  allow-list and value-shape rules.
   """
   if "\x00" in text[start:end]:
     return end
@@ -2308,33 +2364,37 @@ def _clamp_already_redacted_header_before_safe_kv(
       red_end = rm.end()
   if red_end == -1 or red_end >= end or not _is_horiz_ws(text[red_end]):
     return end
-  # Verify every remaining whitespace-separated token in [red_end, end) is a
-  # non-sensitive diagnostic key=val field.
+  if end - red_end > 512:
+    return end
+  # Verify every remaining whitespace-separated token in [red_end, end) matches
+  # an explicitly allow-listed diagnostic key and safe value shape.
   t_pos = red_end
-  saw_safe_kv = False
+  tokens = 0
   while t_pos < end:
     while t_pos < end and _is_horiz_ws(text[t_pos]):
       t_pos += 1
     if t_pos >= end:
       break
+    tokens += 1
+    if tokens > 16:
+      return end
     kv_key = _match_diag_kv_prefix(text, t_pos, end)
-    if kv_key is None or is_sensitive_key(kv_key):
+    if kv_key is None:
       return end
     eq_pos = t_pos + len(kv_key)
-    while eq_pos < end and _is_horiz_ws(text[eq_pos]):
-      eq_pos += 1
     if eq_pos >= end or text[eq_pos] != "=":
       return end
     val_p = eq_pos + 1
-    vm = _SAFE_DIAG_KV_VAL_RE.match(text, val_p, end)
-    if vm is None:
+    val_end = val_p
+    while val_end < end and not _is_horiz_ws(text[val_end]):
+      val_end += 1
+    val = text[val_p:val_end]
+    if not _is_valid_safe_diag_kv(
+        kv_key, val, allow_id_keys=True, allow_redacted_val=True
+    ):
       return end
-    after_v = vm.end()
-    if after_v < end and not _is_horiz_ws(text[after_v]):
-      return end
-    saw_safe_kv = True
-    t_pos = after_v
-  return red_end if saw_safe_kv else end
+    t_pos = val_end
+  return red_end if tokens > 0 else end
 
 
 def _collect_sensitive_header_spans(
@@ -2861,7 +2921,9 @@ def _collect_sensitive_header_spans(
                     and v_tok[0] in ('"', "'")
                 ):
                   v_tok = v_tok[1:-1]
-                if bool(v_tok) and v_tok.isascii() and v_tok.isdigit():
+                if _is_valid_safe_diag_kv(
+                    kv_key, v_tok, allow_id_keys=False, allow_redacted_val=False
+                ):
                   # Verify any remaining tokens on this line are also known
                   # diagnostic stop fields (e.g. `status=401, err="bad"`).
                   rem = v_e
@@ -5905,9 +5967,10 @@ def _is_confirmed_nul_arg_boundary(
     val_pos += 1
   if not text.startswith("[REDACTED", val_pos):
     return False
-  # Do not split a NUL-fragmented long flag name such as `--api\x00key=[REDACTED]`
-  # or `--api-\x00key=[REDACTED]`, while keeping separate flags like
-  # `--verbose\x00token=[REDACTED]` and `--verbose\x00API_KEY=[REDACTED]` spaced.
+  # Do not split a NUL-fragmented long flag name such as `--api\x00key=[REDACTED]`,
+  # `--api-\x00key=[REDACTED]`, or `--access_\x00token=[REDACTED]`, while keeping
+  # separate flags like `--verbose\x00token=[REDACTED]` and
+  # `--verbose\x00API_KEY=[REDACTED]` spaced.
   prev_end = nul_pos
   while prev_end > 0 and text[prev_end - 1] == "\x00":
     prev_end -= 1
@@ -5925,7 +5988,10 @@ def _is_confirmed_nul_arg_boundary(
       )
   ):
     flag_stem = text[prev_start + 2 : prev_end]
-    if flag_stem.endswith("-") or (flag_stem + raw_kv).lower() in _SENSITIVE_WORDS:
+    if (
+        flag_stem.endswith(("-", "_"))
+        or (flag_stem + raw_kv).lower() in _SENSITIVE_WORDS
+    ):
       return False
   return _preceding_token_is_argv_boundary(text, nul_pos)
 
@@ -5968,7 +6034,7 @@ def _replace_confirmed_nul_boundaries_with_space(text: str) -> str:
             if (
                 i - prev_s >= 4
                 and text.startswith("--", prev_s)
-                and text[i - 1] != "-"
+                and text[i - 1] not in ("-", "_")
             ):
               is_sep = True
       if is_sep:

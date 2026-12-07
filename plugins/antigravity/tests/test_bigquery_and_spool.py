@@ -2924,6 +2924,10 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             self.assertTrue(os.path.islink(sym_live))
             self.assertTrue(os.path.islink(sym_dangling))
 
+
+class TokenCommandStderrDiagnosticTests(unittest.TestCase):
+    """Subprocess stderr decoding and diagnostic redaction tests without loopback bind."""
+
     def test_token_command_stderr_utf16_bom_invalid_utf8_and_nul_retry_flags(
         self,
     ) -> None:
