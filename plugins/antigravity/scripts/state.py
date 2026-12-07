@@ -74,7 +74,7 @@ _OUTBOX_TMP_FILE_RE = re.compile(
     r"^\.outbox-[0-9a-f]{24}-[0-9]+-[0-9a-f]{8}\.[0-9]+\.[0-9a-f]{8}\.tmp$"
 )
 _OUTBOX_QUARANTINED_FILE_RE = re.compile(
-    r"^quarantined-outbox-([0-9a-f]{24})-([0-9]+-[0-9a-f]{8})(?:\.inflight)?\.json$"
+    r"^quarantined-outbox-([0-9a-f]{24})-([0-9]+-[0-9a-f]{8})(?:-[0-9a-f]{8})?(?:\.inflight)?\.json$"
 )
 
 
@@ -1564,7 +1564,15 @@ def _resolve_validated_outbox_spool_dir(
   target = Path(os.path.abspath(expanded))
   target_abs = str(target)
   if os.path.islink(target):
-    if cfg_spool and target_abs == cfg_spool:
+    matches_cfg_spool = bool(cfg_spool and target_abs == cfg_spool)
+    if cfg_spool and not matches_cfg_spool:
+      try:
+        matches_cfg_spool = os.path.realpath(target_abs) == os.path.realpath(
+            cfg_spool
+        )
+      except OSError:
+        matches_cfg_spool = False
+    if matches_cfg_spool:
       raise PermissionError(f"Refusing symlink outbox spool_dir: {target}")
     raise _PermanentOutboxSpoolError(
         f"Refusing symlink outbox spool_dir: {target}"
@@ -1758,8 +1766,22 @@ def _quarantine_outbox_file(
     ino: int | None = None,
     dev: int | None = None,
 ) -> Path | None:
-  """Atomically renames a permanently invalid outbox file to a quarantined name."""
-  q_path = directory / f"quarantined-{base_name}"
+  """Atomically moves a permanently invalid outbox file to a unique quarantined name.
+
+  Never overwrites an existing regular file, symlink, or directory at the
+  quarantine destination; when ``quarantined-<base_name>`` already exists,
+  generates a unique sibling suffix before ``.json`` / ``.inflight.json``.
+  """
+  if base_name.endswith(".inflight.json"):
+    stem = base_name[: -len(".inflight.json")]
+    suffix = ".inflight.json"
+  elif base_name.endswith(".json"):
+    stem = base_name[: -len(".json")]
+    suffix = ".json"
+  else:
+    stem = base_name
+    suffix = ""
+
   try:
     st = os.lstat(src_path)
     if not stat.S_ISREG(st.st_mode):
@@ -1768,11 +1790,106 @@ def _quarantine_outbox_file(
         st.st_ino != ino or st.st_dev != dev
     ):
       return None
-    if os.path.islink(q_path):
-      return None
-    os.replace(src_path, q_path)
-    _fsync_dir(directory)
-    return q_path
+
+    for attempt in range(16):
+      cand_name = (
+          f"quarantined-{base_name}"
+          if attempt == 0
+          else f"quarantined-{stem}-{uuid.uuid4().hex[:8]}{suffix}"
+      )
+      q_path = directory / cand_name
+      # Primary path: atomic hard-link + unlink of the verified source inode.
+      # os.link fails atomically with FileExistsError if q_path already exists
+      # (regular file, symlink, or directory), eliminating TOCTOU overwrites.
+      if hasattr(os, "link"):
+        try:
+          os.link(src_path, q_path)
+        except FileExistsError:
+          continue
+        except OSError as exc:
+          if exc.errno not in (
+              errno.EXDEV,
+              errno.EPERM,
+              errno.ENOTSUP,
+              errno.EOPNOTSUPP,
+          ):
+            return None
+        else:
+          unlinked = _unlink_regular_matching_inode(
+              src_path, ino=st.st_ino, dev=st.st_dev
+          )
+          if not unlinked and os.path.lexists(src_path):
+            _unlink_regular_matching_inode(
+                q_path, ino=st.st_ino, dev=st.st_dev
+            )
+            return None
+          _fsync_dir(directory)
+          return q_path
+
+      # Fallback for filesystems without hard-link support: atomically reserve
+      # q_path with O_CREAT|O_EXCL|O_NOFOLLOW, copy bytes + fsync, then unlink.
+      open_dst_flags = (
+          os.O_CREAT
+          | os.O_EXCL
+          | os.O_WRONLY
+          | getattr(os, "O_NOFOLLOW", 0)
+          | getattr(os, "O_CLOEXEC", 0)
+      )
+      dst_fd: int | None = None
+      try:
+        dst_fd = os.open(q_path, open_dst_flags, 0o600)
+      except FileExistsError:
+        continue
+      except OSError:
+        return None
+      try:
+        open_src_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        src_fd = os.open(src_path, open_src_flags)
+        try:
+          src_finfo = os.fstat(src_fd)
+          if (
+              not stat.S_ISREG(src_finfo.st_mode)
+              or src_finfo.st_ino != st.st_ino
+              or src_finfo.st_dev != st.st_dev
+          ):
+            raise OSError("Source outbox inode changed during quarantine copy")
+          while True:
+            chunk = os.read(src_fd, 65536)
+            if not chunk:
+              break
+            view = memoryview(chunk)
+            while view:
+              written = os.write(dst_fd, view)
+              view = view[written:]
+        finally:
+          os.close(src_fd)
+        os.fsync(dst_fd)
+      except OSError:
+        os.close(dst_fd)
+        dst_fd = None
+        try:
+          os.unlink(q_path)
+        except OSError:
+          pass
+        return None
+      os.close(dst_fd)
+      dst_fd = None
+      unlinked = _unlink_regular_matching_inode(
+          src_path, ino=st.st_ino, dev=st.st_dev
+      )
+      if not unlinked and os.path.lexists(src_path):
+        try:
+          os.unlink(q_path)
+        except OSError:
+          pass
+        return None
+      _fsync_dir(directory)
+      return q_path
+    return None
   except OSError:
     return None
 
