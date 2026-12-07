@@ -353,6 +353,9 @@ def _sanitize_llm_call_bounds(raw: Any) -> dict[str, dict[str, int]]:
       bval = v.get(bkey)
       if isinstance(bval, int) and not isinstance(bval, bool) and bval >= 0:
         entry[bkey] = bval
+    tf_val = v.get("text_fallback")
+    if isinstance(tf_val, int) and not isinstance(tf_val, bool) and tf_val == 1:
+      entry["text_fallback"] = 1
     if entry:
       out[str(call_i)] = entry
   return out

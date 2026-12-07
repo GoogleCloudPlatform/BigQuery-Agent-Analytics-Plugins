@@ -75,7 +75,7 @@ USING (
     0.0 AS cache_write_per_1m_usd,
     10.00 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
-    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+    'Illustrative placeholder list rate (as_of=2026-12-03, ref: https://ai.google.dev/pricing) - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
     'gemini-2.5-flash-lite%' AS model_pattern,
@@ -84,7 +84,7 @@ USING (
     0.0 AS cache_write_per_1m_usd,
     0.40 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
-    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+    'Illustrative placeholder list rate (as_of=2026-12-03, ref: https://ai.google.dev/pricing) - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
     'gemini-2.5-flash%' AS model_pattern,
@@ -93,7 +93,7 @@ USING (
     0.0 AS cache_write_per_1m_usd,
     2.50 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
-    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+    'Illustrative placeholder list rate (as_of=2026-12-03, ref: https://ai.google.dev/pricing) - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
     'gemini-2.0-flash%' AS model_pattern,
@@ -102,7 +102,7 @@ USING (
     0.0 AS cache_write_per_1m_usd,
     0.40 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
-    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+    'Illustrative placeholder list rate (as_of=2026-12-03, ref: https://ai.google.dev/pricing) - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
     'claude-opus-4-5%' AS model_pattern,
@@ -111,7 +111,7 @@ USING (
     6.25 AS cache_write_per_1m_usd,
     25.00 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
-    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+    'Illustrative placeholder list rate (as_of=2026-12-03, ref: https://platform.claude.com/docs/pricing) - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
     'claude-opus-4-1%' AS model_pattern,
@@ -120,7 +120,7 @@ USING (
     18.75 AS cache_write_per_1m_usd,
     75.00 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
-    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+    'Illustrative placeholder list rate (as_of=2026-12-03, ref: https://platform.claude.com/docs/pricing) - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
     'claude-opus-4-0%' AS model_pattern,
@@ -129,7 +129,7 @@ USING (
     18.75 AS cache_write_per_1m_usd,
     75.00 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
-    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+    'Illustrative placeholder list rate (as_of=2026-12-03, ref: https://platform.claude.com/docs/pricing) - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
     'claude-sonnet-4-5%' AS model_pattern,
@@ -138,7 +138,7 @@ USING (
     3.75 AS cache_write_per_1m_usd,
     15.00 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
-    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+    'Illustrative placeholder list rate (as_of=2026-12-03, ref: https://platform.claude.com/docs/pricing) - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
     'claude-sonnet-4-0%' AS model_pattern,
@@ -147,7 +147,7 @@ USING (
     3.75 AS cache_write_per_1m_usd,
     15.00 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
-    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+    'Illustrative placeholder list rate (as_of=2026-12-03, ref: https://platform.claude.com/docs/pricing) - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
     'claude-haiku-4-5%' AS model_pattern,
@@ -156,7 +156,7 @@ USING (
     1.25 AS cache_write_per_1m_usd,
     5.00 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
-    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+    'Illustrative placeholder list rate (as_of=2026-12-03, ref: https://platform.claude.com/docs/pricing) - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
     'gpt-4o-mini%' AS model_pattern,
@@ -165,7 +165,7 @@ USING (
     0.0 AS cache_write_per_1m_usd,
     0.60 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
-    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+    'Illustrative placeholder list rate (as_of=2026-12-03, ref: https://platform.openai.com/docs/pricing) - update to match your billing agreement' AS notes
   UNION ALL
   SELECT
     'gpt-4o%' AS model_pattern,
@@ -174,7 +174,7 @@ USING (
     0.0 AS cache_write_per_1m_usd,
     10.00 AS output_per_1m_usd,
     DATE '2025-01-01' AS effective_date,
-    'Illustrative placeholder list rate - update to match your billing agreement' AS notes
+    'Illustrative placeholder list rate (as_of=2026-12-03, ref: https://platform.openai.com/docs/pricing) - update to match your billing agreement' AS notes
 ) AS seed_rates
 ON LOWER(target.model_pattern) = LOWER(seed_rates.model_pattern)
   AND target.effective_date = seed_rates.effective_date
@@ -324,7 +324,7 @@ SELECT
         )
         - (
           COALESCE(cache_creation_input_token_count, 0)
-          * GREATEST(0.0, cache_write_per_1m_usd - uncached_input_per_1m_usd)
+          * (cache_write_per_1m_usd - uncached_input_per_1m_usd)
         )
       ) / 1000000.0,
       6
