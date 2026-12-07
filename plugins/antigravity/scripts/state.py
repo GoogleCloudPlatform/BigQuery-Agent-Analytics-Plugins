@@ -743,7 +743,8 @@ def _canonical_root_hash(raw: Any) -> str:
   cleaned = raw.strip()
   if not cleaned:
     return ""
-  abs_p = os.path.normpath(os.path.abspath(cleaned))
+  expanded = os.path.expanduser(cleaned)
+  abs_p = os.path.normpath(os.path.abspath(expanded))
   if os.path.islink(abs_p):
     return path_hash(cleaned)
   try:
@@ -1154,17 +1155,17 @@ def _read_replay_file(
   if effective_replay_pm != "metadata_only":
     replay_ws_root = parsed.get("workspace_root")
     if isinstance(replay_ws_root, str) and replay_ws_root.strip():
-      merged["workspace_root"] = replay_ws_root.strip()[:1024]
+      stripped_ws_root = replay_ws_root.strip()
+      merged["workspace_root"] = stripped_ws_root[:1024]
       if not merged["workspace_root_hash"]:
-        merged["workspace_root_hash"] = _canonical_root_hash(
-            merged["workspace_root"]
-        )
+        merged["workspace_root_hash"] = _canonical_root_hash(stripped_ws_root)
     replay_eff_ws = parsed.get("effective_workspace_root")
     if isinstance(replay_eff_ws, str) and replay_eff_ws.strip():
-      merged["effective_workspace_root"] = replay_eff_ws.strip()[:1024]
+      stripped_eff_ws = replay_eff_ws.strip()
+      merged["effective_workspace_root"] = stripped_eff_ws[:1024]
       if not merged["effective_workspace_root_hash"]:
         merged["effective_workspace_root_hash"] = _canonical_root_hash(
-            merged["effective_workspace_root"]
+            stripped_eff_ws
         )
     replay_cfg_path = parsed.get("config_path")
     if isinstance(replay_cfg_path, str) and replay_cfg_path.strip():

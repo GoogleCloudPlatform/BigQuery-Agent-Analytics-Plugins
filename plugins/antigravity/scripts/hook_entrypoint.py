@@ -4493,22 +4493,27 @@ def handle_hook(
           raw_post_user_hash and raw_post_user_hash in known_prior_user_hashes
       )
       turn_uh_cur = str(st.get("turn_user_hash") or "")
+      # Without executionId, a repeated prompt on a prior transcript path cannot
+      # be distinguished from a delayed earlier retry and stays gated by
+      # not user_seen_in_prior_turn.
       has_fresh_tx_evidence = (
           is_fresh_active_exec
           or (
               not is_stopped_state
-              and bool(turn_uh_cur)
-              and bool(raw_post_user_hash)
-              and raw_post_user_hash == turn_uh_cur
-              and not user_seen_in_prior_turn
+              and not bool(st.get("turn_transcript_rotated", False))
+              and bool(exec_id_str)
               and not has_seen_exec
+              and (
+                  not turn_uh_cur
+                  or (bool(raw_post_user_hash) and raw_post_user_hash == turn_uh_cur)
+              )
           )
           or (
               not is_stopped_state
-              and not bool(st.get("turn_transcript_rotated", False))
-              and not turn_uh_cur
-              and bool(exec_id_str)
-              and not has_seen_exec
+              and not exec_id_str
+              and bool(turn_uh_cur)
+              and bool(raw_post_user_hash)
+              and raw_post_user_hash == turn_uh_cur
               and not user_seen_in_prior_turn
           )
           or (
@@ -4516,13 +4521,13 @@ def handle_hook(
               and matched_prior_turn_fb is None
               and matched_same_turn_fb is None
               and not has_seen_exec
-              and not user_seen_in_prior_turn
               and (
                   bool(exec_id_str)
                   or (
                       bool(raw_post_user_hash)
                       and bool(lst_uh)
                       and raw_post_user_hash != lst_uh
+                      and not user_seen_in_prior_turn
                   )
               )
           )

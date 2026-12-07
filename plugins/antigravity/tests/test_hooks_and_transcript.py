@@ -31678,7 +31678,10 @@ class TestParityAndTranscript(unittest.TestCase):
     replay_path = st_dir / f"replay-{digest}.json"
     replay_1 = json.loads(replay_path.read_text(encoding="utf-8"))
     self.assertEqual(replay_1["privacy_mode"], "full")
-    self.assertEqual(replay_1["workspace_root_hash"], state.path_hash(str(real_ws)))
+    self.assertEqual(
+        replay_1["workspace_root_hash"],
+        state.path_hash(os.path.realpath(str(real_ws))),
+    )
     self.assertEqual(replay_1["last_stopped_turn"]["rh"], "2" * 32)
 
     # Restore via locked_conversation_state and simulate Hop 2 sweep.
@@ -31732,7 +31735,8 @@ class TestParityAndTranscript(unittest.TestCase):
         st_dir, cid_r, privacy_mode="full", write_back=True
     ) as restored_r:
       self.assertEqual(
-          restored_r["workspace_root_hash"], state.path_hash(str(real_ws))
+          restored_r["workspace_root_hash"],
+          state.path_hash(os.path.realpath(str(real_ws))),
       )
       self.assertEqual(restored_r["last_stopped_turn"]["rh"], "3" * 32)
     conv_r_json = st_dir / f"conv-{digest_r}.json"
@@ -31794,9 +31798,14 @@ class TestParityAndTranscript(unittest.TestCase):
     st_child = json.loads(
         (st_dir / f"{state._state_prefix(cid_child)}.json").read_text(encoding="utf-8")
     )
-    self.assertEqual(st_child["workspace_root"], str(ws_owner))
-    self.assertEqual(st_child["effective_workspace_root"], str(ws_child))
-    self.assertEqual(st_child["workspace_root_hash"], state.path_hash(str(ws_owner)))
+    self.assertEqual(st_child["workspace_root"], os.path.realpath(str(ws_owner)))
+    self.assertEqual(
+        st_child["effective_workspace_root"], os.path.realpath(str(ws_child))
+    )
+    self.assertEqual(
+        st_child["workspace_root_hash"],
+        state.path_hash(os.path.realpath(str(ws_owner))),
+    )
 
     # (b) Unrelated bare cwd does NOT overwrite unhashed legacy ws_owner.
     cid_other = "conv-leg-anc-other"
@@ -31849,6 +31858,111 @@ class TestParityAndTranscript(unittest.TestCase):
         state._restore_stop_retry_key("inv-\u0661:exec-\u0662", "conv-1"),
         "inv-\u0661:exec-\u0662",
     )
+
+  def test_a_b_a_postinvocation_only_turn3_fresh_exec_with_repeated_prompt(
+      self,
+  ) -> None:
+    ws = self.root / "ws_aba_t3_rep_prompt"
+    ws.mkdir(parents=True)
+    env = self._hook_env("aba_t3_rep_prompt")
+
+    for mode in ("bare", "transcript_appended"):
+      for repeated_prompt in ("hello 1", "hello 2"):
+        with self.subTest(mode=mode, repeated_prompt=repeated_prompt):
+          cid = f"conv-aba-t3-{mode}-{repeated_prompt.replace(' ', '_')}"
+          tx_a = self.root / f"t3_{mode}_{repeated_prompt.replace(' ', '_')}_a.jsonl"
+          tx_b = self.root / f"t3_{mode}_{repeated_prompt.replace(' ', '_')}_b.jsonl"
+          tx_a.write_text("", encoding="utf-8")
+          tx_b.write_text("", encoding="utf-8")
+
+          def fire(
+              event: str,
+              *,
+              tx: Path,
+              rows_out: list[dict[str, object]] | None = None,
+              **extra: object,
+          ) -> None:
+            hook_entrypoint.handle_hook(
+                event,
+                {
+                    "conversationId": cid,
+                    "workspacePaths": [str(ws)],
+                    "transcriptPath": str(tx),
+                    **extra,
+                },
+                env=env,
+                enqueue_fn=(
+                    (lambda _c, r: rows_out.extend(r))
+                    if rows_out is not None
+                    else (lambda _c, _r: None)
+                ),
+                drainer_fn=lambda _c: False,
+            )
+
+          # Turn 1 on tx_a.
+          fire("PreInvocation", tx=tx_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1")
+          fire("PostInvocation", tx=tx_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1", modelOutput="reply 1")
+          fire("Stop", tx=tx_a, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+          # Turn 2 on tx_b -> puts tx_a in prior_transcript_path_hashes.
+          fire("PreInvocation", tx=tx_b, invocationNum=0, executionId="exec-2", lastUserInput="hello 2")
+          fire("PostInvocation", tx=tx_b, invocationNum=0, executionId="exec-2", lastUserInput="hello 2", modelOutput="reply 2")
+          fire("Stop", tx=tx_b, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+          # PostInvocation-only Turn 3 reuses tx_a with brand-new executionId="exec-3"
+          # and a repeated prompt ("hello 1" or "hello 2") -> MUST emit inv-3, never inv-2.
+          rows_t3: list[dict[str, object]] = []
+          if mode == "transcript_appended":
+            with tx_a.open("a", encoding="utf-8") as fh:
+              fh.write(
+                  json.dumps({"step_index": 0, "type": "USER_INPUT", "content": repeated_prompt})
+                  + "\n"
+                  + json.dumps({
+                      "step_index": 1,
+                      "type": "PLANNER_RESPONSE",
+                      "content": "reply 3",
+                  })
+                  + "\n"
+              )
+            fire(
+                "PostInvocation",
+                tx=tx_a,
+                rows_out=rows_t3,
+                invocationNum=0,
+                executionId="exec-3",
+                lastUserInput=repeated_prompt,
+            )
+          else:
+            fire(
+                "PostInvocation",
+                tx=tx_a,
+                rows_out=rows_t3,
+                invocationNum=0,
+                executionId="exec-3",
+                lastUserInput=repeated_prompt,
+                modelOutput="reply 3",
+            )
+          llm_t3 = [r for r in rows_t3 if r["event_type"] == "LLM_RESPONSE"]
+          self.assertEqual(len(llm_t3), 1)
+          self.assertEqual(llm_t3[0]["invocation_id"], f"{cid}:inv-3")
+          self.assertEqual([r for r in rows_t3 if r["invocation_id"] == f"{cid}:inv-2"], [])
+
+          rows_stop3: list[dict[str, object]] = []
+          fire(
+              "Stop",
+              tx=tx_a,
+              rows_out=rows_stop3,
+              executionNum=1,
+              executionId="exec-3",
+              terminationReason="COMPLETED",
+              fullyIdle=True,
+          )
+          agent_t3 = [r for r in rows_stop3 if r["event_type"] == "AGENT_RESPONSE"]
+          self.assertEqual(len(agent_t3), 1)
+          self.assertEqual(agent_t3[0]["invocation_id"], f"{cid}:inv-3")
+          self.assertEqual(
+              [r for r in rows_stop3 if r["invocation_id"] == f"{cid}:inv-2"], []
+          )
 
 if __name__ == "__main__":
   unittest.main()
