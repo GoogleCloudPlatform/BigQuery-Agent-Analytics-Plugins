@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import errno
 import hashlib
 import importlib
@@ -26,7 +27,8 @@ from pathlib import Path
 import re
 import stat
 import time
-from typing import Any, Iterator
+import types
+from typing import Any, Callable, Collection, Iterator, Mapping, Sequence
 import uuid
 
 try:
@@ -52,10 +54,22 @@ DEFAULT_LOCK_TIMEOUT_S = 0.5
 # under metadata_only). Version 1 files may hold the raw reply.
 _STATE_VERSION = 2
 _REPLAY_VERSION = 1
+_OUTBOX_VERSION = 1
 _DEFAULT_REPLAY_TTL_S = 90 * 86_400
+_OUTBOX_INFLIGHT_STALE_S = 30.0
+_MAX_OUTBOX_BYTES = 16 * 1024 * 1024
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _CONV_STATE_FILE_RE = re.compile(r"^conv-([0-9a-f]{24})\.(json|lock)$")
 _REPLAY_STATE_FILE_RE = re.compile(r"^replay-([0-9a-f]{24})\.json$")
+_OUTBOX_PENDING_FILE_RE = re.compile(
+    r"^outbox-([0-9a-f]{24})-([0-9]+-[0-9a-f]{8})\.json$"
+)
+_OUTBOX_INFLIGHT_FILE_RE = re.compile(
+    r"^outbox-([0-9a-f]{24})-([0-9]+-[0-9a-f]{8})\.inflight\.json$"
+)
+_OUTBOX_CLAIM_FILE_RE = re.compile(
+    r"^\.claim-(outbox-([0-9a-f]{24})-([0-9]+-[0-9a-f]{8})(?:\.inflight)?\.json)\.[0-9]+\.[0-9a-f]{8}\.tmp$"
+)
 
 
 class _OversizedStateFileError(OSError):
@@ -169,7 +183,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
   return {
       "version": _STATE_VERSION,
       "conversation_id": conversation_id,
-      "updated_at": time.time(),
+      "updated_at": 0.0,
       "session_started": False,
       "invocation_num": 0,
       "max_invocation_num": 0,
@@ -339,6 +353,9 @@ def _sanitize_llm_call_bounds(raw: Any) -> dict[str, dict[str, int]]:
       bval = v.get(bkey)
       if isinstance(bval, int) and not isinstance(bval, bool) and bval >= 0:
         entry[bkey] = bval
+    tf_val = v.get("text_fallback")
+    if isinstance(tf_val, int) and not isinstance(tf_val, bool) and tf_val == 1:
+      entry["text_fallback"] = 1
     if entry:
       out[str(call_i)] = entry
   return out
@@ -817,9 +834,7 @@ def _drop_text_for_privacy_mode(
     state["last_assistant_text_truncated"] = False
 
 
-def _write_json_atomic(path: Path, doc: dict[str, Any]) -> None:
-  payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n"
-
+def _write_raw_bytes_atomic(path: Path, data: bytes) -> bytes:
   tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
   flags = (
       os.O_WRONLY
@@ -830,14 +845,15 @@ def _write_json_atomic(path: Path, doc: dict[str, Any]) -> None:
   )
   fd: int | None = os.open(tmp_path, flags, 0o600)
   try:
-    handle = os.fdopen(fd, "w", encoding="utf-8")
+    handle = os.fdopen(fd, "wb")
     fd = None
     with handle:
-      handle.write(payload)
+      handle.write(data)
       handle.flush()
       if hasattr(os, "fchmod"):
         os.fchmod(handle.fileno(), 0o600)
     os.replace(tmp_path, path)
+    return data
   except BaseException:
     if fd is not None:
       try:
@@ -851,7 +867,12 @@ def _write_json_atomic(path: Path, doc: dict[str, Any]) -> None:
     raise
 
 
-def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
+def _write_json_atomic(path: Path, doc: dict[str, Any]) -> bytes:
+  payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n"
+  return _write_raw_bytes_atomic(path, payload.encode("utf-8"))
+
+
+def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   # Enforce bounded growth before persisting.
   emitted = state.get("emitted_steps")
   if isinstance(emitted, list) and len(emitted) > _MAX_EMITTED_STEPS:
@@ -920,7 +941,7 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> None:
     ]
 
   state["updated_at"] = time.time()
-  _write_json_atomic(path, state)
+  return _write_json_atomic(path, state)
 
 
 def _acquire_flock_bounded(lock_fd: int, timeout_s: float = 0.1) -> bool:
@@ -936,6 +957,779 @@ def _acquire_flock_bounded(lock_fd: int, timeout_s: float = 0.1) -> bool:
       if time.monotonic() >= deadline:
         return False
       time.sleep(0.005)
+
+
+def snapshot_raw_state_file(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+) -> bytes | None:
+  """Returns the exact raw bytes of ``conv-<digest>.json`` or ``None`` if absent."""
+  directory = ensure_private_dir(state_dir)
+  digest = _conv_digest(conversation_id or "default")
+  state_path = directory / f"conv-{digest}.json"
+  flags = (
+      os.O_RDONLY
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+  )
+  try:
+    fd = os.open(state_path, flags)
+  except FileNotFoundError:
+    return None
+  try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+      return None
+    with os.fdopen(fd, "rb") as handle:
+      fd = -1
+      return handle.read()
+  finally:
+    if fd >= 0:
+      try:
+        os.close(fd)
+      except OSError:
+        pass
+
+
+def unlink_replay_if_present(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+) -> None:
+  """Removes ``replay-<digest>.json`` after durable enqueue completes."""
+  directory = ensure_private_dir(state_dir)
+  digest = _conv_digest(conversation_id or "default")
+  replay_path = directory / f"replay-{digest}.json"
+  if os.path.lexists(replay_path) and not os.path.islink(replay_path):
+    try:
+      os.unlink(replay_path)
+    except OSError:
+      pass
+
+
+def commit_locked_state(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    state: dict[str, Any],
+    *,
+    privacy_mode: str | None = None,
+    unlink_replay: bool = True,
+) -> bytes | None:
+  """Persists ``state`` atomically while the caller holds the conversation lock."""
+  directory = ensure_private_dir(state_dir)
+  digest = _conv_digest(conversation_id or "default")
+  state_path = directory / f"conv-{digest}.json"
+  _drop_text_for_privacy_mode(state, privacy_mode)
+  written = _write_state_atomic(state_path, state)
+  if unlink_replay:
+    unlink_replay_if_present(state_dir, conversation_id)
+  return written
+
+
+def _sanitize_rollback_bytes(
+    raw_bytes: bytes | None,
+    *,
+    privacy_mode: str | None = None,
+) -> bytes | None:
+  """Sanitizes rollback snapshot bytes under the active ``privacy_mode``."""
+  if raw_bytes is None:
+    return None
+  try:
+    parsed = json.loads(raw_bytes.decode("utf-8"))
+  except Exception:
+    return None if privacy_mode == "metadata_only" else raw_bytes
+  if not isinstance(parsed, dict):
+    return None if privacy_mode == "metadata_only" else raw_bytes
+  raw_text = parsed.get("last_assistant_text")
+  if privacy_mode == "metadata_only":
+    if isinstance(raw_text, str) and raw_text:
+      cur_bytes = parsed.get("last_assistant_text_bytes")
+      if (
+          not isinstance(cur_bytes, int)
+          or isinstance(cur_bytes, bool)
+          or cur_bytes <= 0
+      ):
+        parsed["last_assistant_text_bytes"] = len(
+            raw_text.encode("utf-8", errors="replace")
+        )
+    _drop_text_for_privacy_mode(parsed, privacy_mode)
+    return (
+        json.dumps(parsed, ensure_ascii=False, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+  if isinstance(raw_text, str) and raw_text:
+    version = parsed.get("version")
+    is_legacy = (
+        not isinstance(version, int)
+        or isinstance(version, bool)
+        or version < _STATE_VERSION
+    )
+    sanitized = dict(parsed)
+    if is_legacy:
+      sanitized["version"] = _STATE_VERSION
+    _re_redact_loaded_reply_text(sanitized, is_legacy=is_legacy)
+    if (
+        is_legacy
+        or sanitized.get("last_assistant_text") != raw_text
+        or sanitized.get("last_assistant_text_truncated")
+        != parsed.get("last_assistant_text_truncated")
+    ):
+      return (
+          json.dumps(sanitized, ensure_ascii=False, separators=(",", ":"))
+          + "\n"
+      ).encode("utf-8")
+  return raw_bytes
+
+
+def rollback_locked_state(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    *,
+    expected_bytes: bytes,
+    previous_raw_bytes: bytes | None,
+    privacy_mode: str | None = None,
+) -> bool:
+  """Restores ``previous_raw_bytes`` iff ``conv-<digest>.json`` still matches ``expected_bytes``."""
+  directory = ensure_private_dir(state_dir)
+  digest = _conv_digest(conversation_id or "default")
+  state_path = directory / f"conv-{digest}.json"
+  current_bytes = snapshot_raw_state_file(state_dir, conversation_id)
+  if current_bytes != expected_bytes:
+    return False
+  restored_bytes = _sanitize_rollback_bytes(
+      previous_raw_bytes, privacy_mode=privacy_mode
+  )
+  if restored_bytes is None:
+    try:
+      os.unlink(state_path)
+    except FileNotFoundError:
+      pass
+    return True
+  _write_raw_bytes_atomic(state_path, restored_bytes)
+  return True
+
+
+@dataclasses.dataclass
+class OutboxHandle:
+  """Tracks an in-flight durable outbox batch staged inside ``state_dir``."""
+
+  path: Path
+  pending_path: Path
+  batch_id: str
+  lock_fd: int | None = None
+  ino: int | None = None
+  dev: int | None = None
+
+
+def _close_outbox_fd(handle: OutboxHandle) -> None:
+  fd = handle.lock_fd
+  if fd is None:
+    return
+  handle.lock_fd = None
+  if fcntl is not None:
+    try:
+      fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+      pass
+  try:
+    os.close(fd)
+  except OSError:
+    pass
+
+
+def _unlink_regular_matching_inode(
+    path: Path,
+    *,
+    ino: int | None = None,
+    dev: int | None = None,
+) -> bool:
+  try:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+      return False
+    if ino is not None and dev is not None and (
+        st.st_ino != ino or st.st_dev != dev
+    ):
+      return False
+    os.unlink(path)
+    return True
+  except FileNotFoundError:
+    return False
+  except OSError:
+    return False
+
+
+def stage_inflight_outbox(
+    state_dir: str | os.PathLike[str],
+    conversation_id: str,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    cfg: Any,
+) -> OutboxHandle:
+  """Persists a durable 0o600 in-flight outbox batch before releasing conv_lock.
+
+  On POSIX, acquires a non-blocking exclusive flock on the underlying inode
+  before publishing ``outbox-<digest>-<batch_id>.inflight.json`` so parallel
+  hooks never race to recover a batch that is still actively being published.
+  """
+  directory = ensure_private_dir(state_dir)
+  digest = _conv_digest(conversation_id or "default")
+  batch_id = f"{int(time.time() * 1000):013d}-{uuid.uuid4().hex[:8]}"
+  inflight_path = directory / f"outbox-{digest}-{batch_id}.inflight.json"
+  pending_path = directory / f"outbox-{digest}-{batch_id}.json"
+  tmp_path = (
+      directory
+      / f".outbox-{digest}-{batch_id}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+  )
+  envelope: dict[str, Any] = {
+      "version": _OUTBOX_VERSION,
+      "batch_id": batch_id,
+      "conversation_id": conversation_id,
+      "created_at": time.time(),
+      "privacy_mode": str(getattr(cfg, "privacy_mode", "full") or "full"),
+      "dry_run": bool(getattr(cfg, "dry_run", False)),
+      "spool_dir": str(getattr(cfg, "spool_dir", "") or ""),
+      "destination": {
+          "project": str(getattr(cfg, "gcp_project", "") or ""),
+          "dataset": str(getattr(cfg, "dataset", "") or ""),
+          "table": str(getattr(cfg, "table", "") or ""),
+          "location": str(getattr(cfg, "location", "US") or "US"),
+          "auto_create_table": bool(getattr(cfg, "auto_create_table", True)),
+      },
+      "rows": [dict(r) for r in rows],
+  }
+  payload = (
+      json.dumps(envelope, ensure_ascii=False, separators=(",", ":")) + "\n"
+  ).encode("utf-8")
+  flags = (
+      os.O_RDWR
+      | os.O_CREAT
+      | os.O_EXCL
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+  )
+  fd: int | None = os.open(tmp_path, flags, 0o600)
+  locked = False
+  published = False
+  try:
+    if hasattr(os, "fchmod"):
+      os.fchmod(fd, 0o600)
+    view = memoryview(payload)
+    written = 0
+    while written < len(payload):
+      n = os.write(fd, view[written:])
+      if n <= 0:
+        raise OSError(errno.EIO, "Short write staging outbox batch")
+      written += n
+    if fcntl is not None:
+      fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      locked = True
+    finfo = os.fstat(fd)
+    os.replace(tmp_path, inflight_path)
+    published = True
+    if fcntl is None:
+      os.close(fd)
+      fd = None
+    handle = OutboxHandle(
+        path=inflight_path,
+        pending_path=pending_path,
+        batch_id=batch_id,
+        lock_fd=fd,
+        ino=finfo.st_ino,
+        dev=finfo.st_dev,
+    )
+    fd = None
+    return handle
+  except BaseException:
+    if not published:
+      try:
+        os.unlink(tmp_path)
+      except OSError:
+        pass
+    if fd is not None:
+      if locked and fcntl is not None:
+        try:
+          fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+          pass
+      try:
+        os.close(fd)
+      except OSError:
+        pass
+    raise
+
+
+def discard_inflight_outbox(handle: OutboxHandle) -> None:
+  """Unlinks an in-flight outbox batch after publish success or clean CAS rollback."""
+  try:
+    _unlink_regular_matching_inode(handle.path, ino=handle.ino, dev=handle.dev)
+  finally:
+    _close_outbox_fd(handle)
+
+
+def promote_inflight_outbox_to_pending(handle: OutboxHandle) -> Path:
+  """Promotes a failed in-flight outbox batch to durable pending recovery status."""
+  target = handle.path
+  try:
+    try:
+      st = os.lstat(handle.path)
+      same_inode = stat.S_ISREG(st.st_mode) and (
+          handle.ino is None
+          or handle.dev is None
+          or (st.st_ino == handle.ino and st.st_dev == handle.dev)
+      )
+      if same_inode and not os.path.islink(handle.pending_path):
+        os.replace(handle.path, handle.pending_path)
+        target = handle.pending_path
+    except OSError:
+      pass
+  finally:
+    _close_outbox_fd(handle)
+  return target
+
+
+def sanitize_outbox_rows_for_privacy(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    source_privacy_mode: str | None,
+    active_privacy_mode: str | None,
+    max_row_bytes: int = 512 * 1024,
+) -> list[dict[str, Any]]:
+  """Scrubs full-mode outbox rows when drained under ``metadata_only``."""
+  copied = [dict(r) for r in rows]
+  if active_privacy_mode != "metadata_only" or source_privacy_mode == "metadata_only":
+    return copied
+  out: list[dict[str, Any]] = []
+  for row in copied:
+    raw_content = row.get("content")
+    content_obj: Any = None
+    if isinstance(raw_content, str) and raw_content:
+      try:
+        content_obj = json.loads(raw_content)
+      except ValueError:
+        content_obj = {"text": raw_content}
+    elif raw_content is not None:
+      content_obj = raw_content
+
+    raw_attrs = row.get("attributes")
+    attrs_obj: dict[str, Any] = {}
+    if isinstance(raw_attrs, str) and raw_attrs:
+      try:
+        parsed_attrs = json.loads(raw_attrs)
+        if isinstance(parsed_attrs, dict):
+          attrs_obj = parsed_attrs
+      except ValueError:
+        attrs_obj = {}
+    elif isinstance(raw_attrs, dict):
+      attrs_obj = dict(raw_attrs)
+    attrs_obj["privacy_mode"] = "metadata_only"
+
+    raw_err = row.get("error_message")
+    err_str = str(raw_err) if raw_err is not None else None
+    filtered_content, filtered_attrs, filtered_err = (
+        sanitize_mod.apply_privacy_mode(
+            content_obj, attrs_obj, err_str, "metadata_only"
+        )
+    )
+    row["content"] = (
+        None
+        if filtered_content is None
+        else json.dumps(filtered_content, ensure_ascii=False, separators=(",", ":"))
+    )
+    row["content_parts"] = []
+    row["attributes"] = json.dumps(
+        filtered_attrs if isinstance(filtered_attrs, dict) else {},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    row["error_message"] = filtered_err
+    out.append(sanitize_mod.fit_row_bytes(row, max_row_bytes))
+  return out
+
+
+def _build_outbox_target_cfg(cfg: Any, env: Mapping[str, Any]) -> Any:
+  dest = env.get("destination")
+  dest_map = dest if isinstance(dest, Mapping) else {}
+  return types.SimpleNamespace(
+      gcp_project=str(
+          dest_map.get("project")
+          if dest_map.get("project") is not None
+          else getattr(cfg, "gcp_project", "") or ""
+      ),
+      dataset=str(
+          dest_map.get("dataset")
+          if dest_map.get("dataset") is not None
+          else getattr(cfg, "dataset", "") or ""
+      ),
+      table=str(
+          dest_map.get("table")
+          if dest_map.get("table") is not None
+          else getattr(cfg, "table", "agent_events") or "agent_events"
+      ),
+      location=str(
+          dest_map.get("location")
+          if dest_map.get("location") is not None
+          else getattr(cfg, "location", "US") or "US"
+      ),
+      auto_create_table=bool(
+          dest_map.get(
+              "auto_create_table", getattr(cfg, "auto_create_table", True)
+          )
+      ),
+      dry_run=bool(env.get("dry_run", getattr(cfg, "dry_run", False))),
+      spool_dir=str(getattr(cfg, "spool_dir", "") or ""),
+      batch_size=int(getattr(cfg, "batch_size", 200) or 200),
+      max_batch_bytes=int(
+          getattr(cfg, "max_batch_bytes", 3 * 1024 * 1024) or 3 * 1024 * 1024
+      ),
+      max_row_bytes=int(
+          getattr(cfg, "max_row_bytes", 512 * 1024) or 512 * 1024
+      ),
+      privacy_mode=str(getattr(cfg, "privacy_mode", "full") or "full"),
+  )
+
+
+def _outbox_matches_cfg_destination(cfg: Any, env: Mapping[str, Any]) -> bool:
+  if bool(env.get("dry_run", False)) != bool(getattr(cfg, "dry_run", False)):
+    return False
+  dest = env.get("destination")
+  dest_map = dest if isinstance(dest, Mapping) else {}
+  return (
+      str(dest_map.get("project") or "") == str(getattr(cfg, "gcp_project", "") or "")
+      and str(dest_map.get("dataset") or "") == str(getattr(cfg, "dataset", "") or "")
+      and str(dest_map.get("table") or "agent_events")
+      == str(getattr(cfg, "table", "agent_events") or "agent_events")
+  )
+
+
+def drain_pending_outbox(
+    state_dir: str | os.PathLike[str],
+    cfg: Any,
+    *,
+    conversation_id: str | None = None,
+    enqueue_fn: Callable[[Any, list[dict[str, Any]]], Any] | None = None,
+    match_all_destinations: bool = False,
+    inflight_stale_s: float = _OUTBOX_INFLIGHT_STALE_S,
+    exclude_paths: Collection[Path] | None = None,
+) -> dict[str, int]:
+  """Publishes surviving durable outbox batches into spool idempotently."""
+  summary = {
+      "recovered_files": 0,
+      "recovered_rows": 0,
+      "failed_files": 0,
+      "skipped_files": 0,
+  }
+  target = Path(state_dir).expanduser()
+  if not os.path.lexists(target):
+    return summary
+  directory = ensure_private_dir(target)
+  filter_digest = (
+      _conv_digest(conversation_id or "default")
+      if conversation_id is not None
+      else None
+  )
+  excluded_names = {Path(p).name for p in (exclude_paths or ())}
+
+  candidates: list[tuple[str, Path, bool, bool, str]] = []
+  for entry in sorted(os.listdir(directory)):
+    if entry in excluded_names:
+      continue
+    pm = _OUTBOX_PENDING_FILE_RE.match(entry)
+    if pm is not None:
+      digest, batch_id = pm.group(1), pm.group(2)
+      if filter_digest is None or digest == filter_digest:
+        candidates.append((batch_id, directory / entry, False, False, entry))
+      continue
+    im = _OUTBOX_INFLIGHT_FILE_RE.match(entry)
+    if im is not None:
+      digest, batch_id = im.group(1), im.group(2)
+      if filter_digest is None or digest == filter_digest:
+        candidates.append((batch_id, directory / entry, True, False, entry))
+      continue
+    cm = _OUTBOX_CLAIM_FILE_RE.match(entry)
+    if cm is not None:
+      orig_name, digest, batch_id = cm.group(1), cm.group(2), cm.group(3)
+      if filter_digest is None or digest == filter_digest:
+        candidates.append((batch_id, directory / entry, False, True, orig_name))
+  candidates.sort(key=lambda item: (item[0], item[2], item[3], item[1].name))
+  if not candidates:
+    return summary
+
+  spool_mod = None
+  if enqueue_fn is None:
+    spool_mod = importlib.import_module(f"{_pkg}.spool" if _pkg else "spool")
+
+  open_flags = (
+      os.O_RDWR
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+      | getattr(os, "O_NONBLOCK", 0)
+  )
+  now = time.time()
+  active_privacy = str(getattr(cfg, "privacy_mode", "full") or "full")
+  active_dry_run = bool(getattr(cfg, "dry_run", False))
+  max_row_bytes = int(getattr(cfg, "max_row_bytes", 512 * 1024) or 512 * 1024)
+
+  for batch_id, path, is_inflight, is_claim, claim_base_name in candidates:
+    if fcntl is not None:
+      fd: int | None = None
+      locked = False
+      try:
+        try:
+          fd = os.open(path, open_flags)
+        except FileNotFoundError:
+          continue
+        except OSError as exc:
+          summary["failed_files"] += 1
+          append_error_log(
+              directory, f"Outbox open error ({path.name}): {exc}"
+          )
+          continue
+        try:
+          fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+          locked = True
+        except BlockingIOError:
+          continue
+        finfo = os.fstat(fd)
+        if not stat.S_ISREG(finfo.st_mode):
+          summary["skipped_files"] += 1
+          continue
+        euid = _euid()
+        if euid is not None and finfo.st_uid != euid:
+          summary["failed_files"] += 1
+          continue
+        if is_claim and (now - finfo.st_mtime) < inflight_stale_s:
+          continue
+        try:
+          pinfo = os.lstat(path)
+        except FileNotFoundError:
+          continue
+        if (
+            not stat.S_ISREG(pinfo.st_mode)
+            or pinfo.st_ino != finfo.st_ino
+            or pinfo.st_dev != finfo.st_dev
+        ):
+          continue
+        if finfo.st_size > _MAX_OUTBOX_BYTES:
+          summary["skipped_files"] += 1
+          _unlink_regular_matching_inode(
+              path, ino=finfo.st_ino, dev=finfo.st_dev
+          )
+          continue
+        chunks: list[bytes] = []
+        os.lseek(fd, 0, os.SEEK_SET)
+        total_read = 0
+        oversized = False
+        while True:
+          chunk = os.read(fd, 65536)
+          if not chunk:
+            break
+          total_read += len(chunk)
+          if total_read > _MAX_OUTBOX_BYTES:
+            oversized = True
+            break
+          chunks.append(chunk)
+        if oversized:
+          summary["skipped_files"] += 1
+          _unlink_regular_matching_inode(
+              path, ino=finfo.st_ino, dev=finfo.st_dev
+          )
+          continue
+        raw_bytes = b"".join(chunks)
+        try:
+          env = json.loads(raw_bytes.decode("utf-8"))
+        except Exception:
+          summary["skipped_files"] += 1
+          _unlink_regular_matching_inode(
+              path, ino=finfo.st_ino, dev=finfo.st_dev
+          )
+          continue
+        if not isinstance(env, dict):
+          summary["skipped_files"] += 1
+          _unlink_regular_matching_inode(
+              path, ino=finfo.st_ino, dev=finfo.st_dev
+          )
+          continue
+        raw_rows = env.get("rows")
+        if not isinstance(raw_rows, list) or not raw_rows or not all(
+            isinstance(r, Mapping) for r in raw_rows
+        ):
+          summary["skipped_files"] += 1
+          _unlink_regular_matching_inode(
+              path, ino=finfo.st_ino, dev=finfo.st_dev
+          )
+          continue
+        env_dry_run = bool(env.get("dry_run", False))
+        if env_dry_run != active_dry_run:
+          continue
+        if conversation_id is None and not match_all_destinations:
+          if not _outbox_matches_cfg_destination(cfg, env):
+            continue
+        target_cfg = _build_outbox_target_cfg(cfg, env)
+        if not target_cfg.dry_run and (
+            not target_cfg.gcp_project or not target_cfg.dataset
+        ):
+          continue
+        safe_rows = sanitize_outbox_rows_for_privacy(
+            raw_rows,
+            source_privacy_mode=str(env.get("privacy_mode") or "full"),
+            active_privacy_mode=active_privacy,
+            max_row_bytes=max_row_bytes,
+        )
+        eff_batch_id = str(env.get("batch_id") or batch_id)
+        try:
+          if enqueue_fn is not None:
+            enqueue_fn(target_cfg, safe_rows)
+          else:
+            assert spool_mod is not None
+            spool_mod.enqueue_rows(target_cfg, safe_rows, batch_id=eff_batch_id)
+        except Exception as exc:
+          summary["failed_files"] += 1
+          append_error_log(
+              directory,
+              f"Outbox replay enqueue error ({type(exc).__name__}): {exc}",
+          )
+          continue
+        _unlink_regular_matching_inode(
+            path, ino=finfo.st_ino, dev=finfo.st_dev
+        )
+        summary["recovered_files"] += 1
+        summary["recovered_rows"] += len(safe_rows)
+      finally:
+        if fd is not None:
+          if locked:
+            try:
+              fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+              pass
+          try:
+            os.close(fd)
+          except OSError:
+            pass
+    else:
+      try:
+        st_info = os.lstat(path)
+      except FileNotFoundError:
+        continue
+      except OSError as exc:
+        summary["failed_files"] += 1
+        append_error_log(directory, f"Outbox stat error ({path.name}): {exc}")
+        continue
+      if stat.S_ISLNK(st_info.st_mode):
+        summary["failed_files"] += 1
+        append_error_log(
+            directory, f"Outbox open error ({path.name}): refusing symlink"
+        )
+        continue
+      if not stat.S_ISREG(st_info.st_mode):
+        summary["skipped_files"] += 1
+        continue
+      euid = _euid()
+      if euid is not None and st_info.st_uid != euid:
+        summary["failed_files"] += 1
+        append_error_log(
+            directory,
+            f"Outbox ownership error ({path.name}): uid {st_info.st_uid} != {euid}",
+        )
+        continue
+      if (is_inflight or is_claim) and (now - st_info.st_mtime) < inflight_stale_s:
+        continue
+      claim_path = (
+          directory
+          / f".claim-{claim_base_name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+      )
+      try:
+        os.replace(path, claim_path)
+      except FileNotFoundError:
+        continue
+      except OSError as exc:
+        summary["failed_files"] += 1
+        append_error_log(directory, f"Outbox claim error ({path.name}): {exc}")
+        continue
+      try:
+        if os.utime in getattr(os, "supports_follow_symlinks", ()):
+          os.utime(claim_path, None, follow_symlinks=False)
+        elif not os.path.islink(claim_path):
+          os.utime(claim_path, None)
+      except (OSError, NotImplementedError):
+        pass
+      restore_claim = True
+      try:
+        parsed_env = _read_json_nofollow(
+            claim_path,
+            max_bytes=_MAX_OUTBOX_BYTES,
+            raise_on_io_error=True,
+        )
+        if not isinstance(parsed_env, dict):
+          summary["skipped_files"] += 1
+          restore_claim = False
+          continue
+        raw_rows = parsed_env.get("rows")
+        if not isinstance(raw_rows, list) or not raw_rows or not all(
+            isinstance(r, Mapping) for r in raw_rows
+        ):
+          summary["skipped_files"] += 1
+          restore_claim = False
+          continue
+        env_dry_run = bool(parsed_env.get("dry_run", False))
+        if env_dry_run != active_dry_run:
+          continue
+        if conversation_id is None and not match_all_destinations:
+          if not _outbox_matches_cfg_destination(cfg, parsed_env):
+            continue
+        target_cfg = _build_outbox_target_cfg(cfg, parsed_env)
+        if not target_cfg.dry_run and (
+            not target_cfg.gcp_project or not target_cfg.dataset
+        ):
+          continue
+        safe_rows = sanitize_outbox_rows_for_privacy(
+            raw_rows,
+            source_privacy_mode=str(parsed_env.get("privacy_mode") or "full"),
+            active_privacy_mode=active_privacy,
+            max_row_bytes=max_row_bytes,
+        )
+        eff_batch_id = str(parsed_env.get("batch_id") or batch_id)
+        if enqueue_fn is not None:
+          enqueue_fn(target_cfg, safe_rows)
+        else:
+          assert spool_mod is not None
+          spool_mod.enqueue_rows(target_cfg, safe_rows, batch_id=eff_batch_id)
+        restore_claim = False
+        summary["recovered_files"] += 1
+        summary["recovered_rows"] += len(safe_rows)
+      except _OversizedStateFileError:
+        summary["skipped_files"] += 1
+        restore_claim = False
+      except Exception as exc:
+        summary["failed_files"] += 1
+        append_error_log(
+            directory,
+            f"Outbox replay enqueue error ({type(exc).__name__}): {exc}",
+        )
+      finally:
+        if restore_claim:
+          try:
+            if os.utime in getattr(os, "supports_follow_symlinks", ()):
+              os.utime(
+                  claim_path,
+                  ns=(st_info.st_atime_ns, st_info.st_mtime_ns),
+                  follow_symlinks=False,
+              )
+            elif not os.path.islink(claim_path):
+              os.utime(
+                  claim_path, ns=(st_info.st_atime_ns, st_info.st_mtime_ns)
+              )
+          except (OSError, NotImplementedError):
+            pass
+          try:
+            os.replace(claim_path, path)
+          except OSError:
+            pass
+        else:
+          try:
+            os.unlink(claim_path)
+          except OSError:
+            pass
+
+  return summary
 
 
 @contextlib.contextmanager
@@ -1022,13 +1816,13 @@ def locked_conversation_state(
     _drop_text_for_privacy_mode(state, privacy_mode)
     yield state
     if write_back:
-      _drop_text_for_privacy_mode(state, privacy_mode)
-      _write_state_atomic(state_path, state)
-      if os.path.lexists(replay_path) and not os.path.islink(replay_path):
-        try:
-          os.unlink(replay_path)
-        except OSError:
-          pass
+      commit_locked_state(
+          state_dir,
+          conversation_id,
+          state,
+          privacy_mode=privacy_mode,
+          unlink_replay=True,
+      )
   finally:
     if lock_fd is not None:
       if acquired and fcntl is not None:
@@ -1576,6 +2370,55 @@ def cleanup_stale_states(
           removed += 1
       except OSError:
         continue
+
+    for entry in os.listdir(directory):
+      if (
+          _OUTBOX_PENDING_FILE_RE.match(entry) is None
+          and _OUTBOX_INFLIGHT_FILE_RE.match(entry) is None
+          and _OUTBOX_CLAIM_FILE_RE.match(entry) is None
+      ):
+        continue
+      opath = directory / entry
+      try:
+        ost = os.lstat(opath)
+      except OSError:
+        continue
+      if not stat.S_ISREG(ost.st_mode) or ost.st_mtime >= cutoff:
+        continue
+      if fcntl is not None:
+        ofd: int | None = None
+        olocked = False
+        try:
+          ofd = os.open(opath, lock_open_flags)
+          fcntl.flock(ofd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+          olocked = True
+          oinfo = os.fstat(ofd)
+          if (
+              stat.S_ISREG(oinfo.st_mode)
+              and oinfo.st_mtime < cutoff
+              and _unlink_regular_matching_inode(
+                  opath, ino=oinfo.st_ino, dev=oinfo.st_dev
+              )
+          ):
+            removed += 1
+        except (BlockingIOError, OSError):
+          continue
+        finally:
+          if ofd is not None:
+            if olocked:
+              try:
+                fcntl.flock(ofd, fcntl.LOCK_UN)
+              except OSError:
+                pass
+            try:
+              os.close(ofd)
+            except OSError:
+              pass
+      else:
+        if _unlink_regular_matching_inode(
+            opath, ino=ost.st_ino, dev=ost.st_dev
+        ):
+          removed += 1
   except OSError:
     pass
   return removed

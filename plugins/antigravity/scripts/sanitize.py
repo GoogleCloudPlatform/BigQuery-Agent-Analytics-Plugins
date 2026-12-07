@@ -468,6 +468,7 @@ _METADATA_ONLY_DROP_KEYS: frozenset[str] = frozenset({
     "stdout",
     "stderr",
     "output",
+    "preview",
     "command",
     "media",
     "cwd",

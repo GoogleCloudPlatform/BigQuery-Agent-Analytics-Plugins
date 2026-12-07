@@ -6694,6 +6694,46 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertIn("Cookie: sid=[REDACTED];", out)
         self.assertIn(log_line, out)
 
+  def test_metadata_only_drops_truncated_preview_and_keeps_byte_count(
+      self,
+  ) -> None:
+    import schema as schema_mod  # noqa: PLC0415
+    import state as state_mod  # noqa: PLC0415
+
+    secret = "SECRET_PREVIEW_XYZ"
+    full_row = schema_mod.make_row(
+        event_type="USER_MESSAGE_RECEIVED",
+        session_id="sess-preview",
+        invocation_id="inv-1",
+        trace_id="0" * 32,
+        span_id="1" * 16,
+        content={"prompt": f"{secret} " + ("padding " * 150)},
+        attributes={"extra": f"{secret} " + ("attrpad " * 150)},
+        privacy_mode="full",
+        max_row_bytes=900,
+    )
+    self.assertTrue(full_row["is_truncated"])
+    full_content = json.loads(str(full_row["content"]))
+    self.assertTrue(full_content.get("truncated"))
+    self.assertIn(secret, str(full_content.get("preview") or ""))
+
+    scrubbed_rows = state_mod.sanitize_outbox_rows_for_privacy(
+        [full_row],
+        source_privacy_mode="full",
+        active_privacy_mode="metadata_only",
+    )
+    self.assertEqual(len(scrubbed_rows), 1)
+    scrubbed = scrubbed_rows[0]
+    self.assertNotIn(secret, json.dumps(scrubbed))
+    scrubbed_content = json.loads(str(scrubbed["content"]))
+    self.assertTrue(scrubbed_content.get("truncated"))
+    self.assertIn("original_chars", scrubbed_content)
+    self.assertNotIn("preview", scrubbed_content)
+    self.assertGreater(int(scrubbed_content.get("preview_bytes") or 0), 0)
+    scrubbed_attrs = json.loads(str(scrubbed["attributes"]))
+    self.assertEqual(scrubbed_attrs.get("privacy_mode"), "metadata_only")
+    self.assertNotIn("preview", scrubbed_attrs)
+
 
 if __name__ == "__main__":
   unittest.main()
