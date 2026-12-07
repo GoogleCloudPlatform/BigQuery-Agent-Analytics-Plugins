@@ -2540,6 +2540,82 @@ def handle_hook(
           ),
           extra_exec_fps=extra_fps,
       )
+
+    def _split_and_emit_undrained_prior_steps(
+        steps: list[dict[str, Any]],
+        prev_stopped: Mapping[str, Any],
+        *,
+        cur_path_hash: str,
+        split_if_no_user: bool = False,
+    ) -> tuple[list[dict[str, Any]], int]:
+      if not steps or not prev_stopped:
+        return steps, 0
+      prev_tx = str(prev_stopped.get("tx") or "")
+      p_inv = str(prev_stopped.get("i") or "")
+      p_trace = str(prev_stopped.get("t") or "")
+      p_span = str(prev_stopped.get("s") or "")
+      if (
+          not prev_tx
+          or prev_tx != cur_path_hash
+          or not p_inv
+          or not state_mod._is_hex_hash(p_trace)
+          or not state_mod._is_hex_hash(p_span)
+      ):
+        return steps, 0
+      first_u_pos = next(
+          (
+              idx
+              for idx, step in enumerate(steps)
+              if str(step.get("type") or "").upper() == "USER_INPUT"
+          ),
+          None,
+      )
+      if first_u_pos is None:
+        if not split_if_no_user:
+          return steps, 0
+        prior_steps = list(steps)
+        remaining_steps: list[dict[str, Any]] = []
+      elif first_u_pos == 0:
+        return steps, 0
+      else:
+        prior_steps = list(steps[:first_u_pos])
+        remaining_steps = list(steps[first_u_pos:])
+      prior_meta: list[dict[str, int | None]] = []
+      prior_rows = transcript_mod.steps_to_rows(
+          prior_steps,
+          cfg,
+          conversation_id,
+          invocation_id=p_inv,
+          trace_id=p_trace,
+          parent_span_id=p_span,
+          emitted_steps=emitted_steps,
+          emitted_planner_steps=emitted_planner_steps,
+          step_tool_meta=step_tool_meta,
+          pending_planner_tool_names=pending_planner_tool_names,
+          planner_call_indices=[],
+          planner_call_inferred=[],
+          emitted_planner_meta=prior_meta,
+          hook_context=payload,
+      )
+      _record_completed_turn_calls(
+          prior_steps,
+          prior_meta,
+          last_turn_completed_calls,
+          privacy_mode=cfg.privacy_mode,
+          sanitize_mod=state_mod.sanitize_mod,
+          fallback_model=model_name,
+          execution_id="",
+          invocation_id=p_inv,
+          user_hash="",
+          user_hash_fn=transcript_mod.user_input_hash,
+      )
+      rows.extend(prior_rows)
+      max_step = 0
+      for s in prior_steps:
+        s_idx = state_mod._sanitize_step_index(s.get("step_index"))
+        if s_idx is not None:
+          max_step = max(max_step, s_idx + 1)
+      return remaining_steps, max_step
     step_tool_meta: dict[str, Any] = st.setdefault("step_tool_meta", {})
     completed_spans: dict[str, Any] = st.setdefault("completed_tool_spans", {})
     pending_planner_tool_names: list[str] = [
@@ -3691,6 +3767,12 @@ def handle_hook(
             (uhash or preseed_hash) if is_adopt_backlog_continuation else uhash
         )
         st["turn_execution_id"] = str(extra_1p.get("execution_id") or "")[:128]
+        prev_stopped_for_backlog = (
+            dict(st.get("last_stopped_turn"))
+            if not (is_adopt_preseeded or is_adopt_backlog_continuation)
+            and isinstance(st.get("last_stopped_turn"), Mapping)
+            else {}
+        )
         if not (is_adopt_preseeded or is_adopt_backlog_continuation):
           st["last_stopped_turn"] = {}
           st["turn_had_post_inv"] = False
@@ -3745,6 +3827,14 @@ def handle_hook(
           pending_planner_tool_names.clear()
           prior_turn_planner_floor = 0
           st["turn_transcript_rotated"] = True
+        elif prev_stopped_for_backlog and new_steps:
+          new_steps, drained_floor = _split_and_emit_undrained_prior_steps(
+              new_steps,
+              prev_stopped_for_backlog,
+              cur_path_hash=pre_cur_path_hash,
+              split_if_no_user=True,
+          )
+          prior_turn_planner_floor = max(prior_turn_planner_floor, drained_floor)
         _update_last_assistant_from_steps(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
         )
@@ -6231,6 +6321,11 @@ def handle_hook(
               c for c in last_turn_completed_calls if c.get("x") and c.get("i")
           ]
           _snapshot_prior_turn_identity()
+          prev_stopped_post_backlog = (
+              dict(last_stopped)
+              if isinstance(last_stopped, Mapping)
+              else {}
+          )
           st["turn_active"] = True
           st["turn_execution_id"] = exec_id_str[:128]
           st["turn_user_hash"] = raw_post_user_hash
@@ -6247,6 +6342,7 @@ def handle_hook(
               else ""
           )
         else:
+          prev_stopped_post_backlog = {}
           st["turn_had_post_inv"] = True
         if model_call_num is not None:
           st["current_call_index"] = model_call_num
@@ -6310,6 +6406,41 @@ def handle_hook(
               str(st.get("transcript_path_hash") or ""),
           )
           st["turn_transcript_rotated"] = True
+        elif (
+            is_stopped_state
+            and not stop_tx_rotated
+            and prev_stopped_post_backlog
+            and new_steps
+        ):
+          post_cur_sig, post_out_sig_cur = _content_sigs(
+              model_output,
+              model_thinking,
+              privacy_mode=cfg.privacy_mode,
+              sanitize_mod=state_mod.sanitize_mod,
+          )
+          post_tel_cur = _extract_call_telemetry(
+              payload,
+              fallback_model=str(payload.get("modelName") or model_name or ""),
+          )
+          split_headless = bool(model_output) and not _has_unemitted_planner_response_match(
+              new_steps,
+              emitted_steps=emitted_steps,
+              min_step_idx=None,
+              model_output=model_output,
+              model_thinking=model_thinking,
+              cur_full_sig=post_cur_sig,
+              cur_out_sig=post_out_sig_cur,
+              cur_telemetry=post_tel_cur,
+              fallback_model=model_name,
+              privacy_mode=cfg.privacy_mode,
+              sanitize_mod=state_mod.sanitize_mod,
+          )
+          new_steps, _ = _split_and_emit_undrained_prior_steps(
+              new_steps,
+              prev_stopped_post_backlog,
+              cur_path_hash=str(st.get("transcript_path_hash") or ""),
+              split_if_no_user=split_headless,
+          )
         prior_emitted_floor = (
             (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0
         )
@@ -6760,6 +6891,7 @@ def handle_hook(
         backup_text = ""
         backup_bytes = 0
         backup_truncated = False
+        stop_undrained_tx_hash = ""
         new_steps = []
         stop_planner_meta = []
       else:
@@ -6768,6 +6900,7 @@ def handle_hook(
             state_mod.path_hash(transcript_path) if transcript_path else ""
         )
         stop_tx_path = transcript_path
+        stop_undrained_tx_hash = ""
         if (
             bool(st.get("turn_transcript_rotated", False))
             and stop_in_hash
@@ -6776,6 +6909,8 @@ def handle_hook(
             and stop_in_hash in (st.get("prior_transcript_path_hashes") or ())
         ):
           stop_tx_path = str(st.get("transcript_path") or "")
+          if not stop_tx_path:
+            stop_undrained_tx_hash = stop_prev_path_hash
         new_steps = _tail_transcript_into_state(
             st,
             stop_tx_path,
@@ -7010,6 +7145,7 @@ def handle_hook(
             "fb_event_id": "",
             **({"uh": str(st.get("turn_user_hash") or "")} if st.get("turn_user_hash") else {}),
             **({"dr": True} if cfg.dry_run else {}),
+            **({"tx": stop_undrained_tx_hash} if stop_undrained_tx_hash else {}),
         }
         _snapshot_prior_turn_identity(extra_exec_id=stop_exec_id)
         st["turn_had_post_inv"] = False

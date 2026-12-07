@@ -32209,8 +32209,8 @@ class TestParityAndTranscript(unittest.TestCase):
           drainer_fn=lambda _c: False,
       )
 
-    # P1: different prompts, empty transcripts, PostInvocation(tx_a, exec-2)
-    #     then Stop(tx_b) -> LLM + AGENT @ inv-2 "reply 2".
+    # Different prompts with empty transcripts and stale PostInvocation path ->
+    # LLM + AGENT under inv-2 with "reply 2".
     cid_p1 = "conv-rot-p1"
     p1_a = self.root / "rot_p1_a.jsonl"
     p1_b = self.root / "rot_p1_b.jsonl"
@@ -32233,7 +32233,8 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(agent_p1[0]["invocation_id"], f"{cid_p1}:inv-2")
     self.assertIn("reply 2", str(agent_p1[0]["content"]))
 
-    # V3e: same prompt "continue", tx_b empty at Stop(tx_b) -> "reply 2" @ inv-2.
+    # Repeated prompt "continue" with empty active transcript at Stop(tx_b) ->
+    # "reply 2" under inv-2, never "reply 1".
     cid_v3e = "conv-rot-v3e"
     v3e_a = self.root / "rot_v3e_a.jsonl"
     v3e_b = self.root / "rot_v3e_b.jsonl"
@@ -32258,7 +32259,7 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertTrue(all("reply 2" in str(r["content"]) for r in inv2_v3e if r["event_type"] in ("LLM_RESPONSE", "AGENT_RESPONSE")))
     self.assertFalse(any("reply 1" in str(r.get("content") or "") for r in rows_v3e))
 
-    # V3s & P1c: Stop arrives with stale tx_a after PostInvocation(tx_a, exec-2).
+    # Stale Stop path carrying pre-rotation transcript (same and distinct prompts).
     for tag, p1_txt, p2_txt in (("v3s", "continue", "continue"), ("p1c", "hello 1", "hello 2")):
       with self.subTest(case=tag):
         cid_s = f"conv-rot-{tag}"
@@ -32287,8 +32288,8 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertFalse(any("reply 1" in str(r.get("content") or "") for r in inv2_rows))
         self.assertTrue(any("reply 2" in str(r.get("content") or "") for r in inv2_rows if r["event_type"] == "AGENT_RESPONSE"))
 
-    # P1d: PostInvocation(tx_a, exec-2, modelOutput="reply 2"), no Stop, then
-    #      PreInvocation(tx_b, exec-3) -> "reply 2" stays under inv-2 (never inv-3).
+    # Stale PostInvocation path without Stop followed by next PreInvocation ->
+    # "reply 2" stays under inv-2 (never attributed to inv-3).
     cid_p1d = "conv-rot-p1d"
     d_a = self.root / "rot_p1d_a.jsonl"
     d_b = self.root / "rot_p1d_b.jsonl"
@@ -32305,8 +32306,8 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual([r["invocation_id"] for r in rows_d_post if r["event_type"] == "LLM_RESPONSE"], [f"{cid_p1d}:inv-2"])
     self.assertEqual([r for r in rows_d_pre3 if r.get("invocation_id") == f"{cid_p1d}:inv-3" and r["event_type"] == "LLM_RESPONSE"], [])
 
-    # P2e: late Turn-1 PostInvocation(tx_a, exec-1) after PreInvocation(tx_b, exec-2)
-    #      with tx_a flushed after Turn-2 Pre -> dropped, zero "reply 1".
+    # Late Turn-1 PostInvocation after Turn-2 PreInvocation with tx_a flushed ->
+    # dropped with zero rows.
     cid_p2e = "conv-rot-p2e"
     e_a = self.root / "rot_p2e_a.jsonl"
     e_b = self.root / "rot_p2e_b.jsonl"
@@ -32325,9 +32326,9 @@ class TestParityAndTranscript(unittest.TestCase):
     fire(cid_p2e, "PostInvocation", tx=e_a, rows_out=rows_p2e, invocationNum=0, executionId="exec-1", modelOutput="reply 1")
     self.assertEqual(rows_p2e, [])
 
-    # P5: A -> B -> A rotated back with repeated prompt "continue": late Turn-2
-    #     PostInvocation(tx_b, exec-2) dropped; stale-path Turn-3 Post(tx_b, exec-3)
-    #     and Stop(tx_b) emit "reply 3" @ inv-3 cleanly (never "reply 2").
+    # A -> B -> A rotated back with repeated prompt "continue": late Turn-2
+    # PostInvocation(tx_b, exec-2) dropped; stale-path Turn-3 Post(tx_b, exec-3)
+    # and Stop(tx_b) emit "reply 3" under inv-3 cleanly (never "reply 2").
     cid_p5 = "conv-rot-p5"
     p5_a = self.root / "rot_p5_a.jsonl"
     p5_b = self.root / "rot_p5_b.jsonl"
@@ -32411,9 +32412,143 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(h_alias, h_real)
     self.assertNotEqual(h_alias, h_target)
 
-    # 5. Embedded NUL byte fails closed without raising ValueError.
+    # Embedded NUL byte fails closed without raising ValueError.
     h_nul = state._canonical_root_hash("/tmp/bad\x00root")
     self.assertEqual(h_nul, state.path_hash("/tmp/bad\x00root"))
+
+  def test_metadata_only_stale_stop_drains_trailing_steps_under_prior_invocation(
+      self,
+  ) -> None:
+    ws = self.root / "ws_meta_stale_stop"
+    ws.mkdir(parents=True)
+    env = {**self._hook_env("meta_stale_stop"), "BQAA_PRIVACY_MODE": "metadata_only"}
+
+    def fire(
+        cid: str,
+        event: str,
+        *,
+        tx: Path,
+        rows_out: list[dict[str, object]] | None = None,
+        **extra: object,
+    ) -> None:
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tx),
+              **extra,
+          },
+          env=env,
+          enqueue_fn=(
+              (lambda _c, r: rows_out.extend(r))
+              if rows_out is not None
+              else (lambda _c, _r: None)
+          ),
+          drainer_fn=lambda _c: False,
+      )
+
+    for mode in ("with_pre3", "post_only_t3"):
+      with self.subTest(mode=mode):
+        cid = f"conv-meta-stale-stop-{mode}"
+        tx_a = self.root / f"meta_stale_{mode}_a.jsonl"
+        tx_b = self.root / f"meta_stale_{mode}_b.jsonl"
+        tx_a.write_text("", encoding="utf-8")
+        tx_b.write_text("", encoding="utf-8")
+
+        # Turn 1 on tx_a.
+        fire(cid, "PreInvocation", tx=tx_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1")
+        fire(cid, "PostInvocation", tx=tx_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1", modelOutput="reply 1")
+        fire(cid, "Stop", tx=tx_a, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+        # Turn 2 rotates to tx_b, emits 8-byte reply, appends 14-byte trailing
+        # planner step, then receives Stop carrying stale tx_a.
+        fire(cid, "PreInvocation", tx=tx_b, invocationNum=0, executionId="exec-2", lastUserInput="hello 2")
+        tx_b.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hello 2"})
+            + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 2a"})
+            + "\n",
+            encoding="utf-8",
+        )
+        fire(cid, "PostInvocation", tx=tx_b, invocationNum=0, executionId="exec-2", lastUserInput="hello 2", modelOutput="reply 2a")
+        with tx_b.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 2,
+                  "type": "PLANNER_RESPONSE",
+                  "content": "reply 2b-final",
+              })
+              + "\n"
+          )
+        rows_stop2: list[dict[str, object]] = []
+        fire(cid, "Stop", tx=tx_a, rows_out=rows_stop2, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        self.assertTrue(
+            any(
+                r["event_type"] == "INVOCATION_COMPLETED"
+                and r["invocation_id"] == f"{cid}:inv-2"
+                for r in rows_stop2
+            )
+        )
+
+        # Turn 3 opens tx_b: trailing 14-byte Turn-2 step MUST land on inv-2,
+        # while Turn 3 emits only its own 7-byte reply on inv-3.
+        rows_t3: list[dict[str, object]] = []
+        if mode == "with_pre3":
+          fire(cid, "PreInvocation", tx=tx_b, rows_out=rows_t3, invocationNum=0, executionId="exec-3", lastUserInput="hello 3")
+          with tx_b.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({"step_index": 3, "type": "USER_INPUT", "content": "hello 3"})
+                + "\n"
+                + json.dumps({"step_index": 4, "type": "PLANNER_RESPONSE", "content": "reply 3"})
+                + "\n"
+            )
+          fire(cid, "PostInvocation", tx=tx_b, rows_out=rows_t3, invocationNum=0, executionId="exec-3", lastUserInput="hello 3", modelOutput="reply 3")
+        else:
+          fire(cid, "PostInvocation", tx=tx_b, rows_out=rows_t3, invocationNum=0, executionId="exec-3", lastUserInput="hello 3", modelOutput="reply 3")
+        fire(cid, "Stop", tx=tx_b, rows_out=rows_t3, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+        inv2_llms = [
+            json.loads(str(r["content"]))
+            for r in rows_t3
+            if r["event_type"] == "LLM_RESPONSE" and r["invocation_id"] == f"{cid}:inv-2"
+        ]
+        self.assertEqual(len(inv2_llms), 1)
+        self.assertEqual(inv2_llms[0].get("content_bytes"), 14)
+
+        inv3_llms = [
+            json.loads(str(r["content"]))
+            for r in rows_t3
+            if r["event_type"] == "LLM_RESPONSE" and r["invocation_id"] == f"{cid}:inv-3"
+        ]
+        self.assertEqual(len(inv3_llms), 1)
+        self.assertEqual(inv3_llms[0].get("content_bytes"), 7)
+
+        inv3_agents = [
+            json.loads(str(r["content"]))
+            for r in rows_t3
+            if r["event_type"] == "AGENT_RESPONSE" and r["invocation_id"] == f"{cid}:inv-3"
+        ]
+        self.assertEqual(len(inv3_agents), 1)
+        self.assertEqual(inv3_agents[0].get("response_bytes"), 7)
+
+    # Standalone stale Stop without any subsequent Turn 3 still closes inv-2 cleanly.
+    cid_only = "conv-meta-stale-stop-standalone"
+    oa = self.root / "meta_stale_only_a.jsonl"
+    ob = self.root / "meta_stale_only_b.jsonl"
+    oa.write_text("", encoding="utf-8")
+    ob.write_text("", encoding="utf-8")
+    fire(cid_only, "PreInvocation", tx=oa, invocationNum=0, executionId="exec-1", lastUserInput="hello 1")
+    fire(cid_only, "PostInvocation", tx=oa, invocationNum=0, executionId="exec-1", lastUserInput="hello 1", modelOutput="reply 1")
+    fire(cid_only, "Stop", tx=oa, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    fire(cid_only, "PreInvocation", tx=ob, invocationNum=0, executionId="exec-2", lastUserInput="hello 2")
+    fire(cid_only, "PostInvocation", tx=ob, invocationNum=0, executionId="exec-2", lastUserInput="hello 2", modelOutput="reply 2a")
+    rows_only_stop: list[dict[str, object]] = []
+    fire(cid_only, "Stop", tx=oa, rows_out=rows_only_stop, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    self.assertEqual(
+        [r["event_type"] for r in rows_only_stop if r["invocation_id"] == f"{cid_only}:inv-2"],
+        ["AGENT_RESPONSE", "INVOCATION_COMPLETED"],
+    )
 
   def test_stage_inflight_outbox_splits_oversized_multibatch_and_rejects_oversized_row(
       self,

@@ -449,6 +449,9 @@ def _sanitize_last_stopped_turn(
   raw_uh = raw.get("uh")
   if _is_hex_hash(raw_uh):
     clean_lst["uh"] = str(raw_uh)
+  raw_tx = raw.get("tx")
+  if _is_hex_hash(raw_tx):
+    clean_lst["tx"] = str(raw_tx)
   return clean_lst
 
 
@@ -758,10 +761,6 @@ def _canonical_root_hash(raw: Any) -> str:
         real_parent = parent_dir
       return path_hash(os.path.join(real_parent, leaf_name))
     real_p = os.path.normpath(os.path.realpath(abs_p))
-    if os.path.islink(real_p):
-      parent_dir = os.path.dirname(real_p)
-      leaf_name = os.path.basename(real_p)
-      return path_hash(os.path.join(parent_dir, leaf_name))
     return path_hash(real_p)
   except (OSError, ValueError):
     return path_hash(expanded)
