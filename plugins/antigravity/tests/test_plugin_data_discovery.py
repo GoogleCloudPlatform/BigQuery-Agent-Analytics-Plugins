@@ -444,15 +444,27 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             ("symlinked parent", str(alias / dest.name), self.workspace),
             ("copy elsewhere", str(elsewhere), self.workspace),
         ]
+        import spool  # noqa: PLC0415
+
         for label, dest_arg, cwd in cases:
             proc = self._cli("drain", "--once", "--dest-dir", dest_arg, "--json",
                              extra_env=live_env, cwd=cwd)
             self.assertEqual(proc.returncode, 0, f"{label}: {proc.stdout}{proc.stderr}")
             payload = json.loads(proc.stdout)
+            self.assertEqual(payload["action"], "drain", label)
             self.assertTrue(payload["dry_run"], label)
+            self.assertEqual(
+                payload["message"],
+                "dry_run is enabled or dest_dir is a dry-run spool; skipped network drain",
+                label,
+            )
             self.assertEqual(payload["pending_files"], len(before), label)
             if label == "copy elsewhere":
                 self.assertEqual(payload["pending_remaining"], len(before), label)
+                st = spool.read_drain_status(elsewhere)
+                self.assertIsNotNone(st)
+                self.assertEqual(st["outcome"], "dry_run")
+                self.assertEqual(st["last_error"], "dry_run_envelope_detected")
         self.assertEqual(self.server.inserted_rows, [])
         self.assertEqual(sorted(p.name for p in dest.glob("*.json")), before)
 
@@ -853,16 +865,14 @@ class PluginDataDiscoveryTest(unittest.TestCase):
 
         with drainer.acquire_dest_lock(dest, wait_s=0.0) as locked:
             self.assertTrue(locked)
-            with (
-                mock.patch.dict(os.environ, self._env(), clear=True),
-                mock.patch.object(spool, "read_envelope", side_effect=_counting_read),
-                contextlib.redirect_stdout(io.StringIO()) as out_buf,
-            ):
-                rc = bqaa_agy.main([
-                    "--workspace", str(self.workspace),
-                    "drain", "--once", "--dest-dir", str(dest),
-                    "--timeout", "0.05", "--json",
-                ])
+            with mock.patch.dict(os.environ, self._env(), clear=True):
+                with mock.patch.object(spool, "read_envelope", side_effect=_counting_read):
+                    with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                        rc = bqaa_agy.main([
+                            "--workspace", str(self.workspace),
+                            "drain", "--once", "--dest-dir", str(dest),
+                            "--timeout", "0.05", "--json",
+                        ])
         self.assertEqual(rc, 0)
         payload = json.loads(out_buf.getvalue())
         self.assertEqual(payload["outcome"], "locked")
@@ -889,19 +899,41 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
+        # Seed decoy directories and symlinks named *.json so we prove they are
+        # never counted in pending_remaining on timeout.
+        for i in range(4):
+            (dest / f"z-dir-{i}.json").mkdir(mode=0o700)
+            (dest / f"z-sym-{i}.json").symlink_to(dest / "env-0000.json")
 
         real_read = spool.read_envelope
         real_scandir = spool.os.scandir
         real_list_pending = spool.list_pending_files
 
-        for mode, meta_step_s, read_step_s, exp_meta, exp_reads in (
-            ("slow_reads", 0.0, 0.04, 3, 3),
-            ("slow_metadata", 0.04, 0.0, 3, 2),
+        for mode, scandir_step_s, meta_step_s, read_step_s, decoys_first, exp_next, exp_meta, exp_reads, exp_pending in (
+            ("slow_scandir", 0.04, 0.0, 0.0, False, 3, 2, 2, 2),
+            ("slow_reads", 0.0, 0.0, 0.04, False, 3, 3, 3, 3),
+            ("slow_metadata", 0.0, 0.04, 0.0, False, 3, 3, 2, 3),
+            ("decoys_first_timeout", 0.04, 0.0, 0.0, True, 3, 2, 0, 0),
         ):
             with self.subTest(mode=mode):
+                # Seed a stale successful drain status to prove timeout overwrites it.
+                spool.write_drain_status(
+                    dest,
+                    {
+                        "last_run_at": 1.0,
+                        "outcome": "ok",
+                        "rows_sent": 99,
+                        "rows_dead_lettered": 0,
+                        "files_drained": 5,
+                        "files_retried": 0,
+                        "pending_remaining": 0,
+                        "last_error": None,
+                    },
+                )
                 fake_now = [100.0]
                 timeout_s = 0.1
                 deadline = fake_now[0] + timeout_s
+                next_start_times: list[float] = []
                 meta_start_times: list[float] = []
                 read_start_times: list[float] = []
                 scandir_calls = [0]
@@ -928,14 +960,46 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                         self._note_meta()
                         return self._inner.is_file(follow_symlinks=follow_symlinks)
 
+                class _TrackedScandirIter:
+                    def __init__(self, ordered: list[_TrackedDirEntry]) -> None:
+                        self._it = iter(ordered)
+
+                    def __iter__(self) -> _TrackedScandirIter:
+                        return self
+
+                    def __next__(self) -> _TrackedDirEntry:
+                        item = next(self._it)
+                        next_start_times.append(fake_now[0])
+                        fake_now[0] += scandir_step_s
+                        return item
+
+                dest_stat = os.stat(dest)
+
+                def _matches_dest(path: Any) -> bool:
+                    if isinstance(path, int):
+                        st_fd = os.fstat(path)
+                        return (st_fd.st_dev, st_fd.st_ino) == (dest_stat.st_dev, dest_stat.st_ino)
+                    return Path(path) == dest
+
                 @contextlib.contextmanager
                 def _tracked_scandir(path: Any = "."):
-                    resolved = Path(path)
-                    if resolved == dest:
+                    is_dest = _matches_dest(path)
+                    if is_dest:
                         scandir_calls[0] += 1
                     with real_scandir(path) as it:
-                        if resolved == dest:
-                            yield (_TrackedDirEntry(e) for e in it)
+                        if is_dest:
+                            raw = [_TrackedDirEntry(e) for e in it]
+                            if decoys_first:
+                                raw.sort(
+                                    key=lambda e: (
+                                        e.name.startswith("."),
+                                        not e.name.startswith("z-"),
+                                        e.name,
+                                    )
+                                )
+                            else:
+                                raw.sort(key=lambda e: (e.name.startswith("."), e.name))
+                            yield _TrackedScandirIter(raw)
                         else:
                             yield it
 
@@ -949,28 +1013,38 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                     fake_now[0] += read_step_s
                     return real_read(path)
 
-                with (
-                    mock.patch.dict(os.environ, self._env(), clear=True),
-                    mock.patch.object(spool.os, "scandir", side_effect=_tracked_scandir),
-                    mock.patch.object(spool, "list_pending_files", side_effect=_tracked_list_pending),
-                    mock.patch.object(spool, "read_envelope", side_effect=_tracked_read),
-                    mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_now[0]),
-                    contextlib.redirect_stdout(io.StringIO()) as out_buf,
-                ):
-                    rc = bqaa_agy.main([
-                        "--workspace", str(self.workspace),
-                        "drain", "--once", "--dest-dir", str(dest),
-                        "--timeout", str(timeout_s), "--json",
-                    ])
-                self.assertEqual(rc, 0)
+                with mock.patch.dict(os.environ, self._env(), clear=True):
+                    with mock.patch.object(spool.os, "scandir", side_effect=_tracked_scandir):
+                        with mock.patch.object(
+                            spool, "list_pending_files", side_effect=_tracked_list_pending
+                        ):
+                            with mock.patch.object(
+                                spool, "read_envelope", side_effect=_tracked_read
+                            ):
+                                with mock.patch.object(
+                                    drainer.time, "monotonic", side_effect=lambda: fake_now[0]
+                                ):
+                                    with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                                        rc = bqaa_agy.main([
+                                            "--workspace", str(self.workspace),
+                                            "drain", "--once", "--dest-dir", str(dest),
+                                            "--timeout", str(timeout_s), "--json",
+                                        ])
+                self.assertEqual(rc, 1)
                 payload = json.loads(out_buf.getvalue())
-                self.assertEqual(payload["outcome"], "idle")
+                self.assertEqual(payload["outcome"], "timeout")
+                self.assertEqual(payload["last_error"], "dry_run_scan_timeout")
                 self.assertEqual(payload["rows_sent"], 0)
-                self.assertEqual(payload["pending_remaining"], 20)
+                self.assertEqual(payload["pending_remaining"], exp_pending)
                 self.assertEqual(scandir_calls[0], 1)
                 self.assertEqual(list_pending_calls[0], 0)
+                self.assertEqual(len(next_start_times), exp_next)
                 self.assertEqual(len(meta_start_times), exp_meta)
                 self.assertEqual(len(read_start_times), exp_reads)
+                self.assertTrue(
+                    all(t < deadline for t in next_start_times),
+                    f"scandir entry consumed at/after deadline {deadline}: {next_start_times}",
+                )
                 self.assertTrue(
                     all(t < deadline for t in meta_start_times),
                     f"metadata check started at/after deadline {deadline}: {meta_start_times}",
@@ -980,6 +1054,180 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                     f"envelope read started at/after deadline {deadline}: {read_start_times}",
                 )
                 self.assertEqual(self.server.inserted_rows, [])
+                persisted = spool.read_drain_status(dest)
+                self.assertIsNotNone(persisted)
+                self.assertEqual(persisted["outcome"], "timeout")
+                self.assertEqual(persisted["last_error"], "dry_run_scan_timeout")
+                self.assertEqual(persisted["pending_remaining"], exp_pending)
+
+        # Direct drainer.main() exit-code contract: non-zero on timeout/error,
+        # zero on ok/idle.
+        for outcome_val, expected_rc in (
+            ("timeout", 1),
+            ("error", 1),
+            ("ok", 0),
+            ("idle", 0),
+        ):
+            with self.subTest(drainer_main_outcome=outcome_val):
+                with mock.patch.object(
+                    drainer,
+                    "drain_destination",
+                    return_value={"outcome": outcome_val, "pending_remaining": 0},
+                ):
+                    self.assertEqual(
+                        drainer.main(["--dest-dir", str(dest), "--once"]),
+                        expected_rc,
+                    )
+
+    def test_dry_run_scan_timeout_after_marker_returns_timeout_and_exits_nonzero(
+        self,
+    ) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        self.server = LoopbackBQServer()
+        self._enable()
+        dest = self.root / "dry_run_timeout_after_marker"
+        dest.mkdir(mode=0o700)
+        for i in range(10):
+            spool.write_envelope_atomic(
+                dest,
+                {
+                    "version": 1,
+                    "dry_run": True,
+                    "destination": {
+                        "project": "demo-gcp",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                    },
+                    "rows": [{"event_id": f"dry-{i}"}],
+                },
+                filename=f"dry-{i:04d}.json",
+            )
+
+        real_is_reg = spool._is_regular_non_symlink
+        fake_now = [100.0]
+
+        def _slow_meta(entry: Any) -> bool:
+            fake_now[0] += 0.04
+            return real_is_reg(entry)
+
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with mock.patch.object(spool, "_is_regular_non_symlink", side_effect=_slow_meta):
+                with mock.patch.object(
+                    drainer.time, "monotonic", side_effect=lambda: fake_now[0]
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                        rc = bqaa_agy.main([
+                            "--workspace", str(self.workspace),
+                            "drain", "--once", "--dest-dir", str(dest),
+                            "--timeout", "0.1", "--json",
+                        ])
+        self.assertEqual(rc, 1)
+        payload = json.loads(out_buf.getvalue())
+        self.assertEqual(payload["outcome"], "timeout")
+        self.assertEqual(payload["last_error"], "dry_run_scan_timeout")
+        self.assertTrue(payload.get("dry_run"))
+        self.assertLess(payload["pending_remaining"], 10)
+        self.assertEqual(self.server.inserted_rows, [])
+        persisted = spool.read_drain_status(dest)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted["outcome"], "timeout")
+        self.assertEqual(persisted["last_error"], "dry_run_scan_timeout")
+
+        # Direct drainer.main() also exits 1 on timed-out dry-run scan.
+        fake_now[0] = 200.0
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with mock.patch.object(spool, "_is_regular_non_symlink", side_effect=_slow_meta):
+                with mock.patch.object(
+                    drainer.time, "monotonic", side_effect=lambda: fake_now[0]
+                ):
+                    rc_drainer = drainer.main([
+                        "--dest-dir", str(dest), "--once", "--deadline", "0.1",
+                    ])
+        self.assertEqual(rc_drainer, 1)
+
+    def test_unreadable_queue_dir_propagates_and_fails_flush(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        self.server = LoopbackBQServer()
+        self._enable()
+        host = self._host_dir("app-unreadable-q")
+        pending_rows = self._spool_rows_into(host)
+        dest = Path(self._status()["spool"]["dest_dir"])
+        self.assertGreater(pending_rows, 0)
+        # Missing directory still returns [] cleanly.
+        self.assertEqual(spool.list_pending_files(self.root / "missing-queue"), [])
+
+        # Seed a stale ok status to verify unreadable queue failure overwrites it.
+        spool.write_drain_status(
+            dest,
+            {
+                "last_run_at": 1.0,
+                "outcome": "ok",
+                "rows_sent": 42,
+                "rows_dead_lettered": 0,
+                "files_drained": 2,
+                "files_retried": 0,
+                "pending_remaining": 0,
+                "last_error": None,
+            },
+        )
+
+        use_real_chmod = os.name == "posix" and getattr(os, "geteuid", lambda: 0)() != 0
+        real_scandir = spool.os.scandir
+
+        dest_stat = os.stat(dest)
+
+        def _deny_dest_scandir(path: Any = "."):
+            is_dest = (
+                (os.fstat(path).st_dev, os.fstat(path).st_ino) == (dest_stat.st_dev, dest_stat.st_ino)
+                if isinstance(path, int)
+                else Path(path) == dest
+            )
+            if is_dest:
+                raise PermissionError(13, "Permission denied", str(dest))
+            return real_scandir(path)
+
+        if use_real_chmod:
+            # 0o300 allows lock/status writes (+wx) while denying directory reads (-r).
+            os.chmod(dest, 0o300)
+        try:
+            if use_real_chmod:
+                with self.assertRaises(PermissionError):
+                    spool.list_pending_files(dest)
+                proc = self._cli("flush", "--json")
+                rc = proc.returncode
+                out_text = proc.stdout
+            else:
+                with mock.patch.dict(os.environ, self._env(), clear=True):
+                    with mock.patch.object(spool.os, "scandir", side_effect=_deny_dest_scandir):
+                        with self.assertRaises(PermissionError):
+                            spool.list_pending_files(dest)
+                        with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                            rc = bqaa_agy.main([
+                                "--workspace", str(self.workspace), "flush", "--json",
+                            ])
+                out_text = out_buf.getvalue()
+        finally:
+            if use_real_chmod:
+                os.chmod(dest, 0o700)
+
+        self.assertEqual(rc, 1, out_text)
+        payload = json.loads(out_text)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["rows_sent"], 0)
+        self.assertEqual(len(payload["destinations"]), 1)
+        self.assertEqual(payload["destinations"][0]["outcome"], "error")
+        self.assertIn("queue_dir_unreadable", payload["destinations"][0]["last_error"])
+        self.assertEqual(self.server.inserted_rows, [])
+        persisted = spool.read_drain_status(dest)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted["outcome"], "error")
+        self.assertIn("queue_dir_unreadable", persisted["last_error"])
+        self.assertEqual(self._status()["spool"]["pending_rows"], pending_rows)
 
     def test_single_pass_config_resolution_pins_explicit_spool_across_concurrent_edit(
         self,
@@ -1013,14 +1261,14 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             cfg_path.write_text(json.dumps(raw), encoding="utf-8")
             return res
 
-        with (
-            mock.patch.dict(os.environ, self._env(), clear=True),
-            mock.patch.object(bqaa_agy, "_resolve_config", side_effect=_resolve_and_drop_spool_dir),
-            contextlib.redirect_stdout(io.StringIO()) as out_buf,
-        ):
-            rc = bqaa_agy.main([
-                "--workspace", str(self.workspace), "flush", "--json",
-            ])
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with mock.patch.object(
+                bqaa_agy, "_resolve_config", side_effect=_resolve_and_drop_spool_dir
+            ):
+                with contextlib.redirect_stdout(io.StringIO()) as out_buf:
+                    rc = bqaa_agy.main([
+                        "--workspace", str(self.workspace), "flush", "--json",
+                    ])
         self.assertEqual(rc, 0, out_buf.getvalue())
         self.assertEqual(resolve_calls[0], 1)
         out = json.loads(out_buf.getvalue())
