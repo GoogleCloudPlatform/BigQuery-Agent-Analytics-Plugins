@@ -555,8 +555,17 @@ def enqueue_rows(
                 pass
         raise
     if batch_id:
+        # Clean up stale higher-index deterministic files AND legacy-format
+        # upgrade-crossing files (old digest sha256(f"{batch_id}:{idx}:{total}")[:16])
+        # AFTER publishing all new batch files. Running cleanup post-publish is
+        # intentional for crash-safety: deleting old files before publish would
+        # risk losing rows on a mid-publish crash, whereas any duplicate left by
+        # a crash between publish and cleanup is deduplicated by BigQuery insertId
+        # and cleaned up on the next retry.
         prefix = f"{clean_bid}-b"
-        stale_paths: list[Path] = []
+        stale_targets: list[tuple[Path, int, int]] = []
+        max_legacy_total = min(4096, max(len(rows), len(batches), 64))
+        matched_legacy_total: int | None = None
         try:
             with open_dir_entries(dest) as entries:
                 for entry in entries:
@@ -572,18 +581,59 @@ def enqueue_rows(
                     ):
                         continue
                     idx_val = int(idx_part)
-                    if idx_val < len(batches):
-                        continue
                     expected_digest = hashlib.sha256(
                         f"{batch_id}:{idx_val}".encode("utf-8")
                     ).hexdigest()[:16]
-                    if digest_part == expected_digest and _is_regular_non_symlink(entry):
-                        stale_paths.append(Path(entry.path))
+                    is_stale = False
+                    if digest_part == expected_digest:
+                        if idx_val >= len(batches):
+                            is_stale = True
+                    elif idx_val < max_legacy_total:
+                        if (
+                            matched_legacy_total is not None
+                            and idx_val < matched_legacy_total
+                            and hashlib.sha256(
+                                f"{batch_id}:{idx_val}:{matched_legacy_total}".encode(
+                                    "utf-8"
+                                )
+                            ).hexdigest()[:16]
+                            == digest_part
+                        ):
+                            is_stale = True
+                        else:
+                            for old_total in range(
+                                idx_val + 1, max_legacy_total + 1
+                            ):
+                                legacy_digest = hashlib.sha256(
+                                    f"{batch_id}:{idx_val}:{old_total}".encode(
+                                        "utf-8"
+                                    )
+                                ).hexdigest()[:16]
+                                if digest_part == legacy_digest:
+                                    matched_legacy_total = old_total
+                                    is_stale = True
+                                    break
+                    if not is_stale:
+                        continue
+                    try:
+                        st_entry = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st_entry.st_mode) and not entry.is_symlink():
+                        stale_targets.append(
+                            (Path(entry.path), st_entry.st_dev, st_entry.st_ino)
+                        )
         except OSError:
-            stale_paths = []
-        for stale_path in stale_paths:
+            stale_targets = []
+        for stale_path, expected_dev, expected_ino in stale_targets:
             try:
-                stale_path.unlink()
+                cur_st = os.lstat(stale_path)
+                if (
+                    stat.S_ISREG(cur_st.st_mode)
+                    and cur_st.st_dev == expected_dev
+                    and cur_st.st_ino == expected_ino
+                ):
+                    stale_path.unlink()
             except OSError:
                 pass
     _fsync_dir(dest)
