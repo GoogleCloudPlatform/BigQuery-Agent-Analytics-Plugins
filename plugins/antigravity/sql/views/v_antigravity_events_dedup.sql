@@ -54,16 +54,23 @@
 --      step_rank ASC, exec_rank ASC, model_rank ASC`).
 --      Without a shared per-call correlation ID, ambiguous hook fallback rows
 --      are kept rather than collapsed on equal reply text or byte counts so
---      continuation calls with identical replies stay visible.
+--      continuation calls with identical replies stay visible. Likewise, when
+--      a transcript row's `call_index` is only assigned by elimination or
+--      inference (`attributes.call_index_inferred = true`) and there is no
+--      shared `step_index`, `_call_index_confirmed` stays `FALSE`: the dedup
+--      guard intentionally refuses to collapse an unconfirmed pair and retains
+--      the flagged `is_hook_fallback = TRUE` row (so daily `llm_calls` may
+--      include the flagged fallback row when its `model` is populated,
+--      prioritizing auditability over risking a silent cross-call drop).
 --      Unsuppressed hook-only fallback rows are flagged with
---      `is_hook_fallback = TRUE`. Current hook writers populate
---      `call_index`/`step_index` on `PostInvocation` fallback and
---      `PLANNER_RESPONSE` rows so late-flush pairs collapse cleanly (and when
---      a matched transcript omits `model`, `model` is filled from the
---      unambiguous matched hook while keeping the transcript's identity and
---      tokens); older rows that omit correlation IDs stay visible, with
---      model-less fallbacks filtered from `v_antigravity_daily_usage_by_model`
---      via `is_hook_fallback`.
+--      `is_hook_fallback = TRUE`. Current hook writers populate confirmed
+--      `call_index` (`call_index_inferred = false`) and/or `step_index` on
+--      `PostInvocation` fallback and `PLANNER_RESPONSE` rows so late-flush
+--      pairs collapse cleanly (and when a matched transcript omits `model`,
+--      `model` is filled from the unambiguous matched hook while keeping the
+--      transcript's identity and tokens); older rows that omit correlation IDs
+--      stay visible, with model-less fallbacks filtered from
+--      `v_antigravity_daily_usage_by_model` via `is_hook_fallback`.
 --
 -- Legacy token normalization:
 --   Current writer rows populate `usage_metadata.uncached_input_token_count`

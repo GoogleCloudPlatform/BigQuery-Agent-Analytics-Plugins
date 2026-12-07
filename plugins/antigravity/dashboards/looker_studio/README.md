@@ -104,9 +104,15 @@ configurable pricing view in [`sql/model_pricing.sql`](../../sql/model_pricing.s
          fine-grained ACLs are disabled, still checks `bigquery.datasets.update`
          alongside `bigquery.datasets.setIamPolicy`.
        - **How to check which dataset ACL mode applies:** Query
-         ``SELECT option_value FROM `{PROJECT}`.`region-{REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS WHERE option_name = 'enable_fine_grained_dataset_acls_option'``
-         (`TRUE` means fine-grained dataset ACLs are enabled at the project or
-         organization level; unset or `FALSE` means default dataset ACLs).
+         ``SELECT option_value FROM `${PROJECT}`.`region-${REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS WHERE option_name = 'enable_fine_grained_dataset_acls_option'``
+         (set `REGION` to match your dataset's BigQuery location, e.g. `us`,
+         `eu`, or `us-central1`; `option_value` is a `STRING`, so compare
+         case-insensitively with `LOWER(option_value) = 'true'` for
+         fine-grained dataset ACLs. An empty result means no project- or
+         organization-level setting was returned—typically default/legacy
+         dataset ACLs, or a different/unrecognized `option_name`—so if unsure,
+         double-check active option names with
+         `WHERE LOWER(option_name) LIKE '%acl%'`).
      * Do not instruct a delegated `{DATASET}` deployer lacking the
        `{RAW_DATASET}` permissions above to run `CREATE OR REPLACE VIEW` on the
        4 authorized rollup views on their own.
@@ -252,7 +258,13 @@ needed for routine view SQL upgrades:
     `bigquery.datasets.update` alongside `bigquery.datasets.setIamPolicy`; see [`examples/README.md`](../../examples/README.md) Recipe C.
   - To check which dataset ACL mode applies to your project and region, query
     ``SELECT option_value FROM `${PROJECT}`.`region-${REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS WHERE option_name = 'enable_fine_grained_dataset_acls_option'``
-    (`TRUE` = fine-grained dataset ACLs; unset or `FALSE` = default dataset ACLs).
+    (set `REGION` to match your dataset's BigQuery location, e.g. `us`, `eu`,
+    or `us-central1`; `option_value` is a `STRING`, so compare
+    case-insensitively with `LOWER(option_value) = 'true'` for fine-grained
+    dataset ACLs. An empty result means no project- or organization-level
+    setting was returned—typically default/legacy dataset ACLs, or a
+    different/unrecognized `option_name`—so if unsure, double-check active
+    option names with `WHERE LOWER(option_name) LIKE '%acl%'`).
 
 ### Verify Model Pricing Coverage Before Sharing
 
