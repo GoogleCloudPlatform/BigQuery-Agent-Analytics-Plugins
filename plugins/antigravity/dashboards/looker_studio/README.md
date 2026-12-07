@@ -113,7 +113,7 @@ configurable pricing view in [`sql/model_pricing.sql`](../../sql/model_pricing.s
          name differs in your environment, so check active options with
          `WHERE LOWER(option_name) LIKE '%acl%'` or inspect the dataset's
          access controls directly in the BigQuery Console or via
-         `bq show --format=prettyjson`).
+         `bq show --format=prettyjson "${PROJECT}:${DATASET}"`).
      * Do not instruct a delegated `{DATASET}` deployer lacking the
        `{RAW_DATASET}` permissions above to run `CREATE OR REPLACE VIEW` on the
        4 authorized rollup views on their own.
@@ -267,7 +267,7 @@ needed for routine view SQL upgrades:
     environment, so check active options with
     `WHERE LOWER(option_name) LIKE '%acl%'` or inspect the dataset's access
     controls directly in the BigQuery Console or via
-    `bq show --format=prettyjson`).
+    `bq show --format=prettyjson "${PROJECT}:${DATASET}"`).
 
 ### Verify Model Pricing Coverage Before Sharing
 
@@ -461,10 +461,11 @@ source.
      `APPROX_QUANTILES(total_latency_ms, 100)[SAFE_OFFSET(95)]` (note that
      [`sql/value_queries.sql`](../../sql/value_queries.sql) Query 4 computes
      multi-day **turn** `INVOCATION_COMPLETED` latency quantiles rather than
-     per-tool quantiles; it scans a symmetric 24-hour lookback/lookahead window
-     around `[@start, @end)`, so a duplicate Stop redelivered more than 24
-     hours after the original completion, or reused-`invocation_id` completions
-     more than 24 hours apart, falls outside that cross-day dedup window).
+     per-tool quantiles; it scans `[@start - 1 DAY, @end + 1 DAY)`
+     (guaranteeing cross-day dedup and post-Stop folding within 24 hours of
+     completion), so a duplicate Stop or late post-Stop row is evaluated on its
+     own only when the original completion falls outside that run's scan
+     window).
 
 **Row 3 — Friction Leaderboard & Project x Tool Heatmap:**
 
