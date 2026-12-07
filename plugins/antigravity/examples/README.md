@@ -341,6 +341,10 @@ without exposing raw prompt/response payloads in `agent_events`:
          `bigquery.datasets.setIamPolicy` (see
          [`dashboards/looker_studio/README.md`](../dashboards/looker_studio/README.md)
          Prerequisite #2 and §2).
+       - **How to check which dataset ACL mode applies**: Query
+         ``SELECT option_value FROM `${PROJECT}`.`region-${REGION}`.INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS WHERE option_name = 'enable_fine_grained_dataset_acls_option'``
+         (`TRUE` means fine-grained dataset ACLs are enabled at the project or
+         organization level; unset or `FALSE` means default dataset ACLs).
 3. Grant dashboard viewers:
    - `roles/bigquery.jobUser` on the querying project, and
    - `roles/bigquery.dataViewer` on `agent_analytics_reporting` only.

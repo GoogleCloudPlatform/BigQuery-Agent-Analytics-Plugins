@@ -1841,6 +1841,262 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     self.assertEqual(q4_mut[0]["avg_tool_calls_per_turn"], 1.0)
     self.assertEqual(q4_mut[0]["avg_tokens_per_turn"], 0.0)
 
+  def test_value_query_4_multi_completion_invocation_segments_episodes_across_midnight(self) -> None:
+    """Q4 segments each (agy_project, session_id, invocation_id) into completion
+    episodes so reused invocation_ids or duplicate Stop deliveries across UTC
+    midnight still surface in the day-2 window without cross-episode bleed."""
+    stmts = _split_sql_statements(_VALUE_QUERIES_SQL.read_text(encoding="utf-8"))
+    q4_sql = stmts[3]
+
+    def _run_q4_rows(
+        rows: list[dict[str, object]],
+        start_ts: str,
+        lookback_ts: str,
+        end_ts: str,
+    ) -> list[dict[str, object]]:
+      conn = _open_sqlite_with_agent_events(rows)
+      try:
+        dedup_src = (_VIEWS_DIR / "v_antigravity_events_dedup.sql").read_text(encoding="utf-8")
+        conn.execute(f"CREATE VIEW v_antigravity_events_dedup AS {_transpile_bq_view_to_sqlite(dedup_src)}")
+        q4_clean = _strip_sql_comments_preserving_strings(q4_sql)
+        q4_clean = re.sub(
+            r"TIMESTAMP_SUB\(@start,\s*INTERVAL\s+1\s+DAY\)",
+            f"'{lookback_ts}'",
+            q4_clean,
+        )
+        q4_clean = q4_clean.replace("@start", f"'{start_ts}'").replace("@end", f"'{end_ts}'")
+        q4_sqlite = _transpile_bq_query_to_sqlite(q4_clean)
+        return [dict(r) for r in conn.execute(q4_sqlite).fetchall()]
+      finally:
+        conn.close()
+
+    # 1. Reused invocation_id with completion #1 at Day 1 23:30 and completion #2 at Day 2 01:30.
+    reused_rows = [
+        schema.make_row(
+            event_type="USER_MESSAGE_RECEIVED",
+            session_id="sess-reuse",
+            invocation_id="sess-reuse:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-r1-user",
+            timestamp="2026-12-03T23:29:00.000000Z",
+            content={"text_summary": "Day 1 turn"},
+            attributes={"source": "hook", "agy_project": "proj-reuse"},
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-reuse",
+            invocation_id="sess-reuse:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-r1-llm",
+            timestamp="2026-12-03T23:29:10.000000Z",
+            content={"content": "Day 1 reply", "content_bytes": 11},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "model": "gemini-2.5-pro",
+                "agy_project": "proj-reuse",
+                "usage_metadata": {
+                    "prompt_token_count": 80,
+                    "uncached_input_token_count": 80,
+                    "candidates_token_count": 20,
+                    "total_token_count": 100,
+                },
+            },
+        ),
+        schema.make_row(
+            event_type="TOOL_COMPLETED",
+            session_id="sess-reuse",
+            invocation_id="sess-reuse:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-r1-tool1",
+            timestamp="2026-12-03T23:30:00.000000Z",
+            content={"tool": "read_file"},
+            attributes={"tool_name": "read_file", "step_index": 2, "agy_project": "proj-reuse"},
+            latency_ms={"total_ms": 120},
+        ),
+        # Same timestamp as evt-r1-tool1: non-completion must stay in episode 0.
+        schema.make_row(
+            event_type="INVOCATION_COMPLETED",
+            session_id="sess-reuse",
+            invocation_id="sess-reuse:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-r1-done",
+            timestamp="2026-12-03T23:30:00.000000Z",
+            content={"termination_reason": "COMPLETED"},
+            attributes={"agy_project": "proj-reuse"},
+            latency_ms={"total_ms": 10000},
+        ),
+        schema.make_row(
+            event_type="USER_MESSAGE_RECEIVED",
+            session_id="sess-reuse",
+            invocation_id="sess-reuse:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-r2-user",
+            timestamp="2026-12-04T01:29:00.000000Z",
+            content={"text_summary": "Day 2 turn"},
+            attributes={"source": "hook", "agy_project": "proj-reuse"},
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-reuse",
+            invocation_id="sess-reuse:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-r2-llm",
+            timestamp="2026-12-04T01:29:10.000000Z",
+            content={"content": "Day 2 reply", "content_bytes": 11},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 3,
+                "model": "gemini-2.5-pro",
+                "agy_project": "proj-reuse",
+                "usage_metadata": {
+                    "prompt_token_count": 160,
+                    "uncached_input_token_count": 160,
+                    "candidates_token_count": 40,
+                    "total_token_count": 200,
+                },
+            },
+        ),
+        schema.make_row(
+            event_type="TOOL_COMPLETED",
+            session_id="sess-reuse",
+            invocation_id="sess-reuse:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-r2-tool1",
+            timestamp="2026-12-04T01:29:20.000000Z",
+            content={"tool": "read_file"},
+            attributes={"tool_name": "read_file", "step_index": 4, "agy_project": "proj-reuse"},
+            latency_ms={"total_ms": 150},
+        ),
+        schema.make_row(
+            event_type="TOOL_COMPLETED",
+            session_id="sess-reuse",
+            invocation_id="sess-reuse:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-r2-tool2",
+            timestamp="2026-12-04T01:29:40.000000Z",
+            content={"tool": "run_command"},
+            attributes={"tool_name": "run_command", "step_index": 5, "agy_project": "proj-reuse"},
+            latency_ms={"total_ms": 250},
+        ),
+        schema.make_row(
+            event_type="INVOCATION_COMPLETED",
+            session_id="sess-reuse",
+            invocation_id="sess-reuse:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-r2-done",
+            timestamp="2026-12-04T01:30:00.000000Z",
+            content={"termination_reason": "COMPLETED"},
+            attributes={"agy_project": "proj-reuse"},
+            latency_ms={"total_ms": 25000},
+        ),
+    ]
+
+    # Day-2 window MUST return episode #2 (never dropped by Day-1 MIN completion_ts).
+    day2 = _run_q4_rows(
+        reused_rows,
+        "2026-12-04T00:00:00.000000Z",
+        "2026-12-03T00:00:00.000000Z",
+        "2026-12-05T00:00:00.000000Z",
+    )
+    self.assertEqual(len(day2), 1)
+    self.assertEqual(day2[0]["completed_turns"], 1)
+    self.assertEqual(day2[0]["multi_step_turns"], 1)
+    self.assertEqual(day2[0]["avg_llm_calls_per_turn"], 1.0)
+    self.assertEqual(day2[0]["avg_tool_calls_per_turn"], 2.0)
+    self.assertEqual(day2[0]["avg_tokens_per_turn"], 200.0)
+    self.assertEqual(day2[0]["p50_turn_latency_ms"], 25000.0)
+    self.assertEqual(day2[0]["p95_turn_latency_ms"], 25000.0)
+
+    # Day-1 window returns episode #1 only (including same-timestamp tool call).
+    day1 = _run_q4_rows(
+        reused_rows,
+        "2026-12-03T00:00:00.000000Z",
+        "2026-12-02T00:00:00.000000Z",
+        "2026-12-04T00:00:00.000000Z",
+    )
+    self.assertEqual(len(day1), 1)
+    self.assertEqual(day1[0]["completed_turns"], 1)
+    self.assertEqual(day1[0]["multi_step_turns"], 0)
+    self.assertEqual(day1[0]["avg_llm_calls_per_turn"], 1.0)
+    self.assertEqual(day1[0]["avg_tool_calls_per_turn"], 1.0)
+    self.assertEqual(day1[0]["avg_tokens_per_turn"], 100.0)
+    self.assertEqual(day1[0]["p50_turn_latency_ms"], 10000.0)
+
+    # Combined 2-day window counts both completed episodes.
+    both_days = _run_q4_rows(
+        reused_rows,
+        "2026-12-03T00:00:00.000000Z",
+        "2026-12-02T00:00:00.000000Z",
+        "2026-12-05T00:00:00.000000Z",
+    )
+    self.assertEqual(len(both_days), 1)
+    self.assertEqual(both_days[0]["completed_turns"], 2)
+    self.assertEqual(both_days[0]["multi_step_turns"], 1)
+
+    # 2. Duplicate Stop delivery with no intervening non-completion events:
+    #    Day 2 sees completion #2 cleanly with zero cross-episode step/token bleed.
+    dup_stop_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            session_id="sess-dupstop",
+            invocation_id="sess-dupstop:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-ds-llm",
+            timestamp="2026-12-03T23:29:10.000000Z",
+            content={"content": "ok", "content_bytes": 2},
+            attributes={
+                "step_type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "step_index": 1,
+                "model": "gemini-2.5-pro",
+                "agy_project": "proj-dupstop",
+                "usage_metadata": {
+                    "prompt_token_count": 30,
+                    "uncached_input_token_count": 30,
+                    "candidates_token_count": 10,
+                    "total_token_count": 40,
+                },
+            },
+        ),
+        schema.make_row(
+            event_type="INVOCATION_COMPLETED",
+            session_id="sess-dupstop",
+            invocation_id="sess-dupstop:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-ds-done1",
+            timestamp="2026-12-03T23:30:00.000000Z",
+            content={"termination_reason": "COMPLETED"},
+            attributes={"agy_project": "proj-dupstop"},
+            latency_ms={"total_ms": 5000},
+        ),
+        schema.make_row(
+            event_type="INVOCATION_COMPLETED",
+            session_id="sess-dupstop",
+            invocation_id="sess-dupstop:inv-1",
+            user_id="dev@example.com",
+            event_id="evt-ds-done2",
+            timestamp="2026-12-04T01:30:00.000000Z",
+            content={"termination_reason": "COMPLETED"},
+            attributes={"agy_project": "proj-dupstop"},
+            latency_ms={"total_ms": 5000},
+        ),
+    ]
+    dup_day2 = _run_q4_rows(
+        dup_stop_rows,
+        "2026-12-04T00:00:00.000000Z",
+        "2026-12-03T00:00:00.000000Z",
+        "2026-12-05T00:00:00.000000Z",
+    )
+    self.assertEqual(len(dup_day2), 1)
+    self.assertEqual(dup_day2[0]["completed_turns"], 1)
+    self.assertEqual(dup_day2[0]["avg_llm_calls_per_turn"], 0.0)
+    self.assertEqual(dup_day2[0]["avg_tool_calls_per_turn"], 0.0)
+    self.assertEqual(dup_day2[0]["avg_tokens_per_turn"], 0.0)
+    self.assertEqual(dup_day2[0]["p50_turn_latency_ms"], 5000.0)
+
   def test_sql_window_over_clauses_always_partition_by(self) -> None:
     sql_files = sorted((_PLUGIN_ROOT / "sql").rglob("*.sql"))
     self.assertTrue(sql_files)
@@ -2244,6 +2500,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("fine-grained dataset acls", recipe_c_norm.lower())
     self.assertIn("bq show --dataset_view=ACL", recipe_c_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", recipe_c_norm)
+    self.assertIn("enable_fine_grained_dataset_acls_option", recipe_c_norm)
+    self.assertIn("INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS", recipe_c_norm)
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
@@ -4994,6 +5252,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("fine-grained dataset acls", prereq_norm.lower())
     self.assertIn("bq show --dataset_view=ACL", prereq_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", prereq_norm)
+    self.assertIn("enable_fine_grained_dataset_acls_option", prereq_norm)
+    self.assertIn("INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS", prereq_norm)
     self.assertNotRegex(" ".join(text.split()).lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
@@ -5033,6 +5293,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("fine-grained dataset acls", deploy_norm.lower())
     self.assertIn("bq show --dataset_view=ACL", deploy_norm)
     self.assertIn("bq update --update_mode=UPDATE_ACL", deploy_norm)
+    self.assertIn("enable_fine_grained_dataset_acls_option", deploy_norm)
+    self.assertIn("INFORMATION_SCHEMA.EFFECTIVE_PROJECT_OPTIONS", deploy_norm)
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
         deploy_norm,
@@ -5119,6 +5381,22 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     )
     self.assertNotIn("COUNT_DISTINCT(user_id)", text)
     self.assertIn("does not carry `user_id`", normalized_text)
+    page1_norm = " ".join(page1_section.split())
+    self.assertRegex(
+        page1_norm,
+        r"\*\*Daily Sessions\*\*.*?Data source:\s*`v_antigravity_daily_usage_by_project`.*?`SUM\(sessions\)`",
+    )
+    self.assertNotRegex(
+        page1_norm,
+        r"Data source:\s*`v_antigravity_daily_usage_by_user`(?:(?!\*\*Daily Sessions\*\*).)*`SUM\(sessions\)`",
+    )
+    by_model_header = (
+        (_VIEWS_DIR / "v_antigravity_daily_usage_by_model.sql")
+        .read_text(encoding="utf-8")
+        .split("CREATE OR REPLACE VIEW", 1)[0]
+    )
+    self.assertNotIn("lacking both model and usage", by_model_header)
+    self.assertIn("'(unknown)'", by_model_header)
 
   def test_late_flushed_undated_planner_step_collapses_end_to_end_with_real_writer(
       self,
@@ -5903,7 +6181,8 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             "single_call_text_and_tool_collapses",
             "single_call_late_flush_collapses",
         )
-        expected_calls = 1 if single_expected else 2
+        by_elim_expected = tail_via == "call0_flushes_during_call1_post_invocation"
+        expected_calls = 1 if single_expected else (3 if by_elim_expected else 2)
         self.assertEqual(
             len(tc_dedup_llms),
             expected_calls,
@@ -5945,10 +6224,13 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
               f"[{tc_label}] Real Call 0 transcript row must collapse Call 0 hook fallback",
           )
         elif tail_via == "call0_flushes_during_call1_post_invocation":
+          # By-elimination assigns call_index=0 with call_index_inferred=True so
+          # Call 1's hook fallback is never stolen and unconfirmed Call 0 hook
+          # fallback stays preserved alongside the inferred MODEL row.
           self.assertEqual(
               sum(r["is_hook_fallback"] for r in tc_dedup_llms),
-              1,
-              f"[{tc_label}] Call 0 must upgrade to MODEL while Call 1 stays preserved via hook fallback",
+              2,
+              f"[{tc_label}] Unconfirmed by-elimination match must preserve both hook fallbacks",
           )
         tx_emitted_llms = [
             json.loads(str(r["attributes"]))
@@ -5967,11 +6249,12 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             "text_only_post_tool_use",
             "text_only_stop_direct",
             "matching_text_inferred_stays_separate",
+            "call0_flushes_during_call1_post_invocation",
         ):
           self.assertEqual(
               [a.get("call_index_inferred") for a in tx_emitted_llms],
               [True],
-              f"[{tc_label}] Ambiguous rem_pending match must stamp call_index_inferred=True",
+              f"[{tc_label}] Ambiguous or by-elimination match must stamp call_index_inferred=True",
           )
 
   def test_readme_bash_recipes_execute_cleanly_with_recording_stubs(self) -> None:
@@ -6492,24 +6775,29 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
         ev = _eval_views_in_sqlite(emitted)
         dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
-        self.assertEqual(len(dedup_llms), 3, f"[{privacy}] expected 3 calls, got {dedup_llms}")
-        self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 0)
-        self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 3)
+        # Call 0's step 1 is matched by elimination during Call 2 (inferred=True),
+        # so Call 0's hook fallback stays preserved while Calls 1 and 2 confirm
+        # and collapse cleanly (75 tokens total, zero call-index inversion).
+        self.assertEqual(len(dedup_llms), 4, f"[{privacy}] expected 4 rows (3 MODEL + 1 unconfirmed hook), got {dedup_llms}")
+        self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 1)
+        self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 4)
         self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 75)
         self.assertEqual(
             sorted(
                 (
                     json.loads(str(r["attributes"])).get("call_index"),
-                    r["step_index"],
+                    -1 if r["step_index"] is None else r["step_index"],
                     json.loads(str(r["attributes"])).get("call_index_inferred"),
                     r["model"],
+                    r["is_hook_fallback"],
                 )
                 for r in dedup_llms
             ),
             [
-                (0, 1, False, "gemini-2.5-pro"),
-                (1, 2, False, "gemini-2.5-pro"),
-                (2, 3, False, "gemini-2.5-pro"),
+                (0, -1, None, "gemini-2.5-pro", 1),
+                (0, 1, True, "gemini-2.5-pro", 0),
+                (1, 2, False, "gemini-2.5-pro", 0),
+                (2, 3, False, "gemini-2.5-pro", 0),
             ],
         )
 
@@ -6614,14 +6902,19 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
         ev = _eval_views_in_sqlite(emitted)
         dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
-        self.assertEqual(len(dedup_llms), 2, f"[{privacy}] got {dedup_llms}")
-        self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 1)
-        self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 2)
+        self.assertEqual(len(dedup_llms), 3, f"[{privacy}] got {dedup_llms}")
+        self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 2)
+        self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 3)
         self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 14)
+        model_rows = [r for r in dedup_llms if not r["is_hook_fallback"]]
+        self.assertEqual(len(model_rows), 1)
+        self.assertEqual(json.loads(str(model_rows[0]["attributes"])).get("call_index"), 0)
+        self.assertTrue(json.loads(str(model_rows[0]["attributes"])).get("call_index_inferred"))
 
       # 3. Whitespace-only modelOutput="   " (and whitespace-only modelThinking="   ")
-      #    contradicts Call 0's non-whitespace step -> Call 0 upgrades to MODEL,
-      #    Call 1 stays preserved via hook fallback (2 calls, 14 tokens, 1 fallback).
+      #    contradicts Call 0's non-whitespace step -> by-elimination assigns
+      #    call_index=0 with call_index_inferred=True while Call 1 stays
+      #    preserved via hook fallback (14 tokens, Call 1 never stolen).
       for ws_name, post1_kw in (
           ("whitespace_only_output", {"modelOutput": "   "}),
           ("whitespace_only_thinking", {"modelOutput": "", "modelThinking": "   "}),
@@ -6648,10 +6941,14 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
           ev = _eval_views_in_sqlite(emitted)
           dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
-          self.assertEqual(len(dedup_llms), 2, f"[{ws_name}/{privacy}] got {dedup_llms}")
-          self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 1)
-          self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 2)
+          self.assertEqual(len(dedup_llms), 3, f"[{ws_name}/{privacy}] got {dedup_llms}")
+          self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 2)
+          self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 3)
           self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 14)
+          model_rows = [r for r in dedup_llms if not r["is_hook_fallback"]]
+          self.assertEqual(len(model_rows), 1)
+          self.assertEqual(json.loads(str(model_rows[0]["attributes"])).get("call_index"), 0)
+          self.assertTrue(json.loads(str(model_rows[0]["attributes"])).get("call_index_inferred"))
 
       # 4. Short truncated stems (<16 chars) MUST NOT false-match Call 1 or invert
       #    call_index attribution on a subsequent Stop flush.
@@ -6776,11 +7073,22 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
             [("hook", 0, None), ("MODEL", 0, 1), ("hook", 1, None)],
             f"[{privacy}] Expected Call 0 MODEL + Call 1 hook fallback, got {raw_llms}",
         )
+        raw_model_attrs = [
+            json.loads(str(r["attributes"]))
+            for r in emitted
+            if r["event_type"] == "LLM_RESPONSE"
+            and json.loads(str(r["attributes"])).get("source") == "MODEL"
+        ]
+        self.assertEqual(
+            [(a.get("call_index"), a.get("call_index_inferred")) for a in raw_model_attrs],
+            [(0, True)],
+            f"[{privacy}] By-elimination assignment must set call_index_inferred=True",
+        )
         ev = _eval_views_in_sqlite(emitted)
         dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
-        self.assertEqual(len(dedup_llms), 2, f"[{privacy}] got {dedup_llms}")
-        self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 1)
-        self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 2)
+        self.assertEqual(len(dedup_llms), 3, f"[{privacy}] got {dedup_llms}")
+        self.assertEqual(sum(r["is_hook_fallback"] for r in dedup_llms), 2)
+        self.assertEqual(sum(r["llm_calls"] for r in ev["by_model"]), 3)
         self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 14)
 
   def test_historical_main_rows_without_call_index_provenance_preserve_call_history(
@@ -7239,10 +7547,10 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           surviving = sorted(
               (
                   json.loads(str(r["attributes"])).get("call_index"),
-                  r["step_index"],
+                  -1 if r["step_index"] is None else r["step_index"],
                   json.loads(str(r["attributes"])).get("call_index_inferred"),
                   r["model"],
-                  r["total_token_count"],
+                  0 if r["total_token_count"] is None else r["total_token_count"],
                   r["is_hook_fallback"],
               )
               for r in dedup_llms
@@ -7250,15 +7558,130 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
           self.assertEqual(
               surviving,
               [
-                  (0, 1, False, "gemini-2.5-pro", 15, 0),
+                  (0, -1, None, "gemini-2.5-pro", 0, 1),
+                  (0, 1, True, "gemini-2.5-pro", 15, 0),
                   (1, 2, False, "gemini-2.5-pro", 28, 0),
               ],
-              f"[{case_name}/{privacy}] Expected exact 2 calls with non-inverted attribution, got {surviving}",
+              f"[{case_name}/{privacy}] Expected by-elimination Call 0 (inferred=True) + confirmed Call 1 (inferred=False), got {surviving}",
           )
           self.assertEqual(
               [(r["model"], r["llm_calls"], r["total_token_count"]) for r in ev["by_model"]],
-              [("gemini-2.5-pro", 2, 43)],
+              [("gemini-2.5-pro", 3, 43)],
           )
+
+  def test_by_elimination_call_match_marks_inferred_true_on_unflagged_host_truncation(
+      self,
+  ) -> None:
+    """When host-truncated modelOutput lacks a truncation flag, by-elimination
+    stamps call_index_inferred=True (never False), whereas a direct text match
+    still stamps call_index_inferred=False and collapses its hook fallback."""
+    ws = self.root / "by_elim_trunc_ws"
+    ws.mkdir()
+
+    for case_name, hook_out, expect_call_idx, expect_inferred, expect_dedup_rows in (
+        (
+            "unflagged_host_truncation_by_elimination_is_inferred",
+            "Completed detailed repository audit",
+            0,
+            True,
+            3,
+        ),
+        (
+            "direct_exact_match_is_confirmed",
+            "Completed detailed repository audit and verified all checks.",
+            1,
+            False,
+            2,
+        ),
+    ):
+      with self.subTest(case=case_name):
+        pd = self.root / f"pd_{case_name}"
+        pd.mkdir()
+        gpath = config.save_global_config(
+            {
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp",
+                    "dataset": "agent_analytics",
+                    "agy_project": f"proj-{case_name}",
+                    "privacy_mode": "full",
+                }
+            },
+            env={**self.base_env, "BQAA_CONFIG_PATH": str(self.root / f"cfg_{case_name}.json")},
+        )
+        env = {
+            **self.base_env,
+            "PLUGIN_DATA": str(pd),
+            "BQAA_CONFIG_PATH": str(gpath),
+        }
+        tfile = self.root / f"{case_name}.jsonl"
+        tfile.write_text(
+            json.dumps({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "audit repo",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        emitted: list[dict[str, object]] = []
+
+        def _fire(
+            event: str,
+            _cid: str = f"conv-{case_name}",
+            _tf: Path = tfile,
+            _ev: dict[str, str] = env,
+            _out: list[dict[str, object]] = emitted,
+            **fields: object,
+        ) -> None:
+          hook_entrypoint.handle_hook(
+              event,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tf),
+                  "executionId": f"exec-{_cid}",
+                  **fields,
+              },
+              env=_ev,
+              enqueue_fn=lambda _c, r: _out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+
+        _fire("SessionStart")
+        _fire("PreInvocation", invocationNum=0, lastUserInput="audit repo", modelName="gemini-2.5-pro")
+        _fire("PostInvocation", invocationNum=0, modelOutput="Initial check.", modelName="gemini-2.5-pro")
+        time.sleep(0.02)
+        _fire("PreInvocation", invocationNum=1, modelName="gemini-2.5-pro")
+        with tfile.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 1,
+                  "type": "PLANNER_RESPONSE",
+                  "status": "DONE",
+                  "content": "Completed detailed repository audit and verified all checks.",
+                  "input_tokens": 20,
+                  "output_tokens": 5,
+              }) + "\n"
+          )
+        _fire("PostInvocation", invocationNum=1, modelOutput=hook_out, modelName="gemini-2.5-pro")
+        _fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+        model_attrs = [
+            json.loads(str(r["attributes"]))
+            for r in emitted
+            if r["event_type"] == "LLM_RESPONSE"
+            and json.loads(str(r["attributes"])).get("source") == "MODEL"
+        ]
+        self.assertEqual(len(model_attrs), 1)
+        self.assertEqual(model_attrs[0].get("call_index"), expect_call_idx)
+        self.assertIs(model_attrs[0].get("call_index_inferred"), expect_inferred)
+
+        ev = _eval_views_in_sqlite(emitted)
+        dedup_llms = [r for r in ev["dedup"] if r["event_type"] == "LLM_RESPONSE"]
+        self.assertEqual(len(dedup_llms), expect_dedup_rows)
+        self.assertEqual(sum(r["total_token_count"] for r in ev["by_model"]), 25)
 
   def test_reimported_richer_copy_carries_forward_model_and_confirmed_call_identity(
       self,
