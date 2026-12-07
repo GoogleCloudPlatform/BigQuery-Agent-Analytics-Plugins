@@ -560,8 +560,9 @@ def enqueue_rows(
         # AFTER publishing all new batch files. Running cleanup post-publish is
         # intentional for crash-safety: deleting old files before publish would
         # risk losing rows on a mid-publish crash, whereas any duplicate left by
-        # a crash between publish and cleanup is deduplicated by BigQuery insertId
-        # and cleaned up on the next retry.
+        # a crash between publish and cleanup relies on BigQuery insertAll
+        # best-effort, time-limited insertId deduplication and is cleaned up on
+        # the next retry.
         #
         # Legacy old_total probing stays strictly O(1) bounded per batch
         # (at most 8192 SHA-256 candidate probes across all unmatched entries
@@ -575,20 +576,21 @@ def enqueue_rows(
         #   2. High-index sibling 64-wide window pass (descending idx order):
         #      probes [idx + 1, idx + 64] per candidate, plus
         #      [max_seen_idx + 1, max_seen_idx + 64] for high-index candidates
-        #      (idx >= default_max_legacy_total), so suffix survivors above
-        #      4096 hit quickly without burning Pass-2b budget on low decoys.
+        #      (idx >= default_max_legacy_total) when <= 3 candidates exist, so
+        #      suffix survivors above 4096 hit quickly without burning Pass-2b
+        #      or Pass-3 budget on larger candidate sets.
         #   2b. Default-range resume pass (remaining global 8192-probe budget):
         #      resumes any low-index candidates paused at the 4096-probe Pass 1
         #      cap before Pass 2c / Pass 3 run, preserving full 8192-probe
         #      default-range reach when low-index decoys are present. Note:
         #      with a large default range and many low-index decoys, Pass 2b
         #      can exhaust the remaining budget before Pass 3 runs.
-        #   2c. Post-resume max-seen-index window for low-index candidates:
-        #      probes [max_seen_idx + 1, max_seen_idx + 64] for remaining
-        #      unmatched low-index candidates so a lone low-index survivor
-        #      paired with a near-top sibling/decoy (e.g. idx=0,
-        #      old_total=10000 with decoy idx=9950) still resolves quickly
-        #      without competing against Pass 2b.
+        #   2c. Post-resume max-seen-index window for low-index candidates
+        #      (when <= 3 candidates exist): probes
+        #      [max_seen_idx + 1, max_seen_idx + 64] for remaining unmatched
+        #      low-index candidates so a small survivor set paired with a
+        #      near-top sibling/decoy (e.g. idx=0, old_total=10000 with decoy
+        #      idx=9950) resolves quickly without starving Pass 2b or Pass 3.
         #   3. Contiguous extended pass shared round-robin across the top 3
         #      unmatched candidates by index (descending idx): spends remaining
         #      probe budget contiguously upward above each candidate's
@@ -597,7 +599,8 @@ def enqueue_rows(
         #      share the single 8192-probe cap, so layouts with >= 3 unrelated
         #      higher-index decoys above all survivors remain strictly
         #      O(1)-bounded without unbounded scanning (at worst an orphaned
-        #      legacy envelope re-drains and is deduplicated by insertId).
+        #      legacy envelope re-drains and relies on BigQuery insertAll
+        #      best-effort, time-limited insertId deduplication).
         prefix = f"{clean_bid}-b"
         stale_targets: list[tuple[Path, int, int]] = []
         legacy_candidates: list[tuple[int, str, Path, int, int]] = []
@@ -696,8 +699,9 @@ def enqueue_rows(
 
             # Pass 2: bounded 64-wide window above each candidate (descending
             # idx), plus [max_seen_idx + 1, max_seen_idx + 64] for high-index
-            # candidates only; low-index max_seen_idx probing runs after Pass 2b
-            # so low-index decoys do not consume Pass-2b default-range budget.
+            # candidates only when <= 3 unmatched candidates exist so larger
+            # legacy batches preserve full Pass-3 probe budget.
+            probe_max_seen_pre_pass3 = len(legacy_candidates) <= 3
             if matched_legacy_total is None and probes_used < legacy_max_total_probes:
                 for pos, (idx_v, _, _, _, _) in enumerate(legacy_candidates):
                     if matched_legacy_total is not None or probes_used >= legacy_max_total_probes:
@@ -708,7 +712,8 @@ def enqueue_rows(
                         if probes_used >= legacy_max_total_probes:
                             break
                     if (
-                        matched_legacy_total is None
+                        probe_max_seen_pre_pass3
+                        and matched_legacy_total is None
                         and probes_used < legacy_max_total_probes
                         and idx_v >= default_max_legacy_total
                         and max_seen_idx > idx_v
@@ -740,10 +745,13 @@ def enqueue_rows(
                             break
 
             # Pass 2c: probe [max_seen_idx + 1, max_seen_idx + 64] for remaining
-            # unmatched low-index candidates after Pass 2b so lone low-index
-            # survivors paired with a near-top sibling/decoy resolve cleanly.
+            # unmatched low-index candidates after Pass 2b only when <= 3
+            # candidates exist, so small survivor sets paired with a near-top
+            # sibling/decoy resolve cleanly without starving Pass 3 on larger
+            # batches.
             if (
-                matched_legacy_total is None
+                probe_max_seen_pre_pass3
+                and matched_legacy_total is None
                 and probes_used < legacy_max_total_probes
                 and low_positions
             ):
