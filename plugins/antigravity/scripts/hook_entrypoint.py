@@ -1109,36 +1109,22 @@ def _update_last_assistant_from_steps(
     state_mod.remember_reply_text(state, last_text, privacy_mode)
 
 
-def _dispatch_to_spool_and_drainer(
+def _spawn_drainer(
     cfg: Any,
     rows: list[dict[str, Any]],
     env_map: Mapping[str, str],
     *,
     state_mod: Any,
-    enqueue_fn: Callable[[Any, list[dict[str, Any]]], Any] | None = None,
     drainer_fn: Callable[[Any], Any] | None = None,
 ) -> None:
   if not rows:
     return
   if not cfg.dry_run and (not cfg.gcp_project or not cfg.dataset):
     return
-
-  pkg = __package__ or ""
-  if enqueue_fn is not None:
-    enqueue_fn(cfg, rows)
-  else:
-    try:
-      spool_mod = importlib.import_module(f"{pkg}.spool" if pkg else "spool")
-      spool_mod.enqueue_rows(cfg, rows)
-    except Exception as exc:
-      state_mod.append_error_log(
-          cfg.state_dir, f"Spool enqueue error ({type(exc).__name__}): {exc}"
-      )
-      return
-
   if cfg.dry_run or (env_map.get("BQAA_NO_SPAWN_DRAINER") or "").strip() == "1":
     return
 
+  pkg = __package__ or ""
   if drainer_fn is not None:
     drainer_fn(cfg)
   else:
@@ -1151,6 +1137,42 @@ def _dispatch_to_spool_and_drainer(
       state_mod.append_error_log(
           cfg.state_dir, f"Drainer spawn error ({type(exc).__name__}): {exc}"
       )
+
+
+def _dispatch_to_spool_and_drainer(
+    cfg: Any,
+    rows: list[dict[str, Any]],
+    env_map: Mapping[str, str],
+    *,
+    state_mod: Any,
+    enqueue_fn: Callable[[Any, list[dict[str, Any]]], Any] | None = None,
+    drainer_fn: Callable[[Any], Any] | None = None,
+    spawn_drainer: bool = True,
+    batch_id: str | None = None,
+) -> bool:
+  if not rows:
+    return True
+  if not cfg.dry_run and (not cfg.gcp_project or not cfg.dataset):
+    return True
+
+  pkg = __package__ or ""
+  if enqueue_fn is not None:
+    enqueue_fn(cfg, rows)
+  else:
+    try:
+      spool_mod = importlib.import_module(f"{pkg}.spool" if pkg else "spool")
+      spool_mod.enqueue_rows(cfg, rows, batch_id=batch_id)
+    except Exception as exc:
+      state_mod.append_error_log(
+          cfg.state_dir, f"Spool enqueue error ({type(exc).__name__}): {exc}"
+      )
+      return False
+
+  if spawn_drainer:
+    _spawn_drainer(
+        cfg, rows, env_map, state_mod=state_mod, drainer_fn=drainer_fn
+    )
+  return True
 
 
 def handle_hook(
@@ -1233,12 +1255,20 @@ def handle_hook(
             min(_POST_TOOL_WAIT_POLL_S, max(0.0, wait_deadline - time.monotonic()))
         )
 
+  needs_enqueue = False
+  pre_raw_bytes: bytes | None = None
+  committed_bytes: bytes | None = None
+  outbox_handle: Any = None
   with state_mod.locked_conversation_state(
       cfg.state_dir,
       conversation_id,
       lock_timeout_s=lock_timeout_s,
       privacy_mode=cfg.privacy_mode,
+      write_back=False,
   ) as st:
+    pre_raw_bytes = state_mod.snapshot_raw_state_file(
+        cfg.state_dir, conversation_id
+    )
     emitted_steps: set[int] = {
         int(x) for x in st.get("emitted_steps", []) if isinstance(x, int)
     }
@@ -2982,17 +3012,126 @@ def handle_hook(
     st["emitted_planner_call_indices"] = sorted(emitted_planner_call_indices)[-64:]
     st["emitted_planner_step_calls"] = emitted_planner_step_calls
 
-  _dispatch_to_spool_and_drainer(
-      cfg,
-      rows,
-      env_map,
-      state_mod=state_mod,
-      enqueue_fn=enqueue_fn,
-      drainer_fn=drainer_fn,
-  )
+    needs_enqueue = bool(rows) and (
+        bool(cfg.dry_run) or bool(cfg.gcp_project and cfg.dataset)
+    )
+    # Stage a durable 0o600 in-flight outbox batch and commit state atomically
+    # inside the short conversation lock BEFORE spool enqueue so:
+    # (1) slow spool fsync never holds conv_lock and blocks parallel PreToolUse,
+    # (2) overlapping hooks (including on Windows where fcntl is unavailable)
+    #     immediately observe updated reply/cursor/turn/span state without
+    #     stale post-enqueue overwrites,
+    # (3) a failed state write discards the staged outbox and aborts BEFORE any
+    #     rows are published to spool, and
+    # (4) if spool enqueue fails after another hook already advanced state (so
+    #     CAS rollback cannot revert), the staged outbox is promoted for
+    #     idempotent recovery by the next hook or bqaa_agy flush/backfill.
+    if needs_enqueue:
+      outbox_handle = state_mod.stage_inflight_outbox(
+          cfg.state_dir, conversation_id, rows, cfg=cfg
+      )
+    try:
+      committed_bytes = state_mod.commit_locked_state(
+          cfg.state_dir,
+          conversation_id,
+          st,
+          privacy_mode=cfg.privacy_mode,
+          unlink_replay=not needs_enqueue,
+      )
+    except BaseException:
+      if outbox_handle is not None:
+        state_mod.discard_inflight_outbox(outbox_handle)
+        outbox_handle = None
+      raise
+
+  # Run prior-outbox recovery, spool enqueue, and drainer spawn strictly
+  # outside the conversation lock.
+  enqueued = False
+  try:
+    recovered_rows = 0
+    can_enqueue = bool(cfg.dry_run) or bool(cfg.gcp_project and cfg.dataset)
+    if can_enqueue:
+      try:
+        outbox_res = state_mod.drain_pending_outbox(
+            cfg.state_dir,
+            cfg,
+            conversation_id=conversation_id,
+            enqueue_fn=enqueue_fn,
+            exclude_paths=(
+                (outbox_handle.path,) if outbox_handle is not None else None
+            ),
+        )
+        recovered_rows = int(outbox_res.get("recovered_rows") or 0)
+      except Exception as exc:
+        state_mod.append_error_log(
+            cfg.state_dir,
+            f"Outbox drain error ({type(exc).__name__}): {exc}",
+        )
+
+    enqueued = (
+        _dispatch_to_spool_and_drainer(
+            cfg,
+            rows,
+            env_map,
+            state_mod=state_mod,
+            enqueue_fn=enqueue_fn,
+            drainer_fn=drainer_fn,
+            batch_id=(
+                outbox_handle.batch_id if outbox_handle is not None else None
+            ),
+        )
+        is not False
+    )
+    if recovered_rows > 0 and (not rows or not enqueued):
+      _spawn_drainer(
+          cfg, [{}], env_map, state_mod=state_mod, drainer_fn=drainer_fn
+      )
+    if needs_enqueue:
+      if enqueued:
+        if outbox_handle is not None:
+          state_mod.discard_inflight_outbox(outbox_handle)
+          outbox_handle = None
+        state_mod.unlink_replay_if_present(cfg.state_dir, conversation_id)
+      else:
+        rolled_back = False
+        if committed_bytes is not None:
+          # Spool enqueue failed before publishing any batches (two-phase
+          # staging); roll back conv-<digest>.json if no concurrent hook has
+          # advanced it, sanitizing restored bytes under the active privacy_mode.
+          try:
+            with state_mod.locked_conversation_state(
+                cfg.state_dir,
+                conversation_id,
+                lock_timeout_s=lock_timeout_s,
+                privacy_mode=cfg.privacy_mode,
+                write_back=False,
+            ):
+              rolled_back = state_mod.rollback_locked_state(
+                  cfg.state_dir,
+                  conversation_id,
+                  expected_bytes=committed_bytes,
+                  previous_raw_bytes=pre_raw_bytes,
+                  privacy_mode=cfg.privacy_mode,
+              )
+          except Exception as exc:
+            state_mod.append_error_log(
+                cfg.state_dir,
+                f"State rollback error ({type(exc).__name__}): {exc}",
+            )
+        if outbox_handle is not None:
+          if rolled_back:
+            state_mod.discard_inflight_outbox(outbox_handle)
+          else:
+            state_mod.promote_inflight_outbox_to_pending(outbox_handle)
+          outbox_handle = None
+  finally:
+    if outbox_handle is not None:
+      state_mod.promote_inflight_outbox_to_pending(outbox_handle)
+      outbox_handle = None
 
   if (
-      event_name == "Stop"
+      enqueued
+      and event_name == "Stop"
       and cfg.state_dir
       and os.path.lexists(cfg.state_dir)
       and not os.path.islink(cfg.state_dir)
@@ -3003,7 +3142,7 @@ def handle_hook(
       )
     except Exception:
       pass
-  return response, rows
+  return response, rows if enqueued else []
 
 
 def _write_stdout_fail_open(payload_str: str) -> None:

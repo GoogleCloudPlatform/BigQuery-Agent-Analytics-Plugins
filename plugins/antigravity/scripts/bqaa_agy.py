@@ -59,6 +59,7 @@ _bq_rest = _import_sibling("bigquery_rest")
 _sanitize = _import_sibling("sanitize")
 _spool = _import_sibling("spool")
 _drainer = _import_sibling("drainer")
+_state = _import_sibling("state")
 
 _KEBAB_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _WORKSPACE_LOCAL_CANDIDATES = (
@@ -396,6 +397,7 @@ class _FallbackResolvedConfig:
     source_chain: list[str] = dataclasses.field(default_factory=list)
     allow_workspace_destination_override: bool = False
     warnings: list[str] = dataclasses.field(default_factory=list)
+    spool_dir_source: str = "default"
 
 
 def _truthy(val: str | None) -> bool | None:
@@ -429,11 +431,16 @@ def _resolve_config(
     tmp = active_env.get("TMPDIR") or "/tmp"
     uid = os.getuid() if hasattr(os, "getuid") else 0
     base_dir = Path(active_env.get("PLUGIN_DATA") or (Path(tmp) / f"bqaa-antigravity-{uid}"))
+    has_env_spool = bool((active_env.get("BQAA_SPOOL_DIR") or "").strip())
+    has_plugin_data = bool((active_env.get("PLUGIN_DATA") or "").strip())
     cfg = _FallbackResolvedConfig(
         agy_project=_sanitize_project_name(workspace.name),
         spool_dir=active_env.get("BQAA_SPOOL_DIR") or str(base_dir / "spool"),
         state_dir=str(base_dir / "state"),
         user_id=active_env.get("BQAA_USER_ID") or active_env.get("USER") or "",
+        spool_dir_source=(
+            "env" if has_env_spool else ("plugin_data" if has_plugin_data else "tmpdir")
+        ),
     )
     global_data = _load_global_config(config_path)
     defaults = global_data.get("defaults") if isinstance(global_data.get("defaults"), dict) else {}
@@ -486,6 +493,15 @@ def _resolve_config(
                 applied = True
             elif hasattr(cfg, key):
                 setattr(cfg, key, val)
+                if key == "spool_dir" and isinstance(val, str) and val.strip():
+                    if label.startswith("global:defaults:"):
+                        cfg.spool_dir_source = "global:defaults"
+                    elif label.startswith("global:project:"):
+                        cfg.spool_dir_source = "global:project"
+                    elif label == "env":
+                        cfg.spool_dir_source = "env"
+                    else:
+                        cfg.spool_dir_source = "config"
                 applied = True
         if applied:
             cfg.source_chain.append(label)
@@ -962,10 +978,27 @@ def _redacted_command(cmd: Any) -> list[str]:
     return out
 
 
+def _get_resolved_config(
+    args: argparse.Namespace,
+    workspace: Path,
+    cfg_path: Path,
+) -> Any:
+    cached = getattr(args, "_resolved_cfg", None)
+    if cached is not None:
+        return cached
+    return _resolve_config(workspace, config_path=cfg_path)
+
+
+def _spool_root_is_explicit(cfg: Any) -> bool:
+    """True when cfg.spool_dir was set by BQAA_SPOOL_DIR or config spool_dir."""
+    src = str(getattr(cfg, "spool_dir_source", "") or "")
+    return src in ("env", "global:defaults", "global:project", "config")
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
-    cfg = _resolve_config(workspace, config_path=cfg_path)
+    cfg = _get_resolved_config(args, workspace, cfg_path)
     stats = _spool.spool_stats(cfg)
     warnings = [
         _sanitize_terminal_text(_bq_rest.redact_diagnostic(str(w), max_chars=500))
@@ -996,7 +1029,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         },
         "spool": stats,
     }
-    spool_from_plugin_data = _spool_root_from_plugin_data(args)
+    spool_from_plugin_data = not _spool_root_is_explicit(cfg)
     if len(_PLUGIN_DATA_INFO.get("candidates") or []) > 1:
         payload["plugin_data"]["candidates"] = list(_PLUGIN_DATA_INFO["candidates"])
         if spool_from_plugin_data:
@@ -1154,7 +1187,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     h_ok, h_detail = _check_hooks_json(plugin_root)
     _record("hooks_config", h_ok, h_detail)
 
-    cfg = _resolve_config(workspace, config_path=cfg_path)
+    cfg = _get_resolved_config(args, workspace, cfg_path)
     cfg_enabled = bool(getattr(cfg, "enabled", False))
     gcp_project = str(getattr(cfg, "gcp_project", "") or "")
     dataset = str(getattr(cfg, "dataset", "") or "")
@@ -1173,10 +1206,35 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             f"dest={gcp_project or '<unset>'}.{dataset or '<unset>'}.{table}",
         )
 
+    plugin_data_payload: dict[str, Any] = {
+        "path": _PLUGIN_DATA_INFO.get("path"),
+        "source": _PLUGIN_DATA_INFO.get("source", "unset"),
+    }
+    raw_candidates = list(_PLUGIN_DATA_INFO.get("candidates") or [])
+    if len(raw_candidates) > 1:
+        plugin_data_payload["candidates"] = raw_candidates
+        selected_safe = _sanitize_terminal_text(str(_PLUGIN_DATA_INFO.get("path") or ""))
+        candidates_safe = ", ".join(_sanitize_terminal_text(c) for c in raw_candidates)
+        if _spool_root_is_explicit(cfg):
+            adv_detail = (
+                f"Multiple host plugin data directories found ({len(raw_candidates)}); "
+                f"selected {selected_safe} (candidates: {candidates_safe}), "
+                "but spool is set by spool_dir or BQAA_SPOOL_DIR"
+            )
+        else:
+            adv_detail = (
+                f"Multiple host plugin data directories found ({len(raw_candidates)}); "
+                f"selected {selected_safe} (candidates: {candidates_safe}). "
+                "Pass --plugin-data, set PLUGIN_DATA, or set spool_dir / BQAA_SPOOL_DIR"
+            )
+        _record("plugin_data_discovery", False, adv_detail, advisory=True)
+
     spool_root = _spool._spool_root(cfg)
     sp_root_ok, sp_root_msg = _spool.check_dir_security(spool_root)
     dest_dir = _spool.destination_dir(cfg)
-    sp_dest_ok, sp_dest_msg = _spool.check_dir_security(dest_dir)
+    sp_dest_ok, sp_dest_msg = _spool.check_dir_security(
+        dest_dir, root_boundary=spool_root
+    )
     if not sp_root_ok:
         _record("spool_permissions", False, f"{spool_root}: {sp_root_msg}")
     elif not sp_dest_ok:
@@ -1242,7 +1300,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         )
 
     overall_ok = all(c["ok"] or c["advisory"] for c in checks)
-    payload = {"ok": overall_ok, "plugin_root": str(plugin_root), "checks": checks}
+    payload = {
+        "ok": overall_ok,
+        "plugin_root": str(plugin_root),
+        "plugin_data": plugin_data_payload,
+        "checks": checks,
+    }
     lines = [f"Doctor summary: {'PASS' if overall_ok else 'FAIL'}"]
     for c in checks:
         marker = "PASS" if c["ok"] else ("WARN" if c["advisory"] else "FAIL")
@@ -1254,7 +1317,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 def _cmd_flush(args: argparse.Namespace) -> int:
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
-    cfg = _resolve_config(workspace, config_path=cfg_path)
+    cfg = _get_resolved_config(args, workspace, cfg_path)
 
     if bool(getattr(cfg, "dry_run", False)):
         stats = _spool.spool_stats(cfg)
@@ -1273,13 +1336,37 @@ def _cmd_flush(args: argparse.Namespace) -> int:
         )
         return 0
 
+    outbox_res: dict[str, int] = {
+        "recovered_files": 0,
+        "recovered_rows": 0,
+        "failed_files": 0,
+        "skipped_files": 0,
+    }
+    outbox_err = ""
+    state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
+    if _state is not None and state_dir_raw:
+        try:
+            outbox_res = _state.drain_pending_outbox(
+                state_dir_raw,
+                cfg,
+                match_all_destinations=bool(args.all),
+            )
+        except OSError as exc:
+            outbox_res["failed_files"] += 1
+            outbox_err = _sanitize_terminal_text(
+                _redact_diag(f"outbox_drain_error: {exc}", max_chars=1000)
+            )
+
     targets: list[Path] = []
     if args.all:
         root = _spool._spool_root(cfg)
-        if root.is_dir():
-            for entry in sorted(root.iterdir()):
-                if entry.is_dir() and not entry.is_symlink() and entry.name.startswith("dest-"):
-                    targets.append(entry)
+        try:
+            root_entries = sorted(root.iterdir())
+        except FileNotFoundError:
+            root_entries = []
+        for entry in root_entries:
+            if entry.is_dir() and not entry.is_symlink() and entry.name.startswith("dest-"):
+                targets.append(entry)
     else:
         targets.append(_spool.destination_dir(cfg))
 
@@ -1298,24 +1385,41 @@ def _cmd_flush(args: argparse.Namespace) -> int:
     total_dead = sum(r["rows_dead_lettered"] for r in results)
     total_retried = sum(r["files_retried"] for r in results)
     total_remaining = sum(r["pending_remaining"] for r in results)
-    ok = total_dead == 0 and total_retried == 0 and total_remaining == 0
+    outbox_failed = int(outbox_res.get("failed_files") or 0)
+    ok = (
+        total_dead == 0
+        and total_retried == 0
+        and total_remaining == 0
+        and outbox_failed == 0
+        and all(r.get("outcome") not in ("error", "timeout", "locked") for r in results)
+    )
 
-    payload = {
+    payload: dict[str, Any] = {
         "action": "flush",
         "ok": ok,
         "rows_sent": total_sent,
         "rows_dead_lettered": total_dead,
         "files_retried": total_retried,
         "pending_remaining": total_remaining,
+        "outbox": outbox_res,
         "destinations": results,
     }
+    if outbox_err:
+        payload["error"] = outbox_err
+    elif outbox_failed > 0:
+        payload["error"] = (
+            f"outbox_drain_error: {outbox_failed} pending outbox file(s) could not be enqueued"
+        )
+    text_lines = [
+        f"Flush complete: sent={total_sent} dead_lettered={total_dead} "
+        f"retried_files={total_retried} pending_remaining={total_remaining}"
+    ]
+    if payload.get("error"):
+        text_lines.append(f"Outbox error: {payload['error']}")
     _emit(
         payload,
         as_json=bool(args.json),
-        text_lines=[
-            f"Flush complete: sent={total_sent} dead_lettered={total_dead} "
-            f"retried_files={total_retried} pending_remaining={total_remaining}"
-        ],
+        text_lines=text_lines,
     )
     return 0 if ok else 1
 
@@ -1323,12 +1427,61 @@ def _cmd_flush(args: argparse.Namespace) -> int:
 def _cmd_backfill(args: argparse.Namespace) -> int:
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
-    cfg = _resolve_config(workspace, config_path=cfg_path)
+    cfg = _get_resolved_config(args, workspace, cfg_path)
     dest = _spool.destination_dir(cfg)
-    replayed = _spool.replay_dead_letters(dest)
+    try:
+        replayed = _spool.replay_dead_letters(dest)
+    except OSError as exc:
+        err_msg = _sanitize_terminal_text(
+            _redact_diag(f"replay_dead_letters_error: {exc}", max_chars=1000)
+        )
+        payload = {
+            "action": "backfill",
+            "ok": False,
+            "dest_dir": str(dest),
+            "error": err_msg,
+            "replayed": {
+                "replayed_files": 0,
+                "replayed_rows": 0,
+                "skipped_files": 0,
+                "failed_files": 0,
+            },
+            "drain": None,
+        }
+        _emit(
+            payload,
+            as_json=bool(args.json),
+            text_lines=[f"Backfill failed: {err_msg}"],
+        )
+        return 1
+
+    outbox_res: dict[str, int] = {
+        "recovered_files": 0,
+        "recovered_rows": 0,
+        "failed_files": 0,
+        "skipped_files": 0,
+    }
+    outbox_err = ""
+    state_dir_raw = str(getattr(cfg, "state_dir", "") or "").strip()
+    if _state is not None and state_dir_raw:
+        try:
+            outbox_res = _state.drain_pending_outbox(
+                state_dir_raw,
+                cfg,
+                match_all_destinations=False,
+            )
+        except OSError as exc:
+            outbox_res["failed_files"] += 1
+            outbox_err = _sanitize_terminal_text(
+                _redact_diag(f"outbox_drain_error: {exc}", max_chars=1000)
+            )
 
     drain_res: dict[str, Any] | None = None
-    if not args.no_flush and not bool(getattr(cfg, "dry_run", False)) and replayed["replayed_files"] > 0:
+    if (
+        not args.no_flush
+        and not bool(getattr(cfg, "dry_run", False))
+        and (replayed["replayed_files"] > 0 or outbox_res["recovered_files"] > 0)
+    ):
         drain_res = _drainer.drain_destination(
             dest,
             cfg,
@@ -1337,30 +1490,55 @@ def _cmd_backfill(args: argparse.Namespace) -> int:
             deadline_s=float(args.timeout),
         )
 
-    ok = True
-    if drain_res is not None:
+    failed_dl = int(replayed.get("failed_files") or 0)
+    outbox_failed = int(outbox_res.get("failed_files") or 0)
+    ok = failed_dl == 0 and outbox_failed == 0
+    if ok and drain_res is not None:
         ok = (
             drain_res["rows_dead_lettered"] == 0
             and drain_res["files_retried"] == 0
             and drain_res["pending_remaining"] == 0
+            and drain_res.get("outcome") not in ("error", "timeout", "locked")
         )
 
-    payload = {
+    err_parts: list[str] = []
+    if failed_dl > 0:
+        err_parts.append(
+            f"replay_dead_letters_error: {failed_dl} dead-letter file(s) could not be opened or read"
+        )
+    if outbox_err:
+        err_parts.append(outbox_err)
+    elif outbox_failed > 0:
+        err_parts.append(
+            f"outbox_drain_error: {outbox_failed} pending outbox file(s) could not be enqueued"
+        )
+
+    payload: dict[str, Any] = {
         "action": "backfill",
         "ok": ok,
         "dest_dir": str(dest),
         "replayed": replayed,
+        "outbox": outbox_res,
         "drain": drain_res,
     }
+    if err_parts:
+        payload["error"] = "; ".join(err_parts)
     lines = [
         f"Replayed {replayed['replayed_files']} dead-letter file(s) "
         f"({replayed['replayed_rows']} row(s)) in {dest}"
     ]
+    if outbox_res["recovered_files"] > 0:
+        lines.append(
+            f"Recovered {outbox_res['recovered_files']} outbox file(s) "
+            f"({outbox_res['recovered_rows']} row(s))"
+        )
     if drain_res is not None:
         lines.append(
             f"Drain result: outcome={drain_res['outcome']} sent={drain_res['rows_sent']} "
             f"dead_lettered={drain_res['rows_dead_lettered']} pending={drain_res['pending_remaining']}"
         )
+    if err_parts:
+        lines.append(f"Backfill error: {payload['error']}")
     _emit(payload, as_json=bool(args.json), text_lines=lines)
     return 0 if ok else 1
 
@@ -1525,7 +1703,7 @@ def _steps_to_rows(
 def _cmd_import(args: argparse.Namespace) -> int:
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
-    cfg = _resolve_config(workspace, config_path=cfg_path)
+    cfg = _get_resolved_config(args, workspace, cfg_path)
     target = Path(args.path).expanduser()
     files = _discover_transcript_files(target)
     transcript_mod = _import_sibling("transcript")
@@ -1571,6 +1749,7 @@ def _cmd_import(args: argparse.Namespace) -> int:
             drain_res["rows_dead_lettered"] == 0
             and drain_res["files_retried"] == 0
             and drain_res["pending_remaining"] == 0
+            and drain_res.get("outcome") not in ("error", "timeout", "locked")
         )
 
     payload = {
@@ -1599,60 +1778,62 @@ def _cmd_import(args: argparse.Namespace) -> int:
 
 
 def _normalized_dest_paths(raw: str) -> list[Path]:
-    """Absolute lexical form and fully resolved form of a user-supplied path."""
-    lexical = Path(os.path.abspath(_expand_user_path(raw, os.environ)))
-    forms = [lexical]
+    """Symlink-resolved form and lexical absolute form of a user-supplied path.
+
+    Resolves symlinks from the expanded path first so paths like
+    ``shell/active/../queue`` (where ``shell/active`` is a symlink) resolve
+    like the OS kernel rather than collapsing ``active/..`` lexically first.
+    """
+    expanded = Path(_expand_user_path(raw, os.environ))
+    forms: list[Path] = []
     try:
-        resolved = lexical.resolve()
+        resolved = expanded.resolve()
     except (OSError, RuntimeError):
-        resolved = lexical
-    if resolved != lexical:
+        resolved = None
+    if resolved is not None:
         forms.append(resolved)
+    lexical = Path(os.path.abspath(str(expanded)))
+    if lexical not in forms:
+        forms.append(lexical)
     return forms
 
 
 def _dir_holds_dry_run_envelopes(dest: Path) -> bool:
-    """True if any pending envelope in `dest` is marked `"dry_run": true`.
-
-    Every pending envelope is checked, not just the first _MTIME_SCAN_LIMIT:
-    this guards a drain that is about to read all of them anyway, and a
-    dry-run envelope sorting after many live ones must still stop it.
-    """
-    for path in _spool.list_pending_files(dest):
-        try:
-            if bool(_spool.read_envelope(path).get("dry_run")):
-                return True
-        except Exception:  # noqa: BLE001
-            # An unreadable or malformed envelope (including JSON nested deep
-            # enough to raise RecursionError) is skipped here, as the drainer
-            # quarantines it, rather than crashing the command.
-            continue
-    return False
+    """True if any pending envelope in `dest` is marked `"dry_run": true`."""
+    found, _ = _drainer._scan_dir_for_dry_run_envelopes(dest)
+    return found
 
 
-def _explicit_dest_is_dry_run(raw_dest: str, cfg: Any) -> bool:
-    """Decides whether an explicit `drain --dest-dir` points at a dry-run spool.
+def _explicit_dest_path_is_dry_run(raw_dest: str, cfg: Any) -> bool:
+    """Path-only check whether an explicit `drain --dest-dir` sits under dry-run/.
 
-    Compares the normalized and symlink-resolved parent of the destination with
-    `<configured spool root>/dry-run` (so relative, `..`, and symlinked paths are
-    handled and a real spool root that is itself named `dry-run` is not
-    mistaken for one), and also honors the per-envelope `dry_run` marker.
+    Compares the symlink-resolved and lexical parents of the destination with
+    `<configured spool root>/dry-run` (so relative, `..`, and symlinked paths
+    are handled and a real spool root that is itself named `dry-run` is not
+    mistaken for one). Per-envelope `dry_run` markers are enforced inside
+    `drainer.drain_destination()` after acquiring the destination lock so a
+    held lock returns immediately and scans count against `--timeout`.
     """
     root = _spool._spool_root(cfg)
     dry_roots = {p / _spool.DRY_RUN_DIRNAME for p in _normalized_dest_paths(str(root))}
     for form in _normalized_dest_paths(raw_dest):
         if form.parent in dry_roots:
             return True
-    return _dir_holds_dry_run_envelopes(_normalized_dest_paths(raw_dest)[-1])
+    return False
 
 
 def _cmd_drain(args: argparse.Namespace) -> int:
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
-    cfg = _resolve_config(workspace, config_path=cfg_path)
+    cfg = _get_resolved_config(args, workspace, cfg_path)
     if args.dest_dir:
-        dest = _normalized_dest_paths(args.dest_dir)[0]
-        skip = bool(getattr(cfg, "dry_run", False)) or _explicit_dest_is_dry_run(args.dest_dir, cfg)
+        # Keep the expanded argument for directory I/O so paths traversing a
+        # symlink with `..` (e.g. shell/active/../queue) follow OS semantics
+        # rather than lexical abspath() collapse.
+        dest = Path(_expand_user_path(args.dest_dir, os.environ))
+        skip = bool(getattr(cfg, "dry_run", False)) or _explicit_dest_path_is_dry_run(
+            args.dest_dir, cfg
+        )
     else:
         # Without --dest-dir the target is under dry-run/ only when cfg.dry_run.
         dest = _spool.destination_dir(cfg)
@@ -1682,6 +1863,23 @@ def _cmd_drain(args: argparse.Namespace) -> int:
         deadline_s=float(args.timeout),
         idle_exit_s=float(args.idle_exit),
     )
+    if res.get("dry_run") and res.get("outcome") not in ("error", "timeout"):
+        payload = dict(res)
+        payload.setdefault("action", "drain")
+        payload.setdefault(
+            "message",
+            "dry_run is enabled or dest_dir is a dry-run spool; skipped network drain",
+        )
+        payload.setdefault("pending_files", payload["pending_remaining"])
+        _emit(
+            payload,
+            as_json=bool(args.json),
+            text_lines=[
+                f"dry_run: skipped drain of {_sanitize_terminal_text(str(dest))} "
+                f"(sent={payload['rows_sent']} pending={payload['pending_remaining']})"
+            ],
+        )
+        return 0
     _emit(
         res,
         as_json=bool(args.json),
@@ -1690,7 +1888,7 @@ def _cmd_drain(args: argparse.Namespace) -> int:
             f"dead_lettered={res['rows_dead_lettered']} pending={res['pending_remaining']}"
         ],
     )
-    return 0
+    return 1 if res.get("outcome") in ("error", "timeout") else 0
 
 
 def _add_shared_flags(parser: argparse.ArgumentParser, *, is_subparser: bool) -> None:
@@ -1834,8 +2032,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         _validate_dest_dir(args)
         info = _apply_plugin_data_dir(getattr(args, "plugin_data", None))
-        if info["source"] == "discovered_ambiguous" and _requires_unambiguous_spool(args, info):
-            raise ValueError(_ambiguous_plugin_data_error(args.command, info["candidates"]))
+        resolved_cfg: Any = None
+        if info["source"] == "discovered_ambiguous" and _command_needs_unambiguous_spool(args):
+            workspace = _normalize_workspace(getattr(args, "workspace", None))
+            cfg_path = _global_config_path(getattr(args, "config", None))
+            try:
+                resolved_cfg = _resolve_config(workspace, config_path=cfg_path)
+            except (ValueError, OSError):
+                raise ValueError(_ambiguous_plugin_data_error(args.command, info["candidates"]))
+            if not _spool_root_is_explicit(resolved_cfg):
+                raise ValueError(_ambiguous_plugin_data_error(args.command, info["candidates"]))
+        args._resolved_cfg = resolved_cfg
         return int(args.func(args))
     except (ValueError, FileNotFoundError, OSError) as exc:
         if bool(getattr(args, "json", False)):
@@ -1867,48 +2074,16 @@ def _validate_dest_dir(args: argparse.Namespace) -> None:
     args.dest_dir = stripped
 
 
-def _spool_root_from_plugin_data(args: argparse.Namespace) -> bool:
-    """True when the spool root comes from the plugin-data default.
-
-    The configuration is resolved twice, the second time with PLUGIN_DATA set
-    to a probe path. A spool root that moves with PLUGIN_DATA is the
-    plugin-data default; one that stays put was set by BQAA_SPOOL_DIR or a
-    `spool_dir` in the global defaults or the matching project config, even
-    when it names the same path discovery would pick. If the configuration
-    can't be read, this returns True so callers keep refusing rather than
-    guess.
-    """
-    workspace = _normalize_workspace(getattr(args, "workspace", None))
-    config_path = _global_config_path(getattr(args, "config", None))
-    probe_env = dict(os.environ)
-    probe_env["PLUGIN_DATA"] = os.path.join(
-        os.path.abspath(os.sep), "bqaa-plugin-data-probe", str(os.getpid())
-    )
-    try:
-        actual = _resolve_config(workspace, config_path=config_path).spool_dir
-        probed = _resolve_config(workspace, config_path=config_path, env=probe_env).spool_dir
-    except (ValueError, OSError, AttributeError):
-        return True
-    return os.path.abspath(str(actual)) != os.path.abspath(str(probed))
-
-
-def _requires_unambiguous_spool(
-    args: argparse.Namespace, info: dict[str, Any] | None = None
-) -> bool:
+def _command_needs_unambiguous_spool(args: argparse.Namespace) -> bool:
+    """True when the command mutates spool data without an explicit --dest-dir."""
     command = getattr(args, "command", "")
     if command not in _SPOOL_MUTATING_COMMANDS:
         return False
     # `import --dry-run` parses and redacts only; it never touches the spool.
     if command == "import" and bool(getattr(args, "dry_run", False)):
         return False
-    # The destination is already explicit, so discovery is not consulted.
+    # `drain --dest-dir` already names its destination explicitly.
     if command == "drain" and getattr(args, "dest_dir", None):
-        return False
-    if (os.environ.get("BQAA_SPOOL_DIR") or "").strip():
-        return False
-    # A spool_dir from the global or project config is explicit too, even
-    # when it names the newest discovered install's spool.
-    if info is not None and info.get("path") and not _spool_root_from_plugin_data(args):
         return False
     return True
 

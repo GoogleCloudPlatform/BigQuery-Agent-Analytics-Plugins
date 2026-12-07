@@ -21,6 +21,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import dataclasses
+import errno
 import http.server
 import json
 import os
@@ -959,6 +960,1761 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
         # The detached drainer resolves the same built-in chain on its own.
         self.assertIsNone(captured["env"].get("BQAA_ACCESS_TOKEN_COMMAND"))
 
+    def test_drainer_stops_immediately_on_initial_or_late_dry_run_envelope(self) -> None:
+        # 1. Initial locked whole-queue scan catches a dry_run envelope sorting
+        #    after a live envelope BEFORE sending anything.
+        dest_init = self.spool_root / "dest-init-dry"
+        dest_init.mkdir(parents=True, mode=0o700)
+        spool.write_envelope_atomic(
+            dest_init,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-live-first")],
+            },
+            filename="001-live.json",
+        )
+        spool.write_envelope_atomic(
+            dest_init,
+            {
+                "version": 1,
+                "dry_run": True,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-dry-second")],
+            },
+            filename="002-dry.json",
+        )
+        spool.write_drain_status(
+            dest_init,
+            {
+                "last_run_at": 1.0,
+                "outcome": "ok",
+                "rows_sent": 5,
+                "rows_dead_lettered": 0,
+                "files_drained": 1,
+                "files_retried": 0,
+                "pending_remaining": 0,
+                "last_error": None,
+            },
+        )
+        res_init = drainer.drain_destination(
+            dest_init, self.cfg, once=True, client=self.client
+        )
+        self.assertTrue(res_init.get("dry_run"))
+        self.assertEqual(res_init["outcome"], "dry_run")
+        self.assertEqual(res_init["rows_sent"], 0)
+        self.assertEqual(res_init["pending_remaining"], 2)
+        self.assertEqual(res_init["pending_files"], 2)
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(
+            [p.name for p in spool.list_pending_files(dest_init)],
+            ["001-live.json", "002-dry.json"],
+        )
+        persisted_init = spool.read_drain_status(dest_init)
+        self.assertIsNotNone(persisted_init)
+        self.assertEqual(persisted_init["outcome"], "dry_run")
+        self.assertEqual(persisted_init["last_error"], "dry_run_envelope_detected")
+        self.assertEqual(persisted_init["pending_remaining"], 2)
+
+        # 2. Per-envelope guard during a running drain: if a dry_run envelope is
+        #    copied into dest_dir while a drain is already running, it is left
+        #    pending untouched and the drain stops immediately.
+        dest_late = self.spool_root / "dest-late-dry"
+        dest_late.mkdir(parents=True, mode=0o700)
+        spool.write_envelope_atomic(
+            dest_late,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-live-before-copy")],
+            },
+            filename="001-live.json",
+        )
+        self.server.queue_insert(200, {})
+        real_insert = self.client.insert_rows
+        copied = [False]
+
+        def _insert_and_copy_dry(*args: Any, **kwargs: Any) -> Any:
+            out = real_insert(*args, **kwargs)
+            if not copied[0]:
+                copied[0] = True
+                spool.write_envelope_atomic(
+                    dest_late,
+                    {
+                        "version": 1,
+                        "dry_run": True,
+                        "destination": {
+                            "project": "test-gcp-proj",
+                            "dataset": "agent_analytics",
+                            "table": "agent_events",
+                        },
+                        "rows": [make_sample_row("evt-copied-dry")],
+                    },
+                    filename="002-copied-dry.json",
+                )
+                spool.write_envelope_atomic(
+                    dest_late,
+                    {
+                        "version": 1,
+                        "destination": {
+                            "project": "test-gcp-proj",
+                            "dataset": "agent_analytics",
+                            "table": "agent_events",
+                        },
+                        "rows": [make_sample_row("evt-after-dry")],
+                    },
+                    filename="003-after-dry.json",
+                )
+            return out
+
+        with mock.patch.object(self.client, "insert_rows", side_effect=_insert_and_copy_dry):
+            res_late = drainer.drain_destination(
+                dest_late,
+                self.cfg,
+                once=False,
+                idle_exit_s=0.3,
+                deadline_s=5.0,
+                client=self.client,
+            )
+        self.assertTrue(res_late.get("dry_run"))
+        self.assertEqual(res_late["outcome"], "dry_run")
+        self.assertEqual(res_late["rows_sent"], 1)
+        self.assertEqual(res_late["pending_remaining"], 2)
+        self.assertEqual(res_late["pending_files"], 2)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertEqual(
+            [p.name for p in spool.list_pending_files(dest_late)],
+            ["002-copied-dry.json", "003-after-dry.json"],
+        )
+
+    def test_quarantine_and_drainer_never_unlink_unreadable_envelope(self) -> None:
+        dest = self.spool_root / "dest-unreadable"
+        dest.mkdir(parents=True, mode=0o700)
+        unreadable = spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-protected-data")],
+            },
+            filename="001-unreadable.json",
+        )
+        original_bytes = unreadable.read_bytes()
+
+        # (a) Direct quarantine_corrupt_file on an unreadable file raises OSError,
+        #     leaves the original intact, and writes no dead-letter stub.
+        real_open = spool._open_regular_nofollow_read
+
+        def _fail_unreadable(path: Path) -> bytes:
+            if path == unreadable:
+                raise spool.SpoolSecurityError("Cannot safely open: Permission denied")
+            return real_open(path)
+
+        with mock.patch.object(spool, "_open_regular_nofollow_read", side_effect=_fail_unreadable):
+            with self.assertRaises(OSError):
+                spool.quarantine_corrupt_file(dest, unreadable, "simulated")
+        self.assertTrue(unreadable.exists())
+        self.assertEqual(unreadable.read_bytes(), original_bytes)
+        self.assertEqual(spool.list_dead_letter_files(dest), [])
+
+        # (b) On POSIX non-root, real chmod 0o000 also preserves original during
+        #     full drain_destination while still draining a healthy sibling file.
+        healthy = spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-healthy-sibling")],
+            },
+            filename="002-healthy.json",
+        )
+        corrupt = dest / "003-corrupt.json"
+        corrupt.write_text("{invalid-json", encoding="utf-8")
+        self.server.queue_insert(200, {})
+
+        use_real_chmod = os.name == "posix" and getattr(os, "geteuid", lambda: 0)() != 0
+        if use_real_chmod:
+            os.chmod(unreadable, 0o000)
+        try:
+            if use_real_chmod:
+                res = drainer.drain_destination(
+                    dest, self.cfg, once=True, client=self.client
+                )
+            else:
+                with mock.patch.object(
+                    spool, "_open_regular_nofollow_read", side_effect=_fail_unreadable
+                ):
+                    res = drainer.drain_destination(
+                        dest, self.cfg, once=True, client=self.client
+                    )
+        finally:
+            if use_real_chmod:
+                os.chmod(unreadable, 0o600)
+
+        self.assertEqual(res["outcome"], "partial")
+        self.assertEqual(res["rows_sent"], 1)
+        self.assertEqual(res["files_retried"], 1)
+        self.assertEqual(res["files_dead_lettered"], 1)
+        self.assertEqual(res["pending_remaining"], 1)
+        self.assertTrue(unreadable.exists())
+        self.assertEqual(unreadable.read_bytes(), original_bytes)
+        self.assertFalse(healthy.exists())
+        self.assertFalse(corrupt.exists())
+        dl_files = spool.list_dead_letter_files(dest)
+        self.assertEqual(len(dl_files), 1)
+        dl_env = spool.read_envelope(dl_files[0])
+        self.assertEqual(dl_env["original_file"], "003-corrupt.json")
+        self.assertIn("{invalid-json", dl_env["preview"])
+
+    def test_unreadable_envelope_uses_exponential_backoff_and_skips_until_due(
+        self,
+    ) -> None:
+        dest = self.spool_root / "dest-unreadable-backoff"
+        dest.mkdir(parents=True, mode=0o700)
+        # Healthy sibling sorts BEFORE the unreadable file so its slow upload
+        # advances the clock past pass-start before the unreadable file fails.
+        sibling = spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-slow-healthy-first")],
+            },
+            filename="001-slow-healthy.json",
+        )
+        unreadable = spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-unreadable-exp")],
+            },
+            filename="002-unreadable.json",
+        )
+        self.server.queue_insert(200, {})
+        self.server.queue_insert(200, {})
+
+        # Distinct wall and monotonic epochs catch any accidental clock-domain mixup.
+        fake_wall = [1_700_000_000.0]
+        fake_mono = [100.0]
+        unreadable_read_times: list[float] = []
+        uniform_bounds: list[tuple[float, float]] = []
+        real_read = spool.read_envelope
+        real_insert = self.client.insert_rows
+        first_upload_done = [False]
+
+        def _slow_first_insert(*args: Any, **kwargs: Any) -> Any:
+            if not first_upload_done[0]:
+                first_upload_done[0] = True
+                # Simulate a 2.5s upload for 001-slow-healthy.json before
+                # 002-unreadable.json is attempted in the same pass.
+                fake_mono[0] += 2.5
+                fake_wall[0] += 2.5
+            return real_insert(*args, **kwargs)
+
+        def _controlled_read(path: Path) -> dict[str, Any]:
+            if path == unreadable:
+                unreadable_read_times.append(fake_mono[0])
+                # Fail initial dry-run scan (read #1) + first 3 drain attempts
+                # (reads #2..#4), then succeed on drain attempt #4 (read #5).
+                if len(unreadable_read_times) <= 4:
+                    raise spool.SpoolSecurityError("Permission denied")
+            return real_read(path)
+
+        def _upper_bound_uniform(lo: float, hi: float) -> float:
+            uniform_bounds.append((lo, hi))
+            return hi
+
+        def _advancing_sleep(seconds: float) -> None:
+            fake_mono[0] += seconds
+            fake_wall[0] += seconds
+
+        with mock.patch.object(self.client, "insert_rows", side_effect=_slow_first_insert):
+            with mock.patch.object(spool, "read_envelope", side_effect=_controlled_read):
+                with mock.patch.object(
+                    drainer.random, "uniform", side_effect=_upper_bound_uniform
+                ):
+                    with mock.patch.object(
+                        drainer.time, "time", side_effect=lambda: fake_wall[0]
+                    ):
+                        with mock.patch.object(
+                            drainer.time, "monotonic", side_effect=lambda: fake_mono[0]
+                        ):
+                            with mock.patch.object(
+                                drainer.time, "sleep", side_effect=_advancing_sleep
+                            ):
+                                res = drainer.drain_destination(
+                                    dest,
+                                    self.cfg,
+                                    once=False,
+                                    idle_exit_s=0.1,
+                                    deadline_s=30.0,
+                                    client=self.client,
+                                )
+
+        # Read #1 happens during pass-0 dry-run scan at t=100.0.
+        # Drain attempts happen after the 2.5s healthy upload at t=102.5,
+        # then after exponential delays 1.0s (103.5), 2.0s (105.5), 4.0s (109.5).
+        self.assertEqual(unreadable_read_times[0], 100.0)
+        drain_read_times = unreadable_read_times[1:]
+        self.assertEqual(drain_read_times, [102.5, 103.5, 105.5, 109.5])
+        actual_delays = [
+            b - a for a, b in zip(drain_read_times, drain_read_times[1:])
+        ]
+        self.assertEqual(actual_delays, [1.0, 2.0, 4.0])
+        self.assertEqual(uniform_bounds, [(0.5, 1.0), (1.0, 2.0), (2.0, 4.0)])
+        self.assertEqual(res["files_retried"], 3)
+        self.assertEqual(res["rows_sent"], 2)
+        self.assertEqual(res["pending_remaining"], 0)
+        self.assertFalse(unreadable.exists())
+        self.assertFalse(sibling.exists())
+
+    def test_continuous_drainer_retries_unreadable_preflight_without_skipping_dry_run_guard(
+        self,
+    ) -> None:
+        # (a) First scandir fails with PermissionError, second succeeds and
+        # reveals a dry_run envelope after a live envelope: continuous drainer
+        # MUST retry preflight and abort on dry_run without uploading live rows.
+        dest = self.spool_root / "dest-preflight-retry"
+        dest.mkdir(parents=True, mode=0o700)
+        spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-live-behind-perm")],
+            },
+            filename="001-live.json",
+        )
+        spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "dry_run": True,
+                "destination": {
+                    "project": "test-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-dry-behind-perm")],
+            },
+            filename="002-dry.json",
+        )
+        real_scandir = spool.os.scandir
+        dest_stat = os.stat(dest)
+        scandir_calls = [0]
+        fake_mono = [500.0]
+
+        def _matches_dir(path: Any, target: Path, target_stat: os.stat_result) -> bool:
+            if isinstance(path, int):
+                st_fd = os.fstat(path)
+                return (st_fd.st_dev, st_fd.st_ino) == (target_stat.st_dev, target_stat.st_ino)
+            return Path(path) == target
+
+        def _fail_first_scandir(path: Any = "."):
+            if _matches_dir(path, dest, dest_stat):
+                scandir_calls[0] += 1
+                if scandir_calls[0] == 1:
+                    raise PermissionError(13, "Permission denied", str(dest))
+            return real_scandir(path)
+
+        def _advancing_sleep(seconds: float) -> None:
+            fake_mono[0] += seconds
+
+        with mock.patch.object(spool.os, "scandir", side_effect=_fail_first_scandir):
+            with mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_mono[0]):
+                with mock.patch.object(drainer.time, "sleep", side_effect=_advancing_sleep):
+                    res = drainer.drain_destination(
+                        dest,
+                        self.cfg,
+                        once=False,
+                        idle_exit_s=0.1,
+                        deadline_s=10.0,
+                        client=self.client,
+                    )
+        self.assertEqual(scandir_calls[0], 2)
+        self.assertTrue(res.get("dry_run"))
+        self.assertEqual(res["outcome"], "dry_run")
+        self.assertEqual(res["rows_sent"], 0)
+        self.assertEqual(res["pending_remaining"], 2)
+        self.assertEqual(res["pending_files"], 2)
+        self.assertEqual(self.server.requests, [])
+        st = spool.read_drain_status(dest)
+        self.assertIsNotNone(st)
+        self.assertEqual(st["outcome"], "dry_run")
+
+        # (b) Persistent PermissionError until deadline fails closed with
+        # outcome='error' and overwrites any stale 'ok' status.
+        dest_err = self.spool_root / "dest-preflight-perm-err"
+        dest_err.mkdir(parents=True, mode=0o700)
+        spool.write_drain_status(
+            dest_err,
+            {
+                "last_run_at": 1.0,
+                "outcome": "ok",
+                "rows_sent": 10,
+                "rows_dead_lettered": 0,
+                "files_drained": 1,
+                "files_retried": 0,
+                "pending_remaining": 0,
+                "last_error": None,
+            },
+        )
+        fake_mono_err = [600.0]
+        dest_err_stat = os.stat(dest_err)
+
+        def _always_deny_scandir(path: Any = "."):
+            if _matches_dir(path, dest_err, dest_err_stat):
+                raise PermissionError(13, "Permission denied", str(dest_err))
+            return real_scandir(path)
+
+        def _advancing_sleep_err(seconds: float) -> None:
+            fake_mono_err[0] += seconds
+
+        with mock.patch.object(spool.os, "scandir", side_effect=_always_deny_scandir):
+            with mock.patch.object(
+                drainer.time, "monotonic", side_effect=lambda: fake_mono_err[0]
+            ):
+                with mock.patch.object(
+                    drainer.time, "sleep", side_effect=_advancing_sleep_err
+                ):
+                    res_err = drainer.drain_destination(
+                        dest_err,
+                        self.cfg,
+                        once=False,
+                        idle_exit_s=0.1,
+                        deadline_s=3.0,
+                        client=self.client,
+                    )
+        self.assertEqual(res_err["outcome"], "error")
+        self.assertIn("queue_dir_unreadable", res_err["last_error"])
+        self.assertEqual(res_err["rows_sent"], 0)
+        st_err = spool.read_drain_status(dest_err)
+        self.assertIsNotNone(st_err)
+        self.assertEqual(st_err["outcome"], "error")
+        self.assertIn("queue_dir_unreadable", st_err["last_error"])
+
+    def test_atomic_write_fsync_failure_dir_fsync_and_dead_letter_dry_run_marker(
+        self,
+    ) -> None:
+        dest = self.spool_root / "dest-durability-and-dl-dry"
+        dest.mkdir(parents=True, mode=0o700)
+        corrupt = dest / "001-corrupt.json"
+        corrupt.write_text("{bad-json", encoding="utf-8")
+
+        # (a) Failed file fsync propagates and prevents unlinking the original.
+        with mock.patch.object(
+            spool.os, "fsync", side_effect=OSError(errno.EIO, "disk I/O error")
+        ):
+            with self.assertRaises(OSError) as cm:
+                spool.quarantine_corrupt_file(dest, corrupt, "bad json")
+        self.assertEqual(cm.exception.errno, errno.EIO)
+        self.assertTrue(corrupt.exists())
+        self.assertEqual(corrupt.read_text(encoding="utf-8"), "{bad-json")
+        self.assertEqual(spool.list_dead_letter_files(dest), [])
+        dl_dir = spool.dead_letter_dir(dest)
+        self.assertEqual([p.name for p in dl_dir.iterdir()], [])
+
+        # (b) Normal atomic write fsyncs the temp file BEFORE os.replace, then
+        # fsyncs the parent directory AFTER os.replace. Pin descriptor types
+        # and inode identities via os.fstat rather than relying on call counts.
+        real_fsync = spool.os.fsync
+        real_replace = spool.os.replace
+        dest_stat = os.lstat(dest)
+        events: list[tuple[Any, ...]] = []
+
+        def _recording_fsync(fd: int) -> None:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode):
+                events.append(("fsync_file", (st.st_dev, st.st_ino)))
+            elif stat.S_ISDIR(st.st_mode):
+                events.append(("fsync_dir", (st.st_dev, st.st_ino)))
+            else:
+                events.append(("fsync_other", st.st_mode))
+            real_fsync(fd)
+
+        def _recording_replace(src: str, dst: str) -> None:
+            src_st = os.lstat(src)
+            events.append(("replace", (src_st.st_dev, src_st.st_ino), dst))
+            real_replace(src, dst)
+
+        with mock.patch.object(spool.os, "fsync", side_effect=_recording_fsync):
+            with mock.patch.object(spool.os, "replace", side_effect=_recording_replace):
+                written = spool.write_envelope_atomic(
+                    dest, {"version": 1, "rows": []}, filename="002-ok.json"
+                )
+        self.assertTrue(written.exists())
+        if os.name == "posix":
+            written_stat = os.lstat(written)
+            self.assertEqual(
+                [e[0] for e in events],
+                ["fsync_file", "replace", "fsync_dir"],
+            )
+            self.assertEqual(events[0][1], (written_stat.st_dev, written_stat.st_ino))
+            self.assertEqual(events[1][1], (written_stat.st_dev, written_stat.st_ino))
+            self.assertEqual(events[1][2], str(written))
+            self.assertEqual(events[2][1], (dest_stat.st_dev, dest_stat.st_ino))
+
+            for ignored_err in (errno.EINVAL, errno.EBADF):
+                seen_dir_fsync = [False]
+
+                def _dir_unsupported_fsync(fd: int) -> None:
+                    if stat.S_ISDIR(os.fstat(fd).st_mode):
+                        seen_dir_fsync[0] = True
+                        raise OSError(ignored_err, "dir fsync unsupported")
+                    real_fsync(fd)
+
+                with mock.patch.object(spool.os, "fsync", side_effect=_dir_unsupported_fsync):
+                    p = spool.write_envelope_atomic(
+                        dest, {"version": 1, "rows": []}, filename=f"003-{ignored_err}.json"
+                    )
+                self.assertTrue(seen_dir_fsync[0])
+                self.assertTrue(p.exists())
+                p.unlink()
+
+            seen_dir_eio = [False]
+
+            def _dir_eio_fsync(fd: int) -> None:
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    seen_dir_eio[0] = True
+                    raise OSError(errno.EIO, "dir fsync I/O error")
+                real_fsync(fd)
+
+            # Pre-rename file fsync EIO must raise, leave zero dead-letter
+            # files, and keep the corrupt original untouched.
+            def _file_eio_fsync(fd: int) -> None:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(errno.EIO, "file fsync I/O error")
+                real_fsync(fd)
+
+            with mock.patch.object(spool.os, "fsync", side_effect=_file_eio_fsync):
+                with self.assertRaises(OSError) as file_cm:
+                    spool.quarantine_corrupt_file(dest, corrupt, "bad json")
+            self.assertEqual(file_cm.exception.errno, errno.EIO)
+            self.assertTrue(corrupt.exists())
+            self.assertEqual(spool.list_dead_letter_files(dest), [])
+
+            # Post-rename dir fsync EIO is best-effort once os.replace commits:
+            # dead-letter copy is published and corrupt original is removed.
+            with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
+                dl_written = spool.quarantine_corrupt_file(dest, corrupt, "bad json")
+            self.assertTrue(seen_dir_eio[0])
+            self.assertIsNotNone(dl_written)
+            self.assertFalse(corrupt.exists())
+            self.assertEqual(len(spool.list_dead_letter_files(dest)), 1)
+        else:
+            corrupt.unlink()
+
+        written.unlink()
+
+        # (c) Dead-letter quarantine + replay preserve dry_run: true so backfill
+        # cannot deliver a marked dry-run envelope into a live destination.
+        dl_dest = self.spool_root / "dest-dl-dry-run"
+        dl_dest.mkdir(parents=True, mode=0o700)
+        dry_envelope = {
+            "version": 1,
+            "dry_run": True,
+            "destination": {
+                "project": "test-gcp-proj",
+                "dataset": "agent_analytics",
+                "table": "agent_events",
+            },
+            "rows": [make_sample_row("evt-dry-dl-row")],
+        }
+        dl_path = spool.quarantine_rows(
+            dl_dest, dry_envelope, dry_envelope["rows"], "rejected_for_test"
+        )
+        self.assertTrue(spool.read_envelope(dl_path).get("dry_run"))
+
+        replayed = spool.replay_dead_letters(dl_dest)
+        self.assertEqual(replayed["replayed_files"], 1)
+        self.assertEqual(replayed["replayed_rows"], 1)
+        pending_after = spool.list_pending_files(dl_dest)
+        self.assertEqual(len(pending_after), 1)
+        self.assertTrue(spool.read_envelope(pending_after[0]).get("dry_run"))
+
+        res_backfill = drainer.drain_destination(
+            dl_dest, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertTrue(res_backfill.get("dry_run"))
+        self.assertEqual(res_backfill["outcome"], "dry_run")
+        self.assertEqual(res_backfill["rows_sent"], 0)
+        self.assertEqual(res_backfill["pending_remaining"], 1)
+        self.assertEqual(res_backfill["pending_files"], 1)
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(len(spool.list_pending_files(dl_dest)), 1)
+
+    def test_post_rename_dir_fsync_failure_never_duplicates_replay_or_partial_insert(
+        self,
+    ) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX directory fsync / mode-0300 semantics")
+
+        import argparse  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        real_fsync = spool.os.fsync
+
+        def _inserted_ids() -> list[str]:
+            ids: list[str] = []
+            for req in self.server.requests:
+                if req["path"].endswith("/insertAll") and isinstance(req["body"], dict):
+                    for r in req["body"].get("rows", []):
+                        ids.append(str(r.get("insertId") or ""))
+            return ids
+
+        def _dir_eio_fsync(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "dir fsync I/O error")
+            real_fsync(fd)
+
+        def _file_eio_fsync(fd: int) -> None:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "file fsync I/O error")
+            real_fsync(fd)
+
+        base_env = {
+            "version": 1,
+            "destination": {
+                "project": "test-gcp-proj",
+                "dataset": "agent_analytics",
+                "table": "agent_events",
+            },
+            "rows": [make_sample_row("evt-1")],
+        }
+
+        # (a) Post-rename dir fsync EIO during replay_dead_letters still unlinks
+        # the dead-letter source once os.replace commits, so a drain running
+        # between two backfill/replay attempts delivers evt-1 exactly once.
+        dest_eio = self.spool_root / "dest-replay-eio"
+        dest_eio.mkdir(parents=True, mode=0o700)
+        dl_path = spool.quarantine_rows(dest_eio, base_env, base_env["rows"], "transient")
+        self.assertTrue(dl_path.exists())
+
+        with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
+            replayed_first = spool.replay_dead_letters(dest_eio)
+        self.assertEqual(replayed_first["replayed_files"], 1)
+        self.assertEqual(replayed_first["replayed_rows"], 1)
+        self.assertFalse(dl_path.exists())
+        self.assertEqual(len(spool.list_pending_files(dest_eio)), 1)
+
+        drain1 = drainer.drain_destination(
+            dest_eio, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(drain1["outcome"], "ok")
+        self.assertEqual(drain1["rows_sent"], 1)
+
+        # Second backfill/replay + drain after the intervening drain sends 0 rows.
+        replayed_second = spool.replay_dead_letters(dest_eio)
+        self.assertEqual(replayed_second["replayed_files"], 0)
+        drain2 = drainer.drain_destination(
+            dest_eio, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(drain2["rows_sent"], 0)
+        self.assertEqual(_inserted_ids(), ["evt-1"])
+
+        # (b) Pre-rename file fsync EIO during replay_dead_letters still raises
+        # cleanly before os.replace, leaving the dead-letter intact for retry.
+        self.server.requests.clear()
+        dest_pre = self.spool_root / "dest-replay-pre-eio"
+        dest_pre.mkdir(parents=True, mode=0o700)
+        env_pre = {**base_env, "rows": [make_sample_row("evt-pre")]}
+        dl_pre = spool.quarantine_rows(dest_pre, env_pre, env_pre["rows"], "transient")
+        with mock.patch.object(spool.os, "fsync", side_effect=_file_eio_fsync):
+            with self.assertRaises(OSError) as pre_cm:
+                spool.replay_dead_letters(dest_pre)
+        self.assertEqual(pre_cm.exception.errno, errno.EIO)
+        self.assertTrue(dl_pre.exists())
+        self.assertEqual(spool.list_pending_files(dest_pre), [])
+        replayed_pre = spool.replay_dead_letters(dest_pre)
+        self.assertEqual(replayed_pre["replayed_files"], 1)
+        self.assertFalse(dl_pre.exists())
+
+        # (c) Mode-0300 queue directory (write+exec, no read): replay publishes
+        # the pending envelope and unlinks the dead letter without raising on
+        # directory open EACCES.
+        if getattr(os, "geteuid", lambda: 0)() != 0:
+            self.server.requests.clear()
+            dest_perm = self.spool_root / "dest-replay-0300"
+            dest_perm.mkdir(parents=True, mode=0o700)
+            env2 = {**base_env, "rows": [make_sample_row("evt-2")]}
+            dl2 = spool.quarantine_rows(dest_perm, env2, env2["rows"], "transient")
+            os.chmod(dest_perm, 0o300)
+            try:
+                replayed2 = spool.replay_dead_letters(dest_perm)
+                self.assertEqual(replayed2["replayed_files"], 1)
+                self.assertFalse(dl2.exists())
+            finally:
+                os.chmod(dest_perm, 0o700)
+            res2 = drainer.drain_destination(
+                dest_perm, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+            self.assertEqual(res2["rows_sent"], 1)
+            self.assertEqual(_inserted_ids(), ["evt-2"])
+
+        # (d) Partial insert followed by a post-rename dir fsync EIO in
+        # dead-letter/ must NOT resend the already-accepted row or write a
+        # second dead letter on the next drain.
+        self.server.requests.clear()
+        dest_partial = self.spool_root / "dest-partial-dir-eio"
+        dest_partial.mkdir(parents=True, mode=0o700)
+        partial_env = {
+            **base_env,
+            "rows": [make_sample_row("evt-accepted"), make_sample_row("evt-rejected")],
+        }
+        spool.write_envelope_atomic(dest_partial, partial_env, filename="001-partial.json")
+        self.server.queue_insert(
+            200,
+            {"insertErrors": [{"index": 1, "errors": [{"reason": "invalid", "message": "bad row"}]}]},
+        )
+        with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
+            part_res1 = drainer.drain_destination(
+                dest_partial, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(part_res1["outcome"], "partial")
+        self.assertEqual(part_res1["rows_sent"], 1)
+        self.assertEqual(part_res1["rows_dead_lettered"], 1)
+        self.assertEqual(spool.list_pending_files(dest_partial), [])
+        self.assertEqual(len(spool.list_dead_letter_files(dest_partial)), 1)
+
+        part_res2 = drainer.drain_destination(
+            dest_partial, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(part_res2["outcome"], "idle")
+        self.assertEqual(part_res2["rows_sent"], 0)
+        self.assertEqual(_inserted_ids(), ["evt-accepted", "evt-rejected"])
+        self.assertEqual(len(spool.list_dead_letter_files(dest_partial)), 1)
+
+        # (e) End-to-end bqaa_agy._cmd_backfill under post-rename dir fsync EIO
+        # delivers evt-backfill-1 once even if an intervening drain or second
+        # backfill runs afterwards.
+        self.server.requests.clear()
+        cfg_bf = FakeConfig(
+            spool_dir=str(self.spool_root / "bf-spool"),
+            http_endpoint=self.server.base_url,
+        )
+        bf_dest = spool.destination_dir(cfg_bf)
+        bf_dest.mkdir(parents=True, mode=0o700)
+        bf_env = {**base_env, "rows": [make_sample_row("evt-backfill-1")]}
+        bf_dl = spool.quarantine_rows(bf_dest, bf_env, bf_env["rows"], "transient")
+        ws_dir = Path(self.tmp.name) / "ws-bf"
+        ws_dir.mkdir(exist_ok=True)
+        bf_args = argparse.Namespace(
+            workspace=str(ws_dir),
+            config=str(Path(self.tmp.name) / "bf-config.json"),
+            no_flush=False,
+            timeout=15.0,
+            json=True,
+            _resolved_cfg=cfg_bf,
+        )
+        with mock.patch.dict(os.environ, {"BQAA_ACCESS_TOKEN": "tok-bf"}, clear=False):
+            with mock.patch.object(spool.os, "fsync", side_effect=_dir_eio_fsync):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = bqaa_agy._cmd_backfill(bf_args)
+        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertFalse(bf_dl.exists())
+        parsed_bf = json.loads(buf.getvalue())
+        self.assertTrue(parsed_bf["ok"])
+        self.assertEqual(parsed_bf["replayed"]["replayed_files"], 1)
+        self.assertEqual(parsed_bf["drain"]["rows_sent"], 1)
+        self.assertEqual(_inserted_ids(), ["evt-backfill-1"])
+
+        # Running backfill a second time sends nothing.
+        with mock.patch.dict(os.environ, {"BQAA_ACCESS_TOKEN": "tok-bf"}, clear=False):
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = bqaa_agy._cmd_backfill(bf_args)
+        self.assertEqual(rc2, 0, buf2.getvalue())
+        self.assertEqual(_inserted_ids(), ["evt-backfill-1"])
+
+    def test_partial_insert_dead_letter_sync_failure_does_not_resend_accepted_row(
+        self,
+    ) -> None:
+        base_dest = {
+            "project": "test-gcp-proj",
+            "dataset": "agent_analytics",
+            "table": "agent_events",
+        }
+        real_write_atomic = spool._write_bytes_atomic
+
+        def _inserted_ids() -> list[str]:
+            ids: list[str] = []
+            for req in self.server.requests:
+                if req["path"].endswith("/insertAll") and isinstance(req["body"], dict):
+                    for r in req["body"].get("rows", []):
+                        ids.append(str(r.get("insertId") or ""))
+            return ids
+
+        # (a) 2-row batch: row 0 accepted, row 1 rejected permanently; dead-letter
+        # write fails on pre-rename sync during Drain #1. Drain #2 must dead-letter
+        # row 1 without making any insertAll call or resending row 0.
+        dest2 = self.spool_root / "dest-partial-dl-fail-2"
+        dest2.mkdir(parents=True, mode=0o700)
+        dl_dir2 = spool.dead_letter_dir(dest2)
+        spool.write_envelope_atomic(
+            dest2,
+            {
+                "version": 1,
+                "destination": base_dest,
+                "rows": [make_sample_row("evt-acc-2"), make_sample_row("evt-rej-2")],
+            },
+            filename="001-two.json",
+        )
+        self.server.queue_insert(
+            200,
+            {"insertErrors": [{"index": 1, "errors": [{"reason": "invalid", "message": "bad"}]}]},
+        )
+
+        def _fail_dl_write2(target_dir: Path, filename: str, data: bytes) -> Path:
+            if target_dir == dl_dir2:
+                raise OSError(errno.EIO, "dead-letter file fsync failed")
+            return real_write_atomic(target_dir, filename, data)
+
+        with mock.patch.object(spool, "_write_bytes_atomic", side_effect=_fail_dl_write2):
+            res1 = drainer.drain_destination(
+                dest2, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(res1["outcome"], "partial")
+        self.assertEqual(res1["rows_sent"], 1)
+        self.assertEqual(res1["rows_dead_lettered"], 0)
+        self.assertEqual(res1["files_retried"], 1)
+        self.assertEqual(len(spool.list_pending_files(dest2)), 1)
+        self.assertEqual(spool.list_dead_letter_files(dest2), [])
+        self.assertEqual(_inserted_ids(), ["evt-acc-2", "evt-rej-2"])
+
+        # Clear fault: Drain #2 flushes the pending dead-letter with ZERO insertAll calls.
+        req_count_before = len(self.server.requests)
+        res2 = drainer.drain_destination(
+            dest2, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(len(self.server.requests), req_count_before)
+        self.assertEqual(res2["rows_sent"], 0)
+        self.assertEqual(res2["rows_dead_lettered"], 1)
+        self.assertEqual(spool.list_pending_files(dest2), [])
+        dl_files2 = spool.list_dead_letter_files(dest2)
+        self.assertEqual(len(dl_files2), 1)
+        dl_env2 = spool.read_envelope(dl_files2[0])
+        self.assertEqual([r["event_id"] for r in dl_env2["rows"]], ["evt-rej-2"])
+
+        # (b) 3-row batch: row 0 accepted, row 1 permanent error, row 2 retryable;
+        # dead-letter write fails on Drain #1. Drain #2 dead-letters row 1 and
+        # resends ONLY row 2 (never row 0).
+        self.server.requests.clear()
+        dest3 = self.spool_root / "dest-partial-dl-fail-3"
+        dest3.mkdir(parents=True, mode=0o700)
+        dl_dir3 = spool.dead_letter_dir(dest3)
+        spool.write_envelope_atomic(
+            dest3,
+            {
+                "version": 1,
+                "destination": base_dest,
+                "rows": [
+                    make_sample_row("evt-acc-3"),
+                    make_sample_row("evt-rej-3"),
+                    make_sample_row("evt-retry-3"),
+                ],
+            },
+            filename="001-three.json",
+        )
+        self.server.queue_insert(
+            200,
+            {
+                "insertErrors": [
+                    {"index": 1, "errors": [{"reason": "invalid", "message": "bad"}]},
+                    {"index": 2, "errors": [{"reason": "rateLimitExceeded", "message": "slow down"}]},
+                ]
+            },
+        )
+        self.server.queue_insert(200, {})
+
+        def _fail_dl_write3(target_dir: Path, filename: str, data: bytes) -> Path:
+            if target_dir == dl_dir3:
+                raise OSError(errno.EIO, "dead-letter file fsync failed")
+            return real_write_atomic(target_dir, filename, data)
+
+        with mock.patch.object(spool, "_write_bytes_atomic", side_effect=_fail_dl_write3):
+            r3_1 = drainer.drain_destination(
+                dest3, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(r3_1["rows_sent"], 1)
+        self.assertEqual(r3_1["files_retried"], 1)
+
+        r3_2 = drainer.drain_destination(
+            dest3, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(r3_2["rows_sent"], 1)
+        self.assertEqual(r3_2["rows_dead_lettered"], 1)
+        self.assertEqual(spool.list_pending_files(dest3), [])
+        self.assertEqual(len(spool.list_dead_letter_files(dest3)), 1)
+        # First insertAll sent all 3; second sent ONLY evt-retry-3 (evt-acc-3 sent once).
+        self.assertEqual(
+            _inserted_ids(),
+            ["evt-acc-3", "evt-rej-3", "evt-retry-3", "evt-retry-3"],
+        )
+
+    def test_partial_progress_hitting_deadline_reports_timeout_and_exits_nonzero(
+        self,
+    ) -> None:
+        dest = self.spool_root / "dest-partial-timeout"
+        dest.mkdir(parents=True, mode=0o700)
+        for idx in range(2):
+            spool.write_envelope_atomic(
+                dest,
+                {
+                    "version": 1,
+                    "destination": {
+                        "gcp_project": self.cfg.gcp_project,
+                        "dataset": self.cfg.dataset,
+                        "table": self.cfg.table,
+                        "auto_create_table": False,
+                    },
+                    "enqueued_at": time.time(),
+                    "attempts": 0,
+                    "next_attempt_at": 0.0,
+                    "rows": [make_sample_row(f"evt-pt-{idx}")],
+                },
+                filename=f"00{idx}-pt.json",
+            )
+
+        fake_mono = [100.0]
+
+        class _SlowOkClient:
+            def insert_rows(self, *args: Any, **kwargs: Any) -> Any:
+                fake_mono[0] += 0.06
+                return bigquery_rest.InsertOutcome(kind="ok")
+
+        with mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_mono[0]):
+            res = drainer.drain_destination(
+                dest,
+                self.cfg,
+                once=False,
+                deadline_s=0.05,
+                idle_exit_s=0.01,
+                client=_SlowOkClient(),
+            )
+        self.assertEqual(res["outcome"], "timeout")
+        self.assertEqual(res["rows_sent"], 1)
+        self.assertEqual(res["files_drained"], 1)
+        self.assertEqual(res["pending_remaining"], 1)
+        self.assertEqual(res["last_error"], "drain_timeout")
+        persisted = spool.read_drain_status(dest)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted["outcome"], "timeout")
+        self.assertEqual(persisted["last_error"], "drain_timeout")
+
+        # Verify drainer.main also exits 1 on partial-progress timeout.
+        with mock.patch.object(drainer, "drain_destination", return_value=res):
+            with mock.patch.object(drainer, "_load_drainer_config", return_value=self.cfg):
+                rc = drainer.main(["--dest-dir", str(dest)])
+        self.assertEqual(rc, 1)
+
+        # Even if an earlier envelope recorded a non-timeout error, hitting the
+        # deadline with pending files remaining must report last_error='drain_timeout'.
+        dest_stale = self.spool_root / "dest-partial-timeout-stale-err"
+        dest_stale.mkdir(parents=True, mode=0o700)
+        for idx in range(2):
+            spool.write_envelope_atomic(
+                dest_stale,
+                {
+                    "version": 1,
+                    "destination": {
+                        "gcp_project": self.cfg.gcp_project,
+                        "dataset": self.cfg.dataset,
+                        "table": self.cfg.table,
+                        "auto_create_table": False,
+                    },
+                    "enqueued_at": time.time(),
+                    "attempts": 0,
+                    "next_attempt_at": 0.0,
+                    "rows": [make_sample_row(f"evt-stale-{idx}")],
+                },
+                filename=f"00{idx}-stale.json",
+            )
+        fake_mono2 = [200.0]
+
+        class _SlowRejectedClient:
+            def insert_rows(self, *args: Any, **kwargs: Any) -> Any:
+                fake_mono2[0] += 0.06
+                return bigquery_rest.InsertOutcome(kind="rejected", message="bad schema")
+
+        with mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_mono2[0]):
+            res_stale = drainer.drain_destination(
+                dest_stale,
+                self.cfg,
+                once=False,
+                deadline_s=0.05,
+                idle_exit_s=0.01,
+                client=_SlowRejectedClient(),
+            )
+        self.assertEqual(res_stale["outcome"], "timeout")
+        self.assertEqual(res_stale["last_error"], "drain_timeout")
+        persisted_stale = spool.read_drain_status(dest_stale)
+        self.assertIsNotNone(persisted_stale)
+        self.assertEqual(persisted_stale["last_error"], "drain_timeout")
+
+    def test_full_disk_partial_accept_aborts_drain_without_resending_accepted_rows(
+        self,
+    ) -> None:
+        dest = self.spool_root / "dest-full-disk-partial"
+        dest.mkdir(parents=True, mode=0o700)
+        spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "project": self.cfg.gcp_project,
+                    "dataset": self.cfg.dataset,
+                    "table": self.cfg.table,
+                    "auto_create_table": False,
+                },
+                "enqueued_at": time.time(),
+                "attempts": 0,
+                "next_attempt_at": 0.0,
+                "rows": [make_sample_row("evt-fd-acc"), make_sample_row("evt-fd-rej")],
+            },
+            filename="001-partial.json",
+        )
+        insert_calls = [0]
+        fake_mono = [300.0]
+
+        class _PartialAcceptClient:
+            def insert_rows(self, *args: Any, **kwargs: Any) -> Any:
+                insert_calls[0] += 1
+                return bigquery_rest.InsertOutcome(
+                    kind="partial",
+                    rejected_rows={1: "invalid: bad"},
+                    retry_rows=[],
+                )
+
+        # Simulate a full disk: both dead-letter write and reduced-envelope rewrite
+        # fail with ENOSPC. Over a 2.5s budget, the drainer must stop immediately
+        # after the rewrite failure instead of resending the accepted row.
+        with mock.patch.object(
+            spool, "_write_bytes_atomic", side_effect=OSError(errno.ENOSPC, "No space left on device")
+        ):
+            with mock.patch.object(drainer.time, "monotonic", side_effect=lambda: fake_mono[0]):
+                with mock.patch.object(
+                    drainer.time, "sleep", side_effect=lambda s: fake_mono.__setitem__(0, fake_mono[0] + s)
+                ):
+                    res = drainer.drain_destination(
+                        dest,
+                        self.cfg,
+                        once=False,
+                        deadline_s=2.5,
+                        idle_exit_s=0.1,
+                        client=_PartialAcceptClient(),
+                    )
+        self.assertEqual(insert_calls[0], 1)
+        self.assertEqual(res["outcome"], "error")
+        self.assertEqual(res["rows_sent"], 1)
+        self.assertIn("spool_rewrite_error", str(res.get("last_error") or ""))
+
+    def test_pending_dead_letters_flush_sets_last_error_for_rejected_outcome(
+        self,
+    ) -> None:
+        dest = self.spool_root / "dest-pdl-last-error"
+        dest.mkdir(parents=True, mode=0o700)
+        spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "gcp_project": self.cfg.gcp_project,
+                    "dataset": self.cfg.dataset,
+                    "table": self.cfg.table,
+                    "auto_create_table": False,
+                },
+                "enqueued_at": time.time(),
+                "attempts": 1,
+                "next_attempt_at": 0.0,
+                "rows": [],
+                "pending_dead_letters": [
+                    {
+                        "reason": "partial_insert_non_retryable",
+                        "row_errors": {"0": "invalid: bad"},
+                        "rows": [make_sample_row("evt-pdl-bad")],
+                    }
+                ],
+            },
+            filename="001-pdl.json",
+        )
+        res = drainer.drain_destination(
+            dest, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(res["outcome"], "rejected")
+        self.assertEqual(res["rows_dead_lettered"], 1)
+        self.assertEqual(res["pending_remaining"], 0)
+        self.assertEqual(res["last_error"], "invalid: bad")
+        self.assertEqual(len(spool.list_dead_letter_files(dest)), 1)
+        self.assertEqual(self.server.requests, [])
+
+        # Empty string in row_errors must fall back to dl_reason instead of None.
+        spool.write_envelope_atomic(
+            dest,
+            {
+                "version": 1,
+                "destination": {
+                    "gcp_project": self.cfg.gcp_project,
+                    "dataset": self.cfg.dataset,
+                    "table": self.cfg.table,
+                    "auto_create_table": False,
+                },
+                "enqueued_at": time.time(),
+                "attempts": 1,
+                "next_attempt_at": 0.0,
+                "rows": [],
+                "pending_dead_letters": [
+                    {
+                        "reason": "partial_insert_non_retryable",
+                        "row_errors": {"0": ""},
+                        "rows": [make_sample_row("evt-pdl-empty-msg")],
+                    }
+                ],
+            },
+            filename="002-pdl-empty.json",
+        )
+        res_empty = drainer.drain_destination(
+            dest, self.cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual(res_empty["outcome"], "rejected")
+        self.assertEqual(res_empty["last_error"], "partial_insert_non_retryable")
+
+    def test_empty_envelope_unlink_error_fails_closed_without_spinning(
+        self,
+    ) -> None:
+        base_empty = {
+            "version": 1,
+            "destination": {
+                "project": self.cfg.gcp_project,
+                "dataset": self.cfg.dataset,
+                "table": self.cfg.table,
+                "auto_create_table": False,
+            },
+            "enqueued_at": time.time(),
+            "attempts": 0,
+            "next_attempt_at": 0.0,
+            "rows": [],
+        }
+        real_unlink = Path.unlink
+
+        # (a) once=True with PermissionError on empty-envelope unlink fails
+        # closed with outcome='error', files_drained=0, pending_remaining=1.
+        dest_once = self.spool_root / "dest-empty-unlink-once"
+        dest_once.mkdir(parents=True, mode=0o700)
+        env_once = spool.write_envelope_atomic(
+            dest_once, base_empty, filename="001-empty.json"
+        )
+        once_calls = [0]
+
+        def _deny_once(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == env_once:
+                once_calls[0] += 1
+                raise PermissionError(errno.EACCES, "Permission denied", str(p))
+            return real_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_deny_once):
+            res_once = drainer.drain_destination(
+                dest_once, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(res_once["outcome"], "error")
+        self.assertEqual(res_once["files_drained"], 0)
+        self.assertEqual(res_once["pending_remaining"], 1)
+        self.assertIn("spool_unlink_error", str(res_once.get("last_error") or ""))
+        self.assertEqual(once_calls[0], 1)
+        self.assertTrue(env_once.exists())
+
+        # (b) once=False daemon loop with PermissionError exits immediately
+        # after a single unlink attempt instead of spinning until deadline.
+        dest_daemon = self.spool_root / "dest-empty-unlink-daemon"
+        dest_daemon.mkdir(parents=True, mode=0o700)
+        env_daemon = spool.write_envelope_atomic(
+            dest_daemon, base_empty, filename="001-empty.json"
+        )
+        daemon_calls = [0]
+
+        def _deny_daemon(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == env_daemon:
+                daemon_calls[0] += 1
+                raise PermissionError(errno.EACCES, "Permission denied", str(p))
+            return real_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_deny_daemon):
+            res_daemon = drainer.drain_destination(
+                dest_daemon,
+                self.cfg,
+                once=False,
+                deadline_s=0.1,
+                idle_exit_s=0.01,
+                ignore_backoff=True,
+                client=self.client,
+            )
+        self.assertEqual(res_daemon["outcome"], "error")
+        self.assertEqual(res_daemon["files_drained"], 0)
+        self.assertEqual(res_daemon["pending_remaining"], 1)
+        self.assertIn("spool_unlink_error", str(res_daemon.get("last_error") or ""))
+        self.assertEqual(daemon_calls[0], 1)
+        self.assertTrue(env_daemon.exists())
+
+        # (c) Concurrent FileNotFoundError on empty-envelope unlink still
+        # succeeds cleanly with outcome='ok', files_drained=1, last_error=None.
+        dest_race = self.spool_root / "dest-empty-unlink-enoent"
+        dest_race.mkdir(parents=True, mode=0o700)
+        env_race = spool.write_envelope_atomic(
+            dest_race, base_empty, filename="001-empty.json"
+        )
+
+        def _enoent_race(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == env_race:
+                real_unlink(p)
+                raise FileNotFoundError(errno.ENOENT, "No such file", str(p))
+            return real_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_enoent_race):
+            res_race = drainer.drain_destination(
+                dest_race, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(res_race["outcome"], "ok")
+        self.assertEqual(res_race["files_drained"], 1)
+        self.assertEqual(res_race["pending_remaining"], 0)
+        self.assertIsNone(res_race["last_error"])
+
+    def test_corrupt_quarantine_unlink_error_fails_closed_without_spinning(
+        self,
+    ) -> None:
+        real_unlink = Path.unlink
+
+        # (a) once=True with PermissionError on corrupt_path.unlink() fails
+        # closed with outcome='error', files_dead_lettered=0, pending_remaining=1.
+        dest_once = self.spool_root / "dest-corrupt-unlink-once"
+        dest_once.mkdir(parents=True, mode=0o700)
+        corrupt_once = dest_once / "001-corrupt.json"
+        corrupt_once.write_text("{not valid json", encoding="utf-8")
+        once_calls = [0]
+
+        def _deny_once(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == corrupt_once:
+                once_calls[0] += 1
+                raise PermissionError(errno.EACCES, "Permission denied", str(p))
+            return real_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_deny_once):
+            res_once = drainer.drain_destination(
+                dest_once, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(res_once["outcome"], "error")
+        self.assertEqual(res_once["files_dead_lettered"], 0)
+        self.assertEqual(res_once["pending_remaining"], 1)
+        self.assertIn("spool_quarantine_error", str(res_once.get("last_error") or ""))
+        self.assertEqual(once_calls[0], 1)
+        self.assertTrue(corrupt_once.exists())
+
+        # (b) once=False daemon mode exits immediately after 1 failed unlink
+        # instead of spinning until deadline.
+        dest_daemon = self.spool_root / "dest-corrupt-unlink-daemon"
+        dest_daemon.mkdir(parents=True, mode=0o700)
+        corrupt_daemon = dest_daemon / "001-corrupt.json"
+        corrupt_daemon.write_text("{not valid json", encoding="utf-8")
+        daemon_calls = [0]
+
+        def _deny_daemon(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == corrupt_daemon:
+                daemon_calls[0] += 1
+                raise PermissionError(errno.EACCES, "Permission denied", str(p))
+            return real_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_deny_daemon):
+            res_daemon = drainer.drain_destination(
+                dest_daemon,
+                self.cfg,
+                once=False,
+                deadline_s=0.1,
+                idle_exit_s=0.01,
+                ignore_backoff=True,
+                client=self.client,
+            )
+        self.assertEqual(res_daemon["outcome"], "error")
+        self.assertEqual(res_daemon["files_dead_lettered"], 0)
+        self.assertEqual(res_daemon["pending_remaining"], 1)
+        self.assertIn("spool_quarantine_error", str(res_daemon.get("last_error") or ""))
+        self.assertEqual(daemon_calls[0], 1)
+        self.assertTrue(corrupt_daemon.exists())
+
+        # (c) Concurrent FileNotFoundError on corrupt_path.unlink() still
+        # quarantines cleanly without error.
+        dest_race = self.spool_root / "dest-corrupt-unlink-enoent"
+        dest_race.mkdir(parents=True, mode=0o700)
+        corrupt_race = dest_race / "001-corrupt.json"
+        corrupt_race.write_text("{not valid json", encoding="utf-8")
+
+        def _enoent_race(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == corrupt_race:
+                real_unlink(p)
+                raise FileNotFoundError(errno.ENOENT, "No such file", str(p))
+            return real_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", autospec=True, side_effect=_enoent_race):
+            res_race = drainer.drain_destination(
+                dest_race, self.cfg, once=True, ignore_backoff=True, client=self.client
+            )
+        self.assertEqual(res_race["files_dead_lettered"], 1)
+        self.assertEqual(res_race["pending_remaining"], 0)
+        self.assertEqual(len(spool.list_dead_letter_files(dest_race)), 1)
+
+    def test_replay_dead_letters_unlink_error_rolls_back_and_fails_backfill(
+        self,
+    ) -> None:
+        import argparse  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        dl_envelope = {
+            "version": 1,
+            "destination": {
+                "project": self.cfg.gcp_project,
+                "dataset": self.cfg.dataset,
+                "table": self.cfg.table,
+                "auto_create_table": False,
+            },
+            "rows": [make_sample_row("evt-replay-unlink-err")],
+        }
+        real_os_unlink = os.unlink
+        real_path_unlink = Path.unlink
+
+        # (a) PermissionError on dead-letter unlink raises PermissionError,
+        # rolls back newly created pending replay-*.json, and causes backfill
+        # to exit 1 with ok=False and zero BigQuery inserts.
+        for use_fd in (True, False):
+            dest = self.spool_root / f"dest-replay-unlink-err-{use_fd}"
+            dl_dir = spool.dead_letter_dir(dest)
+            dl_dir.mkdir(parents=True, mode=0o700)
+            dl_file = dl_dir / "001-dl.json"
+            dl_file.write_text(json.dumps(dl_envelope), encoding="utf-8")
+
+            seen_dir_fds: list[Any] = []
+            seen_path_unlinks: list[Path] = []
+
+            def _deny_os_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+                if str(path).endswith("001-dl.json"):
+                    seen_dir_fds.append(kwargs.get("dir_fd"))
+                    raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                return real_os_unlink(path, *args, **kwargs)
+
+            def _deny_path_unlink(p: Path, *args: Any, **kwargs: Any) -> None:
+                if p == dl_file:
+                    seen_path_unlinks.append(p)
+                    raise PermissionError(errno.EACCES, "Permission denied", str(p))
+                return real_path_unlink(p, *args, **kwargs)
+
+            effective_scandir_fd = use_fd and spool._SCANDIR_SUPPORTS_FD
+            expect_dir_fd = (
+                effective_scandir_fd
+                and os.name == "posix"
+                and spool._OPEN_SUPPORTS_DIR_FD
+                and spool._UNLINK_SUPPORTS_DIR_FD
+            )
+            with mock.patch.object(
+                spool,
+                "_SCANDIR_SUPPORTS_FD",
+                effective_scandir_fd,
+            ):
+                with mock.patch.object(spool.os, "unlink", side_effect=_deny_os_unlink):
+                    with mock.patch.object(
+                        Path, "unlink", autospec=True, side_effect=_deny_path_unlink
+                    ):
+                        with self.assertRaises(PermissionError):
+                            spool.replay_dead_letters(dest)
+            if expect_dir_fd:
+                self.assertEqual(len(seen_dir_fds), 1)
+                self.assertIsInstance(seen_dir_fds[0], int)
+                self.assertEqual(seen_path_unlinks, [])
+            else:
+                self.assertEqual(seen_path_unlinks, [dl_file])
+            # Pending replay copy must be rolled back so a background drainer
+            # cannot duplicate inserts while 001-dl.json stays in dead-letter/.
+            self.assertEqual(spool.list_pending_files(dest), [])
+            self.assertTrue(dl_file.exists())
+
+        # End-to-end bqaa_agy._cmd_backfill fails closed with rc=1, ok=False,
+        # drain=None, and zero BigQuery requests.
+        dest_cli = self.spool_root / "dest-backfill-unlink-err"
+        dl_cli = spool.dead_letter_dir(dest_cli)
+        dl_cli.mkdir(parents=True, mode=0o700)
+        dl_cli_file = dl_cli / "001-dl.json"
+        dl_cli_file.write_text(json.dumps(dl_envelope), encoding="utf-8")
+        self.server.requests.clear()
+
+        def _deny_cli_os_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+            if str(path).endswith("001-dl.json"):
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_os_unlink(path, *args, **kwargs)
+
+        def _deny_cli_path_unlink(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == dl_cli_file:
+                raise PermissionError(errno.EACCES, "Permission denied", str(p))
+            return real_path_unlink(p, *args, **kwargs)
+
+        bf_args = argparse.Namespace(
+            workspace=None,
+            config=None,
+            json=True,
+            no_flush=False,
+            timeout=10.0,
+        )
+        out_buf = io.StringIO()
+        with mock.patch.object(bqaa_agy, "_get_resolved_config", return_value=self.cfg):
+            with mock.patch.object(bqaa_agy._spool, "destination_dir", return_value=dest_cli):
+                with mock.patch.object(spool.os, "unlink", side_effect=_deny_cli_os_unlink):
+                    with mock.patch.object(
+                        Path, "unlink", autospec=True, side_effect=_deny_cli_path_unlink
+                    ):
+                        with contextlib.redirect_stdout(out_buf):
+                            rc = bqaa_agy._cmd_backfill(bf_args)
+        self.assertEqual(rc, 1)
+        bf_payload = json.loads(out_buf.getvalue())
+        self.assertFalse(bf_payload["ok"])
+        self.assertIsNone(bf_payload["drain"])
+        self.assertIn("replay_dead_letters_error", bf_payload["error"])
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(spool.list_pending_files(dest_cli), [])
+        self.assertTrue(dl_cli_file.exists())
+
+        # (b) Concurrent FileNotFoundError on dead-letter unlink still succeeds
+        # cleanly and leaves the replayed pending envelope intact.
+        dest_race = self.spool_root / "dest-replay-unlink-enoent"
+        dl_race = spool.dead_letter_dir(dest_race)
+        dl_race.mkdir(parents=True, mode=0o700)
+        dl_race_file = dl_race / "001-dl.json"
+        dl_race_file.write_text(json.dumps(dl_envelope), encoding="utf-8")
+
+        def _enoent_os_unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+            if str(path).endswith("001-dl.json"):
+                real_os_unlink(path, *args, **kwargs)
+                raise FileNotFoundError(errno.ENOENT, "No such file", str(path))
+            return real_os_unlink(path, *args, **kwargs)
+
+        def _enoent_path_unlink(p: Path, *args: Any, **kwargs: Any) -> None:
+            if p == dl_race_file:
+                real_path_unlink(p)
+                raise FileNotFoundError(errno.ENOENT, "No such file", str(p))
+            return real_path_unlink(p, *args, **kwargs)
+
+        with mock.patch.object(spool.os, "unlink", side_effect=_enoent_os_unlink):
+            with mock.patch.object(
+                Path, "unlink", autospec=True, side_effect=_enoent_path_unlink
+            ):
+                rep = spool.replay_dead_letters(dest_race)
+        self.assertEqual(rep["replayed_files"], 1)
+        self.assertEqual(rep["replayed_rows"], 1)
+        self.assertEqual(len(spool.list_pending_files(dest_race)), 1)
+
+    def test_replay_dead_letters_and_backfill_fail_closed_on_unsearchable_dest_dir(
+        self,
+    ) -> None:
+        if os.name != "posix" or getattr(os, "geteuid", lambda: 0)() == 0:
+            self.skipTest("Requires non-root POSIX directory search permissions")
+
+        import argparse  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        dest = self.spool_root / "dest-unsearchable-backfill"
+        dl_dir = spool.dead_letter_dir(dest)
+        dl_dir.mkdir(parents=True, mode=0o700)
+        (dl_dir / "001-dl.json").write_text(
+            json.dumps({
+                "version": 1,
+                "destination": {
+                    "project": self.cfg.gcp_project,
+                    "dataset": self.cfg.dataset,
+                    "table": self.cfg.table,
+                },
+                "rows": [make_sample_row("evt-hidden-dl")],
+            }),
+            encoding="utf-8",
+        )
+        # Mode 0o600 removes search (+x) permission so lstat(dest/dead-letter) raises EACCES.
+        os.chmod(dest, 0o600)
+        try:
+            with self.assertRaises(PermissionError):
+                spool.replay_dead_letters(dest)
+
+            bf_args = argparse.Namespace(
+                workspace=None,
+                config=None,
+                json=True,
+                no_flush=False,
+                timeout=10.0,
+            )
+            out_buf = io.StringIO()
+            with mock.patch.object(bqaa_agy, "_get_resolved_config", return_value=self.cfg):
+                with mock.patch.object(bqaa_agy._spool, "destination_dir", return_value=dest):
+                    with contextlib.redirect_stdout(out_buf):
+                        rc = bqaa_agy._cmd_backfill(bf_args)
+            self.assertEqual(rc, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertIsNone(payload["drain"])
+            self.assertIn("replay_dead_letters_error", payload["error"])
+        finally:
+            os.chmod(dest, 0o700)
+
+    def test_replay_dead_letters_and_backfill_fail_closed_on_unreadable_dead_letter_file(
+        self,
+    ) -> None:
+        if os.name != "posix" or getattr(os, "geteuid", lambda: 0)() == 0:
+            self.skipTest("Requires non-root POSIX file read permissions")
+
+        import argparse  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        valid_dl_envelope = {
+            "version": 1,
+            "destination": {
+                "project": self.cfg.gcp_project,
+                "dataset": self.cfg.dataset,
+                "table": self.cfg.table,
+                "auto_create_table": False,
+            },
+            "rows": [make_sample_row("evt-unreadable-dl")],
+        }
+        corrupt_stub = {
+            "version": 1,
+            "destination": {},
+            "reason": "corrupt_envelope: bad json",
+            "original_file": "bad.json",
+            "rows": [],
+        }
+
+        for use_fd in (True, False):
+            dest = self.spool_root / f"dest-unreadable-dl-{use_fd}"
+            dl_dir = spool.dead_letter_dir(dest)
+            dl_dir.mkdir(parents=True, mode=0o700)
+            unreadable = dl_dir / "001-unreadable.json"
+            unreadable.write_text(json.dumps(valid_dl_envelope), encoding="utf-8")
+            empty_stub = dl_dir / "002-corrupt-stub.json"
+            empty_stub.write_text(json.dumps(corrupt_stub), encoding="utf-8")
+            bad_json = dl_dir / "003-bad-json.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            os.chmod(unreadable, 0o000)
+            try:
+                effective_scandir_fd = use_fd and spool._SCANDIR_SUPPORTS_FD
+                with mock.patch.object(
+                    spool, "_SCANDIR_SUPPORTS_FD", effective_scandir_fd
+                ):
+                    rep = spool.replay_dead_letters(dest)
+                self.assertEqual(rep["replayed_files"], 0)
+                self.assertEqual(rep["replayed_rows"], 0)
+                self.assertEqual(rep["skipped_files"], 2)
+                self.assertEqual(rep["failed_files"], 1)
+                self.assertTrue(unreadable.exists())
+
+                self.server.requests.clear()
+                bf_args = argparse.Namespace(
+                    workspace=None,
+                    config=None,
+                    json=True,
+                    no_flush=False,
+                    timeout=10.0,
+                )
+                out_buf = io.StringIO()
+                with mock.patch.object(
+                    spool, "_SCANDIR_SUPPORTS_FD", effective_scandir_fd
+                ):
+                    with mock.patch.object(
+                        bqaa_agy, "_get_resolved_config", return_value=self.cfg
+                    ):
+                        with mock.patch.object(
+                            bqaa_agy._spool, "destination_dir", return_value=dest
+                        ):
+                            with contextlib.redirect_stdout(out_buf):
+                                rc = bqaa_agy._cmd_backfill(bf_args)
+                self.assertEqual(rc, 1)
+                payload = json.loads(out_buf.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["replayed"]["failed_files"], 1)
+                self.assertEqual(payload["replayed"]["skipped_files"], 2)
+                self.assertIsNone(payload["drain"])
+                self.assertIn("replay_dead_letters_error", payload["error"])
+                self.assertEqual(self.server.requests, [])
+            finally:
+                os.chmod(unreadable, 0o600)
+
+        # With only empty-rows stubs / invalid JSON (no open/read errors),
+        # skipped_files are non-fatal and backfill still succeeds cleanly.
+        dest_skip_only = self.spool_root / "dest-skip-only-dl"
+        dl_skip = spool.dead_letter_dir(dest_skip_only)
+        dl_skip.mkdir(parents=True, mode=0o700)
+        (dl_skip / "001-corrupt-stub.json").write_text(
+            json.dumps(corrupt_stub), encoding="utf-8"
+        )
+        (dl_skip / "002-bad-json.json").write_text("{broken", encoding="utf-8")
+        rep_skip = spool.replay_dead_letters(dest_skip_only)
+        self.assertEqual(rep_skip["failed_files"], 0)
+        self.assertEqual(rep_skip["skipped_files"], 2)
+        bf_args_ok = argparse.Namespace(
+            workspace=None,
+            config=None,
+            json=True,
+            no_flush=False,
+            timeout=10.0,
+        )
+        out_ok = io.StringIO()
+        with mock.patch.object(
+            bqaa_agy, "_get_resolved_config", return_value=self.cfg
+        ):
+            with mock.patch.object(
+                bqaa_agy._spool, "destination_dir", return_value=dest_skip_only
+            ):
+                with contextlib.redirect_stdout(out_ok):
+                    rc_ok = bqaa_agy._cmd_backfill(bf_args_ok)
+        self.assertEqual(rc_ok, 0)
+        ok_payload = json.loads(out_ok.getvalue())
+        self.assertTrue(ok_payload["ok"])
+        self.assertEqual(ok_payload["replayed"]["failed_files"], 0)
+        self.assertEqual(ok_payload["replayed"]["skipped_files"], 2)
+
+        # A dead-letter file that vanishes between scandir and open (ENOENT)
+        # must not be counted as failed_files.
+        dest_vanish = self.spool_root / "dest-vanish-dl"
+        dl_vanish = spool.dead_letter_dir(dest_vanish)
+        dl_vanish.mkdir(parents=True, mode=0o700)
+        vanish_file = dl_vanish / "001-vanish.json"
+        vanish_file.write_text(json.dumps(valid_dl_envelope), encoding="utf-8")
+        real_open_read = spool._open_regular_nofollow_read
+
+        def _vanish_on_read(path: Path, *, dir_fd: int | None = None) -> bytes:
+            if path.name == "001-vanish.json":
+                raise spool.SpoolSecurityError("vanished") from FileNotFoundError(
+                    errno.ENOENT, "No such file", str(path)
+                )
+            return real_open_read(path, dir_fd=dir_fd)
+
+        with mock.patch.object(
+            spool, "_open_regular_nofollow_read", side_effect=_vanish_on_read
+        ):
+            rep_vanish = spool.replay_dead_letters(dest_vanish)
+        self.assertEqual(rep_vanish["failed_files"], 0)
+        self.assertEqual(rep_vanish["skipped_files"], 0)
+        self.assertEqual(rep_vanish["replayed_files"], 0)
+
+    def test_replay_dead_letters_and_backfill_fail_closed_on_dead_letter_symlink(
+        self,
+    ) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX symlink semantics")
+
+        import argparse  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        outside = Path(self.tmp.name) / "outside_dl_symlink_target"
+        outside.mkdir(mode=0o700)
+        victim = outside / "victim.json"
+        victim_content = json.dumps({
+            "version": 1,
+            "destination": {
+                "project": self.cfg.gcp_project,
+                "dataset": self.cfg.dataset,
+                "table": self.cfg.table,
+                "auto_create_table": False,
+            },
+            "rows": [make_sample_row("evt-dl-symlink-victim")],
+        })
+        victim.write_text(victim_content, encoding="utf-8")
+
+        for use_fd in (True, False):
+            dest = self.spool_root / f"dest-dl-symlink-{use_fd}"
+            dl_dir = spool.dead_letter_dir(dest)
+            dl_dir.mkdir(parents=True, mode=0o700)
+            sym_live = dl_dir / "001-sym-live.json"
+            sym_dangling = dl_dir / "002-sym-dangling.json"
+            os.symlink(victim, sym_live)
+            os.symlink(outside / "does-not-exist.json", sym_dangling)
+
+            effective_scandir_fd = use_fd and spool._SCANDIR_SUPPORTS_FD
+            with mock.patch.object(
+                spool, "_SCANDIR_SUPPORTS_FD", effective_scandir_fd
+            ):
+                rep = spool.replay_dead_letters(dest)
+            self.assertEqual(rep["replayed_files"], 0)
+            self.assertEqual(rep["replayed_rows"], 0)
+            self.assertEqual(rep["skipped_files"], 0)
+            self.assertEqual(rep["failed_files"], 2)
+            self.assertEqual(spool.list_pending_files(dest), [])
+            self.assertTrue(victim.exists())
+            self.assertEqual(victim.read_text(encoding="utf-8"), victim_content)
+
+            self.server.requests.clear()
+            bf_args = argparse.Namespace(
+                workspace=None,
+                config=None,
+                json=True,
+                no_flush=False,
+                timeout=10.0,
+            )
+            out_buf = io.StringIO()
+            with mock.patch.object(
+                spool, "_SCANDIR_SUPPORTS_FD", effective_scandir_fd
+            ):
+                with mock.patch.object(
+                    bqaa_agy, "_get_resolved_config", return_value=self.cfg
+                ):
+                    with mock.patch.object(
+                        bqaa_agy._spool, "destination_dir", return_value=dest
+                    ):
+                        with contextlib.redirect_stdout(out_buf):
+                            rc = bqaa_agy._cmd_backfill(bf_args)
+            self.assertEqual(rc, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["replayed"]["failed_files"], 2)
+            self.assertIsNone(payload["drain"])
+            self.assertIn("replay_dead_letters_error", payload["error"])
+            self.assertEqual(self.server.requests, [])
+            self.assertTrue(victim.exists())
+            self.assertTrue(os.path.islink(sym_live))
+            self.assertTrue(os.path.islink(sym_dangling))
+
 
 class RedactDiagnosticTests(unittest.TestCase):
     def test_redact_diagnostic_runs_sanitize_and_fallback_patterns(self) -> None:
@@ -1061,6 +2817,146 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             with drainer.acquire_dest_lock(dest, wait_s=0.0) as second_ok:
                 self.assertFalse(second_ok)
             self.assertFalse(drainer.ensure_drainer(self.cfg))
+
+    def test_symlink_dead_letter_and_queue_dirs_rejected_without_touching_outside_files(
+        self,
+    ) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX symlink semantics")
+
+        tmp_root = Path(self.tmp.name)
+        outside = tmp_root / "outside_victim_dir"
+        outside.mkdir(mode=0o700)
+        victim = outside / "victim.json"
+        victim.write_text(
+            json.dumps({
+                "version": 1,
+                "destination": {
+                    "gcp_project": "proj-sec",
+                    "dataset": "agent_analytics",
+                    "table": "agent_events",
+                },
+                "rows": [make_sample_row("evt-outside-victim")],
+            }),
+            encoding="utf-8",
+        )
+
+        # (a) Symlinked dead-letter directory -> outside/: replay_dead_letters and
+        # list_dead_letter_files must fail closed and NEVER read or delete victim.
+        dest = tmp_root / "dest_symlink_dl"
+        dest.mkdir(mode=0o700)
+        os.symlink(outside, dest / "dead-letter")
+        with self.assertRaises(spool.SpoolSecurityError):
+            spool.list_dead_letter_files(dest)
+        with self.assertRaises(spool.SpoolSecurityError):
+            spool.replay_dead_letters(dest)
+        self.assertTrue(victim.exists())
+        self.assertEqual(spool.list_pending_files(dest), [])
+
+        # (b) Symlinked queue directory -> outside/: open_dir_entries and
+        # list_pending_files must fail closed with SpoolSecurityError.
+        symlink_queue = tmp_root / "symlink_queue_dir"
+        os.symlink(outside, symlink_queue)
+        with self.assertRaises(spool.SpoolSecurityError):
+            with spool.open_dir_entries(symlink_queue) as it:
+                list(it)
+        with self.assertRaises(spool.SpoolSecurityError):
+            spool.list_pending_files(symlink_queue)
+        self.assertTrue(victim.exists())
+
+        # (c) Real dead-letter directory replays cleanly in both dir_fd mode and
+        # path-fallback mode (_SCANDIR_SUPPORTS_FD=False).
+        for use_fd in (True, False):
+            dest_ok = tmp_root / f"dest_replay_ok_{use_fd}"
+            dl_ok = spool.dead_letter_dir(dest_ok)
+            dl_ok.mkdir(parents=True, mode=0o700)
+            (dl_ok / "001-dl.json").write_text(
+                json.dumps({
+                    "version": 1,
+                    "destination": {
+                        "project": "proj-sec",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                    },
+                    "rows": [make_sample_row(f"evt-dl-{use_fd}")],
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.object(
+                spool,
+                "_SCANDIR_SUPPORTS_FD",
+                use_fd and spool._SCANDIR_SUPPORTS_FD,
+            ):
+                rep = spool.replay_dead_letters(dest_ok)
+            self.assertEqual(rep["replayed_files"], 1)
+            self.assertEqual(rep["replayed_rows"], 1)
+            self.assertEqual(spool.list_dead_letter_files(dest_ok), [])
+            self.assertEqual(len(spool.list_pending_files(dest_ok)), 1)
+
+    def test_multibatch_enqueue_enospc_on_second_fsync_publishes_zero_partial_batches(
+        self,
+    ) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX file fsync semantics")
+
+        rows = [make_sample_row(f"evt-mb-{i}") for i in range(201)]
+        dest = spool.destination_dir(self.cfg)
+        real_fsync = spool.os.fsync
+        reg_fsyncs = [0]
+
+        def _enospc_on_second_reg(fd: int) -> None:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                reg_fsyncs[0] += 1
+                if reg_fsyncs[0] == 2:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+            real_fsync(fd)
+
+        with mock.patch.object(spool.os, "fsync", side_effect=_enospc_on_second_reg):
+            with self.assertRaises(OSError):
+                spool.enqueue_rows(self.cfg, rows)
+        self.assertEqual(reg_fsyncs[0], 2)
+        self.assertEqual(spool.list_pending_files(dest), [])
+        self.assertEqual([p for p in dest.iterdir() if p.name.endswith(".tmp")], [])
+
+        written = spool.enqueue_rows(self.cfg, rows)
+        self.assertEqual(len(written), 2)
+        total_rows = sum(len(spool.read_envelope(p)["rows"]) for p in spool.list_pending_files(dest))
+        self.assertEqual(total_rows, 201)
+
+    def test_list_pending_entries_metadata_safe_after_dir_fd_closes(self) -> None:
+        for use_fd in (True, False):
+            dest = Path(self.tmp.name) / f"dest_entries_post_close_{use_fd}"
+            dest.mkdir(mode=0o700)
+            f = dest / "001-pending.json"
+            f.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+
+            with mock.patch.object(
+                spool,
+                "_SCANDIR_SUPPORTS_FD",
+                use_fd and spool._SCANDIR_SUPPORTS_FD,
+            ):
+                entries = spool.list_pending_entries(dest)
+            self.assertEqual(len(entries), 1)
+            entry = entries[0]
+            self.assertEqual(entry.name, "001-pending.json")
+            self.assertEqual(Path(entry.path), f)
+            # Calling stat/is_file/is_symlink/is_dir/inode after open_dir_entries
+            # has closed dir_fd must work cleanly instead of raising EBADF.
+            st = entry.stat(follow_symlinks=False)
+            self.assertTrue(stat.S_ISREG(st.st_mode))
+            self.assertEqual(entry.inode(), st.st_ino)
+            self.assertTrue(entry.is_file(follow_symlinks=False))
+            self.assertFalse(entry.is_symlink())
+            self.assertFalse(entry.is_dir(follow_symlinks=False))
+
+            # Only the fd-backed _ScopedDirEntry wrapper falls back to live
+            # path stat after dir_fd closes; native path-based os.DirEntry
+            # caches d_type on non-fd platforms.
+            if isinstance(entry, spool._ScopedDirEntry):
+                f.unlink()
+                self.assertFalse(entry.is_file(follow_symlinks=False))
+                self.assertFalse(entry.is_symlink())
+                self.assertFalse(entry.is_dir(follow_symlinks=False))
 
 
 class SqlArtifactsTests(unittest.TestCase):

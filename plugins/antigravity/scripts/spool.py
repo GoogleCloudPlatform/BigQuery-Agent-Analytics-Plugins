@@ -16,16 +16,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import importlib
 import json
 import os
-import re
 import secrets
 import stat
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Protocol, Sequence
 
 
 def _import_sibling(module_name: str) -> Any | None:
@@ -92,10 +94,10 @@ def _spool_root(cfg: Any) -> Path:
     raw = str(getattr(cfg, "spool_dir", "") or "").strip()
     if raw:
         return Path(raw).expanduser()
-    tmp = os.environ.get("TMPDIR") or "/tmp"
+    tmp = (os.environ.get("TMPDIR") or "").strip() or tempfile.gettempdir()
     uid = _euid()
     uid_suffix = uid if uid is not None else 0
-    return Path(tmp) / f"bqaa-antigravity-{uid_suffix}" / "spool"
+    return Path(tmp).expanduser() / f"bqaa-antigravity-{uid_suffix}" / "spool"
 
 
 def destination_dir(cfg: Any) -> Path:
@@ -119,14 +121,49 @@ def lock_file(dest_dir: Path) -> Path:
     return dest_dir / LOCK_FILENAME
 
 
-_PLUGIN_BASE_DIR_RE = re.compile(r"^bqaa-antigravity-\d+$")
+def _temp_roots() -> set[Path]:
+    """Return raw and resolved OS temp roots (handling macOS /var -> /private/var)."""
+    raw_roots: list[Path] = []
+    for env_key in ("TMPDIR", "TEMP", "TMP"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            raw_roots.append(Path(val).expanduser())
+    try:
+        raw_roots.append(Path(tempfile.gettempdir()))
+    except OSError:
+        pass
+    roots: set[Path] = set()
+    for root in raw_roots:
+        roots.add(root)
+        try:
+            roots.add(root.resolve())
+        except OSError:
+            pass
+    return roots
 
 
 def _find_plugin_base_dir(path: Path) -> Path | None:
-    """Return the nearest ancestor named ``bqaa-antigravity-<uid>``, if any."""
-    for candidate in (path, *path.parents):
-        if _PLUGIN_BASE_DIR_RE.fullmatch(candidate.name):
+    """Return ``<temp_root>/bqaa-antigravity-<euid>`` when ``path`` sits inside it."""
+    uid = _euid()
+    uid_suffix = uid if uid is not None else 0
+    expected_name = f"bqaa-antigravity-{uid_suffix}"
+    matching = [
+        candidate
+        for candidate in (path, *path.parents)
+        if candidate.name == expected_name
+    ]
+    if not matching:
+        return None
+    allowed_parents = _temp_roots()
+    for candidate in matching:
+        parent = candidate.parent
+        if parent in allowed_parents:
             return candidate
+        try:
+            if parent.resolve() in allowed_parents:
+                return candidate
+        except OSError:
+            pass
     return None
 
 
@@ -205,9 +242,18 @@ def ensure_secure_dir(path: Path, *, root_boundary: Path | None = None) -> Path:
             in_plugin_base = plugin_base is not None and (
                 seg == plugin_base or plugin_base in seg.parents
             )
-            if in_plugin_base and (mode & stat.S_IWOTH):
+            enforce_not_world_writable = (
+                in_plugin_base
+                or seg == path
+                or (
+                    root_boundary is not None
+                    and (seg == root_boundary or root_boundary in seg.parents)
+                )
+            )
+            if enforce_not_world_writable and (mode & stat.S_IWOTH):
                 raise SpoolSecurityError(
-                    f"Plugin directory {seg} is world-writable ({oct(mode)}); refusing to use"
+                    f"Spool directory {seg} is world-writable ({oct(mode)}); refusing to use. "
+                    f"Fix permissions with `chmod 700 {seg}` or remove and recreate the directory."
                 )
             if mode & 0o077:
                 os.chmod(seg, 0o700)
@@ -220,26 +266,38 @@ def ensure_secure_dir(path: Path, *, root_boundary: Path | None = None) -> Path:
     return path
 
 
-def check_dir_security(path: Path) -> tuple[bool, str]:
+def check_dir_security(
+    path: Path, *, root_boundary: Path | None = None
+) -> tuple[bool, str]:
     """Non-mutating security audit of a spool/state directory (used by doctor)."""
+    boundary: Path | None = None
+    if root_boundary is not None and (
+        root_boundary == path or root_boundary in path.parents
+    ):
+        boundary = root_boundary
     plugin_base = _find_plugin_base_dir(path)
+    if plugin_base is not None and (
+        boundary is None
+        or plugin_base == boundary
+        or plugin_base in boundary.parents
+    ):
+        boundary = plugin_base
+
     segments: list[Path] = []
-    if plugin_base is not None:
+    if boundary is not None:
         cur = path
         while True:
             segments.append(cur)
-            if cur == plugin_base or cur.parent == cur:
+            if cur == boundary or cur.parent == cur:
                 break
             cur = cur.parent
         segments.reverse()
     else:
         segments = [path]
 
-    any_exists = False
     for seg in segments:
         if not os.path.lexists(seg):
             continue
-        any_exists = True
         try:
             st = _validate_dir_no_symlink(seg)
         except SpoolSecurityError as exc:
@@ -251,15 +309,18 @@ def check_dir_security(path: Path) -> tuple[bool, str]:
                     False,
                     f"{seg} mode {oct(mode)} is too permissive (expected 0o700)",
                 )
-    if not any_exists:
-        return True, "not yet created"
+    if not os.path.lexists(path):
+        return True, "ok (not yet created)"
     return True, "ok (0700)"
 
 
-def _open_regular_nofollow_read(path: Path) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+def _open_regular_nofollow_read(path: Path, *, dir_fd: int | None = None) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(str(path), flags)
+        if dir_fd is not None:
+            fd = os.open(path.name, flags, dir_fd=dir_fd)
+        else:
+            fd = os.open(str(path), flags)
     except OSError as exc:
         raise SpoolSecurityError(f"Cannot safely open {path}: {exc}") from exc
     try:
@@ -277,9 +338,38 @@ def _open_regular_nofollow_read(path: Path) -> bytes:
             os.close(fd)
 
 
-def _write_bytes_atomic(target_dir: Path, filename: str, data: bytes) -> Path:
-    ensure_secure_dir(target_dir, root_boundary=target_dir)
-    final_path = target_dir / filename
+def _fsync_dir(target_dir: Path) -> None:
+    """Best-effort POSIX directory metadata fsync after an atomic rename.
+
+    The file itself has already been fsync'd and published atomically via
+    ``os.replace``. Errors from opening or fsyncing the parent directory (such
+    as unsupported filesystems, mode-0300 write-only dirs, or transient EIO)
+    must not raise and abort callers after the rename has committed.
+    """
+    if os.name != "posix":
+        return
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_fd = -1
+    try:
+        dir_fd = os.open(str(target_dir), flags)
+        os.fsync(dir_fd)
+    except OSError:
+        return
+    finally:
+        if dir_fd >= 0:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
+def _stage_bytes_temp(target_dir: Path, filename: str, data: bytes) -> Path:
+    """Write and fsync ``data`` into a private mode-0600 temp file without publishing."""
     tmp_name = f".{filename}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     tmp_path = target_dir / tmp_name
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -289,12 +379,7 @@ def _write_bytes_atomic(target_dir: Path, filename: str, data: bytes) -> Path:
             fd = -1
             fh.write(data)
             fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        os.replace(str(tmp_path), str(final_path))
-        return final_path
+            os.fsync(fh.fileno())
     except BaseException:
         if fd >= 0:
             os.close(fd)
@@ -303,6 +388,23 @@ def _write_bytes_atomic(target_dir: Path, filename: str, data: bytes) -> Path:
         except OSError:
             pass
         raise
+    return tmp_path
+
+
+def _write_bytes_atomic(target_dir: Path, filename: str, data: bytes) -> Path:
+    ensure_secure_dir(target_dir, root_boundary=target_dir)
+    final_path = target_dir / filename
+    tmp_path = _stage_bytes_temp(target_dir, filename, data)
+    try:
+        os.replace(str(tmp_path), str(final_path))
+    except BaseException:
+        try:
+            os.unlink(str(tmp_path))
+        except OSError:
+            pass
+        raise
+    _fsync_dir(target_dir)
+    return final_path
 
 
 def _new_envelope_filename(prefix: str = "") -> str:
@@ -353,12 +455,20 @@ def write_envelope_atomic(
     return _write_bytes_atomic(target_dir, fname, payload)
 
 
-def enqueue_rows(cfg: Any, rows: Sequence[Mapping[str, Any]]) -> list[Path]:
+def enqueue_rows(
+    cfg: Any,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    batch_id: str | None = None,
+) -> list[Path]:
     """Write redacted rows into owner-only 0700 spool envelopes.
 
     When ``cfg.dry_run`` is True, envelopes are written under
     ``<spool_root>/dry-run/<dest_key>/`` so callers can inspect the exact
     17-column rows offline without triggering any network drain.
+    When ``batch_id`` is provided, deterministic batch filenames are derived so
+    retrying an interrupted outbox publish overwrites in place without
+    duplicating pending spool envelopes.
     """
     if not rows:
         return []
@@ -382,52 +492,259 @@ def enqueue_rows(cfg: Any, rows: Sequence[Mapping[str, Any]]) -> list[Path]:
         "auto_create_table": bool(getattr(cfg, "auto_create_table", True)),
     }
     dry_run = bool(getattr(cfg, "dry_run", False))
-    written: list[Path] = []
+    staged: list[tuple[Path | None, Path]] = []
+    published: list[Path] = []
     now = time.time()
-    for batch in batches:
-        envelope: dict[str, Any] = {
-            "version": SPOOL_VERSION,
-            "destination": destination_meta,
-            "enqueued_at": now,
-            "attempts": 0,
-            "next_attempt_at": 0.0,
-            "rows": batch,
-        }
-        if dry_run:
-            envelope["dry_run"] = True
-        written.append(write_envelope_atomic(dest, envelope))
-    return written
+    try:
+        # Phase 1: Stage and fsync all batch temp files before publishing any,
+        # so an ENOSPC or I/O error on batch 2+ leaves zero partial batches in
+        # the pending spool for a subsequent retry to duplicate.
+        for batch_idx, batch in enumerate(batches):
+            envelope: dict[str, Any] = {
+                "version": SPOOL_VERSION,
+                "destination": destination_meta,
+                "enqueued_at": now,
+                "attempts": 0,
+                "next_attempt_at": 0.0,
+                "rows": batch,
+            }
+            if dry_run:
+                envelope["dry_run"] = True
+            if batch_id:
+                clean_bid = "".join(
+                    ch for ch in str(batch_id) if ch.isalnum() or ch in ("-", "_")
+                )[:48]
+                batch_digest = hashlib.sha256(
+                    f"{batch_id}:{batch_idx}:{len(batches)}".encode("utf-8")
+                ).hexdigest()[:16]
+                fname = f"{clean_bid or 'outbox'}-b{batch_idx:03d}-{batch_digest}.json"
+            else:
+                fname = _new_envelope_filename()
+            payload = json.dumps(
+                envelope, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            tmp_path = _stage_bytes_temp(dest, fname, payload)
+            staged.append((tmp_path, dest / fname))
+
+        # Phase 2: Publish all staged temp files atomically, then best-effort
+        # fsync the spool directory once.
+        for idx, (tmp_path, final_path) in enumerate(staged):
+            assert tmp_path is not None
+            os.replace(str(tmp_path), str(final_path))
+            published.append(final_path)
+            staged[idx] = (None, final_path)
+    except BaseException:
+        for tmp_path, _ in staged:
+            if tmp_path is not None:
+                try:
+                    os.unlink(str(tmp_path))
+                except OSError:
+                    pass
+        for pub_path in published:
+            try:
+                os.unlink(str(pub_path))
+            except OSError:
+                pass
+        raise
+    _fsync_dir(dest)
+    return published
+
+
+def _is_pending_filename(name: str) -> bool:
+    """Return True if a directory entry name matches a pending envelope file."""
+    return not name.startswith(".") and name.endswith(".json")
+
+
+def _is_regular_non_symlink(entry: Any) -> bool:
+    """Return True iff ``entry`` (DirEntry or Path) is a non-symlink regular file."""
+    try:
+        if isinstance(entry, Path):
+            return not entry.is_symlink() and entry.is_file()
+        return not entry.is_symlink() and entry.is_file(follow_symlinks=False)
+    except OSError:
+        return False
+
+
+def _is_dead_letter_candidate(entry: Any) -> bool:
+    """Return True for regular files and symlinks so symlinks fail closed on replay."""
+    try:
+        if isinstance(entry, Path):
+            return entry.is_symlink() or entry.is_file()
+        return entry.is_symlink() or entry.is_file(follow_symlinks=False)
+    except OSError:
+        return False
+
+
+_SCANDIR_SUPPORTS_FD = os.scandir in getattr(os, "supports_fd", ())
+_OPEN_SUPPORTS_DIR_FD = os.open in getattr(os, "supports_dir_fd", ())
+_UNLINK_SUPPORTS_DIR_FD = os.unlink in getattr(os, "supports_dir_fd", ())
+
+
+class _PendingDirEntry(Protocol):
+    """Minimal DirEntry interface shared by os.DirEntry and _ScopedDirEntry."""
+
+    name: str
+    path: str
+
+    def is_symlink(self) -> bool: ...
+    def is_file(self, *, follow_symlinks: bool = True) -> bool: ...
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool: ...
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result: ...
+    def inode(self) -> int: ...
+    def __fspath__(self) -> str: ...
+
+
+class _ScopedDirEntry:
+    """Wraps an ``os.scandir(dir_fd)`` DirEntry with a full ``dest_dir/name`` path.
+
+    Falls back to path-based ``os.stat``/``os.lstat`` once ``closed_ref[0]`` is
+    set so entries returned out of ``open_dir_entries`` never invoke ``fstatat``
+    on a closed or reused directory file descriptor.
+    """
+
+    __slots__ = ("_entry", "_closed_ref", "name", "path")
+
+    def __init__(
+        self,
+        entry: os.DirEntry[str],
+        base_dir: Path,
+        *,
+        closed_ref: list[bool],
+    ) -> None:
+        self._entry = entry
+        self._closed_ref = closed_ref
+        self.name = entry.name
+        self.path = os.path.join(str(base_dir), entry.name)
+
+    def is_symlink(self) -> bool:
+        if self._closed_ref[0]:
+            try:
+                return stat.S_ISLNK(os.lstat(self.path).st_mode)
+            except FileNotFoundError:
+                return False
+        return self._entry.is_symlink()
+
+    def is_file(self, *, follow_symlinks: bool = True) -> bool:
+        if self._closed_ref[0]:
+            try:
+                st = os.stat(self.path) if follow_symlinks else os.lstat(self.path)
+            except FileNotFoundError:
+                return False
+            return stat.S_ISREG(st.st_mode)
+        return self._entry.is_file(follow_symlinks=follow_symlinks)
+
+    def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+        if self._closed_ref[0]:
+            try:
+                st = os.stat(self.path) if follow_symlinks else os.lstat(self.path)
+            except FileNotFoundError:
+                return False
+            return stat.S_ISDIR(st.st_mode)
+        return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+    def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self._closed_ref[0]:
+            return os.stat(self.path) if follow_symlinks else os.lstat(self.path)
+        return self._entry.stat(follow_symlinks=follow_symlinks)
+
+    def inode(self) -> int:
+        if self._closed_ref[0]:
+            return os.lstat(self.path).st_ino
+        return self._entry.inode()
+
+    def __fspath__(self) -> str:
+        return self.path
+
+
+@contextlib.contextmanager
+def open_dir_entries(dest_dir: Path) -> Iterator[Iterator[_PendingDirEntry]]:
+    """Open ``dest_dir`` safely without following symlinks for incremental iteration.
+
+    Yields an empty iterator only when ``dest_dir`` does not exist
+    (``FileNotFoundError``). Raises ``SpoolSecurityError`` if ``dest_dir`` is a
+    symlink, non-directory, or owned by another user. Propagates
+    ``PermissionError`` and other ``OSError`` failures so callers never mistake
+    an unreadable queue directory for an empty queue.
+    """
+    try:
+        _validate_dir_no_symlink(dest_dir)
+    except FileNotFoundError:
+        yield iter(())
+        return
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    if os.name == "posix" and o_nofollow and o_directory and _SCANDIR_SUPPORTS_FD:
+        flags = os.O_RDONLY | o_directory | o_nofollow | getattr(os, "O_CLOEXEC", 0)
+        try:
+            dir_fd = os.open(dest_dir, flags)
+        except FileNotFoundError:
+            yield iter(())
+            return
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise SpoolSecurityError(f"Refusing unsafe directory: {dest_dir}") from exc
+            raise
+        closed_ref = [False]
+        try:
+            fst = os.fstat(dir_fd)
+            if not stat.S_ISDIR(fst.st_mode):
+                raise SpoolSecurityError(f"Expected directory at {dest_dir}")
+            euid = _euid()
+            if euid is not None and fst.st_uid != euid:
+                raise SpoolSecurityError(
+                    f"Directory {dest_dir} is owned by uid {fst.st_uid}, expected {euid}"
+                )
+            with os.scandir(dir_fd) as it:
+                yield (
+                    _ScopedDirEntry(entry, dest_dir, closed_ref=closed_ref)
+                    for entry in it
+                )
+        finally:
+            closed_ref[0] = True
+            os.close(dir_fd)
+        return
+
+    try:
+        scandir_it = os.scandir(dest_dir)
+    except FileNotFoundError:
+        yield iter(())
+        return
+    with scandir_it as it:
+        yield it
+
+
+def list_pending_entries(dest_dir: Path) -> list[_PendingDirEntry]:
+    """Return sorted candidate ``.json`` DirEntries without per-file metadata calls."""
+    with open_dir_entries(dest_dir) as it:
+        entries = [entry for entry in it if _is_pending_filename(entry.name)]
+    entries.sort(key=lambda entry: entry.name)
+    return entries
 
 
 def list_pending_files(dest_dir: Path) -> list[Path]:
     """Return sorted pending envelope JSON files directly inside ``dest_dir``."""
-    if not dest_dir.is_dir():
-        return []
-    files: list[Path] = []
-    for entry in dest_dir.iterdir():
-        name = entry.name
-        if name.startswith(".") or not name.endswith(".json"):
-            continue
-        if entry.is_symlink() or not entry.is_file():
-            continue
-        files.append(entry)
-    return sorted(files, key=lambda p: p.name)
+    with open_dir_entries(dest_dir) as it:
+        files = [
+            Path(entry.path)
+            for entry in it
+            if _is_pending_filename(entry.name) and _is_regular_non_symlink(entry)
+        ]
+    files.sort(key=lambda p: p.name)
+    return files
 
 
 def list_dead_letter_files(dest_dir: Path) -> list[Path]:
     """Return sorted dead-letter JSON files inside ``dest_dir/dead-letter``."""
     dl_dir = dead_letter_dir(dest_dir)
-    if not dl_dir.is_dir():
-        return []
-    files: list[Path] = []
-    for entry in dl_dir.iterdir():
-        name = entry.name
-        if name.startswith(".") or not name.endswith(".json"):
-            continue
-        if entry.is_symlink() or not entry.is_file():
-            continue
-        files.append(entry)
-    return sorted(files, key=lambda p: p.name)
+    with open_dir_entries(dl_dir) as it:
+        files = [
+            Path(entry.path)
+            for entry in it
+            if _is_pending_filename(entry.name) and _is_regular_non_symlink(entry)
+        ]
+    files.sort(key=lambda p: p.name)
+    return files
 
 
 def read_envelope(path: Path) -> dict[str, Any]:
@@ -466,74 +783,251 @@ def quarantine_rows(
         "row_errors": redacted_row_errors,
         "rows": [dict(r) for r in rows],
     }
+    if bool(envelope.get("dry_run")):
+        dl_envelope["dry_run"] = True
     return write_envelope_atomic(dl_dir, dl_envelope, filename=_new_envelope_filename("dl-"))
 
 
+def _deterministic_handoff_filename(
+    prefix: str, source_name: str, raw_bytes: bytes
+) -> str:
+    """Derive a collision-free, retry-idempotent envelope filename for a handoff."""
+    digest = hashlib.sha256(
+        source_name.encode("utf-8", errors="surrogatepass") + b"\x00" + raw_bytes
+    ).hexdigest()[:32]
+    return f"{prefix}-{digest}.json"
+
+
+def _has_valid_handoff_copy(
+    target_path: Path,
+    *,
+    expected_key: str,
+    expected_val: str,
+    expected_dry_run: bool | None = None,
+    expected_row_count: int | None = None,
+) -> bool:
+    """Return True if ``target_path`` already holds a valid regular handoff copy."""
+    try:
+        st = os.lstat(target_path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f"Refusing non-regular handoff target: {target_path}")
+    try:
+        existing = read_envelope(target_path)
+    except Exception:
+        return False
+    if existing.get(expected_key) != expected_val:
+        return False
+    if expected_dry_run is not None and bool(existing.get("dry_run")) != expected_dry_run:
+        return False
+    if expected_row_count is not None:
+        existing_rows = existing.get("rows")
+        if not isinstance(existing_rows, list) or len(existing_rows) != expected_row_count:
+            return False
+    return True
+
+
 def quarantine_corrupt_file(dest_dir: Path, corrupt_path: Path, error: str) -> Path | None:
-    """Move a corrupt spool file into dead-letter storage so it cannot block later batches."""
+    """Move a corrupt spool file into dead-letter storage so it cannot block later batches.
+
+    If the original file cannot be safely opened or read (for example due to a
+    permission or I/O error), leaves the original untouched in place and raises
+    OSError rather than writing an empty stub and unlinking unread data.
+    Uses a deterministic target name so retries after a post-rename directory
+    sync failure complete durability without writing duplicate stubs.
+    """
     dl_dir = dead_letter_dir(dest_dir)
     ensure_secure_dir(dl_dir, root_boundary=dest_dir)
-    preview = ""
-    try:
-        raw = _open_regular_nofollow_read(corrupt_path)
+    raw = _open_regular_nofollow_read(corrupt_path)
+    target_name = _deterministic_handoff_filename("corrupt", corrupt_path.name, raw)
+    target_path = dl_dir / target_name
+    if _has_valid_handoff_copy(
+        target_path,
+        expected_key="original_file",
+        expected_val=corrupt_path.name,
+    ):
+        _fsync_dir(dl_dir)
+        written = target_path
+    else:
         preview = _redact(raw[:2048].decode("utf-8", errors="replace"), max_chars=500)
-    except Exception:
-        preview = ""
-    dl_envelope = {
-        "version": SPOOL_VERSION,
-        "destination": {},
-        "quarantined_at": time.time(),
-        "reason": _redact(f"corrupt_envelope: {error}", 1000),
-        "original_file": corrupt_path.name,
-        "preview": preview,
-        "rows": [],
-    }
-    written = write_envelope_atomic(
-        dl_dir, dl_envelope, filename=_new_envelope_filename("corrupt-")
-    )
+        dl_envelope = {
+            "version": SPOOL_VERSION,
+            "destination": {},
+            "quarantined_at": time.time(),
+            "reason": _redact(f"corrupt_envelope: {error}", 1000),
+            "original_file": corrupt_path.name,
+            "preview": preview,
+            "rows": [],
+        }
+        written = write_envelope_atomic(dl_dir, dl_envelope, filename=target_name)
     try:
         corrupt_path.unlink()
-    except OSError:
+    except FileNotFoundError:
         pass
     return written
 
 
 def replay_dead_letters(dest_dir: Path) -> dict[str, int]:
-    """Move replayable dead-letter envelopes back into pending spool for retry."""
+    """Move replayable dead-letter envelopes back into pending spool for retry.
+
+    Uses a deterministic pending filename per dead-letter file so retrying after
+    a post-rename directory sync failure finishes syncing the existing pending
+    copy and unlinks the dead-letter source without queueing duplicate rows.
+    """
     ensure_secure_dir(dest_dir, root_boundary=dest_dir)
+    dl_dir = dead_letter_dir(dest_dir)
+    try:
+        _validate_dir_no_symlink(dl_dir)
+    except FileNotFoundError:
+        return {
+            "replayed_files": 0,
+            "replayed_rows": 0,
+            "skipped_files": 0,
+            "failed_files": 0,
+        }
+
     replayed_files = 0
     replayed_rows = 0
     skipped_files = 0
-    for dl_path in list_dead_letter_files(dest_dir):
+    failed_files = 0
+
+    def _replay_one(dl_path: Path, *, dl_fd: int | None) -> None:
+        nonlocal replayed_files, replayed_rows, skipped_files, failed_files
+        if dl_fd is None and os.path.islink(dl_path):
+            failed_files += 1
+            return
         try:
-            env = read_envelope(dl_path)
-        except Exception:
+            raw = _open_regular_nofollow_read(dl_path, dir_fd=dl_fd)
+        except SpoolSecurityError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                return
+            failed_files += 1
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            failed_files += 1
+            return
+        try:
+            env = json.loads(raw.decode("utf-8"))
+            if not isinstance(env, dict):
+                raise ValueError(f"Envelope {dl_path.name} is not a JSON object")
+        except (ValueError, UnicodeDecodeError):
             skipped_files += 1
-            continue
+            return
         rows = env.get("rows")
         if not isinstance(rows, list) or not rows:
             skipped_files += 1
-            continue
-        new_env: dict[str, Any] = {
-            "version": SPOOL_VERSION,
-            "destination": dict(env.get("destination") or {}),
-            "enqueued_at": time.time(),
-            "attempts": 0,
-            "next_attempt_at": 0.0,
-            "replayed_from": dl_path.name,
-            "rows": rows,
-        }
-        write_envelope_atomic(dest_dir, new_env)
+            return
+        is_dry_run = bool(env.get("dry_run"))
+        target_name = _deterministic_handoff_filename("replay", dl_path.name, raw)
+        target_path = dest_dir / target_name
+        created_handoff = False
+        if _has_valid_handoff_copy(
+            target_path,
+            expected_key="replayed_from",
+            expected_val=dl_path.name,
+            expected_dry_run=is_dry_run,
+            expected_row_count=len(rows),
+        ):
+            _fsync_dir(dest_dir)
+        else:
+            new_env: dict[str, Any] = {
+                "version": SPOOL_VERSION,
+                "destination": dict(env.get("destination") or {}),
+                "enqueued_at": time.time(),
+                "attempts": 0,
+                "next_attempt_at": 0.0,
+                "replayed_from": dl_path.name,
+                "rows": rows,
+            }
+            if is_dry_run:
+                new_env["dry_run"] = True
+            write_envelope_atomic(dest_dir, new_env, filename=target_name)
+            created_handoff = True
         try:
-            dl_path.unlink()
-        except OSError:
+            if dl_fd is not None:
+                os.unlink(dl_path.name, dir_fd=dl_fd)
+            elif not os.path.islink(dl_dir):
+                dl_st = os.lstat(dl_path)
+                if not stat.S_ISLNK(dl_st.st_mode) and stat.S_ISREG(dl_st.st_mode):
+                    dl_path.unlink()
+        except FileNotFoundError:
             pass
+        except OSError:
+            if created_handoff:
+                try:
+                    target_path.unlink()
+                except OSError:
+                    pass
+            raise
         replayed_files += 1
         replayed_rows += len(rows)
+
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    if (
+        os.name == "posix"
+        and o_nofollow
+        and o_directory
+        and _SCANDIR_SUPPORTS_FD
+        and _OPEN_SUPPORTS_DIR_FD
+        and _UNLINK_SUPPORTS_DIR_FD
+    ):
+        flags = os.O_RDONLY | o_directory | o_nofollow | getattr(os, "O_CLOEXEC", 0)
+        try:
+            dl_fd = os.open(dl_dir, flags)
+        except FileNotFoundError:
+            return {
+                "replayed_files": 0,
+                "replayed_rows": 0,
+                "skipped_files": 0,
+                "failed_files": 0,
+            }
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise SpoolSecurityError(f"Refusing unsafe directory: {dl_dir}") from exc
+            raise
+        try:
+            fst = os.fstat(dl_fd)
+            if not stat.S_ISDIR(fst.st_mode):
+                raise SpoolSecurityError(f"Expected directory at {dl_dir}")
+            euid = _euid()
+            if euid is not None and fst.st_uid != euid:
+                raise SpoolSecurityError(
+                    f"Directory {dl_dir} is owned by uid {fst.st_uid}, expected {euid}"
+                )
+            with os.scandir(dl_fd) as it:
+                dl_names = sorted(
+                    entry.name
+                    for entry in it
+                    if _is_pending_filename(entry.name)
+                    and _is_dead_letter_candidate(entry)
+                )
+            for name in dl_names:
+                _replay_one(dl_dir / name, dl_fd=dl_fd)
+        finally:
+            os.close(dl_fd)
+    else:
+        with open_dir_entries(dl_dir) as it:
+            dl_paths = sorted(
+                (
+                    Path(entry.path)
+                    for entry in it
+                    if _is_pending_filename(entry.name)
+                    and _is_dead_letter_candidate(entry)
+                ),
+                key=lambda p: p.name,
+            )
+        for dl_path in dl_paths:
+            _replay_one(dl_path, dl_fd=None)
+
     return {
         "replayed_files": replayed_files,
         "replayed_rows": replayed_rows,
         "skipped_files": skipped_files,
+        "failed_files": failed_files,
     }
 
 
@@ -568,6 +1062,11 @@ def _count_files_rows_bytes(files: Sequence[Path]) -> tuple[int, int, int]:
             rows = env.get("rows")
             if isinstance(rows, list):
                 total_rows += len(rows)
+            pending_dl = env.get("pending_dead_letters")
+            if isinstance(pending_dl, list):
+                for dl_entry in pending_dl:
+                    if isinstance(dl_entry, dict) and isinstance(dl_entry.get("rows"), list):
+                        total_rows += len(dl_entry["rows"])
         except Exception:
             pass
     return len(files), total_rows, total_bytes

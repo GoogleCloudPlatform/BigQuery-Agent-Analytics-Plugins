@@ -62,6 +62,7 @@ jobs:
         run: |
           python3 -B - << 'EOF'
           import json
+          import math
           import re
           import sys
           from pathlib import Path
@@ -109,9 +110,14 @@ jobs:
                   )
               if "timeout" in item:
                   timeout = item["timeout"]
-                  if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+                  if (
+                      isinstance(timeout, bool)
+                      or not isinstance(timeout, (int, float))
+                      or not math.isfinite(timeout)
+                      or timeout <= 0
+                  ):
                       sys.exit(
-                          f"{group_name}.{event_name} hook item timeout must be a positive number, "
+                          f"{group_name}.{event_name} hook item timeout must be a positive finite number, "
                           f"got {timeout!r}"
                       )
               cmd = item.get("command", "")
@@ -135,13 +141,20 @@ jobs:
                   sys.exit(f"Missing hook script referenced by {event_name}: {script_rel}")
               checked_commands.append(cmd)
 
+          seen_events = set()
           for group_name, group in hooks_doc.items():
               if not isinstance(group, dict):
                   sys.exit(f"Hook group {group_name!r} must be an object")
-              missing_required = required_events - set(group.keys())
-              if missing_required:
-                  sys.exit(f"{group_name} missing required hook events: {sorted(missing_required)}")
+              group_enabled = True
+              if "enabled" in group:
+                  if not isinstance(group["enabled"], bool):
+                      sys.exit(
+                          f"{group_name}.enabled must be a boolean, got {group['enabled']!r}"
+                      )
+                  group_enabled = group["enabled"]
               for event_name, entries in group.items():
+                  if event_name == "enabled":
+                      continue
                   if event_name not in known_events:
                       sys.exit(f"{group_name} has unknown hook event {event_name!r}")
                   if not isinstance(entries, list) or not entries:
@@ -167,6 +180,14 @@ jobs:
                                   "and must not define nested hooks[]"
                               )
                           _validate_command(group_name, event_name, entry)
+                  if group_enabled:
+                      seen_events.add(event_name)
+
+          missing_required = required_events - seen_events
+          if missing_required:
+              sys.exit(
+                  f"hooks.json missing required hook events across enabled groups: {sorted(missing_required)}"
+              )
 
           if len(checked_commands) < 6:
               sys.exit(f"Expected at least 6 validated hook commands, found {len(checked_commands)}")
@@ -317,7 +338,7 @@ jobs:
 
   test-macos:
     name: Antigravity plugin tests (macOS)
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
