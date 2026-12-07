@@ -32092,7 +32092,13 @@ class TestParityAndTranscript(unittest.TestCase):
         lastUserInput="continue",
         modelOutput="reply 2",
     )
-    self.assertEqual(rows_v3, [])
+    llm_v3 = [r for r in rows_v3 if r.get("event_type") == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_v3), 1)
+    self.assertEqual(llm_v3[0]["invocation_id"], f"{cid_v3}:inv-2")
+    self.assertIn("reply 2", str(llm_v3[0].get("content") or ""))
+    self.assertFalse(
+        any("reply 1" in str(r.get("content") or "") for r in rows_v3)
+    )
     rows_v3_stop: list[dict[str, object]] = []
     fire(
         cid_v3,
@@ -32172,6 +32178,242 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertFalse(
         any("reply 1" in str(r.get("content") or "") for r in rows_s2_t2)
     )
+
+  def test_rotated_turn_unified_stale_tx_redirect_matrix(self) -> None:
+    ws = self.root / "ws_rot_unified"
+    ws.mkdir(parents=True)
+    env = self._hook_env("rot_unified")
+
+    def fire(
+        cid: str,
+        event: str,
+        *,
+        tx: Path,
+        rows_out: list[dict[str, object]] | None = None,
+        **extra: object,
+    ) -> None:
+      hook_entrypoint.handle_hook(
+          event,
+          {
+              "conversationId": cid,
+              "workspacePaths": [str(ws)],
+              "transcriptPath": str(tx),
+              **extra,
+          },
+          env=env,
+          enqueue_fn=(
+              (lambda _c, r: rows_out.extend(r))
+              if rows_out is not None
+              else (lambda _c, _r: None)
+          ),
+          drainer_fn=lambda _c: False,
+      )
+
+    # P1: different prompts, empty transcripts, PostInvocation(tx_a, exec-2)
+    #     then Stop(tx_b) -> LLM + AGENT @ inv-2 "reply 2".
+    cid_p1 = "conv-rot-p1"
+    p1_a = self.root / "rot_p1_a.jsonl"
+    p1_b = self.root / "rot_p1_b.jsonl"
+    p1_a.write_text("", encoding="utf-8")
+    p1_b.write_text("", encoding="utf-8")
+    fire(cid_p1, "PreInvocation", tx=p1_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1")
+    fire(cid_p1, "PostInvocation", tx=p1_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1", modelOutput="reply 1")
+    fire(cid_p1, "Stop", tx=p1_a, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    fire(cid_p1, "PreInvocation", tx=p1_b, invocationNum=0, executionId="exec-2", lastUserInput="hello 2")
+    rows_p1_post: list[dict[str, object]] = []
+    fire(cid_p1, "PostInvocation", tx=p1_a, rows_out=rows_p1_post, invocationNum=0, executionId="exec-2", modelOutput="reply 2")
+    llm_p1 = [r for r in rows_p1_post if r["event_type"] == "LLM_RESPONSE"]
+    self.assertEqual(len(llm_p1), 1)
+    self.assertEqual(llm_p1[0]["invocation_id"], f"{cid_p1}:inv-2")
+    self.assertIn("reply 2", str(llm_p1[0]["content"]))
+    rows_p1_stop: list[dict[str, object]] = []
+    fire(cid_p1, "Stop", tx=p1_b, rows_out=rows_p1_stop, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    agent_p1 = [r for r in rows_p1_stop if r["event_type"] == "AGENT_RESPONSE"]
+    self.assertEqual(len(agent_p1), 1)
+    self.assertEqual(agent_p1[0]["invocation_id"], f"{cid_p1}:inv-2")
+    self.assertIn("reply 2", str(agent_p1[0]["content"]))
+
+    # V3e: same prompt "continue", tx_b empty at Stop(tx_b) -> "reply 2" @ inv-2.
+    cid_v3e = "conv-rot-v3e"
+    v3e_a = self.root / "rot_v3e_a.jsonl"
+    v3e_b = self.root / "rot_v3e_b.jsonl"
+    v3e_a.write_text("", encoding="utf-8")
+    v3e_b.write_text("", encoding="utf-8")
+    fire(cid_v3e, "PreInvocation", tx=v3e_a, invocationNum=0, executionId="exec-1", lastUserInput="continue")
+    v3e_a.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "continue"})
+        + "\n"
+        + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1"})
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(cid_v3e, "PostInvocation", tx=v3e_a, invocationNum=0, executionId="exec-1", lastUserInput="continue", modelOutput="reply 1")
+    fire(cid_v3e, "Stop", tx=v3e_a, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    fire(cid_v3e, "PreInvocation", tx=v3e_b, invocationNum=0, executionId="exec-2", lastUserInput="continue")
+    rows_v3e: list[dict[str, object]] = []
+    fire(cid_v3e, "PostInvocation", tx=v3e_a, rows_out=rows_v3e, invocationNum=0, executionId="exec-2", lastUserInput="continue", modelOutput="reply 2")
+    fire(cid_v3e, "Stop", tx=v3e_b, rows_out=rows_v3e, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    inv2_v3e = [r for r in rows_v3e if r.get("invocation_id") == f"{cid_v3e}:inv-2"]
+    self.assertEqual([r["event_type"] for r in inv2_v3e if r["event_type"] in ("LLM_RESPONSE", "AGENT_RESPONSE")], ["LLM_RESPONSE", "AGENT_RESPONSE"])
+    self.assertTrue(all("reply 2" in str(r["content"]) for r in inv2_v3e if r["event_type"] in ("LLM_RESPONSE", "AGENT_RESPONSE")))
+    self.assertFalse(any("reply 1" in str(r.get("content") or "") for r in rows_v3e))
+
+    # V3s & P1c: Stop arrives with stale tx_a after PostInvocation(tx_a, exec-2).
+    for tag, p1_txt, p2_txt in (("v3s", "continue", "continue"), ("p1c", "hello 1", "hello 2")):
+      with self.subTest(case=tag):
+        cid_s = f"conv-rot-{tag}"
+        sa = self.root / f"rot_{tag}_a.jsonl"
+        sb = self.root / f"rot_{tag}_b.jsonl"
+        sa.write_text("", encoding="utf-8")
+        sb.write_text("", encoding="utf-8")
+        fire(cid_s, "PreInvocation", tx=sa, invocationNum=0, executionId="exec-1", lastUserInput=p1_txt)
+        sa.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": p1_txt})
+            + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1"})
+            + "\n",
+            encoding="utf-8",
+        )
+        fire(cid_s, "PostInvocation", tx=sa, invocationNum=0, executionId="exec-1", lastUserInput=p1_txt, modelOutput="reply 1")
+        fire(cid_s, "Stop", tx=sa, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        rows_t2_all: list[dict[str, object]] = []
+        fire(cid_s, "PreInvocation", tx=sb, rows_out=rows_t2_all, invocationNum=0, executionId="exec-2", lastUserInput=p2_txt)
+        fire(cid_s, "PostInvocation", tx=sa, rows_out=rows_t2_all, invocationNum=0, executionId="exec-2", lastUserInput=p2_txt, modelOutput="reply 2")
+        fire(cid_s, "Stop", tx=sa, rows_out=rows_t2_all, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        inv2_rows = [r for r in rows_t2_all if r.get("invocation_id") == f"{cid_s}:inv-2"]
+        self.assertEqual(len([r for r in inv2_rows if r["event_type"] == "USER_MESSAGE_RECEIVED"]), 1)
+        self.assertEqual(len([r for r in inv2_rows if r["event_type"] == "LLM_RESPONSE"]), 1)
+        self.assertEqual(len([r for r in inv2_rows if r["event_type"] == "AGENT_RESPONSE"]), 1)
+        self.assertFalse(any("reply 1" in str(r.get("content") or "") for r in inv2_rows))
+        self.assertTrue(any("reply 2" in str(r.get("content") or "") for r in inv2_rows if r["event_type"] == "AGENT_RESPONSE"))
+
+    # P1d: PostInvocation(tx_a, exec-2, modelOutput="reply 2"), no Stop, then
+    #      PreInvocation(tx_b, exec-3) -> "reply 2" stays under inv-2 (never inv-3).
+    cid_p1d = "conv-rot-p1d"
+    d_a = self.root / "rot_p1d_a.jsonl"
+    d_b = self.root / "rot_p1d_b.jsonl"
+    d_a.write_text("", encoding="utf-8")
+    d_b.write_text("", encoding="utf-8")
+    fire(cid_p1d, "PreInvocation", tx=d_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1")
+    fire(cid_p1d, "PostInvocation", tx=d_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1", modelOutput="reply 1")
+    fire(cid_p1d, "Stop", tx=d_a, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    fire(cid_p1d, "PreInvocation", tx=d_b, invocationNum=0, executionId="exec-2", lastUserInput="hello 2")
+    rows_d_post: list[dict[str, object]] = []
+    fire(cid_p1d, "PostInvocation", tx=d_a, rows_out=rows_d_post, invocationNum=0, executionId="exec-2", modelOutput="reply 2")
+    rows_d_pre3: list[dict[str, object]] = []
+    fire(cid_p1d, "PreInvocation", tx=d_b, rows_out=rows_d_pre3, invocationNum=0, executionId="exec-3", lastUserInput="hello 3")
+    self.assertEqual([r["invocation_id"] for r in rows_d_post if r["event_type"] == "LLM_RESPONSE"], [f"{cid_p1d}:inv-2"])
+    self.assertEqual([r for r in rows_d_pre3 if r.get("invocation_id") == f"{cid_p1d}:inv-3" and r["event_type"] == "LLM_RESPONSE"], [])
+
+    # P2e: late Turn-1 PostInvocation(tx_a, exec-1) after PreInvocation(tx_b, exec-2)
+    #      with tx_a flushed after Turn-2 Pre -> dropped, zero "reply 1".
+    cid_p2e = "conv-rot-p2e"
+    e_a = self.root / "rot_p2e_a.jsonl"
+    e_b = self.root / "rot_p2e_b.jsonl"
+    e_a.write_text("", encoding="utf-8")
+    e_b.write_text("", encoding="utf-8")
+    fire(cid_p2e, "PreInvocation", tx=e_a, invocationNum=0, executionId="exec-1", lastUserInput="hello 1")
+    fire(cid_p2e, "PreInvocation", tx=e_b, invocationNum=0, executionId="exec-2", lastUserInput="hello 2")
+    e_a.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "hello 1"})
+        + "\n"
+        + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1"})
+        + "\n",
+        encoding="utf-8",
+    )
+    rows_p2e: list[dict[str, object]] = []
+    fire(cid_p2e, "PostInvocation", tx=e_a, rows_out=rows_p2e, invocationNum=0, executionId="exec-1", modelOutput="reply 1")
+    self.assertEqual(rows_p2e, [])
+
+    # P5: A -> B -> A rotated back with repeated prompt "continue": late Turn-2
+    #     PostInvocation(tx_b, exec-2) dropped; stale-path Turn-3 Post(tx_b, exec-3)
+    #     and Stop(tx_b) emit "reply 3" @ inv-3 cleanly (never "reply 2").
+    cid_p5 = "conv-rot-p5"
+    p5_a = self.root / "rot_p5_a.jsonl"
+    p5_b = self.root / "rot_p5_b.jsonl"
+    p5_a.write_text("", encoding="utf-8")
+    p5_b.write_text("", encoding="utf-8")
+    fire(cid_p5, "PreInvocation", tx=p5_a, invocationNum=0, executionId="exec-1", lastUserInput="continue")
+    fire(cid_p5, "PostInvocation", tx=p5_a, invocationNum=0, executionId="exec-1", lastUserInput="continue", modelOutput="reply 1")
+    fire(cid_p5, "Stop", tx=p5_a, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    fire(cid_p5, "PreInvocation", tx=p5_b, invocationNum=0, executionId="exec-2", lastUserInput="continue")
+    p5_b.write_text(
+        json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "continue"})
+        + "\n"
+        + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 2"})
+        + "\n",
+        encoding="utf-8",
+    )
+    fire(cid_p5, "PostInvocation", tx=p5_b, invocationNum=0, executionId="exec-2", lastUserInput="continue", modelOutput="reply 2")
+    fire(cid_p5, "Stop", tx=p5_b, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    fire(cid_p5, "PreInvocation", tx=p5_a, invocationNum=0, executionId="exec-3", lastUserInput="continue")
+    rows_p5_stale: list[dict[str, object]] = []
+    fire(cid_p5, "PostInvocation", tx=p5_b, rows_out=rows_p5_stale, invocationNum=0, executionId="exec-2", lastUserInput="continue", modelOutput="reply 2")
+    self.assertEqual(rows_p5_stale, [])
+    rows_p5_t3: list[dict[str, object]] = []
+    fire(cid_p5, "PostInvocation", tx=p5_b, rows_out=rows_p5_t3, invocationNum=0, executionId="exec-3", lastUserInput="continue", modelOutput="reply 3")
+    fire(cid_p5, "Stop", tx=p5_b, rows_out=rows_p5_t3, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+    inv3_p5 = [r for r in rows_p5_t3 if r.get("invocation_id") == f"{cid_p5}:inv-3"]
+    self.assertEqual([r["event_type"] for r in inv3_p5 if r["event_type"] in ("LLM_RESPONSE", "AGENT_RESPONSE")], ["LLM_RESPONSE", "AGENT_RESPONSE"])
+    self.assertTrue(all("reply 3" in str(r["content"]) for r in inv3_p5 if r["event_type"] in ("LLM_RESPONSE", "AGENT_RESPONSE")))
+    self.assertFalse(any("reply 2" in str(r.get("content") or "") for r in rows_p5_t3))
+
+  def test_canonical_root_hash_leaf_symlinks_aliases_and_nul_safety(self) -> None:
+    if not hasattr(os, "symlink"):
+      self.skipTest("symlinks unavailable")
+    target = self.root / "canon_target"
+    target.mkdir(parents=True)
+    cwd_a = self.root / "canon_cwd_a"
+    cwd_b = self.root / "canon_cwd_b"
+    real_parent = self.root / "canon_real_parent"
+    alias_parent = self.root / "canon_alias_parent"
+    cwd_a.mkdir()
+    cwd_b.mkdir()
+    real_parent.mkdir()
+    try:
+      os.symlink(target, cwd_a / "leaf")
+      os.symlink(target, cwd_b / "leaf")
+      os.symlink(target, real_parent / "leaf")
+      os.symlink(real_parent, alias_parent)
+    except OSError as exc:
+      self.skipTest(f"symlink creation blocked: {exc}")
+
+    # 1. Relative leaf symlink resolved from two cwds must hash differently.
+    old_cwd = os.getcwd()
+    try:
+      os.chdir(cwd_a)
+      h_rel_a = state._canonical_root_hash("leaf")
+      os.chdir(cwd_b)
+      h_rel_b = state._canonical_root_hash("leaf")
+    finally:
+      os.chdir(old_cwd)
+    self.assertTrue(h_rel_a and h_rel_b)
+    self.assertNotEqual(h_rel_a, h_rel_b)
+
+    # 2. Trailing slash normalizes identically on leaf symlinks.
+    self.assertEqual(
+        state._canonical_root_hash(f"{real_parent / 'leaf'}/"),
+        state._canonical_root_hash(str(real_parent / "leaf")),
+    )
+
+    # 3. ~/leaf and /abs/path/leaf hash identically under HOME override.
+    with mock.patch.dict(os.environ, {"HOME": str(real_parent)}):
+      self.assertEqual(
+          state._canonical_root_hash("~/leaf"),
+          state._canonical_root_hash(str(real_parent / "leaf")),
+      )
+
+    # 4. Symlinked ancestor alias (/alias_parent/leaf) matches /real_parent/leaf
+    #    while staying distinct from the leaf symlink's target (/canon_target).
+    h_alias = state._canonical_root_hash(str(alias_parent / "leaf"))
+    h_real = state._canonical_root_hash(str(real_parent / "leaf"))
+    h_target = state._canonical_root_hash(str(target))
+    self.assertEqual(h_alias, h_real)
+    self.assertNotEqual(h_alias, h_target)
+
+    # 5. Embedded NUL byte fails closed without raising ValueError.
+    h_nul = state._canonical_root_hash("/tmp/bad\x00root")
+    self.assertEqual(h_nul, state.path_hash("/tmp/bad\x00root"))
 
   def test_stage_inflight_outbox_splits_oversized_multibatch_and_rejects_oversized_row(
       self,

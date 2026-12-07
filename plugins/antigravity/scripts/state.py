@@ -747,16 +747,24 @@ def _canonical_root_hash(raw: Any) -> str:
   if not cleaned:
     return ""
   expanded = os.path.expanduser(cleaned)
-  abs_p = os.path.normpath(os.path.abspath(expanded))
-  if os.path.islink(abs_p):
-    return path_hash(abs_p)
   try:
+    abs_p = os.path.normpath(os.path.abspath(expanded))
+    if os.path.islink(abs_p):
+      parent_dir = os.path.dirname(abs_p)
+      leaf_name = os.path.basename(abs_p)
+      try:
+        real_parent = os.path.normpath(os.path.realpath(parent_dir))
+      except (OSError, ValueError):
+        real_parent = parent_dir
+      return path_hash(os.path.join(real_parent, leaf_name))
     real_p = os.path.normpath(os.path.realpath(abs_p))
-  except OSError:
-    real_p = abs_p
-  if os.path.islink(real_p):
-    return path_hash(abs_p)
-  return path_hash(real_p)
+    if os.path.islink(real_p):
+      parent_dir = os.path.dirname(real_p)
+      leaf_name = os.path.basename(real_p)
+      return path_hash(os.path.join(parent_dir, leaf_name))
+    return path_hash(real_p)
+  except (OSError, ValueError):
+    return path_hash(expanded)
 
 
 def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:

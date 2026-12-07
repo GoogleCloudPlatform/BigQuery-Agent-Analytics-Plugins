@@ -1985,11 +1985,14 @@ def handle_hook(
     saved_eff_root_hash = str(st.get("effective_workspace_root_hash") or "")
     match_root_hash = saved_root_hash
     if not match_root_hash and saved_root:
-      raw_saved_abs = os.path.normpath(os.path.abspath(saved_root))
-      if not os.path.islink(raw_saved_abs):
-        canon_saved_root = _canonical_workspace_path(saved_root, env=env_map)
-        if canon_saved_root and not os.path.islink(canon_saved_root):
-          match_root_hash = state_mod.path_hash(canon_saved_root)
+      try:
+        raw_saved_abs = os.path.normpath(os.path.abspath(saved_root))
+        if not os.path.islink(raw_saved_abs):
+          canon_saved_root = _canonical_workspace_path(saved_root, env=env_map)
+          if canon_saved_root and not os.path.islink(canon_saved_root):
+            match_root_hash = state_mod.path_hash(canon_saved_root)
+      except (OSError, ValueError):
+        pass
     saved_cfg_path = str(st.get("config_path") or "")
     stored_pm = state_mod._sanitize_privacy_mode(st.get("privacy_mode"))
     stored_dry_run = bool(st.get("dry_run") is True)
@@ -4455,6 +4458,41 @@ def handle_hook(
           if isinstance(last_stopped, Mapping)
           else ""
       )
+      turn_exec_cur = str(st.get("turn_execution_id") or "")
+      turn_uh_cur = str(st.get("turn_user_hash") or "")
+      stale_rot_prompt_mismatch = bool(
+          raw_post_user_hash
+          and turn_uh_cur
+          and raw_post_user_hash != turn_uh_cur
+      )
+      if (
+          not is_stopped_state
+          and not is_delayed_prior_retry
+          and bool(st.get("turn_transcript_rotated", False))
+          and incoming_tx_differs
+          and incoming_tx_hash
+          and incoming_tx_hash != str(st.get("transcript_path_hash") or "")
+          and incoming_tx_hash in (st.get("prior_transcript_path_hashes") or ())
+          and bool(exec_id_str)
+          and bool(turn_exec_cur)
+          and exec_id_str == turn_exec_cur
+          and not has_prior_exec_record
+          and exec_fp not in prior_tx_exec_fps
+          and not (bool(lst_x) and exec_fp == lst_x)
+          and bool(turn_uh_cur)
+          and not stale_rot_prompt_mismatch
+      ):
+        # Active rotated turn carrying a fresh declared executionId and
+        # non-contradictory prompt, but attached to a stale pre-rotation
+        # transcriptPath: never read the stale file for content; redirect to
+        # the active turn's current transcript path so modelOutput/current tx emits.
+        transcript_path = str(st.get("transcript_path") or "")
+        incoming_tx_hash = (
+            state_mod.path_hash(transcript_path) if transcript_path else ""
+        )
+        incoming_tx_differs = _incoming_transcript_rotated(
+            st, transcript_path, state_mod=state_mod
+        )
       has_seen_exec = bool(
           exec_id_str
           and (
@@ -6720,9 +6758,21 @@ def handle_hook(
         stop_planner_meta = []
       else:
         stop_prev_path_hash = str(st.get("transcript_path_hash") or "")
+        stop_in_hash = (
+            state_mod.path_hash(transcript_path) if transcript_path else ""
+        )
+        stop_tx_path = transcript_path
+        if (
+            bool(st.get("turn_transcript_rotated", False))
+            and stop_in_hash
+            and stop_prev_path_hash
+            and stop_in_hash != stop_prev_path_hash
+            and stop_in_hash in (st.get("prior_transcript_path_hashes") or ())
+        ):
+          stop_tx_path = str(st.get("transcript_path") or "")
         new_steps = _tail_transcript_into_state(
             st,
-            transcript_path,
+            stop_tx_path,
             cfg.state_dir,
             state_mod=state_mod,
             transcript_mod=transcript_mod,
