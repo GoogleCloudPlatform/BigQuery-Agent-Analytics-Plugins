@@ -274,6 +274,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "pending_planner_tool_names": [],
       "transcript_offset": 0,
       "transcript_inode": 0,
+      "transcript_prefix_digest": "",
       "transcript_path": "",
       "transcript_path_hash": "",
       "prior_transcript_path_hashes": [],
@@ -742,20 +743,43 @@ def _sanitize_prior_transcript_path_hashes(raw: Any) -> list[str]:
   return out[-_MAX_PRIOR_TRANSCRIPT_PATH_HASHES:]
 
 
-def _sanitize_prior_transcript_offsets(raw: Any) -> dict[str, int]:
+def _sanitize_prior_transcript_offsets(
+    raw: Any,
+) -> dict[str, int | dict[str, int | str]]:
   if not isinstance(raw, dict):
     return {}
-  out: dict[str, int] = {}
+  out: dict[str, int | dict[str, int | str]] = {}
   for k, v in raw.items():
-    if (
-        _is_hex_hash(k)
-        and isinstance(v, int)
-        and not isinstance(v, bool)
-        and v >= 0
-    ):
-      key = str(k)
+    if not _is_hex_hash(k):
+      continue
+    key = str(k)
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
       out.pop(key, None)
       out[key] = v
+    elif isinstance(v, dict):
+      raw_off = v.get("o")
+      raw_ino = v.get("i", 0)
+      raw_dig = v.get("d")
+      has_dig = "d" in v and raw_dig not in (None, "")
+      if (
+          isinstance(raw_off, int)
+          and not isinstance(raw_off, bool)
+          and raw_off >= 0
+          and isinstance(raw_ino, int)
+          and not isinstance(raw_ino, bool)
+          and raw_ino >= 0
+          and (
+              not has_dig
+              or (_is_hex_hash(raw_dig) and len(str(raw_dig)) == 16)
+          )
+      ):
+        entry: dict[str, int | str] = {"o": raw_off}
+        if raw_ino > 0:
+          entry["i"] = raw_ino
+        if has_dig:
+          entry["d"] = str(raw_dig)
+        out.pop(key, None)
+        out[key] = entry
   if len(out) > _MAX_PRIOR_TRANSCRIPT_OFFSETS:
     keys = list(out.keys())[-_MAX_PRIOR_TRANSCRIPT_OFFSETS:]
     out = {k: out[k] for k in keys}
@@ -999,6 +1023,9 @@ def _read_replay_file(
   inode = parsed.get("transcript_inode")
   if isinstance(inode, int) and not isinstance(inode, bool) and inode >= 0:
     merged["transcript_inode"] = inode
+  prefix_dig = parsed.get("transcript_prefix_digest")
+  if _is_hex_hash(prefix_dig) and len(str(prefix_dig)) == 16:
+    merged["transcript_prefix_digest"] = str(prefix_dig)
   tpath_hash = parsed.get("transcript_path_hash")
   if _is_hex_hash(tpath_hash):
     merged["transcript_path_hash"] = tpath_hash
@@ -1356,6 +1383,12 @@ def _read_state_file(
   )
   merged["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
       merged.get("prior_transcript_offsets")
+  )
+  raw_tx_dig = merged.get("transcript_prefix_digest")
+  merged["transcript_prefix_digest"] = (
+      str(raw_tx_dig)
+      if _is_hex_hash(raw_tx_dig) and len(str(raw_tx_dig)) == 16
+      else ""
   )
   merged["prior_tx_user_hashes"] = _sanitize_prior_tx_meta(
       merged.get("prior_tx_user_hashes")
@@ -3547,6 +3580,12 @@ def _build_replay_checkpoint(
       if isinstance(inode_raw, int) and not isinstance(inode_raw, bool) and inode_raw >= 0
       else 0
   )
+  tx_dig_raw = raw_state.get("transcript_prefix_digest")
+  tx_prefix_dig = (
+      str(tx_dig_raw)
+      if _is_hex_hash(tx_dig_raw) and len(str(tx_dig_raw)) == 16
+      else ""
+  )
   tpath_raw = raw_state.get("transcript_path")
   if isinstance(tpath_raw, str) and tpath_raw:
     tpath_hash = path_hash(tpath_raw)
@@ -3858,6 +3897,7 @@ def _build_replay_checkpoint(
       "version": _REPLAY_VERSION,
       "transcript_offset": offset,
       "transcript_inode": inode,
+      "transcript_prefix_digest": tx_prefix_dig,
       "transcript_path_hash": tpath_hash,
       "prior_transcript_path_hashes": prior_tx_path_hashes,
       "prior_transcript_offsets": prior_tx_offsets,
