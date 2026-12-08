@@ -934,17 +934,19 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
             self.assertEqual(loaded_json.access_token_command, [])
             self.assertTrue(loaded_json.access_token_command_malformed)
 
-            # 3. BigQueryRestClient.from_config fails closed on raw str access_token_command.
-            raw_str_cfg = types.SimpleNamespace(
-                access_token_command='gcloud auth print-access-token',
-                http_timeout_s=5.0,
-            )
-            client = bigquery_rest.BigQueryRestClient.from_config(raw_str_cfg, env={})
-            self.assertEqual(client.token_provider._access_token_command, [])
-            self.assertTrue(client.token_provider._access_token_command_malformed)
-            with self.assertRaises(bigquery_rest.TokenError) as ctx_raw:
-                client.token_provider.get_token()
-            self.assertIn("malformed", str(ctx_raw.exception).lower())
+            # 3. BigQueryRestClient.from_config fails closed on raw str and wrong-type access_token_command.
+            for bad_attr in ('gcloud auth print-access-token', 123, True, {"a": 1}, [123], [""]):
+                with self.subTest(bad_from_config=bad_attr):
+                    raw_bad_cfg = types.SimpleNamespace(
+                        access_token_command=bad_attr,
+                        http_timeout_s=5.0,
+                    )
+                    client = bigquery_rest.BigQueryRestClient.from_config(raw_bad_cfg, env={})
+                    self.assertEqual(client.token_provider._access_token_command, [])
+                    self.assertTrue(client.token_provider._access_token_command_malformed)
+                    with self.assertRaises(bigquery_rest.TokenError) as ctx_raw:
+                        client.token_provider.get_token()
+                    self.assertIn("malformed", str(ctx_raw.exception).lower())
 
     def test_ensure_drainer_fails_closed_on_malformed_access_token_command(
         self,
