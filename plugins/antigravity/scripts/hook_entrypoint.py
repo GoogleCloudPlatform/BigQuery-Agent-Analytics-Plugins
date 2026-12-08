@@ -380,7 +380,11 @@ def _transcript_prefix_digest_fd(fd: int, offset: int) -> str:
 def _compute_transcript_prefix_digest(
     tpath: Path, offset: int, *, expected_inode: int = 0
 ) -> str:
-  """Computes the O(1) prefix-boundary digest for a regular transcript file."""
+  """Computes a versioned prefix digest for a regular transcript file.
+
+  Streams the full prefix through 8 MiB (`v2:`) and falls back to O(1) sampled
+  head/middle/tail windows (`v2s:`) above 8 MiB.
+  """
   if offset <= 0:
     return ""
   flags = (
@@ -447,8 +451,18 @@ def _validate_saved_transcript_offset(
     if os.read(fd, 1) != b"\n":
       return None
     if file_size > saved_offset:
-      peek = os.read(fd, 64).lstrip(b" \t\r\n")
-      if peek and not peek.startswith(b"{"):
+      remaining = min(4096, file_size - saved_offset)
+      first_non_ws = b""
+      while remaining > 0:
+        chunk = os.read(fd, min(1024, remaining))
+        if not chunk:
+          break
+        remaining -= len(chunk)
+        stripped = chunk.lstrip(b" \t\r\n")
+        if stripped:
+          first_non_ws = stripped[:1]
+          break
+      if first_non_ws and first_non_ws != b"{":
         return None
     if saved_digest and saved_digest.startswith(("v2:", "v2s:")):
       cur_digest = _transcript_prefix_digest_fd(fd, saved_offset)
@@ -1154,37 +1168,59 @@ def _step_in_interval(
   return True
 
 
+def _merge_planner_meta_in_transcript_order(
+    matched_meta: list[dict[str, int | None]],
+    emitted_meta: list[dict[str, int | None]],
+) -> list[dict[str, int | None]]:
+  if not matched_meta:
+    return emitted_meta
+  if not emitted_meta:
+    return matched_meta
+  tagged: list[tuple[int, int, int, dict[str, int | None]]] = []
+  for seq, item in enumerate(matched_meta):
+    s_idx = item.get("step_index")
+    has_idx = isinstance(s_idx, int) and not isinstance(s_idx, bool)
+    tagged.append((0 if has_idx else 1, s_idx if has_idx else 0, seq, item))
+  base_seq = len(matched_meta)
+  for seq, item in enumerate(emitted_meta):
+    s_idx = item.get("step_index")
+    has_idx = isinstance(s_idx, int) and not isinstance(s_idx, bool)
+    tagged.append(
+        (0 if has_idx else 1, s_idx if has_idx else 0, base_seq + seq, item)
+    )
+  tagged.sort(key=lambda t: (t[0], t[1], t[2]))
+  return [t[3] for t in tagged]
+
+
 def _advance_turn_tx_floor(
     cur_floor: int,
     planner_meta: list[dict[str, int | None]],
     *,
     max_call_floor: int | None = None,
+    err_call_floor: int | None = None,
 ) -> int:
   if not planner_meta:
     return max(0, int(cur_floor or 0))
   out = max(0, int(cur_floor or 0))
-  explicit_max = -1
-  unindexed_non_err = 0
+  has_non_err_or_explicit = False
   unindexed_err = 0
   for meta in planner_meta:
     c_idx = meta.get("call_index")
     if isinstance(c_idx, int) and not isinstance(c_idx, bool) and c_idx >= 0:
-      if c_idx > explicit_max:
-        explicit_max = c_idx
+      has_non_err_or_explicit = True
+      out = max(out, c_idx + 1)
     elif meta.get("is_error"):
       unindexed_err += 1
     else:
-      unindexed_non_err += 1
-  if explicit_max >= 0:
-    out = max(out, explicit_max + 1)
-  if unindexed_non_err > 0:
-    prev_out = out
-    out += unindexed_non_err
-    if max_call_floor is not None and out > max_call_floor:
-      out = max(prev_out, max_call_floor)
-  if unindexed_err > 0 and explicit_max < 0:
-    if max_call_floor is not None:
-      out = min(out + unindexed_err, max(out, max_call_floor))
+      has_non_err_or_explicit = True
+      prev_out = out
+      out += 1
+      if max_call_floor is not None and out > max_call_floor:
+        out = max(prev_out, max_call_floor)
+  if unindexed_err > 0 and not has_non_err_or_explicit:
+    eff_err_cap = err_call_floor if err_call_floor is not None else max_call_floor
+    if eff_err_cap is not None:
+      out = min(out + unindexed_err, max(out, eff_err_cap))
     else:
       out += unindexed_err
   return out
@@ -1921,6 +1957,7 @@ def _record_completed_turn_calls(
     invocation_id: str = "",
     user_hash: str = "",
     user_hash_fn: Any = None,
+    step_records: dict[str, dict[str, Any]] | None = None,
 ) -> None:
   if not steps or not planner_meta:
     return
@@ -1993,9 +2030,22 @@ def _record_completed_turn_calls(
         entry["uh"] = cur_user_hash
     elif not has_int_idx and invocation_id:
       entry["i"] = invocation_id[:128]
-    entry.update(_extract_call_telemetry(step, fallback_model=fallback_model))
+    step_tel = _extract_call_telemetry(step, fallback_model=fallback_model)
+    entry.update(step_tel)
     if entry not in completed_turn_calls:
       completed_turn_calls.append(entry)
+    if has_int_idx and step_records is not None:
+      step_rec: dict[str, Any] = {"c": c_val}
+      if (
+          privacy_mode != "metadata_only"
+          and full_sig
+          and not full_sig.startswith("bytes:")
+      ):
+        step_rec["f"] = full_sig
+      step_rec.update(step_tel)
+      step_key = str(s_idx)
+      step_records.pop(step_key, None)
+      step_records[step_key] = step_rec
 
 
 def _has_completed_exec_call(
@@ -3050,6 +3100,304 @@ def handle_hook(
           extra_exec_fps=extra_fps,
       )
 
+    def _err_call_floor_cap(
+        cur_inv_id: str, incoming_call_num: int | None = None
+    ) -> int | None:
+      base_cap = _current_call_floor_cap(st, incoming_call_num)
+      fb_pending = {
+          int(r["c"])
+          for r in recent_fallbacks
+          if isinstance(r, Mapping)
+          and str(r.get("i") or "") == cur_inv_id
+          and isinstance(r.get("c"), int)
+          and not isinstance(r.get("c"), bool)
+          and r["c"] in pending_llm_call_indices
+      }
+      if fb_pending:
+        min_fb = min(fb_pending)
+        return min(base_cap, min_fb) if base_cap is not None else min_fb
+      if (
+          incoming_call_num is None or incoming_call_num <= 0
+      ) and pending_llm_call_indices:
+        min_p = min(pending_llm_call_indices)
+        return min(base_cap, min_p) if base_cap is not None else min_p
+      return base_cap
+
+    def _clear_per_file_step_tracking(cur_inv_id: str) -> None:
+      """Clears per-file step tracking on a mid-turn cross-file switch
+      (`tx1 -> tx2`) while preserving turn-level call indices and counts."""
+      emitted_steps.clear()
+      emitted_planner_steps.clear()
+      step_tool_meta.clear()
+      pending_planner_tool_names.clear()
+      emitted_planner_step_calls.clear()
+      emitted_planner_step_records.clear()
+      for rec in last_turn_completed_calls:
+        if isinstance(rec, dict) and (
+            not str(rec.get("i") or "")
+            or str(rec.get("i") or "") == cur_inv_id
+        ):
+          rec.pop("p", None)
+
+    def _reconcile_active_cursor_reset_steps(
+        steps_list: list[dict[str, Any]],
+        cur_inv_id: str,
+        *,
+        active_call_num: int | None = None,
+        active_is_pre_inv: bool = False,
+    ) -> list[dict[str, int | None]]:
+      """Reconciles previously emitted PLANNER_RESPONSE steps across an
+      in-place active cursor reset (`_active_cursor_reset`) so unchanged steps
+      under full/redacted modes skip re-emission, while modified, truncated, or
+      metadata_only steps (where byte-length + telemetry cannot prove unchanged
+      content) reclaim their original call_index without stealing later pending
+      call indices.
+
+      Returns the unchanged `matched_meta` list so callers merge it with newly
+      emitted planner metadata in transcript step_index order and advance
+      `turn_emitted_tx_count` once compositionally.
+      """
+      tx_pool: list[dict[str, Any]] = []
+      seen_pool_ps: set[int] = set()
+      for k_p, rec in emitted_planner_step_records.items():
+        if isinstance(k_p, bool) or not isinstance(k_p, (int, str)):
+          continue
+        if not isinstance(rec, Mapping):
+          continue
+        try:
+          rec_p = int(k_p)
+        except (TypeError, ValueError):
+          continue
+        if rec_p < 0 or rec_p in seen_pool_ps:
+          continue
+        seen_pool_ps.add(rec_p)
+        pool_item = dict(rec)
+        pool_item["p"] = rec_p
+        tx_pool.append(pool_item)
+      for rec in last_turn_completed_calls:
+        if (
+            isinstance(rec, Mapping)
+            and (
+                not str(rec.get("i") or "")
+                or str(rec.get("i") or "") == cur_inv_id
+            )
+            and isinstance(rec.get("p"), int)
+            and not isinstance(rec.get("p"), bool)
+            and rec["p"] >= 0
+            and rec["p"] not in seen_pool_ps
+        ):
+          seen_pool_ps.add(rec["p"])
+          tx_pool.append(dict(rec))
+      if not tx_pool and not emitted_planner_step_calls:
+        return []
+      matched_meta: list[dict[str, int | None]] = []
+      seen_planner_steps: set[int] = set()
+      reclaimed_exact_calls: set[int] = set()
+      prior_planner_floor = 0
+      max_present_step = -1
+      raw_eff_active_call = (
+          active_call_num
+          if active_call_num is not None
+          else st.get("current_call_index")
+      )
+      eff_active_call = (
+          raw_eff_active_call
+          if (
+              isinstance(raw_eff_active_call, int)
+              and not isinstance(raw_eff_active_call, bool)
+              and raw_eff_active_call >= 0
+          )
+          else None
+      )
+
+      def _bound_later_calls(step_idx: int) -> None:
+        calls_to_bound = list(pending_llm_call_indices)
+        if (
+            eff_active_call is not None
+            and eff_active_call not in calls_to_bound
+            and eff_active_call not in emitted_planner_call_indices
+            and (active_is_pre_inv or eff_active_call >= prior_planner_floor)
+        ):
+          calls_to_bound.append(eff_active_call)
+        for pend_c in calls_to_bound:
+          if pend_c not in reclaimed_exact_calls:
+            _record_llm_call_bound(
+                llm_call_bounds, pend_c, min_step=step_idx + 1
+            )
+
+      for s_item in steps_list:
+        s_any_idx = state_mod._sanitize_step_index(s_item.get("step_index"))
+        if s_any_idx is not None and s_any_idx > max_present_step:
+          max_present_step = s_any_idx
+        if str(s_item.get("type") or "").upper() != "PLANNER_RESPONSE":
+          continue
+        if s_any_idx is None:
+          continue
+        s_idx = s_any_idx
+        seen_planner_steps.add(s_idx)
+        s_full, _ = _content_sigs(
+            str(s_item.get("content") or ""),
+            str(s_item.get("thinking") or ""),
+            privacy_mode=cfg.privacy_mode,
+            sanitize_mod=state_mod.sanitize_mod,
+        )
+        s_tel = _extract_call_telemetry(s_item, fallback_model=model_name)
+        hit_pos: int | None = None
+        if cfg.privacy_mode != "metadata_only":
+          for pos, rec in enumerate(tx_pool):
+            if rec.get("p") != s_idx:
+              continue
+            rec_f = str(rec.get("f") or "")
+            if not rec_f or rec_f.startswith("bytes:") or rec_f != s_full:
+              continue
+            if not _telemetry_compatible(rec, s_tel):
+              continue
+            hit_pos = pos
+            break
+        if hit_pos is not None:
+          rec_hit = tx_pool.pop(hit_pos)
+          emitted_steps.add(s_idx)
+          emitted_planner_steps.add(s_idx)
+          rec_c = rec_hit.get("c")
+          if isinstance(rec_c, int) and not isinstance(rec_c, bool) and rec_c >= 0:
+            emitted_planner_call_indices.add(rec_c)
+            emitted_planner_step_calls[str(s_idx)] = rec_c
+            prior_planner_floor = max(prior_planner_floor, rec_c + 1)
+            matched_meta.append({"step_index": s_idx, "call_index": rec_c, "is_error": False})
+          else:
+            prior_planner_floor += 1
+            matched_meta.append({"step_index": s_idx, "call_index": None, "is_error": False})
+          _bound_later_calls(s_idx)
+        else:
+          old_c = emitted_planner_step_calls.pop(str(s_idx), None)
+          had_prior_step_rec = old_c is not None
+          if not (
+              isinstance(old_c, int)
+              and not isinstance(old_c, bool)
+              and old_c >= 0
+          ):
+            for rec in tx_pool:
+              if rec.get("p") == s_idx:
+                had_prior_step_rec = True
+                cand_old_c = rec.get("c")
+                if (
+                    isinstance(cand_old_c, int)
+                    and not isinstance(cand_old_c, bool)
+                    and cand_old_c >= 0
+                ):
+                  old_c = cand_old_c
+                  break
+          tx_pool[:] = [rec for rec in tx_pool if rec.get("p") != s_idx]
+          emitted_planner_step_records.pop(str(s_idx), None)
+          last_turn_completed_calls[:] = [
+              rec
+              for rec in last_turn_completed_calls
+              if not (
+                  isinstance(rec, Mapping)
+                  and (
+                      not str(rec.get("i") or "")
+                      or str(rec.get("i") or "") == cur_inv_id
+                  )
+                  and rec.get("p") == s_idx
+              )
+          ]
+          if (
+              isinstance(old_c, int)
+              and not isinstance(old_c, bool)
+              and old_c >= 0
+          ):
+            prior_planner_floor = max(prior_planner_floor, old_c + 1)
+            reclaimed_exact_calls.add(old_c)
+            emitted_planner_call_indices.discard(old_c)
+            if old_c not in pending_llm_call_indices:
+              pending_llm_call_indices.append(old_c)
+              pending_llm_call_indices.sort()
+            _record_llm_call_bound(llm_call_bounds, old_c, exact_step=s_idx)
+          elif had_prior_step_rec:
+            prior_planner_floor += 1
+            _bound_later_calls(s_idx)
+      trunc_ps: set[int] = set()
+      trunc_old_cs: set[int] = set()
+      for k_step in list(emitted_planner_step_calls.keys()):
+        try:
+          k_int = int(k_step)
+        except ValueError:
+          continue
+        if k_int not in seen_planner_steps:
+          trunc_ps.add(k_int)
+          c_val = emitted_planner_step_calls.pop(k_step, None)
+          if isinstance(c_val, int) and not isinstance(c_val, bool) and c_val >= 0:
+            trunc_old_cs.add(c_val)
+      for rec in tx_pool:
+        rec_p = rec.get("p")
+        if (
+            isinstance(rec_p, int)
+            and not isinstance(rec_p, bool)
+            and rec_p not in seen_planner_steps
+        ):
+          trunc_ps.add(rec_p)
+          rec_c = rec.get("c")
+          if isinstance(rec_c, int) and not isinstance(rec_c, bool) and rec_c >= 0:
+            trunc_old_cs.add(rec_c)
+      if trunc_ps:
+        for tp in trunc_ps:
+          emitted_planner_step_records.pop(str(tp), None)
+        last_turn_completed_calls[:] = [
+            rec
+            for rec in last_turn_completed_calls
+            if not (
+                isinstance(rec, Mapping)
+                and (
+                    not str(rec.get("i") or "")
+                    or str(rec.get("i") or "") == cur_inv_id
+                )
+                and rec.get("p") in trunc_ps
+            )
+        ]
+      if trunc_old_cs:
+        next_min_step = max(0, max_present_step + 1)
+        for old_c in sorted(trunc_old_cs):
+          emitted_planner_call_indices.discard(old_c)
+          if old_c not in pending_llm_call_indices:
+            pending_llm_call_indices.append(old_c)
+          b_entry = llm_call_bounds.get(str(old_c))
+          if isinstance(b_entry, dict):
+            b_entry.pop("exact", None)
+            b_entry.pop("min", None)
+        pending_llm_call_indices.sort()
+        min_trunc_c = min(trunc_old_cs)
+        for earlier_c in pending_llm_call_indices:
+          if earlier_c >= min_trunc_c:
+            break
+          b_prev = llm_call_bounds.get(str(earlier_c))
+          prev_min = (
+              b_prev.get("min")
+              if isinstance(b_prev, Mapping)
+              and isinstance(b_prev.get("min"), int)
+              and not isinstance(b_prev.get("min"), bool)
+              else None
+          )
+          if prev_min is not None and prev_min >= next_min_step:
+            next_min_step = prev_min + 1
+        calls_for_trunc_bounds = list(pending_llm_call_indices)
+        if (
+            eff_active_call is not None
+            and eff_active_call not in calls_for_trunc_bounds
+            and eff_active_call not in emitted_planner_call_indices
+            and (active_is_pre_inv or eff_active_call >= prior_planner_floor)
+        ):
+          calls_for_trunc_bounds.append(eff_active_call)
+          calls_for_trunc_bounds.sort()
+        offset_slot = 0
+        for pend_c in calls_for_trunc_bounds:
+          if pend_c < min_trunc_c:
+            continue
+          _record_llm_call_bound(
+              llm_call_bounds, pend_c, min_step=next_min_step + offset_slot
+          )
+          offset_slot += 1
+      return matched_meta
+
     def _filter_already_emitted_prior_steps(
         candidate_steps: list[dict[str, Any]],
         p_inv: str,
@@ -3464,6 +3812,12 @@ def handle_hook(
     emitted_planner_step_calls: dict[str, int] = state_mod._sanitize_step_call_map(
         st.get("emitted_planner_step_calls")
     )
+    emitted_planner_step_records: dict[str, dict[str, Any]] = (
+        state_mod._sanitize_planner_step_records(
+            st.get("emitted_planner_step_records"),
+            privacy_mode=cfg.privacy_mode,
+        )
+    )
     recent_fallbacks: list[dict[str, Any]] = state_mod._sanitize_recent_fallbacks(
         st.get("recent_fallbacks")
     )
@@ -3557,6 +3911,7 @@ def handle_hook(
         llm_call_bounds.clear()
         emitted_planner_call_indices.clear()
         emitted_planner_step_calls.clear()
+        emitted_planner_step_records.clear()
         recent_fallbacks.clear()
         completed_exec_calls.clear()
         last_turn_completed_calls.clear()
@@ -3631,6 +3986,7 @@ def handle_hook(
                 invocation_id=str(inv_id or ""),
                 user_hash=str(st.get("turn_user_hash") or ""),
                 user_hash_fn=transcript_mod.user_input_hash,
+                step_records=emitted_planner_step_records,
             )
             _record_completed_exec_calls(
                 completed_exec_calls,
@@ -3688,6 +4044,7 @@ def handle_hook(
             llm_call_bounds.clear()
             emitted_planner_call_indices.clear()
             emitted_planner_step_calls.clear()
+            emitted_planner_step_records.clear()
             transcript_emitted_user_hashes.clear()
             stop_retry_replies.clear()
             stop_retry_destinations.clear()
@@ -3721,6 +4078,7 @@ def handle_hook(
                 invocation_id=seg_inv_id,
                 user_hash=preserve_turn_user_hash,
                 user_hash_fn=transcript_mod.user_input_hash,
+                step_records=emitted_planner_step_records,
             )
             if any(not m.get("is_error") for m in backlog_meta):
               st["turn_had_tx_planner"] = True
@@ -3794,6 +4152,7 @@ def handle_hook(
               llm_call_bounds.clear()
               emitted_planner_call_indices.clear()
               emitted_planner_step_calls.clear()
+              emitted_planner_step_records.clear()
               recent_fallbacks.clear()
               completed_exec_calls.clear()
               last_turn_completed_calls.clear()
@@ -3877,6 +4236,7 @@ def handle_hook(
             llm_call_bounds.clear()
             emitted_planner_call_indices.clear()
             emitted_planner_step_calls.clear()
+            emitted_planner_step_records.clear()
             recent_fallbacks.clear()
             completed_exec_calls.clear()
             last_turn_completed_calls.clear()
@@ -4293,6 +4653,7 @@ def handle_hook(
             llm_call_bounds.clear()
             emitted_planner_call_indices.clear()
             emitted_planner_step_calls.clear()
+            emitted_planner_step_records.clear()
             transcript_emitted_user_hashes.clear()
             _update_last_assistant_from_steps(
                 st, live_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
@@ -4488,6 +4849,10 @@ def handle_hook(
         inv_id = str(st["invocation_id"])
         inv_span = str(st["invocation_span_id"])
 
+        pre_cont_path = str(st.get("transcript_path") or "")
+        pre_cont_hash = str(st.get("transcript_path_hash") or "")
+        pre_cont_off = int(st.get("transcript_offset") or 0)
+        pre_cont_ino = int(st.get("transcript_inode") or 0)
         new_steps = _tail_transcript_into_state(
             st,
             transcript_path,
@@ -4496,6 +4861,7 @@ def handle_hook(
             transcript_mod=transcript_mod,
             privacy_mode=cfg.privacy_mode,
         )
+        pre_reconciled_meta: list[dict[str, int | None]] = []
         if bool(st.get("_active_cursor_reset")):
           emitted_steps.clear()
           emitted_planner_steps.clear()
@@ -4503,15 +4869,27 @@ def handle_hook(
           pending_planner_tool_names.clear()
           st["turn_emitted_tx_count"] = 0
           st["turn_transcript_rotated"] = True
+          pre_reconciled_meta = _reconcile_active_cursor_reset_steps(
+              new_steps,
+              inv_id,
+              active_call_num=model_call_num,
+              active_is_pre_inv=True,
+          )
+        elif _transcript_cursor_rotated(
+            pre_cont_path, pre_cont_hash, pre_cont_off, pre_cont_ino, st
+        ):
+          _clear_per_file_step_tracking(inv_id)
+          st["pre_inv_step_baseline"] = 0
+          st["turn_transcript_rotated"] = True
         _record_prior_transcript_path_hash(
             st, pre_init_path_hash, str(st.get("transcript_path_hash") or "")
         )
         _update_last_assistant_from_steps(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
         )
+        pre_planner_meta: list[dict[str, int | None]] = []
         if new_steps:
           prev_emitted_before_pre = set(emitted_steps)
-          pre_planner_meta: list[dict[str, int | None]] = []
           pre_call_inferred: list[bool] = []
           pre_call_indices = _planner_call_indices_for_steps(
               st,
@@ -4558,6 +4936,7 @@ def handle_hook(
               invocation_id=inv_id,
               user_hash=str(st.get("turn_user_hash") or ""),
               user_hash_fn=transcript_mod.user_input_hash,
+              step_records=emitted_planner_step_records,
           )
           _record_completed_exec_calls(
               completed_exec_calls,
@@ -4567,12 +4946,6 @@ def handle_hook(
           )
           if any(not m.get("is_error") for m in pre_planner_meta):
             st["turn_had_tx_planner"] = True
-          if pre_planner_meta:
-            st["turn_emitted_tx_count"] = _advance_turn_tx_floor(
-                int(st.get("turn_emitted_tx_count") or 0),
-                pre_planner_meta,
-                max_call_floor=_current_call_floor_cap(st, model_call_num),
-            )
           if any(
               r.get("event_type") == "USER_MESSAGE_RECEIVED"
               for r in emitted_pre_rows
@@ -4584,6 +4957,16 @@ def handle_hook(
                 x for x in (emitted_steps - prev_emitted_before_pre) if x >= 0
             )
           rows.extend(emitted_pre_rows)
+        pre_combined_meta = _merge_planner_meta_in_transcript_order(
+            pre_reconciled_meta, pre_planner_meta
+        )
+        if pre_combined_meta:
+          st["turn_emitted_tx_count"] = _advance_turn_tx_floor(
+              int(st.get("turn_emitted_tx_count") or 0),
+              pre_combined_meta,
+              max_call_floor=_current_call_floor_cap(st, model_call_num),
+              err_call_floor=_err_call_floor_cap(inv_id, model_call_num),
+          )
         st["backlog_post_inv_seen"] = False
         if model_call_num is not None:
           st["current_call_index"] = model_call_num
@@ -4617,6 +5000,7 @@ def handle_hook(
           llm_call_bounds.clear()
           emitted_planner_call_indices.clear()
           emitted_planner_step_calls.clear()
+          emitted_planner_step_records.clear()
           stop_retry_replies.clear()
           stop_retry_destinations.clear()
           # Retain prior-turn exec-tagged entries for cross-turn retry
@@ -4703,6 +5087,8 @@ def handle_hook(
           recent_fallbacks.clear()
           emitted_steps.clear()
           emitted_planner_steps.clear()
+          emitted_planner_step_calls.clear()
+          emitted_planner_step_records.clear()
           step_tool_meta.clear()
           pending_planner_tool_names.clear()
           prior_turn_planner_floor = 0
@@ -4783,6 +5169,7 @@ def handle_hook(
                   else ""
               ),
               user_hash_fn=transcript_mod.user_input_hash,
+              step_records=emitted_planner_step_records,
           )
           _record_completed_exec_calls(
               completed_exec_calls,
@@ -4797,6 +5184,7 @@ def handle_hook(
                 int(st.get("turn_emitted_tx_count") or 0),
                 pre_else_planner_meta,
                 max_call_floor=_current_call_floor_cap(st, model_call_num),
+                err_call_floor=_err_call_floor_cap(inv_id, model_call_num),
             )
           rows.extend(emitted_pre_rows)
 
@@ -5007,7 +5395,10 @@ def handle_hook(
               "parent_span_id": inv_span,
           }
 
+      pt_prev_path = str(st.get("transcript_path") or "")
       pt_prev_path_hash = str(st.get("transcript_path_hash") or "")
+      pt_prev_off = int(st.get("transcript_offset") or 0)
+      pt_prev_ino = int(st.get("transcript_inode") or 0)
       new_steps = _tail_transcript_into_state(
           st,
           transcript_path,
@@ -5019,6 +5410,7 @@ def handle_hook(
       _record_prior_transcript_path_hash(
           st, pt_prev_path_hash, str(st.get("transcript_path_hash") or "")
       )
+      pt_reconciled_meta: list[dict[str, int | None]] = []
       if bool(st.get("_active_cursor_reset")):
         emitted_steps.clear()
         emitted_planner_steps.clear()
@@ -5026,6 +5418,15 @@ def handle_hook(
         pending_planner_tool_names.clear()
         st["pre_inv_step_baseline"] = 0
         st["turn_emitted_tx_count"] = 0
+        st["turn_transcript_rotated"] = True
+        pt_reconciled_meta = _reconcile_active_cursor_reset_steps(
+            new_steps, inv_id
+        )
+      elif _transcript_cursor_rotated(
+          pt_prev_path, pt_prev_path_hash, pt_prev_off, pt_prev_ino, st
+      ):
+        _clear_per_file_step_tracking(inv_id)
+        st["pre_inv_step_baseline"] = 0
         st["turn_transcript_rotated"] = True
       if has_step_idx:
         meta_entry = step_tool_meta.get(str(step_idx))
@@ -5062,8 +5463,8 @@ def handle_hook(
           other_steps.append(s)
 
       prev_emitted_before_pt = set(emitted_steps)
+      pt_planner_meta: list[dict[str, int | None]] = []
       if other_steps:
-        pt_planner_meta: list[dict[str, int | None]] = []
         pt_call_inferred: list[bool] = []
         pt_call_indices = _planner_call_indices_for_steps(
             st,
@@ -5111,6 +5512,7 @@ def handle_hook(
             invocation_id=inv_id,
             user_hash=str(st.get("turn_user_hash") or ""),
             user_hash_fn=transcript_mod.user_input_hash,
+            step_records=emitted_planner_step_records,
         )
         _record_completed_exec_calls(
             completed_exec_calls,
@@ -5120,12 +5522,6 @@ def handle_hook(
         )
         if any(not m.get("is_error") for m in pt_planner_meta):
           st["turn_had_tx_planner"] = True
-        if pt_planner_meta:
-          st["turn_emitted_tx_count"] = _advance_turn_tx_floor(
-              int(st.get("turn_emitted_tx_count") or 0),
-              pt_planner_meta,
-              max_call_floor=_current_call_floor_cap(st),
-          )
         if any(
             r.get("event_type") == "USER_MESSAGE_RECEIVED"
             for r in emitted_other_rows
@@ -5137,6 +5533,16 @@ def handle_hook(
               x for x in (emitted_steps - prev_emitted_before_pt) if x >= 0
           )
         rows.extend(emitted_other_rows)
+      pt_combined_meta = _merge_planner_meta_in_transcript_order(
+          pt_reconciled_meta, pt_planner_meta
+      )
+      if pt_combined_meta:
+        st["turn_emitted_tx_count"] = _advance_turn_tx_floor(
+            int(st.get("turn_emitted_tx_count") or 0),
+            pt_combined_meta,
+            max_call_floor=_current_call_floor_cap(st),
+            err_call_floor=_err_call_floor_cap(inv_id),
+        )
 
       # If an earlier hook (e.g., a parallel tool's PostToolUse) already tailed
       # and emitted this step_idx from the transcript, do not emit a spurious
@@ -5980,7 +6386,6 @@ def handle_hook(
           if (
               matched_same_turn_fb is not None
               and not has_unemitted_tx_user
-              and not deferred_same_turn_fb_retry
               and not stop_tx_rotated
           ):
             fb_meta_mismatch = False
@@ -6070,7 +6475,8 @@ def handle_hook(
                   fb_meta_mismatch = True
             if fb_meta_mismatch:
               matched_same_turn_fb = None
-            else:
+              deferred_same_turn_fb_retry = False
+            elif not deferred_same_turn_fb_retry:
               is_stopped_turn_retry = True
               lst_ec_vals = (
                   last_stopped.get("ec")
@@ -6209,14 +6615,41 @@ def handle_hook(
                     for s in pretailed_post_steps
                 )
             )
+            has_conflicting_same_call_fb = bool(
+                eff_call_idx is not None
+                and matched_same_turn_fb is None
+                and any(
+                    isinstance(r, Mapping)
+                    and str(r.get("i") or "") == inv_id
+                    and r.get("c") == eff_call_idx
+                    for r in recent_fallbacks
+                )
+            )
             is_pending_or_fb = (
                 matched_same_turn_fb is not None
                 or (
                     eff_call_idx is not None
                     and eff_call_idx in pending_llm_call_indices
+                    and not has_conflicting_same_call_fb
                 )
             )
-            if not has_new_turn_user and is_pending_or_fb:
+            lst_exec_fp_late = (
+                str(last_stopped.get("x") or "")
+                if isinstance(last_stopped, Mapping)
+                and bool(last_stopped.get("has_x"))
+                else ""
+            )
+            exec_fp_contradicts_late = bool(
+                exec_fp and lst_exec_fp_late and exec_fp != lst_exec_fp_late
+            )
+            if (
+                not has_new_turn_user
+                and not stop_tx_rotated
+                and not prompt_contradicts
+                and not exec_num_contradicts
+                and not exec_fp_contradicts_late
+                and is_pending_or_fb
+            ):
               late_planner_match = False
               for p_step in pretailed_post_steps:
                 if str(p_step.get("type") or "").upper() != "PLANNER_RESPONSE":
@@ -6527,6 +6960,28 @@ def handle_hook(
                             cand_tel=comp,
                         )
                     )
+                    same_pre_tail_file_ex = (
+                        not stop_tx_rotated
+                        and pre_tail_offset > 0
+                        and bool(transcript_path)
+                        and (not pre_tail_path or pre_tail_path == transcript_path)
+                    )
+                    if (
+                        same_pre_tail_file_ex
+                        and comp_check_ps
+                        and not _matches_consumed_transcript_step_in_memory(
+                            transcript_path,
+                            pre_tail_offset,
+                            comp_check_ps,
+                            model_output=model_output,
+                            model_thinking=model_thinking,
+                            cur_telemetry=cur_telemetry,
+                            fallback_model=model_name,
+                            sanitize_mod=state_mod.sanitize_mod,
+                            transcript_mod=transcript_mod,
+                        )
+                    ):
+                      continue
                     same_stopped_exec_no_usage = bool(
                         isinstance(last_stopped, Mapping)
                         and not stop_tx_rotated
@@ -6544,22 +6999,6 @@ def handle_hook(
                             cur_telemetry.get(uk) is not None
                             for uk in ("in", "out", "th", "ca")
                         )
-                        and (
-                            not (comp_check_ps and pre_tail_offset > 0)
-                            or bool(
-                                _matches_consumed_transcript_step_in_memory(
-                                    transcript_path,
-                                    pre_tail_offset,
-                                    comp_check_ps,
-                                    model_output=model_output,
-                                    model_thinking=model_thinking,
-                                    cur_telemetry=cur_telemetry,
-                                    fallback_model=model_name,
-                                    sanitize_mod=state_mod.sanitize_mod,
-                                    transcript_mod=transcript_mod,
-                                )
-                            )
-                        )
                     )
                     if not (has_usage_eq or exact_step_eq or same_stopped_exec_no_usage):
                       continue
@@ -6573,7 +7012,8 @@ def handle_hook(
               else:
                 comp_evidence_ok = True
               if (
-                  not prompt_contradicts
+                  not (stop_tx_rotated and has_unemitted_tx_steps)
+                  and not prompt_contradicts
                   and not exec_num_contradicts
                   and not step_contradicts
                   and not lower_bound_contradicts
@@ -6828,6 +7268,7 @@ def handle_hook(
               and not matched_stopped_empty_tx
               and last_turn_completed_calls
               and not has_new_turn_user
+              and not (stop_tx_rotated and has_unemitted_tx_steps)
               and not prompt_contradicts
               and not exec_num_contradicts
               and not step_contradicts
@@ -6889,6 +7330,28 @@ def handle_hook(
                         cand_tel=comp,
                     )
                 )
+                same_pre_tail_file_c2 = (
+                    not stop_tx_rotated
+                    and pre_tail_offset > 0
+                    and bool(transcript_path)
+                    and (not pre_tail_path or pre_tail_path == transcript_path)
+                )
+                if (
+                    same_pre_tail_file_c2
+                    and comp_check_ps2
+                    and not _matches_consumed_transcript_step_in_memory(
+                        transcript_path,
+                        pre_tail_offset,
+                        comp_check_ps2,
+                        model_output=model_output,
+                        model_thinking=model_thinking,
+                        cur_telemetry=cur_telemetry,
+                        fallback_model=model_name,
+                        sanitize_mod=state_mod.sanitize_mod,
+                        transcript_mod=transcript_mod,
+                    )
+                ):
+                  continue
                 same_stopped_exec_no_usage = bool(
                     isinstance(last_stopped, Mapping)
                     and not stop_tx_rotated
@@ -6905,22 +7368,6 @@ def handle_hook(
                     and not any(
                         cur_telemetry.get(uk) is not None
                         for uk in ("in", "out", "th", "ca")
-                    )
-                    and (
-                        not (comp_check_ps2 and pre_tail_offset > 0)
-                        or bool(
-                            _matches_consumed_transcript_step_in_memory(
-                                transcript_path,
-                                pre_tail_offset,
-                                comp_check_ps2,
-                                model_output=model_output,
-                                model_thinking=model_thinking,
-                                cur_telemetry=cur_telemetry,
-                                fallback_model=model_name,
-                                sanitize_mod=state_mod.sanitize_mod,
-                                transcript_mod=transcript_mod,
-                            )
-                        )
                     )
                 )
                 same_stopped_tail_no_exec = bool(
@@ -6947,22 +7394,6 @@ def handle_hook(
                             bool(ex_user_hash)
                             and bool(lst_uh_ex)
                             and ex_user_hash == lst_uh_ex
-                            and (
-                                not (comp_check_ps2 and pre_tail_offset > 0)
-                                or bool(
-                                    _matches_consumed_transcript_step_in_memory(
-                                        transcript_path,
-                                        pre_tail_offset,
-                                        comp_check_ps2,
-                                        model_output=model_output,
-                                        model_thinking=model_thinking,
-                                        cur_telemetry=cur_telemetry,
-                                        fallback_model=model_name,
-                                        sanitize_mod=state_mod.sanitize_mod,
-                                        transcript_mod=transcript_mod,
-                                    )
-                                )
-                            )
                         )
                     )
                 )
@@ -7003,13 +7434,13 @@ def handle_hook(
             ):
               lst_tx = str(last_stopped.get("tx") or "")
               cur_tx_hash = str(st.get("transcript_path_hash") or "")
-              if not has_new_turn_user and lst_tx and lst_tx == cur_tx_hash:
+              if lst_tx and lst_tx == cur_tx_hash:
                 split_meta: list[dict[str, int | None]] = []
                 rem_steps, _ = _split_and_emit_undrained_prior_steps(
                     pretailed_post_steps,
                     last_stopped,
                     cur_path_hash=cur_tx_hash,
-                    split_if_no_user=True,
+                    split_if_no_user=not has_new_turn_user,
                     emitted_meta_out=split_meta,
                 )
                 if not rem_steps:
@@ -7021,6 +7452,12 @@ def handle_hook(
                   lst_upd["empty_tx"] = False
                   if split_meta:
                     _update_last_stopped_et_ec(lst_upd, split_meta)
+                  st["last_stopped_turn"] = lst_upd
+                elif split_meta:
+                  matched_consumed_transcript_retry = True
+                  lst_upd = dict(last_stopped)
+                  lst_upd["empty_tx"] = False
+                  _update_last_stopped_et_ec(lst_upd, split_meta, rewound=True)
                   st["last_stopped_turn"] = lst_upd
               elif (
                   not lst_tx
@@ -8309,6 +8746,17 @@ def handle_hook(
         # rather than allocating a phantom next invocation. Any of those
         # discriminators (distinct lastUserInput, distinct executionNum, a new
         # transcript USER_INPUT, or transcript rotation) opens a fresh turn.
+        attach_has_conflicting_same_call_fb = bool(
+            eff_call_idx is not None
+            and matched_same_turn_fb is None
+            and bool(attach_stopped_inv_id)
+            and any(
+                isinstance(r, Mapping)
+                and str(r.get("i") or "") == attach_stopped_inv_id
+                and r.get("c") == eff_call_idx
+                for r in recent_fallbacks
+            )
+        )
         is_post_stop_attach_stopped_exec = bool(
             is_stopped_state
             and not stop_tx_rotated
@@ -8322,6 +8770,7 @@ def handle_hook(
             and str(last_stopped.get("x") or "") == exec_fp
             and attach_stopped_prompt_ok
             and attach_exec_num_ok
+            and not attach_has_conflicting_same_call_fb
             and not (
                 attach_stopped_exec_key
                 and attach_stopped_exec_key in completed_exec_calls
@@ -8354,6 +8803,7 @@ def handle_hook(
           llm_call_bounds.clear()
           emitted_planner_call_indices.clear()
           emitted_planner_step_calls.clear()
+          emitted_planner_step_records.clear()
           stop_retry_replies.clear()
           stop_retry_destinations.clear()
           if stop_tx_rotated:
@@ -8432,6 +8882,7 @@ def handle_hook(
                 privacy_mode=cfg.privacy_mode,
             )
         )
+        post_reconciled_meta: list[dict[str, int | None]] = []
         if (
             (pretailed_post_steps is not None and pre_peek_rotated)
             or (
@@ -8445,12 +8896,19 @@ def handle_hook(
                 )
             )
         ):
-          emitted_steps.clear()
-          emitted_planner_steps.clear()
-          step_tool_meta.clear()
-          pending_planner_tool_names.clear()
-          st["pre_inv_step_baseline"] = 0
-          st["turn_emitted_tx_count"] = 0
+          if bool(st.get("_active_cursor_reset")):
+            emitted_steps.clear()
+            emitted_planner_steps.clear()
+            step_tool_meta.clear()
+            pending_planner_tool_names.clear()
+            st["pre_inv_step_baseline"] = 0
+            st["turn_emitted_tx_count"] = 0
+            post_reconciled_meta = _reconcile_active_cursor_reset_steps(
+                new_steps, inv_id, active_call_num=eff_call_idx
+            )
+          else:
+            _clear_per_file_step_tracking(inv_id)
+            st["pre_inv_step_baseline"] = 0
           _record_prior_transcript_path_hash(
               st,
               pre_peek_saved[1]
@@ -8592,6 +9050,11 @@ def handle_hook(
               invocation_id=inv_id,
               user_hash=post_uh_val,
               user_hash_fn=transcript_mod.user_input_hash,
+              step_records=(
+                  None
+                  if is_post_stop_attach_stopped_exec
+                  else emitted_planner_step_records
+              ),
           )
           _record_completed_exec_calls(
               completed_exec_calls,
@@ -8604,17 +9067,6 @@ def handle_hook(
               and any(not m.get("is_error") for m in post_planner_meta)
           ):
             st["turn_had_tx_planner"] = True
-          if not is_post_stop_attach_stopped_exec and post_planner_meta:
-            post_tx_cap = (
-                (eff_call_idx + 1)
-                if eff_call_idx is not None
-                else _current_call_floor_cap(st)
-            )
-            st["turn_emitted_tx_count"] = _advance_turn_tx_floor(
-                int(st.get("turn_emitted_tx_count") or 0),
-                post_planner_meta,
-                max_call_floor=post_tx_cap,
-            )
           if any(
               r.get("event_type") == "USER_MESSAGE_RECEIVED" for r in emitted_rows
           ):
@@ -8625,6 +9077,22 @@ def handle_hook(
                 x for x in (emitted_steps - prev_emitted_before_post) if x >= 0
             )
           rows.extend(emitted_rows)
+
+        post_combined_meta = _merge_planner_meta_in_transcript_order(
+            post_reconciled_meta, post_planner_meta
+        )
+        if not is_post_stop_attach_stopped_exec and post_combined_meta:
+          post_tx_cap = (
+              (eff_call_idx + 1)
+              if eff_call_idx is not None
+              else _current_call_floor_cap(st)
+          )
+          st["turn_emitted_tx_count"] = _advance_turn_tx_floor(
+              int(st.get("turn_emitted_tx_count") or 0),
+              post_combined_meta,
+              max_call_floor=post_tx_cap,
+              err_call_floor=_err_call_floor_cap(inv_id),
+          )
 
         saw_current_in_tail = False
         bounds_map_post = _extract_bounds_map(st)
@@ -8662,6 +9130,9 @@ def handle_hook(
                   and row_step_idx >= 0
               ):
                 emitted_planner_step_calls[str(row_step_idx)] = eff_call_idx
+                rec_retro_err = emitted_planner_step_records.get(str(row_step_idx))
+                if isinstance(rec_retro_err, dict):
+                  rec_retro_err["c"] = eff_call_idx
               break
           else:
             if is_ge_baseline:
@@ -8748,6 +9219,11 @@ def handle_hook(
             if unlabeled_candidates:
               saw_planner = True
               emitted_planner_step_calls[str(unlabeled_candidates[0])] = eff_call_idx
+              rec_retro_un = emitted_planner_step_records.get(
+                  str(unlabeled_candidates[0])
+              )
+              if isinstance(rec_retro_un, dict):
+                rec_retro_un["c"] = eff_call_idx
               emitted_planner_call_indices.add(eff_call_idx)
         else:
           saw_planner = saw_current_in_tail or any(
@@ -8916,8 +9392,30 @@ def handle_hook(
             lst_attach_upd.pop("tx", None)
             lst_attach_upd["du"] = True
             lst_changed = True
-          if post_planner_meta:
-            if _update_last_stopped_et_ec(lst_attach_upd, post_planner_meta):
+          if post_combined_meta:
+            if post_reconciled_meta:
+              recomp_et = _advance_turn_tx_floor(0, post_combined_meta)
+              if recomp_et > 0:
+                if lst_attach_upd.get("et") != recomp_et:
+                  lst_attach_upd["et"] = recomp_et
+                  lst_changed = True
+              elif "et" in lst_attach_upd:
+                lst_attach_upd.pop("et", None)
+                lst_changed = True
+              ec_set_att = {
+                  int(c)
+                  for c in (lst_attach_upd.get("ec") or ())
+                  if isinstance(c, int) and not isinstance(c, bool) and c >= 0
+              }
+              prev_ec_att_len = len(ec_set_att)
+              for m in post_combined_meta:
+                c_att = m.get("call_index")
+                if isinstance(c_att, int) and not isinstance(c_att, bool) and c_att >= 0:
+                  ec_set_att.add(c_att)
+              if len(ec_set_att) > prev_ec_att_len:
+                lst_attach_upd["ec"] = sorted(ec_set_att)[-32:]
+                lst_changed = True
+            elif _update_last_stopped_et_ec(lst_attach_upd, post_planner_meta):
               lst_changed = True
           if lst_changed:
             st["last_stopped_turn"] = lst_attach_upd
@@ -9039,7 +9537,10 @@ def handle_hook(
         new_steps = []
         stop_planner_meta = []
       else:
+        stop_prev_path = str(st.get("transcript_path") or "")
         stop_prev_path_hash = str(st.get("transcript_path_hash") or "")
+        stop_prev_off = int(st.get("transcript_offset") or 0)
+        stop_prev_ino = int(st.get("transcript_inode") or 0)
         stop_in_hash = (
             state_mod.path_hash(transcript_path) if transcript_path else ""
         )
@@ -9066,12 +9567,22 @@ def handle_hook(
         _record_prior_transcript_path_hash(
             st, stop_prev_path_hash, str(st.get("transcript_path_hash") or "")
         )
+        stop_reconciled_meta: list[dict[str, int | None]] = []
         if bool(st.get("_active_cursor_reset")):
           emitted_steps.clear()
           emitted_planner_steps.clear()
           step_tool_meta.clear()
           pending_planner_tool_names.clear()
           st["turn_emitted_tx_count"] = 0
+          stop_reconciled_meta = _reconcile_active_cursor_reset_steps(
+              new_steps, inv_id
+          )
+        elif _transcript_cursor_rotated(
+            stop_prev_path, stop_prev_path_hash, stop_prev_off, stop_prev_ino, st
+        ):
+          _clear_per_file_step_tracking(inv_id)
+          st["pre_inv_step_baseline"] = 0
+          st["turn_transcript_rotated"] = True
         _update_last_assistant_from_steps(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
         )
@@ -9111,12 +9622,6 @@ def handle_hook(
               emitted_planner_step_calls,
               emitted_planner_meta=stop_planner_meta,
           )
-          if stop_planner_meta:
-            st["turn_emitted_tx_count"] = _advance_turn_tx_floor(
-                int(st.get("turn_emitted_tx_count") or 0),
-                stop_planner_meta,
-                max_call_floor=_current_call_floor_cap(st),
-            )
           _record_completed_turn_calls(
               new_steps,
               stop_planner_meta,
@@ -9130,6 +9635,7 @@ def handle_hook(
               invocation_id=inv_id,
               user_hash=str(st.get("turn_user_hash") or ""),
               user_hash_fn=transcript_mod.user_input_hash,
+              step_records=emitted_planner_step_records,
           )
           _record_completed_exec_calls(
               completed_exec_calls,
@@ -9138,6 +9644,16 @@ def handle_hook(
               stop_planner_meta,
           )
           rows.extend(stop_tx_rows)
+        stop_combined_meta = _merge_planner_meta_in_transcript_order(
+            stop_reconciled_meta, stop_planner_meta
+        )
+        if stop_combined_meta:
+          st["turn_emitted_tx_count"] = _advance_turn_tx_floor(
+              int(st.get("turn_emitted_tx_count") or 0),
+              stop_combined_meta,
+              max_call_floor=_current_call_floor_cap(st),
+              err_call_floor=_err_call_floor_cap(inv_id),
+          )
 
         if final_text:
           final_bytes = len(final_text.encode("utf-8", errors="replace"))
@@ -9343,6 +9859,7 @@ def handle_hook(
           llm_call_bounds.clear()
           emitted_planner_call_indices.clear()
           emitted_planner_step_calls.clear()
+          emitted_planner_step_records.clear()
         pending_planner_tool_names.clear()
         transcript_emitted_user_hashes.clear()
 
@@ -9355,6 +9872,7 @@ def handle_hook(
         or bool(llm_call_bounds)
         or bool(emitted_planner_call_indices)
         or bool(emitted_planner_step_calls)
+        or bool(emitted_planner_step_records)
     ):
       st["call_tracking_v2"] = True
     st["emitted_steps"] = sorted(emitted_steps)
@@ -9371,9 +9889,37 @@ def handle_hook(
     st["llm_call_bounds"] = llm_call_bounds
     st["emitted_planner_call_indices"] = sorted(emitted_planner_call_indices)[-64:]
     st["emitted_planner_step_calls"] = emitted_planner_step_calls
+    st["emitted_planner_step_records"] = emitted_planner_step_records
     st["recent_fallbacks"] = recent_fallbacks[-16:]
     st["completed_exec_calls"] = completed_exec_calls[-32:]
-    st["last_turn_completed_calls"] = last_turn_completed_calls[-16:]
+    if len(last_turn_completed_calls) > 16 and pending_llm_call_indices:
+      pending_set_save = set(pending_llm_call_indices)
+      cur_inv_save = str(st.get("invocation_id") or "")
+      pending_fbs_save = [
+          rec
+          for rec in last_turn_completed_calls
+          if isinstance(rec, Mapping)
+          and (
+              not str(rec.get("i") or "")
+              or str(rec.get("i") or "") == cur_inv_save
+          )
+          and not (
+              isinstance(rec.get("p"), int)
+              and not isinstance(rec.get("p"), bool)
+          )
+          and isinstance(rec.get("c"), int)
+          and not isinstance(rec.get("c"), bool)
+          and rec["c"] in pending_set_save
+      ]
+      other_comps_save = [
+          rec for rec in last_turn_completed_calls if rec not in pending_fbs_save
+      ]
+      keep_other_save = max(0, 16 - len(pending_fbs_save))
+      st["last_turn_completed_calls"] = (
+          other_comps_save[-keep_other_save:] if keep_other_save > 0 else []
+      ) + pending_fbs_save[-16:]
+    else:
+      st["last_turn_completed_calls"] = last_turn_completed_calls[-16:]
     st["stop_retry_replies"] = stop_retry_replies
     st["stop_retry_destinations"] = stop_retry_destinations
 
