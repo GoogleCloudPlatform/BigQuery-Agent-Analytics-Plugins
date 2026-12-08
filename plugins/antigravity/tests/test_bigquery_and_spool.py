@@ -3635,11 +3635,11 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             self.assertLessEqual(legacy_probes[0], 8192)
             self.assertTrue(all(dp.exists() for dp in bound_decoys))
 
-        # 4. Pass 2c max_seen_idx window reach: a lone low-index survivor
-        #    (idx=0) with old_total=10000 paired with a near-top decoy/sibling
-        #    (idx=9950) must resolve via Pass 2c's [max_seen_idx + 1,
-        #    max_seen_idx + 64] window (active for <= 3 candidates) well under
-        #    the 8192-probe cap.
+        # 4. Pass 3 interleaved max_seen_idx window reach: a lone low-index
+        #    survivor (idx=0) with old_total=10000 paired with a near-top
+        #    decoy/sibling (idx=9950) must resolve via Pass 3's interleaved
+        #    [max_seen_idx + 1, max_seen_idx + 64] window (active for <= 3
+        #    candidates) well under the 8192-probe cap.
         with self.subTest(case="pass2_max_seen_idx_window_idx0_total10000_decoy9950"):
             bid = "bid:legacy/maxseen10k"
             clean_bid = "bidlegacymaxseen10k"
@@ -3672,12 +3672,12 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             )
             self.assertTrue(decoy_9950.exists())
 
-        # 4b. Pre-Pass-3 max_seen_idx window gating (> 3 candidates): larger
+        # 4b. Pass-3 max_seen_idx window gating (> 3 candidates): larger
         #     legacy batches (including {0..6, 2500} with/without decoy 99999
         #     and {0..11, 2500} at old_total=5000, D=64) must not burn Pass-3
-        #     probe budget on per-candidate max_seen_idx windows before Pass 3,
-        #     while small sets ({0, 9950}, {0, 9900} + decoy 9950, {0, 4935})
-        #     still resolve cleanly.
+        #     probe budget on per-candidate max_seen_idx windows, while small
+        #     sets ({0, 9950}, {0, 9900} + decoy 9950, {0, 4935}) still
+        #     resolve cleanly.
         for label, surv_idxs, decoy_idxs, old_total in (
             ("pass3_budget_b0_6_2500_t5000", list(range(7)) + [2500], [], 5000),
             (
@@ -3722,11 +3722,172 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                     )
                 self.assertTrue(all(dp.exists() for dp in decoy_paths))
 
-        # 5. Pass 2b default-range resume isolation: Pass 3 starts above
-        #    default_max_legacy_total and low-index max_seen_idx probing runs
-        #    after Pass 2b, so all four subcases below require Pass 2b (and
-        #    d4096_b30_margin_with_high_decoy pins that low-index max_seen_idx
-        #    probes do not starve Pass 2b under D=4096 + b99999 + b40 + b0..b9).
+        # 4c. Pass-3 interleaved max_seen_idx window parity: interleaving
+        #     slot > 0's [max_seen_idx + 1, max_seen_idx + 64] window into its
+        #     own Pass-3 round-robin turns preserves full Pass-3 reach for
+        #     slot 0 across all zero-decoy partial legacy batches under the
+        #     shared 8192-probe cap, including the two-sibling idx=(0, 100),
+        #     old_total=4196 boundary, high-index pairs, 3-sibling batches,
+        #     and high-len(rows) batches leaving < 192 probes entering Pass 3.
+        for label, bid, clean_bid, surv_idxs, decoy_idxs, old_total, n_rows in (
+            (
+                "pass2c_budget_regression_idx0_100_t4196",
+                "bid:legacy/pass2c-budget-regression",
+                "bidlegacypass2c-budget-regression",
+                [0, 100],
+                [],
+                4196,
+                1,
+            ),
+            (
+                "pass2_maxseen_budget_idx100_200_t4296",
+                "bid:legacy/pass2-budget-100-200",
+                "bidlegacypass2-budget-100-200",
+                [100, 200],
+                [],
+                4296,
+                1,
+            ),
+            (
+                "pass2c_budget_idx0_9950_t14046",
+                "bid:legacy/pass2c-budget-0-9950",
+                "bidlegacypass2c-budget-0-9950",
+                [0, 9950],
+                [],
+                14046,
+                1,
+            ),
+            (
+                "pass2c_budget_three_siblings_0_100_200_t2931",
+                "bid:legacy/pass2c-budget-3sib",
+                "bidlegacypass2c-budget-3sib",
+                [0, 100, 200],
+                [],
+                2931,
+                1,
+            ),
+            (
+                "pass2c_budget_low0_decoy100_t4096",
+                "bid:legacy/pass2c-budget-low0-d100",
+                "bidlegacypass2c-budget-low0-d100",
+                [0],
+                [100],
+                4096,
+                1,
+            ),
+            (
+                "pass3_interleave_d4000_0_1_4050_t4157",
+                "bid:legacy/pass3-d4000-4157",
+                "bidlegacypass3-d4000-4157",
+                [0, 1, 4050],
+                [],
+                4157,
+                4000,
+            ),
+            (
+                "pass3_interleave_d4000_0_1_4050_t4120",
+                "bid:legacy/pass3-d4000-4120",
+                "bidlegacypass3-d4000-4120",
+                [0, 1, 4050],
+                [],
+                4120,
+                4000,
+            ),
+            (
+                "pass3_interleave_d4032_0_1_4050_t4136",
+                "bid:legacy/pass3-d4032-4136",
+                "bidlegacypass3-d4032-4136",
+                [0, 1, 4050],
+                [],
+                4136,
+                4032,
+            ),
+            (
+                "pass3_interleave_d4032_0_1_4050_t4115",
+                "bid:legacy/pass3-d4032-4115",
+                "bidlegacypass3-d4032-4115",
+                [0, 1, 4050],
+                [],
+                4115,
+                4032,
+            ),
+            (
+                "pass3_interleave_d4032_12_37_7640_t7742",
+                "bid:legacy/pass3-d4032-7742",
+                "bidlegacypass3-d4032-7742",
+                [12, 37, 7640],
+                [],
+                7742,
+                4032,
+            ),
+        ):
+            with self.subTest(case=label):
+                surv_paths = []
+                for idx in surv_idxs:
+                    dig = hashlib.sha256(
+                        f"{bid}:{idx}:{old_total}".encode("utf-8")
+                    ).hexdigest()[:16]
+                    sp = dest / f"{clean_bid}-b{idx:03d}-{dig}.json"
+                    sp.write_text(
+                        json.dumps({"version": 1, "rows": [{"event_id": f"old-{idx}"}]}),
+                        encoding="utf-8",
+                    )
+                    surv_paths.append(sp)
+                decoy_paths = []
+                for d_idx in decoy_idxs:
+                    d_dig = hashlib.sha256(
+                        f"other!batch:{d_idx}:999999".encode("utf-8")
+                    ).hexdigest()[:16]
+                    dp = dest / f"{clean_bid}-b{d_idx:03d}-{d_dig}.json"
+                    dp.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+                    decoy_paths.append(dp)
+
+                legacy_probe_hashes = [0]
+                real_sha256 = spool.hashlib.sha256
+                bid_prefix = f"{bid}:".encode("utf-8")
+
+                def _count_probe_sha256(
+                    data: bytes = b"",
+                    *,
+                    _real: Any = real_sha256,
+                    _prefix: bytes = bid_prefix,
+                    _cnt: list[int] = legacy_probe_hashes,
+                ) -> Any:
+                    if isinstance(data, (bytes, bytearray)) and data.startswith(_prefix):
+                        if data.count(b":") >= 3:
+                            _cnt[0] += 1
+                    return _real(data)
+
+                new_rows = [make_sample_row(f"evt-{label}-{i}") for i in range(n_rows)]
+                with mock.patch.object(
+                    spool.hashlib, "sha256", side_effect=_count_probe_sha256
+                ):
+                    published = spool.enqueue_rows(
+                        self.cfg, new_rows, batch_id=bid
+                    )
+                if n_rows == 1:
+                    self.assertEqual(len(published), 1)
+                else:
+                    self.assertGreaterEqual(len(published), 1)
+                # Probe loop stays <= 8192 plus at most (len(candidates) - 1)
+                # O(1) final verification hashes once matched_legacy_total hits.
+                self.assertLessEqual(
+                    legacy_probe_hashes[0],
+                    8192 + max(0, len(surv_idxs) + len(decoy_idxs) - 1),
+                )
+                for sp in surv_paths:
+                    self.assertFalse(
+                        sp.exists(),
+                        f"Legacy survivor {sp.name} left uncleaned under {label}",
+                    )
+                self.assertTrue(all(dp.exists() for dp in decoy_paths))
+
+        # 5. Pass 2b default-range resume isolation: Pass 3 (including its
+        #    interleaved max_seen_idx window) starts above
+        #    default_max_legacy_total after Pass 2b, so all four subcases below
+        #    require Pass 2b (and d4096_b30_margin_with_high_decoy pins that
+        #    low-index max_seen_idx probes do not starve Pass 2b under D=4096 +
+        #    b99999 + b40 + b0..b9).
         for label, n_rows, decoy_idxs, survivor_idx, old_total in (
             ("d4096_decoys_0_2_survivor_1", 4096, (0, 2), 1, 100),
             ("d1024_decoys_0_9_survivor_5", 1024, (0, 1, 2, 3, 4, 6, 7, 8, 9), 5, 500),
