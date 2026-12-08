@@ -266,9 +266,22 @@ def default_global_config_path(env: Mapping[str, str] | None = None) -> Path:
 
 
 def _open_nofollow_within(
-    path: Path, *, workspace_root: Path | None = None
+    path: Path,
+    *,
+    workspace_root: Path | None = None,
+    disable_on_error: bool = False,
 ) -> tuple[int | None, str | None]:
   """Opens `path` read-only, refusing symlink leaf and interior directories."""
+  symlink_prefix = (
+      "Disabling telemetry due to symlink"
+      if disable_on_error
+      else "Refusing symlink"
+  )
+  unreadable_prefix = (
+      "Disabling telemetry due to unreadable config file"
+      if disable_on_error
+      else "Unable to read config file"
+  )
   base_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
   leaf_flags = base_flags | getattr(os, "O_NONBLOCK", 0)
   nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -290,10 +303,10 @@ def _open_nofollow_within(
 
   for dpath in interior_dirs:
     if os.path.islink(dpath):
-      return None, f"Refusing symlink config directory: {dpath.name}"
+      return None, f"{symlink_prefix} config directory: {dpath.name}"
 
   if os.path.islink(path):
-    return None, f"Refusing symlink config file: {path.name}"
+    return None, f"{symlink_prefix} config file: {path.name}"
 
   supports_dir_fd = (
       os.open in getattr(os, "supports_dir_fd", set())
@@ -315,10 +328,10 @@ def _open_nofollow_within(
             return None, None
           except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
-              return None, f"Refusing symlink config directory: {dpath.name}"
+              return None, f"{symlink_prefix} config directory: {dpath.name}"
             return (
                 None,
-                f"Unable to read config file {path.name}: {exc.strerror or exc}",
+                f"{unreadable_prefix} {path.name}: {exc.strerror or exc}",
             )
           os.close(dir_fd)
           dir_fd = next_fd
@@ -330,10 +343,10 @@ def _open_nofollow_within(
           return None, None
         except OSError as exc:
           if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
-            return None, f"Refusing symlink config directory: {parent.name}"
+            return None, f"{symlink_prefix} config directory: {parent.name}"
           return (
               None,
-              f"Unable to read config file {path.name}: {exc.strerror or exc}",
+              f"{unreadable_prefix} {path.name}: {exc.strerror or exc}",
           )
       try:
         fd = os.open(path.name, leaf_flags | nofollow, dir_fd=dir_fd)
@@ -342,17 +355,17 @@ def _open_nofollow_within(
         return None, None
       except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.EMLINK):
-          return None, f"Refusing symlink config file: {path.name}"
+          return None, f"{symlink_prefix} config file: {path.name}"
         return (
             None,
-            f"Unable to read config file {path.name}: {exc.strerror or exc}",
+            f"{unreadable_prefix} {path.name}: {exc.strerror or exc}",
         )
     except FileNotFoundError:
       return None, None
     except OSError as exc:
       return (
           None,
-          f"Unable to read config file {path.name}: {exc.strerror or exc}",
+          f"{unreadable_prefix} {path.name}: {exc.strerror or exc}",
       )
     finally:
       if dir_fd is not None:
@@ -368,8 +381,8 @@ def _open_nofollow_within(
     return None, None
   except OSError as exc:
     if exc.errno in (errno.ELOOP, errno.EMLINK):
-      return None, f"Refusing symlink config file: {path.name}"
-    return None, f"Unable to read config file {path.name}: {exc.strerror or exc}"
+      return None, f"{symlink_prefix} config file: {path.name}"
+    return None, f"{unreadable_prefix} {path.name}: {exc.strerror or exc}"
 
 
 def _read_json_dict(
@@ -383,9 +396,23 @@ def _read_json_dict(
   action_prefix = (
       "Disabling telemetry due to" if disable_on_error else "Ignoring"
   )
+  non_reg_prefix = (
+      "Disabling telemetry due to non-regular"
+      if disable_on_error
+      else "Refusing non-regular"
+  )
+  unreadable_prefix = (
+      "Disabling telemetry due to unreadable config file"
+      if disable_on_error
+      else "Unable to read config file"
+  )
   fd: int | None = None
   if reject_symlink:
-    fd, open_warn = _open_nofollow_within(path, workspace_root=workspace_root)
+    fd, open_warn = _open_nofollow_within(
+        path,
+        workspace_root=workspace_root,
+        disable_on_error=disable_on_error,
+    )
     if fd is None:
       return None, open_warn
   else:
@@ -401,12 +428,12 @@ def _read_json_dict(
     except OSError as exc:
       return (
           None,
-          f"Unable to read config file {path.name}: {exc.strerror or exc}",
+          f"{unreadable_prefix} {path.name}: {exc.strerror or exc}",
       )
   try:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
-      return None, f"Refusing non-regular config file: {path.name}"
+      return None, f"{non_reg_prefix} config file: {path.name}"
     if info.st_size > 1_048_576:
       return None, f"{action_prefix} oversized config file: {path.name}"
     handle = os.fdopen(fd, "r", encoding="utf-8")
@@ -414,7 +441,7 @@ def _read_json_dict(
     with handle:
       raw = handle.read()
   except Exception as exc:
-    return None, f"Unable to read config file {path.name}: {type(exc).__name__}"
+    return None, f"{unreadable_prefix} {path.name}: {type(exc).__name__}"
   finally:
     if fd is not None:
       try:

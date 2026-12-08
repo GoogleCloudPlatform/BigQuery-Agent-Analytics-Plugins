@@ -2129,7 +2129,9 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             self.assertTrue(recheck_lease)
             recheck_id = recheck_lease.holder_lease_id
 
-            def _inject_terminal_before_build(d: Path) -> Any:
+            def _inject_terminal_before_build(
+                d: Path, *, raise_on_read_error: bool = False
+            ) -> Any:
                 if d == recheck_dest:
                     read_calls[0] += 1
                     if read_calls[0] == 2:
@@ -2152,7 +2154,9 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                                 "lease_id": recheck_id,
                             },
                         )
-                return real_read_status(d)
+                return real_read_status(
+                    d, raise_on_read_error=raise_on_read_error
+                )
 
             with mock.patch.object(
                 spool, "read_drain_status", side_effect=_inject_terminal_before_build

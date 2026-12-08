@@ -560,7 +560,7 @@ class TestConfigResolution(unittest.TestCase):
         self.assertNotEqual(cfg.agy_project, "from-symlink-dir")
         self.assertTrue(
             any(
-                f"Refusing symlink config directory: {rel_dir}" in w
+                f"Disabling telemetry due to symlink config directory: {rel_dir}" in w
                 for w in cfg.warnings
             ),
             f"Expected symlink config directory warning in {cfg.warnings}",
@@ -695,7 +695,10 @@ class TestConfigResolution(unittest.TestCase):
     assert isinstance(cfg, config.ResolvedConfig)
     self.assertFalse(cfg.enabled)
     self.assertTrue(
-        any("Refusing non-regular config file: bqaa.json" in w for w in cfg.warnings),
+        any(
+            "Disabling telemetry due to non-regular config file: bqaa.json" in w
+            for w in cfg.warnings
+        ),
         f"Expected non-regular refusal warning, got: {cfg.warnings}",
     )
 
@@ -740,7 +743,10 @@ class TestConfigResolution(unittest.TestCase):
         self.assertFalse(cfg.enabled)
         self.assertEqual(cfg.privacy_mode, "metadata_only")
         self.assertTrue(
-            any(f"Refusing symlink config directory: {rel_dir}" in w for w in cfg.warnings),
+            any(
+                f"Disabling telemetry due to symlink config directory: {rel_dir}" in w
+                for w in cfg.warnings
+            ),
             cfg.warnings,
         )
 
@@ -887,9 +893,69 @@ class TestConfigResolution(unittest.TestCase):
             f"Expected disabling warning, got: {resolved.warnings}",
         )
         self.assertFalse(
-            any(w.startswith("Ignoring ") for w in resolved.warnings),
-            f"Workspace failure warning must not say 'Ignoring': {resolved.warnings}",
+            any(
+                w.startswith(("Ignoring ", "Unable to read ", "Refusing "))
+                for w in resolved.warnings
+            ),
+            f"Workspace failure warning must use disabling prefix: {resolved.warnings}",
         )
+
+    # Unreadable, non-regular (directory), and symlink-refused workspace
+    # configs must also use the consistent "Disabling telemetry due to ..." prefix.
+    ws_nonreg = self.root / "ws_warn_nonreg"
+    (ws_nonreg / ".agents" / "bqaa.json").mkdir(parents=True)
+    res_nonreg = config.resolve_config(
+        workspace_paths=[str(ws_nonreg)], env=self.base_env, config_path=str(cfg_path)
+    )
+    self.assertFalse(res_nonreg.enabled)
+    self.assertTrue(
+        any(
+            w.startswith("Disabling telemetry due to non-regular config file:")
+            for w in res_nonreg.warnings
+        ),
+        res_nonreg.warnings,
+    )
+
+    if hasattr(os, "symlink"):
+      sym_target = self.root / "ws_warn_sym_target.json"
+      sym_target.write_text('{"enabled": true}', encoding="utf-8")
+      ws_sym = self.root / "ws_warn_sym_file"
+      (ws_sym / ".agents").mkdir(parents=True)
+      os.symlink(sym_target, ws_sym / ".agents" / "bqaa.json")
+      res_sym = config.resolve_config(
+          workspace_paths=[str(ws_sym)], env=self.base_env, config_path=str(cfg_path)
+      )
+      self.assertFalse(res_sym.enabled)
+      self.assertTrue(
+          any(
+              w.startswith("Disabling telemetry due to symlink config file:")
+              for w in res_sym.warnings
+          ),
+          res_sym.warnings,
+      )
+
+    if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0:
+      ws_unreadable = self.root / "ws_warn_unreadable"
+      (ws_unreadable / ".agents").mkdir(parents=True)
+      unreadable_f = ws_unreadable / ".agents" / "bqaa.json"
+      unreadable_f.write_text('{"enabled": true}', encoding="utf-8")
+      os.chmod(unreadable_f, 0o000)
+      try:
+        res_unr = config.resolve_config(
+            workspace_paths=[str(ws_unreadable)],
+            env=self.base_env,
+            config_path=str(cfg_path),
+        )
+        self.assertFalse(res_unr.enabled)
+        self.assertTrue(
+            any(
+                w.startswith("Disabling telemetry due to unreadable config file")
+                for w in res_unr.warnings
+            ),
+            res_unr.warnings,
+        )
+      finally:
+        os.chmod(unreadable_f, 0o600)
 
     # Global config failure still uses "Ignoring" wording.
     bad_global = self.root / "bad_global.json"
