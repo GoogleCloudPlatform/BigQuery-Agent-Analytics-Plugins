@@ -10188,6 +10188,69 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
         self.assertNotIn("tok_123456", rt1)
 
+  def test_truncated_secret_extraction_blocks_non_quoted_echo_fields(
+      self,
+  ) -> None:
+    """Fails closed on echo-capable non-quoted diagnostic fields whenever
+    header secret extraction truncates (>16 tokens, >32 segments, or >2048 B),
+    while preserving bounded <=16-cookie non-echo fields and already-redacted
+    Pass-2 idempotency."""
+    cookies_16 = "; ".join(f"c{i}=val{i:04d}" for i in range(1, 17))
+    cookies_32_short = "; ".join(f"c{i}=a" for i in range(1, 33))
+    pad_2100 = "a" * 2100
+
+    for label, raw, secret in (
+        ("cookie_17_user_id_echo", f"Cookie: {cookies_16}; user_id=9876543210\nstatus=401 user_id=9876543210", "9876543210"),
+        ("cookie_gt2k_user_id_echo", f"Cookie: big={pad_2100}; user_id=9876543210\nstatus=401 user_id=9876543210", "9876543210"),
+        ("cookie_33_short_user_id_echo", f"Cookie: {cookies_32_short}; user_id=9876543210\nstatus=401 user_id=9876543210", "9876543210"),
+        ("set_cookie_gt2k_user_id_echo", f"Set-Cookie: big={pad_2100}, user_id=9876543210\nstatus=401 user_id=9876543210", "9876543210"),
+        ("auth_digest_gt2k_user_id_echo", f'Authorization: Digest realm="a",p={pad_2100},nonce="9876543210"\nstatus=401 user_id=9876543210', "9876543210"),
+        ("x_api_key_gt2k_request_id_echo", f"X-Api-Key: {pad_2100}\nstatus=401 request_id=req-17", "req-17"),
+        ("cookie_17_method_post_blocked", f"Cookie: {cookies_16}; c17=POST\nstatus=401 method=POST", "POST"),
+        ("cookie_17_trace_id_blocked", f"Cookie: {cookies_16}; t=0123456789abcdef0123456789abcdef\nstatus=401 trace_id=0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef"),
+        ("cookie_17_host_blocked", f"Cookie: {cookies_16}; h=api.example.com\nstatus=401 host=api.example.com", "api.example.com"),
+        ("cookie_17_path_blocked", f"Cookie: {cookies_16}; p=/v1/users/42\nstatus=401 path=/v1/users/42", "/v1/users/42"),
+    ):
+      with self.subTest(truncated_non_quoted_echo=label):
+        rt1 = sanitize.redact_text(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=5000)
+        self.assertNotIn(secret, rt1)
+        self.assertNotIn(secret, sv1)
+        self.assertNotIn(secret, rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=5000), rd1)
+
+    with self.subTest(truncated_ctrl="cookie_16_non_echo_preserved"):
+      raw16 = f"Cookie: {cookies_16}\nstatus=401 user_id=9876543210"
+      rt1 = sanitize.redact_text(raw16)
+      sv1 = sanitize.sanitize_value({"m": raw16})["m"]
+      rd1 = sanitize.redact_diagnostic(raw16, max_chars=5000)
+      self.assertIn("status=401 user_id=9876543210", rt1)
+      self.assertIn("status=401 user_id=9876543210", sv1)
+      self.assertIn("status=401 user_id=9876543210", rd1)
+      self.assertEqual(sanitize.redact_text(rt1), rt1)
+      self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+      self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=5000), rd1)
+
+    for label, count in (("already_redacted_17", 17), ("already_redacted_gt2k", 149)):
+      with self.subTest(truncated_ctrl=label):
+        raw_red = (
+            "Cookie: "
+            + "; ".join(f"c{i}=[REDACTED]" for i in range(1, count + 1))
+            + "\nstatus=401 method=GET"
+        )
+        rt1 = sanitize.redact_text(raw_red)
+        sv1 = sanitize.sanitize_value({"m": raw_red})["m"]
+        rd1 = sanitize.redact_diagnostic(raw_red, max_chars=5000)
+        self.assertIn("status=401 method=GET", rt1)
+        self.assertIn("status=401 method=GET", sv1)
+        self.assertIn("status=401 method=GET", rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=5000), rd1)
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -3458,6 +3458,15 @@ def _is_safe_diag_kv_line(
           and val.endswith('\\"')
       ):
         val = val[2:-2]
+    if secrets_truncated and not (
+        key in _CLAMP_SAFE_HTTP_CODE_KEYS
+        or (key == "method" and len(val) < 4)
+        or (
+            allow_redacted_val
+            and _EXACT_REDACTED_TOKEN_RE.fullmatch(val) is not None
+        )
+    ):
+      return False
     if not _is_valid_safe_diag_kv(
         key,
         val,
