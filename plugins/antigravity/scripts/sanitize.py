@@ -2341,6 +2341,14 @@ def _is_high_entropy_alpha(tok: str) -> bool:
   return False
 
 
+def _strip_leading_cred_wrappers(text: str, start: int, end: int) -> int:
+  """Advances `start` past leading quote/bracket wrapper characters."""
+  i = start
+  while i < end and text[i] in "\"'([{":
+    i += 1
+  return i
+
+
 def _line_has_later_cred_token(text: str, start: int, end: int) -> bool:
   """True when any non-comment token in `text[start:end]` is credential-shaped."""
   i = start
@@ -2352,13 +2360,11 @@ def _line_has_later_cred_token(text: str, start: int, end: int) -> bool:
     j = i
     while j < end and not _is_horiz_ws(text[j]):
       j += 1
-    if ":" in text[i:j] or "=" in text[i:j]:
+    if ":" in text[i:j]:
       return True
     if _REDACTED_VALUE_RE.fullmatch(text, i, j) is not None:
       return True
-    k = i
-    while k < j and text[k] in "\"'([{":
-      k += 1
+    k = _strip_leading_cred_wrappers(text, i, j)
     clean_j = _strip_trailing_cred_punct_end(text, k, j)
     if clean_j > k:
       tok = text[k:clean_j]
@@ -2366,7 +2372,6 @@ def _line_has_later_cred_token(text: str, start: int, end: int) -> bool:
         if tok.lower() not in _ROW_PROSE_SINGLE_WORDS and (
             len(tok) >= 12
             or (k > i and len(tok) >= 4)
-            or _is_high_entropy_alpha(tok)
             or _looks_like_wrapped_cred_fragment(tok)
         ):
           return True
@@ -2504,13 +2509,8 @@ def _is_row_unindented_header_cont(
           if next_clean_end > rest_start
           else ""
       )
-      next_has_kv_sep = (
-          ":" in text[rest_start:next_tok_end]
-          or "=" in text[rest_start:next_tok_end]
-      )
       if (
-          next_has_kv_sep
-          or next_tok_low not in _ROW_PROSE_FOLLOW_WORDS
+          next_tok_low not in _ROW_PROSE_FOLLOW_WORDS
           or _line_has_later_cred_token(text, rest_start, trimmed_end)
       ):
         first_is_cred = True
@@ -2549,9 +2549,7 @@ def _is_row_unindented_header_cont(
         tok2_single_value = tok2_end == trimmed_end or (
             tok2_rest < trimmed_end and text[tok2_rest] == "#"
         )
-        tok2_k = tok2_start
-        while tok2_k < tok2_end and text[tok2_k] in "\"'([{":
-          tok2_k += 1
+        tok2_k = _strip_leading_cred_wrappers(text, tok2_start, tok2_end)
         tok2_clean_end = _strip_trailing_cred_punct_end(
             text, tok2_k, tok2_end
         )
@@ -2573,7 +2571,6 @@ def _is_row_unindented_header_cont(
             and _looks_like_wrapped_cred_fragment(text[tok2_k:tok2_clean_end])
             and (
                 ":" in text[tok2_start:tok2_end]
-                or "=" in text[tok2_start:tok2_end]
                 or _line_has_later_cred_token(text, tok2_rest, trimmed_end)
             )
         ):
@@ -3172,6 +3169,7 @@ def _collect_sensitive_header_spans(
           clamped_by_nul = True
     in_yaml_list = False
     yaml_list_indent = 0
+    yaml_list_marker = ""
     if hdr_stop <= start:
       if allow_wrapped_value and not clamped_by_nul:
         # A header whose value wrapped onto the next line (e.g.
@@ -3221,12 +3219,13 @@ def _collect_sensitive_header_spans(
           if wrap_ok:
             if (
                 wrap_indent <= base_indent
-                and text[wrap_start] == "-"
+                and text[wrap_start] in "-*+>|:"
                 and wrap_start + 1 < wrap_limit
                 and _is_horiz_ws(text[wrap_start + 1])
             ):
               in_yaml_list = True
               yaml_list_indent = wrap_indent
+              yaml_list_marker = text[wrap_start]
             ctx.advance_to(text, wrap_start)
             if saved_quote_stack and not ctx.quote_stack:
               ctx.quote_stack[:] = saved_quote_stack
@@ -3470,17 +3469,15 @@ def _collect_sensitive_header_spans(
               row_after_scheme = True
           if not auth_scheme_only:
             scheme_start = start
+            while scheme_start < prev_trim_end and _is_horiz_ws(
+                text[scheme_start]
+            ):
+              scheme_start += 1
             if (
                 scheme_start + 1 < prev_trim_end
                 and text[scheme_start] in "-*+>|:"
                 and _is_horiz_ws(text[scheme_start + 1])
             ):
-              scheme_start += 1
-              while scheme_start < prev_trim_end and _is_horiz_ws(
-                  text[scheme_start]
-              ):
-                scheme_start += 1
-            if scheme_start < prev_trim_end and text[scheme_start] in ('"', "'"):
               scheme_start += 1
               while scheme_start < prev_trim_end and _is_horiz_ws(
                   text[scheme_start]
@@ -3499,13 +3496,13 @@ def _collect_sensitive_header_spans(
               ws_after += 1
             if ws_after < prev_trim_end and text[ws_after] == "#":
               scheme_end = tok1_e
-            scheme_clean_end = _strip_trailing_cred_punct_end(
-                text, scheme_start, scheme_end
-            )
-            r_len = scheme_clean_end - scheme_start
-            if 1 <= r_len <= 32 and scheme_clean_end > scheme_start:
-              r_s = _strip_horiz_ws(text[scheme_start:scheme_clean_end])
-              if _AUTH_SCHEME_ONLY_RE.fullmatch(r_s) is not None:
+            r_len = scheme_end - scheme_start
+            if 1 <= r_len <= 32:
+              r_s = _strip_horiz_ws(text[scheme_start:scheme_end])
+              if (
+                  r_s.lower() in _ROW_KNOWN_AUTH_SCHEMES
+                  or _is_known_http_auth_scheme(r_s)
+              ):
                 row_after_scheme = True
         if line_start >= next_nul or text[line_start] in "\r\n":
           if auth_scheme_only and not strict_row_wrap:
@@ -3523,8 +3520,13 @@ def _collect_sensitive_header_spans(
             in_yaml_list
             and next_indent == yaml_list_indent
             and content_start + 1 < next_nul
-            and text[content_start] == "-"
+            and text[content_start] == yaml_list_marker
             and _is_horiz_ws(text[content_start + 1])
+            and (
+                yaml_list_marker == "-"
+                or strict_row_wrap
+                or row_after_scheme
+            )
         )
         if strict_row_wrap and next_indent <= base_indent:
           next_line_end = min(_line_stop(text, content_start), next_nul)
@@ -3577,7 +3579,6 @@ def _collect_sensitive_header_spans(
             next_indent > base_indent
             or ends_with_delim
             or auth_scheme_only
-            or row_after_scheme
             or is_yaml_list_cont
         ):
           kv_cand = _match_diag_kv_prefix(
@@ -3586,7 +3587,7 @@ def _collect_sensitive_header_spans(
           if is_auth_hdr and kv_cand in _AUTH_CONT_PARAM_KEYS:
             if _is_param_auth():
               auth_param_cont = True
-          elif (
+          elif row_after_scheme or (
               prev_trim_end > start
               and prev_trim_end == cur_line_end
               and text[prev_trim_end - 1] in _WRAPPED_VAL_END_CHARS
@@ -3643,7 +3644,7 @@ def _collect_sensitive_header_spans(
             rejected_scheme_wrap = True
           break
         leading_cookie_delim = False
-        if auth_scheme_only or row_after_scheme:
+        if auth_scheme_only:
           if (
               (closer and text.startswith(closer, content_start, next_nul))
               or text[content_start] in ")}],;"
@@ -3939,6 +3940,12 @@ def _collect_sensitive_header_spans(
                       or (
                           first_tok.isalpha()
                           and not _looks_like_wrapped_cred_fragment(first_tok)
+                          and not (
+                              row_after_scheme
+                              and len(first_tok) >= 4
+                              and first_tok.lower()
+                              not in _ROW_PROSE_SINGLE_WORDS
+                          )
                       )
                   )
               ):
@@ -4076,7 +4083,16 @@ def _collect_sensitive_header_spans(
               param_scan_start = scan_p
               param_init_end = next_end if scan_p == next_end else tok_end
             else:
-              end = tok_end
+              end = (
+                  next_end
+                  if (
+                      in_yaml_list
+                      and row_after_scheme
+                      and strict_row_wrap
+                      and not after_is_stop
+                  )
+                  else tok_end
+              )
               break
         elif ends_with_delim and wrapped_delim_eol and is_cookie_hdr:
           continues_param_list = True
@@ -4429,8 +4445,6 @@ def _collect_sensitive_header_spans(
         cur_line_start = line_start
         cur_line_end = next_end
         cur_hdr_stop = next_hdr_stop
-        if row_after_scheme:
-          consumed_scheme_cred = True
         wrapped_mid_token = False
         wrapped_delim_eol = False
     if (

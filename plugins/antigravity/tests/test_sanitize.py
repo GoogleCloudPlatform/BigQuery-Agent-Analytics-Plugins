@@ -8629,6 +8629,60 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "",
         ),
         (
+            "col0_oauth_comment_3line_secondsecret",
+            "Authorization: OAuth # comment\nsecret123456\nsecondsecret",
+            "secondsecret",
+            "",
+        ),
+        (
+            "col0_bearer_comment_3line_secondsecret",
+            "Authorization: Bearer # comment\nsecret123456\nsecondsecret",
+            "secondsecret",
+            "",
+        ),
+        (
+            "col0_proxy_oauth_comment_3line_secondsecret",
+            "Proxy-Authorization: OAuth # comment\nsecret123456\nsecondsecret",
+            "secondsecret",
+            "",
+        ),
+        (
+            "col0_dash_oauth_3line_secondsecret",
+            "Authorization:\n- OAuth\nsecret123456\nsecondsecret",
+            "secondsecret",
+            "",
+        ),
+        (
+            "col0_sk_proj_comment_3line_secondsecret",
+            "Authorization: sk-proj-abc12345 # prod\npart2token99\nsecondsecret",
+            "secondsecret",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_unquoted_12char_alpha_secret",
+            "X-Api-Key:\nSecretKey is abcdefghijkl",
+            "abcdefghijkl",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_quoted_short_alpha_secret",
+            'X-Api-Key:\nSecretKey is "letmein"',
+            "letmein",
+            "",
+        ),
+        (
+            "col0_auth_custom_paren_allcaps_tok2",
+            "Authorization:\nCustom (QWERTYUIOP)",
+            "QWERTYUIOP",
+            "",
+        ),
+        (
+            "col0_auth_custom_placeholder_colon_abc",
+            "Authorization:\nCustom PLACEHOLDER: abc",
+            "abc",
+            "",
+        ),
+        (
             "col0_x_api_key_trailing_words",
             f"X-Api-Key:\n{hex32} expires tomorrow",
             hex32,
@@ -8775,26 +8829,93 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertNotIn(secret, sanitize.redact_diagnostic(rd))
 
     # Complete Authorization line followed by short word 'hi' or multi-word
-    # prose containing ':' preserves the trailing line cleanly and idempotently.
-    for case_name, raw_complete, expected_complete in (
+    # prose containing ':' preserves the trailing line cleanly and idempotently,
+    # and scheme-plus-comment lines preserve inline stops and short words.
+    for case_name, raw_complete, expected_complete, check_idem in (
         (
             "complete_bearer_preserves_trailing_short_word",
             "Authorization: Bearer abcdefghijklmnopqrst\nhi",
             "Authorization: Bearer [REDACTED]\nhi",
+            True,
         ),
         (
             "complete_bearer_preserves_trailing_colon_prose",
             "Authorization: Bearer my_secret_token_123456\nrequest failed: connection refused",
             "Authorization: Bearer [REDACTED]\nrequest failed: connection refused",
+            True,
+        ),
+        (
+            "oauth_comment_preserves_trailing_short_word",
+            "Authorization: OAuth # comment\nhi",
+            "Authorization: [REDACTED]\nhi",
+            True,
+        ),
+        (
+            "bearer_comment_preserves_inline_status_stop",
+            "Authorization: Bearer # comment\nsecret123456 status=401",
+            "Authorization: [REDACTED] status=401",
+            True,
+        ),
+        (
+            "oauth_comment_preserves_inline_err_stop",
+            'Authorization: OAuth # comment\nsecret123456 err="unauthorized"',
+            'Authorization: [REDACTED] err="unauthorized"',
+            False,
+        ),
+        (
+            "oauth_comment_preserves_inline_log_prefix_stop",
+            "Authorization: OAuth # comment\nsecret123456 [INFO] done",
+            "Authorization: [REDACTED] [INFO] done",
+            False,
+        ),
+        (
+            "oauth_comment_preserves_inline_sibling_header_stop",
+            "Authorization: OAuth # comment\nsecret123456 Host: example.com",
+            "Authorization: [REDACTED] Host: example.com",
+            False,
+        ),
+        (
+            "closed_paren_auth_preserves_next_line_hi",
+            "(Authorization: mysecret123456)\nhi",
+            "(Authorization: [REDACTED]\nhi",
+            True,
+        ),
+        (
+            "closed_quoted_auth_preserves_next_line_hi",
+            'Authorization: "mysecret123456"\nhi',
+            'Authorization: "[REDACTED]"\nhi',
+            True,
+        ),
+        (
+            "sk_proj_comment_preserves_next_line_hi",
+            "Authorization: sk-proj-abc12345 # prod key\nhi",
+            "Authorization: [REDACTED]\nhi",
+            True,
         ),
     ):
       with self.subTest(case=case_name):
-        self.assertEqual(sanitize.redact_text(raw_complete), expected_complete)
+        rt1 = sanitize.redact_text(raw_complete)
+        self.assertEqual(rt1, expected_complete)
         self.assertEqual(sanitize.sanitize_string(raw_complete), expected_complete)
-        self.assertEqual(
-            sanitize.redact_text(sanitize.redact_text(raw_complete)),
-            expected_complete,
-        )
+        if check_idem:
+          self.assertEqual(sanitize.redact_text(rt1), expected_complete)
+        else:
+          self.assertNotIn("secret123456", sanitize.redact_text(rt1))
+
+    # Diagnostic path preserves prose after OAuth # comment and quoted "Bearer".
+    with self.subTest(case="diag_oauth_comment_preserves_prose"):
+      diag_oauth_prose = sanitize.redact_diagnostic(
+          "Authorization: OAuth # comment\nplease retry the request"
+      )
+      self.assertEqual(
+          diag_oauth_prose,
+          "Authorization: [REDACTED] please retry the request",
+      )
+    with self.subTest(case="diag_quoted_bearer_preserves_status"):
+      diag_q_bearer = sanitize.redact_diagnostic(
+          'Authorization: "Bearer"\nstatus=401'
+      )
+      self.assertEqual(diag_q_bearer, 'Authorization: "Bearer" status=401')
 
     # Diagnostic path also masks multi-item column-0 YAML lists completely.
     diag_multi_yaml = sanitize.redact_diagnostic(
