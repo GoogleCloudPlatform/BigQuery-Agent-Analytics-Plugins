@@ -1831,7 +1831,7 @@ _AUTH_CONT_PARAM_KEYS = frozenset({
     "oauth_version",
 })
 _WRAPPED_VAL_END_CHARS = frozenset(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+=/~.%-\"'"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+=/~.%-\"'>\\"
 )
 _WRAPPED_CRED_SYM_CHARS = frozenset("0123456789_+=/~%")
 _STRUCTURED_KEY_PREFIX_RE = re.compile(
@@ -2829,18 +2829,14 @@ def _is_row_unindented_header_cont(
     q_bs_start = pos
     while q_bs_start < trimmed_end and text[q_bs_start] == "\\":
       q_bs_start += 1
-    q_open_bs = q_bs_start - pos
+    q_raw_bs = q_bs_start - pos
     if (
         q_bs_start < trimmed_end
-        and q_open_bs <= 7
+        and q_raw_bs <= 7
         and text[q_bs_start] in ('"', "'")
     ):
       qch = text[q_bs_start]
-      q_step_bs = (
-          2
-          if q_open_bs == 0
-          else (4 if q_open_bs == 1 else (8 if q_open_bs <= 3 else 16))
-      )
+      q_open_bs = _quote_open_bs_level(q_raw_bs)
       q_i = q_bs_start + 1
       q_bs = 0
       q_closed = -1
@@ -2850,11 +2846,7 @@ def _is_row_unindented_header_cont(
           q_bs += 1
           q_i += 1
           continue
-        if (
-            qc == qch
-            and q_bs >= q_open_bs
-            and (q_bs - q_open_bs) % q_step_bs == 0
-        ):
+        if qc == qch and _matches_bs_quote_count(q_bs, q_open_bs):
           q_closed = q_i + 1
           break
         q_bs = 0
@@ -3413,40 +3405,77 @@ def _has_bounded_short_echo(haystack_low: str, needle_low: str) -> bool:
     start = idx + 1
 
 
-def _extract_header_secret_tokens(
-    text: str, start: int, end: int, *, header: str
-) -> tuple[tuple[str, ...], bool]:
-  """Extracts up to 16 bounded secret value tokens (including short/stripped forms) and a truncation flag."""
-  if end <= start:
-    return (), False
-  scan_end = min(end, start + 2048)
-  truncated = scan_end < end
-  tokens: list[str] = []
-  seen: set[str] = set()
+_PEEL_NON_BRACKET_SET = frozenset(" \t\r\n,;(){}\"'\\:.!?<>`*|_")
+_PEEL_NON_BRACKET_SET_TILDE = _PEEL_NON_BRACKET_SET | frozenset("~")
 
-  non_bracket_base = " \t\r\n,;(){}\"'\\:.!?<>`*|"
 
-  def _peel_outer(raw: str, strip_tilde: bool) -> str:
-    non_b = non_bracket_base + "~" if strip_tilde else non_bracket_base
-    cur = raw
-    while cur:
-      nxt = cur.strip(non_b)
-      if not nxt or _REDACTED_VALUE_RE.fullmatch(nxt) is not None:
-        return nxt
-      if nxt[0] == "[" and not nxt.startswith("[REDACTED"):
-        cur = nxt[1:]
-      elif nxt[-1] == "]":
-        cur = nxt[:-1]
-      elif nxt[0] == "[":
-        cur = nxt[1:]
+def _peel_outer_secret_token(raw: str, strip_tilde: bool) -> str:
+  """Peels outer wrapper/bracket layers in O(len(raw)) without splitting [REDACTED...]."""
+  non_b = _PEEL_NON_BRACKET_SET_TILDE if strip_tilde else _PEEL_NON_BRACKET_SET
+  lo = 0
+  hi = len(raw)
+  while lo < hi:
+    while lo < hi and raw[lo] in non_b:
+      lo += 1
+    while hi > lo and raw[hi - 1] in non_b:
+      hi -= 1
+    if lo >= hi:
+      return ""
+    if raw[hi - 1] == "]" and (
+        raw[lo] == "[" or (hi - lo >= 16 and raw[lo] in "Bb")
+    ):
+      sub = raw[lo:hi]
+      if _REDACTED_VALUE_RE.fullmatch(sub) is not None:
+        return sub
+    if raw[lo] == "[" and not raw.startswith("[REDACTED", lo, hi):
+      while (
+          lo < hi
+          and raw[lo] == "["
+          and not raw.startswith("[REDACTED", lo, hi)
+      ):
+        lo += 1
+    elif raw[hi - 1] == "]":
+      if raw.startswith("[REDACTED", lo, hi):
+        close_b = raw.find("]", lo, hi)
+        if close_b != -1 and close_b + 1 < hi:
+          hi = close_b + 1
+        else:
+          hi -= 1
       else:
-        return nxt
-    return ""
+        while hi > lo and raw[hi - 1] == "]":
+          hi -= 1
+    elif raw[lo] == "[":
+      lo += 1
+    else:
+      return raw[lo:hi]
+  return ""
 
-  def _add(raw_tok: str) -> None:
+
+def _extract_header_secret_tokens_into(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    header: str,
+    tokens: list[str],
+    seen: set[str],
+    seg_count: int = 0,
+    is_continuation: bool = False,
+    max_scan_end: int | None = None,
+) -> tuple[int, bool]:
+  """Incrementally extracts up to 16 bounded secret value tokens into `tokens`/`seen`."""
+  if end <= start:
+    return seg_count, False
+  limit = start + 2048 if max_scan_end is None else max_scan_end
+  scan_end = min(end, limit)
+  truncated = scan_end < end
+  if scan_end <= start:
+    return seg_count, truncated
+
+  def _add(raw_tok: str, *, split_composite: bool = True) -> None:
     nonlocal truncated
-    tok = _peel_outer(raw_tok, False)
-    tok_no_tilde = _peel_outer(raw_tok, True)
+    tok = _peel_outer_secret_token(raw_tok, False)
+    tok_no_tilde = _peel_outer_secret_token(raw_tok, True)
     if (
         _REDACTED_VALUE_RE.fullmatch(tok) is not None
         or _REDACTED_VALUE_RE.fullmatch(tok_no_tilde) is not None
@@ -3467,6 +3496,21 @@ def _extract_header_secret_tokens(
         return
       seen.add(cand)
       tokens.append(cand)
+    if split_composite and tok and any(c in " \t\r\n:/;," for c in tok):
+      sub_s = 0
+      n_t = len(tok)
+      while sub_s < n_t and not truncated:
+        while sub_s < n_t and tok[sub_s] in " \t\r\n:/;,":
+          sub_s += 1
+        if sub_s >= n_t:
+          break
+        sub_e = sub_s
+        while sub_e < n_t and tok[sub_e] not in " \t\r\n:/;,":
+          sub_e += 1
+        sub_part = tok[sub_s:sub_e]
+        if sub_part != tok:
+          _add(sub_part, split_composite=False)
+        sub_s = sub_e
 
   if header in ("cookie", "set-cookie"):
     is_set_cookie = header == "set-cookie"
@@ -3475,9 +3519,8 @@ def _extract_header_secret_tokens(
         if is_set_cookie and text.find(",", start, scan_end) != -1
         else [(start, scan_end)]
     )
-    seg_count = 0
     for entry_start, entry_end in entries:
-      seg_idx = 0
+      seg_idx = 1 if is_continuation else 0
       seg_start = entry_start
       while True:
         seg_count += 1
@@ -3546,11 +3589,11 @@ def _extract_header_secret_tokens(
         seg_idx += 1
       if truncated:
         break
-    return tuple(tokens), truncated
+    return seg_count, truncated
 
   raw_slice = text[start:scan_end].strip(" \t\r\n")
   if not raw_slice:
-    return (), truncated
+    return seg_count, truncated
   is_auth = header in ("authorization", "proxy-authorization")
   first_sep_same_line = False
   if is_auth:
@@ -3602,15 +3645,15 @@ def _extract_header_secret_tokens(
       part_spans.append((seg_s, p_idx))
     if len(part_spans) >= 2:
       sep_between = raw_slice[part_spans[0][1] : part_spans[1][0]]
-      first_sep_same_line = not any(
-          c in "\r\n\u2028\u2029" for c in sep_between
+      first_sep_same_line = bool(sep_between) and all(
+          _is_horiz_ws(c) for c in sep_between
       )
   else:
     parts = raw_slice.split()
   for idx, part in enumerate(parts):
     if truncated:
       break
-    if is_auth and idx == 0:
+    if is_auth and idx == 0 and not is_continuation:
       scheme_clean = part.strip(",;\"'\\.!?<>").lower()
       if _is_known_http_auth_scheme(scheme_clean):
         continue
@@ -3624,8 +3667,26 @@ def _extract_header_secret_tokens(
       _add(part[eq_idx + 1 :])
     else:
       _add(part)
-  if not is_auth and not truncated and len(parts) > 1 and 4 <= len(raw_slice) <= 256:
-    _add(raw_slice)
+  if (
+      not is_auth
+      and not is_continuation
+      and not truncated
+      and len(parts) > 1
+      and 4 <= len(raw_slice) <= 256
+  ):
+    _add(raw_slice, split_composite=False)
+  return seg_count, truncated
+
+
+def _extract_header_secret_tokens(
+    text: str, start: int, end: int, *, header: str
+) -> tuple[tuple[str, ...], bool]:
+  """Extracts up to 16 bounded secret value tokens (including short/stripped forms) and a truncation flag."""
+  tokens: list[str] = []
+  seen: set[str] = set()
+  _, truncated = _extract_header_secret_tokens_into(
+      text, start, end, header=header, tokens=tokens, seen=seen
+  )
   return tuple(tokens), truncated
 
 
@@ -3679,6 +3740,142 @@ def _is_bare_secret_like_msg_part(part: str) -> bool:
   return False
 
 
+_QUOTED_SENSITIVE_NOUNS = frozenset({
+    "password",
+    "passwd",
+    "pass",
+    "passphrase",
+    "secret",
+    "secrets",
+    "token",
+    "tokens",
+    "key",
+    "keys",
+    "apikey",
+    "api_key",
+    "credential",
+    "credentials",
+    "auth",
+    "authorization",
+    "cookie",
+    "cookies",
+    "session",
+    "bearer",
+    "otp",
+    "pin",
+    "signature",
+    "oauth",
+    "nonce",
+    "csrf",
+    "xsrf",
+    "hmac",
+})
+_SAFE_QUOTED_SENSITIVE_STATUS_WORDS = frozenset({
+    "reset",
+    "required",
+    "needed",
+    "expired",
+    "missing",
+    "invalid",
+    "failed",
+    "failure",
+    "rejected",
+    "denied",
+    "revoked",
+    "unauthorized",
+    "forbidden",
+    "error",
+    "errors",
+    "timeout",
+    "unavailable",
+    "mismatch",
+    "malformed",
+    "empty",
+    "blank",
+    "disabled",
+    "blocked",
+    "locked",
+    "stale",
+    "bad",
+    "not",
+    "found",
+    "set",
+    "valid",
+    "please",
+    "refresh",
+    "rotate",
+    "rotated",
+    "rotation",
+    "retry",
+    "again",
+    "later",
+    "check",
+    "verification",
+    "validation",
+    "policy",
+    "format",
+    "header",
+    "headers",
+    "scheme",
+    "type",
+    "length",
+    "scope",
+    "scopes",
+    "permission",
+    "permissions",
+    "grant",
+    "client",
+    "server",
+    "service",
+    "api",
+    "from",
+    "in",
+    "for",
+    "to",
+    "or",
+    "and",
+    "the",
+    "a",
+    "an",
+    "be",
+    "has",
+    "have",
+    "must",
+    "should",
+    "cannot",
+    "too",
+    "short",
+    "long",
+    "old",
+})
+_SAFE_QUOTED_SENSITIVE_LINK_VERBS = frozenset({"is", "was", "are", "were"})
+_SAFE_QUOTED_SENSITIVE_PREDICATES = frozenset({
+    "reset",
+    "required",
+    "needed",
+    "expired",
+    "missing",
+    "invalid",
+    "failed",
+    "rejected",
+    "denied",
+    "revoked",
+    "unauthorized",
+    "forbidden",
+    "unavailable",
+    "malformed",
+    "empty",
+    "blank",
+    "disabled",
+    "blocked",
+    "locked",
+    "stale",
+    "bad",
+    "not",
+    "too",
+})
+
+
 def _is_safe_quoted_diag_msg_body(
     text: str,
     start: int,
@@ -3693,13 +3890,13 @@ def _is_safe_quoted_diag_msg_body(
   if start >= end:
     return True
   if secret_tokens:
-    body_low = text[start:end].lower()
+    body_cf = text[start:end].casefold()
     for sec in secret_tokens:
-      sec_low = sec.lower()
-      if len(sec_low) >= 4:
-        if sec_low in body_low:
+      sec_cf = sec.casefold()
+      if len(sec_cf) >= 4:
+        if sec_cf in body_cf:
           return False
-      elif _has_bounded_short_echo(body_low, sec_low):
+      elif _has_bounded_short_echo(body_cf, sec_cf):
         return False
   # Single-pass O(end - start) scan over every '=' and ':' without regex
   # quantifier backtracking.
@@ -3846,7 +4043,35 @@ def _is_safe_quoted_diag_msg_body(
           return False
     prev_sep = i
     i += 1
+  def _is_quoted_sensitive_word(word_core: str) -> bool:
+    if not word_core:
+      return False
+    word_low = word_core.lower()
+    if word_low in _QUOTED_SENSITIVE_NOUNS:
+      return True
+    if (
+        word_core.isascii()
+        and all(c.isalnum() or c in "_-." for c in word_core)
+        and is_sensitive_key(word_core)
+    ):
+      return True
+    if "/" in word_core or "." in word_core:
+      for s1 in word_core.split("/"):
+        for sub in s1.split("."):
+          if not sub:
+            continue
+          sub_low = sub.lower()
+          if sub_low in _QUOTED_SENSITIVE_NOUNS or (
+              sub.isascii()
+              and all(c.isalnum() or c in "_-" for c in sub)
+              and is_sensitive_key(sub)
+          ):
+            return True
+    return False
+
   scan = start
+  msg_words: list[tuple[str, bool, bool]] = []
+  saw_sensitive_word = False
   while scan < end:
     while scan < end and _is_horiz_ws(text[scan]):
       scan += 1
@@ -3858,38 +4083,135 @@ def _is_safe_quoted_diag_msg_body(
     tok_raw = text[scan:tok_end]
     tok_pre = tok_raw.strip(_QUOTED_MSG_OUTER_STRIP_CHARS)
     if _EXACT_REDACTED_VALUE_RE.fullmatch(tok_pre) is not None:
+      msg_words.append(("", True, False))
       scan = tok_end
       continue
-    if "=" in tok_raw or ":" in tok_raw:
-      # Inspect non-redacted sub-parts around '=' and ':' without splitting
-      # inside exact `[REDACTED]` / `[REDACTED:tag]` tokens.
-      parts_to_check: list[str] = []
-      p_i = 0
-      seg_s = 0
-      n_tok = len(tok_raw)
-      while p_i < n_tok:
-        if tok_raw[p_i] == "[":
-          rm = _EXACT_REDACTED_VALUE_RE.match(tok_raw, p_i)
-          if rm is not None:
-            if p_i > seg_s:
-              parts_to_check.append(tok_raw[seg_s:p_i])
-            p_i = rm.end()
-            seg_s = p_i
-            continue
-        if tok_raw[p_i] in "=:":
-          if p_i > seg_s:
-            parts_to_check.append(tok_raw[seg_s:p_i])
-          p_i += 1
-          seg_s = p_i
-          continue
-        p_i += 1
-      if seg_s < n_tok:
-        parts_to_check.append(tok_raw[seg_s:n_tok])
-      if any(_is_bare_secret_like_msg_part(sub_p) for sub_p in parts_to_check):
+    if "[REDACTED" in tok_raw:
+      # Only allow `[REDACTED]` / `[REDACTED:tag]` embedded in a token when it
+      # occupies the entire value side of a clean `key=[REDACTED...]` or
+      # `key:[REDACTED...]` pair (never mid-token inside a secret or path).
+      red_idx = tok_raw.find("[REDACTED")
+      sep_idx = -1
+      for idx_c in range(red_idx):
+        if tok_raw[idx_c] in "=:":
+          sep_idx = idx_c
+          break
+      if sep_idx <= 0:
         return False
-    elif _is_bare_secret_like_msg_part(tok_raw):
-      return False
+      lhs_p = tok_raw[:sep_idx]
+      rhs_pre = tok_raw[sep_idx + 1 :].strip(_QUOTED_MSG_OUTER_STRIP_CHARS)
+      if (
+          _EXACT_REDACTED_VALUE_RE.fullmatch(rhs_pre) is None
+          or _is_bare_secret_like_msg_part(lhs_p)
+      ):
+        return False
+      msg_words.append(("", True, False))
+      scan = tok_end
+      continue
+    if "=" in tok_raw:
+      eq_p = tok_raw.find("=")
+      lhs_p = tok_raw[:eq_p]
+      rhs_p = tok_raw[eq_p + 1 :]
+      if _is_bare_secret_like_msg_part(lhs_p) or _is_bare_secret_like_msg_part(
+          rhs_p
+      ):
+        return False
+      lhs_low = lhs_p.strip(_QUOTED_MSG_OUTER_STRIP_CHARS + "[]").lower()
+      rhs_pre = rhs_p.strip(_QUOTED_MSG_OUTER_STRIP_CHARS)
+      rhs_core = rhs_pre.strip("[]")
+      if (
+          lhs_low in _CLAMP_SAFE_HTTP_CODE_KEYS
+          or _EXACT_REDACTED_VALUE_RE.fullmatch(rhs_pre) is not None
+          or not rhs_core
+      ):
+        msg_words.append(("", True, False))
+      else:
+        rhs_sens = _is_quoted_sensitive_word(rhs_core)
+        if rhs_sens:
+          saw_sensitive_word = True
+        msg_words.append((rhs_core.lower(), False, rhs_sens))
+    elif ":" in tok_raw:
+      sub_parts = tok_raw.split(":")
+      for sub_p in sub_parts:
+        if _is_bare_secret_like_msg_part(sub_p):
+          return False
+      lhs_low = sub_parts[0].strip(_QUOTED_MSG_OUTER_STRIP_CHARS + "[]").lower()
+      appended_rhs = False
+      for sub_p in sub_parts[1:]:
+        sub_pre = sub_p.strip(_QUOTED_MSG_OUTER_STRIP_CHARS)
+        sub_core = sub_pre.strip("[]")
+        if not sub_core:
+          continue
+        appended_rhs = True
+        if _EXACT_REDACTED_VALUE_RE.fullmatch(sub_pre) is not None or (
+            lhs_low in _CLAMP_SAFE_HTTP_CODE_KEYS and sub_core.isdigit()
+        ):
+          msg_words.append(("", True, False))
+        else:
+          sub_sens = _is_quoted_sensitive_word(sub_core)
+          if sub_sens:
+            saw_sensitive_word = True
+          msg_words.append((sub_core.lower(), False, sub_sens))
+      if not appended_rhs:
+        msg_words.append(("", True, False))
+    else:
+      if _is_bare_secret_like_msg_part(tok_raw):
+        return False
+      word_core = tok_pre.strip(_QUOTED_MSG_OUTER_STRIP_CHARS + "[]")
+      word_low = word_core.lower()
+      is_sens = _is_quoted_sensitive_word(word_core)
+      if is_sens:
+        saw_sensitive_word = True
+      msg_words.append((word_low, False, is_sens))
     scan = tok_end
+  if saw_sensitive_word:
+    # When a quoted message mentions a sensitive credential noun (e.g.
+    # `password`, `token`, `secret`, `key`), fail closed unless every other
+    # word is an explicitly allow-listed benign diagnostic status word (and
+    # linking verbs like `is`/`was` are followed by a status predicate, never
+    # a credential value like `password is hunter2` or `credential is secret`),
+    # and at least one status word or structured `[REDACTED]` token is present.
+    n_words = len(msg_words)
+    saw_status_or_structured = False
+    for w_idx, (w_low, is_structured, is_sens) in enumerate(msg_words):
+      if is_structured:
+        saw_status_or_structured = True
+        continue
+      if not w_low:
+        continue
+      if is_sens:
+        if w_idx > 0 and (
+            msg_words[w_idx - 1][0] in _SAFE_QUOTED_SENSITIVE_LINK_VERBS
+            or (
+                msg_words[w_idx - 1][2]
+                and (msg_words[w_idx - 1][0], w_low)
+                not in (
+                    ("auth", "token"),
+                    ("bearer", "token"),
+                    ("session", "cookie"),
+                    ("session", "token"),
+                    ("oauth", "token"),
+                    ("csrf", "token"),
+                    ("xsrf", "token"),
+                    ("hmac", "signature"),
+                )
+            )
+        ):
+          return False
+        continue
+      if w_low in _SAFE_QUOTED_SENSITIVE_LINK_VERBS:
+        if (
+            w_idx + 1 >= n_words
+            or msg_words[w_idx + 1][1]
+            or msg_words[w_idx + 1][0] not in _SAFE_QUOTED_SENSITIVE_PREDICATES
+        ):
+          return False
+        continue
+      if w_low not in _SAFE_QUOTED_SENSITIVE_STATUS_WORDS:
+        return False
+      saw_status_or_structured = True
+    if not saw_status_or_structured:
+      return False
   return True
 
 
@@ -3925,14 +4247,14 @@ def _is_safe_diag_kv_line(
     )
   short_secrets: list[str] = []
   if secret_tokens:
-    line_slice_low = text[pos:line_end].lower()
+    line_slice_cf = text[pos:line_end].casefold()
     for sec in secret_tokens:
-      sec_low = sec.lower()
-      if len(sec_low) >= 4:
-        if sec_low in line_slice_low:
+      sec_cf = sec.casefold()
+      if len(sec_cf) >= 4:
+        if sec_cf in line_slice_cf:
           return False
       else:
-        short_secrets.append(sec_low)
+        short_secrets.append(sec_cf)
   scan = pos
   tokens = 0
   while scan < line_end:
@@ -4049,13 +4371,12 @@ def _is_safe_diag_kv_line(
             and _EXACT_REDACTED_TOKEN_RE.fullmatch(val) is not None
         )
     ):
-      val_low = val.lower()
-      for sec_low in short_secrets:
-        if _has_bounded_short_echo(val_low, sec_low):
+      val_cf = val.casefold()
+      for sec_cf in short_secrets:
+        if _has_bounded_short_echo(val_cf, sec_cf):
           return False
     if secrets_truncated and not (
         key in _CLAMP_SAFE_HTTP_CODE_KEYS
-        or (key == "method" and len(val) < 4)
         or (
             allow_redacted_val
             and _EXACT_REDACTED_TOKEN_RE.fullmatch(val) is not None
@@ -4372,14 +4693,14 @@ def _is_safe_cookie_comma_diag_tail(
     return False
   short_secrets: list[str] = []
   if secret_tokens:
-    slice_low = text[pos:end].lower()
+    slice_cf = text[pos:end].casefold()
     for sec in secret_tokens:
-      sec_low = sec.lower()
-      if len(sec_low) >= 4:
-        if sec_low in slice_low:
+      sec_cf = sec.casefold()
+      if len(sec_cf) >= 4:
+        if sec_cf in slice_cf:
           return False
       else:
-        short_secrets.append(sec_low)
+        short_secrets.append(sec_cf)
   scan = pos
   tokens = 0
   while scan < end:
@@ -4404,12 +4725,12 @@ def _is_safe_cookie_comma_diag_tail(
     if allow_semicolon and raw_val_e > val_s and text[raw_val_e - 1] == ";":
       raw_val_e -= 1
     val = text[val_s:raw_val_e]
-    if secrets_truncated and key == "method" and len(val) >= 4:
+    if secrets_truncated and key == "method":
       return False
     if short_secrets and key not in _CLAMP_SAFE_HTTP_CODE_KEYS:
-      val_low = val.lower()
-      for sec_low in short_secrets:
-        if _has_bounded_short_echo(val_low, sec_low):
+      val_cf = val.casefold()
+      for sec_cf in short_secrets:
+        if _has_bounded_short_echo(val_cf, sec_cf):
           return False
     if not _is_valid_safe_diag_kv(
         key,
@@ -4500,13 +4821,14 @@ def _clamp_already_redacted_cookie_before_safe_kv(
             )
             if not (pre_ok and (saw_redacted or pre_red)):
               continue
+            has_tail_semi = semi != -1 or ";" in text[kv_scan:end]
             if is_comma_tail:
-              if semi == -1 and _is_safe_cookie_comma_diag_tail(
+              if not has_tail_semi and _is_safe_cookie_comma_diag_tail(
                   text, kv_scan, end, closer
               ):
                 return prefix_end
               continue
-            if semi != -1:
+            if has_tail_semi:
               if _is_safe_cookie_comma_diag_tail(
                   text, kv_scan, end, closer, allow_semicolon=True
               ):
@@ -4522,6 +4844,7 @@ def _clamp_already_redacted_cookie_before_safe_kv(
                 allow_trailing_punct=True,
                 allow_quoted_msg=True,
                 allow_extended_keys=True,
+                cookie_semicolon_strict=True,
             ):
               return prefix_end
           return end
@@ -4597,11 +4920,12 @@ def _clamp_already_redacted_header_before_safe_kv(
     return red_end
   if saw_delim or not _is_horiz_ws(text[red_end]):
     return end
-  # Allow a consistent non-dash bullet marker before each safe key=val item
-  # (e.g. `Authorization: [REDACTED] * status=401 * request_id=req-1`).
+  # Allow a consistent non-dash bullet marker before each safe diagnostic item
+  # (e.g. `Authorization: [REDACTED] * status=401 * method=GET`), validating
+  # each bulleted segment with the full `_is_safe_diag_kv_line` policy.
   t_pos = red_end
   bullet_marker = ""
-  tokens = 0
+  segments = 0
   while t_pos < end:
     while t_pos < end and _is_horiz_ws(text[t_pos]):
       t_pos += 1
@@ -4619,26 +4943,53 @@ def _clamp_already_redacted_header_before_safe_kv(
         t_pos += 1
       if t_pos >= end:
         return end
-    tokens += 1
-    if tokens > 16:
+    elif not bullet_marker:
       return end
-    kv_key = _match_diag_kv_prefix(text, t_pos, end, closer)
-    if kv_key is None:
-      return end
-    eq_pos = t_pos + len(kv_key)
-    if eq_pos >= end or text[eq_pos] != "=":
-      return end
-    val_p = eq_pos + 1
-    val_end = val_p
-    while val_end < end and not _is_horiz_ws(text[val_end]):
-      val_end += 1
-    val = text[val_p:val_end]
-    if not _is_valid_safe_diag_kv(
-        kv_key, val, allow_id_keys=True, allow_redacted_val=True
+    seg_start = t_pos
+    in_q = ""
+    bs = 0
+    while t_pos < end:
+      ch = text[t_pos]
+      if in_q:
+        if ch == "\\" and in_q == '"':
+          bs += 1
+          t_pos += 1
+          continue
+        if ch == in_q and (bs % 2 == 0):
+          in_q = ""
+        bs = 0
+        t_pos += 1
+        continue
+      if ch in ('"', "'") and t_pos > seg_start and text[t_pos - 1] == "=":
+        in_q = ch
+        t_pos += 1
+        continue
+      if (
+          ch == bullet_marker
+          and t_pos > seg_start
+          and _is_horiz_ws(text[t_pos - 1])
+          and t_pos + 1 < end
+          and _is_horiz_ws(text[t_pos + 1])
+      ):
+        break
+      t_pos += 1
+    seg_end = t_pos
+    while seg_end > seg_start and _is_horiz_ws(text[seg_end - 1]):
+      seg_end -= 1
+    segments += 1
+    if segments > 16 or not _is_safe_diag_kv_line(
+        text,
+        seg_start,
+        seg_end,
+        closer,
+        allow_id_keys=True,
+        allow_redacted_val=True,
+        allow_trailing_punct=True,
+        allow_quoted_msg=True,
+        allow_extended_keys=True,
     ):
       return end
-    t_pos = val_end
-  return red_end if tokens > 0 else end
+  return red_end if segments > 0 else end
 
 
 def _collect_sensitive_header_spans(
@@ -5019,6 +5370,114 @@ def _collect_sensitive_header_spans(
       prev_follow_cred_wrap = False
       param_in_dquote = False
       param_q_scanned_to = start
+      hdr_secret_tokens_list: list[str] = []
+      hdr_secret_tokens_seen: set[str] = set()
+      hdr_secret_tokens_cache: tuple[str, ...] = ()
+      hdr_secrets_truncated_cache = False
+      hdr_secret_tokens_end = start
+      hdr_secret_seg_count = 0
+      hdr_secret_initialized = False
+
+      def _get_hdr_secret_tokens(upto: int | None = None) -> tuple[str, ...]:
+        nonlocal hdr_secret_tokens_cache, hdr_secrets_truncated_cache, hdr_secret_tokens_end, hdr_secret_seg_count, hdr_secret_initialized
+        target_end = end if upto is None else max(end, upto)
+        if hdr_secrets_truncated_cache:
+          return hdr_secret_tokens_cache
+        if hdr_secret_initialized and target_end <= hdr_secret_tokens_end:
+          return hdr_secret_tokens_cache
+        max_scan_end = start + 2048
+        if not hdr_secret_initialized:
+          hdr_secret_seg_count, hdr_secrets_truncated_cache = (
+              _extract_header_secret_tokens_into(
+                  text,
+                  start,
+                  target_end,
+                  header=header,
+                  tokens=hdr_secret_tokens_list,
+                  seen=hdr_secret_tokens_seen,
+                  seg_count=0,
+                  is_continuation=False,
+                  max_scan_end=max_scan_end,
+              )
+          )
+          hdr_secret_initialized = True
+        else:
+          hdr_secret_seg_count, chunk_trunc = (
+              _extract_header_secret_tokens_into(
+                  text,
+                  hdr_secret_tokens_end,
+                  target_end,
+                  header=header,
+                  tokens=hdr_secret_tokens_list,
+                  seen=hdr_secret_tokens_seen,
+                  seg_count=hdr_secret_seg_count,
+                  is_continuation=True,
+                  max_scan_end=max_scan_end,
+              )
+          )
+          if chunk_trunc:
+            hdr_secrets_truncated_cache = True
+        hdr_secret_tokens_end = min(target_end, max_scan_end)
+        hdr_secret_tokens_cache = tuple(hdr_secret_tokens_list)
+        return hdr_secret_tokens_cache
+
+      def _get_hdr_secrets_truncated(upto: int | None = None) -> bool:
+        _get_hdr_secret_tokens(upto)
+        return hdr_secrets_truncated_cache
+
+      def _is_lead_delim_unsafe_diag(
+          at_pos: int, line_limit: int, nul_limit: int
+      ) -> bool:
+        after_d = at_pos
+        while after_d < line_limit and (
+            text[after_d] in ",;" or _is_horiz_ws(text[after_d])
+        ):
+          after_d += 1
+        if after_d >= line_limit:
+          return False
+        d_kv = _match_diag_kv_prefix(text, after_d, line_limit, closer)
+        if d_kv in _DIAG_STOP_KEYS and (
+            (
+                header == "cookie"
+                and text[at_pos] == ","
+                and (
+                    not _is_safe_cookie_comma_diag_tail(
+                        text,
+                        after_d,
+                        line_limit,
+                        closer,
+                        secret_tokens=_get_hdr_secret_tokens(),
+                        secrets_truncated=_get_hdr_secrets_truncated(),
+                    )
+                    or _has_following_obs_fold(text, line_limit)
+                )
+            )
+            or not _is_safe_wrapped_diag_stop_line(
+                text,
+                after_d,
+                nul_limit,
+                closer,
+                allow_quoted_msg=True,
+                earlier_starts=earlier_starts,
+                earlier_ends=earlier_ends,
+                secret_tokens=_get_hdr_secret_tokens(),
+                secrets_truncated=_get_hdr_secrets_truncated(),
+                cookie_semicolon_strict=is_cookie_hdr,
+            )
+        ):
+          return True
+        return _line_has_unsafe_diag_stop_tail(
+            text,
+            after_d,
+            nul_limit,
+            closer,
+            earlier_starts=earlier_starts,
+            earlier_ends=earlier_ends,
+            secret_tokens=_get_hdr_secret_tokens(),
+            secrets_truncated=_get_hdr_secrets_truncated(),
+            cookie_semicolon_strict=is_cookie_hdr,
+        )
+
       while cur_line_end == cur_hdr_stop and cur_line_end < next_nul:
         brk = cur_line_end
         while brk < next_nul and _is_horiz_ws(text[brk]):
@@ -5131,26 +5590,6 @@ def _collect_sensitive_header_spans(
                 )
             )
         )
-        hdr_secret_tokens_cache: tuple[str, ...] = ()
-        hdr_secrets_truncated_cache = False
-        hdr_secret_tokens_end = -1
-
-        def _get_hdr_secret_tokens(upto: int | None = None) -> tuple[str, ...]:
-          nonlocal hdr_secret_tokens_cache, hdr_secrets_truncated_cache, hdr_secret_tokens_end
-          target_end = end if upto is None else max(end, upto)
-          if hdr_secret_tokens_end != target_end:
-            hdr_secret_tokens_cache, hdr_secrets_truncated_cache = (
-                _extract_header_secret_tokens(
-                    text, start, target_end, header=header
-                )
-            )
-            hdr_secret_tokens_end = target_end
-          return hdr_secret_tokens_cache
-
-        def _get_hdr_secrets_truncated(upto: int | None = None) -> bool:
-          _get_hdr_secret_tokens(upto)
-          return hdr_secrets_truncated_cache
-
         if list_prefixed_scheme and not is_yaml_list_cont:
           auth_scheme_only = True
           commented_scheme = list_prefixed_has_comment
@@ -5192,60 +5631,13 @@ def _collect_sensitive_header_spans(
                   f_end += 1
                 if text[after_semi:f_end].lower() in _SET_COOKIE_FLAG_ATTRS:
                   is_cookie_lead_semi_kv = True
-          is_lead_delim_unsafe_diag = False
-          if not is_cookie_lead_semi_kv and text[content_start] in ",;":
-            after_ld0 = content_start
-            while after_ld0 < next_line_end and (
-                text[after_ld0] in ",;" or _is_horiz_ws(text[after_ld0])
-            ):
-              after_ld0 += 1
-            if after_ld0 < next_line_end:
-              ld0_kv = _match_diag_kv_prefix(
-                  text, after_ld0, next_line_end, closer
+          is_lead_delim_unsafe_diag = bool(
+              not is_cookie_lead_semi_kv
+              and text[content_start] in ",;"
+              and _is_lead_delim_unsafe_diag(
+                  content_start, next_line_end, next_nul
               )
-              if (
-                  ld0_kv in _DIAG_STOP_KEYS
-                  and (
-                      (
-                          header == "cookie"
-                          and text[content_start] == ","
-                          and (
-                              not _is_safe_cookie_comma_diag_tail(
-                                  text,
-                                  after_ld0,
-                                  next_line_end,
-                                  closer,
-                                  secret_tokens=_get_hdr_secret_tokens(),
-                                  secrets_truncated=_get_hdr_secrets_truncated(),
-                              )
-                              or _has_following_obs_fold(text, next_line_end)
-                          )
-                      )
-                      or not _is_safe_wrapped_diag_stop_line(
-                          text,
-                          after_ld0,
-                          next_nul,
-                          closer,
-                          allow_quoted_msg=True,
-                          earlier_starts=earlier_starts,
-                          earlier_ends=earlier_ends,
-                          secret_tokens=_get_hdr_secret_tokens(),
-                          secrets_truncated=_get_hdr_secrets_truncated(),
-                          cookie_semicolon_strict=is_cookie_hdr,
-                      )
-                  )
-              ) or _line_has_unsafe_diag_stop_tail(
-                  text,
-                  after_ld0,
-                  next_nul,
-                  closer,
-                  earlier_starts=earlier_starts,
-                  earlier_ends=earlier_ends,
-                  secret_tokens=_get_hdr_secret_tokens(),
-                  secrets_truncated=_get_hdr_secrets_truncated(),
-                  cookie_semicolon_strict=is_cookie_hdr,
-              ):
-                is_lead_delim_unsafe_diag = True
+          )
           if (
               not is_cookie_lead_semi_kv
               and not is_lead_delim_unsafe_diag
@@ -5331,19 +5723,32 @@ def _collect_sensitive_header_spans(
               and (
                   text[prev_trim_end - 1] in _WRAPPED_VAL_END_CHARS
                   or (
-                      text[prev_trim_end - 1] in ":?!,;)]}`*|~"
-                      and kv_cand in _DIAG_STOP_KEYS
-                      and not _is_safe_wrapped_diag_stop_line(
-                          text,
-                          content_start,
-                          next_nul,
-                          closer,
-                          allow_quoted_msg=True,
-                          earlier_starts=earlier_starts,
-                          earlier_ends=earlier_ends,
-                          secret_tokens=_get_hdr_secret_tokens(),
-                          secrets_truncated=_get_hdr_secrets_truncated(),
-                          cookie_semicolon_strict=is_cookie_hdr,
+                      text[prev_trim_end - 1] in ":?!,;)]}`*|~_"
+                      and (
+                          (
+                              kv_cand in _DIAG_STOP_KEYS
+                              and not _is_safe_wrapped_diag_stop_line(
+                                  text,
+                                  content_start,
+                                  next_nul,
+                                  closer,
+                                  allow_quoted_msg=True,
+                                  earlier_starts=earlier_starts,
+                                  earlier_ends=earlier_ends,
+                                  secret_tokens=_get_hdr_secret_tokens(),
+                                  secrets_truncated=_get_hdr_secrets_truncated(),
+                                  cookie_semicolon_strict=is_cookie_hdr,
+                              )
+                          )
+                          or (
+                              header == "cookie"
+                              and text[content_start] == ","
+                              and _is_lead_delim_unsafe_diag(
+                                  content_start,
+                                  min(_line_stop(text, content_start), next_nul),
+                                  next_nul,
+                              )
+                          )
                       )
                   )
               )
@@ -5412,41 +5817,10 @@ def _collect_sensitive_header_spans(
                 )
                 and text[content_start] in ",;"
             ):
-              after_sd = content_start
-              while after_sd < next_nul and (
-                  text[after_sd] in ",;" or _is_horiz_ws(text[after_sd])
-              ):
-                after_sd += 1
-              sd_kv = (
-                  _match_diag_kv_prefix(text, after_sd, next_nul, closer)
-                  if after_sd < next_nul
-                  else None
-              )
-              if after_sd < next_nul and (
-                  (
-                      sd_kv in _DIAG_STOP_KEYS
-                      and not _is_safe_wrapped_diag_stop_line(
-                          text,
-                          after_sd,
-                          next_nul,
-                          closer,
-                          allow_quoted_msg=True,
-                          earlier_starts=earlier_starts,
-                          earlier_ends=earlier_ends,
-                          secret_tokens=_get_hdr_secret_tokens(),
-                          secrets_truncated=_get_hdr_secrets_truncated(),
-                      )
-                  )
-                  or _line_has_unsafe_diag_stop_tail(
-                      text,
-                      after_sd,
-                      next_nul,
-                      closer,
-                      earlier_starts=earlier_starts,
-                      earlier_ends=earlier_ends,
-                      secret_tokens=_get_hdr_secret_tokens(),
-                      secrets_truncated=_get_hdr_secrets_truncated(),
-                  )
+              if _is_lead_delim_unsafe_diag(
+                  content_start,
+                  min(_line_stop(text, content_start), next_nul),
+                  next_nul,
               ):
                 auth_scheme_only = False
                 mid_value_wrap = False
@@ -5537,63 +5911,10 @@ def _collect_sensitive_header_spans(
               )
           ):
             if not leading_cookie_delim and text[content_start] in ",;":
-              after_ld = content_start
-              while after_ld < next_nul and (
-                  text[after_ld] in ",;" or _is_horiz_ws(text[after_ld])
-              ):
-                after_ld += 1
-              ld_kv = (
-                  _match_diag_kv_prefix(text, after_ld, next_nul, closer)
-                  if after_ld < next_nul
-                  else None
-              )
-              if after_ld < next_nul and (
-                  (
-                      ld_kv in _DIAG_STOP_KEYS
-                      and (
-                          (
-                              header == "cookie"
-                              and text[content_start] == ","
-                              and (
-                                  not _is_safe_cookie_comma_diag_tail(
-                                      text,
-                                      after_ld,
-                                      min(_line_stop(text, after_ld), next_nul),
-                                      closer,
-                                      secret_tokens=_get_hdr_secret_tokens(),
-                                      secrets_truncated=_get_hdr_secrets_truncated(),
-                                  )
-                                  or _has_following_obs_fold(
-                                      text,
-                                      min(_line_stop(text, after_ld), next_nul),
-                                  )
-                              )
-                          )
-                          or not _is_safe_wrapped_diag_stop_line(
-                              text,
-                              after_ld,
-                              next_nul,
-                              closer,
-                              allow_quoted_msg=True,
-                              earlier_starts=earlier_starts,
-                              earlier_ends=earlier_ends,
-                              secret_tokens=_get_hdr_secret_tokens(),
-                              secrets_truncated=_get_hdr_secrets_truncated(),
-                              cookie_semicolon_strict=is_cookie_hdr,
-                          )
-                      )
-                  )
-                  or _line_has_unsafe_diag_stop_tail(
-                      text,
-                      after_ld,
-                      next_nul,
-                      closer,
-                      earlier_starts=earlier_starts,
-                      earlier_ends=earlier_ends,
-                      secret_tokens=_get_hdr_secret_tokens(),
-                      secrets_truncated=_get_hdr_secrets_truncated(),
-                      cookie_semicolon_strict=is_cookie_hdr,
-                  )
+              if _is_lead_delim_unsafe_diag(
+                  content_start,
+                  min(_line_stop(text, content_start), next_nul),
+                  next_nul,
               ):
                 mid_value_wrap = False
               else:
@@ -6395,8 +6716,8 @@ def _collect_sensitive_header_spans(
                       closer,
                       allow_id_keys=True,
                       allow_redacted_val=True,
-                      allow_trailing_punct=True,
-                      allow_quoted_msg=True,
+                      allow_trailing_punct=False,
+                      allow_quoted_msg=False,
                       allow_extended_keys=True,
                       earlier_starts=earlier_starts,
                       earlier_ends=earlier_ends,

@@ -10137,7 +10137,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
 
     # 3. Linear scaling work-counter guard for long multi-token continuations.
     for kind, tail, expected in (
-        ("safe_tail", "status=401 method=GET", "X-Api-Key: [REDACTED] status=401 method=GET"),
+        ("safe_tail", "status=401 code=200", "X-Api-Key: [REDACTED] status=401 code=200"),
         ("unsafe_tail", "status=401 otp=987654", "X-Api-Key: [REDACTED]"),
     ):
       with self.subTest(multi_tok_linear=kind):
@@ -10567,13 +10567,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       log_wins: list[int] = []
       hdr_wins: list[int] = []
       for n in (500, 2_000):
-        payload = "X-Api-Key: secret123\n" + ("A1 " * n) + "status=401 method=GET"
+        payload = "X-Api-Key: secret123\n" + ("A1 " * n) + "status=401 code=200"
         c_log = _CountingRegex(sanitize._LOG_PREFIX_LINE_RE)
         c_hdr = _CountingRegex(sanitize._SENSITIVE_HEADER_WRAPPED_RE)
         with mock.patch.object(sanitize, "_LOG_PREFIX_LINE_RE", c_log), \
             mock.patch.object(sanitize, "_SENSITIVE_HEADER_WRAPPED_RE", c_hdr):
           out = sanitize.redact_text(payload)
-        self.assertEqual(out, "X-Api-Key: [REDACTED] status=401 method=GET")
+        self.assertEqual(out, "X-Api-Key: [REDACTED] status=401 code=200")
         log_wins.append(c_log.window_chars)
         hdr_wins.append(c_hdr.window_chars)
       self.assertLessEqual(
@@ -10791,12 +10791,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       raw17_ok = (
           "Cookie: "
           + "; ".join(f"c{i}=val{i:04d}" for i in range(1, 18))
-          + "\nstatus=401 method=GET"
+          + "\nstatus=401"
       )
       rt1 = sanitize.redact_text(raw17_ok)
       rd1 = sanitize.redact_diagnostic(raw17_ok, max_chars=500)
-      self.assertIn("status=401 method=GET", rt1)
-      self.assertIn("status=401 method=GET", rd1)
+      self.assertIn("status=401", rt1)
+      self.assertIn("status=401", rd1)
       self.assertEqual(sanitize.redact_text(rt1), rt1)
       self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
 
@@ -11163,19 +11163,23 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
       self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=5000), rd1)
 
-    for label, count in (("already_redacted_17", 17), ("already_redacted_gt2k", 149)):
+    for label, count, tail in (
+        ("already_redacted_17", 17, "status=401 method=GET"),
+        ("already_redacted_gt2k", 149, "status=401"),
+    ):
       with self.subTest(truncated_ctrl=label):
         raw_red = (
             "Cookie: "
             + "; ".join(f"c{i}=[REDACTED]" for i in range(1, count + 1))
-            + "\nstatus=401 method=GET"
+            + "\n"
+            + tail
         )
         rt1 = sanitize.redact_text(raw_red)
         sv1 = sanitize.sanitize_value({"m": raw_red})["m"]
         rd1 = sanitize.redact_diagnostic(raw_red, max_chars=5000)
-        self.assertIn("status=401 method=GET", rt1)
-        self.assertIn("status=401 method=GET", sv1)
-        self.assertIn("status=401 method=GET", rd1)
+        self.assertIn(tail, rt1)
+        self.assertIn(tail, sv1)
+        self.assertIn(tail, rd1)
         self.assertEqual(sanitize.redact_text(rt1), rt1)
         self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
         self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=5000), rd1)
@@ -12478,6 +12482,291 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         for secret in ("part1", "letmein"):
           self.assertNotIn(secret, rt1_p)
           self.assertNotIn(secret, rd1_p)
+
+  def test_mid_token_redacted_composite_subtokens_nl_semicolon_and_row_quote_stride(
+      self,
+  ) -> None:
+    """Rejects mid-token [REDACTED:tag] splicing in quoted diagnostic messages,
+    extracts composite delimiter-separated sub-tokens, keeps newline-prefixed
+    semicolon Cookie/Set-Cookie continuations idempotent across Pass 1 and
+    Pass 2, and unifies _is_row_unindented_header_cont quote-escape strides."""
+    # 1. Mid-token [REDACTED:<tag>] splicing fails closed while standalone/key= stays safe.
+    for label, raw, secret in (
+        ("mid_redacted_digits", 'Cookie: sid=1234567890\nerr="12345[REDACTED:a]67890"', "12345"),
+        ("mid_redacted_sk_prefix", 'Authorization: Bearer sk_live1234\nerr="sk_[REDACTED:a]live1234"', "live1234"),
+        ("mid_redacted_mixed_alnum", 'Authorization: Bearer Ab123Cd456\nerr="Ab123[REDACTED:a]Cd456"', "Ab123"),
+        ("mid_redacted_long_path", 'Cookie: sid=abc\nerr="a/b/c/d/e/f/[REDACTED:jwt]/g/h/i/j/k"', "g/h/i/j/k"),
+        ("mid_redacted_untagged_upper", 'X-Api-Key: tok12345\nerr="ABCDEFG[REDACTED]HIJKLMN"', "HIJKLMN"),
+        ("mid_redacted_ghp_prefix", 'X-Api-Key: tok12345\nerr="ghp[REDACTED:jwt]_12345"', "_12345"),
+        ("mid_redacted_jwt_digits", 'X-Api-Key: tok12345\nerr="12345[REDACTED:jwt]67890"', "67890"),
+    ):
+      with self.subTest(mid_token_redacted_fail_closed=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertNotIn(secret, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    for label, raw, expected_sub in (
+        ("standalone_redacted", 'X-Api-Key: [REDACTED]\nstatus=401 err="auth [REDACTED]"', "auth [REDACTED]"),
+        ("kv_eq_redacted_tag", 'X-Api-Key: [REDACTED]\nstatus=401 err="status=[REDACTED:jwt]"', "status=[REDACTED:jwt]"),
+        ("kv_colon_redacted_tag", 'X-Api-Key: [REDACTED]\nstatus=401 err="error:[REDACTED:jwt]"', "error:[REDACTED:jwt]"),
+    ):
+      with self.subTest(mid_token_redacted_benign=label):
+        rt1 = sanitize.redact_text(raw)
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertIn(expected_sub, rt1)
+        self.assertIn(expected_sub, rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 2. Composite / delimiter-separated sub-token echoes fail closed without splitting [REDACTED:tag].
+    for label, raw, secret in (
+        ("digest_quoted_space_subtoken", 'Authorization: Digest token="prefix 999888",\nuser_id=999888', "999888"),
+        ("xapi_colon_subtoken_uid", "X-Api-Key: prefix:999888\nuser_id=999888", "999888"),
+        ("cookie_colon_subtoken_uid", "Cookie: sid=part1:999888\nuser_id=999888", "999888"),
+        ("xapi_colon_subtoken_err", 'X-Api-Key: prefix:secret_val\nerr="secret_val failed"', "secret_val"),
+    ):
+      with self.subTest(composite_subtoken_echo=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertNotIn(secret, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    with self.subTest(composite_subtoken_ctrl="redacted_jwt_tag_not_split"):
+      raw_jwt = "Authorization: [REDACTED:jwt]\nstatus=401 request_id=[REDACTED]"
+      rt1 = sanitize.redact_text(raw_jwt)
+      rd1 = sanitize.redact_diagnostic(raw_jwt, max_chars=500)
+      self.assertIn("request_id=[REDACTED]", rt1)
+      self.assertIn("request_id=[REDACTED]", rd1)
+      self.assertEqual(sanitize.redact_text(rt1), rt1)
+      self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 3. Newline-prefixed semicolon diagnostic tails stay strictly Pass-1 == Pass-2 idempotent.
+    for label, raw, forbidden in (
+        ("cookie_nl_semi_status_comma_uid", "Cookie: sid=secret123456\n; status=401, user_id=9876543210", ("secret123456", "9876543210")),
+        ("cookie_nl_semi_status_comma_get", "Cookie: sid=secret123456\n; status=401, method=GET", ("secret123456", "method=GET")),
+        ("cookie_nl_semi_status_semi_uid", "Cookie: sid=secret123456\n; status=401; user_id=9876543210", ("secret123456", "9876543210")),
+        ("set_cookie_nl_semi_err_status", 'Set-Cookie: sid=secret123456; Path=/\n; err="bad" status=401', ("secret123456", "status=401")),
+        ("set_cookie_nl_semi_err_req_id", 'Set-Cookie: sid=secret123456; Path=/\n; err="bad" request_id=req-17', ("secret123456", "req-17")),
+        ("set_cookie_nl_semi_status", "Set-Cookie: sid=secret123456; Path=/\n; status=401", ("secret123456", "401")),
+    ):
+      with self.subTest(nl_semicolon_idemp=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for sec in forbidden:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, ss1)
+          self.assertNotIn(sec, sv1)
+          self.assertNotIn(sec, rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 4. _is_row_unindented_header_cont quote-escape stride matches _quote_open_bs_level.
+    for label, line, expected in (
+        ("even_2bs_plain_close", '\\\\"my secret token"', True),
+        ("five_bs_1x_json_close", '\\\\\\\\\\"my secret token\\"', True),
+        ("five_bs_inner_3bs_prose_tail", '\\\\\\\\\\"a \\\\\\"b\\" is expired', False),
+    ):
+      with self.subTest(row_quote_escape_stride=label):
+        self.assertEqual(
+            sanitize._is_row_unindented_header_cont(
+                line, 0, len(line), "authorization", after_scheme=True
+            ),
+            expected,
+        )
+
+  def test_quoted_sensitive_prose_bullet_clamp_linear_peel_and_cookie_parity(
+      self,
+  ) -> None:
+    """Fails closed on sensitive-noun prose credentials without '=' or ':' in
+    quoted diagnostics while preserving benign controls, keeps extended bullet
+    clamps idempotent, proves O(N) scaling on deep-bracket continuations,
+    blocks Set-Cookie comma+semicolon leaks, truncated method echoes, auth
+    semicolon non-schemes, underscore wrappers, Unicode casefold echoes, and
+    newline-comma Cookie Pass-1/Pass-2 divergence."""
+    # 1. Sensitive-noun prose credentials without '=' / ':' fail closed across all 4 entry points.
+    for label, raw, secret in (
+        ("password_is_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="password is hunter2"', "hunter2"),
+        ("token_is_abcdef", 'X-Api-Key: synthetic-header-value\nstatus=401 err="token is abcdef"', "abcdef"),
+        ("secret_is_mypass", 'X-Api-Key: synthetic-header-value\nstatus=401 err="secret is mypass"', "mypass"),
+        ("api_key_is_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="api key is hunter2"', "hunter2"),
+        ("password_was_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="password was hunter2"', "hunter2"),
+        ("credential_is_secret", 'X-Api-Key: synthetic-header-value\nstatus=401 err="credential is secret"', "credential is secret"),
+        ("key_is_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="key is hunter2"', "hunter2"),
+        ("pass_is_xyz", 'X-Api-Key: synthetic-header-value\nstatus=401 err="pass is xyz"', "xyz"),
+        ("password_bare_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="password hunter2"', "hunter2"),
+        ("error_colon_hunter2_pw", 'X-Api-Key: synthetic-header-value\nstatus=401 err="error:hunter2 password"', "hunter2"),
+        ("reason_colon_hunter2_tok", 'X-Api-Key: synthetic-header-value\nstatus=401 err="reason:hunter2 token"', "hunter2"),
+        ("error_eq_hunter2_pw", 'X-Api-Key: synthetic-header-value\nstatus=401 err="error=hunter2 password"', "hunter2"),
+        ("reason_eq_hunter2_tok", 'X-Api-Key: synthetic-header-value\nstatus=401 err="reason=hunter2 token"', "hunter2"),
+        ("password_slash_token_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="password/token is hunter2"', "hunter2"),
+        ("secret_dot_key_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="secret.key is hunter2"', "hunter2"),
+        ("api_dot_key_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="api.key is hunter2"', "hunter2"),
+        ("auth_slash_secret_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="auth/secret is hunter2"', "hunter2"),
+        ("oauth_is_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="oauth is hunter2"', "hunter2"),
+        ("nonce_is_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="nonce is hunter2"', "hunter2"),
+        ("csrf_is_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="csrf is hunter2"', "hunter2"),
+        ("xsrf_is_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="xsrf is hunter2"', "hunter2"),
+        ("hmac_is_hunter2", 'X-Api-Key: synthetic-header-value\nstatus=401 err="hmac is hunter2"', "hunter2"),
+    ):
+      with self.subTest(sensitive_prose_fail_closed=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertEqual(out, "X-Api-Key: [REDACTED]")
+          self.assertNotIn(secret, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    for label, phrase in (
+        ("password_reset_required", "password reset required"),
+        ("token_expired", "token expired"),
+        ("auth_failed", "auth failed"),
+        ("api_key_is_invalid", "API key is invalid"),
+        ("oauth_token_expired", "oauth token expired"),
+        ("csrf_token_missing", "csrf token missing"),
+        ("nonce_is_invalid", "nonce is invalid"),
+        ("error_timeout_password_reset", "error:timeout password reset"),
+        ("status_redacted_password_reset", "status=[REDACTED:jwt] password reset"),
+        ("code_401_auth_failed", "code=401 auth failed"),
+        ("password_slash_token_expired", "password/token expired"),
+        ("secret_dot_key_is_missing", "secret.key is missing"),
+    ):
+      with self.subTest(sensitive_prose_benign_ctrl=label):
+        raw = f'X-Api-Key: synthetic-header-value\nstatus=401 err="{phrase}"'
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertIn(phrase, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 2. Bullet-marker clamp preserves extended safe keys and blocks unsafe prose.
+    with self.subTest(bullet_clamp="extended_safe_idemp"):
+      raw_b = "Authorization: [REDACTED] * status=401 * method=GET"
+      rt1 = sanitize.redact_text(raw_b)
+      rd1 = sanitize.redact_diagnostic(raw_b, max_chars=500)
+      self.assertEqual(rt1, raw_b)
+      self.assertEqual(sanitize.redact_text(rt1), rt1)
+      self.assertEqual(rd1, raw_b)
+      self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    with self.subTest(bullet_clamp="unsafe_sensitive_prose_blocked"):
+      raw_bu = 'Authorization: [REDACTED] * err="password is hunter2"'
+      self.assertEqual(sanitize.redact_text(raw_bu), "Authorization: [REDACTED]")
+      self.assertEqual(sanitize.redact_diagnostic(raw_bu, max_chars=500), "Authorization: [REDACTED]")
+
+    # 3. Set-Cookie comma+semicolon clamp enforces cookie_semicolon_strict.
+    for label, raw, forbidden in (
+        ("sc_comma_semi_host_err", 'Set-Cookie: sid=[REDACTED] status=401, host=evil.com; err="mysecret"', ("evil.com", "mysecret")),
+        ("sc_comma_semi_uid_req", "Set-Cookie: sid=[REDACTED] status=401, user_id=42; request_id=req-17", ("42", "req-17")),
+        ("sc_raw_nl_comma_semi_host_err", 'Set-Cookie: sid=secret123\nstatus=401, host=evil.com; err="mysecret"', ("secret123", "evil.com", "mysecret")),
+    ):
+      with self.subTest(set_cookie_comma_semi=label):
+        rt1 = sanitize.redact_text(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for sec in forbidden:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, sv1)
+          self.assertNotIn(sec, rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 4. Truncated method=GET, auth ';' separator, composite Basic/user:, '_' wrapper, Unicode casefold.
+    for label, raw, secret in (
+        ("truncated_2k_method_get", "X-Api-Key: get " + ("a" * 2050) + "\nmethod=GET", "method=GET"),
+        ("truncated_17tok_method_get", "X-Api-Key: " + " ".join(f"tok{i:02d}" for i in range(17)) + " get\nmethod=GET", "method=GET"),
+        ("auth_semi_not_scheme", 'Authorization: mysecrettoken; foo=bar\nerr="mysecrettoken rejected"', "mysecrettoken"),
+        ("xapi_user_colon_secret", 'X-Api-Key: user:mysecrettoken\nerr="mysecrettoken rejected"', "mysecrettoken"),
+        ("auth_basic_alice_secret", 'Authorization: Basic alice:mysecrettoken\nerr="mysecrettoken rejected"', "mysecrettoken"),
+        ("underscore_wrapped_secret", 'X-Api-Key: _mysecrettoken_\nerr="mysecrettoken rejected"', "mysecrettoken"),
+        ("unicode_casefold_strasse", 'X-Api-Key: stra\u00dfe\nerr="STRASSE failed"', "STRASSE"),
+        ("gt_suffix_secret_echo", 'X-Api-Key: mysecrettoken>\nerr="mysecrettoken rejected"', "mysecrettoken"),
+        ("backslash_suffix_secret_echo", 'X-Api-Key: mysecrettoken\\\nerr="mysecrettoken rejected"', "mysecrettoken"),
+    ):
+      with self.subTest(secret_echo_hardening=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertNotIn(secret, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 5. Newline-prefixed ',' Cookie Pass-1 / Pass-2 parity.
+    with self.subTest(cookie_nl_comma_parity="redacted_vs_unredacted"):
+      raw_r = "Cookie: sid=[REDACTED]\n, user_id=42"
+      raw_u = "Cookie: sid=secret123\n, user_id=42"
+      for raw in (raw_r, raw_u):
+        rt1 = sanitize.redact_text(raw)
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(rt1, "Cookie: sid=[REDACTED]")
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(rd1, "Cookie: sid=[REDACTED]")
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+      self.assertEqual(sanitize.redact_text(raw_r), sanitize.redact_text(raw_u))
+      self.assertEqual(
+          sanitize.redact_diagnostic(raw_r, max_chars=500),
+          sanitize.redact_diagnostic(raw_u, max_chars=500),
+      )
+
+    # 6. Deterministic O(N) work-counter scaling on deep-bracket continuations.
+    with self.subTest(linear_peel_and_cache="deep_brackets_scaling"):
+      counts: list[int] = []
+      for n_lines in (40, 160):
+        payload = (
+            "Authorization: "
+            + ("[" * 200)
+            + "a"
+            + ("]" * 200)
+            + "\n"
+            + (" code=1\n" * n_lines)
+        )
+        c_red = _CountingRegex(sanitize._REDACTED_VALUE_RE)
+        with mock.patch.object(sanitize, "_REDACTED_VALUE_RE", c_red):
+          sanitize.redact_text(payload)
+        counts.append(c_red.calls + c_red.window_chars)
+      self.assertLessEqual(
+          counts[1] / max(1, counts[0]),
+          5.0,
+          f"Non-linear _REDACTED_VALUE_RE work on deep brackets: {counts}",
+      )
+      b1_a = ("Authorization: " + ("[" * 350) + "a" + ("]" * 350) + "\n" + (" code=1\n" * 165) + "\n") * 16
+      b1_b = "Authorization: " + ("[" * 1000) + ("]" * 1000) + "\n" + ("  status=1\n" * 2800)
+      for b_label, b_payload in (("b1_a", b1_a), ("b1_b", b1_b)):
+        t0 = time.monotonic()
+        sanitize.redact_text(b_payload)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.5, f"{b_label} took {elapsed:.3f}s (expected <0.5s)")
 
 
 if __name__ == "__main__":
