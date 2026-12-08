@@ -2043,9 +2043,7 @@ def _record_completed_turn_calls(
       ):
         step_rec["f"] = full_sig
       step_rec.update(step_tel)
-      step_key = str(s_idx)
-      step_records.pop(step_key, None)
-      step_records[step_key] = step_rec
+      step_records[str(s_idx)] = step_rec
 
 
 def _has_completed_exec_call(
@@ -3778,6 +3776,11 @@ def handle_hook(
           invocation_id=p_inv,
           user_hash=str(prev_stopped.get("uh") or "") if not prev_tx else "",
           user_hash_fn=transcript_mod.user_input_hash,
+          step_records=(
+              emitted_planner_step_records
+              if str(st.get("invocation_id") or "") == p_inv
+              else None
+          ),
       )
       rows.extend(prior_rows)
       if emitted_meta_out is not None and prior_meta:
@@ -6729,6 +6732,11 @@ def handle_hook(
                         or ""
                     ),
                     user_hash_fn=transcript_mod.user_input_hash,
+                    step_records=(
+                        emitted_planner_step_records
+                        if str(st.get("invocation_id") or "") == inv_id
+                        else None
+                    ),
                 )
                 _record_completed_exec_calls(
                     completed_exec_calls,
@@ -7582,6 +7590,11 @@ def handle_hook(
                           or ""
                       ),
                       user_hash_fn=transcript_mod.user_input_hash,
+                      step_records=(
+                          emitted_planner_step_records
+                          if str(st.get("invocation_id") or "") == p_inv
+                          else None
+                      ),
                   )
                   _record_completed_exec_calls(
                       completed_exec_calls,
@@ -7771,6 +7784,11 @@ def handle_hook(
                       last_stopped.get("uh") or st.get("turn_user_hash") or ""
                   ),
                   user_hash_fn=transcript_mod.user_input_hash,
+                  step_records=(
+                      emitted_planner_step_records
+                      if str(st.get("invocation_id") or "") == p_inv_sc
+                      else None
+                  ),
               )
               _record_completed_exec_calls(
                   completed_exec_calls,
@@ -9051,9 +9069,9 @@ def handle_hook(
               user_hash=post_uh_val,
               user_hash_fn=transcript_mod.user_input_hash,
               step_records=(
-                  None
-                  if is_post_stop_attach_stopped_exec
-                  else emitted_planner_step_records
+                  emitted_planner_step_records
+                  if str(st.get("invocation_id") or "") == inv_id
+                  else None
               ),
           )
           _record_completed_exec_calls(
@@ -9888,8 +9906,15 @@ def handle_hook(
     st["pending_llm_call_indices"] = pending_llm_call_indices[-64:]
     st["llm_call_bounds"] = llm_call_bounds
     st["emitted_planner_call_indices"] = sorted(emitted_planner_call_indices)[-64:]
-    st["emitted_planner_step_calls"] = emitted_planner_step_calls
-    st["emitted_planner_step_records"] = emitted_planner_step_records
+    st["emitted_planner_step_calls"] = state_mod._sanitize_step_call_map(
+        emitted_planner_step_calls
+    )
+    st["emitted_planner_step_records"] = (
+        state_mod._sanitize_planner_step_records(
+            emitted_planner_step_records,
+            privacy_mode=cfg.privacy_mode,
+        )
+    )
     st["recent_fallbacks"] = recent_fallbacks[-16:]
     st["completed_exec_calls"] = completed_exec_calls[-32:]
     if len(last_turn_completed_calls) > 16 and pending_llm_call_indices:
