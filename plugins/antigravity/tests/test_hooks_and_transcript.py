@@ -41315,6 +41315,757 @@ class TestParityAndTranscript(unittest.TestCase):
         finally:
           hook_entrypoint._transcript_prefix_digest_fd = orig_digest_fd
 
+  def test_active_cursor_reset_reconciles_beyond_16_completed_calls_window(
+      self,
+  ) -> None:
+    """Active cursor-reset reconciliation must retain per-step records across
+    the full emitted-planner-step window (64) rather than rolling over at the
+    16-entry last_turn_completed_calls cap, preserving unchanged-step dedup,
+    older modified-step reclaim, metadata_only privacy scrubbing, legacy state
+    fallback, and clean turn-boundary resets."""
+    import state as state_mod  # noqa: PLC0415
+
+    ws = self.root / "ws_reconcile_beyond_16"
+    ws.mkdir(parents=True)
+
+    # Part 1: Unindexed step 1 + calls 1..17 + pending Call 18 across full & redacted.
+    for mode in ("full", "redacted"):
+      with self.subTest(part="unchanged_18_steps", mode=mode):
+        tag = f"beyond16_unch_{mode}"
+        env = self._hook_env(tag, BQAA_PRIVACY_MODE=mode)
+        cid = f"conv-{tag}"
+        tx = self.root / f"{tag}.jsonl"
+        tx_lines = [
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1_long_prompt_prefix"}),
+            json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "unidx_c0"}),
+        ]
+        tx.write_text("\n".join(tx_lines) + "\n", encoding="utf-8")
+
+        def fire(
+            ev: str,
+            _cid: str = cid,
+            _env: dict[str, str] = env,
+            _tx: Path = tx,
+            **extra: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tx),
+                  **extra,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire("PostToolUse", stepIdx=100, toolCall={"id": "tc0", "name": "read_file"}, result="ok")
+        for c_i in range(1, 18):
+          s_i = c_i + 1
+          fire("PreInvocation", executionId="exec-1", invocationNum=c_i, lastUserInput="u1_long_prompt_prefix")
+          line = json.dumps({"step_index": s_i, "type": "PLANNER_RESPONSE", "content": f"ans_{c_i}"})
+          tx_lines.append(line)
+          with tx.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+          fire("PostInvocation", executionId="exec-1", invocationNum=c_i, modelOutput=f"ans_{c_i}")
+
+        fire("PreInvocation", executionId="exec-1", invocationNum=18, lastUserInput="u1_long_prompt_prefix")
+        fire("PostInvocation", executionId="exec-1", invocationNum=18, modelOutput="ans_18_pend")
+
+        # Rewrite only user-input prefix (all 18 planner steps unchanged).
+        tx_lines[0] = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+        with tx.open("r+", encoding="utf-8") as fh:
+          fh.seek(0)
+          fh.write("\n".join(tx_lines) + "\n")
+          fh.truncate()
+
+        s1 = fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        self.assertEqual([r for r in s1 if r["event_type"] == "LLM_RESPONSE"], [])
+        st_stop = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        self.assertEqual(st_stop["last_stopped_turn"].get("et"), 18)
+
+        with tx.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({"step_index": 19, "type": "PLANNER_RESPONSE", "content": "ans_18_pend"})
+              + "\n"
+              + json.dumps({"step_index": 20, "type": "USER_INPUT", "content": "u2"})
+              + "\n"
+          )
+        pre2 = fire("PreInvocation", executionId="exec-2", invocationNum=0, lastUserInput="u2")
+        inv1_llms = [
+            r for r in pre2
+            if r["event_type"] == "LLM_RESPONSE" and r.get("invocation_id") == f"{cid}:inv-1"
+        ]
+        self.assertEqual(inv1_llms, [])
+        # Turn reset clears emitted_planner_step_records cleanly (no cross-turn leakage).
+        st_t2 = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        self.assertEqual(st_t2.get("emitted_planner_step_records"), {})
+
+    # Part 2: Interleaved hook_fallback records push last_turn_completed_calls past 16.
+    with self.subTest(part="interleaved_hook_fallbacks_roll_over"):
+      env_fb = self._hook_env("beyond16_interleaved_fb", BQAA_PRIVACY_MODE="full")
+      cid_fb = "conv-beyond16-interleaved-fb"
+      tx_fb = self.root / "beyond16_interleaved_fb.jsonl"
+      tx_fb_lines = [json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1_long_prompt"})]
+      tx_fb.write_text(tx_fb_lines[0] + "\n", encoding="utf-8")
+
+      def fire_fb(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_fb,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_fb),
+                **extra,
+            },
+            env=env_fb,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      # 10 calls each emit a pre-flush hook_fallback AND then flush their transcript step
+      # (20 entries into last_turn_completed_calls -> evicts steps 1..4 from the 16-entry cap).
+      for c_i in range(10):
+        fire_fb("PreInvocation", executionId="exec-1", invocationNum=c_i, lastUserInput="u1_long_prompt")
+        fire_fb("PostInvocation", executionId="exec-1", invocationNum=c_i, modelOutput=f"fb_ans_{c_i}")
+        line = json.dumps({"step_index": c_i + 1, "type": "PLANNER_RESPONSE", "content": f"fb_ans_{c_i}"})
+        tx_fb_lines.append(line)
+        with tx_fb.open("a", encoding="utf-8") as fh:
+          fh.write(line + "\n")
+        fire_fb("PostToolUse", stepIdx=200 + c_i, toolCall={"id": f"tc_{c_i}", "name": "read_file"}, result="ok")
+
+      tx_fb_lines[0] = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+      with tx_fb.open("r+", encoding="utf-8") as fh:
+        fh.seek(0)
+        fh.write("\n".join(tx_fb_lines) + "\n")
+        fh.truncate()
+      s_fb = fire_fb("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      self.assertEqual([r for r in s_fb if r["event_type"] == "LLM_RESPONSE"], [])
+
+    # Part 3: Modifying older (>16 calls back) unindexed step 1 AND indexed step 2 (call 1).
+    with self.subTest(part="modify_older_indexed_and_unindexed_beyond_16"):
+      env_m = self._hook_env("beyond16_mod_old", BQAA_PRIVACY_MODE="full")
+      cid_m = "conv-beyond16-mod-old"
+      tx_m = self.root / "beyond16_mod_old.jsonl"
+      tx_m_lines = [
+          json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1_long_prompt_prefix"}),
+          json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "unidx_v1"}),
+      ]
+      tx_m.write_text("\n".join(tx_m_lines) + "\n", encoding="utf-8")
+
+      def fire_m(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_m,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_m),
+                **extra,
+            },
+            env=env_m,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      fire_m("PostToolUse", stepIdx=100, toolCall={"id": "tc0", "name": "read_file"}, result="ok")
+      for c_i in range(1, 18):
+        s_i = c_i + 1
+        fire_m("PreInvocation", executionId="exec-1", invocationNum=c_i, lastUserInput="u1_long_prompt_prefix")
+        line = json.dumps({"step_index": s_i, "type": "PLANNER_RESPONSE", "content": f"ans_{c_i}"})
+        tx_m_lines.append(line)
+        with tx_m.open("a", encoding="utf-8") as fh:
+          fh.write(line + "\n")
+        fire_m("PostInvocation", executionId="exec-1", invocationNum=c_i, modelOutput=f"ans_{c_i}")
+
+      fire_m("PreInvocation", executionId="exec-1", invocationNum=18, lastUserInput="u1_long_prompt_prefix")
+      fire_m("PostInvocation", executionId="exec-1", invocationNum=18, modelOutput="ans_18_pend")
+
+      # Modify only step 1 (unindexed) and step 2 (call_index=1); steps 3..18 stay unchanged.
+      tx_m_lines[1] = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "unidx_v2"})
+      tx_m_lines[2] = json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "ans_1_v2"})
+      with tx_m.open("r+", encoding="utf-8") as fh:
+        fh.seek(0)
+        fh.write("\n".join(tx_m_lines) + "\n")
+        fh.truncate()
+
+      s_m = fire_m("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      self.assertEqual(
+          [
+              (
+                  json.loads(str(r["attributes"])).get("step_index"),
+                  json.loads(str(r["attributes"])).get("call_index"),
+              )
+              for r in s_m
+              if r["event_type"] == "LLM_RESPONSE"
+          ],
+          [(1, None), (2, 1)],
+      )
+      st_m = json.loads(self._state_file(env_m).read_text(encoding="utf-8"))
+      self.assertEqual(st_m["last_stopped_turn"].get("et"), 18)
+      with tx_m.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({"step_index": 19, "type": "PLANNER_RESPONSE", "content": "ans_18_pend"})
+            + "\n"
+            + json.dumps({"step_index": 20, "type": "USER_INPUT", "content": "u2"})
+            + "\n"
+        )
+      pre2_m = fire_m("PreInvocation", executionId="exec-2", invocationNum=0, lastUserInput="u2")
+      self.assertEqual(
+          [
+              r for r in pre2_m
+              if r["event_type"] == "LLM_RESPONSE" and r.get("invocation_id") == f"{cid_m}:inv-1"
+          ],
+          [],
+      )
+
+    # Part 4: metadata_only with >16 calls (including unindexed step 1) never stores 'f'
+    # digests, never calls _transcript_prefix_digest_fd, keeps step 1 unindexed, reclaims
+    # calls 1..17, and never steals pending Call 18.
+    with self.subTest(part="metadata_only_beyond_16_preserves_call_indices_without_digests"):
+      env_mo = self._hook_env("beyond16_meta", BQAA_PRIVACY_MODE="metadata_only")
+      cid_mo = "conv-beyond16-meta"
+      tx_mo = self.root / "beyond16_meta.jsonl"
+      tx_mo_lines = [
+          json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1_long_prompt_prefix"}),
+          json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "unidx_c0"}),
+      ]
+      tx_mo.write_text("\n".join(tx_mo_lines) + "\n", encoding="utf-8")
+
+      def fire_mo(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_mo,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_mo),
+                **extra,
+            },
+            env=env_mo,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      orig_digest_fd = hook_entrypoint._transcript_prefix_digest_fd
+
+      def _forbid_digest_mo(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError(
+            "_transcript_prefix_digest_fd must not run under metadata_only"
+        )
+
+      hook_entrypoint._transcript_prefix_digest_fd = _forbid_digest_mo
+      try:
+        fire_mo("PostToolUse", stepIdx=100, toolCall={"id": "tc0", "name": "read_file"}, result="ok")
+        for c_i in range(1, 18):
+          s_i = c_i + 1
+          fire_mo("PreInvocation", executionId="exec-1", invocationNum=c_i, lastUserInput="u1_long_prompt_prefix")
+          line = json.dumps({"step_index": s_i, "type": "PLANNER_RESPONSE", "content": f"ans_{c_i}"})
+          tx_mo_lines.append(line)
+          with tx_mo.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+          fire_mo("PostInvocation", executionId="exec-1", invocationNum=c_i, modelOutput=f"ans_{c_i}")
+
+        fire_mo("PreInvocation", executionId="exec-1", invocationNum=18, lastUserInput="u1_long_prompt_prefix")
+        fire_mo("PostInvocation", executionId="exec-1", invocationNum=18, modelOutput="ans_18_pend")
+
+        st_mo_pre = json.loads(self._state_file(env_mo).read_text(encoding="utf-8"))
+        step_recs_mo = st_mo_pre.get("emitted_planner_step_records") or {}
+        self.assertEqual(len(step_recs_mo), 18)
+        for rec_v in step_recs_mo.values():
+          self.assertNotIn("f", rec_v)
+
+        tx_mo_lines[0] = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+        with tx_mo.open("r+", encoding="utf-8") as fh:
+          fh.seek(0)
+          fh.write("\n".join(tx_mo_lines) + "\n")
+          fh.truncate()
+        s_mo = fire_mo("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        expected_mo = [(1, None)] + [(c_i + 1, c_i) for c_i in range(1, 18)]
+        self.assertEqual(
+            [
+                (
+                    json.loads(str(r["attributes"])).get("step_index"),
+                    json.loads(str(r["attributes"])).get("call_index"),
+                )
+                for r in s_mo
+                if r["event_type"] == "LLM_RESPONSE"
+            ],
+            expected_mo,
+        )
+        st_mo_stop = json.loads(self._state_file(env_mo).read_text(encoding="utf-8"))
+        self.assertEqual(st_mo_stop["last_stopped_turn"].get("et"), 18)
+        with tx_mo.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({"step_index": 19, "type": "PLANNER_RESPONSE", "content": "ans_18_pend"})
+              + "\n"
+              + json.dumps({"step_index": 20, "type": "USER_INPUT", "content": "u2"})
+              + "\n"
+          )
+        pre2_mo = fire_mo("PreInvocation", executionId="exec-2", invocationNum=0, lastUserInput="u2")
+        self.assertEqual(
+            [
+                r for r in pre2_mo
+                if r["event_type"] == "LLM_RESPONSE" and r.get("invocation_id") == f"{cid_mo}:inv-1"
+            ],
+            [],
+        )
+      finally:
+        hook_entrypoint._transcript_prefix_digest_fd = orig_digest_fd
+
+    # Part 5: Legacy state without emitted_planner_step_records falls back cleanly,
+    # and full -> metadata_only load/checkpoint scrubs stored 'f' digests.
+    with self.subTest(part="legacy_fallback_and_metadata_only_scrub"):
+      env_leg = self._hook_env("beyond16_legacy", BQAA_PRIVACY_MODE="full")
+      cid_leg = "conv-beyond16-legacy"
+      tx_leg = self.root / "beyond16_legacy.jsonl"
+      tx_leg.write_text("", encoding="utf-8")
+
+      def fire_leg(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_leg,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_leg),
+                **extra,
+            },
+            env=env_leg,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      fire_leg("PreInvocation", executionId="exec-1", invocationNum=0, lastUserInput="u1_long")
+      tx_leg.write_text(
+          json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1_long"})
+          + "\n"
+          + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "c0_leg"})
+          + "\n",
+          encoding="utf-8",
+      )
+      fire_leg("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="c0_leg")
+      st_path_leg = self._state_file(env_leg)
+      st_full_raw = json.loads(st_path_leg.read_text(encoding="utf-8"))
+      self.assertIn(
+          "f",
+          (st_full_raw.get("emitted_planner_step_records") or {}).get("1")
+          or {},
+      )
+
+      # Loading full-mode state under metadata_only (and checkpointing) must scrub 'f'.
+      loaded_meta = state_mod._read_state_file(st_path_leg, cid_leg, privacy_mode="metadata_only")
+      self.assertEqual(loaded_meta["emitted_planner_step_records"]["1"].get("c"), 0)
+      self.assertNotIn("f", loaded_meta["emitted_planner_step_records"]["1"])
+      ckpt_meta = state_mod._build_replay_checkpoint(
+          {**st_full_raw, "privacy_mode": "metadata_only"},
+          privacy_mode="metadata_only",
+      )
+      self.assertIsNotNone(ckpt_meta)
+      assert ckpt_meta is not None
+      self.assertNotIn("f", ckpt_meta["emitted_planner_step_records"]["1"])
+
+      # Strip emitted_planner_step_records to simulate legacy schema; active reset still skips unchanged step 1.
+      st_full_raw.pop("emitted_planner_step_records", None)
+      st_path_leg.write_text(json.dumps(st_full_raw), encoding="utf-8")
+      with tx_leg.open("r+", encoding="utf-8") as fh:
+        fh.seek(0)
+        fh.write(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+            + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "c0_leg"})
+            + "\n"
+        )
+        fh.truncate()
+      s_leg = fire_leg("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      self.assertEqual([r for r in s_leg if r["event_type"] == "LLM_RESPONSE"], [])
+
+  def test_reconcile_65_step_eviction_cross_file_rotation_and_state_hygiene(
+      self,
+  ) -> None:
+    """Covers (a) >64-step eviction not allowing evicted step 1 to steal
+    pending Call 65's index, (b) mid-turn cross-file rotation (tx1 -> tx2)
+    clearing per-file step tracking so Call 1 at tx2 step 1 is not dropped,
+    (c) invocation-scoped pending_fbs_save capping, and (d) bool dict key
+    rejection in step-record sanitizers."""
+    import state as state_mod  # noqa: PLC0415
+
+    ws = self.root / "ws_reconcile_65_and_xfile"
+    ws.mkdir(parents=True)
+
+    # (a) >64-step eviction: Calls 0..64 (steps 1..65) + pending Call 65 -> rewrite step 0.
+    for mode in ("full", "redacted"):
+      with self.subTest(part="evicted_step1_beyond_64_does_not_steal_call65", mode=mode):
+        tag = f"evict65_{mode}"
+        env = self._hook_env(tag, BQAA_PRIVACY_MODE=mode)
+        cid = f"conv-{tag}"
+        tx = self.root / f"{tag}.jsonl"
+        tx_lines = [json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1_long_prompt_prefix"})]
+        tx.write_text(tx_lines[0] + "\n", encoding="utf-8")
+
+        def fire(
+            ev: str,
+            _cid: str = cid,
+            _env: dict[str, str] = env,
+            _tx: Path = tx,
+            **extra: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tx),
+                  **extra,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        for c_i in range(65):
+          s_i = c_i + 1
+          fire("PreInvocation", executionId="exec-1", invocationNum=c_i, lastUserInput="u1_long_prompt_prefix")
+          line = json.dumps({"step_index": s_i, "type": "PLANNER_RESPONSE", "content": f"ans_{c_i}"})
+          tx_lines.append(line)
+          with tx.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+          fire("PostInvocation", executionId="exec-1", invocationNum=c_i, modelOutput=f"ans_{c_i}")
+
+        fire("PreInvocation", executionId="exec-1", invocationNum=65, lastUserInput="u1_long_prompt_prefix")
+        fire("PostInvocation", executionId="exec-1", invocationNum=65, modelOutput="ans_65_pend")
+
+        # Shorten step 0 -> _active_cursor_reset; step 1 was evicted from 64-entry cap.
+        tx_lines[0] = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+        with tx.open("r+", encoding="utf-8") as fh:
+          fh.seek(0)
+          fh.write("\n".join(tx_lines) + "\n")
+          fh.truncate()
+
+        s1 = fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        self.assertEqual(
+            [
+                (
+                    json.loads(str(r["attributes"])).get("step_index"),
+                    json.loads(str(r["attributes"])).get("call_index"),
+                )
+                for r in s1
+                if r["event_type"] == "LLM_RESPONSE"
+            ],
+            [(1, None)],
+        )
+        st_stop = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        self.assertEqual(st_stop["last_stopped_turn"].get("et"), 65)
+
+        with tx.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({"step_index": 66, "type": "PLANNER_RESPONSE", "content": "ans_65_pend"})
+              + "\n"
+              + json.dumps({"step_index": 67, "type": "USER_INPUT", "content": "u2"})
+              + "\n"
+          )
+        pre2 = fire("PreInvocation", executionId="exec-2", invocationNum=0, lastUserInput="u2")
+        inv1_llms = [
+            r for r in pre2
+            if r["event_type"] == "LLM_RESPONSE" and r.get("invocation_id") == f"{cid}:inv-1"
+        ]
+        self.assertEqual(inv1_llms, [])
+
+    # (b) Mid-turn cross-file switch (tx1 -> tx2) clears per-file step tracking
+    # so Call 1 at tx2 step 1 with identical text is NOT dropped.
+    for switch_at in ("PreInvocation", "Stop"):
+      with self.subTest(part="mid_turn_cross_file_rotation", switch_at=switch_at):
+        tag = f"xfile_{switch_at.lower()}"
+        env_x = self._hook_env(tag, BQAA_PRIVACY_MODE="full")
+        cid_x = f"conv-{tag}"
+        tx1 = self.root / f"{tag}_1.jsonl"
+        tx2 = self.root / f"{tag}_2.jsonl"
+        tx1.write_text("", encoding="utf-8")
+        tx2.write_text("", encoding="utf-8")
+
+        def fire_x(
+            ev: str,
+            tx_p: Path,
+            _cid: str = cid_x,
+            _env: dict[str, str] = env_x,
+            **extra: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(tx_p),
+                  **extra,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire_x("PreInvocation", tx1, executionId="exec-1", invocationNum=0, lastUserInput="u1")
+        tx1.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+            + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "same_reply"})
+            + "\n",
+            encoding="utf-8",
+        )
+        fire_x("PostInvocation", tx1, executionId="exec-1", invocationNum=0, modelOutput="same_reply")
+
+        if switch_at == "PreInvocation":
+          # Switch to tx2 on PreInvocation(1); tx2 resets at step 1 with identical reply.
+          fire_x("PreInvocation", tx2, executionId="exec-1", invocationNum=1, lastUserInput="u1")
+          tx2.write_text(
+              json.dumps({"step_index": 0, "type": "CHECKPOINT"})
+              + "\n"
+              + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "same_reply"})
+              + "\n",
+              encoding="utf-8",
+          )
+          s_x = fire_x("Stop", tx2, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        else:
+          fire_x("PreInvocation", tx1, executionId="exec-1", invocationNum=1, lastUserInput="u1")
+          tx2.write_text(
+              json.dumps({"step_index": 0, "type": "CHECKPOINT"})
+              + "\n"
+              + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "same_reply"})
+              + "\n",
+              encoding="utf-8",
+          )
+          s_x = fire_x("Stop", tx2, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+        self.assertEqual(
+            [
+                (
+                    json.loads(str(r["attributes"])).get("step_index"),
+                    json.loads(str(r["attributes"])).get("call_index"),
+                    json.loads(str(r["content"])).get("content"),
+                )
+                for r in s_x
+                if r["event_type"] == "LLM_RESPONSE"
+            ],
+            [(1, 1, "same_reply")],
+        )
+        st_x = json.loads(self._state_file(env_x).read_text(encoding="utf-8"))
+        self.assertEqual(st_x["last_stopped_turn"].get("et"), 2)
+
+    # (c) pending_fbs_save pins only current-invocation pending fallbacks, not prior-turn records.
+    with self.subTest(part="pending_fbs_save_scoped_to_current_invocation"):
+      env_p = self._hook_env("pend_fb_inv_scope", BQAA_PRIVACY_MODE="full")
+      cid_p = "conv-pend-fb-inv-scope"
+      tx_p = self.root / "pend_fb_inv_scope.jsonl"
+      tx_p.write_text("", encoding="utf-8")
+
+      def fire_p(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_p,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_p),
+                **extra,
+            },
+            env=env_p,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      # Turn 1 leaves a p-less retained exec-tagged record for inv-1 (c=0).
+      fire_p("PreInvocation", executionId="exec-1", invocationNum=0, lastUserInput="u1")
+      fire_p("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="t1_fb")
+      fire_p("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+      # Turn 2 starts inv-2 with c=0 pending fallback, then emits 16 indexed calls (c=1..16).
+      fire_p("PreInvocation", executionId="exec-2", invocationNum=0, lastUserInput="u2")
+      fire_p("PostInvocation", executionId="exec-2", invocationNum=0, modelOutput="t2_fb0")
+      tx_p_lines = [json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u2"})]
+      for c_i in range(1, 17):
+        fire_p("PreInvocation", executionId="exec-2", invocationNum=c_i, lastUserInput="u2")
+        line = json.dumps({"step_index": c_i, "type": "PLANNER_RESPONSE", "content": f"t2_ans_{c_i}"})
+        tx_p_lines.append(line)
+        tx_p.write_text("\n".join(tx_p_lines) + "\n", encoding="utf-8")
+        fire_p("PostInvocation", executionId="exec-2", invocationNum=c_i, modelOutput=f"t2_ans_{c_i}")
+
+      st_p = json.loads(self._state_file(env_p).read_text(encoding="utf-8"))
+      saved_invs_for_c0 = [
+          rec.get("i")
+          for rec in st_p["last_turn_completed_calls"]
+          if rec.get("c") == 0 and "p" not in rec
+      ]
+      self.assertEqual(saved_invs_for_c0, [f"{cid_p}:inv-2"])
+
+    # (d) Bool dict keys are rejected in step-call and step-record sanitizers.
+    with self.subTest(part="bool_dict_keys_rejected"):
+      self.assertEqual(
+          state_mod._sanitize_step_call_map({True: 0, False: 1, "2": 2}),
+          {"2": 2},
+      )
+      self.assertEqual(
+          state_mod._sanitize_planner_step_records(
+              {True: {"c": 0}, False: {"c": 1}, "2": {"c": 2}}
+          ),
+          {"2": {"c": 2}},
+      )
+
+    # (e) PostToolUse active cursor reset between PreInvocation(1) and PostInvocation(1)
+    # must bound st["current_call_index"] so unindexed step 1 never steals call_index=1.
+    for variant, mode, new_s1 in (
+        ("ptu_current_call_metadata_only_unchanged", "metadata_only", "c0_v1"),
+        ("ptu_current_call_full_modified", "full", "c0_v2"),
+    ):
+      with self.subTest(part="post_tool_use_active_current_call_bound", variant=variant):
+        env_c = self._hook_env(variant, BQAA_PRIVACY_MODE=mode)
+        cid_c = f"conv-{variant}"
+        tx_c = self.root / f"{variant}.jsonl"
+        tx_c.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1_long_prompt_prefix"})
+            + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "c0_v1"})
+            + "\n",
+            encoding="utf-8",
+        )
+
+        def fire_c(
+            ev: str,
+            _cid: str = cid_c,
+            _env: dict[str, str] = env_c,
+            _tx: Path = tx_c,
+            **extra: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tx),
+                  **extra,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire_c("PostToolUse", stepIdx=2, toolCall={"id": "tc1", "name": "read_file"}, result="ok")
+        fire_c("PreInvocation", executionId="exec-1", invocationNum=1, lastUserInput="u1_long_prompt_prefix")
+        with tx_c.open("r+", encoding="utf-8") as fh:
+          fh.seek(0)
+          fh.write(
+              json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+              + "\n"
+              + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": new_s1})
+              + "\n"
+          )
+          fh.truncate()
+        ptu2 = fire_c("PostToolUse", stepIdx=3, toolCall={"id": "tc2", "name": "read_file"}, result="ok")
+        self.assertEqual(
+            [
+                (
+                    json.loads(str(r["attributes"])).get("step_index"),
+                    json.loads(str(r["attributes"])).get("call_index"),
+                )
+                for r in ptu2
+                if r["event_type"] == "LLM_RESPONSE"
+            ],
+            [(1, None)],
+        )
+        p1 = fire_c("PostInvocation", executionId="exec-1", invocationNum=1, modelOutput="c1_real_answer")
+        self.assertEqual(
+            [
+                (
+                    r.get("invocation_id"),
+                    json.loads(str(r["attributes"])).get("call_index"),
+                )
+                for r in p1
+                if r["event_type"] == "LLM_RESPONSE"
+            ],
+            [(f"{cid_c}:inv-1", 1)],
+        )
+
+    # (f) 65-step Stop active cursor reset after PreInvocation(65) (before PostInvocation(65))
+    # must bound current_call_index=65 so evicted step 1 does not steal call_index=65 and
+    # late post-Stop PostInvocation(65) stays attached to inv-1.
+    with self.subTest(part="stop_65_step_current_call_index_post_stop_attach"):
+      env_s65 = self._hook_env("stop65_cur_call", BQAA_PRIVACY_MODE="full")
+      cid_s65 = "conv-stop65-cur-call"
+      tx_s65 = self.root / "stop65_cur_call.jsonl"
+      tx_s65_lines = [json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1_long_prompt_prefix"})]
+      tx_s65.write_text(tx_s65_lines[0] + "\n", encoding="utf-8")
+
+      def fire_s65(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_s65,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_s65),
+                **extra,
+            },
+            env=env_s65,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      for c_i in range(65):
+        s_i = c_i + 1
+        fire_s65("PreInvocation", executionId="exec-1", invocationNum=c_i, lastUserInput="u1_long_prompt_prefix")
+        line = json.dumps({"step_index": s_i, "type": "PLANNER_RESPONSE", "content": f"ans_{c_i}"})
+        tx_s65_lines.append(line)
+        with tx_s65.open("a", encoding="utf-8") as fh:
+          fh.write(line + "\n")
+        fire_s65("PostInvocation", executionId="exec-1", invocationNum=c_i, modelOutput=f"ans_{c_i}")
+
+      # PreInvocation(65) sets current_call_index=65 without PostInvocation(65) yet.
+      fire_s65("PreInvocation", executionId="exec-1", invocationNum=65, lastUserInput="u1_long_prompt_prefix")
+      tx_s65_lines[0] = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+      with tx_s65.open("r+", encoding="utf-8") as fh:
+        fh.seek(0)
+        fh.write("\n".join(tx_s65_lines) + "\n")
+        fh.truncate()
+      s65 = fire_s65("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      self.assertEqual(
+          [
+              (
+                  json.loads(str(r["attributes"])).get("step_index"),
+                  json.loads(str(r["attributes"])).get("call_index"),
+              )
+              for r in s65
+              if r["event_type"] == "LLM_RESPONSE"
+          ],
+          [(1, None)],
+      )
+      late_p65 = fire_s65("PostInvocation", executionId="exec-1", invocationNum=65, modelOutput="ans_65_late")
+      self.assertEqual(
+          [
+              (
+                  r.get("invocation_id"),
+                  json.loads(str(r["attributes"])).get("call_index"),
+              )
+              for r in late_p65
+              if r["event_type"] == "LLM_RESPONSE"
+          ],
+          [(f"{cid_s65}:inv-1", 65)],
+      )
+
 
 if __name__ == "__main__":
   unittest.main()

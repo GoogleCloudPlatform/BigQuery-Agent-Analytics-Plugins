@@ -60,6 +60,7 @@ _CALL_TRACKING_SCHEMA_KEYS = (
     "llm_call_bounds",
     "emitted_planner_call_indices",
     "emitted_planner_step_calls",
+    "emitted_planner_step_records",
 )
 PRE_TOOL_LOCK_TIMEOUT_S = 0.1
 DEFAULT_LOCK_TIMEOUT_S = 0.5
@@ -259,6 +260,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "llm_call_bounds": {},
       "emitted_planner_call_indices": [],
       "emitted_planner_step_calls": {},
+      "emitted_planner_step_records": {},
       "recent_fallbacks": [],
       "completed_exec_calls": [],
       "last_turn_completed_calls": [],
@@ -583,12 +585,60 @@ def _sanitize_step_call_map(raw: Any) -> dict[str, int]:
     return {}
   out: dict[str, int] = {}
   for k, v in list(raw.items())[-_MAX_PLANNER_STEPS:]:
+    if isinstance(k, bool) or not isinstance(k, (int, str)):
+      continue
     try:
       step_i = int(k)
     except (TypeError, ValueError):
       continue
     if step_i >= 0 and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
       out[str(step_i)] = v
+  return out
+
+
+def _sanitize_planner_step_records(
+    raw: Any,
+    *,
+    privacy_mode: str | None = None,
+) -> dict[str, dict[str, Any]]:
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, dict[str, Any]] = {}
+  for k, v in list(raw.items())[-_MAX_PLANNER_STEPS:]:
+    if isinstance(k, bool) or not isinstance(k, (int, str)):
+      continue
+    if not isinstance(v, Mapping):
+      continue
+    try:
+      step_i = int(k)
+    except (TypeError, ValueError):
+      continue
+    if step_i < 0:
+      continue
+    call_num = v.get("c")
+    if not (
+        isinstance(call_num, int)
+        and not isinstance(call_num, bool)
+        and call_num >= -1
+    ):
+      continue
+    clean: dict[str, Any] = {"c": call_num}
+    if privacy_mode != "metadata_only":
+      raw_f = v.get("f")
+      if (
+          isinstance(raw_f, str)
+          and 0 < len(raw_f) <= 48
+          and not raw_f.startswith("bytes:")
+      ):
+        clean["f"] = raw_f
+    raw_m = v.get("m")
+    if isinstance(raw_m, str) and raw_m.strip():
+      clean["m"] = raw_m.strip()[:64]
+    for tk in ("in", "out", "th", "ca", "tc"):
+      tv = v.get(tk)
+      if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
+        clean[tk] = tv
+    out[str(step_i)] = clean
   return out
 
 
@@ -1181,6 +1231,16 @@ def _read_replay_file(
   merged["emitted_planner_step_calls"] = _sanitize_step_call_map(
       parsed.get("emitted_planner_step_calls")
   )
+  replay_pm_early = _sanitize_privacy_mode(parsed.get("privacy_mode"))
+  eff_pm_early = (
+      "metadata_only"
+      if (privacy_mode == "metadata_only" or replay_pm_early == "metadata_only")
+      else (_sanitize_privacy_mode(privacy_mode) or replay_pm_early)
+  )
+  merged["emitted_planner_step_records"] = _sanitize_planner_step_records(
+      parsed.get("emitted_planner_step_records"),
+      privacy_mode=eff_pm_early,
+  )
   merged["call_tracking_v2"] = _has_call_tracking_schema(parsed)
   raw_recent_fb = parsed.get("recent_fallbacks")
   if isinstance(raw_recent_fb, list):
@@ -1516,6 +1576,18 @@ def _read_state_file(
   merged["emitted_planner_step_calls"] = _sanitize_step_call_map(
       merged.get("emitted_planner_step_calls")
   )
+  eff_pm_load = (
+      "metadata_only"
+      if (
+          privacy_mode == "metadata_only"
+          or merged.get("privacy_mode") == "metadata_only"
+      )
+      else (privacy_mode or merged.get("privacy_mode") or None)
+  )
+  merged["emitted_planner_step_records"] = _sanitize_planner_step_records(
+      merged.get("emitted_planner_step_records"),
+      privacy_mode=eff_pm_load,
+  )
   merged["current_call_index"] = _sanitize_call_index(
       merged.get("current_call_index")
   )
@@ -1815,6 +1887,16 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   if isinstance(step_calls, dict) and len(step_calls) > _MAX_PLANNER_STEPS:
     keys = list(step_calls.keys())[-_MAX_PLANNER_STEPS:]
     state["emitted_planner_step_calls"] = {k: step_calls[k] for k in keys}
+
+  save_pm_records = _sanitize_privacy_mode(state.get("privacy_mode"))
+  step_recs = state.get("emitted_planner_step_records")
+  if isinstance(step_recs, dict):
+    state["emitted_planner_step_records"] = _sanitize_planner_step_records(
+        step_recs,
+        privacy_mode=save_pm_records,
+    )
+  else:
+    state["emitted_planner_step_records"] = {}
 
   rec_fbs = state.get("recent_fallbacks")
   if isinstance(rec_fbs, list) and len(rec_fbs) > _MAX_RECENT_FALLBACKS:
@@ -3830,6 +3912,10 @@ def _build_replay_checkpoint(
   emitted_planner_step_calls = _sanitize_step_call_map(
       raw_state.get("emitted_planner_step_calls")
   )
+  emitted_planner_step_records = _sanitize_planner_step_records(
+      raw_state.get("emitted_planner_step_records"),
+      privacy_mode=effective_privacy_mode,
+  )
   call_tracking_v2 = _has_call_tracking_schema(raw_state)
   raw_conv_id = raw_state.get("conversation_id")
   recent_fallbacks = [
@@ -3961,6 +4047,7 @@ def _build_replay_checkpoint(
       and not llm_call_bounds
       and not emitted_planner_calls
       and not emitted_planner_step_calls
+      and not emitted_planner_step_records
       and not recent_fallbacks
       and not completed_exec_calls
       and not prior_tx_path_hashes
@@ -4016,6 +4103,7 @@ def _build_replay_checkpoint(
       "llm_call_bounds": llm_call_bounds,
       "emitted_planner_call_indices": emitted_planner_calls,
       "emitted_planner_step_calls": emitted_planner_step_calls,
+      "emitted_planner_step_records": emitted_planner_step_records,
       "call_tracking_v2": call_tracking_v2,
       "recent_fallbacks": recent_fallbacks,
       "completed_exec_calls": completed_exec_calls,
