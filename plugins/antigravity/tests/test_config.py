@@ -857,6 +857,51 @@ class TestConfigResolution(unittest.TestCase):
       finally:
         os.chmod(agents_dir, 0o700)
 
+  def test_invalid_workspace_config_warning_states_telemetry_disabled(self) -> None:
+    cfg_path = config.save_global_config(
+        {
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "p-warn",
+                "dataset": "d_warn",
+            }
+        },
+        env=self.base_env,
+    )
+    for label, content in (
+        ("invalid_json", "{not-json"),
+        ("non_object", "[1, 2, 3]"),
+        ("oversized", '{"a":"' + ("x" * (1_048_576 + 10)) + '"}'),
+    ):
+      with self.subTest(case=label):
+        ws = self.root / f"ws_warn_{label}"
+        (ws / ".agents").mkdir(parents=True)
+        (ws / ".agents" / "bqaa.json").write_text(content, encoding="utf-8")
+        resolved = config.resolve_config(
+            workspace_paths=[str(ws)], env=self.base_env, config_path=str(cfg_path)
+        )
+        self.assertFalse(resolved.enabled)
+        self.assertEqual(resolved.privacy_mode, "metadata_only")
+        self.assertTrue(
+            any("Disabling telemetry due to" in w for w in resolved.warnings),
+            f"Expected disabling warning, got: {resolved.warnings}",
+        )
+        self.assertFalse(
+            any(w.startswith("Ignoring ") for w in resolved.warnings),
+            f"Workspace failure warning must not say 'Ignoring': {resolved.warnings}",
+        )
+
+    # Global config failure still uses "Ignoring" wording.
+    bad_global = self.root / "bad_global.json"
+    bad_global.write_text("{broken", encoding="utf-8")
+    resolved_g = config.resolve_config(
+        env=self.base_env, config_path=str(bad_global)
+    )
+    self.assertTrue(
+        any(w.startswith("Ignoring invalid JSON") for w in resolved_g.warnings),
+        f"Expected global 'Ignoring invalid JSON', got: {resolved_g.warnings}",
+    )
+
   def test_explicit_spool_and_state_dirs_defer_default_temp_root(self) -> None:
     """When both spool_dir and state_dir are configured via env or global
     config, resolve_config never calls tempfile.gettempdir()."""
