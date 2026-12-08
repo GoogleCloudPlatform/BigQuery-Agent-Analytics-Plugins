@@ -2653,11 +2653,13 @@ def _is_row_bare_scheme_followed_by_cred(
 
 def _is_known_http_auth_scheme(scheme: str) -> bool:
   """True when `scheme` is a known HTTP auth scheme name (case-insensitive)."""
+  if _AUTH_SCHEME_ONLY_RE.fullmatch(scheme) is None:
+    return False
   low = scheme.lower()
   return (
       low in _KNOWN_HTTP_AUTH_SCHEMES
-      or low.startswith("aws4")
-      or low.startswith("scram")
+      or low.startswith("aws4-")
+      or low.startswith("scram-")
   )
 
 
@@ -3460,50 +3462,54 @@ def _collect_sensitive_header_spans(
         )
         auth_scheme_only = False
         row_after_scheme = False
-        if is_auth_hdr and not ends_with_delim and not consumed_scheme_cred:
-          cur_val_len = prev_trim_end - start
-          if 1 <= cur_val_len <= 32:
-            cur_val_s = _strip_horiz_ws(text[start:prev_trim_end])
-            if _AUTH_SCHEME_ONLY_RE.fullmatch(cur_val_s) is not None:
-              auth_scheme_only = True
-              row_after_scheme = True
-          if not auth_scheme_only:
-            scheme_start = start
-            while scheme_start < prev_trim_end and _is_horiz_ws(
-                text[scheme_start]
-            ):
-              scheme_start += 1
-            if (
-                scheme_start + 1 < prev_trim_end
-                and text[scheme_start] in "-*+>|:"
-                and _is_horiz_ws(text[scheme_start + 1])
-            ):
-              scheme_start += 1
+        if not consumed_scheme_cred:
+          consumed_scheme_cred = True
+          if is_auth_hdr and not ends_with_delim:
+            cur_val_len = prev_trim_end - start
+            if 1 <= cur_val_len <= 32:
+              cur_val_s = _strip_horiz_ws(text[start:prev_trim_end])
+              if _AUTH_SCHEME_ONLY_RE.fullmatch(cur_val_s) is not None:
+                auth_scheme_only = True
+                if (
+                    cur_val_s.lower() in _ROW_KNOWN_AUTH_SCHEMES
+                    or _is_known_http_auth_scheme(cur_val_s)
+                ):
+                  row_after_scheme = True
+            if not auth_scheme_only:
+              scheme_start = start
               while scheme_start < prev_trim_end and _is_horiz_ws(
                   text[scheme_start]
               ):
                 scheme_start += 1
-            scheme_end = prev_trim_end
-            tok1_e = scheme_start
-            while (
-                tok1_e < prev_trim_end
-                and not _is_horiz_ws(text[tok1_e])
-                and tok1_e - scheme_start <= 32
-            ):
-              tok1_e += 1
-            ws_after = tok1_e
-            while ws_after < prev_trim_end and _is_horiz_ws(text[ws_after]):
-              ws_after += 1
-            if ws_after < prev_trim_end and text[ws_after] == "#":
-              scheme_end = tok1_e
-            r_len = scheme_end - scheme_start
-            if 1 <= r_len <= 32:
-              r_s = _strip_horiz_ws(text[scheme_start:scheme_end])
               if (
-                  r_s.lower() in _ROW_KNOWN_AUTH_SCHEMES
-                  or _is_known_http_auth_scheme(r_s)
+                  scheme_start + 1 < prev_trim_end
+                  and text[scheme_start] in "-*+>|:"
+                  and _is_horiz_ws(text[scheme_start + 1])
               ):
-                row_after_scheme = True
+                scheme_start += 1
+                while scheme_start < prev_trim_end and _is_horiz_ws(
+                    text[scheme_start]
+                ):
+                  scheme_start += 1
+              tok1_e = scheme_start
+              while (
+                  tok1_e < prev_trim_end
+                  and not _is_horiz_ws(text[tok1_e])
+                  and tok1_e - scheme_start <= 32
+              ):
+                tok1_e += 1
+              ws_after = tok1_e
+              while ws_after < prev_trim_end and _is_horiz_ws(text[ws_after]):
+                ws_after += 1
+              if ws_after == prev_trim_end or text[ws_after] == "#":
+                r_len = tok1_e - scheme_start
+                if 1 <= r_len <= 32:
+                  r_s = text[scheme_start:tok1_e]
+                  if _AUTH_SCHEME_ONLY_RE.fullmatch(r_s) is not None and (
+                      r_s.lower() in _ROW_KNOWN_AUTH_SCHEMES
+                      or _is_known_http_auth_scheme(r_s)
+                  ):
+                    row_after_scheme = True
         if line_start >= next_nul or text[line_start] in "\r\n":
           if auth_scheme_only and not strict_row_wrap:
             rejected_scheme_wrap = True
@@ -3526,6 +3532,13 @@ def _collect_sensitive_header_spans(
                 yaml_list_marker == "-"
                 or strict_row_wrap
                 or row_after_scheme
+                or _is_row_unindented_header_cont(
+                    text,
+                    content_start,
+                    min(_line_stop(text, content_start), next_nul),
+                    header,
+                    after_scheme=False,
+                )
             )
         )
         if strict_row_wrap and next_indent <= base_indent:
@@ -3730,6 +3743,30 @@ def _collect_sensitive_header_spans(
               or text.startswith('File "', content_start, next_nul)
           ):
             break
+        elif (
+            is_yaml_list_cont
+            and yaml_list_marker != "-"
+            and not is_cookie_hdr
+        ):
+          if prev_trim_end > start and text[prev_trim_end - 1] != "\\":
+            list_item_start = content_start + 1
+            while list_item_start < next_nul and _is_horiz_ws(
+                text[list_item_start]
+            ):
+              list_item_start += 1
+            kv_key = _match_diag_kv_prefix(
+                text, list_item_start, next_nul, closer
+            )
+            if kv_key in _DIAG_STOP_KEYS and _is_safe_wrapped_diag_stop_line(
+                text,
+                list_item_start,
+                next_nul,
+                closer,
+                allow_quoted_msg=False,
+                earlier_starts=earlier_starts,
+                earlier_ends=earlier_ends,
+            ):
+              break
         elif is_auth_hdr:
           # Fail closed for wrapped Authorization / Proxy-Authorization lines:
           # stop only when the entire wrapped line consists of validated
@@ -4417,7 +4454,6 @@ def _collect_sensitive_header_spans(
               line_trail_dot_end if line_trail_dot_end != -1 else last_tok_end
           )
           cur_hdr_stop = next_hdr_stop
-          consumed_scheme_cred = True
           if (
               auth_scheme_only
               and cur_line_end == next_hdr_stop
