@@ -37735,6 +37735,1009 @@ class TestParityAndTranscript(unittest.TestCase):
             [1, 2],
         )
 
+  def test_incoming_transcript_rotated_detects_same_inode_mid_prefix_rewrite_before_post_inv(
+      self,
+  ) -> None:
+    """_incoming_transcript_rotated must validate the saved prefix digest and
+    line boundary so same-inode mid-prefix rewrites (both same-size and
+    growing) between Turn 2 PreInvocation and Turn 2 PostInvocation(stepIdx=1)
+    are detected as rotated and emit Turn 2 on inv-2 with updated cursor."""
+    import state as state_mod  # noqa: PLC0415
+
+    ws = self.root / "ws_incoming_rot_mid_rewrite"
+    ws.mkdir(parents=True)
+    pad_a = "A" * 350
+    pad_b = "B" * 350
+    mid_v1 = "M" * 300
+    mid_v2 = "N" * 300
+    head_l = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": pad_a}) + "\n"
+    mid_l1 = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": mid_v1}) + "\n"
+    mid_l2 = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": mid_v2}) + "\n"
+    tail_l = json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": pad_b}) + "\n"
+
+    for label, extra_tail in (
+        ("same_size_mid_rewrite", ""),
+        (
+            "growing_size_mid_rewrite",
+            json.dumps({"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Z" * 160})
+            + "\n",
+        ),
+    ):
+      with self.subTest(case=label):
+        env = self._hook_env(f"inc_rot_{label}", BQAA_PRIVACY_MODE="full")
+        cid = f"conv-inc-rot-{label}"
+        tx = self.root / f"inc_rot_{label}.jsonl"
+        tx.write_text(head_l + mid_l1 + tail_l, encoding="utf-8")
+
+        def fire(
+            ev: str,
+            _cid: str = cid,
+            _env: dict[str, str] = env,
+            _tx: Path = tx,
+            **extra: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tx),
+                  **extra,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire("PreInvocation", executionId="exec-1", invocationNum=0, lastUserInput=pad_a)
+        fire("PostInvocation", executionId="exec-1", invocationNum=0, stepIdx=1, modelOutput=mid_v1)
+        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+        # Turn 2 PreInvocation opens inv-2 with matching prompt (so head/tail
+        # 256-byte windows stay identical and only the middle line changes).
+        fire("PreInvocation", executionId="exec-2", invocationNum=0, lastUserInput=pad_a)
+        st_before = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        old_dig = st_before["transcript_prefix_digest"]
+        ino_before = tx.stat().st_ino
+
+        # Rewrite active transcript IN PLACE (same inode!) mid-prefix before Turn 2 PostInvocation.
+        with open(tx, "r+b") as fh:
+          fh.seek(0)
+          fh.write((head_l + mid_l2 + tail_l + extra_tail).encode("utf-8"))
+          fh.truncate()
+        self.assertEqual(tx.stat().st_ino, ino_before)
+        self.assertTrue(
+            hook_entrypoint._incoming_transcript_rotated(
+                st_before, str(tx), state_mod=state_mod
+            )
+        )
+
+        post2 = fire(
+            "PostInvocation",
+            executionId="exec-2",
+            invocationNum=0,
+            stepIdx=1,
+            modelOutput=mid_v2,
+        )
+        inv2_llms = [
+            r for r in post2
+            if r["event_type"] == "LLM_RESPONSE" and r.get("invocation_id") == f"{cid}:inv-2"
+        ]
+        self.assertTrue(len(inv2_llms) >= 1)
+        st_after = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        self.assertNotEqual(st_after["transcript_prefix_digest"], old_dig)
+        self.assertEqual(st_after["transcript_offset"], tx.stat().st_size)
+
+  def test_metadata_only_stopped_state_retry_does_not_swallow_repeated_prompt_same_len_turn2(
+      self,
+  ) -> None:
+    """Under metadata_only, a genuine Turn 2 PostInvocation omitting
+    PreInvocation, reusing executionId, repeating lastUserInput='continue',
+    with distinct same-byte-length text ('reply 2x' vs 'reply 1a') must open
+    inv-2 across both non-rotated and rotated transcripts."""
+    ws = self.root / "ws_meta_stopped_repeat_prompt"
+    ws.mkdir(parents=True)
+    for rotated in (False, True):
+      for flush_u2 in (True, False):
+        with self.subTest(rotated=rotated, flush_u2=flush_u2):
+          tag = f"meta_stop_rep_{rotated}_{flush_u2}"
+          env = self._hook_env(tag, BQAA_PRIVACY_MODE="metadata_only")
+          cid = f"conv-{tag}"
+          tx1 = self.root / f"{tag}_a.jsonl"
+          tx2 = self.root / f"{tag}_b.jsonl"
+          tx1.write_text("", encoding="utf-8")
+          tx2.write_text("", encoding="utf-8")
+
+          def fire(
+              ev: str,
+              tx: Path,
+              _cid: str = cid,
+              _env: dict[str, str] = env,
+              **extra: object,
+          ) -> list[dict[str, object]]:
+            out: list[dict[str, object]] = []
+            hook_entrypoint.handle_hook(
+                ev,
+                {
+                    "conversationId": _cid,
+                    "workspacePaths": [str(ws)],
+                    "transcriptPath": str(tx),
+                    **extra,
+                },
+                env=_env,
+                enqueue_fn=lambda _c, r: out.extend(r),
+                drainer_fn=lambda _c: False,
+            )
+            return out
+
+          fire("PreInvocation", tx1, executionId="exec-shared", invocationNum=0, lastUserInput="continue")
+          tx1.write_text(
+              json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "continue"})
+              + "\n"
+              + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1a"})
+              + "\n",
+              encoding="utf-8",
+          )
+          fire("PostInvocation", tx1, executionId="exec-shared", invocationNum=0, modelOutput="reply 1a")
+          fire("Stop", tx1, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+          target_tx = tx2 if rotated else tx1
+          if flush_u2:
+            with target_tx.open("a", encoding="utf-8") as fh:
+              fh.write(
+                  json.dumps({
+                      "step_index": 0 if rotated else 2,
+                      "type": "USER_INPUT",
+                      "content": "continue",
+                  })
+                  + "\n"
+              )
+
+          t2 = fire(
+              "PostInvocation",
+              target_tx,
+              executionId="exec-shared",
+              invocationNum=0,
+              lastUserInput="continue",
+              modelOutput="reply 2x",
+          )
+          t2_llms = [
+              r for r in t2
+              if r["event_type"] == "LLM_RESPONSE" and r.get("invocation_id") == f"{cid}:inv-2"
+          ]
+          self.assertEqual(len(t2_llms), 1)
+
+  def test_empty_output_tool_only_turn2_post_invocation_never_matches_non_empty_turn1_step(
+      self,
+  ) -> None:
+    """An empty-output tool-only Turn 2 PostInvocation (modelOutput='',
+    modelThinking='') under a reused executionId must never match a non-empty
+    Turn 1 PLANNER_RESPONSE step in either metadata_only or full mode."""
+    ws = self.root / "ws_empty_tool_only_t2"
+    ws.mkdir(parents=True)
+    for mode in ("metadata_only", "full"):
+      with self.subTest(case=f"stopped_leading_slice_empty_t2_{mode}"):
+        env = self._hook_env(f"empty_t2_stop_{mode}", BQAA_PRIVACY_MODE=mode)
+        cid = f"conv-empty-t2-stop-{mode}"
+        tx = self.root / f"empty_t2_stop_{mode}.jsonl"
+        tx.write_text("", encoding="utf-8")
+
+        def fire(
+            ev: str,
+            _cid: str = cid,
+            _env: dict[str, str] = env,
+            _tx: Path = tx,
+            **extra: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tx),
+                  **extra,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire("PreInvocation", executionId="exec-shared", invocationNum=0, lastUserInput="u1")
+        tx.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+            + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1a"})
+            + "\n",
+            encoding="utf-8",
+        )
+        fire("PostInvocation", executionId="exec-shared", invocationNum=0, modelOutput="reply 1a")
+        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+        # Leading non-empty Turn 1 step + Turn 2 USER_INPUT flushed.
+        with tx.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "reply 1b-tail"})
+              + "\n"
+              + json.dumps({"step_index": 3, "type": "USER_INPUT", "content": "u2"})
+              + "\n"
+          )
+
+        # Tool-only Turn 2 PostInvocation with empty output/thinking must open inv-2.
+        t2_empty = fire(
+            "PostInvocation",
+            executionId="exec-shared",
+            invocationNum=1,
+            modelOutput="",
+            modelThinking="",
+        )
+        t2_ev = [(r["event_type"], r.get("invocation_id")) for r in t2_empty]
+        self.assertIn(("USER_MESSAGE_RECEIVED", f"{cid}:inv-2"), t2_ev)
+        self.assertIn(("LLM_RESPONSE", f"{cid}:inv-1"), t2_ev)
+
+      # Direct helper check: empty (modelOutput="", modelThinking="") never
+      # matches a non-empty step in _matches_consumed_transcript_step_in_memory.
+      with self.subTest(case=f"in_memory_helper_empty_no_wildcard_{mode}"):
+        import sanitize as sanitize_mod  # noqa: PLC0415
+        import transcript as transcript_mod  # noqa: PLC0415
+
+        tx_h = self.root / f"empty_helper_{mode}.jsonl"
+        tx_h.write_text(
+            json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "non-empty"})
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            hook_entrypoint._matches_consumed_transcript_step_in_memory(
+                str(tx_h),
+                tx_h.stat().st_size,
+                {1},
+                model_output="",
+                model_thinking="",
+                cur_telemetry={},
+                fallback_model="",
+                sanitize_mod=sanitize_mod,
+                transcript_mod=transcript_mod,
+            ),
+            set(),
+        )
+
+  def test_late_post_stop_flush_and_step_index_fb_dedup_prevent_duplicate_llm_responses(
+      self,
+  ) -> None:
+    """(a) Late PostInvocation flush after normal Stop deduplicates against
+    Turn 1's already-emitted hook_fallback; (b) unconsumed stepIndex-bearing
+    fallbacks do not shift next_prior_call_idx in _split_and_emit_undrained_prior_steps;
+    (c) trailing PLANNER_RESPONSE lacking step_index is not duplicated on
+    repeated late PostInvocation retries when the cursor rewinds."""
+    ws = self.root / "ws_late_flush_dedup_and_unidx"
+    ws.mkdir(parents=True)
+
+    # (a) Turn 1 emitted hook_fallback for Call 1 before Stop -> step 2 flushes
+    #     after Stop -> late Turn 1 PostInvocation(c=0) must NOT duplicate step 2.
+    with self.subTest(case="late_post_stop_flush_dedups_hook_fallback"):
+      env = self._hook_env("late_flush_fb_dedup", BQAA_PRIVACY_MODE="full")
+      cid = "conv-late-flush-fb-dedup"
+      tx = self.root / "late_flush_fb_dedup.jsonl"
+      tx.write_text("", encoding="utf-8")
+
+      def fire_a(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx),
+                **extra,
+            },
+            env=env,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      fire_a("PreInvocation", executionId="exec-1", invocationNum=0, lastUserInput="u1")
+      tx.write_text(
+          json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+          + "\n"
+          + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1a"})
+          + "\n",
+          encoding="utf-8",
+      )
+      fire_a("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="reply 1a")
+      # Call 1 emits hook_fallback before step 2 flushes.
+      p1_c1 = fire_a("PostInvocation", executionId="exec-1", invocationNum=1, modelOutput="reply 1b")
+      self.assertEqual(len([r for r in p1_c1 if r["event_type"] == "LLM_RESPONSE"]), 1)
+      fire_a("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      with tx.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "reply 1b"})
+            + "\n"
+        )
+      late_a = fire_a("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="reply 1a")
+      self.assertEqual([r for r in late_a if r["event_type"] == "LLM_RESPONSE"], [])
+
+    # (b) Unconsumed stepIdx-bearing fallback (c=1, p=2) does NOT shift
+    #     next_prior_call_idx so Call 1's hook_fallback still deduplicates step 2.
+    with self.subTest(case="unconsumed_stepidx_fb_does_not_shift_call_idx"):
+      env = self._hook_env("stepidx_fb_no_shift", BQAA_PRIVACY_MODE="full")
+      cid = "conv-stepidx-fb-no-shift"
+      tx = self.root / "stepidx_fb_no_shift.jsonl"
+      tx.write_text("", encoding="utf-8")
+
+      def fire_b(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx),
+                **extra,
+            },
+            env=env,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      fire_b("PreInvocation", executionId="exec-1", invocationNum=0, lastUserInput="u1")
+      tx.write_text(
+          json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+          + "\n"
+          + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1a"})
+          + "\n",
+          encoding="utf-8",
+      )
+      fire_b("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="reply 1a")
+      # Call 1 emits hook_fallback WITH explicit stepIdx=2 before step 2 flushes!
+      fire_b("PostInvocation", executionId="exec-1", invocationNum=1, stepIdx=2, modelOutput="reply 1b")
+      fire_b("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      with tx.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "reply 1b"})
+            + "\n"
+        )
+      pre2_b = fire_b("PreInvocation", executionId="exec-2", invocationNum=0, lastUserInput="u2")
+      self.assertEqual([r for r in pre2_b if r["event_type"] == "LLM_RESPONSE"], [])
+
+    # (c) Trailing PLANNER_RESPONSE lacking step_index followed by Turn 2
+    #     USER_INPUT is emitted once and NOT duplicated on repeated late retries.
+    with self.subTest(case="unindexed_trailing_step_not_duplicated_on_rewind_retry"):
+      env = self._hook_env("unidx_trail_nodup", BQAA_PRIVACY_MODE="full")
+      cid = "conv-unidx-trail-nodup"
+      tx = self.root / "unidx_trail_nodup.jsonl"
+      tx.write_text("", encoding="utf-8")
+
+      def fire_c(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx),
+                **extra,
+            },
+            env=env,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      fire_c("PreInvocation", executionId="exec-1", invocationNum=0, lastUserInput="u1")
+      tx.write_text(
+          json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+          + "\n"
+          + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1a"})
+          + "\n",
+          encoding="utf-8",
+      )
+      fire_c("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="reply 1a")
+      fire_c("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      with tx.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({"type": "PLANNER_RESPONSE", "content": "unindexed tail"})
+            + "\n"
+            + json.dumps({"step_index": 3, "type": "USER_INPUT", "content": "u2"})
+            + "\n"
+        )
+      late1 = fire_c("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="reply 1a")
+      self.assertEqual(
+          [(r["event_type"], r.get("invocation_id")) for r in late1],
+          [("LLM_RESPONSE", f"{cid}:inv-1")],
+      )
+      late2 = fire_c("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="reply 1a")
+      self.assertEqual(late2, [])
+      pre2_c = fire_c("PreInvocation", executionId="exec-2", invocationNum=0, lastUserInput="u2")
+      self.assertEqual(
+          [(r["event_type"], r.get("invocation_id")) for r in pre2_c],
+          [
+              ("USER_MESSAGE_RECEIVED", f"{cid}:inv-2"),
+              ("INVOCATION_STARTING", f"{cid}:inv-2"),
+          ],
+      )
+
+  def test_post_tool_use_active_rewrite_preserves_current_tool_meta_and_metadata_only_never_hashes_prefix(
+      self,
+  ) -> None:
+    """(a) Active mid-prefix rewrite before PostToolUse clears stale
+    step_tool_meta BEFORE populating the current tool's metadata and updates
+    pre_inv_step_baseline / turn_transcript_rotated; (b) under metadata_only
+    (even when transitioning from a full-mode state file), _transcript_prefix_digest_fd
+    is never invoked."""
+    ws = self.root / "ws_ptu_rewrite_and_no_hash"
+    ws.mkdir(parents=True)
+
+    # (a) PostToolUse active rewrite preserves current tool's metadata.
+    with self.subTest(case="post_tool_use_active_rewrite_keeps_current_meta"):
+      env = self._hook_env("ptu_active_rw", BQAA_PRIVACY_MODE="full")
+      cid = "conv-ptu-active-rw"
+      tx = self.root / "ptu_active_rw.jsonl"
+      pad_a = "A" * 350
+      pad_b = "B" * 350
+      mid_v1 = "M" * 300
+      mid_v2 = "N" * 300
+      h_l = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": pad_a}) + "\n"
+      m_l1 = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": mid_v1}) + "\n"
+      m_l2 = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": mid_v2}) + "\n"
+      t_l = json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": pad_b}) + "\n"
+      tx.write_text(h_l + m_l1 + t_l, encoding="utf-8")
+
+      def fire_p(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx),
+                **extra,
+            },
+            env=env,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      fire_p("PreInvocation", executionId="exec-1", invocationNum=0, initialNumSteps=3, lastUserInput=pad_a)
+      # Rewrite active transcript mid-prefix in place before PostToolUse(stepIdx=5).
+      with open(tx, "r+b") as fh:
+        fh.seek(0)
+        fh.write((h_l + m_l2 + t_l).encode("utf-8"))
+        fh.truncate()
+      fire_p(
+          "PostToolUse",
+          stepIdx=5,
+          toolCall={"id": "tc-5", "name": "run_sql"},
+          result="ok",
+      )
+      st_ptu = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+      self.assertEqual(st_ptu.get("pre_inv_step_baseline"), 0)
+      self.assertTrue(st_ptu.get("turn_transcript_rotated"))
+      self.assertEqual(
+          (st_ptu.get("step_tool_meta") or {}).get("5", {}).get("tool_name"),
+          "run_sql",
+      )
+      self.assertEqual(
+          (st_ptu.get("step_tool_meta") or {}).get("5", {}).get("tool_call_id"),
+          "tc-5",
+      )
+
+    # (b) Transitioning from full -> metadata_only never calls _transcript_prefix_digest_fd.
+    with self.subTest(case="metadata_only_never_calls_prefix_digest_fd"):
+      env_f = self._hook_env("meta_no_hash_call", BQAA_PRIVACY_MODE="full")
+      env_m = {**env_f, "BQAA_PRIVACY_MODE": "metadata_only"}
+      cid_m = "conv-meta-no-hash-call"
+      tx_m1 = self.root / "meta_no_hash_1.jsonl"
+      tx_m2 = self.root / "meta_no_hash_2.jsonl"
+      tx_m1.write_text(
+          json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+          + "\n"
+          + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "r1"})
+          + "\n",
+          encoding="utf-8",
+      )
+      tx_m2.write_text(
+          json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u2"}) + "\n",
+          encoding="utf-8",
+      )
+
+      def fire_m(ev: str, tx: Path, env: dict[str, str], **extra: object) -> None:
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_m,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx),
+                **extra,
+            },
+            env=env,
+            enqueue_fn=lambda _c, _r: None,
+            drainer_fn=lambda _c: False,
+        )
+
+      # Seed full-mode state with an active digest on disk.
+      fire_m("PreInvocation", tx_m1, env_f, executionId="exec-1", invocationNum=0, lastUserInput="u1")
+      fire_m("Stop", tx_m1, env_f, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+      # Now switch to metadata_only: _transcript_prefix_digest_fd must NEVER be called.
+      with mock.patch.object(
+          hook_entrypoint,
+          "_transcript_prefix_digest_fd",
+          wraps=hook_entrypoint._transcript_prefix_digest_fd,
+      ) as spy_digest:
+        fire_m("PreInvocation", tx_m2, env_m, executionId="exec-2", invocationNum=0, lastUserInput="u2")
+        fire_m("PostInvocation", tx_m2, env_m, executionId="exec-2", invocationNum=0, modelOutput="r2")
+        fire_m("Stop", tx_m2, env_m, executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+      self.assertEqual(spy_digest.call_count, 0)
+
+  def test_call0_llm_error_then_call1_hook_fallback_deduplicates_post_stop_step2(
+      self,
+  ) -> None:
+    """When Call 0 emits an LLM_ERROR (step 1 ERROR_MESSAGE) and Call 1 emits a
+    hook_fallback before Stop, Stop must persist Call 0's emitted call index so
+    Turn 2 PreInvocation starts next_prior_call_idx at 1 and deduplicates
+    Call 1's post-Stop PLANNER_RESPONSE in both full and metadata_only modes."""
+    ws = self.root / "ws_call0_err_call1_fb"
+    ws.mkdir(parents=True)
+    for mode in ("full", "metadata_only"):
+      with self.subTest(mode=mode):
+        env = self._hook_env(f"c0_err_c1_fb_{mode}", BQAA_PRIVACY_MODE=mode)
+        cid = f"conv-c0-err-c1-fb-{mode}"
+        tx = self.root / f"c0_err_c1_fb_{mode}.jsonl"
+        tx.write_text("", encoding="utf-8")
+
+        def fire(
+            ev: str,
+            _cid: str = cid,
+            _env: dict[str, str] = env,
+            _tx: Path = tx,
+            **extra: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tx),
+                  **extra,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire("PreInvocation", executionId="exec-1", invocationNum=0, lastUserInput="u1")
+        tx.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+            + "\n"
+            + json.dumps({
+                "step_index": 1,
+                "type": "ERROR_MESSAGE",
+                "error": "RESOURCE_EXHAUSTED: 429",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        fire("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="")
+        fire("PreInvocation", executionId="exec-1", invocationNum=1, lastUserInput="u1")
+        p1_c1 = fire(
+            "PostInvocation",
+            executionId="exec-1",
+            invocationNum=1,
+            modelOutput="recovered answer",
+        )
+        self.assertEqual(len([r for r in p1_c1 if r["event_type"] == "LLM_RESPONSE"]), 1)
+        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        with tx.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 2,
+                  "type": "PLANNER_RESPONSE",
+                  "content": "recovered answer",
+              })
+              + "\n"
+          )
+        pre2 = fire("PreInvocation", executionId="exec-2", invocationNum=0, lastUserInput="u2")
+        inv1_llms = [
+            r for r in pre2
+            if r["event_type"] == "LLM_RESPONSE" and r.get("invocation_id") == f"{cid}:inv-1"
+        ]
+        self.assertEqual(inv1_llms, [])
+
+  def test_empty_output_tool_only_turn2_inv0_not_matched_in_stopped_or_active_state(
+      self,
+  ) -> None:
+    """An empty-output tool-only Turn 2 PostInvocation(invocationNum=0,
+    modelOutput='', modelThinking='') under a reused executionId must not
+    match a non-empty Turn 1 completed call in either stopped state (after
+    Turn 2 USER_INPUT flushes) or active Turn 2 (PreInvocation omitted
+    executionId), across both full and metadata_only modes."""
+    ws = self.root / "ws_empty_tool_only_inv0"
+    ws.mkdir(parents=True)
+    for mode in ("full", "metadata_only"):
+      # (a) Stopped state after Turn 2 USER_INPUT flushed -> opens inv-2.
+      with self.subTest(case=f"stopped_after_u2_inv0_{mode}"):
+        env = self._hook_env(f"empty_inv0_stop_{mode}", BQAA_PRIVACY_MODE=mode)
+        cid = f"conv-empty-inv0-stop-{mode}"
+        tx = self.root / f"empty_inv0_stop_{mode}.jsonl"
+        tx.write_text("", encoding="utf-8")
+
+        def fire_s(
+            ev: str,
+            _cid: str = cid,
+            _env: dict[str, str] = env,
+            _tx: Path = tx,
+            **extra: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tx),
+                  **extra,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire_s("PreInvocation", executionId="exec-shared", invocationNum=0, lastUserInput="u1")
+        tx.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+            + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1a"})
+            + "\n",
+            encoding="utf-8",
+        )
+        fire_s("PostInvocation", executionId="exec-shared", invocationNum=0, modelOutput="reply 1a")
+        fire_s("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        with tx.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "u2"})
+              + "\n"
+          )
+        t2_s = fire_s(
+            "PostInvocation",
+            executionId="exec-shared",
+            invocationNum=0,
+            modelOutput="",
+            modelThinking="",
+        )
+        self.assertIn(
+            ("USER_MESSAGE_RECEIVED", f"{cid}:inv-2"),
+            [(r["event_type"], r.get("invocation_id")) for r in t2_s],
+        )
+
+      # (b) Active Turn 2 (PreInvocation omitted executionId, before tool_calls
+      #     step flushes) -> PostInvocation(invNum=0, modelOutput="") sets
+      #     turn_had_post_inv=True instead of being suppressed as a Turn 1 retry.
+      with self.subTest(case=f"active_turn2_inv0_{mode}"):
+        env = self._hook_env(f"empty_inv0_act_{mode}", BQAA_PRIVACY_MODE=mode)
+        cid = f"conv-empty-inv0-act-{mode}"
+        tx = self.root / f"empty_inv0_act_{mode}.jsonl"
+        tx.write_text("", encoding="utf-8")
+
+        def fire_a(
+            ev: str,
+            _cid: str = cid,
+            _env: dict[str, str] = env,
+            _tx: Path = tx,
+            **extra: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tx),
+                  **extra,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire_a("PreInvocation", executionId="exec-shared", invocationNum=0, lastUserInput="u1")
+        tx.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+            + "\n"
+            + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1a"})
+            + "\n",
+            encoding="utf-8",
+        )
+        fire_a("PostInvocation", executionId="exec-shared", invocationNum=0, modelOutput="reply 1a")
+        fire_a("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        fire_a("PreInvocation", invocationNum=0, lastUserInput="u2")
+        fire_a(
+            "PostInvocation",
+            executionId="exec-shared",
+            invocationNum=0,
+            modelOutput="",
+            modelThinking="",
+        )
+        st_a = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+        self.assertTrue(st_a.get("turn_had_post_inv"))
+
+  def test_metadata_only_repeated_prompt_same_len_turn2_after_pre_flush_hook_fallback(
+      self,
+  ) -> None:
+    """Under metadata_only, when Turn 1 emitted a pre-flush hook_fallback (c=0,
+    no 'p') and step 1 ('reply 1a', 8B) flushed before Stop, a genuine Turn 2
+    reusing executionId and repeating 'continue' with distinct 8B text
+    ('reply 2x') must open inv-2 rather than matching matched_same_turn_fb or
+    the p-less fallback record, while an actual Turn 1 retry ('reply 1a') is
+    still suppressed and _transcript_prefix_digest_fd is never called."""
+    ws = self.root / "ws_meta_rep_after_preflush_fb"
+    ws.mkdir(parents=True)
+
+    for label, t2_out, expect_inv2 in (
+        ("distinct_8b_opens_inv2", "reply 2x", True),
+        ("actual_retry_suppressed", "reply 1a", False),
+    ):
+      with self.subTest(case=label):
+        env = self._hook_env(f"meta_pffb_{label}", BQAA_PRIVACY_MODE="metadata_only")
+        cid = f"conv-meta-pffb-{label}"
+        tx = self.root / f"meta_pffb_{label}.jsonl"
+        tx.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "continue"})
+            + "\n",
+            encoding="utf-8",
+        )
+
+        def fire(
+            ev: str,
+            _cid: str = cid,
+            _env: dict[str, str] = env,
+            _tx: Path = tx,
+            **extra: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tx),
+                  **extra,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        with mock.patch.object(
+            hook_entrypoint,
+            "_transcript_prefix_digest_fd",
+            wraps=hook_entrypoint._transcript_prefix_digest_fd,
+        ) as spy_dig:
+          fire("PreInvocation", executionId="exec-shared", invocationNum=0, lastUserInput="continue")
+          # Pre-flush hook_fallback (writes c=0 p-less record + recent_fallbacks).
+          fire("PostInvocation", executionId="exec-shared", invocationNum=0, modelOutput="reply 1a")
+          # Step 1 flushes BEFORE Stop.
+          with tx.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "reply 1a"})
+                + "\n"
+            )
+          fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+          out_t2 = fire(
+              "PostInvocation",
+              executionId="exec-shared",
+              invocationNum=0,
+              lastUserInput="continue",
+              modelOutput=t2_out,
+          )
+        self.assertEqual(spy_dig.call_count, 0)
+        llms = [(r["event_type"], r.get("invocation_id")) for r in out_t2 if r["event_type"] == "LLM_RESPONSE"]
+        if expect_inv2:
+          self.assertEqual(llms, [("LLM_RESPONSE", f"{cid}:inv-2")])
+        else:
+          self.assertEqual(llms, [])
+        st_txt = self._state_file(env).read_text(encoding="utf-8")
+        self.assertNotIn("reply 1a", st_txt)
+        self.assertNotIn("reply 2x", st_txt)
+        self.assertEqual(json.loads(st_txt).get("transcript_prefix_digest"), "")
+
+  def test_call0_llm_error_skipping_post_invocation_then_call1_hook_fallback_dedups_step2(
+      self,
+  ) -> None:
+    """When Call 0 fails with an RPC ERROR_MESSAGE WITHOUT firing
+    PostInvocation(0), PreInvocation(1) tails step 1 as LLM_ERROR (adding 1 to
+    emitted_planner_steps while emitted_planner_call_indices stays empty), and
+    Call 1 emits a hook_fallback(c=1) before Stop, Stop must persist 'et' on
+    last_stopped_turn (preserved through _sanitize_last_stopped_turn) so Turn 2
+    PreInvocation starts next_prior_call_idx at 1 and deduplicates post-Stop
+    step 2 in both full and metadata_only modes."""
+    import state as state_mod  # noqa: PLC0415
+
+    ws = self.root / "ws_call0_err_no_post_call1_fb"
+    ws.mkdir(parents=True)
+    for mode in ("full", "metadata_only"):
+      with self.subTest(mode=mode):
+        env = self._hook_env(f"c0_err_nopost_{mode}", BQAA_PRIVACY_MODE=mode)
+        cid = f"conv-c0-err-nopost-{mode}"
+        tx = self.root / f"c0_err_nopost_{mode}.jsonl"
+        tx.write_text("", encoding="utf-8")
+
+        def fire(
+            ev: str,
+            _cid: str = cid,
+            _env: dict[str, str] = env,
+            _tx: Path = tx,
+            **extra: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tx),
+                  **extra,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire("PreInvocation", executionId="exec-1", invocationNum=0, lastUserInput="u1")
+        tx.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+            + "\n"
+            + json.dumps({
+                "step_index": 1,
+                "type": "ERROR_MESSAGE",
+                "error": "RESOURCE_EXHAUSTED: 429",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        # Call 0 skips PostInvocation(0) and retries directly with PreInvocation(1).
+        fire("PreInvocation", executionId="exec-1", invocationNum=1, lastUserInput="u1")
+        p1_c1 = fire(
+            "PostInvocation",
+            executionId="exec-1",
+            invocationNum=1,
+            modelOutput="recovered answer",
+        )
+        self.assertEqual(len([r for r in p1_c1 if r["event_type"] == "LLM_RESPONSE"]), 1)
+        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+        st_stop = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+
+        with tx.open("a", encoding="utf-8") as fh:
+          fh.write(
+              json.dumps({
+                  "step_index": 2,
+                  "type": "PLANNER_RESPONSE",
+                  "content": "recovered answer",
+              })
+              + "\n"
+          )
+        pre2 = fire("PreInvocation", executionId="exec-2", invocationNum=0, lastUserInput="u2")
+        inv1_llms = [
+            r for r in pre2
+            if r["event_type"] == "LLM_RESPONSE" and r.get("invocation_id") == f"{cid}:inv-1"
+        ]
+        self.assertEqual(inv1_llms, [])
+        self.assertEqual(st_stop["last_stopped_turn"].get("et"), 1)
+        san_lst = state_mod._sanitize_last_stopped_turn(
+            st_stop["last_stopped_turn"], privacy_mode=mode
+        )
+        self.assertEqual(san_lst.get("et"), 1)
+
+  def test_metadata_only_unflushed_call1_hook_fallback_omitted_inv_num_retry_not_contaminated_by_call0(
+      self,
+  ) -> None:
+    """When Call 0's tool-calling step 1 flushed before Stop while Call 1's
+    hook_fallback (c=1, no 'p', still pending) never flushed, repeated
+    omitted-invocationNum retries of Call 1 under metadata_only (and full) must
+    not be contaminated by Call 0's step 1 in sibling_ps and must suppress
+    cleanly without emitting fresh duplicate LLM_RESPONSE rows."""
+    ws = self.root / "ws_meta_call1_omitted_inv_retry"
+    ws.mkdir(parents=True)
+    for mode in ("metadata_only", "full"):
+      with self.subTest(mode=mode):
+        env = self._hook_env(f"meta_c1_omitted_{mode}", BQAA_PRIVACY_MODE=mode)
+        cid = f"conv-meta-c1-omitted-{mode}"
+        tx = self.root / f"meta_c1_omitted_{mode}.jsonl"
+        tx.write_text("", encoding="utf-8")
+
+        def fire(
+            ev: str,
+            _cid: str = cid,
+            _env: dict[str, str] = env,
+            _tx: Path = tx,
+            **extra: object,
+        ) -> list[dict[str, object]]:
+          out: list[dict[str, object]] = []
+          hook_entrypoint.handle_hook(
+              ev,
+              {
+                  "conversationId": _cid,
+                  "workspacePaths": [str(ws)],
+                  "transcriptPath": str(_tx),
+                  **extra,
+              },
+              env=_env,
+              enqueue_fn=lambda _c, r: out.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+          return out
+
+        fire("PreInvocation", executionId="exec-1", lastUserInput="u1")
+        tx.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+            + "\n"
+            + json.dumps({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "content": "reply 1a",
+                "tool_calls": [{"id": "tc1", "name": "read_file", "args": {}}],
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        fire(
+            "PostToolUse",
+            stepIdx=2,
+            toolCall={"id": "tc1", "name": "read_file"},
+            result="ok",
+        )
+        p1_c1 = fire(
+            "PostInvocation",
+            executionId="exec-1",
+            invocationNum=1,
+            modelOutput="reply 1b",
+        )
+        self.assertEqual(len([r for r in p1_c1 if r["event_type"] == "LLM_RESPONSE"]), 1)
+        c1_eid = [r for r in p1_c1 if r["event_type"] == "LLM_RESPONSE"][0]["event_id"]
+        fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+        # Repeated omitted-invocationNum retries must suppress cleanly (no fresh
+        # duplicate event_ids emitted on every retry).
+        r1 = fire(
+            "PostInvocation",
+            executionId="exec-1",
+            lastUserInput="u1",
+            modelOutput="reply 1b",
+        )
+        r2 = fire(
+            "PostInvocation",
+            executionId="exec-1",
+            lastUserInput="u1",
+            modelOutput="reply 1b",
+        )
+        self.assertEqual(r1, [])
+        self.assertEqual(r2, [])
+
+        # Indexed invocationNum=1 retry keeps the exact deterministic event_id
+        # of Call 1's hook fallback (never allocates a brand-new event_id).
+        r_idx = fire(
+            "PostInvocation",
+            executionId="exec-1",
+            invocationNum=1,
+            lastUserInput="u1",
+            modelOutput="reply 1b",
+        )
+        self.assertTrue(
+            all(r["event_id"] == c1_eid for r in r_idx if r["event_type"] == "LLM_RESPONSE")
+        )
+
 
 if __name__ == "__main__":
   unittest.main()

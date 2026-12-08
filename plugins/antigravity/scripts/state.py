@@ -248,6 +248,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "backlog_post_inv_seen": False,
       "turn_had_post_inv": False,
       "turn_had_tx_planner": False,
+      "turn_emitted_tx_count": 0,
       "turn_transcript_rotated": False,
       "turn_user_hash": "",
       "turn_execution_id": "",
@@ -467,6 +468,18 @@ def _sanitize_last_stopped_turn(
   raw_en = raw.get("en")
   if isinstance(raw_en, int) and not isinstance(raw_en, bool) and raw_en > 0:
     clean_lst["en"] = raw_en
+  raw_ec = raw.get("ec")
+  if isinstance(raw_ec, list):
+    clean_ec = sorted({
+        int(x)
+        for x in raw_ec
+        if isinstance(x, int) and not isinstance(x, bool) and x >= 0
+    })[-32:]
+    if clean_ec:
+      clean_lst["ec"] = clean_ec
+  raw_et = raw.get("et")
+  if isinstance(raw_et, int) and not isinstance(raw_et, bool) and raw_et > 0:
+    clean_lst["et"] = raw_et
   return clean_lst
 
 
@@ -1107,6 +1120,13 @@ def _read_replay_file(
   turn_had_tx = parsed.get("turn_had_tx_planner")
   if isinstance(turn_had_tx, bool):
     merged["turn_had_tx_planner"] = turn_had_tx
+  turn_emitted_tx = parsed.get("turn_emitted_tx_count")
+  if (
+      isinstance(turn_emitted_tx, int)
+      and not isinstance(turn_emitted_tx, bool)
+      and turn_emitted_tx >= 0
+  ):
+    merged["turn_emitted_tx_count"] = turn_emitted_tx
   turn_tx_rotated = parsed.get("turn_transcript_rotated")
   if isinstance(turn_tx_rotated, bool):
     merged["turn_transcript_rotated"] = turn_tx_rotated
@@ -1517,6 +1537,14 @@ def _read_state_file(
   merged["turn_had_post_inv"] = bool(merged.get("turn_had_post_inv") is True)
   merged["turn_had_tx_planner"] = bool(
       merged.get("turn_had_tx_planner") is True
+  )
+  raw_turn_tx_cnt = merged.get("turn_emitted_tx_count")
+  merged["turn_emitted_tx_count"] = (
+      int(raw_turn_tx_cnt)
+      if isinstance(raw_turn_tx_cnt, int)
+      and not isinstance(raw_turn_tx_cnt, bool)
+      and raw_turn_tx_cnt >= 0
+      else 0
   )
   merged["turn_transcript_rotated"] = bool(
       merged.get("turn_transcript_rotated") is True
@@ -3893,6 +3921,14 @@ def _build_replay_checkpoint(
   )
   turn_had_post_inv = bool(raw_state.get("turn_had_post_inv") is True)
   turn_had_tx_planner = bool(raw_state.get("turn_had_tx_planner") is True)
+  raw_turn_emitted_tx = raw_state.get("turn_emitted_tx_count")
+  turn_emitted_tx_count = (
+      int(raw_turn_emitted_tx)
+      if isinstance(raw_turn_emitted_tx, int)
+      and not isinstance(raw_turn_emitted_tx, bool)
+      and raw_turn_emitted_tx >= 0
+      else 0
+  )
   turn_transcript_rotated = bool(
       raw_state.get("turn_transcript_rotated") is True
   )
@@ -3911,6 +3947,7 @@ def _build_replay_checkpoint(
       and not backlog_post
       and not turn_had_post_inv
       and not turn_had_tx_planner
+      and turn_emitted_tx_count == 0
       and not turn_transcript_rotated
       and not last_stopped_turn
       and reply_bytes == 0
@@ -3964,6 +4001,7 @@ def _build_replay_checkpoint(
       "backlog_post_inv_seen": backlog_post,
       "turn_had_post_inv": turn_had_post_inv,
       "turn_had_tx_planner": turn_had_tx_planner,
+      "turn_emitted_tx_count": turn_emitted_tx_count,
       "turn_transcript_rotated": turn_transcript_rotated,
       "turn_user_hash": turn_user_hash,
       "turn_execution_id": turn_execution_id,
