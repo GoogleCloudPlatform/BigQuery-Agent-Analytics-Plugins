@@ -3642,7 +3642,9 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
         #    decoy/sibling (idx=9950) must resolve via Pass 3's interleaved
         #    [max_seen_idx + 1, max_seen_idx + 64] window (active for <= 3
         #    candidates) well under the 8192-probe cap.
-        with self.subTest(case="pass2_max_seen_idx_window_idx0_total10000_decoy9950"):
+        with self.subTest(
+            case="pass3_interleaved_max_seen_idx_window_idx0_total10000_decoy9950"
+        ):
             bid = "bid:legacy/maxseen10k"
             clean_bid = "bidlegacymaxseen10k"
             old_total = 10000
@@ -3733,45 +3735,45 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
         #     and high-len(rows) batches leaving < 192 probes entering Pass 3.
         for label, bid, clean_bid, surv_idxs, decoy_idxs, old_total, n_rows in (
             (
-                "pass2c_budget_regression_idx0_100_t4196",
-                "bid:legacy/pass2c-budget-regression",
-                "bidlegacypass2c-budget-regression",
+                "pass3_interleave_budget_idx0_100_t4196",
+                "bid:legacy/pass3-interleave-budget-0-100",
+                "bidlegacypass3-interleave-budget-0-100",
                 [0, 100],
                 [],
                 4196,
                 1,
             ),
             (
-                "pass2_maxseen_budget_idx100_200_t4296",
-                "bid:legacy/pass2-budget-100-200",
-                "bidlegacypass2-budget-100-200",
+                "pass3_interleave_budget_idx100_200_t4296",
+                "bid:legacy/pass3-interleave-budget-100-200",
+                "bidlegacypass3-interleave-budget-100-200",
                 [100, 200],
                 [],
                 4296,
                 1,
             ),
             (
-                "pass2c_budget_idx0_9950_t14046",
-                "bid:legacy/pass2c-budget-0-9950",
-                "bidlegacypass2c-budget-0-9950",
+                "pass3_interleave_budget_idx0_9950_t14046",
+                "bid:legacy/pass3-interleave-budget-0-9950",
+                "bidlegacypass3-interleave-budget-0-9950",
                 [0, 9950],
                 [],
                 14046,
                 1,
             ),
             (
-                "pass2c_budget_three_siblings_0_100_200_t2931",
-                "bid:legacy/pass2c-budget-3sib",
-                "bidlegacypass2c-budget-3sib",
+                "pass3_interleave_budget_three_siblings_0_100_200_t2931",
+                "bid:legacy/pass3-interleave-budget-3sib",
+                "bidlegacypass3-interleave-budget-3sib",
                 [0, 100, 200],
                 [],
                 2931,
                 1,
             ),
             (
-                "pass2c_budget_low0_decoy100_t4096",
-                "bid:legacy/pass2c-budget-low0-d100",
-                "bidlegacypass2c-budget-low0-d100",
+                "pass3_interleave_budget_low0_decoy100_t4096",
+                "bid:legacy/pass3-interleave-budget-low0-d100",
+                "bidlegacypass3-interleave-budget-low0-d100",
                 [0],
                 [100],
                 4096,
@@ -3883,6 +3885,80 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                         f"Legacy survivor {sp.name} left uncleaned under {label}",
                     )
                 self.assertTrue(all(dp.exists() for dp in decoy_paths))
+
+        # 4d. Interleaved max_seen_idx pigeonhole boundary under the fixed
+        #     8192-probe cap: with len(rows)=1, idx=0, and colliding-prefix
+        #     decoy idx=4096, Pass 1 (64) + Pass 2 (64) leave 8064 Pass-3
+        #     probes (4032 turns/slot). Spending 64 of slot 1's turns on
+        #     [4097..4160] leaves slot 1 with 3968 contiguous Pass-3 turns
+        #     above 64 (exact reach 4032), so old_total=4032 cleans while
+        #     old_total=4096 stops at the 8192-probe cap.
+        for label, bid, clean_bid, old_total, expect_cleaned in (
+            (
+                "pass3_interleave_decoy4096_boundary_t4032_cleans",
+                "bid:legacy/decoy4096-b4032",
+                "bidlegacydecoy4096-b4032",
+                4032,
+                True,
+            ),
+            (
+                "pass3_interleave_decoy4096_boundary_t4096_bounded_at_8192",
+                "bid:legacy/decoy4096-b4096",
+                "bidlegacydecoy4096-b4096",
+                4096,
+                False,
+            ),
+        ):
+            with self.subTest(case=label):
+                surv_dig = hashlib.sha256(
+                    f"{bid}:0:{old_total}".encode("utf-8")
+                ).hexdigest()[:16]
+                surv_p = dest / f"{clean_bid}-b000-{surv_dig}.json"
+                surv_p.write_text(
+                    json.dumps({"version": 1, "rows": [{"event_id": "old-0"}]}),
+                    encoding="utf-8",
+                )
+                decoy_dig = hashlib.sha256(
+                    b"other!batch:4096:999999"
+                ).hexdigest()[:16]
+                decoy_p = dest / f"{clean_bid}-b4096-{decoy_dig}.json"
+                decoy_p.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+
+                legacy_probe_hashes = [0]
+                real_sha256 = spool.hashlib.sha256
+                bid_prefix = f"{bid}:".encode("utf-8")
+
+                def _count_boundary_sha256(
+                    data: bytes = b"",
+                    *,
+                    _real: Any = real_sha256,
+                    _prefix: bytes = bid_prefix,
+                    _cnt: list[int] = legacy_probe_hashes,
+                ) -> Any:
+                    if isinstance(data, (bytes, bytearray)) and data.startswith(_prefix):
+                        if data.count(b":") >= 3:
+                            _cnt[0] += 1
+                    return _real(data)
+
+                with mock.patch.object(
+                    spool.hashlib, "sha256", side_effect=_count_boundary_sha256
+                ):
+                    published = spool.enqueue_rows(
+                        self.cfg, [make_sample_row(f"evt-{label}")], batch_id=bid
+                    )
+                self.assertEqual(len(published), 1)
+                self.assertEqual(legacy_probe_hashes[0], 8192)
+                self.assertTrue(decoy_p.exists())
+                if expect_cleaned:
+                    self.assertFalse(
+                        surv_p.exists(),
+                        f"Legacy survivor {surv_p.name} left uncleaned at boundary old_total={old_total}",
+                    )
+                else:
+                    self.assertTrue(
+                        surv_p.exists(),
+                        f"Expected old_total={old_total} to stay bounded at 8192-probe cap",
+                    )
 
         # 5. Pass 2b default-range resume isolation: Pass 3 (including its
         #    interleaved max_seen_idx window) starts above
