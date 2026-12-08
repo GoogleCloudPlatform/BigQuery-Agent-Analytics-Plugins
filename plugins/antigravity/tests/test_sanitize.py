@@ -9789,7 +9789,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("upper_alnum_underscore_9", 'X-Api-Key: secret123\nstatus=401 err="error: SECRET_99"', "SECRET_99"),
         ("upper_hex_8", 'X-Api-Key: secret123\nstatus=401 err="error: A1B2C3D4"', "A1B2C3D4"),
         ("md_bold_otp", 'X-Api-Key: secret123\nstatus=401 err="otp **987654**"', "987654"),
-        ("hash_prefixed_otp", 'X-Api-Key: secret123\nstatus=401 err="pin #987654"', "987654"),
+        ("hash_prefixed_otp", 'X-Api-Key: secret123\nstatus=401 err="pin ' + "#" + '987654"', "987654"),
         ("md_italic_upper", 'X-Api-Key: secret123\nstatus=401 err="error: *SUPERSECRET*"', "SUPERSECRET"),
         ("dollar_prefixed_upper", 'X-Api-Key: secret123\nstatus=401 err="env $SECRET99"', "SECRET99"),
         ("pipe_wrapped_otp", 'X-Api-Key: secret123\nstatus=401 err="pipe |987654|"', "987654"),
