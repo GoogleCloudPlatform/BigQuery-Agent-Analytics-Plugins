@@ -76,6 +76,13 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
   time with `QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY timestamp ASC) = 1`
   (or `COUNT(DISTINCT event_id)`), and avoid running offline `import` on
   conversations already captured live.
+- **Large-transcript prefix & retry cap (8 MiB)**: To keep hook latency bounded,
+  full-prefix rewrite digests (`v2:`) and ephemeral in-memory consumed-step
+  retry verification read at most **8 MiB** of the already-tailed transcript
+  prefix. Above **8 MiB**, prefix checks fall back to sampled head/middle/tail
+  windows (`v2s:`) and consumed-step retry matching returns empty, so a very
+  large transcript can miss a same-length mid-prefix rewrite outside the sampled
+  windows or fail to suppress a delayed retry.
 
 ## Prerequisites
 
