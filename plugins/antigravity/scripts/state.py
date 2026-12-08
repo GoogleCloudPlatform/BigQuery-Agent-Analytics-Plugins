@@ -248,6 +248,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "backlog_post_inv_seen": False,
       "turn_had_post_inv": False,
       "turn_had_tx_planner": False,
+      "turn_emitted_tx_count": 0,
       "turn_transcript_rotated": False,
       "turn_user_hash": "",
       "turn_execution_id": "",
@@ -464,6 +465,21 @@ def _sanitize_last_stopped_turn(
   raw_tx = raw.get("tx")
   if _is_hex_hash(raw_tx):
     clean_lst["tx"] = str(raw_tx)
+  raw_en = raw.get("en")
+  if isinstance(raw_en, int) and not isinstance(raw_en, bool) and raw_en > 0:
+    clean_lst["en"] = raw_en
+  raw_ec = raw.get("ec")
+  if isinstance(raw_ec, list):
+    clean_ec = sorted({
+        int(x)
+        for x in raw_ec
+        if isinstance(x, int) and not isinstance(x, bool) and x >= 0
+    })[-32:]
+    if clean_ec:
+      clean_lst["ec"] = clean_ec
+  raw_et = raw.get("et")
+  if isinstance(raw_et, int) and not isinstance(raw_et, bool) and raw_et > 0:
+    clean_lst["et"] = raw_et
   return clean_lst
 
 
@@ -743,11 +759,25 @@ def _sanitize_prior_transcript_path_hashes(raw: Any) -> list[str]:
   return out[-_MAX_PRIOR_TRANSCRIPT_PATH_HASHES:]
 
 
+def _is_valid_prefix_digest(val: Any) -> bool:
+  """True for versioned full/sampled prefix digests (`v2:`/`v2s:` + 16 hex) or legacy 16-hex digests."""
+  if not isinstance(val, str) or not val:
+    return False
+  for prefix in ("v2:", "v2s:"):
+    if val.startswith(prefix):
+      rest = val[len(prefix) :]
+      return len(rest) == 16 and _is_hex_hash(rest)
+  return len(val) == 16 and _is_hex_hash(val)
+
+
 def _sanitize_prior_transcript_offsets(
     raw: Any,
+    *,
+    privacy_mode: str | None = None,
 ) -> dict[str, int | dict[str, int | str]]:
   if not isinstance(raw, dict):
     return {}
+  strip_digest = privacy_mode == "metadata_only"
   out: dict[str, int | dict[str, int | str]] = {}
   for k, v in raw.items():
     if not _is_hex_hash(k):
@@ -760,7 +790,11 @@ def _sanitize_prior_transcript_offsets(
       raw_off = v.get("o")
       raw_ino = v.get("i", 0)
       raw_dig = v.get("d")
-      has_dig = "d" in v and raw_dig not in (None, "")
+      has_dig = (
+          (not strip_digest)
+          and ("d" in v and raw_dig not in (None, ""))
+          and _is_valid_prefix_digest(raw_dig)
+      )
       if (
           isinstance(raw_off, int)
           and not isinstance(raw_off, bool)
@@ -768,10 +802,6 @@ def _sanitize_prior_transcript_offsets(
           and isinstance(raw_ino, int)
           and not isinstance(raw_ino, bool)
           and raw_ino >= 0
-          and (
-              not has_dig
-              or (_is_hex_hash(raw_dig) and len(str(raw_dig)) == 16)
-          )
       ):
         entry: dict[str, int | str] = {"o": raw_off}
         if raw_ino > 0:
@@ -1024,7 +1054,7 @@ def _read_replay_file(
   if isinstance(inode, int) and not isinstance(inode, bool) and inode >= 0:
     merged["transcript_inode"] = inode
   prefix_dig = parsed.get("transcript_prefix_digest")
-  if _is_hex_hash(prefix_dig) and len(str(prefix_dig)) == 16:
+  if privacy_mode != "metadata_only" and _is_valid_prefix_digest(prefix_dig):
     merged["transcript_prefix_digest"] = str(prefix_dig)
   tpath_hash = parsed.get("transcript_path_hash")
   if _is_hex_hash(tpath_hash):
@@ -1033,7 +1063,8 @@ def _read_replay_file(
       parsed.get("prior_transcript_path_hashes")
   )
   merged["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
-      parsed.get("prior_transcript_offsets")
+      parsed.get("prior_transcript_offsets"),
+      privacy_mode=privacy_mode,
   )
   merged["prior_tx_user_hashes"] = _sanitize_prior_tx_meta(
       parsed.get("prior_tx_user_hashes")
@@ -1089,6 +1120,13 @@ def _read_replay_file(
   turn_had_tx = parsed.get("turn_had_tx_planner")
   if isinstance(turn_had_tx, bool):
     merged["turn_had_tx_planner"] = turn_had_tx
+  turn_emitted_tx = parsed.get("turn_emitted_tx_count")
+  if (
+      isinstance(turn_emitted_tx, int)
+      and not isinstance(turn_emitted_tx, bool)
+      and turn_emitted_tx >= 0
+  ):
+    merged["turn_emitted_tx_count"] = turn_emitted_tx
   turn_tx_rotated = parsed.get("turn_transcript_rotated")
   if isinstance(turn_tx_rotated, bool):
     merged["turn_transcript_rotated"] = turn_tx_rotated
@@ -1382,12 +1420,13 @@ def _read_state_file(
       merged.get("prior_transcript_path_hashes")
   )
   merged["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
-      merged.get("prior_transcript_offsets")
+      merged.get("prior_transcript_offsets"),
+      privacy_mode=privacy_mode,
   )
   raw_tx_dig = merged.get("transcript_prefix_digest")
   merged["transcript_prefix_digest"] = (
       str(raw_tx_dig)
-      if _is_hex_hash(raw_tx_dig) and len(str(raw_tx_dig)) == 16
+      if privacy_mode != "metadata_only" and _is_valid_prefix_digest(raw_tx_dig)
       else ""
   )
   merged["prior_tx_user_hashes"] = _sanitize_prior_tx_meta(
@@ -1498,6 +1537,14 @@ def _read_state_file(
   merged["turn_had_post_inv"] = bool(merged.get("turn_had_post_inv") is True)
   merged["turn_had_tx_planner"] = bool(
       merged.get("turn_had_tx_planner") is True
+  )
+  raw_turn_tx_cnt = merged.get("turn_emitted_tx_count")
+  merged["turn_emitted_tx_count"] = (
+      int(raw_turn_tx_cnt)
+      if isinstance(raw_turn_tx_cnt, int)
+      and not isinstance(raw_turn_tx_cnt, bool)
+      and raw_turn_tx_cnt >= 0
+      else 0
   )
   merged["turn_transcript_rotated"] = bool(
       merged.get("turn_transcript_rotated") is True
@@ -1637,6 +1684,12 @@ def _drop_text_for_privacy_mode(
           state[hash_key] = path_hash(raw_val.strip())
       state[path_key] = ""
     state["config_path"] = ""
+    state["transcript_prefix_digest"] = ""
+    prior_offsets = state.get("prior_transcript_offsets")
+    if isinstance(prior_offsets, dict):
+      state["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
+          prior_offsets, privacy_mode="metadata_only"
+      )
     if state.get("last_stopped_turn"):
       state["last_stopped_turn"] = _sanitize_last_stopped_turn(
           state.get("last_stopped_turn"), privacy_mode="metadata_only"
@@ -1780,10 +1833,15 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
         -_MAX_PRIOR_TRANSCRIPT_PATH_HASHES:
     ]
 
+  state.pop("_active_cursor_reset", None)
+  save_privacy_mode = _sanitize_privacy_mode(state.get("privacy_mode"))
+  if save_privacy_mode == "metadata_only":
+    state["transcript_prefix_digest"] = ""
   prior_tx_offsets = state.get("prior_transcript_offsets")
   if isinstance(prior_tx_offsets, dict):
     state["prior_transcript_offsets"] = _sanitize_prior_transcript_offsets(
-        prior_tx_offsets
+        prior_tx_offsets,
+        privacy_mode=save_privacy_mode,
     )
 
   prior_tx_uhs = state.get("prior_tx_user_hashes")
@@ -1951,6 +2009,7 @@ def _sanitize_rollback_bytes(
         parsed["last_assistant_text_bytes"] = len(
             raw_text.encode("utf-8", errors="replace")
         )
+    parsed["privacy_mode"] = "metadata_only"
     _drop_text_for_privacy_mode(parsed, privacy_mode)
     return (
         json.dumps(parsed, ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -3598,9 +3657,7 @@ def _build_replay_checkpoint(
   )
   tx_dig_raw = raw_state.get("transcript_prefix_digest")
   tx_prefix_dig = (
-      str(tx_dig_raw)
-      if _is_hex_hash(tx_dig_raw) and len(str(tx_dig_raw)) == 16
-      else ""
+      str(tx_dig_raw) if _is_valid_prefix_digest(tx_dig_raw) else ""
   )
   tpath_raw = raw_state.get("transcript_path")
   if isinstance(tpath_raw, str) and tpath_raw:
@@ -3733,6 +3790,7 @@ def _build_replay_checkpoint(
   # never wipes a full-mode conversation's saved reply.
   if effective_privacy_mode == "metadata_only":
     reply_truncated = False
+    tx_prefix_dig = ""
   elif (turn_active or turn_preseeded) and isinstance(raw_reply, str) and raw_reply:
     tmp_reply = {
         "last_assistant_text": raw_reply,
@@ -3786,7 +3844,8 @@ def _build_replay_checkpoint(
       raw_state.get("prior_transcript_path_hashes")
   )
   prior_tx_offsets = _sanitize_prior_transcript_offsets(
-      raw_state.get("prior_transcript_offsets")
+      raw_state.get("prior_transcript_offsets"),
+      privacy_mode=effective_privacy_mode,
   )
   prior_tx_user_hashes = _sanitize_prior_tx_meta(
       raw_state.get("prior_tx_user_hashes")
@@ -3862,6 +3921,14 @@ def _build_replay_checkpoint(
   )
   turn_had_post_inv = bool(raw_state.get("turn_had_post_inv") is True)
   turn_had_tx_planner = bool(raw_state.get("turn_had_tx_planner") is True)
+  raw_turn_emitted_tx = raw_state.get("turn_emitted_tx_count")
+  turn_emitted_tx_count = (
+      int(raw_turn_emitted_tx)
+      if isinstance(raw_turn_emitted_tx, int)
+      and not isinstance(raw_turn_emitted_tx, bool)
+      and raw_turn_emitted_tx >= 0
+      else 0
+  )
   turn_transcript_rotated = bool(
       raw_state.get("turn_transcript_rotated") is True
   )
@@ -3880,6 +3947,7 @@ def _build_replay_checkpoint(
       and not backlog_post
       and not turn_had_post_inv
       and not turn_had_tx_planner
+      and turn_emitted_tx_count == 0
       and not turn_transcript_rotated
       and not last_stopped_turn
       and reply_bytes == 0
@@ -3933,6 +4001,7 @@ def _build_replay_checkpoint(
       "backlog_post_inv_seen": backlog_post,
       "turn_had_post_inv": turn_had_post_inv,
       "turn_had_tx_planner": turn_had_tx_planner,
+      "turn_emitted_tx_count": turn_emitted_tx_count,
       "turn_transcript_rotated": turn_transcript_rotated,
       "turn_user_hash": turn_user_hash,
       "turn_execution_id": turn_execution_id,
