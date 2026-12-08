@@ -592,15 +592,22 @@ def enqueue_rows(
         #      window into its own Pass-3 turns before continuing contiguously,
         #      so a small survivor set paired with a near-top decoy (e.g.
         #      idx=0, old_total=10000 with decoy idx=9950) resolves quickly
-        #      while preserving full main-branch Pass-3 reach for slot 0 (and
-        #      thus all zero-decoy partial legacy batches) under the hard
-        #      8192-probe cap. Pass 1, Pass 2 sibling windows (64 probes per
-        #      candidate), Pass 2b resume, and Pass 3 all share the single
-        #      8192-probe cap, so layouts with >= 3 unrelated higher-index
-        #      decoys above all survivors remain strictly O(1)-bounded without
-        #      unbounded scanning (at worst an orphaned legacy envelope
-        #      re-drains and relies on BigQuery insertAll best-effort,
-        #      time-limited insertId deduplication).
+        #      while preserving full Pass-3 reach for slot 0 (and thus all
+        #      zero-decoy partial legacy batches) under the hard 8192-probe
+        #      cap. Tradeoff under the fixed 8192 cap (pigeonhole): for a
+        #      non-top slot paired with a colliding-prefix decoy at
+        #      idx >= 4096 when len(rows)=1 (64 Pass-1 + 64 Pass-2 probes
+        #      leave 8064 Pass-3 probes, i.e. 4032 turns/slot), spending 64
+        #      of slot 1's own turns on [max_seen_idx + 1, max_seen_idx + 64]
+        #      caps slot 1's contiguous reach at 4032 instead of 4096
+        #      (4032 + 4032 + 64 = 8128 > 8064) so slot 0 never loses reach.
+        #      Pass 1, Pass 2 sibling windows (64 probes per candidate),
+        #      Pass 2b resume, and Pass 3 all share the single 8192-probe cap,
+        #      so layouts with >= 3 unrelated higher-index decoys above all
+        #      survivors remain strictly O(1)-bounded without unbounded
+        #      scanning (at worst an orphaned legacy envelope re-drains and
+        #      relies on BigQuery insertAll best-effort, time-limited insertId
+        #      deduplication).
         prefix = f"{clean_bid}-b"
         stale_targets: list[tuple[Path, int, int]] = []
         legacy_candidates: list[tuple[int, str, Path, int, int]] = []
