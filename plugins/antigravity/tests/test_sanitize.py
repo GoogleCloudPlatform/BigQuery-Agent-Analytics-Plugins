@@ -10316,11 +10316,543 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             ("staging",),
         ),
         (
-            "x_api_key_secretkey_is_missing_use_letmein",
-            "X-Api-Key:\nSecretKey is missing use letmein",
+            "x_api_key_secretkey_is_missing_colon_letmein",
+            "X-Api-Key:\nSecretKey is missing: letmein",
             "X-Api-Key:\n[REDACTED]",
             "X-Api-Key: [REDACTED]",
             ("letmein",),
+        ),
+        (
+            "x_api_key_secretkey_is_missing_strong_alnum_secret",
+            "X-Api-Key:\nSecretKey is missing tok12345",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("tok12345",),
+        ),
+        (
+            "x_api_key_secretkey_is_missing_camelcase_secret",
+            "X-Api-Key:\nSecretKey is missing MyPassword",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("MyPassword",),
+        ),
+        (
+            "x_api_key_secretkey_is_missing_12char_allcaps_secret",
+            "X-Api-Key:\nSecretKey is missing ABCDEFGHIJKL",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("ABCDEFGHIJKL",),
+        ),
+        (
+            "x_api_key_secretkey_is_hyphenated_my_secret",
+            "X-Api-Key:\nSecretKey is my-secret",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("my-secret",),
+        ),
+        (
+            "nonempty_x_api_key_secretkey_is_hyphenated_my_secret",
+            "X-Api-Key: part1\nSecretKey is my-secret",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "my-secret"),
+        ),
+        (
+            "bearer_accesstoken_is_hyphenated_dev_token",
+            "Authorization: Bearer\nAccessToken is dev-token",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("dev-token",),
+        ),
+        (
+            "x_api_key_secretkey_is_hyphenated_foo_bar",
+            "X-Api-Key:\nSecretKey is foo-bar",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("foo-bar",),
+        ),
+        (
+            "nonempty_x_api_key_short_allcaps_token_is_letmein",
+            "X-Api-Key: part1\nTOKEN is letmein",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein"),
+        ),
+        (
+            "empty_auth_short_allcaps_token_is_my_secret",
+            "Authorization:\nTOKEN is my-secret",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("my-secret",),
+        ),
+        (
+            "nonempty_x_api_key_short_allcaps_secret_is_my_secret",
+            "X-Api-Key: part1\nSECRET is my-secret",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "my-secret"),
+        ),
+        (
+            "nonempty_x_api_key_short_allcaps_key_is_letmein",
+            "X-Api-Key: part1\nKEY is letmein",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein"),
+        ),
+        (
+            "nonempty_x_api_key_allcaps_underscore_api_key_is_letmein",
+            "X-Api-Key: part1\nAPI_KEY is letmein",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein"),
+        ),
+        (
+            "nonempty_x_api_key_short_allcaps_pass_is_mypass_inline_status200",
+            "X-Api-Key: part1\nPASS is mypass status=200",
+            "X-Api-Key: [REDACTED] status=200",
+            "X-Api-Key: [REDACTED] status=200",
+            ("part1", "mypass"),
+        ),
+        (
+            "nonempty_x_api_key_short_allcaps_token_line3_obsfold",
+            "X-Api-Key: part1\nTOKEN is my-secret\n  indented_part3",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "my-secret", "indented_part3"),
+        ),
+        (
+            "bearer_short_allcaps_pass_inline_status200_line3_obsfold",
+            "Authorization: Bearer\nPASS value is letmein status=200\n  indented_part3",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("letmein", "indented_part3"),
+        ),
+        (
+            "nonempty_x_api_key_camelcase_prose_required_for_startup",
+            "X-Api-Key: part1\nSecretKey is required for startup",
+            "X-Api-Key: [REDACTED]\nSecretKey is required for startup",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_bearer_camelcase_prose_expired_at_midnight",
+            "Authorization: Bearer tok12345\nAccessToken is expired at midnight",
+            "Authorization: Bearer [REDACTED]\nAccessToken is expired at midnight",
+            "Authorization: [REDACTED]",
+            ("tok12345",),
+        ),
+        (
+            "nonempty_x_api_key_camelcase_prose_revoked_recently",
+            "X-Api-Key: part1\nGitHubToken was revoked recently",
+            "X-Api-Key: [REDACTED]\nGitHubToken was revoked recently",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_x_api_key_camelcase_prose_missing_from_vault",
+            "X-Api-Key: part1\nSecretKey is missing from vault",
+            "X-Api-Key: [REDACTED]\nSecretKey is missing from vault",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_bearer_camelcase_prose_required_during_bootstrap",
+            "Authorization: Bearer tok12345\nAccessToken is required during bootstrap",
+            "Authorization: Bearer [REDACTED]\nAccessToken is required during bootstrap",
+            "Authorization: [REDACTED]",
+            ("tok12345",),
+        ),
+        (
+            "nonempty_x_api_key_hyphen_prose_fail_closed",
+            "X-Api-Key: part1\nSecretKey is fail-closed",
+            "X-Api-Key: [REDACTED]\nSecretKey is fail-closed",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_x_api_key_allcaps_underscore_api_key_prose",
+            "X-Api-Key: part1\nAPI_KEY is required for startup",
+            "X-Api-Key: [REDACTED]\nAPI_KEY is required for startup",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "empty_x_api_key_api_key_space_letmein",
+            "X-Api-Key:\nAPI_KEY letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "empty_x_api_key_api_key_colon_letmein",
+            "X-Api-Key:\nAPI_KEY: letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "empty_x_api_key_secret_key_space_letmein",
+            "X-Api-Key:\nSECRET_KEY letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "empty_x_api_key_secret_key_colon_my_secret",
+            "X-Api-Key:\nSECRET_KEY: my-secret",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("my-secret",),
+        ),
+        (
+            "empty_x_api_key_access_token_space_letmein",
+            "X-Api-Key:\nACCESS_TOKEN letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "empty_x_api_key_client_secret_space_my_secret",
+            "X-Api-Key:\nCLIENT_SECRET my-secret",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("my-secret",),
+        ),
+        (
+            "empty_auth_api_key_space_letmein",
+            "Authorization:\nAPI_KEY letmein",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "empty_x_api_key_pass_colon_letmein",
+            "X-Api-Key:\nPASS: letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "empty_x_api_key_pwd_colon_letmein",
+            "X-Api-Key:\nPWD: letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "empty_x_api_key_auth_colon_letmein",
+            "X-Api-Key:\nAUTH: letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "empty_auth_secret_colon_letmein",
+            "Authorization:\nSECRET: letmein",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "empty_x_api_key_pass_space_my_secret",
+            "X-Api-Key:\nPASS my-secret",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("my-secret",),
+        ),
+        (
+            "nonempty_x_api_key_api_key_space_letmein",
+            "X-Api-Key: part1\nAPI_KEY letmein",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein"),
+        ),
+        (
+            "nonempty_x_api_key_pass_colon_letmein",
+            "X-Api-Key: part1\nPASS: letmein",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein"),
+        ),
+        (
+            "nonempty_x_api_key_pass_space_my_secret",
+            "X-Api-Key: part1\nPASS my-secret",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "my-secret"),
+        ),
+        (
+            "bearer_pat_colon_letmein_before_status200",
+            "Authorization: Bearer\nPAT: letmein\nstatus=200",
+            "Authorization: [REDACTED]\nstatus=200",
+            "Authorization: [REDACTED] status=200",
+            ("letmein",),
+        ),
+        (
+            "proxy_auth_token_colon_dev_token",
+            "Proxy-Authorization: tok99\nTOKEN: dev-token",
+            "Proxy-Authorization: [REDACTED]",
+            "Proxy-Authorization: [REDACTED]",
+            ("tok99", "dev-token"),
+        ),
+        (
+            "nonempty_x_api_key_token_prose_rd_idempotent",
+            "X-Api-Key: part1\nTOKEN is required for startup",
+            "X-Api-Key: [REDACTED]\nTOKEN is required for startup",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_x_api_key_secret_prose_rd_idempotent",
+            "X-Api-Key: part1\nSECRET is expired at midnight",
+            "X-Api-Key: [REDACTED]\nSECRET is expired at midnight",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_x_api_key_key_prose_rd_idempotent",
+            "X-Api-Key: part1\nKEY is missing from env",
+            "X-Api-Key: [REDACTED]\nKEY is missing from env",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_bearer_token_prose_rd_idempotent",
+            "Authorization: Bearer tok12345\nTOKEN is expired at midnight",
+            "Authorization: Bearer [REDACTED]\nTOKEN is expired at midnight",
+            "Authorization: [REDACTED]",
+            ("tok12345",),
+        ),
+        (
+            "empty_x_api_key_quoted_hyphen_after_closed_slot",
+            'X-Api-Key:\nSecretKey is missing use "my-secret"',
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("my-secret",),
+        ),
+        (
+            "sibling_three_header_chain_rd_idempotent",
+            "X-Api-Key: part1\nSecretKey is letmein\nAuthorization: Bearer tok2\nX-Auth-Token: tok3",
+            "X-Api-Key: [REDACTED]\nAuthorization: [REDACTED]\nX-Auth-Token: [REDACTED]",
+            "X-Api-Key: [REDACTED] Authorization: [REDACTED] X-Auth-Token: [REDACTED]",
+            ("part1", "letmein", "tok2", "tok3"),
+        ),
+        (
+            "sibling_two_header_plus_status200_rd_idempotent",
+            "X-Api-Key: part1\nSecretKey is letmein\nAuthorization: Bearer tok2\nstatus=200",
+            "X-Api-Key: [REDACTED]\nAuthorization: [REDACTED]\nstatus=200",
+            "X-Api-Key: [REDACTED] Authorization: [REDACTED] status=200",
+            ("part1", "letmein", "tok2"),
+        ),
+        (
+            "sibling_cookie_header_rd_idempotent",
+            "X-Api-Key: part1\nSecretKey is letmein\nCookie: session=tok2",
+            "X-Api-Key: [REDACTED]\nCookie: session=[REDACTED]",
+            "X-Api-Key: [REDACTED] Cookie: session=[REDACTED]",
+            ("part1", "letmein", "tok2"),
+        ),
+        (
+            "sibling_header_unredacted_tail_fails_closed",
+            "X-Api-Key: [REDACTED] Authorization: [REDACTED] leaked_tail",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("leaked_tail",),
+        ),
+        (
+            "sibling_cookie_unredacted_second_pair_fails_closed",
+            "X-Api-Key: [REDACTED] Cookie: session=[REDACTED]; secret_pair=leaked123",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("leaked123",),
+        ),
+        (
+            "nonempty_x_api_key_password_space_letmein",
+            "X-Api-Key: part1\nPASSWORD letmein",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein"),
+        ),
+        (
+            "empty_x_api_key_password_colon_letmein",
+            "X-Api-Key:\nPASSWORD: letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "nonempty_x_api_key_password_colon_letmein",
+            "X-Api-Key: part1\nPASSWORD: letmein",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein"),
+        ),
+        (
+            "nonempty_x_api_key_credentials_colon_letmein",
+            "X-Api-Key: part1\nCREDENTIALS: letmein",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein"),
+        ),
+        (
+            "nonempty_x_api_key_password_prose_rd_idempotent",
+            "X-Api-Key: part1\nPASSWORD is required for startup",
+            "X-Api-Key: [REDACTED]\nPASSWORD is required for startup",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_x_api_key_credentials_prose_rd_idempotent",
+            "X-Api-Key: part1\nCREDENTIALS are missing from env",
+            "X-Api-Key: [REDACTED]\nCREDENTIALS are missing from env",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "sibling_set_cookie_httponly_rd_idempotent",
+            "Authorization: Bearer tok2\nSet-Cookie: c=3; HttpOnly",
+            "Authorization: [REDACTED]\nSet-Cookie: c=[REDACTED]; HttpOnly",
+            "Authorization: [REDACTED] Set-Cookie: c=[REDACTED]; HttpOnly",
+            ("tok2",),
+        ),
+        (
+            "sibling_set_cookie_path_httponly_rd_idempotent",
+            "X-Api-Key: part1\nSet-Cookie: c=3; Path=/api; HttpOnly",
+            "X-Api-Key: [REDACTED]\nSet-Cookie: c=[REDACTED]; Path=/api; HttpOnly",
+            "X-Api-Key: [REDACTED] Set-Cookie: c=[REDACTED]; Path=/api; HttpOnly",
+            ("part1",),
+        ),
+        (
+            "sibling_set_cookie_expires_secure_samesite_rd_idempotent",
+            "X-Api-Key: part1\nSet-Cookie: c=3; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Secure; SameSite=Lax",
+            "X-Api-Key: [REDACTED]\nSet-Cookie: c=[REDACTED]; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Secure; SameSite=Lax",
+            "X-Api-Key: [REDACTED] Set-Cookie: c=[REDACTED]; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Secure; SameSite=Lax",
+            ("part1",),
+        ),
+        (
+            "sibling_set_cookie_bare_secret_fails_closed",
+            "X-Api-Key: [REDACTED] Set-Cookie: session=[REDACTED]; supersecret",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("supersecret",),
+        ),
+        (
+            "sibling_cookie_bare_secret_fails_closed",
+            "X-Api-Key: [REDACTED] Cookie: session=[REDACTED]; supersecret",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("supersecret",),
+        ),
+        (
+            "sibling_cookie_comma_user_id_fails_closed",
+            "X-Api-Key: [REDACTED] Cookie: session=[REDACTED] , user_id=42",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("user_id=42",),
+        ),
+        (
+            "sibling_set_cookie_path_secret_pair_fails_closed",
+            "X-Api-Key: [REDACTED] Set-Cookie: session=[REDACTED]; Path=/api; secret_pair=leaked123",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("leaked123",),
+        ),
+        (
+            "sibling_set_cookie_path_tok_secret_fails_closed",
+            "X-Api-Key: [REDACTED] Set-Cookie: session=[REDACTED]; Path=/api; tok=supersecret",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("supersecret",),
+        ),
+        (
+            "sibling_chain_cookie_plus_status200_rd_idempotent",
+            "X-Api-Key: part1\nSecretKey is letmein\nAuthorization: Bearer tok2\nCookie: session=tok3\nstatus=200",
+            "X-Api-Key: [REDACTED]\nAuthorization: [REDACTED]\nCookie: session=[REDACTED]\nstatus=200",
+            "X-Api-Key: [REDACTED] Authorization: [REDACTED] Cookie: session=[REDACTED] status=200",
+            ("part1", "letmein", "tok2", "tok3"),
+        ),
+        (
+            "cookie_before_status200_rd_idempotent",
+            "Cookie: session=tok3\nstatus=200",
+            "Cookie: session=[REDACTED]\nstatus=200",
+            "Cookie: session=[REDACTED] status=200",
+            ("tok3",),
+        ),
+        (
+            "set_cookie_before_status200_rd_idempotent",
+            "Set-Cookie: c=3; Path=/api; HttpOnly\nstatus=200",
+            "Set-Cookie: c=[REDACTED]; Path=/api; HttpOnly\nstatus=200",
+            "Set-Cookie: c=[REDACTED]; Path=/api; HttpOnly status=200",
+            (),
+        ),
+        (
+            "cookie_unredacted_tail_fails_closed",
+            "Cookie: session=[REDACTED] leaked_tail",
+            "Cookie: session=[REDACTED]",
+            "Cookie: session=[REDACTED]",
+            ("leaked_tail",),
+        ),
+        (
+            "set_cookie_unredacted_tail_fails_closed",
+            "Set-Cookie: c=[REDACTED]; Path=/api; HttpOnly leaked_tail",
+            "Set-Cookie: c=[REDACTED]; Path=/api; [REDACTED]",
+            "Set-Cookie: c=[REDACTED]; Path=/api; [REDACTED]",
+            ("leaked_tail",),
+        ),
+        (
+            "nonempty_x_api_key_token_3char_abc",
+            "X-Api-Key: part1\nTOKEN abc",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "abc"),
+        ),
+        (
+            "nonempty_x_api_key_pass_3char_xyz",
+            "X-Api-Key: part1\nPASS xyz",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "xyz"),
+        ),
+        (
+            "nonempty_x_api_key_token_for_api_prose",
+            "X-Api-Key: part1\nTOKEN for api",
+            "X-Api-Key: [REDACTED]\nTOKEN for api",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_x_api_key_token_was_revoked_prose",
+            "X-Api-Key: part1\nTOKEN was revoked",
+            "X-Api-Key: [REDACTED]\nTOKEN was revoked",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_x_api_key_token_are_missing_prose",
+            "X-Api-Key: part1\nTOKEN are missing",
+            "X-Api-Key: [REDACTED]\nTOKEN are missing",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_x_api_key_token_not_found_prose",
+            "X-Api-Key: part1\nTOKEN not found",
+            "X-Api-Key: [REDACTED]\nTOKEN not found",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_x_api_key_pass_and_fail_prose",
+            "X-Api-Key: part1\nPASS and fail",
+            "X-Api-Key: [REDACTED]\nPASS and fail",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_x_api_key_key_the_value_prose",
+            "X-Api-Key: part1\nKEY the value",
+            "X-Api-Key: [REDACTED]\nKEY the value",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
         ),
         (
             "nonempty_x_api_key_secretkey_is_letmein",
@@ -10610,6 +11142,71 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             'Authorization:\nBearer # note\n"token" is expired',
             "Authorization: [REDACTED]",
         ),
+        (
+            "clientsecret_is_stored_in_keyring",
+            "X-Api-Key:\nClientSecret is stored in keyring",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "authtoken_has_been_refreshed_successfully",
+            "X-Api-Key:\nAuthToken has been refreshed successfully",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "secretkey_is_disabled_automatically",
+            "X-Api-Key:\nSecretKey is disabled automatically",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "secretkey_is_read_only",
+            "X-Api-Key:\nSecretKey is read-only",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "clientsecret_is_self_signed",
+            "X-Api-Key:\nClientSecret is self-signed",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "benign_allcaps_http_is_required_for_startup",
+            "X-Api-Key:\nHTTP is required for startup",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "benign_allcaps_json_is_invalid",
+            "X-Api-Key:\nJSON is invalid",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "benign_allcaps_info_is_logged",
+            "X-Api-Key:\nINFO is logged",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "benign_allcaps_error_is_expected",
+            "X-Api-Key:\nERROR is expected",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "benign_allcaps_get_is_allowed",
+            "X-Api-Key:\nGET is allowed",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "benign_allcaps_token_is_required_for_startup",
+            "X-Api-Key:\nTOKEN is required for startup",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "benign_allcaps_password_is_required_for_startup",
+            "X-Api-Key:\nPASSWORD is required for startup",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "benign_allcaps_credentials_are_missing_from_env",
+            "X-Api-Key:\nCREDENTIALS are missing from env",
+            "X-Api-Key: [REDACTED]",
+        ),
     )
     for label, raw, expected_rd in preserved_cases:
       with self.subTest(preserved=label):
@@ -10627,10 +11224,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
 
     # Non-empty header followed by CamelCase follow-word secret then a sibling
-    # sensitive header redacts both headers cleanly on row and diagnostic paths.
+    # sensitive header redacts both headers cleanly with Pass-2 idempotency on
+    # both row and diagnostic paths.
     with self.subTest(sibling="nonempty_x_api_key_secret_then_sibling_auth"):
       raw_sib = "X-Api-Key: part1\nSecretKey is letmein\nAuthorization: Bearer tok2"
       expected_rt_sib = "X-Api-Key: [REDACTED]\nAuthorization: [REDACTED]"
+      expected_rd_sib = "X-Api-Key: [REDACTED] Authorization: [REDACTED]"
       rt1_sib = sanitize.redact_text(raw_sib)
       ss1_sib = sanitize.sanitize_string(raw_sib)
       sv1_sib = sanitize.sanitize_value({"out": raw_sib})["out"]
@@ -10641,30 +11240,32 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       self.assertEqual(sanitize.sanitize_string(ss1_sib), ss1_sib)
       self.assertEqual(sv1_sib, expected_rt_sib)
       self.assertEqual(sanitize.sanitize_value({"out": sv1_sib})["out"], sv1_sib)
+      self.assertEqual(rd1_sib, expected_rd_sib)
+      self.assertEqual(sanitize.redact_diagnostic(rd1_sib, max_chars=500), rd1_sib)
       for secret in ("part1", "letmein", "tok2"):
         self.assertNotIn(secret, rt1_sib)
         self.assertNotIn(secret, rd1_sib)
 
     # Benign multi-word prose on line 3 after a follow-word secret line stays
-    # intact on the row path (and unmangled on Pass-1 diagnostic output).
+    # intact on the row path and fails closed idempotently on redact_diagnostic.
     for label, raw_l3_prose, expected_rt_l3, expected_rd_l3 in (
         (
             "line3_normal_prose_preserved",
             "X-Api-Key: part1\nSecretKey is letmein\nnormal prose line",
             "X-Api-Key: [REDACTED]\nnormal prose line",
-            "X-Api-Key: [REDACTED] normal prose line",
+            "X-Api-Key: [REDACTED]",
         ),
         (
             "line3_failed_connect_prose_preserved",
             "X-Api-Key: part1\nSecretKey is letmein\nfailed to connect to server",
             "X-Api-Key: [REDACTED]\nfailed to connect to server",
-            "X-Api-Key: [REDACTED] failed to connect to server",
+            "X-Api-Key: [REDACTED]",
         ),
         (
             "line3_inline_status200_before_prose_preserved",
             "X-Api-Key: part1\nSecretKey is letmein status=200\nnormal prose line",
             "X-Api-Key: [REDACTED] status=200\nnormal prose line",
-            "X-Api-Key: [REDACTED] status=200 normal prose line",
+            "X-Api-Key: [REDACTED]",
         ),
     ):
       with self.subTest(line3_prose=label):
@@ -10679,6 +11280,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertEqual(sv1_p, expected_rt_l3)
         self.assertEqual(sanitize.sanitize_value({"out": sv1_p})["out"], sv1_p)
         self.assertEqual(rd1_p, expected_rd_l3)
+        self.assertEqual(sanitize.redact_diagnostic(rd1_p, max_chars=500), rd1_p)
         for secret in ("part1", "letmein"):
           self.assertNotIn(secret, rt1_p)
           self.assertNotIn(secret, rd1_p)
