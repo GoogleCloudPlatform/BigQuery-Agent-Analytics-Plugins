@@ -12768,6 +12768,180 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 0.5, f"{b_label} took {elapsed:.3f}s (expected <0.5s)")
 
+  def test_quoted_compound_components_colon_rhs_kv_b64_echoes_log_prefix_and_auth_path(
+      self,
+  ) -> None:
+    """Validates _/- and / compound components and spaced colon-label values in
+    quoted diagnostics, extracts key=value RHS and unpadded Base64 echo
+    candidates, keeps mid-line log prefixes after wrapped credentials
+    idempotent, and preserves benign quoted path=/v1/auth/callback while
+    blocking secret-bearing auth paths."""
+    # 1. Underscore/hyphen sensitive compounds and spaced colon-label values fail closed.
+    for label, raw, secret in (
+        ("invalid_session_id_hunter2", 'X-Api-Key: secret123\nstatus=401 err="invalid session_id hunter2"', "hunter2"),
+        ("invalid_key_id_hunter2", 'X-Api-Key: secret123\nstatus=401 err="invalid key_id hunter2"', "hunter2"),
+        ("invalid_hmac_key_hunter2", 'X-Api-Key: secret123\nstatus=401 err="invalid hmac_key hunter2"', "hunter2"),
+        ("invalid_api_key_dash_hunter2", 'X-Api-Key: secret123\nstatus=401 err="invalid api-key hunter2"', "hunter2"),
+        ("auth_token_hunter2", 'X-Api-Key: secret123\nstatus=401 err="auth_token hunter2"', "hunter2"),
+        ("session_id_dash_hunter2", 'X-Api-Key: secret123\nstatus=401 err="session-id hunter2"', "hunter2"),
+        ("spaced_error_colon_hunter2", 'X-Api-Key: secret123\nstatus=401 err="error: hunter2"', "hunter2"),
+        ("spaced_reason_colon_hunter2", 'X-Api-Key: secret123\nstatus=401 err="reason: hunter2"', "hunter2"),
+        ("spaced_detail_colon_hunter2", 'X-Api-Key: secret123\nstatus=401 err="detail: hunter2"', "hunter2"),
+        ("error_invalid_hunter2", 'X-Api-Key: secret123\nstatus=401 err="error: invalid hunter2"', "hunter2"),
+        ("error_bad_hunter2", 'X-Api-Key: secret123\nstatus=401 err="error: bad hunter2"', "hunter2"),
+        ("reason_failed_hunter2", 'X-Api-Key: secret123\nstatus=401 err="reason: failed hunter2"', "hunter2"),
+        ("error_mysecret_rejected", 'X-Api-Key: secret123\nstatus=401 err="error: mysecret rejected"', "mysecret"),
+        ("detail_opensesame_failed", 'X-Api-Key: secret123\nstatus=401 err="detail: opensesame failed"', "opensesame"),
+        ("error_unspaced_letmein_failed", 'X-Api-Key: secret123\nstatus=401 err="error:letmein failed"', "letmein"),
+        ("camel_session_id_hunter2", 'X-Api-Key: secret123\nstatus=401 err="invalid SessionId hunter2"', "hunter2"),
+        ("camel_key_id_hunter2", 'X-Api-Key: secret123\nstatus=401 err="invalid KeyId hunter2"', "hunter2"),
+        ("camel_hmac_key_hunter2", 'X-Api-Key: secret123\nstatus=401 err="invalid HmacKey hunter2"', "hunter2"),
+        ("camel_password_hunter2", 'X-Api-Key: secret123\nstatus=401 err="PasswordHunter2 expired"', "PasswordHunter2"),
+        ("atomic_mysecret_after_pw_reset", 'X-Api-Key: tok999\nstatus=401 err="password reset mysecret"', "mysecret"),
+        ("atomic_supersecret_after_tok_exp", 'X-Api-Key: tok999\nstatus=401 err="token expired supersecret"', "supersecret"),
+    ):
+      with self.subTest(compound_and_colon_rhs_fail_closed=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertEqual(out, "X-Api-Key: [REDACTED]")
+          self.assertNotIn(secret, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    for label, phrase in (
+        ("error_timeout", "error: timeout"),
+        ("error_invalid_session_id", "error: invalid session_id"),
+        ("invalid_key_id", "invalid key_id"),
+        ("hmac_key_expired", "hmac_key expired"),
+        ("error_401_unauthorized", "error: 401 unauthorized"),
+        ("error_redacted", "error: [REDACTED]"),
+    ):
+      with self.subTest(compound_and_colon_rhs_benign=label):
+        raw = f'X-Api-Key: secret123\nstatus=401 err="{phrase}"'
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertIn(phrase, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 2. Sensitive noun joined to arbitrary value with /, ., _, or - fails closed.
+    for label, raw in (
+        ("password_slash_hunter2", 'X-Api-Key: secret123\nstatus=401 err="password/hunter2 reset required"'),
+        ("secret_dot_hunter2", 'X-Api-Key: secret123\nstatus=401 err="secret.hunter2 reset required"'),
+        ("token_underscore_hunter2", 'X-Api-Key: secret123\nstatus=401 err="token_hunter2 expired"'),
+        ("key_dash_hunter2", 'X-Api-Key: secret123\nstatus=401 err="key-hunter2 invalid"'),
+    ):
+      with self.subTest(compound_value_fail_closed=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertEqual(out, "X-Api-Key: [REDACTED]")
+          self.assertNotIn("hunter2", out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 3. key=value RHS and unpadded Base64 secret echoes fail closed.
+    for label, raw, secret in (
+        ("xapi_kv_rhs", 'X-Api-Key: prefix=abcdef\nstatus=401 err="abcdef rejected"', "abcdef"),
+        ("cookie_unpadded_b64", 'Cookie: sid=abcdef==\nstatus=401 err="abcdef rejected"', "abcdef"),
+        ("xapi_kv_unpadded_b64", 'X-Api-Key: token=abcdef==\nstatus=401 err="abcdef rejected"', "abcdef"),
+        ("bearer_unpadded_b64", 'Authorization: Bearer abcdef==\nstatus=401 err="abcdef rejected"', "abcdef"),
+        ("basic_unpadded_b64", 'Authorization: Basic abcdef==\nstatus=401 err="abcdef rejected"', "abcdef"),
+        ("cookie_kv_rhs", 'Cookie: sid=prefix=abcdef\nstatus=401 err="abcdef rejected"', "abcdef"),
+        ("xapi_kv_user_id", "X-Api-Key: k=abcdef\nuser_id=abcdef", "abcdef"),
+        ("xapi_nested_eq_rhs", 'X-Api-Key: a=b=abcdef\nstatus=401 err="abcdef rejected"', "abcdef"),
+        ("xapi_nested_eq_b64_rhs", 'X-Api-Key: a=b=abcdef==\nstatus=401 err="abcdef rejected"', "abcdef"),
+        ("cookie_nested_eq_short_b64", 'Cookie: sid=a=b=c==\nstatus=401 err="c rejected"', "rejected"),
+        ("xapi_colon_subpart_eq", 'X-Api-Key: user:k=abcdef\nstatus=401 err="abcdef rejected"', "abcdef"),
+        ("xapi_comma_subpart_eq", 'X-Api-Key: a=1,b=abcdef\nstatus=401 err="abcdef rejected"', "abcdef"),
+        ("xapi_semi_subpart_eq", 'X-Api-Key: a=1;b=abcdef\nstatus=401 err="abcdef rejected"', "abcdef"),
+    ):
+      with self.subTest(kv_and_b64_echo=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertNotIn(secret, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 4. Mid-line log prefix after wrapped credential fragment stays strictly idempotent.
+    for label, raw, expected in (
+        ("digest_midline_info", 'Authorization: Digest realm="r",nonce="a1b2c3d4"\nXYZ123 [INFO] code=200', "Authorization: [REDACTED]"),
+        ("bearer_midline_warn", "Authorization: Bearer tok1\nXYZ123 [WARN] status=500", "Authorization: [REDACTED]"),
+        ("xapi_midline_info", "X-Api-Key: part1\nXYZ123 [INFO] code=200", "X-Api-Key: [REDACTED]"),
+        ("bearer_midline_host", "Authorization: Bearer tok1\nXYZ123 Host: example.com", "Authorization: [REDACTED]"),
+        ("digest_midline_host", 'Authorization: Digest realm="r",nonce="a1b2c3d4"\nXYZ123 Host: example.com', "Authorization: [REDACTED]"),
+        ("xapi_midline_host", "X-Api-Key: part1\nXYZ123 Host: example.com", "X-Api-Key: [REDACTED]"),
+        ("bearer_scheme_only_midline_info", "Authorization: Bearer\nXYZ123 [INFO] code=200", "Authorization: [REDACTED]"),
+    ):
+      with self.subTest(midline_log_prefix_idemp=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertEqual(out, expected)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 5. Quoted body with safe path=/v1/auth/callback stays preserved while secret paths fail closed.
+    for label, phrase in (
+        ("safe_callback_preserved", "path=/v1/auth/callback"),
+        ("safe_callback_failed_preserved", "path=/v1/auth/callback failed"),
+    ):
+      with self.subTest(quoted_auth_path=label):
+        raw_ok = f'X-Api-Key: secret123\nstatus=401 err="{phrase}"'
+        rt1 = sanitize.redact_text(raw_ok)
+        ss1 = sanitize.sanitize_string(raw_ok)
+        sv1 = sanitize.sanitize_value({"m": raw_ok})["m"]
+        rd1 = sanitize.redact_diagnostic(raw_ok, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertIn(f'err="{phrase}"', out)
+          self.assertNotIn("secret123", out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    for label, raw, secret in (
+        ("auth_path_hunter2", 'X-Api-Key: secret123\nstatus=401 err="path=/v1/auth/hunter2"', "hunter2"),
+        ("auth_path_sk_secret", 'X-Api-Key: secret123\nstatus=401 err="path=/v1/auth/sk-ant-secret123"', "sk-ant-secret123"),
+        ("auth_path_password", 'X-Api-Key: secret123\nstatus=401 err="path=/v1/auth/password"', "password"),
+        ("auth_path_trailing_hunter2", 'X-Api-Key: secret123\nstatus=401 err="path=/v1/auth/callback hunter2"', "hunter2"),
+    ):
+      with self.subTest(quoted_auth_path_fail_closed=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertEqual(out, "X-Api-Key: [REDACTED]")
+          self.assertNotIn(secret, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
 
 if __name__ == "__main__":
   unittest.main()
