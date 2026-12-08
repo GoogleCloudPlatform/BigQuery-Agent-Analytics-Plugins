@@ -389,11 +389,12 @@ _SET_COOKIE_ATTR_SHAPES: dict[str, re.Pattern[str]] = {
     "domain": re.compile(r"\.?[A-Za-z0-9.-]{1,253}"),
     "expires": re.compile(
         r"[A-Za-z]{3,9},? ?[0-9]{1,2}[ -][A-Za-z]{3}[ -][0-9]{2,4} "
-        r"[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?: ?[A-Za-z]{2,5})?"
+        r"[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?: ?(?:GMT|UTC))?",
+        re.IGNORECASE,
     ),
     "max-age": re.compile(r"-?[0-9]{1,12}"),
-    "samesite": re.compile(r"[A-Za-z]{1,16}"),
-    "priority": re.compile(r"[A-Za-z]{1,16}"),
+    "samesite": re.compile(r"(?:Strict|Lax|None)", re.IGNORECASE),
+    "priority": re.compile(r"(?:Low|Medium|High)", re.IGNORECASE),
     "version": re.compile(r"[0-9]{1,4}"),
 }
 
@@ -2329,59 +2330,29 @@ _ROW_PROSE_FOLLOW_WORDS = frozenset({
     "parameter",
     "equals",
 })
-# Follow-word / auxiliary / copula connectors that precede the predicate or
-# value slot after a CamelCase or all-caps secret label.
-_ROW_PROSE_FOLLOW_CONNECTORS = frozenset({
-    "is",
-    "are",
-    "was",
-    "were",
-    "be",
-    "been",
-    "being",
-    "equals",
-    "equal",
-    "value",
-    "header",
-    "field",
-    "parameter",
-    "variable",
-    "set",
-    "to",
-    "as",
-    "has",
-    "have",
-    "had",
-    "must",
-    "should",
-    "shall",
-    "would",
-    "could",
-    "can",
-    "cannot",
-    "may",
-    "might",
-    "will",
-    "does",
-    "do",
-    "did",
-    "not",
-    "still",
-    "already",
-    "currently",
-    "never",
-    "always",
-    "only",
-    "also",
+# Explicit 12+ char lowercase diagnostic prose adverbs/nouns allowed in
+# `_line_has_later_cred_token` while retaining the 12-char lowercase floor.
+_ROW_LONG_PROSE_WORDS = _ROW_PROSE_SINGLE_WORDS | frozenset({
+    "automatically",
+    "successfully",
+    "temporarily",
+    "periodically",
+    "documentation",
+    "environment",
+    "environments",
+    "initialization",
+    "credentials",
 })
-# Known diagnostic predicates / prose adjectives that close the value slot
-# after a follow-word (e.g. "SecretKey is required for startup", "AccessToken
-# is expired at midnight", "GitHubToken was revoked recently"). Deliberately
-# excludes password/credential words ("letmein", "password", "hunter", "admin",
-# "secret", "token", "key", etc.) so direct values in the value slot fail closed.
+# Ordinary non-secret diagnostic prose words allowed after a CamelCase or
+# all-caps secret label follow-word (e.g. "SecretKey is required for startup",
+# "AccessToken is expired at midnight", "GitHubToken was revoked recently",
+# "SecretKey is short", "SecretKey is here", "AccessToken is next").
+# Deliberately excludes password/credential words ("letmein", "password",
+# "hunter", "admin", "secret", "token", "key", "session", etc.).
 _ROW_PROSE_LATER_WORDS = (
     _ROW_PROSE_SINGLE_WORDS
     | _ROW_PROSE_FOLLOW_WORDS
+    | _ROW_LONG_PROSE_WORDS
     | _SHORT_PROSE_STOP_WORDS
     | _COMMON_PROSE_LEAD_WORDS
     | frozenset({
@@ -2461,6 +2432,7 @@ _ROW_PROSE_LATER_WORDS = (
         "enabled",
         "refresh",
         "rotate",
+        "rotation",
         "configure",
         "update",
         "provide",
@@ -2468,11 +2440,63 @@ _ROW_PROSE_LATER_WORDS = (
         "revoke",
         "enable",
         "disable",
+        "started",
+        "running",
+        "succeeded",
+        "fail",
+        "short",
+        "long",
+        "here",
+        "there",
+        "next",
+        "last",
+        "first",
+        "later",
+        "again",
+        "soon",
+        "today",
+        "tomorrow",
+        "yesterday",
+        "recently",
+        "midnight",
+        "startup",
+        "shutdown",
+        "bootstrap",
+        "boot",
+        "init",
+        "runtime",
+        "process",
+        "vault",
+        "keyring",
+        "config",
+        "file",
+        "line",
+        "service",
+        "prod",
+        "staging",
+        "local",
+        "locally",
+        "globally",
+        "manually",
+        "currently",
+        "already",
+        "still",
+        "always",
+        "never",
+        "only",
+        "also",
+        "since",
+        "until",
+        "because",
+        "tests",
     })
 )
 _ROW_PROSE_HYPHEN_WORDS = frozenset({
     "read-only",
+    "read-write",
     "write-only",
+    "in-use",
+    "in-memory",
     "non-empty",
     "non-null",
     "up-to-date",
@@ -2504,11 +2528,18 @@ _ROW_PROSE_HYPHEN_WORDS = frozenset({
 })
 _ROW_SHORT_SECRET_LABELS = frozenset({
     "token",
+    "tokens",
     "secret",
+    "secrets",
     "key",
     "pass",
     "pwd",
+    "password",
+    "passwords",
+    "passwd",
+    "passphrase",
     "auth",
+    "authorization",
     "jwt",
     "pat",
     "otp",
@@ -2517,8 +2548,19 @@ _ROW_SHORT_SECRET_LABELS = frozenset({
     "bearer",
     "oauth",
     "apikey",
+    "secretkey",
+    "accesstoken",
+    "refreshtoken",
+    "idtoken",
+    "privatekey",
+    "accesskey",
+    "signingkey",
+    "clientsecret",
+    "authtoken",
     "cred",
     "creds",
+    "credential",
+    "credentials",
     "session",
     "signing",
     "hmac",
@@ -2556,11 +2598,71 @@ _ROW_SHORT_3CHAR_PROSE_WORDS = frozenset({
     "due",
     "low",
     "raw",
+    "dev",
+    "api",
+})
+
+
+_ROW_UNDERSCORE_SECRET_LABEL_PARTS = frozenset({
+    "api",
+    "app",
+    "auth",
+    "access",
+    "refresh",
+    "client",
+    "secret",
+    "private",
+    "public",
+    "signing",
+    "session",
+    "service",
+    "account",
+    "bearer",
+    "oauth",
+    "jwt",
+    "token",
+    "key",
+    "pass",
+    "password",
+    "pwd",
+    "pin",
+    "otp",
+    "pat",
+    "cred",
+    "creds",
+    "credential",
+    "credentials",
+    "db",
+    "gcp",
+    "aws",
+    "github",
+    "google",
+    "stripe",
+    "slack",
+    "ssh",
+    "tls",
+    "ssl",
+    "hmac",
+    "csrf",
+    "xsrf",
+    "cookie",
+    "master",
+    "root",
+    "admin",
+    "user",
+    "id",
+    "webhook",
+    "encryption",
 })
 
 
 def _is_row_secret_label(tok: str) -> bool:
-  """True when `tok` is an all-caps secret-label identifier (e.g. TOKEN, KEY, PASSWORD, API_KEY)."""
+  """True when `tok` is a known all-caps secret-label identifier (e.g. TOKEN, PASSWORD, API_KEY).
+
+  Excludes arbitrary or high-entropy all-caps tokens (e.g. ``ABCDEFGHIJKLTOKEN``,
+  ``ABCDEF_GHIJKL_TOKEN``, ``MYSECRET_APIKEY``, ``XYZZY_TOKEN``) so they are
+  handled as credentials.
+  """
   if not tok or not all(("A" <= ch <= "Z") or ch == "_" for ch in tok):
     return False
   if not any("A" <= ch <= "Z" for ch in tok):
@@ -2568,7 +2670,46 @@ def _is_row_secret_label(tok: str) -> bool:
   low = tok.lower()
   if low in _ROW_SHORT_SECRET_LABELS:
     return True
-  return is_sensitive_key(tok)
+  if "_" in tok:
+    parts = low.split("_")
+    if (
+        2 <= len(parts) <= 3
+        and all(part in _ROW_UNDERSCORE_SECRET_LABEL_PARTS for part in parts)
+        and any(part in _ROW_SHORT_SECRET_LABELS for part in parts)
+    ):
+      return True
+  return False
+
+
+def _line_starts_follow_word_phrase(text: str, start: int, end: int) -> bool:
+  """True when `text[start:end]` starts with a CamelCase/secret-label + follow-word."""
+  p = start
+  while p < end and _is_horiz_ws(text[p]):
+    p += 1
+  if p >= end:
+    return False
+  t1_e = p
+  while t1_e < end and not _is_horiz_ws(text[t1_e]):
+    t1_e += 1
+  ws = t1_e
+  while ws < end and _is_horiz_ws(text[ws]):
+    ws += 1
+  if ws >= end:
+    return False
+  c1_e = _strip_trailing_cred_punct_end(text, p, t1_e)
+  if c1_e <= p:
+    return False
+  t1 = text[p:c1_e]
+  if not (
+      (t1.isalpha() and _looks_like_wrapped_cred_fragment(t1))
+      or _is_row_secret_label(t1)
+  ):
+    return False
+  t2_e = ws
+  while t2_e < end and not _is_horiz_ws(text[t2_e]):
+    t2_e += 1
+  c2_e = _strip_trailing_cred_punct_end(text, ws, t2_e)
+  return c2_e > ws and text[ws:c2_e].lower() in _ROW_PROSE_FOLLOW_WORDS
 
 
 def _is_short_hyphen_cred(tok: str) -> bool:
@@ -2610,19 +2751,25 @@ def _strip_leading_cred_wrappers(text: str, start: int, end: int) -> int:
   return i
 
 
-def _line_has_later_cred_token(text: str, start: int, end: int) -> bool:
+def _line_has_later_cred_token(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    allow_short_int_count: bool = False,
+) -> bool:
   """True when any non-comment token in `text[start:end]` is credential-shaped.
 
-  Strong credential shapes (colons, digits/symbols, high-entropy/CamelCase/12+
-  alpha, or wrapped 4+ char tokens) match anywhere on the line. Weak bare
-  alphabetic (4+ chars) or short hyphenated values (e.g. ``letmein``,
-  ``password``, ``my-secret``) match only in the immediate value slot after
-  leading follow/copula connectors so ordinary English words trailing a
-  diagnostic predicate (e.g. ``SecretKey is required for startup``) stay intact.
+  Matches strong credential shapes (colons, digits/symbols, high-entropy,
+  CamelCase, 12+ alpha outside explicit long prose words, or wrapped 3+ char
+  tokens) as well as any later bare 3+ char alphabetic token outside
+  ``_ROW_PROSE_LATER_WORDS`` / ``_ROW_SHORT_3CHAR_PROSE_WORDS`` or bare
+  hyphenated token outside ``_ROW_PROSE_HYPHEN_WORDS``, so credentials trailing
+  a diagnostic predicate (e.g. ``SecretKey is missing, use letmein``,
+  ``AccessToken is expired letmein``, ``SecretKey is missing password``) still
+  fail closed while ordinary diagnostic prose stays intact.
   """
   i = start
-  in_value_slot = True
-  saw_connector = False
   while i < end:
     while i < end and _is_horiz_ws(text[i]):
       i += 1
@@ -2641,37 +2788,97 @@ def _line_has_later_cred_token(text: str, start: int, end: int) -> bool:
       tok = text[k:clean_j]
       if tok.isalpha():
         tok_low = tok.lower()
-        if tok_low not in _ROW_PROSE_SINGLE_WORDS and (
-            len(tok) >= 20
-            or (k > i and len(tok) >= 4)
-            or _looks_like_wrapped_cred_fragment(tok)
+        if (
+            (len(tok) >= 12 and tok_low not in _ROW_LONG_PROSE_WORDS)
+            or (
+                k > i
+                and len(tok) >= 3
+                and tok_low not in _ROW_PROSE_SINGLE_WORDS
+                and tok_low not in _ROW_SHORT_3CHAR_PROSE_WORDS
+            )
+            or (
+                tok_low not in _ROW_PROSE_SINGLE_WORDS
+                and _looks_like_wrapped_cred_fragment(tok)
+            )
+            or (
+                len(tok) >= 3
+                and tok_low not in _ROW_PROSE_LATER_WORDS
+                and tok_low not in _ROW_SHORT_3CHAR_PROSE_WORDS
+            )
         ):
           return True
-        if in_value_slot:
-          if tok_low in _ROW_PROSE_FOLLOW_CONNECTORS:
-            saw_connector = True
-          elif saw_connector and (
-              (len(tok) >= 12 and tok_low not in _ROW_PROSE_SINGLE_WORDS)
-              or (
-                  len(tok) >= 3
-                  and tok_low not in _ROW_PROSE_LATER_WORDS
-                  and tok_low not in _ROW_SHORT_3CHAR_PROSE_WORDS
-              )
-          ):
-            return True
-          else:
-            in_value_slot = False
       else:
-        if _looks_like_wrapped_cred_fragment(tok) or (
-            k > i and _is_short_hyphen_cred(tok)
+        if k == i and tok.lower() in _ROW_PROSE_HYPHEN_WORDS:
+          i = j
+          continue
+        is_short_count = (
+            allow_short_int_count
+            and k == i
+            and tok.isascii()
+            and tok.isdigit()
+            and 1 <= len(tok) <= 3
+        )
+        if not is_short_count and (
+            _looks_like_wrapped_cred_fragment(tok)
+            or _is_short_hyphen_cred(tok)
         ):
           return True
-        if in_value_slot:
-          if saw_connector and _is_short_hyphen_cred(tok):
-            return True
-          in_value_slot = False
     i = j
   return False
+
+
+def _is_secret_label_line_cred(
+    text: str,
+    label: str,
+    has_colon: bool,
+    rest_start: int,
+    line_end: int,
+    *,
+    strict_row: bool,
+) -> bool:
+  """True when a line starting with an all-caps secret label carries a credential value."""
+  if rest_start >= line_end:
+    return False
+  at_end = rest_start
+  while at_end < line_end and not _is_horiz_ws(text[at_end]):
+    at_end += 1
+  at_k = _strip_leading_cred_wrappers(text, rest_start, at_end)
+  at_clean_end = _strip_trailing_cred_punct_end(text, at_k, at_end)
+  after_clean = text[at_k:at_clean_end] if at_clean_end > at_k else ""
+  after_low = after_clean.lower()
+  after_wrapped = at_k > rest_start
+  if after_low in _ROW_PROSE_FOLLOW_WORDS:
+    if not strict_row:
+      return True
+    return _line_has_later_cred_token(text, rest_start, line_end)
+  if not strict_row and (
+      after_low in _ROW_PROSE_LATER_WORDS
+      or after_low in _ROW_SHORT_3CHAR_PROSE_WORDS
+  ):
+    return True
+  if after_clean and (
+      after_low not in _ROW_PROSE_LATER_WORDS
+      and after_low not in _ROW_SHORT_3CHAR_PROSE_WORDS
+  ):
+    if (
+        (after_clean.isalpha() and len(after_clean) >= 3)
+        or _is_short_hyphen_cred(after_clean)
+        or _looks_like_wrapped_cred_fragment(after_clean)
+        or (after_wrapped and len(after_clean) >= 3)
+    ):
+      return True
+  if (
+      "_" in label
+      and not has_colon
+      and after_low not in _ROW_PROSE_LATER_WORDS
+      and after_low not in _ROW_SHORT_3CHAR_PROSE_WORDS
+  ):
+    return True
+  if has_colon and label == "PASS" and after_low in _ROW_PROSE_LATER_WORDS:
+    return _line_has_later_cred_token(
+        text, rest_start, line_end, allow_short_int_count=True
+    )
+  return _line_has_later_cred_token(text, rest_start, line_end)
 
 
 def _is_row_cred_token(
@@ -2856,44 +3063,34 @@ def _is_row_unindented_header_cont(
         and tok1_text.isalpha()
         and _looks_like_wrapped_cred_fragment(tok1_text)
     )
-    if not first_is_cred and (is_alpha_cred_lead or is_multi_secret_label):
+    if not first_is_cred and is_multi_secret_label:
+      tok1_has_colon = ":" in text[pos:tok_end]
+      if _is_secret_label_line_cred(
+          text,
+          tok1_text,
+          tok1_has_colon,
+          rest_start,
+          trimmed_end,
+          strict_row=True,
+      ):
+        first_is_cred = True
+    elif not first_is_cred and is_alpha_cred_lead:
       next_tok_end = rest_start
       while next_tok_end < trimmed_end and not _is_horiz_ws(text[next_tok_end]):
         next_tok_end += 1
       next_clean_end = _strip_trailing_cred_punct_end(
           text, rest_start, next_tok_end
       )
-      next_tok_clean = (
-          text[rest_start:next_clean_end]
+      next_tok_low = (
+          text[rest_start:next_clean_end].lower()
           if next_clean_end > rest_start
           else ""
       )
-      next_tok_low = next_tok_clean.lower()
-      tok1_has_colon = ":" in text[pos:tok_end]
-      if is_alpha_cred_lead and (
+      if (
           next_tok_low not in _ROW_PROSE_FOLLOW_WORDS
           or _line_has_later_cred_token(text, rest_start, trimmed_end)
       ):
         first_is_cred = True
-      elif is_multi_secret_label:
-        if next_tok_low in _ROW_PROSE_FOLLOW_WORDS:
-          if _line_has_later_cred_token(text, rest_start, trimmed_end):
-            first_is_cred = True
-        elif (
-            "_" in tok1_text
-            or tok1_has_colon
-            or (
-                next_tok_clean
-                and next_tok_low not in _ROW_PROSE_LATER_WORDS
-                and next_tok_low not in _ROW_SHORT_3CHAR_PROSE_WORDS
-                and (
-                    (next_tok_clean.isalpha() and len(next_tok_clean) >= 3)
-                    or _is_short_hyphen_cred(next_tok_clean)
-                )
-            )
-            or _line_has_later_cred_token(text, rest_start, trimmed_end)
-        ):
-          first_is_cred = True
   if header in ("cookie", "set-cookie"):
     m_ck = _COOKIE_NAME_RE.match(text, pos, tok_end)
     if m_ck is not None and m_ck.end() < tok_end and text[m_ck.end()] == "=":
@@ -3473,6 +3670,8 @@ def _match_already_redacted_cookie_header_end(
       if is_set_cookie and seg_low in _SET_COOKIE_ATTR_SHAPES:
         m_shape = _SET_COOKIE_ATTR_SHAPES[seg_low].match(text, av_start, end)
         if m_shape is None:
+          m_shape = _EXACT_REDACTED_VALUE_RE.match(text, av_start, end)
+        if m_shape is None:
           return -1
         v_p = m_shape.end()
       else:
@@ -4004,7 +4203,11 @@ def _collect_sensitive_header_spans(
       consumed_scheme_cred = False
       wrapped_mid_token = False
       wrapped_delim_eol = False
-      prev_follow_cred_wrap = False
+      prev_follow_cred_wrap = bool(
+          wrapped_empty_header
+          and not strict_row_wrap
+          and _line_starts_follow_word_phrase(text, start, end)
+      )
       param_in_dquote = False
       param_q_scanned_to = start
       while cur_line_end == cur_hdr_stop and cur_line_end < next_nul:
@@ -4151,6 +4354,17 @@ def _collect_sensitive_header_spans(
         prev_wrapped_col = False
         cur_after_follow_cred = prev_follow_cred_wrap
         prev_follow_cred_wrap = False
+        prev_line_floor = max(start, cur_line_start)
+        if (
+            not cur_after_follow_cred
+            and prev_trim_end > prev_line_floor
+            and text[prev_trim_end - 1] == ":"
+            and prev_trim_end - prev_line_floor <= 36
+            and _is_row_secret_label(
+                _strip_horiz_ws(text[prev_line_floor : prev_trim_end - 1])
+            )
+        ):
+          cur_after_follow_cred = True
 
         def _is_param_auth() -> bool:
           nonlocal auth_eq_scanned_to, auth_has_eq
@@ -4196,7 +4410,7 @@ def _collect_sensitive_header_spans(
           if is_auth_hdr and kv_cand in _AUTH_CONT_PARAM_KEYS:
             if _is_param_auth():
               auth_param_cont = True
-          elif row_after_scheme or (
+          elif row_after_scheme or cur_after_follow_cred or (
               prev_trim_end > start
               and prev_trim_end == cur_line_end
               and text[prev_trim_end - 1] in _WRAPPED_VAL_END_CHARS
@@ -4625,6 +4839,19 @@ def _collect_sensitive_header_spans(
             )
             if tok_k == next_end:
               if (
+                  tok_end < tok_k
+                  and text[tok_end:tok_k] == ":"
+                  and _is_row_secret_label(first_tok)
+              ):
+                end = tok_k
+                cur_line_start = line_start
+                cur_line_end = tok_k
+                cur_hdr_stop = next_hdr_stop
+                wrapped_mid_token = False
+                wrapped_delim_eol = False
+                prev_follow_cred_wrap = True
+                continue
+              if (
                   not prev_mid_long_token
                   and not closed_dquote_on_line
                   and len(first_tok) <= 12
@@ -4635,13 +4862,24 @@ def _collect_sensitive_header_spans(
                           and not _looks_like_wrapped_cred_fragment(first_tok)
                           and not (
                               (row_after_scheme or cur_after_follow_cred)
-                              and len(first_tok) >= 4
+                              and len(first_tok) >= 3
                               and first_tok.lower()
                               not in _ROW_PROSE_SINGLE_WORDS
+                              and first_tok.lower()
+                              not in _ROW_SHORT_3CHAR_PROSE_WORDS
                           )
                       )
                   )
               ):
+                if cur_after_follow_cred and not strict_row_wrap:
+                  end = next_end
+                  cur_line_start = line_start
+                  cur_line_end = next_end
+                  cur_hdr_stop = next_hdr_stop
+                  wrapped_mid_token = False
+                  wrapped_delim_eol = False
+                  prev_follow_cred_wrap = True
+                  continue
                 break
               if has_cont_delim:
                 # Preserve trailing ';' / ',' at EOL for Cookie and parameterized
@@ -4723,7 +4961,6 @@ def _collect_sensitive_header_spans(
                     or first_tok.lower() in _COMMON_PROSE_LEAD_WORDS
                 )
             )
-            after_tok_clean = ""
             after_tok_low = ""
             if after_ws < next_end:
               at_end = after_ws
@@ -4733,55 +4970,20 @@ def _collect_sensitive_header_spans(
                   text, after_ws, at_end
               )
               if at_clean > after_ws:
-                after_tok_clean = text[after_ws:at_clean]
-                after_tok_low = after_tok_clean.lower()
+                after_tok_low = text[after_ws:at_clean].lower()
             is_first_secret_label = _is_row_secret_label(first_tok)
             first_has_colon = tok_end < tok_k and text[tok_end] == ":"
             is_secret_label_follow_cred = (
                 not after_is_stop
                 and not is_prose_starter
                 and is_first_secret_label
-                and (
-                    (
-                        after_tok_low in _ROW_PROSE_FOLLOW_WORDS
-                        and (
-                            not strict_row_wrap
-                            or _line_has_later_cred_token(
-                                text, after_ws, next_end
-                            )
-                        )
-                    )
-                    or (
-                        after_tok_low not in _ROW_PROSE_FOLLOW_WORDS
-                        and (
-                            "_" in first_tok
-                            or first_has_colon
-                            or (
-                                not strict_row_wrap
-                                and (
-                                    after_tok_low in _ROW_PROSE_LATER_WORDS
-                                    or after_tok_low
-                                    in _ROW_SHORT_3CHAR_PROSE_WORDS
-                                )
-                            )
-                            or (
-                                after_tok_clean
-                                and after_tok_low not in _ROW_PROSE_LATER_WORDS
-                                and after_tok_low
-                                not in _ROW_SHORT_3CHAR_PROSE_WORDS
-                                and (
-                                    (
-                                        after_tok_clean.isalpha()
-                                        and len(after_tok_clean) >= 3
-                                    )
-                                    or _is_short_hyphen_cred(after_tok_clean)
-                                )
-                            )
-                            or _line_has_later_cred_token(
-                                text, after_ws, next_end
-                            )
-                        )
-                    )
+                and _is_secret_label_line_cred(
+                    text,
+                    first_tok,
+                    first_has_colon,
+                    after_ws,
+                    next_end,
+                    strict_row=strict_row_wrap,
                 )
             )
             accept_first_tok = (
@@ -4790,6 +4992,7 @@ def _collect_sensitive_header_spans(
                 or is_secret_label_follow_cred
                 or (
                     not is_prose_starter
+                    and not is_first_secret_label
                     and (
                         (
                             not is_non_cred_keyword
@@ -4855,21 +5058,27 @@ def _collect_sensitive_header_spans(
               ):
                 end = next_end
                 break
-              is_alpha_cred_lead_mw = (
-                  first_tok.isalpha()
+              is_cred_frag_follow_mw = (
+                  not after_is_stop
+                  and not is_prose_starter
                   and _looks_like_wrapped_cred_fragment(first_tok)
+                  and after_tok_low in _ROW_PROSE_FOLLOW_WORDS
               )
               if (
                   is_secret_label_follow_cred
                   or (
-                      not after_is_stop
-                      and not is_prose_starter
-                      and is_alpha_cred_lead_mw
-                      and after_tok_low in _ROW_PROSE_FOLLOW_WORDS
+                      is_cred_frag_follow_mw
                       and (
                           (
                               not strict_row_wrap
                               and not _is_high_entropy_alpha(first_tok)
+                          )
+                          or (
+                              not prev_wrapped_col
+                              and (
+                                  _is_high_entropy_alpha(first_tok)
+                                  or "_" in first_tok
+                              )
                           )
                           or _line_has_later_cred_token(
                               text, after_ws, next_end
@@ -5396,6 +5605,13 @@ def _collect_sensitive_header_spans(
             )
           else:
             wrapped_delim_eol = False
+          if (
+              auth_scheme_only
+              and not strict_row_wrap
+              and cur_line_end == next_hdr_stop
+              and _line_starts_follow_word_phrase(text, content_start, next_end)
+          ):
+            prev_follow_cred_wrap = True
           continue
         end = next_end
         cur_line_start = line_start
