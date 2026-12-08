@@ -329,25 +329,43 @@ def _persist_drain_status(
     ) -> dict[str, Any] | None:
         prev_seq = max(0, int(min_seq))
         existing: Any = None
+        read_error = False
         try:
-            existing = _spool.read_drain_status(dest_dir)
-        except OSError:
+            if repair_written_seq is not None or require_dest_lock_held:
+                existing = _spool.read_drain_status(
+                    dest_dir, raise_on_read_error=True
+                )
+            else:
+                existing = _spool.read_drain_status(dest_dir)
+        except FileNotFoundError:
             existing = None
+        except OSError:
+            # Non-ENOENT stat/open/read errors fail closed on follow-up repair
+            # and lock-loser writes so a transient permission/I/O error cannot
+            # overwrite a newer lease or terminal status; missing and corrupt
+            # JSON files still return None.
+            existing = None
+            read_error = True
         if repair_written_seq is not None:
+            if read_error:
+                return None
             needs_repair, cur_seq = _should_repair_status(
                 existing, repair_written_seq
             )
             if not needs_repair:
                 return None
             prev_seq = max(prev_seq, cur_seq)
-        if require_dest_lock_held and isinstance(existing, dict):
-            ex_lease = str(existing.get("lease_id") or "").strip()
-            if (
-                ex_lease
-                and ex_lease in (expected_lease, effective_lease)
-                and existing.get("outcome") != "locked"
-            ):
+        if require_dest_lock_held:
+            if read_error:
                 return None
+            if isinstance(existing, dict):
+                ex_lease = str(existing.get("lease_id") or "").strip()
+                if (
+                    ex_lease
+                    and ex_lease in (expected_lease, effective_lease)
+                    and existing.get("outcome") != "locked"
+                ):
+                    return None
         if isinstance(existing, dict):
             raw_seq = existing.get("status_seq")
             if (
@@ -391,6 +409,7 @@ def _persist_drain_status(
             ) as got_followup:
                 if not got_followup:
                     return
+                # Best-effort advisory check of .drainer.lock's stamped lease.
                 live_lock_lease = _read_lock_lease_id(dest_dir)
                 if live_lock_lease and (
                     not holder_lease or live_lock_lease != holder_lease
@@ -441,9 +460,16 @@ def _persist_drain_status(
                         if expected_lease and live_lease and live_lease != expected_lease:
                             return False
                         try:
-                            existing = _spool.read_drain_status(dest_dir)
-                        except OSError:
+                            existing = _spool.read_drain_status(
+                                dest_dir, raise_on_read_error=True
+                            )
+                        except FileNotFoundError:
                             existing = None
+                        except OSError:
+                            # Fail closed on non-ENOENT read errors so a lock
+                            # loser cannot overwrite the holder's terminal
+                            # status with "locked".
+                            return False
                         if (
                             isinstance(existing, dict)
                             and expected_lease

@@ -8209,6 +8209,498 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "",
         ),
         (
+            "col0_x_api_key_alpha16_inline_comment",
+            f"X-Api-Key:\n{alpha16} # prod key",
+            alpha16,
+            "",
+        ),
+        (
+            "col0_x_api_key_short_alpha_letmein",
+            "X-Api-Key:\nletmein\nstatus=200",
+            "letmein",
+            "status=200",
+        ),
+        (
+            "col0_x_api_key_dash_short_alpha_letmein",
+            "X-Api-Key:\n- letmein\nstatus=200",
+            "letmein",
+            "status=200",
+        ),
+        (
+            "col0_bearer_short_alpha_supersecret",
+            "Authorization: Bearer\nsupersecret\nstatus=200",
+            "supersecret",
+            "status=200",
+        ),
+        (
+            "col0_bearer_very_short_alpha_after_scheme",
+            "Authorization: Bearer\nabc\nstatus=200",
+            "abc",
+            "status=200",
+        ),
+        (
+            "col0_doubly_wrapped_bearer_short_alpha",
+            "Authorization:\nBearer\nabc\nstatus=200",
+            "abc",
+            "status=200",
+        ),
+        (
+            "col0_auth_token_very_short_alpha",
+            "Authorization:\nToken abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_yaml_list_subsequent_short_alpha_hunter",
+            "X-Api-Key:\n- abcd1234\n- hunter\nstatus=200",
+            "hunter",
+            "status=200",
+        ),
+        (
+            "indented_yaml_list_subsequent_short_alpha_hunter",
+            "X-Api-Key:\n  - abcd1234\n  - hunter\nstatus=200",
+            "hunter",
+            "status=200",
+        ),
+        (
+            "col0_standalone_camelcase_secret",
+            "X-Api-Key:\nSecretKey\nstatus=200",
+            "SecretKey",
+            "status=200",
+        ),
+        (
+            "col0_x_api_key_4char_alpha_min_bound",
+            "X-Api-Key:\npass\nstatus=200",
+            "pass",
+            "status=200",
+        ),
+        (
+            "col0_x_api_key_camelcase_prefix_with_hex_secret",
+            f"X-Api-Key:\nSecretKey {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "col0_x_api_key_apitoken_with_hex_secret",
+            f"X-Api-Key:\nApiToken {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "col0_cookie_sessionid_with_alnum_secret",
+            "Cookie:\nSessionId abc123def456",
+            "abc123def456",
+            "",
+        ),
+        (
+            "col0_x_api_key_high_entropy_mixedcase_trailing_words",
+            "X-Api-Key:\nAbCdEfGhIjKlMnOp expires tomorrow",
+            "AbCdEfGhIjKlMnOp",
+            "",
+        ),
+        (
+            "col0_x_api_key_high_entropy_allcaps_trailing_words",
+            "X-Api-Key:\nQWERTYUIOPASDFGH extra words",
+            "QWERTYUIOPASDFGH",
+            "",
+        ),
+        (
+            "col0_x_api_key_12char_allcaps_trailing_words",
+            "X-Api-Key:\nQWERTYUIOPAS extra words",
+            "QWERTYUIOPAS",
+            "",
+        ),
+        (
+            "col0_x_api_key_camelcase_non_prose_follow_expires",
+            "X-Api-Key:\nMyPassword expires tomorrow",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_bearer_camelcase_non_prose_follow_expires",
+            "Authorization: Bearer\nMyPassword expires tomorrow",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_empty_auth_secretkey_before_content_type",
+            "Authorization:\nSecretKey\nContent-Type: application/json",
+            "SecretKey",
+            "Content-Type: application/json",
+        ),
+        (
+            "col0_empty_auth_mypassword_before_accept",
+            "Authorization:\nMyPassword\nAccept: */*",
+            "MyPassword",
+            "Accept: */*",
+        ),
+        (
+            "col0_empty_proxy_auth_huntertwo_before_host",
+            "Proxy-Authorization:\nhunterTwo\nHost: example.com",
+            "hunterTwo",
+            "Host: example.com",
+        ),
+        (
+            "col0_empty_auth_allcaps_qwertyuiop_before_blank_body",
+            "Authorization:\nQWERTYUIOP\n\nbody",
+            "QWERTYUIOP",
+            "\n\nbody",
+        ),
+        (
+            "col0_empty_auth_mypassword_inline_comment",
+            "Authorization:\nMyPassword # prod key",
+            "MyPassword",
+            "",
+        ),
+        (
+            "equal_indent_empty_auth_secretkey_before_accept",
+            "  Authorization:\n  SecretKey\n  Accept: */*",
+            "SecretKey",
+            "  Accept: */*",
+        ),
+        (
+            "col0_auth_custom_scheme_camelcase_secret",
+            "Authorization:\nCustom SecretKey\nAccept: */*",
+            "SecretKey",
+            "Accept: */*",
+        ),
+        (
+            "col0_auth_signature_scheme_camelcase_secret",
+            "Authorization:\nSignature MyPassword",
+            "MyPassword",
+            "",
+        ),
+        (
+            "equal_indent_auth_custom_scheme_camelcase_secret",
+            "  Authorization:\n  Custom SecretKey\n  Accept: */*",
+            "SecretKey",
+            "  Accept: */*",
+        ),
+        (
+            "col0_dash_auth_custom_scheme_camelcase_secret",
+            "Authorization:\n- Custom SecretKey",
+            "SecretKey",
+            "",
+        ),
+        (
+            "col0_bearer_then_custom_scheme_camelcase_secret",
+            "Authorization: Bearer\nCustom SecretKey",
+            "SecretKey",
+            "",
+        ),
+        (
+            "col0_auth_token_scheme_camelcase_trailing_word",
+            "Authorization:\nToken MyPassword expires",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_auth_hawk_scheme_allcaps_trailing_word",
+            "Authorization:\nHawk QWERTYUIOP extra",
+            "QWERTYUIOP",
+            "",
+        ),
+        (
+            "col0_x_api_key_colon_follow_value_abc",
+            "X-Api-Key:\nSecretKey value: abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_x_api_key_colon_follow_value_mypassword",
+            "X-Api-Key:\nSecretKey value: MyPassword",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_bearer_colon_follow_value_abc",
+            "Authorization: Bearer\nSecretKey value: abc",
+            "SecretKey",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_later_camelcase_secret",
+            "X-Api-Key:\nSecretKey is MyPassword",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_bearer_is_later_camelcase_secret",
+            "Authorization: Bearer\nSecretKey is MyPassword",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_later_hex_secret",
+            f"X-Api-Key:\nSecretKey is {hex32}",
+            hex32,
+            "",
+        ),
+        (
+            "col0_x_api_key_12char_allcaps_with_follow_word",
+            "X-Api-Key:\nQWERTYUIOPAS is missing",
+            "QWERTYUIOPAS",
+            "",
+        ),
+        (
+            "col0_auth_oauth_inline_comment_then_secret",
+            "Authorization:\nOAuth # comment\nsecret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_auth_oauth_inline_comment_then_indented_secret",
+            "Authorization:\nOAuth # comment\n  secret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_auth_negotiate_inline_comment_then_secret",
+            "Authorization:\nNEGOTIATE # comment\nsecret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_auth_apikey_inline_comment_then_secret",
+            "Authorization:\nApiKey # comment\nsecret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_dash_auth_oauth_inline_comment_then_dash_secret",
+            "Authorization:\n- OAuth # note\n- secret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_bearer_2char_post_scheme_secret",
+            "Authorization: Bearer\nhi",
+            "hi",
+            "",
+        ),
+        (
+            "col0_x_api_key_later_colon_header_value_abc",
+            "X-Api-Key:\nSecretKey header value: abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_x_api_key_allcaps_later_colon_header_value_abc",
+            "X-Api-Key:\nQWERTYUIOP header value: abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_later_colon_value_abc",
+            "X-Api-Key:\nSecretKey is value: abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_x_api_key_spaced_colon_value_abc",
+            "X-Api-Key:\nSecretKey value : abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_embedded_colon_val_secret",
+            "X-Api-Key:\nSecretKey is val:supersecret",
+            "supersecret",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_quoted_allcaps_secret",
+            'X-Api-Key:\nSecretKey is "QWERTYUIOP"',
+            "QWERTYUIOP",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_paren_allcaps_secret",
+            "X-Api-Key:\nSecretKey is (QWERTYUIOP)",
+            "QWERTYUIOP",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_quoted_alpha16_secret",
+            f'X-Api-Key:\nSecretKey is "{alpha16}"',
+            alpha16,
+            "",
+        ),
+        (
+            "col0_dash_bearer_dash_secretkey_is_paren_allcaps",
+            "Authorization:\n- Bearer\n- SecretKey is (QWERTYUIOP)",
+            "QWERTYUIOP",
+            "",
+        ),
+        (
+            "col0_auth_custom_placeholder_is_mypassword",
+            "Authorization:\nCustom PLACEHOLDER is MyPassword",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_gt_proxy_auth_signature_authenticate_is_mypassword",
+            "Proxy-Authorization:\n> Signature AUTHENTICATE is MyPassword",
+            "MyPassword",
+            "",
+        ),
+        (
+            "col0_star_proxy_auth_token_authenticate_colon_tail",
+            "Proxy-Authorization:\n* Token AUTHENTICATE value: secTail88",
+            "secTail88",
+            "",
+        ),
+        (
+            "col0_dash_bearer_dash_short_alpha_abc",
+            "Authorization:\n- Bearer\n- abc",
+            "abc",
+            "",
+        ),
+        (
+            "col0_star_oauth_comment_star_secret",
+            "Authorization:\n* OAuth # note\n* secret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_star_oauth_star_secret",
+            "Authorization:\n* OAuth\n* secret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_plus_bearer_plus_secret",
+            "Authorization:\n+ Bearer\n+ secret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_gt_bearer_gt_secret",
+            "Authorization:\n> Bearer\n> secret123456",
+            "secret123456",
+            "",
+        ),
+        (
+            "col0_dash_oauth_comment_col0_letmein",
+            "Authorization:\n- OAuth # note\nletmein",
+            "letmein",
+            "",
+        ),
+        (
+            "col0_dash_oauth_comment_col0_secretkey_extra",
+            "Authorization:\n- OAuth # note\nSecretKey extra",
+            "SecretKey",
+            "",
+        ),
+        (
+            "col0_gt_x_auth_token_basic_authenticate_idempotent",
+            "X-Auth-Token:\n> Basic AUTHENTICATE\nstatus=200",
+            "AUTHENTICATE",
+            "status=200",
+        ),
+        (
+            "indented_oauth_comment_then_bearer_unconfigured_value_secret",
+            "Authorization: OAuth # comment\n  Bearer unconfigured value: secTail88",
+            "secTail88",
+            "",
+        ),
+        (
+            "indented_oauth_comment_then_scram_alpha16_value_secret",
+            f"Authorization: OAuth # comment\n  SCRAM-SHA-1 {alpha16} value : secTail88",
+            "secTail88",
+            "",
+        ),
+        (
+            "indented_oauth_comment_then_apikey_allcaps_header_value_secret",
+            "Authorization: OAuth # comment\n  ApiKey QWERTYUIOP header value: secTail88",
+            "secTail88",
+            "",
+        ),
+        (
+            "indented_oauth_comment_then_signature_todo_value_secret",
+            "Authorization: OAuth # comment\n  Signature todo value: secTail88",
+            "secTail88",
+            "",
+        ),
+        (
+            "col0_dash_bearer_dash_paren_mypassword_is_value_secret",
+            "Authorization:\n- Bearer\n- (MyPassword) is value: secTail88",
+            "secTail88",
+            "",
+        ),
+        (
+            "col0_oauth_comment_3line_secondsecret",
+            "Authorization: OAuth # comment\nsecret123456\nsecondsecret",
+            "secondsecret",
+            "",
+        ),
+        (
+            "col0_bearer_comment_3line_secondsecret",
+            "Authorization: Bearer # comment\nsecret123456\nsecondsecret",
+            "secondsecret",
+            "",
+        ),
+        (
+            "col0_proxy_oauth_comment_3line_secondsecret",
+            "Proxy-Authorization: OAuth # comment\nsecret123456\nsecondsecret",
+            "secondsecret",
+            "",
+        ),
+        (
+            "col0_dash_oauth_3line_secondsecret",
+            "Authorization:\n- OAuth\nsecret123456\nsecondsecret",
+            "secondsecret",
+            "",
+        ),
+        (
+            "col0_dash_oauth_comment_3line_list_secondsecret",
+            "Authorization:\n- OAuth # note\n- secret123456\n- secondsecret",
+            "secondsecret",
+            "",
+        ),
+        (
+            "col0_aws4_comment_3line_secondsecret",
+            "Authorization: AWS4-HMAC-SHA256 # prod\nsecret123456\nsecondsecret",
+            "secondsecret",
+            "",
+        ),
+        (
+            "col0_x_api_key_dash_unsafe_diag_otp",
+            "X-Api-Key:\n- secret123456\n- status=401 otp=123456",
+            "123456",
+            "",
+        ),
+        (
+            "col0_sk_proj_comment_3line_secondsecret",
+            "Authorization: sk-proj-abc12345 # prod\npart2token99\nsecondsecret",
+            "secondsecret",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_unquoted_12char_alpha_secret",
+            "X-Api-Key:\nSecretKey is abcdefghijkl",
+            "abcdefghijkl",
+            "",
+        ),
+        (
+            "col0_x_api_key_is_quoted_short_alpha_secret",
+            'X-Api-Key:\nSecretKey is "letmein"',
+            "letmein",
+            "",
+        ),
+        (
+            "col0_auth_custom_paren_allcaps_tok2",
+            "Authorization:\nCustom (QWERTYUIOP)",
+            "QWERTYUIOP",
+            "",
+        ),
+        (
+            "col0_auth_custom_placeholder_colon_abc",
+            "Authorization:\nCustom PLACEHOLDER: abc",
+            "abc",
+            "",
+        ),
+        (
             "col0_x_api_key_trailing_words",
             f"X-Api-Key:\n{hex32} expires tomorrow",
             hex32,
@@ -8348,6 +8840,341 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertIn("[REDACTED]", out)
           if keep and out_label != "rd":
             self.assertIn(keep, out)
+        # Row-path redaction must be idempotent, and re-running redact_diagnostic
+        # must never leak the secret.
+        self.assertEqual(sanitize.redact_text(rt), rt)
+        self.assertEqual(sanitize.sanitize_string(ss), ss)
+        self.assertNotIn(secret, sanitize.redact_diagnostic(rd))
+
+    # Complete Authorization line followed by short word 'hi' or multi-word
+    # prose containing ':' preserves the trailing line cleanly and idempotently,
+    # and scheme-plus-comment lines preserve inline stops and short words.
+    # For single-line Pass-1 outputs with non-key=value inline stops
+    # (`err="unauthorized"`, `[INFO] done`, `Host: example.com`), Pass 2
+    # re-scans the single line because single-line safe-KV clamping only stops
+    # before allow-listed unquoted diagnostic `key=value` fields (e.g. `status=401`).
+    for case_name, raw_complete, expected_complete, expected_pass2 in (
+        (
+            "complete_bearer_preserves_trailing_short_word",
+            "Authorization: Bearer abcdefghijklmnopqrst\nhi",
+            "Authorization: Bearer [REDACTED]\nhi",
+            "Authorization: Bearer [REDACTED]\nhi",
+        ),
+        (
+            "complete_bearer_preserves_trailing_colon_prose",
+            "Authorization: Bearer my_secret_token_123456\nrequest failed: connection refused",
+            "Authorization: Bearer [REDACTED]\nrequest failed: connection refused",
+            "Authorization: Bearer [REDACTED]\nrequest failed: connection refused",
+        ),
+        (
+            "oauth_comment_preserves_trailing_short_word",
+            "Authorization: OAuth # comment\nhi",
+            "Authorization: [REDACTED]\nhi",
+            "Authorization: [REDACTED]\nhi",
+        ),
+        (
+            "oauth_comment_secret_preserves_line3_hi",
+            "Authorization: OAuth # comment\nsecret123456\nhi",
+            "Authorization: [REDACTED]\nhi",
+            "Authorization: [REDACTED]\nhi",
+        ),
+        (
+            "bearer_comment_preserves_inline_status_stop",
+            "Authorization: Bearer # comment\nsecret123456 status=401",
+            "Authorization: [REDACTED] status=401",
+            "Authorization: [REDACTED] status=401",
+        ),
+        (
+            "oauth_comment_preserves_inline_err_stop",
+            'Authorization: OAuth # comment\nsecret123456 err="unauthorized"',
+            'Authorization: [REDACTED] err="unauthorized"',
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "oauth_comment_preserves_inline_log_prefix_stop",
+            "Authorization: OAuth # comment\nsecret123456 [INFO] done",
+            "Authorization: [REDACTED] [INFO] done",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "oauth_comment_preserves_inline_sibling_header_stop",
+            "Authorization: OAuth # comment\nsecret123456 Host: example.com",
+            "Authorization: [REDACTED] Host: example.com",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "closed_paren_auth_preserves_next_line_hi",
+            "(Authorization: mysecret123456)\nhi",
+            "(Authorization: [REDACTED]\nhi",
+            "(Authorization: [REDACTED]\nhi",
+        ),
+        (
+            "closed_quoted_auth_preserves_next_line_hi",
+            'Authorization: "mysecret123456"\nhi',
+            'Authorization: "[REDACTED]"\nhi',
+            'Authorization: "[REDACTED]"\nhi',
+        ),
+        (
+            "sk_proj_comment_preserves_next_line_hi",
+            "Authorization: sk-proj-abc12345 # prod key\nhi",
+            "Authorization: [REDACTED]\nhi",
+            "Authorization: [REDACTED]\nhi",
+        ),
+        (
+            "non_scheme_aws40_preserves_line2_hello",
+            "Authorization: aws40\nhello",
+            "Authorization: [REDACTED]\nhello",
+            "Authorization: [REDACTED]\nhello",
+        ),
+        (
+            "non_scheme_unknownword_preserves_line2_hello",
+            "Authorization: unknownword\nhello",
+            "Authorization: [REDACTED]\nhello",
+            "Authorization: [REDACTED]\nhello",
+        ),
+        (
+            "non_scheme_secret123_preserves_line2_hello",
+            "Authorization: secret123\nhello",
+            "Authorization: [REDACTED]\nhello",
+            "Authorization: [REDACTED]\nhello",
+        ),
+        (
+            "non_scheme_custom_preserves_line2_hello",
+            "Authorization: Custom\nhello",
+            "Authorization: [REDACTED]\nhello",
+            "Authorization: [REDACTED]\nhello",
+        ),
+    ):
+      with self.subTest(case=case_name):
+        rt1 = sanitize.redact_text(raw_complete)
+        self.assertEqual(rt1, expected_complete)
+        self.assertEqual(sanitize.sanitize_string(raw_complete), expected_complete)
+        self.assertEqual(sanitize.redact_text(rt1), expected_pass2)
+
+    # Multi-line continuations after scheme+# comment, multi-token/closed AWS4
+    # or SCRAM headers, and bulleted diagnostic stops preserve trailing lines
+    # across both row and diagnostic paths.
+    for case_name, raw_input, expected_rt, expected_rd in (
+        (
+            "oauth_comment_indented_quoted_preserves_line3_hello",
+            'Authorization: OAuth # comment\n  "secret123456"\nhello',
+            "Authorization: [REDACTED]\nhello",
+            "Authorization: [REDACTED] hello",
+        ),
+        (
+            "oauth_comment_indented_secret_preserves_line3_prose_block",
+            "Authorization: OAuth # comment\n  secret123456\nhello\nworld\nfoo\nbar",
+            "Authorization: [REDACTED]\nhello\nworld\nfoo\nbar",
+            "Authorization: [REDACTED] hello world foo bar",
+        ),
+        (
+            "star_oauth_comment_preserves_trailing_prose_and_stops",
+            "Authorization:\n* OAuth # note\n* secret123456\n* please check the logs\n* status=401\n* Host: example.com",
+            "Authorization:\n[REDACTED]\n* please check the logs\n* status=401\n* Host: example.com",
+            "Authorization: [REDACTED] * please check the logs * status=401 * Host: example.com",
+        ),
+        (
+            "aws4_hmac_with_token_preserves_line2_hello",
+            "Authorization: AWS4-HMAC-SHA256 tok\nhello",
+            "Authorization: [REDACTED]\nhello",
+            "Authorization: [REDACTED] hello",
+        ),
+        (
+            "scram_sha256_with_token_preserves_line2_hello",
+            "Authorization: SCRAM-SHA-256 tok\nhello",
+            "Authorization: [REDACTED]\nhello",
+            "Authorization: [REDACTED] hello",
+        ),
+        (
+            "aws4_with_quoted_secret_preserves_line2_hello",
+            'Authorization: AWS4 "mysecret"\nhello',
+            "Authorization: [REDACTED]\nhello",
+            "Authorization: [REDACTED] hello",
+        ),
+        (
+            "closed_paren_aws4_secret_preserves_line2_hello",
+            "(Authorization: AWS4secret1234)\nhello",
+            "(Authorization: [REDACTED]\nhello",
+            "(Authorization: [REDACTED] hello",
+        ),
+        (
+            "aws4_underscore_key_comment_preserves_line2_hello",
+            "Authorization: aws4_prod_key # prod\nhello",
+            "Authorization: [REDACTED]\nhello",
+            "Authorization: [REDACTED] hello",
+        ),
+        (
+            "plus_prefixed_diag_status_stop_preserved",
+            "Proxy-Authorization:\n+ secret123456\n+ status=401",
+            "Proxy-Authorization:\n[REDACTED]\n+ status=401",
+            "Proxy-Authorization: [REDACTED] + status=401",
+        ),
+        (
+            "star_oauth_comment_diag_status_stop_preserved",
+            "Proxy-Authorization:\n* OAuth # note\n* status=401",
+            "Proxy-Authorization:\n[REDACTED]\n* status=401",
+            "Proxy-Authorization: [REDACTED] * status=401",
+        ),
+        (
+            "star_oauth_comment_multi_secret_masks_line4_preserves_prose",
+            "Authorization:\n* OAuth # note\n* secret123456\n* second_secret_token_999\n* please check logs",
+            "Authorization:\n[REDACTED]\n* please check logs",
+            "Authorization: [REDACTED] * please check logs",
+        ),
+        (
+            "plus_oauth_comment_multi_secret_masks_line4_preserves_prose",
+            "Authorization:\n+ OAuth # note\n+ secret123456\n+ second_secret_token_999\n+ please check logs",
+            "Authorization:\n[REDACTED]\n+ please check logs",
+            "Authorization: [REDACTED] + please check logs",
+        ),
+        (
+            "gt_oauth_comment_multi_secret_masks_line4_preserves_prose",
+            "Authorization:\n> OAuth # note\n> secret123456\n> second_secret_token_999\n> please check logs",
+            "Authorization:\n[REDACTED]\n> please check logs",
+            "Authorization: [REDACTED] > please check logs",
+        ),
+        (
+            "star_oauth_comment_multi_secret_preserves_status_stop",
+            "Authorization:\n* OAuth # note\n* secret123456\n* secondsecret\n* status=401",
+            "Authorization:\n[REDACTED]\n* status=401",
+            "Authorization: [REDACTED] * status=401",
+        ),
+    ):
+      with self.subTest(case=case_name):
+        rt1 = sanitize.redact_text(raw_input)
+        self.assertEqual(rt1, expected_rt)
+        self.assertEqual(sanitize.sanitize_string(raw_input), expected_rt)
+        self.assertEqual(sanitize.redact_text(rt1), expected_rt)
+        self.assertEqual(sanitize.redact_diagnostic(raw_input), expected_rd)
+
+    # Dash YAML lists fail closed on quoted error payloads and status items,
+    # staying idempotent on both row and diagnostic paths.
+    for case_name, raw_dash, expected_rt, expected_rd in (
+        (
+            "dash_x_api_key_quoted_err_secret_fails_closed",
+            'X-Api-Key:\n- secret123456\n- status=401 err="secret123456"',
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "dash_x_api_key_quoted_err_otp_fails_closed",
+            'X-Api-Key:\n- secret123456\n- status=401 err="otp=654321"',
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "dash_auth_quoted_err_secret_fails_closed",
+            'Authorization:\n- secret123456\n- status=401 err="secret123456"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "dash_bearer_quoted_err_secret_fails_closed",
+            'Authorization:\n- Bearer\n- secret123456\n- status=401 err="secret123456"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "dash_proxy_oauth_quoted_err_secret_fails_closed",
+            'Proxy-Authorization:\n- OAuth\nMyPassword\n- status=401 err="supersecret"',
+            "Proxy-Authorization:\n[REDACTED]",
+            "Proxy-Authorization: [REDACTED]",
+        ),
+        (
+            "dash_oauth_comment_status_fails_closed_idempotently",
+            "Authorization:\n- OAuth # note\n- status=401",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "dash_x_api_key_status_fails_closed_idempotently",
+            "X-Api-Key:\n- secret123456\n- status=401",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "plus_proxy_auth_quoted_err_fails_closed",
+            'Proxy-Authorization:\n+ secret123456\n+ status=401 err="supersecret"',
+            "Proxy-Authorization:\n[REDACTED]",
+            "Proxy-Authorization: [REDACTED]",
+        ),
+        (
+            "plus_proxy_auth_quoted_msg_fails_closed",
+            'Proxy-Authorization:\n+ secret123456\n+ msg="supersecret"',
+            "Proxy-Authorization:\n[REDACTED]",
+            "Proxy-Authorization: [REDACTED]",
+        ),
+        (
+            "star_proxy_auth_quoted_err_fails_closed",
+            'Proxy-Authorization:\n* secret123456\n* status=401 err="supersecret"',
+            "Proxy-Authorization:\n[REDACTED]",
+            "Proxy-Authorization: [REDACTED]",
+        ),
+        (
+            "star_auth_quoted_err_fails_closed",
+            'Authorization:\n* secret123456\n* status=401 err="supersecret"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "plus_x_api_key_quoted_err_fails_closed",
+            'X-Api-Key:\n+ secret123456\n+ status=401 err="supersecret"',
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "plus_x_api_key_unsafe_otp_fails_closed",
+            "X-Api-Key:\n+ secret123456\n+ status=401 otp=123456",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "star_auth_second_secret_item_fails_closed",
+            "Authorization:\n* secret123456\n* second_secret_token_999",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "plus_auth_second_secret_item_fails_closed",
+            "Authorization:\n+ secret123456\n+ second_secret_token_999",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "plus_x_api_key_second_secret_item_fails_closed",
+            "X-Api-Key:\n+ secret123456\n+ second_secret_token_999",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+    ):
+      with self.subTest(case=case_name):
+        rt1 = sanitize.redact_text(raw_dash)
+        rd1 = sanitize.redact_diagnostic(raw_dash)
+        self.assertEqual(rt1, expected_rt)
+        self.assertEqual(sanitize.sanitize_string(raw_dash), expected_rt)
+        self.assertEqual(sanitize.redact_text(rt1), expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1), expected_rd)
+
+    # Diagnostic path fails closed idempotently after OAuth # comment (matching
+    # bare OAuth while the row path preserves trailing prose) and preserves
+    # safe diagnostic status after quoted "Bearer".
+    with self.subTest(case="diag_oauth_comment_fails_closed_idempotently"):
+      raw_oauth_prose = "Authorization: OAuth # comment\nplease retry the request"
+      self.assertEqual(
+          sanitize.redact_text(raw_oauth_prose),
+          "Authorization: [REDACTED]\nplease retry the request",
+      )
+      diag_oauth_prose = sanitize.redact_diagnostic(raw_oauth_prose)
+      self.assertEqual(diag_oauth_prose, "Authorization: [REDACTED]")
+      self.assertEqual(
+          sanitize.redact_diagnostic(diag_oauth_prose), diag_oauth_prose
+      )
+    with self.subTest(case="diag_quoted_bearer_preserves_status"):
+      diag_q_bearer = sanitize.redact_diagnostic(
+          'Authorization: "Bearer"\nstatus=401'
+      )
+      self.assertEqual(diag_q_bearer, 'Authorization: "Bearer" status=401')
 
     # Diagnostic path also masks multi-item column-0 YAML lists completely.
     diag_multi_yaml = sanitize.redact_diagnostic(
@@ -8365,9 +9192,43 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("bare_bearer_column0_prose", "Authorization: Bearer\nplease retry the request"),
         ("doubly_wrapped_bearer_prose", "Authorization:\nBearer\nplease retry the request"),
         ("doubly_wrapped_custom_prose", "Authorization:\nCustom\nplease retry the request"),
+        ("doubly_wrapped_oauth_prose", "Authorization:\nOAuth\nplease retry the request"),
+        ("doubly_wrapped_negotiate_prose", "Authorization:\nNEGOTIATE\nplease retry the request"),
+        ("doubly_wrapped_oauth_comment_prose", "Authorization:\nOAuth # comment\nplease retry the request"),
+        ("doubly_wrapped_dash_oauth_comment_dash_prose", "Authorization:\n- OAuth # note\n- please retry the request"),
+        ("empty_auth_multiword_please_retry_tomorrow", "Authorization:\nPlease retry tomorrow"),
+        ("empty_auth_multiword_custom_header_required", "Authorization:\nCustom header required"),
+        ("empty_auth_request_failed_colon_prose", "Authorization:\nrequest failed: connection refused"),
+        ("empty_auth_please_retry_paren_prose", "Authorization:\nplease retry (later)"),
+        ("bearer_please_retry_paren_prose", "Authorization: Bearer\nplease retry (later)"),
+        ("empty_auth_please_check_documentation_prose", "Authorization:\nplease check the documentation"),
+        ("bearer_please_check_documentation_prose", "Authorization: Bearer\nplease check the documentation"),
+        ("empty_auth_please_see_quoted_readme_prose", 'Authorization:\nplease see "readme" file'),
+        ("empty_auth_authenticate_prose", "Authorization:\nAUTHENTICATE is required"),
+        ("empty_api_key_single_word_todo", "X-Api-Key:\ntodo"),
         ("empty_auth_column0_prose", "Authorization:\nplease retry the request"),
+        ("empty_auth_two_word_not_configured", "Authorization:\nnot configured"),
+        ("empty_auth_two_word_please_retry", "Authorization:\nplease retry"),
+        ("empty_auth_two_word_see_docs", "Authorization:\nsee docs"),
+        ("empty_auth_two_word_token_revoked", "Authorization:\ntoken revoked"),
+        ("empty_auth_two_word_token_expires", "Authorization:\ntoken expires"),
+        ("empty_auth_two_word_not_enabled", "Authorization:\nnot enabled"),
+        ("bearer_two_word_please_retry", "Authorization: Bearer\nplease retry"),
+        ("bearer_two_word_not_configured", "Authorization: Bearer\nnot configured"),
+        ("proxy_auth_two_word_access_restricted", "Proxy-Authorization:\naccess restricted"),
+        ("auth_dash_bearer_dash_please_retry", "Authorization:\n- Bearer\n- please retry"),
+        ("x_api_key_3char_alpha_below_min_bound", "X-Api-Key:\nabc\nstatus=200"),
         ("empty_api_key_not_configured", "X-Api-Key:\nnot configured"),
         ("single_word_unconfigured", "X-Api-Key:\nunconfigured"),
+        ("single_word_unconfigured_comment", "X-Api-Key:\nunconfigured # set later"),
+        ("camelcase_multiword_prose", "X-Api-Key:\nSecretKey is missing from env"),
+        ("allcaps_short_multiword_prose", "X-Api-Key:\nAPIKEY is not configured in env"),
+        ("allcaps_long_multiword_prose", "X-Api-Key:\nMYSECRETKEY is not configured in env"),
+        ("camelcase_must_rotate_prose", "X-Api-Key:\nMyApiKey must be rotated soon"),
+        ("camelcase_was_revoked_prose", "X-Api-Key:\nGitHubToken was revoked yesterday"),
+        ("camelcase_oauth_client_secret_prose", "X-Api-Key:\nOAuthClientSecret is missing"),
+        ("camelcase_aws_secret_access_key_prose", "X-Api-Key:\nAWSSecretAccessKey is missing"),
+        ("bearer_camelcase_multiword_prose", "Authorization: Bearer\nAccessToken is expired please refresh"),
         ("dash_not_configured", "X-Api-Key:\n- not configured"),
         ("markdown_2item_prose_bullets", "X-Api-Key:\n- not configured\n- please set in env"),
         ("vcr_dash_not_configured", "      X-Api-Key:\n      - not configured"),
@@ -8514,8 +9375,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("proxy_basic_tab_brackets", "Proxy-Authorization: Basic\n\tx"),
     ):
       with self.subTest(bracket_scaling=label):
-        small_payload = prefix + ("]" * 24_000)
-        large_payload = prefix + ("]" * 96_000)
+        small_payload = prefix + ("]" * 48_000)
+        large_payload = prefix + ("]" * 192_000)
 
         dt_rt_small, out_rt_small = _min_elapsed(
             lambda p=small_payload: sanitize.redact_text(p)
@@ -8529,12 +9390,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertLess(
             dt_rt_large,
             5.0,
-            f"{label} redact_text(96k ']') took {dt_rt_large:.3f}s",
+            f"{label} redact_text(192k ']') took {dt_rt_large:.3f}s",
         )
         self.assertLessEqual(
             dt_rt_large,
-            max(dt_rt_small * 6.5, 0.25),
-            f"{label} redact_text scaled super-linearly: 24k={dt_rt_small:.3f}s, 96k={dt_rt_large:.3f}s",
+            max(dt_rt_small * 8.5, dt_rt_small + 0.05),
+            f"{label} redact_text scaled super-linearly: 48k={dt_rt_small:.3f}s, 192k={dt_rt_large:.3f}s",
         )
 
         dt_ss_small, out_ss_small = _min_elapsed(
@@ -8549,12 +9410,80 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertLess(
             dt_ss_large,
             5.0,
-            f"{label} sanitize_string(96k ']') took {dt_ss_large:.3f}s",
+            f"{label} sanitize_string(192k ']') took {dt_ss_large:.3f}s",
         )
         self.assertLessEqual(
             dt_ss_large,
-            max(dt_ss_small * 6.5, 0.25),
-            f"{label} sanitize_string scaled super-linearly: 24k={dt_ss_small:.3f}s, 96k={dt_ss_large:.3f}s",
+            max(dt_ss_small * 8.5, dt_ss_small + 0.05),
+            f"{label} sanitize_string scaled super-linearly: 48k={dt_ss_small:.3f}s, 192k={dt_ss_large:.3f}s",
+        )
+
+  def test_wrapped_auth_scheme_continuations_scale_linearly(self) -> None:
+    """Line-1 auth scheme detection runs once per header so long whitespace runs
+    followed by many continuation lines stay O(n) without quadratic rescanning."""
+    def _min_elapsed(fn: Callable[[], str], reps: int = 3) -> tuple[float, str]:
+      best = float("inf")
+      last_out = ""
+      for _ in range(reps):
+        t0 = time.monotonic()
+        last_out = fn()
+        best = min(best, time.monotonic() - t0)
+      return best, last_out
+
+    for label, fn_name, build_payload in (
+        (
+            "oauth_ws_indented",
+            "redact_text",
+            lambda n: "Authorization: OAuth" + (" " * n) + "# c\n" + ("  x\n" * n),
+        ),
+        (
+            "dash_oauth_ws_list",
+            "redact_text",
+            lambda n: "Authorization:\n- OAuth" + (" " * n) + "# c\n" + ("- secret123456\n" * n),
+        ),
+        (
+            "multi_tok_ws_indented",
+            "redact_text",
+            lambda n: "Authorization: a" + (" " * n) + "b\n" + ("  x\n" * n),
+        ),
+        (
+            "star_oauth_ws_list_rd",
+            "redact_diagnostic",
+            lambda n: "Authorization:\n* OAuth" + (" " * n) + "# c\n" + ("* secret123456\n" * n),
+        ),
+        (
+            "plus_secret_list_rd",
+            "redact_diagnostic",
+            lambda n: "Proxy-Authorization:\n+ secret123456\n" + ("+ secondsecret123\n" * n),
+        ),
+    ):
+      with self.subTest(scheme_scaling=label):
+        small_payload = build_payload(500)
+        large_payload = build_payload(4000)
+        target_fn = (
+            sanitize.redact_text
+            if fn_name == "redact_text"
+            else (lambda p: sanitize.redact_diagnostic(p, max_chars=0))
+        )
+
+        dt_small, out_small = _min_elapsed(
+            lambda p=small_payload, f=target_fn: f(p)
+        )
+        dt_large, out_large = _min_elapsed(
+            lambda p=large_payload, f=target_fn: f(p)
+        )
+
+        self.assertIn("[REDACTED]", out_small)
+        self.assertIn("[REDACTED]", out_large)
+        self.assertLess(
+            dt_large,
+            0.5,
+            f"{label} {fn_name}(N=4000) took {dt_large:.3f}s (expected linear <0.5s)",
+        )
+        self.assertLessEqual(
+            dt_large,
+            max(dt_small * 16.0, dt_small + 0.05),
+            f"{label} {fn_name} scaled super-linearly: N=500={dt_small:.4f}s, N=4000={dt_large:.4f}s",
         )
 
   def test_safe_diag_clamp_request_id_nul_fixed_point_wrapped_stop_and_code_narrowing(
@@ -8667,6 +9596,1092 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertEqual(sv, expected_rt)
         self.assertEqual(rd1, expected_rd)
         self.assertEqual(rd2, rd1)
+
+  def test_row_path_empty_auth_commented_scheme_and_safe_diag_stop(
+      self,
+  ) -> None:
+    """Empty Authorization/Proxy-Authorization headers followed by commented
+    schemes or non-scheme prose before safe diagnostic-stop lines remain intact
+    on the row path, while unsafe diagnostic lines and real credentials still
+    fail closed with strict Pass-2 idempotency across row and diagnostic paths."""
+    preserved_cases = (
+        (
+            "bearer_comment_status200",
+            "Authorization:\nBearer # note\nstatus=200",
+            "Authorization: [REDACTED] status=200",
+        ),
+        (
+            "unconfigured_comment_status200",
+            "Authorization:\nunconfigured # set later\nstatus=200",
+            "Authorization: [REDACTED] status=200",
+        ),
+        (
+            "please_comment_status200",
+            "Authorization:\nplease # note\nstatus=200",
+            "Authorization: [REDACTED] status=200",
+        ),
+        (
+            "proxy_ok_comment_status200",
+            "Proxy-Authorization:\nok # fine\nstatus=200",
+            "Proxy-Authorization: [REDACTED] status=200",
+        ),
+        (
+            "bearer_comment_indented_status200",
+            "Authorization:\nBearer # note\n  status=200",
+            "Authorization: [REDACTED] status=200",
+        ),
+        (
+            "bearer_comment_json_status200",
+            '{"h": "Authorization:\nBearer # note\nstatus=200"}',
+            '{"h": "Authorization: [REDACTED] status=200"}',
+        ),
+        (
+            "bearer_comment_safe_request_id",
+            "Authorization:\nBearer # note\nstatus=401 request_id=req-17",
+            "Authorization: [REDACTED] status=401 request_id=req-17",
+        ),
+        (
+            "bearer_comment_safe_code42",
+            "Authorization:\nBearer # note\ncode=42",
+            "Authorization: [REDACTED] code=42",
+        ),
+        (
+            "bearer_comment_short_hi",
+            "Authorization:\nBearer # note\nhi",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "bearer_comment_stop_word_from",
+            "Authorization:\nBearer # note\nfrom",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "please_comment_env_prod",
+            "Authorization:\nplease # note\nenv=prod",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "custom_bare_short_hello",
+            "Authorization:\nCustom\nhello",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "uncommented_please_env_prod",
+            "Authorization:\nplease\nenv=prod",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "uncommented_unconfigured_indented_prose",
+            "Authorization:\nunconfigured\n  all checks passed",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "uncommented_please_indented_prose",
+            "Authorization:\nplease\n  see documentation",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "dash_please_comment_status200",
+            "Authorization:\n- please # note\n- status=200",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "hyphenated_api_key_comment_status200",
+            "Authorization:\nApi-Key # note\nstatus=200",
+            "Authorization: [REDACTED] status=200",
+        ),
+        (
+            "aws4_hmac_sha256_comment_status200",
+            "Authorization:\nAWS4-HMAC-SHA256 # note\nstatus=200",
+            "Authorization: [REDACTED] status=200",
+        ),
+        (
+            "scram_sha256_comment_status200",
+            "Authorization:\nSCRAM-SHA-256 # note\nstatus=200",
+            "Authorization: [REDACTED] status=200",
+        ),
+        (
+            "aws4_comment_status200",
+            "Authorization:\nAWS4 # note\nstatus=200",
+            "Authorization: [REDACTED] status=200",
+        ),
+        (
+            "scram_sha1_comment_status200",
+            "Authorization:\nSCRAM-SHA-1 # note\nstatus=200",
+            "Authorization: [REDACTED] status=200",
+        ),
+        (
+            "bearer_comment_quoted_prose_is_expired",
+            'Authorization:\nBearer # note\n"token" is expired',
+            "Authorization: [REDACTED]",
+        ),
+    )
+    for label, raw, expected_rd in preserved_cases:
+      with self.subTest(preserved=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"out": raw})["out"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(rt1, raw)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(ss1, raw)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sv1, raw)
+        self.assertEqual(sanitize.sanitize_value({"out": sv1})["out"], sv1)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    masked_cases = (
+        (
+            "bearer_comment_secret",
+            "Authorization:\nBearer # note\nsecret123456",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret123456",),
+        ),
+        (
+            "bearer_comment_short_alpha_letmein",
+            "Authorization:\nBearer # note\nletmein",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "bearer_comment_status401_otp",
+            "Authorization:\nBearer # note\nstatus=401 otp=123456",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("123456", "otp="),
+        ),
+        (
+            "bearer_comment_status401_quoted_err_secret",
+            'Authorization:\nBearer # note\nstatus=401 err="secret123456"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret123456",),
+        ),
+        (
+            "bearer_comment_non_http_status42",
+            "Authorization:\nBearer # note\nstatus=42",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("status=42",),
+        ),
+        (
+            "bearer_comment_six_digit_code_otp",
+            "Authorization:\nBearer # note\ncode=123456",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("123456",),
+        ),
+        (
+            "bearer_comment_opaque_request_id",
+            "Authorization:\nBearer # note\nstatus=401 request_id=ZZSECRET99",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("ZZSECRET99",),
+        ),
+        (
+            "bearer_comment_direct_otp_kv",
+            "Authorization:\nBearer # note\notp=123456",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("123456",),
+        ),
+        (
+            "bearer_comment_quoted_secret",
+            'Authorization:\nBearer # note\n"secret123456"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret123456",),
+        ),
+        (
+            "bearer_comment_quoted_secret_dot",
+            'Authorization:\nBearer # note\n"secret123456".',
+            "Authorization:\n[REDACTED].",
+            "Authorization: [REDACTED].",
+            ("secret123456",),
+        ),
+        (
+            "inline_bearer_comment_quoted_secret_dot",
+            'Authorization: Bearer # note\n"secret123456".',
+            "Authorization: [REDACTED].",
+            "Authorization: [REDACTED].",
+            ("secret123456",),
+        ),
+        (
+            "bearer_comment_quoted_secret_comma",
+            'Authorization:\nBearer # note\n"secret123456",',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret123456",),
+        ),
+        (
+            "bearer_comment_quoted_secret_semicolon",
+            'Authorization:\nBearer # note\n"secret123456";',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret123456",),
+        ),
+        (
+            "bearer_comment_quoted_spaces_double",
+            'Authorization:\nBearer # note\n"secret with spaces"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret", "spaces"),
+        ),
+        (
+            "bearer_comment_quoted_spaces_single",
+            "Authorization:\nBearer # note\n'secret with spaces'",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret", "spaces"),
+        ),
+        (
+            "inline_bearer_comment_quoted_spaces",
+            'Authorization: Bearer # note\n"secret with spaces"',
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret", "spaces"),
+        ),
+        (
+            "inline_oauth_comment_quoted_spaces",
+            'Authorization: OAuth # comment\n"secret with spaces"',
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret", "spaces"),
+        ),
+        (
+            "bearer_comment_quoted_secret_inline_comment",
+            'Authorization:\nBearer # note\n"secret123456" # comment',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret123456",),
+        ),
+        (
+            "bearer_comment_api_key_quoted_spaces",
+            'Authorization:\nBearer # note\napi_key="my super secret key"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("super", "secret", "key"),
+        ),
+        (
+            "bearer_comment_password_quoted_spaces",
+            'Authorization:\nBearer # note\npassword="correct horse battery staple"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("horse", "battery", "staple"),
+        ),
+        (
+            "bearer_comment_token_quoted_spaces",
+            'Authorization:\nBearer # note\ntoken="secret with spaces"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret", "spaces"),
+        ),
+        (
+            "bearer_comment_multi_token_secret",
+            "Authorization:\nBearer # note\nsecret123456 second_secret_token",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret123456", "second_secret_token"),
+        ),
+        (
+            "apikey_comment_multi_kv_secrets",
+            "Authorization:\nApiKey # note\nkey1=SECRET_ONE key2=SECRET_TWO",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("SECRET_ONE", "SECRET_TWO"),
+        ),
+        (
+            "inline_token_comment_multi_quoted_kv",
+            'Authorization: Token # note\ntoken="SECRET_ONE" sig="SECRET_TWO"',
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("SECRET_ONE", "SECRET_TWO"),
+        ),
+        (
+            "inline_hawk_comment_multi_param_mac",
+            'Authorization: Hawk # note\nid="dh37fgj492je", ts="1353832234", nonce="j4h3g2", mac="SOME_SUPER_SECRET_MAC"',
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("dh37fgj492je", "SOME_SUPER_SECRET_MAC"),
+        ),
+        (
+            "wrapped_hawk_comment_multi_param_mac",
+            'Authorization:\nHawk # note\nid="dh37fgj492je", ts="1353832234", nonce="j4h3g2", mac="SOME_SUPER_SECRET_MAC"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("dh37fgj492je", "SOME_SUPER_SECRET_MAC"),
+        ),
+        (
+            "bearer_comment_3char_alpha_abc",
+            "Authorization:\nBearer # note\nabc",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("abc",),
+        ),
+        (
+            "inline_bearer_comment_3char_alpha_abc",
+            "Authorization: Bearer # note\nabc",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("abc",),
+        ),
+        (
+            "apikey_comment_2char_alpha_xy",
+            "Authorization:\nApiKey # note\nxy",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("xy",),
+        ),
+        (
+            "bearer_comment_quoted_2char_ab",
+            'Authorization:\nBearer # note\n"ab"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ('"ab"',),
+        ),
+        (
+            "bearer_comment_quoted_1char_x",
+            'Authorization:\nBearer # note\n"x"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ('"x"',),
+        ),
+        (
+            "bearer_comment_status200_obsfold_secret",
+            "Authorization:\nBearer # note\nstatus=200\n  indented_secret_abc",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("indented_secret_abc",),
+        ),
+        (
+            "oauth_comment_two_line_secrets",
+            "Authorization: OAuth # comment\nsecret123456\nsecondsecret",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret123456", "secondsecret"),
+        ),
+        (
+            "oauth_comment_direct_sig_kv",
+            "Authorization: OAuth # comment\nsig=SUPERSECRET",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("SUPERSECRET",),
+        ),
+        (
+            "inline_bearer_comment_please_retry_idempotent",
+            "Authorization: Bearer # note\nplease retry",
+            "Authorization: [REDACTED]\nplease retry",
+            "Authorization: [REDACTED]",
+            (),
+        ),
+        (
+            "star_bearer_comment_status200_idempotent",
+            "Authorization:\n* Bearer # note\n* status=200",
+            "Authorization:\n[REDACTED]\n* status=200",
+            "Authorization: [REDACTED] * status=200",
+            (),
+        ),
+        (
+            "scram_comment_dash_quoted_err_fails_closed",
+            'Authorization: SCRAM-SHA-256 # scram\n- status=401 err="SUPERSECRET99"\nstatus=200',
+            "Authorization: [REDACTED]\nstatus=200",
+            "Authorization: [REDACTED] status=200",
+            ("SUPERSECRET99",),
+        ),
+        (
+            "scram_comment_star_code_otp_fails_closed",
+            "Authorization: SCRAM-SHA-256 # scram\n* code=123456",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("123456",),
+        ),
+        (
+            "unconfigured_comment_api_key_quoted_spaces",
+            'Authorization:\nunconfigured # set later\napi_key="my super secret key"',
+            "Authorization:\nunconfigured # set later\napi_key=[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("super", "secret", "my super secret key"),
+        ),
+        (
+            "bearer_comment_single_quoted_escaped_apostrophe",
+            "Authorization:\nBearer # note\n'ab\\' cd'",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("ab\\", "cd"),
+        ),
+        (
+            "bearer_comment_json_escaped_quoted_spaces",
+            '{"h": "Authorization:\nBearer # note\n\\"secret with spaces\\""}',
+            '{"h": "Authorization:\n[REDACTED]"}',
+            '{"h": "Authorization: [REDACTED]"}',
+            ("secret", "spaces"),
+        ),
+        (
+            "bearer_comment_two_quoted_secrets",
+            'Authorization:\nBearer # note\n"mysecret one" "mysecret two"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("mysecret", "one", "two"),
+        ),
+        (
+            "bearer_comment_quoted_spaces_plus_otp",
+            'Authorization:\nBearer # note\n"mysecret with spaces" otp=123456',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("mysecret", "spaces", "123456"),
+        ),
+        (
+            "dash_oauth_comment_unbulleted_quoted_spaces",
+            'Authorization:\n- OAuth # note\n"secret with spaces"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret", "spaces"),
+        ),
+        (
+            "star_oauth_comment_unbulleted_quoted_spaces",
+            'Authorization:\n* OAuth # note\n"secret with spaces"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret", "spaces"),
+        ),
+        (
+            "dash_oauth_bare_unbulleted_quoted_spaces",
+            'Authorization:\n- OAuth\n"secret with spaces"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret", "spaces"),
+        ),
+        (
+            "dash_oauth_comment_unbulleted_quoted_dot",
+            'Authorization:\n- OAuth # note\n"secret123456".',
+            "Authorization:\n[REDACTED].",
+            "Authorization: [REDACTED].",
+            ("secret123456",),
+        ),
+        (
+            "dash_oauth_comment_unbulleted_sig_quoted_spaces",
+            'Authorization:\n- OAuth # note\nsig="my super secret"',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("super", "secret"),
+        ),
+        (
+            "inline_dash_oauth_comment_sig_quoted_spaces",
+            'Authorization: - OAuth # note\nsig="my super secret"',
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("super", "secret"),
+        ),
+        (
+            "dash_oauth_comment_unbulleted_3char_abc",
+            "Authorization:\n- OAuth # note\nabc",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("abc",),
+        ),
+        (
+            "dash_oauth_comment_unbulleted_two_tokens",
+            "Authorization:\n- OAuth # note\nsecret123456 second_secret_token",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret123456", "second_secret_token"),
+        ),
+        (
+            "bearer_comment_quoted_dot_before_status200",
+            'Authorization:\nBearer # note\n"secret123456".\nstatus=200',
+            "Authorization:\n[REDACTED].\nstatus=200",
+            "Authorization: [REDACTED]. status=200",
+            ("secret123456",),
+        ),
+        (
+            "inline_bearer_comment_quoted_dot_before_status200",
+            'Authorization: Bearer # note\n"secret123456".\nstatus=200',
+            "Authorization: [REDACTED].\nstatus=200",
+            "Authorization: [REDACTED]. status=200",
+            ("secret123456",),
+        ),
+        (
+            "bearer_comment_unquoted_dot_before_status200",
+            "Authorization:\nBearer # note\nsecret123456.\nstatus=200",
+            "Authorization:\n[REDACTED].\nstatus=200",
+            "Authorization: [REDACTED]. status=200",
+            ("secret123456",),
+        ),
+        (
+            "bare_bearer_quoted_dot_before_status200",
+            'Authorization:\nBearer\n"secret123456".\nstatus=200',
+            "Authorization:\nBearer\n[REDACTED].\nstatus=200",
+            "Authorization: Bearer [REDACTED]. status=200",
+            ("secret123456",),
+        ),
+        (
+            "json_bearer_comment_escaped_quoted_dot_before_status200",
+            '{"h": "Authorization:\nBearer # note\n\\"secret123456\\".\nstatus=200"}',
+            '{"h": "Authorization:\n[REDACTED].\nstatus=200"}',
+            '{"h": "Authorization: [REDACTED]. status=200"}',
+            ("secret123456",),
+        ),
+        (
+            "star_bearer_comment_multi_bullet_safe_diag_stops",
+            "Authorization:\n* Bearer # note\n* status=200\n* code=42",
+            "Authorization:\n[REDACTED]\n* status=200\n* code=42",
+            "Authorization: [REDACTED] * status=200 * code=42",
+            (),
+        ),
+        (
+            "plus_bearer_comment_multi_bullet_safe_diag_stops",
+            "Authorization:\n+ Bearer # note\n+ status=200\n+ request_id=req-17",
+            "Authorization:\n[REDACTED]\n+ status=200\n+ request_id=req-17",
+            "Authorization: [REDACTED] + status=200 + request_id=req-17",
+            (),
+        ),
+        (
+            "star_oauth_comment_secret_and_multi_bullet_safe_diag_stops",
+            "Authorization:\n* OAuth # note\n* secret123456\n* status=401\n* code=16",
+            "Authorization:\n[REDACTED]\n* status=401\n* code=16",
+            "Authorization: [REDACTED] * status=401 * code=16",
+            ("secret123456",),
+        ),
+    )
+    for label, raw, expected_rt, expected_rd, forbidden in masked_cases:
+      with self.subTest(masked=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"out": raw})["out"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(rt1, expected_rt)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(ss1, expected_rt)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sv1, expected_rt)
+        self.assertEqual(sanitize.sanitize_value({"out": sv1})["out"], sv1)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+        for secret in forbidden:
+          self.assertNotIn(secret, rt1)
+          self.assertNotIn(secret, rd1)
+
+    # Quoted secrets followed by non-KV inline stops ([INFO], Host:) preserve
+    # the stop on Pass-1 row output, converge on Pass-2 row output, and stay
+    # strictly Pass-2 idempotent on redact_diagnostic.
+    inline_stop_cases = (
+        (
+            "bearer_comment_quoted_spaces_inline_log_prefix",
+            'Authorization:\nBearer # note\n"mysecret with spaces" [INFO] done',
+            "Authorization:\n[REDACTED] [INFO] done",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("mysecret", "spaces"),
+        ),
+        (
+            "bearer_comment_quoted_spaces_inline_sibling_header",
+            'Authorization:\nBearer # note\n"mysecret with spaces" Host: example.com',
+            "Authorization:\n[REDACTED] Host: example.com",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("mysecret", "spaces"),
+        ),
+    )
+    for label, raw, expected_rt1, expected_rt2, expected_rd, forbidden in inline_stop_cases:
+      with self.subTest(inline_stop=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"out": raw})["out"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(rt1, expected_rt1)
+        self.assertEqual(ss1, expected_rt1)
+        self.assertEqual(sv1, expected_rt1)
+        self.assertEqual(sanitize.redact_text(rt1), expected_rt2)
+        self.assertEqual(sanitize.redact_text(expected_rt2), expected_rt2)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+        for secret in forbidden:
+          self.assertNotIn(secret, rt1)
+          self.assertNotIn(secret, rd1)
+
+  def test_row_path_short_secret_after_prose_follow_word_in_camelcase_continuation(
+      self,
+  ) -> None:
+    """Short alphabetic secrets (4+ chars) after a prose follow-word in a
+    CamelCase/all-caps or quoted-scheme continuation are redacted across row
+    and diagnostic paths with strict Pass-2 idempotency, while natural English
+    diagnostic prose remains intact on the row path."""
+    masked_cases = (
+        (
+            "x_api_key_secretkey_is_letmein",
+            "X-Api-Key:\nSecretKey is letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "x_api_key_secretkey_is_password",
+            "X-Api-Key:\nSecretKey is password",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("password",),
+        ),
+        (
+            "x_api_key_secretkey_is_hunter",
+            "X-Api-Key:\nSecretKey is hunter",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("hunter",),
+        ),
+        (
+            "x_api_key_secretkey_is_supersecret",
+            "X-Api-Key:\nSecretKey is supersecret",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("supersecret",),
+        ),
+        (
+            "x_api_key_secretkey_is_mypass",
+            "X-Api-Key:\nSecretKey is mypass",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("mypass",),
+        ),
+        (
+            "x_api_key_allcaps_mysecretkey_is_letmein",
+            "X-Api-Key:\nMYSECRETKEY is letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "bearer_accesstoken_is_letmein",
+            "Authorization: Bearer\nAccessToken is letmein",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "bearer_comment_quoted_token_is_letmein",
+            'Authorization:\nBearer # note\n"token" is letmein',
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "custom_placeholder_is_letmein",
+            "Authorization:\nCustom PLACEHOLDER is letmein",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "x_api_key_secretkey_value_is_letmein",
+            "X-Api-Key:\nSecretKey value is letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "x_api_key_secretkey_is_set_to_letmein",
+            "X-Api-Key:\nSecretKey is set to letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "x_api_key_secretkey_is_letmein_comment",
+            "X-Api-Key:\nSecretKey is letmein # prod",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "x_api_key_secretkey_is_letmein_before_status200",
+            "X-Api-Key:\nSecretKey is letmein\nstatus=200",
+            "X-Api-Key:\n[REDACTED]\nstatus=200",
+            "X-Api-Key: [REDACTED] status=200",
+            ("letmein",),
+        ),
+        (
+            "bearer_accesstoken_is_letmein_before_status200",
+            "Authorization: Bearer\nAccessToken is letmein\nstatus=200",
+            "Authorization: [REDACTED]\nstatus=200",
+            "Authorization: [REDACTED] status=200",
+            ("letmein",),
+        ),
+        (
+            "x_api_key_secretkey_is_quoted_tail_word",
+            'X-Api-Key:\nSecretKey is "staging"',
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("staging",),
+        ),
+        (
+            "x_api_key_secretkey_is_missing_use_letmein",
+            "X-Api-Key:\nSecretKey is missing use letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "nonempty_x_api_key_secretkey_is_letmein",
+            "X-Api-Key: part1\nSecretKey is letmein",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein"),
+        ),
+        (
+            "nonempty_bearer_accesstoken_is_letmein",
+            "Authorization: Bearer tok12345\nAccessToken is letmein",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("tok12345", "letmein"),
+        ),
+        (
+            "nonempty_x_api_key_bearer_secretkey_is_letmein",
+            "X-Api-Key: Bearer\nSecretKey is letmein",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "multiline_x_api_key_part1_secretkey_is_letmein",
+            "X-Api-Key:\npart1\nSecretKey is letmein",
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein"),
+        ),
+        (
+            "multiline_bearer_part1_accesstoken_is_letmein",
+            "Authorization:\nBearer\npart1\nAccessToken is letmein",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("part1", "letmein"),
+        ),
+        (
+            "threeline_x_api_key_part1_part2_secretkey_is_letmein",
+            "X-Api-Key: part1\npart2\nSecretKey is letmein",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "part2", "letmein"),
+        ),
+        (
+            "nonempty_cookie_sessionid_is_letmein",
+            "Cookie: a=1\nSessionId is letmein",
+            "Cookie: a=[REDACTED]",
+            "Cookie: a=[REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "nonempty_cookie_sessionid_is_letmein_status200",
+            "Cookie: a=1\nSessionId is letmein status=200",
+            "Cookie: a=[REDACTED]",
+            "Cookie: a=[REDACTED]",
+            ("letmein",),
+        ),
+        (
+            "nonempty_x_api_key_secretkey_is_letmein_inline_status200",
+            "X-Api-Key: part1\nSecretKey is letmein status=200",
+            "X-Api-Key: [REDACTED] status=200",
+            "X-Api-Key: [REDACTED] status=200",
+            ("part1", "letmein"),
+        ),
+        (
+            "nonempty_bearer_accesstoken_is_letmein_inline_status200",
+            "Authorization: Bearer tok12345\nAccessToken is letmein status=200",
+            "Authorization: [REDACTED] status=200",
+            "Authorization: [REDACTED] status=200",
+            ("tok12345", "letmein"),
+        ),
+        (
+            "nonempty_x_api_key_semicolon_opaque_request_id",
+            "X-Api-Key: part1\nSecretKey is letmein; request_id=abc12345",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein", "abc12345"),
+        ),
+        (
+            "nonempty_x_api_key_semicolon_safe_request_id",
+            "X-Api-Key: part1\nSecretKey is letmein; request_id=req-17",
+            "X-Api-Key: [REDACTED] request_id=req-17",
+            "X-Api-Key: [REDACTED] request_id=req-17",
+            ("part1", "letmein"),
+        ),
+        (
+            "nonempty_x_api_key_quoted_letmein",
+            'X-Api-Key: part1\nSecretKey is "letmein"',
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein"),
+        ),
+        (
+            "nonempty_x_api_key_quoted_spaces_inline_status200",
+            'X-Api-Key: part1\nSecretKey is "my secret pass" status=200',
+            "X-Api-Key: [REDACTED] status=200",
+            "X-Api-Key: [REDACTED] status=200",
+            ("part1", "secret", "pass"),
+        ),
+        (
+            "nonempty_x_api_key_already_redacted_tail",
+            "X-Api-Key: part1\nSecretKey is [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_x_api_key_next_line_status200",
+            "X-Api-Key: part1\nSecretKey is letmein\nstatus=200",
+            "X-Api-Key: [REDACTED]\nstatus=200",
+            "X-Api-Key: [REDACTED] status=200",
+            ("part1", "letmein"),
+        ),
+        (
+            "nonempty_x_api_key_camelcase_secret_mypassword",
+            "X-Api-Key: part1\nSecretKey is MyPassword",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "MyPassword"),
+        ),
+        (
+            "json_nonempty_x_api_key_inline_status200",
+            '{"h": "X-Api-Key: part1\nSecretKey is letmein status=200"}',
+            '{"h": "X-Api-Key: [REDACTED] status=200"}',
+            '{"h": "X-Api-Key: [REDACTED] status=200"}',
+            ("part1", "letmein"),
+        ),
+        (
+            "nonempty_x_api_key_prose_missing_from_env",
+            "X-Api-Key: part1\nSecretKey is missing from env",
+            "X-Api-Key: [REDACTED]\nSecretKey is missing from env",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "nonempty_bearer_prose_expired_please_refresh",
+            "Authorization: Bearer tok12345\nAccessToken is expired please refresh",
+            "Authorization: Bearer [REDACTED]\nAccessToken is expired please refresh",
+            "Authorization: [REDACTED]",
+            ("tok12345",),
+        ),
+        (
+            "line3_indented_obsfold_x_api_key",
+            "X-Api-Key: part1\nSecretKey is letmein\n  indented_secret_part3",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein", "indented_secret_part3"),
+        ),
+        (
+            "line3_indented_obsfold_bearer",
+            "Authorization: Bearer tok12345\nAccessToken is letmein\n  indented_secret_part3",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("tok12345", "letmein", "indented_secret_part3"),
+        ),
+        (
+            "line3_unindented_wrapped_part3_secret",
+            "X-Api-Key: part1\nSecretKey is letmein\npart3_secret_12345",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein", "part3_secret_12345"),
+        ),
+        (
+            "line3_unindented_wrapped_thirdsecret",
+            "X-Api-Key: part1\nSecretKey is letmein\nthirdsecret",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein", "thirdsecret"),
+        ),
+        (
+            "line3_unindented_wrapped_letmein2",
+            "X-Api-Key: part1\nSecretKey is letmein\nletmein2",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein", "letmein2"),
+        ),
+        (
+            "line3_long70_wrapped_secondsecret",
+            "X-Api-Key: part1\nSecretKey is " + ("x" * 70) + "\nsecondsecret",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "xxxx", "secondsecret"),
+        ),
+        (
+            "line3_trailing_spaces_before_indented_secret",
+            "X-Api-Key: part1\nSecretKey is letmein   \n  secondsecret",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein", "secondsecret"),
+        ),
+        (
+            "line4_indented_chain",
+            "X-Api-Key: part1\nSecretKey is letmein\n  part3\n  part4_secret",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein", "part3", "part4_secret"),
+        ),
+        (
+            "line3_inline_status200_with_obsfold_fails_closed",
+            "X-Api-Key: part1\nSecretKey is letmein status=200\n  secondsecret",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "letmein", "secondsecret"),
+        ),
+    )
+    for label, raw, expected_rt, expected_rd, forbidden in masked_cases:
+      with self.subTest(masked=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"out": raw})["out"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(rt1, expected_rt)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(ss1, expected_rt)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sv1, expected_rt)
+        self.assertEqual(sanitize.sanitize_value({"out": sv1})["out"], sv1)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+        for secret in forbidden:
+          self.assertNotIn(secret, rt1)
+          self.assertNotIn(secret, rd1)
+
+    preserved_cases = (
+        (
+            "secretkey_is_missing_from_env",
+            "X-Api-Key:\nSecretKey is missing from env",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "mysecretkey_is_not_configured_in_env",
+            "X-Api-Key:\nMYSECRETKEY is not configured in env",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "accesstoken_is_expired_please_refresh",
+            "Authorization: Bearer\nAccessToken is expired please refresh",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "secretkey_is_invalid",
+            "X-Api-Key:\nSecretKey is invalid",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "secretkey_is_revoked",
+            "X-Api-Key:\nSecretKey is revoked",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "secretkey_is_required",
+            "X-Api-Key:\nSecretKey is required",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "secretkey_is_unavailable_in_staging",
+            "X-Api-Key:\nSecretKey is unavailable in staging",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "myapikey_must_be_rotated_soon",
+            "X-Api-Key:\nMyApiKey must be rotated soon",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "githubtoken_was_revoked_yesterday",
+            "X-Api-Key:\nGitHubToken was revoked yesterday",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "secretkey_is_not_found",
+            "X-Api-Key:\nSecretKey is not found",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "secretkey_is_not_valid",
+            "X-Api-Key:\nSecretKey is not valid",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "secretkey_is_missing_dot",
+            "X-Api-Key:\nSecretKey is missing.",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "bearer_comment_quoted_token_is_expired",
+            'Authorization:\nBearer # note\n"token" is expired',
+            "Authorization: [REDACTED]",
+        ),
+    )
+    for label, raw, expected_rd in preserved_cases:
+      with self.subTest(preserved=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"out": raw})["out"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        self.assertEqual(rt1, raw)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(ss1, raw)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sv1, raw)
+        self.assertEqual(sanitize.sanitize_value({"out": sv1})["out"], sv1)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # Non-empty header followed by CamelCase follow-word secret then a sibling
+    # sensitive header redacts both headers cleanly on row and diagnostic paths.
+    with self.subTest(sibling="nonempty_x_api_key_secret_then_sibling_auth"):
+      raw_sib = "X-Api-Key: part1\nSecretKey is letmein\nAuthorization: Bearer tok2"
+      expected_rt_sib = "X-Api-Key: [REDACTED]\nAuthorization: [REDACTED]"
+      rt1_sib = sanitize.redact_text(raw_sib)
+      ss1_sib = sanitize.sanitize_string(raw_sib)
+      sv1_sib = sanitize.sanitize_value({"out": raw_sib})["out"]
+      rd1_sib = sanitize.redact_diagnostic(raw_sib, max_chars=500)
+      self.assertEqual(rt1_sib, expected_rt_sib)
+      self.assertEqual(sanitize.redact_text(rt1_sib), rt1_sib)
+      self.assertEqual(ss1_sib, expected_rt_sib)
+      self.assertEqual(sanitize.sanitize_string(ss1_sib), ss1_sib)
+      self.assertEqual(sv1_sib, expected_rt_sib)
+      self.assertEqual(sanitize.sanitize_value({"out": sv1_sib})["out"], sv1_sib)
+      for secret in ("part1", "letmein", "tok2"):
+        self.assertNotIn(secret, rt1_sib)
+        self.assertNotIn(secret, rd1_sib)
+
+    # Benign multi-word prose on line 3 after a follow-word secret line stays
+    # intact on the row path (and unmangled on Pass-1 diagnostic output).
+    for label, raw_l3_prose, expected_rt_l3, expected_rd_l3 in (
+        (
+            "line3_normal_prose_preserved",
+            "X-Api-Key: part1\nSecretKey is letmein\nnormal prose line",
+            "X-Api-Key: [REDACTED]\nnormal prose line",
+            "X-Api-Key: [REDACTED] normal prose line",
+        ),
+        (
+            "line3_failed_connect_prose_preserved",
+            "X-Api-Key: part1\nSecretKey is letmein\nfailed to connect to server",
+            "X-Api-Key: [REDACTED]\nfailed to connect to server",
+            "X-Api-Key: [REDACTED] failed to connect to server",
+        ),
+        (
+            "line3_inline_status200_before_prose_preserved",
+            "X-Api-Key: part1\nSecretKey is letmein status=200\nnormal prose line",
+            "X-Api-Key: [REDACTED] status=200\nnormal prose line",
+            "X-Api-Key: [REDACTED] status=200 normal prose line",
+        ),
+    ):
+      with self.subTest(line3_prose=label):
+        rt1_p = sanitize.redact_text(raw_l3_prose)
+        ss1_p = sanitize.sanitize_string(raw_l3_prose)
+        sv1_p = sanitize.sanitize_value({"out": raw_l3_prose})["out"]
+        rd1_p = sanitize.redact_diagnostic(raw_l3_prose, max_chars=500)
+        self.assertEqual(rt1_p, expected_rt_l3)
+        self.assertEqual(sanitize.redact_text(rt1_p), rt1_p)
+        self.assertEqual(ss1_p, expected_rt_l3)
+        self.assertEqual(sanitize.sanitize_string(ss1_p), ss1_p)
+        self.assertEqual(sv1_p, expected_rt_l3)
+        self.assertEqual(sanitize.sanitize_value({"out": sv1_p})["out"], sv1_p)
+        self.assertEqual(rd1_p, expected_rd_l3)
+        for secret in ("part1", "letmein"):
+          self.assertNotIn(secret, rt1_p)
+          self.assertNotIn(secret, rd1_p)
 
 
 if __name__ == "__main__":

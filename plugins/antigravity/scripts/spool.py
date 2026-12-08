@@ -560,8 +560,9 @@ def enqueue_rows(
         # AFTER publishing all new batch files. Running cleanup post-publish is
         # intentional for crash-safety: deleting old files before publish would
         # risk losing rows on a mid-publish crash, whereas any duplicate left by
-        # a crash between publish and cleanup is deduplicated by BigQuery insertId
-        # and cleaned up on the next retry.
+        # a crash between publish and cleanup relies on BigQuery insertAll
+        # best-effort, time-limited insertId deduplication and is cleaned up on
+        # the next retry.
         #
         # Legacy old_total probing stays strictly O(1) bounded per batch
         # (at most 8192 SHA-256 candidate probes across all unmatched entries
@@ -580,13 +581,33 @@ def enqueue_rows(
         #   2b. Default-range resume pass (remaining global 8192-probe budget):
         #      resumes any low-index candidates paused at the 4096-probe Pass 1
         #      cap before Pass 3 starts, preserving full 8192-probe default-
-        #      range reach when low-index decoys are present.
-        #   3. Contiguous extended pass shared round-robin across up to the top
-        #      3 unmatched candidates (descending idx): spends any remaining
-        #      probe budget upward above idx + 64 so partially drained batches
-        #      whose surviving siblings sit > 63 below old_total (e.g.
-        #      old_total=5000 with survivors at 0 and 2500/4935) still resolve
-        #      even alongside a higher-index colliding-prefix decoy.
+        #      range reach when low-index decoys are present. Note: with a
+        #      large default range and many low-index decoys, Pass 2b can
+        #      exhaust the remaining budget before Pass 3 runs.
+        #   3. Contiguous extended pass shared round-robin across the top 3
+        #      unmatched candidates by index (descending idx): spends remaining
+        #      probe budget contiguously upward above each candidate's
+        #      already-probed prefix. When <= 3 unmatched candidates exist,
+        #      slot > 0 interleaves its [max_seen_idx + 1, max_seen_idx + 64]
+        #      window into its own Pass-3 turns before continuing contiguously,
+        #      so a small survivor set paired with a near-top decoy (e.g.
+        #      idx=0, old_total=10000 with decoy idx=9950) resolves quickly
+        #      while preserving full Pass-3 reach for slot 0 (and thus all
+        #      zero-decoy partial legacy batches) under the hard 8192-probe
+        #      cap. Tradeoff under the fixed 8192 cap (pigeonhole): for a
+        #      non-top slot paired with a colliding-prefix decoy at
+        #      idx >= 4096 when len(rows)=1 (64 Pass-1 + 64 Pass-2 probes
+        #      leave 8064 Pass-3 probes, i.e. 4032 turns/slot), spending 64
+        #      of slot 1's own turns on [max_seen_idx + 1, max_seen_idx + 64]
+        #      caps slot 1's contiguous reach at 4032 instead of 4096
+        #      (4032 + 4032 + 64 = 8128 > 8064) so slot 0 never loses reach.
+        #      Pass 1, Pass 2 sibling windows (64 probes per candidate),
+        #      Pass 2b resume, and Pass 3 all share the single 8192-probe cap,
+        #      so layouts with >= 3 unrelated higher-index decoys above all
+        #      survivors remain strictly O(1)-bounded without unbounded
+        #      scanning (at worst an orphaned legacy envelope re-drains and
+        #      relies on BigQuery insertAll best-effort, time-limited insertId
+        #      deduplication).
         prefix = f"{clean_bid}-b"
         stale_targets: list[tuple[Path, int, int]] = []
         legacy_candidates: list[tuple[int, str, Path, int, int]] = []
@@ -638,6 +659,7 @@ def enqueue_rows(
             legacy_candidates = []
         if legacy_candidates:
             legacy_candidates.sort(key=lambda item: item[0], reverse=True)
+            max_seen_idx = legacy_candidates[0][0]
             matched_legacy_total: int | None = None
             probes_used = 0
             probed_by_pos: list[set[int]] = [set() for _ in legacy_candidates]
@@ -682,9 +704,8 @@ def enqueue_rows(
                     if probes_used >= default_pass_budget:
                         break
 
-            # Pass 2: bounded 64-wide window above each candidate (descending idx)
-            # so a suffix survivor above 4096 hits quickly even with an unrelated
-            # higher-index colliding file in the same directory.
+            # Pass 2: bounded 64-wide window above each candidate (descending
+            # idx) so high-index suffix survivors above 4096 hit quickly.
             if matched_legacy_total is None and probes_used < legacy_max_total_probes:
                 for pos, (idx_v, _, _, _, _) in enumerate(legacy_candidates):
                     if matched_legacy_total is not None or probes_used >= legacy_max_total_probes:
@@ -712,14 +733,34 @@ def enqueue_rows(
                         if probes_used >= legacy_max_total_probes:
                             break
 
-            # Pass 3: share remaining probe budget round-robin across up to the
-            # top 3 unmatched candidates contiguously upward above idx + 64 so a
-            # single higher-index decoy cannot monopolize Pass 3 and starve
-            # mid-batch survivors (e.g. old_total=5000 with {0, 2500} + b99999).
+            # Pass 3: share remaining probe budget round-robin across the top 3
+            # unmatched candidates by index (descending idx), starting directly
+            # above each candidate's contiguous probed prefix. When <= 3
+            # candidates exist, slot > 0 interleaves its [max_seen_idx + 1,
+            # max_seen_idx + 64] window into its own Pass-3 turns so slot 0
+            # always receives full round-robin reach under the 8192-probe cap.
             if matched_legacy_total is None and probes_used < legacy_max_total_probes:
                 pass3_positions = list(range(min(3, len(legacy_candidates))))
                 pass3_next = [
-                    legacy_candidates[pos][0] + 1 + legacy_sibling_window
+                    (
+                        max(
+                            legacy_candidates[pos][0] + 1 + legacy_sibling_window,
+                            default_max_legacy_total + 1,
+                        )
+                        if legacy_candidates[pos][0] < default_max_legacy_total
+                        else legacy_candidates[pos][0] + 1 + legacy_sibling_window
+                    )
+                    for pos in pass3_positions
+                ]
+                max_seen_window_end = max_seen_idx + 1 + legacy_sibling_window
+                interleave_max_seen = len(legacy_candidates) <= 3
+                pass3_max_seen_next = [
+                    (
+                        max_seen_idx + 1
+                        if interleave_max_seen
+                        and max_seen_idx > legacy_candidates[pos][0]
+                        else max_seen_window_end
+                    )
                     for pos in pass3_positions
                 ]
                 while (
@@ -732,6 +773,21 @@ def enqueue_rows(
                             or probes_used >= legacy_max_total_probes
                         ):
                             break
+                        idx_v = legacy_candidates[pos][0]
+                        ms_total = pass3_max_seen_next[slot]
+                        while (
+                            ms_total < max_seen_window_end
+                            and (
+                                ms_total <= idx_v
+                                or ms_total in probed_by_pos[pos]
+                            )
+                        ):
+                            ms_total += 1
+                        if ms_total < max_seen_window_end:
+                            _try_probe(pos, ms_total, legacy_max_total_probes)
+                            pass3_max_seen_next[slot] = ms_total + 1
+                            continue
+                        pass3_max_seen_next[slot] = max_seen_window_end
                         cand_total = pass3_next[slot]
                         while cand_total in probed_by_pos[pos]:
                             cand_total += 1
@@ -1263,15 +1319,41 @@ def write_drain_status(dest_dir: Path, status: Mapping[str, Any]) -> None:
     _write_bytes_atomic(dest_dir, STATUS_FILENAME, data)
 
 
-def read_drain_status(dest_dir: Path) -> dict[str, Any] | None:
+def read_drain_status(
+    dest_dir: Path, *, raise_on_read_error: bool = False
+) -> dict[str, Any] | None:
     path = status_file(dest_dir)
-    if not path.is_file() or path.is_symlink():
+    try:
+        st_info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if raise_on_read_error:
+            raise
+        return None
+    if stat.S_ISLNK(st_info.st_mode) or not stat.S_ISREG(st_info.st_mode):
         return None
     try:
         raw = _open_regular_nofollow_read(path)
+    except SpoolSecurityError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, FileNotFoundError):
+            return None
+        if raise_on_read_error and isinstance(cause, OSError):
+            if cause.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
+                return None
+            raise cause from exc
+        return None
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if raise_on_read_error:
+            raise
+        return None
+    try:
         parsed = json.loads(raw.decode("utf-8"))
         return parsed if isinstance(parsed, dict) else None
-    except Exception:
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None
 
 

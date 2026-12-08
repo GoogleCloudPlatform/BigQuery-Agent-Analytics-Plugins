@@ -3551,52 +3551,432 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             )
             self.assertTrue(all(dp.exists() for dp in decoy_files))
 
-        # 3. Pass 3 round-robin sharing: a single higher-index colliding-prefix
-        #    decoy (b99999) must not monopolize Pass 3 and starve mid-batch
-        #    survivors {0, 2500} with old_total=5000 under one-row re-enqueue.
-        with self.subTest(case="pass3_high_decoy_does_not_starve_mid_batch_survivors"):
-            bid = "bid:legacy/pass3decoy"
-            clean_bid = "bidlegacypass3decoy"
+        # 3. Pass 3 top-3-by-index round-robin sharing: cleans survivors with
+        #    1 or 2 higher-index decoys (including near-index decoy b9950 above
+        #    survivor b9900 at old_total=12000, {0, 4935} + {50000, 99999}, and
+        #    {0, 4500} + {9000, 12000}).
+        for label, survivors, old_total, decoy_idxs in (
+            ("single_high_decoy_99999", (0, 2500), 5000, (99999,)),
+            ("near_decoy_9950_survivor_9900", (0, 100, 9900), 12000, (9950,)),
+            ("high_4935_two_spread_decoys", (0, 4935), 5000, (50000, 99999)),
+            ("high_4500_two_spread_decoys", (0, 4500), 7000, (9000, 12000)),
+        ):
+            with self.subTest(pass3_decoy_case=label):
+                bid = f"bid:legacy/{label}"
+                clean_bid = f"bidlegacy{label}"
+                legacy_mid: list[Path] = []
+                for idx in survivors:
+                    dig = hashlib.sha256(
+                        f"{bid}:{idx}:{old_total}".encode("utf-8")
+                    ).hexdigest()[:16]
+                    lpath = dest / f"{clean_bid}-b{idx:03d}-{dig}.json"
+                    lpath.write_text(
+                        json.dumps({
+                            "version": 1,
+                            "destination": {"project": "p", "dataset": "d", "table": "t"},
+                            "rows": [make_sample_row(f"evt-p3-{label}-{idx}")],
+                        }),
+                        encoding="utf-8",
+                    )
+                    legacy_mid.append(lpath)
+                high_decoys: list[Path] = []
+                for d_idx in decoy_idxs:
+                    decoy_dig = hashlib.sha256(
+                        f"other!batch:{d_idx}:1000000".encode("utf-8")
+                    ).hexdigest()[:16]
+                    hpath = dest / f"{clean_bid}-b{d_idx:03d}-{decoy_dig}.json"
+                    hpath.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+                    high_decoys.append(hpath)
+
+                published = spool.enqueue_rows(
+                    self.cfg, [make_sample_row(f"evt-new-{label}")], batch_id=bid
+                )
+                self.assertEqual(len(published), 1)
+                for lp in legacy_mid:
+                    self.assertFalse(
+                        lp.exists(),
+                        f"Legacy survivor {lp.name} starved under {label}",
+                    )
+                self.assertTrue(all(hp.exists() for hp in high_decoys))
+
+        # 3b. Bounded O(1) 3-slot cap: >= 3 higher-index decoys above all
+        #     survivors exceed Pass 3's 3-slot cap without unbounded probing
+        #     (strictly <= 8192 legacy probes) and leave unrelated decoys intact.
+        with self.subTest(case="three_high_decoys_respect_o1_3slot_bound"):
+            bid = "bid:legacy/threehighbound"
+            clean_bid = "bidlegacythreehighbound"
             old_total = 5000
-            legacy_mid: list[Path] = []
             for idx in (0, 2500):
                 dig = hashlib.sha256(
                     f"{bid}:{idx}:{old_total}".encode("utf-8")
                 ).hexdigest()[:16]
-                lpath = dest / f"{clean_bid}-b{idx:03d}-{dig}.json"
-                lpath.write_text(
-                    json.dumps({
-                        "version": 1,
-                        "destination": {"project": "p", "dataset": "d", "table": "t"},
-                        "rows": [make_sample_row(f"evt-p3-{idx}")],
-                    }),
-                    encoding="utf-8",
+                (dest / f"{clean_bid}-b{idx:03d}-{dig}.json").write_text(
+                    '{"version":1,"rows":[]}', encoding="utf-8"
                 )
-                legacy_mid.append(lpath)
-            decoy_dig = hashlib.sha256(
-                b"other!batch:99999:100000"
+            bound_decoys: list[Path] = []
+            for d_idx in (99997, 99998, 99999):
+                d_dig = hashlib.sha256(
+                    f"other!batch:{d_idx}:1000000".encode("utf-8")
+                ).hexdigest()[:16]
+                dp = dest / f"{clean_bid}-b{d_idx:03d}-{d_dig}.json"
+                dp.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+                bound_decoys.append(dp)
+            orig_sha256 = hashlib.sha256
+            legacy_probes = [0]
+
+            def _count_legacy_probes(data: bytes = b"") -> Any:
+                if isinstance(data, (bytes, bytearray)) and data.count(b":") >= 3:
+                    legacy_probes[0] += 1
+                return orig_sha256(data)
+
+            with mock.patch.object(spool.hashlib, "sha256", side_effect=_count_legacy_probes):
+                published = spool.enqueue_rows(
+                    self.cfg, [make_sample_row("evt-new-3bound")], batch_id=bid
+                )
+            self.assertEqual(len(published), 1)
+            self.assertLessEqual(legacy_probes[0], 8192)
+            self.assertTrue(all(dp.exists() for dp in bound_decoys))
+
+        # 4. Pass 3 interleaved max_seen_idx window reach: a lone low-index
+        #    survivor (idx=0) with old_total=10000 paired with a near-top
+        #    decoy/sibling (idx=9950) must resolve via Pass 3's interleaved
+        #    [max_seen_idx + 1, max_seen_idx + 64] window (active for <= 3
+        #    candidates) well under the 8192-probe cap.
+        with self.subTest(
+            case="pass3_interleaved_max_seen_idx_window_idx0_total10000_decoy9950"
+        ):
+            bid = "bid:legacy/maxseen10k"
+            clean_bid = "bidlegacymaxseen10k"
+            old_total = 10000
+            surv_dig = hashlib.sha256(
+                f"{bid}:0:{old_total}".encode("utf-8")
             ).hexdigest()[:16]
-            high_decoy = dest / f"{clean_bid}-b99999-{decoy_dig}.json"
-            high_decoy.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+            surv_0 = dest / f"{clean_bid}-b000-{surv_dig}.json"
+            surv_0.write_text(
+                json.dumps({
+                    "version": 1,
+                    "destination": {"project": "p", "dataset": "d", "table": "t"},
+                    "rows": [make_sample_row("evt-maxseen-0")],
+                }),
+                encoding="utf-8",
+            )
+            decoy_dig = hashlib.sha256(
+                b"other!batch:9950:999999"
+            ).hexdigest()[:16]
+            decoy_9950 = dest / f"{clean_bid}-b9950-{decoy_dig}.json"
+            decoy_9950.write_text('{"version":1,"rows":[]}', encoding="utf-8")
 
             published = spool.enqueue_rows(
-                self.cfg, [make_sample_row("evt-new-p3decoy")], batch_id=bid
+                self.cfg, [make_sample_row("evt-new-maxseen")], batch_id=bid
             )
             self.assertEqual(len(published), 1)
-            for lp in legacy_mid:
-                self.assertFalse(
-                    lp.exists(),
-                    f"Legacy mid-batch survivor {lp.name} starved by high decoy",
-                )
-            self.assertTrue(high_decoy.exists())
+            self.assertFalse(
+                surv_0.exists(),
+                "Lone idx=0 survivor with old_total=10000 and decoy=9950 was missed",
+            )
+            self.assertTrue(decoy_9950.exists())
 
-        # 4. Pass 2b default-range resume: when low-index decoys fill the 4096
-        #    Pass 1 budget under large default_max_legacy_total (D=4096 and
-        #    D=1024), remaining default-range candidates resume after Pass 2
-        #    using the global 8192-probe cap and clean up the real survivor.
+        # 4b. Pass-3 max_seen_idx window gating (> 3 candidates): larger
+        #     legacy batches (including {0..6, 2500} with/without decoy 99999
+        #     and {0..11, 2500} at old_total=5000, D=64) must not burn Pass-3
+        #     probe budget on per-candidate max_seen_idx windows, while small
+        #     sets ({0, 9950}, {0, 9900} + decoy 9950, {0, 4935}) still
+        #     resolve cleanly.
+        for label, surv_idxs, decoy_idxs, old_total in (
+            ("pass3_budget_b0_6_2500_t5000", list(range(7)) + [2500], [], 5000),
+            (
+                "pass3_budget_b0_6_2500_decoy99999_t5000",
+                list(range(7)) + [2500],
+                [99999],
+                5000,
+            ),
+            ("pass3_budget_b0_11_2500_t5000", list(range(12)) + [2500], [], 5000),
+            ("small_batch_b0_9950_t10000", [0, 9950], [], 10000),
+            ("small_batch_b0_9900_decoy9950_t10000", [0, 9900], [9950], 10000),
+            ("small_batch_b0_4935_t5000", [0, 4935], [], 5000),
+        ):
+            with self.subTest(case=label):
+                bid = f"bid:legacy/{label}"
+                clean_bid = f"bidlegacy{label}"
+                surv_paths: list[Path] = []
+                for idx in surv_idxs:
+                    dig = hashlib.sha256(
+                        f"{bid}:{idx}:{old_total}".encode("utf-8")
+                    ).hexdigest()[:16]
+                    sp = dest / f"{clean_bid}-b{idx:03d}-{dig}.json"
+                    sp.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+                    surv_paths.append(sp)
+                decoy_paths: list[Path] = []
+                for d_idx in decoy_idxs:
+                    d_dig = hashlib.sha256(
+                        f"other!batch:{d_idx}:999999".encode("utf-8")
+                    ).hexdigest()[:16]
+                    dp = dest / f"{clean_bid}-b{d_idx:03d}-{d_dig}.json"
+                    dp.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+                    decoy_paths.append(dp)
+
+                published = spool.enqueue_rows(
+                    self.cfg, [make_sample_row(f"evt-{label}")], batch_id=bid
+                )
+                self.assertEqual(len(published), 1)
+                for sp in surv_paths:
+                    self.assertFalse(
+                        sp.exists(),
+                        f"Legacy survivor {sp.name} left uncleaned under {label}",
+                    )
+                self.assertTrue(all(dp.exists() for dp in decoy_paths))
+
+        # 4c. Pass-3 interleaved max_seen_idx window parity: interleaving
+        #     slot > 0's [max_seen_idx + 1, max_seen_idx + 64] window into its
+        #     own Pass-3 round-robin turns preserves full Pass-3 reach for
+        #     slot 0 across all zero-decoy partial legacy batches under the
+        #     shared 8192-probe cap, including the two-sibling idx=(0, 100),
+        #     old_total=4196 boundary, high-index pairs, 3-sibling batches,
+        #     and high-len(rows) batches leaving < 192 probes entering Pass 3.
+        for label, bid, clean_bid, surv_idxs, decoy_idxs, old_total, n_rows in (
+            (
+                "pass3_interleave_budget_idx0_100_t4196",
+                "bid:legacy/pass3-interleave-budget-0-100",
+                "bidlegacypass3-interleave-budget-0-100",
+                [0, 100],
+                [],
+                4196,
+                1,
+            ),
+            (
+                "pass3_interleave_budget_idx100_200_t4296",
+                "bid:legacy/pass3-interleave-budget-100-200",
+                "bidlegacypass3-interleave-budget-100-200",
+                [100, 200],
+                [],
+                4296,
+                1,
+            ),
+            (
+                "pass3_interleave_budget_idx0_9950_t14046",
+                "bid:legacy/pass3-interleave-budget-0-9950",
+                "bidlegacypass3-interleave-budget-0-9950",
+                [0, 9950],
+                [],
+                14046,
+                1,
+            ),
+            (
+                "pass3_interleave_budget_three_siblings_0_100_200_t2931",
+                "bid:legacy/pass3-interleave-budget-3sib",
+                "bidlegacypass3-interleave-budget-3sib",
+                [0, 100, 200],
+                [],
+                2931,
+                1,
+            ),
+            (
+                "pass3_interleave_budget_low0_decoy100_t4096",
+                "bid:legacy/pass3-interleave-budget-low0-d100",
+                "bidlegacypass3-interleave-budget-low0-d100",
+                [0],
+                [100],
+                4096,
+                1,
+            ),
+            (
+                "pass3_interleave_d4000_0_1_4050_t4157",
+                "bid:legacy/pass3-d4000-4157",
+                "bidlegacypass3-d4000-4157",
+                [0, 1, 4050],
+                [],
+                4157,
+                4000,
+            ),
+            (
+                "pass3_interleave_d4000_0_1_4050_t4120",
+                "bid:legacy/pass3-d4000-4120",
+                "bidlegacypass3-d4000-4120",
+                [0, 1, 4050],
+                [],
+                4120,
+                4000,
+            ),
+            (
+                "pass3_interleave_d4032_0_1_4050_t4136",
+                "bid:legacy/pass3-d4032-4136",
+                "bidlegacypass3-d4032-4136",
+                [0, 1, 4050],
+                [],
+                4136,
+                4032,
+            ),
+            (
+                "pass3_interleave_d4032_0_1_4050_t4115",
+                "bid:legacy/pass3-d4032-4115",
+                "bidlegacypass3-d4032-4115",
+                [0, 1, 4050],
+                [],
+                4115,
+                4032,
+            ),
+            (
+                "pass3_interleave_d4032_12_37_7640_t7742",
+                "bid:legacy/pass3-d4032-7742",
+                "bidlegacypass3-d4032-7742",
+                [12, 37, 7640],
+                [],
+                7742,
+                4032,
+            ),
+        ):
+            with self.subTest(case=label):
+                surv_paths = []
+                for idx in surv_idxs:
+                    dig = hashlib.sha256(
+                        f"{bid}:{idx}:{old_total}".encode("utf-8")
+                    ).hexdigest()[:16]
+                    sp = dest / f"{clean_bid}-b{idx:03d}-{dig}.json"
+                    sp.write_text(
+                        json.dumps({"version": 1, "rows": [{"event_id": f"old-{idx}"}]}),
+                        encoding="utf-8",
+                    )
+                    surv_paths.append(sp)
+                decoy_paths = []
+                for d_idx in decoy_idxs:
+                    d_dig = hashlib.sha256(
+                        f"other!batch:{d_idx}:999999".encode("utf-8")
+                    ).hexdigest()[:16]
+                    dp = dest / f"{clean_bid}-b{d_idx:03d}-{d_dig}.json"
+                    dp.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+                    decoy_paths.append(dp)
+
+                legacy_probe_hashes = [0]
+                real_sha256 = spool.hashlib.sha256
+                bid_prefix = f"{bid}:".encode("utf-8")
+
+                def _count_probe_sha256(
+                    data: bytes = b"",
+                    *,
+                    _real: Any = real_sha256,
+                    _prefix: bytes = bid_prefix,
+                    _cnt: list[int] = legacy_probe_hashes,
+                ) -> Any:
+                    if isinstance(data, (bytes, bytearray)) and data.startswith(_prefix):
+                        if data.count(b":") >= 3:
+                            _cnt[0] += 1
+                    return _real(data)
+
+                new_rows = [make_sample_row(f"evt-{label}-{i}") for i in range(n_rows)]
+                with mock.patch.object(
+                    spool.hashlib, "sha256", side_effect=_count_probe_sha256
+                ):
+                    published = spool.enqueue_rows(
+                        self.cfg, new_rows, batch_id=bid
+                    )
+                if n_rows == 1:
+                    self.assertEqual(len(published), 1)
+                else:
+                    self.assertGreaterEqual(len(published), 1)
+                # Probe loop stays <= 8192 plus at most (len(candidates) - 1)
+                # O(1) final verification hashes once matched_legacy_total hits.
+                self.assertLessEqual(
+                    legacy_probe_hashes[0],
+                    8192 + max(0, len(surv_idxs) + len(decoy_idxs) - 1),
+                )
+                for sp in surv_paths:
+                    self.assertFalse(
+                        sp.exists(),
+                        f"Legacy survivor {sp.name} left uncleaned under {label}",
+                    )
+                self.assertTrue(all(dp.exists() for dp in decoy_paths))
+
+        # 4d. Interleaved max_seen_idx pigeonhole boundary under the fixed
+        #     8192-probe cap: with len(rows)=1, idx=0, and colliding-prefix
+        #     decoy idx=4096, Pass 1 (64) + Pass 2 (64) leave 8064 Pass-3
+        #     probes (4032 turns/slot). Spending 64 of slot 1's turns on
+        #     [4097..4160] leaves slot 1 with 3968 contiguous Pass-3 turns
+        #     above 64 (exact reach 4032), so old_total=4032 cleans while
+        #     old_total=4096 stops at the 8192-probe cap.
+        for label, bid, clean_bid, old_total, expect_cleaned in (
+            (
+                "pass3_interleave_decoy4096_boundary_t4032_cleans",
+                "bid:legacy/decoy4096-b4032",
+                "bidlegacydecoy4096-b4032",
+                4032,
+                True,
+            ),
+            (
+                "pass3_interleave_decoy4096_boundary_t4096_bounded_at_8192",
+                "bid:legacy/decoy4096-b4096",
+                "bidlegacydecoy4096-b4096",
+                4096,
+                False,
+            ),
+        ):
+            with self.subTest(case=label):
+                surv_dig = hashlib.sha256(
+                    f"{bid}:0:{old_total}".encode("utf-8")
+                ).hexdigest()[:16]
+                surv_p = dest / f"{clean_bid}-b000-{surv_dig}.json"
+                surv_p.write_text(
+                    json.dumps({"version": 1, "rows": [{"event_id": "old-0"}]}),
+                    encoding="utf-8",
+                )
+                decoy_dig = hashlib.sha256(
+                    b"other!batch:4096:999999"
+                ).hexdigest()[:16]
+                decoy_p = dest / f"{clean_bid}-b4096-{decoy_dig}.json"
+                decoy_p.write_text('{"version":1,"rows":[]}', encoding="utf-8")
+
+                legacy_probe_hashes = [0]
+                real_sha256 = spool.hashlib.sha256
+                bid_prefix = f"{bid}:".encode("utf-8")
+
+                def _count_boundary_sha256(
+                    data: bytes = b"",
+                    *,
+                    _real: Any = real_sha256,
+                    _prefix: bytes = bid_prefix,
+                    _cnt: list[int] = legacy_probe_hashes,
+                ) -> Any:
+                    if isinstance(data, (bytes, bytearray)) and data.startswith(_prefix):
+                        if data.count(b":") >= 3:
+                            _cnt[0] += 1
+                    return _real(data)
+
+                with mock.patch.object(
+                    spool.hashlib, "sha256", side_effect=_count_boundary_sha256
+                ):
+                    published = spool.enqueue_rows(
+                        self.cfg, [make_sample_row(f"evt-{label}")], batch_id=bid
+                    )
+                self.assertEqual(len(published), 1)
+                self.assertEqual(legacy_probe_hashes[0], 8192)
+                self.assertTrue(decoy_p.exists())
+                if expect_cleaned:
+                    self.assertFalse(
+                        surv_p.exists(),
+                        f"Legacy survivor {surv_p.name} left uncleaned at boundary old_total={old_total}",
+                    )
+                else:
+                    self.assertTrue(
+                        surv_p.exists(),
+                        f"Expected old_total={old_total} to stay bounded at 8192-probe cap",
+                    )
+
+        # 5. Pass 2b default-range resume isolation: Pass 3 (including its
+        #    interleaved max_seen_idx window) starts above
+        #    default_max_legacy_total after Pass 2b, so all four subcases below
+        #    require Pass 2b (and d4096_b30_margin_with_high_decoy pins that
+        #    low-index max_seen_idx probes do not starve Pass 2b under D=4096 +
+        #    b99999 + b40 + b0..b9).
         for label, n_rows, decoy_idxs, survivor_idx, old_total in (
             ("d4096_decoys_0_2_survivor_1", 4096, (0, 2), 1, 100),
             ("d1024_decoys_0_9_survivor_5", 1024, (0, 1, 2, 3, 4, 6, 7, 8, 9), 5, 500),
+            ("d2048_decoys_0_4_survivor_1", 2048, (0, 2, 3, 4), 1, 1500),
+            (
+                "d4096_b30_margin_with_high_decoy",
+                4096,
+                (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 40, 99999),
+                30,
+                3000,
+            ),
         ):
             with self.subTest(pass2b_case=label):
                 bid = f"bid:legacy/{label}"
@@ -3695,7 +4075,7 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                 finally:
                     in_repair[0] = False
 
-            def _watch_repair_reads(d: Path) -> Any:
+            def _watch_repair_reads(d: Path, **kwargs: Any) -> Any:
                 if d == dest_race and in_repair[0]:
                     repair_reads[0] += 1
                     if repair_reads[0] == 2:
@@ -3717,7 +4097,7 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                                 "lease_id": "lease-newer-b",
                             },
                         )
-                return real_read(d)
+                return real_read(d, **kwargs)
 
             with mock.patch.object(
                 drainer, "_acquire_status_lock", side_effect=_miss_then_locked
@@ -3907,6 +4287,281 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             self.assertIsNotNone(st_live)
             self.assertEqual(st_live["outcome"], "locked")
             self.assertEqual(st_live["status_seq"], 2)
+
+        # 4. Real open/read OSError (chmod 0o000 on non-root POSIX + mocked
+        #    os.open EACCES/EIO cross-platform) through spool.read_drain_status
+        #    with raise_on_read_error=True fails closed without overwriting
+        #    .drain_status.json, while missing and corrupt JSON still repair.
+        with self.subTest(case="repair_real_open_read_oserror_fails_closed"):
+            import errno  # noqa: PLC0415
+
+            for err_label, err_exc in (
+                ("os_open_eacces", PermissionError(errno.EACCES, "Permission denied")),
+                ("os_open_eio", OSError(errno.EIO, "Input/output error")),
+            ):
+                with self.subTest(err=err_label):
+                    dest_err = Path(self.tmp.name) / f"repair_{err_label}_dest"
+                    dest_err.mkdir(mode=0o700)
+                    acq_n = [0]
+                    in_repair = [False]
+
+                    @contextlib.contextmanager
+                    def _miss_then_repair_lock(
+                        d: Path,
+                        *,
+                        wait_s: float = 0.5,
+                        _dst: Path = dest_err,
+                        _cnt: list[int] = acq_n,
+                        _flag: list[bool] = in_repair,
+                    ) -> Any:
+                        _cnt[0] += 1
+                        if _cnt[0] == 1:
+                            yield False
+                            return
+                        real_write(
+                            _dst,
+                            {
+                                "last_run_at": time.time(),
+                                "status_seq": 3,
+                                "outcome": "ok",
+                                "rows_sent": 4,
+                                "rows_dead_lettered": 0,
+                                "files_drained": 1,
+                                "files_retried": 0,
+                                "pending_remaining": 0,
+                                "pending_count_complete": True,
+                                "scan_timed_out": False,
+                                "last_error": None,
+                                "lease_id": "lease-newer-x",
+                            },
+                        )
+                        _flag[0] = True
+                        try:
+                            yield True
+                        finally:
+                            _flag[0] = False
+
+                    real_os_open = os.open
+
+                    def _fail_status_open(
+                        path: Any,
+                        flags: int,
+                        mode: int = 0o777,
+                        *,
+                        dir_fd: int | None = None,
+                        _dst: Path = dest_err,
+                        _flag: list[bool] = in_repair,
+                        _exc: OSError = err_exc,
+                    ) -> int:
+                        if _flag[0] and str(path) == str(spool.status_file(_dst)):
+                            raise _exc
+                        if dir_fd is not None:
+                            return real_os_open(path, flags, mode, dir_fd=dir_fd)
+                        return real_os_open(path, flags, mode)
+
+                    with mock.patch.object(
+                        drainer,
+                        "_acquire_status_lock",
+                        side_effect=_miss_then_repair_lock,
+                    ):
+                        with mock.patch.object(
+                            spool.os, "open", side_effect=_fail_status_open
+                        ):
+                            ok = drainer._persist_drain_status(
+                                dest_err,
+                                timeout_stats,
+                                lease_id="lease-old-a",
+                                deadline=time.monotonic() - 0.1,
+                            )
+                    self.assertTrue(ok)
+                    st_err = real_read(dest_err)
+                    self.assertIsNotNone(st_err)
+                    self.assertEqual(st_err["outcome"], "ok")
+                    self.assertEqual(st_err["lease_id"], "lease-newer-x")
+
+            # Real chmod 0o000 unreadable file test on non-root POSIX.
+            if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0:
+                dest_chmod = Path(self.tmp.name) / "repair_chmod000_dest"
+                dest_chmod.mkdir(mode=0o700)
+                status_p = spool.status_file(dest_chmod)
+                acq_c = [0]
+
+                @contextlib.contextmanager
+                def _miss_then_chmod000(d: Path, *, wait_s: float = 0.5) -> Any:
+                    acq_c[0] += 1
+                    if acq_c[0] == 1:
+                        yield False
+                        return
+                    real_write(
+                        dest_chmod,
+                        {
+                            "last_run_at": time.time(),
+                            "status_seq": 3,
+                            "outcome": "ok",
+                            "rows_sent": 5,
+                            "rows_dead_lettered": 0,
+                            "files_drained": 1,
+                            "files_retried": 0,
+                            "pending_remaining": 0,
+                            "pending_count_complete": True,
+                            "scan_timed_out": False,
+                            "last_error": None,
+                            "lease_id": "lease-newer-chmod",
+                        },
+                    )
+                    os.chmod(status_p, 0o000)
+                    yield True
+
+                try:
+                    with mock.patch.object(
+                        drainer,
+                        "_acquire_status_lock",
+                        side_effect=_miss_then_chmod000,
+                    ):
+                        ok = drainer._persist_drain_status(
+                            dest_chmod,
+                            timeout_stats,
+                            lease_id="lease-old-a",
+                            deadline=time.monotonic() - 0.1,
+                        )
+                    self.assertTrue(ok)
+                    # read_drain_status(raise_on_read_error=True) raises PermissionError,
+                    # default raise_on_read_error=False still returns None.
+                    self.assertIsNone(real_read(dest_chmod))
+                    with self.assertRaises(PermissionError):
+                        real_read(dest_chmod, raise_on_read_error=True)
+                finally:
+                    if status_p.exists():
+                        os.chmod(status_p, 0o600)
+                st_chmod = real_read(dest_chmod)
+                self.assertIsNotNone(st_chmod)
+                self.assertEqual(st_chmod["outcome"], "ok")
+                self.assertEqual(st_chmod["lease_id"], "lease-newer-chmod")
+
+            # Lock-loser guard (require_dest_lock_held=True) also fails closed
+            # on non-ENOENT read errors so a transient EACCES/EIO cannot let a
+            # lock loser overwrite the holder's terminal status with "locked".
+            if drainer.fcntl is not None:
+                dest_loser_err = Path(self.tmp.name) / "loser_guard_eacces_dest"
+                dest_loser_err.mkdir(mode=0o700)
+                with drainer.acquire_dest_lock(dest_loser_err, wait_s=0.0) as held:
+                    self.assertTrue(held)
+                    held_lease = held.holder_lease_id
+                    real_write(
+                        dest_loser_err,
+                        {
+                            "last_run_at": time.time(),
+                            "status_seq": 2,
+                            "outcome": "ok",
+                            "rows_sent": 4,
+                            "rows_dead_lettered": 0,
+                            "files_drained": 1,
+                            "files_retried": 0,
+                            "pending_remaining": 0,
+                            "pending_count_complete": True,
+                            "scan_timed_out": False,
+                            "last_error": None,
+                            "lease_id": held_lease,
+                        },
+                    )
+                    loser_status_p = spool.status_file(dest_loser_err)
+                    real_os_open = spool.os.open
+
+                    def _fail_loser_status_open(
+                        path: Any, flags: int, mode: int = 0o777, *, dir_fd: Any = None
+                    ) -> int:
+                        if str(path) == str(loser_status_p):
+                            raise PermissionError(errno.EACCES, "simulated EACCES")
+                        if dir_fd is not None:
+                            return real_os_open(path, flags, mode, dir_fd=dir_fd)
+                        return real_os_open(path, flags, mode)
+
+                    with mock.patch.object(
+                        spool.os, "open", side_effect=_fail_loser_status_open
+                    ):
+                        wrote = drainer._persist_drain_status(
+                            dest_loser_err,
+                            {
+                                "outcome": "locked",
+                                "rows_sent": 0,
+                                "rows_dead_lettered": 0,
+                                "files_drained": 0,
+                                "files_retried": 0,
+                                "pending_remaining": 1,
+                                "pending_count_complete": True,
+                                "scan_timed_out": False,
+                                "last_error": None,
+                            },
+                            require_dest_lock_held=True,
+                            expected_lease_id=held_lease,
+                        )
+                    self.assertFalse(wrote)
+                st_loser = real_read(dest_loser_err)
+                self.assertIsNotNone(st_loser)
+                self.assertEqual(st_loser["outcome"], "ok")
+                self.assertEqual(st_loser["lease_id"], held_lease)
+
+        # 5. Missing, corrupt, and deeply nested JSON (RecursionError) status
+        #    files return None under raise_on_read_error=False/True and trigger
+        #    follow-up repair cleanly.
+        for label, setup_mode in (
+            ("missing_status_repairs", "missing"),
+            ("corrupt_json_repairs", "corrupt"),
+            ("deeply_nested_json_recursion_error_repairs", "nested"),
+        ):
+            with self.subTest(repair_missing_or_corrupt=label):
+                dest_mc = Path(self.tmp.name) / f"repair_{label}_dest"
+                dest_mc.mkdir(mode=0o700)
+                if setup_mode == "nested":
+                    spool.status_file(dest_mc).write_text("[" * 20000, encoding="utf-8")
+                    self.assertIsNone(real_read(dest_mc, raise_on_read_error=False))
+                    self.assertIsNone(real_read(dest_mc, raise_on_read_error=True))
+                    with mock.patch.object(
+                        spool.json, "loads", side_effect=RecursionError("max depth")
+                    ):
+                        self.assertIsNone(real_read(dest_mc, raise_on_read_error=False))
+                        self.assertIsNone(real_read(dest_mc, raise_on_read_error=True))
+                acq_mc = [0]
+
+                @contextlib.contextmanager
+                def _miss_then_corrupt_or_remove(
+                    d: Path,
+                    *,
+                    wait_s: float = 0.5,
+                    _dst: Path = dest_mc,
+                    _mode: str = setup_mode,
+                    _cnt: list[int] = acq_mc,
+                ) -> Any:
+                    _cnt[0] += 1
+                    if _cnt[0] == 1:
+                        yield False
+                        return
+                    sp = spool.status_file(_dst)
+                    if _mode == "missing":
+                        if sp.exists():
+                            sp.unlink()
+                    elif _mode == "nested":
+                        sp.write_text("[" * 20000, encoding="utf-8")
+                    else:
+                        sp.write_text("{corrupt-json", encoding="utf-8")
+                    yield True
+
+                with mock.patch.object(
+                    drainer,
+                    "_acquire_status_lock",
+                    side_effect=_miss_then_corrupt_or_remove,
+                ):
+                    ok = drainer._persist_drain_status(
+                        dest_mc,
+                        timeout_stats,
+                        lease_id="lease-repair-mc",
+                        deadline=time.monotonic() - 0.1,
+                    )
+                self.assertTrue(ok)
+                st_mc = real_read(dest_mc, raise_on_read_error=True)
+                self.assertIsNotNone(st_mc)
+                self.assertEqual(st_mc["outcome"], "timeout")
+                self.assertEqual(st_mc["lease_id"], "lease-repair-mc")
 
 
 class SqlArtifactsTests(unittest.TestCase):
