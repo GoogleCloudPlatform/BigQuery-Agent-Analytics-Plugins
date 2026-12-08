@@ -2325,10 +2325,161 @@ _ROW_PROSE_FOLLOW_WORDS = frozenset({
     "variable",
     "parameter",
 })
+# Ordinary non-secret English words that commonly trail a diagnostic predicate
+# after a CamelCase/all-caps identifier (e.g. "MyApiKey must be rotated soon",
+# "GitHubToken was revoked yesterday", "AccessToken is expired please refresh",
+# "SecretKey is unavailable in staging"). Deliberately excludes password- and
+# credential-like words ("password", "letmein", "hunter", "secret", "admin",
+# "token", "key", etc.) so bare 4+ char secrets after "is"/"was" fail closed.
+_ROW_PROSE_LATER_WORDS = (
+    _ROW_PROSE_SINGLE_WORDS
+    | _ROW_PROSE_FOLLOW_WORDS
+    | _SHORT_PROSE_STOP_WORDS
+    | _COMMON_PROSE_LEAD_WORDS
+    | frozenset({
+        "soon",
+        "today",
+        "tomorrow",
+        "yesterday",
+        "later",
+        "again",
+        "always",
+        "never",
+        "still",
+        "already",
+        "currently",
+        "once",
+        "days",
+        "hours",
+        "minutes",
+        "seconds",
+        "weeks",
+        "months",
+        "years",
+        "time",
+        "date",
+        "refresh",
+        "rotate",
+        "configure",
+        "update",
+        "updated",
+        "provide",
+        "supply",
+        "revoke",
+        "enable",
+        "enabled",
+        "disable",
+        "found",
+        "valid",
+        "active",
+        "passed",
+        "checked",
+        "stored",
+        "loaded",
+        "parsed",
+        "reset",
+        "defined",
+        "undefined",
+        "available",
+        "ready",
+        "blank",
+        "stale",
+        "being",
+        "needs",
+        "used",
+        "also",
+        "only",
+        "since",
+        "until",
+        "about",
+        "without",
+        "onto",
+        "over",
+        "under",
+        "between",
+        "through",
+        "because",
+        "where",
+        "these",
+        "those",
+        "here",
+        "there",
+        "first",
+        "next",
+        "last",
+        "more",
+        "less",
+        "than",
+        "other",
+        "another",
+        "each",
+        "every",
+        "some",
+        "many",
+        "most",
+        "both",
+        "either",
+        "neither",
+        "such",
+        "very",
+        "just",
+        "even",
+        "ever",
+        "environment",
+        "config",
+        "setting",
+        "settings",
+        "file",
+        "line",
+        "staging",
+        "prod",
+        "production",
+        "local",
+        "remote",
+        "documentation",
+        "readme",
+        "guide",
+        "manual",
+        "service",
+        "project",
+        "cluster",
+        "region",
+        "endpoint",
+        "logs",
+        "output",
+        "input",
+        "status",
+        "code",
+        "message",
+        "info",
+        "warn",
+        "debug",
+        "trace",
+        "failure",
+        "success",
+        "succeeded",
+        "format",
+        "short",
+        "long",
+        "headers",
+        "values",
+        "fields",
+        "variables",
+        "parameters",
+        "contact",
+        "owner",
+        "team",
+        "support",
+    })
+)
 
 
 def _is_high_entropy_alpha(tok: str) -> bool:
-  """True when a purely alphabetic token looks random rather than a prose identifier."""
+  """True when a purely alphabetic token looks random rather than a prose identifier.
+
+  Flags 20+ char alphabetic tokens, 12+ char all-caps tokens (e.g.
+  ``QWERTYUIOPAS``), and tokens with 3+ lower-to-upper case transitions.
+  """
   n = len(tok)
   if n >= 20:
     return True
@@ -2371,10 +2522,17 @@ def _line_has_later_cred_token(text: str, start: int, end: int) -> bool:
     if clean_j > k:
       tok = text[k:clean_j]
       if tok.isalpha():
-        if tok.lower() not in _ROW_PROSE_SINGLE_WORDS and (
-            len(tok) >= 12
-            or (k > i and len(tok) >= 4)
-            or _looks_like_wrapped_cred_fragment(tok)
+        tok_low = tok.lower()
+        if (
+            (
+                tok_low not in _ROW_PROSE_SINGLE_WORDS
+                and (
+                    len(tok) >= 12
+                    or (k > i and len(tok) >= 4)
+                    or _looks_like_wrapped_cred_fragment(tok)
+                )
+            )
+            or (len(tok) >= 4 and tok_low not in _ROW_PROSE_LATER_WORDS)
         ):
           return True
       elif _looks_like_wrapped_cred_fragment(tok):
@@ -3574,6 +3732,7 @@ def _collect_sensitive_header_spans(
       consumed_scheme_cred = False
       wrapped_mid_token = False
       wrapped_delim_eol = False
+      prev_follow_cred_wrap = False
       param_in_dquote = False
       param_q_scanned_to = start
       while cur_line_end == cur_hdr_stop and cur_line_end < next_nul:
@@ -3718,6 +3877,8 @@ def _collect_sensitive_header_spans(
         mid_value_wrap = False
         prev_mid_long_token = False
         prev_wrapped_col = False
+        cur_after_follow_cred = prev_follow_cred_wrap
+        prev_follow_cred_wrap = False
 
         def _is_param_auth() -> bool:
           nonlocal auth_eq_scanned_to, auth_has_eq
@@ -4197,7 +4358,7 @@ def _collect_sensitive_header_spans(
                           first_tok.isalpha()
                           and not _looks_like_wrapped_cred_fragment(first_tok)
                           and not (
-                              row_after_scheme
+                              (row_after_scheme or cur_after_follow_cred)
                               and len(first_tok) >= 4
                               and first_tok.lower()
                               not in _ROW_PROSE_SINGLE_WORDS
@@ -4339,16 +4500,104 @@ def _collect_sensitive_header_spans(
               param_scan_start = scan_p
               param_init_end = next_end if scan_p == next_end else tok_end
             else:
-              end = (
-                  next_end
-                  if (
-                      in_yaml_list
-                      and row_after_scheme
-                      and strict_row_wrap
-                      and not after_is_stop
+              if (
+                  in_yaml_list
+                  and row_after_scheme
+                  and strict_row_wrap
+                  and not after_is_stop
+              ):
+                end = next_end
+                break
+              after_tok_low = ""
+              if after_ws < next_end:
+                at_end = after_ws
+                while at_end < next_end and not _is_horiz_ws(text[at_end]):
+                  at_end += 1
+                at_clean = _strip_trailing_cred_punct_end(
+                    text, after_ws, at_end
+                )
+                if at_clean > after_ws:
+                  after_tok_low = text[after_ws:at_clean].lower()
+              if (
+                  not after_is_stop
+                  and not is_prose_starter
+                  and first_tok.isalpha()
+                  and _looks_like_wrapped_cred_fragment(first_tok)
+                  and after_tok_low in _ROW_PROSE_FOLLOW_WORDS
+                  and (
+                      (
+                          not strict_row_wrap
+                          and not _is_high_entropy_alpha(first_tok)
+                      )
+                      or _line_has_later_cred_token(text, after_ws, next_end)
                   )
-                  else tok_end
-              )
+              ):
+                # Consume CamelCase/all-caps follow-word continuations (e.g.
+                # `SecretKey is letmein`) across the full line rather than
+                # truncating at `first_tok`, stopping only before a validated
+                # safe inline diagnostic-stop tail on non-cookie headers.
+                span_end = tok_end
+                scan_p = after_ws
+                stopped_inline = False
+                while scan_p < next_end:
+                  while scan_p < next_end and _is_horiz_ws(text[scan_p]):
+                    scan_p += 1
+                  if scan_p >= next_end:
+                    break
+                  if not is_cookie_hdr and next_end - scan_p <= 512:
+                    tail_kv = _match_diag_kv_prefix(
+                        text, scan_p, next_end, closer
+                    )
+                    if (
+                        tail_kv in _DIAG_STOP_KEYS
+                        and _is_safe_wrapped_diag_stop_line(
+                            text,
+                            scan_p,
+                            next_end,
+                            closer,
+                            allow_quoted_msg=False,
+                            earlier_starts=earlier_starts,
+                            earlier_ends=earlier_ends,
+                        )
+                    ):
+                      stopped_inline = True
+                      break
+                  if text[scan_p] in "\"'" and not (
+                      closer and text.startswith(closer, scan_p, next_nul)
+                  ):
+                    qch = text[scan_p]
+                    q_k = scan_p + 1
+                    q_bs = 0
+                    while q_k < next_end:
+                      qc = text[q_k]
+                      if qc == "\\":
+                        q_bs += 1
+                        q_k += 1
+                        continue
+                      if qc == qch and (q_bs % 2 == 0):
+                        q_k += 1
+                        break
+                      q_bs = 0
+                      q_k += 1
+                    span_end = q_k
+                    scan_p = q_k
+                    continue
+                  t_k = scan_p
+                  while t_k < next_end and not _is_horiz_ws(text[t_k]):
+                    t_k += 1
+                  span_end = t_k
+                  scan_p = t_k
+                end = span_end
+                if not stopped_inline and next_end == next_hdr_stop:
+                  cur_line_start = line_start
+                  cur_line_end = next_hdr_stop
+                  cur_hdr_stop = next_hdr_stop
+                  wrapped_mid_token = False
+                  wrapped_delim_eol = False
+                  prev_follow_cred_wrap = True
+                  continue
+                break
+              end = tok_end
               break
         elif ends_with_delim and wrapped_delim_eol and is_cookie_hdr:
           continues_param_list = True
