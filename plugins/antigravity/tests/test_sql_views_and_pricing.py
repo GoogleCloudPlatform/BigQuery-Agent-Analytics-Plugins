@@ -876,7 +876,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         "transcript `PLANNER_RESPONSE` rows carry `step_index`, `call_index`, and `call_index_inferred` (`false` when confirmed) when resolved",
         dedup_comment_norm,
     )
-    self.assertNotIn("Current hook writers populate confirmed", dedup_comment_norm)
+    self.assertNotIn("current hook writers populate confirmed", dedup_comment_norm.lower())
     # Step 1: event_id deduplication with legacy-normalized usage_metadata token
     # totals ranked strictly ahead of explicit schema field presence, model
     # presence, user_id attribution, and serialized attributes length so
@@ -1645,8 +1645,9 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     )
     # Query 4 header comments document reused-invocation timing caveats,
     # microsecond-tie behavior, and the 24-hour cross-day dedup bound, with
-    # per-location pins for each "with no intervening turn-start" qualifier
-    # (file header note, Q4 main bullet, 30-hour example, and 48-hour example).
+    # per-location pins for all five turn-start qualifiers (file header note,
+    # Q4 duplicate-Stop suppression bullet, Q4 main scan-window bullet,
+    # 30-hour example, and 48-hour example).
     def _norm_sql_comments(sql_block: str) -> str:
       return " ".join(
           line.lstrip().lstrip("-").strip()
@@ -1654,10 +1655,24 @@ class TestSqlViewsAndPricing(unittest.TestCase):
           if line.lstrip().startswith("--")
       )
 
+    for anchor in ("-- 1.", "-- 4.", "WITH turn_window_events_cte"):
+      self.assertEqual(
+          text.count(anchor),
+          1,
+          f"Expected anchor {anchor!r} exactly once in value_queries.sql",
+      )
+    q1_idx = text.index("-- 1.")
+    q4_idx = text.index("-- 4.")
+    q4_cte_idx = text.index("WITH turn_window_events_cte")
+    self.assertLess(q1_idx, q4_idx)
+    self.assertLess(q4_idx, q4_cte_idx)
+
     val_comment_norm = _norm_sql_comments(text)
-    header_comment_norm = _norm_sql_comments(text.split("-- 1.", 1)[0])
-    q4_comment_norm = _norm_sql_comments(
-        text.split("-- 4.", 1)[1].split("WITH turn_window_events_cte", 1)[0]
+    header_comment_norm = _norm_sql_comments(text[:q1_idx])
+    q4_comment_norm = _norm_sql_comments(text[q4_idx:q4_cte_idx])
+    self.assertIn(
+        "Suppresses duplicate `INVOCATION_COMPLETED` deliveries that have no intervening turn-start event",
+        q4_comment_norm,
     )
     self.assertIn("merges into the preceding episode", q4_comment_norm)
     self.assertIn(
@@ -1689,8 +1704,9 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         "a 48-hour-late one with no intervening turn-start is suppressed in a multi-day query covering both",
         q4_comment_norm,
     )
-    self.assertNotIn("more than 24 hours after the original completion", val_comment_norm)
-    self.assertNotIn("more than 24 hours apart", val_comment_norm)
+    val_comment_lower = val_comment_norm.lower()
+    self.assertNotIn("more than 24 hours after the original completion", val_comment_lower)
+    self.assertNotIn("more than 24 hours apart", val_comment_lower)
     # Queries 2, 3, 6 filter daily views with half-open event_date >= DATE(@start) AND < DATE(@end).
     for idx in (2, 3, 6):
       self.assertRegex(
@@ -4587,19 +4603,21 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("BigQuery Console", recipe_c_norm)
     self.assertIn('bq show --format=prettyjson "${PROJECT}:${RAW_DATASET}"', recipe_c_norm)
     self.assertNotIn('bq show --format=prettyjson "${PROJECT}:${DATASET}"', recipe_c_norm)
-    self.assertNotIn("An empty result means", recipe_c_norm)
-    self.assertNotIn("typically default/legacy dataset ACLs", recipe_c_norm)
-    self.assertNotIn("no explicit project-level override", recipe_c_norm)
-    self.assertNotIn("formats as lowercase", recipe_c_norm)
+    recipe_c_lower = recipe_c_norm.lower()
+    self.assertNotIn("an empty result means", recipe_c_lower)
+    self.assertNotIn("typically default/legacy dataset acls", recipe_c_lower)
+    self.assertNotIn("no explicit project-level override", recipe_c_lower)
+    self.assertNotIn("formats as lowercase", recipe_c_lower)
     examples_full_norm = " ".join(text.split())
+    examples_full_lower = examples_full_norm.lower()
     self.assertIn("`[@start - 1 DAY, @end + 1 DAY)`", recipe_c_norm)
     self.assertIn("within 24 hours of completion", recipe_c_norm)
     self.assertIn("with no intervening turn-start", recipe_c_norm)
     self.assertIn("lies outside `[@start - 1 DAY, @end + 1 DAY)`", recipe_c_norm)
     self.assertNotIn(
-        "more than 24 hours after the original completion", examples_full_norm
+        "more than 24 hours after the original completion", examples_full_lower
     )
-    self.assertNotIn("more than 24 hours apart", examples_full_norm)
+    self.assertNotIn("more than 24 hours apart", examples_full_lower)
     self.assertNotRegex(recipe_c_norm.lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
@@ -7367,10 +7385,11 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("BigQuery Console", prereq_norm)
     self.assertIn('bq show --format=prettyjson "${PROJECT}:${RAW_DATASET}"', prereq_norm)
     self.assertNotIn('bq show --format=prettyjson "${PROJECT}:${DATASET}"', prereq_norm)
-    self.assertNotIn("An empty result means", prereq_norm)
-    self.assertNotIn("typically default/legacy dataset ACLs", prereq_norm)
-    self.assertNotIn("no explicit project-level override", prereq_norm)
-    self.assertNotIn("formats as lowercase", prereq_norm)
+    prereq_lower = prereq_norm.lower()
+    self.assertNotIn("an empty result means", prereq_lower)
+    self.assertNotIn("typically default/legacy dataset acls", prereq_lower)
+    self.assertNotIn("no explicit project-level override", prereq_lower)
+    self.assertNotIn("formats as lowercase", prereq_lower)
     self.assertNotRegex(" ".join(text.split()).lower(), r"bq update[^`\"')]*--dataset_view")
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
@@ -7427,17 +7446,19 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertIn("BigQuery Console", deploy_norm)
     self.assertIn('bq show --format=prettyjson "${PROJECT}:${RAW_DATASET}"', deploy_norm)
     self.assertNotIn('bq show --format=prettyjson "${PROJECT}:${DATASET}"', deploy_norm)
-    self.assertNotIn("An empty result means", deploy_norm)
-    self.assertNotIn("typically default/legacy dataset ACLs", deploy_norm)
-    self.assertNotIn("no explicit project-level override", deploy_norm)
-    self.assertNotIn("formatted as lowercase", deploy_norm)
+    deploy_lower = deploy_norm.lower()
+    self.assertNotIn("an empty result means", deploy_lower)
+    self.assertNotIn("typically default/legacy dataset acls", deploy_lower)
+    self.assertNotIn("no explicit project-level override", deploy_lower)
+    self.assertNotIn("formatted as lowercase", deploy_lower)
     looker_full_norm = " ".join(text.split())
+    looker_full_lower = looker_full_norm.lower()
     self.assertIn("scans `[@start - 1 DAY, @end + 1 DAY)`", looker_full_norm)
     self.assertIn("within 24 hours of completion", looker_full_norm)
     self.assertIn("with no intervening turn-start", looker_full_norm)
     self.assertIn("falls outside that run's scan window", looker_full_norm)
-    self.assertNotIn("more than 24 hours after the original completion", looker_full_norm)
-    self.assertNotIn("more than 24 hours apart", looker_full_norm)
+    self.assertNotIn("more than 24 hours after the original completion", looker_full_lower)
+    self.assertNotIn("more than 24 hours apart", looker_full_lower)
     self.assertIn(
         "https://cloud.google.com/bigquery/docs/authorized-views#required_permissions",
         deploy_norm,
