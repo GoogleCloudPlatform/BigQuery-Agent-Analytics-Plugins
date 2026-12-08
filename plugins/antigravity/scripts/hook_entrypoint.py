@@ -1178,26 +1178,22 @@ def _advance_turn_tx_floor(
   if not planner_meta:
     return max(0, int(cur_floor or 0))
   out = max(0, int(cur_floor or 0))
-  explicit_max = -1
-  unindexed_non_err = 0
+  has_non_err_or_explicit = False
   unindexed_err = 0
   for meta in planner_meta:
     c_idx = meta.get("call_index")
     if isinstance(c_idx, int) and not isinstance(c_idx, bool) and c_idx >= 0:
-      if c_idx > explicit_max:
-        explicit_max = c_idx
+      has_non_err_or_explicit = True
+      out = max(out, c_idx + 1)
     elif meta.get("is_error"):
       unindexed_err += 1
     else:
-      unindexed_non_err += 1
-  if explicit_max >= 0:
-    out = max(out, explicit_max + 1)
-  if unindexed_non_err > 0:
-    prev_out = out
-    out += unindexed_non_err
-    if max_call_floor is not None and out > max_call_floor:
-      out = max(prev_out, max_call_floor)
-  if unindexed_err > 0 and explicit_max < 0 and unindexed_non_err == 0:
+      has_non_err_or_explicit = True
+      prev_out = out
+      out += 1
+      if max_call_floor is not None and out > max_call_floor:
+        out = max(prev_out, max_call_floor)
+  if unindexed_err > 0 and not has_non_err_or_explicit:
     eff_err_cap = err_call_floor if err_call_floor is not None else max_call_floor
     if eff_err_cap is not None:
       out = min(out + unindexed_err, max(out, eff_err_cap))
@@ -3095,11 +3091,12 @@ def handle_hook(
         *,
         incoming_call_num: int | None = None,
     ) -> None:
-      """Preserves already-emitted unchanged PLANNER_RESPONSE steps across an
-      in-place mid-prefix rewrite (`_active_cursor_reset`) so unchanged Call 0
-      steps are neither double-emitted nor allowed to steal a later pending
-      call index, while rewritten or truncated steps release their original
-      call index."""
+      """Reconciles previously emitted PLANNER_RESPONSE steps across an
+      in-place active cursor reset (`_active_cursor_reset`) so unchanged steps
+      under full/redacted modes skip re-emission, while modified, truncated, or
+      metadata_only steps (where byte-length + telemetry cannot prove unchanged
+      content) reclaim their original call_index without stealing later pending
+      call indices."""
       tx_pool: list[dict[str, Any]] = [
           dict(rec)
           for rec in last_turn_completed_calls
@@ -3113,6 +3110,7 @@ def handle_hook(
         return
       matched_meta: list[dict[str, int | None]] = []
       seen_planner_steps: set[int] = set()
+      reclaimed_exact_calls: set[int] = set()
       max_present_step = -1
       for s_item in steps_list:
         s_any_idx = state_mod._sanitize_step_index(s_item.get("step_index"))
@@ -3132,15 +3130,17 @@ def handle_hook(
         )
         s_tel = _extract_call_telemetry(s_item, fallback_model=model_name)
         hit_pos: int | None = None
-        for pos, rec in enumerate(tx_pool):
-          if rec.get("p") != s_idx:
-            continue
-          if str(rec.get("f") or "") != s_full:
-            continue
-          if not _telemetry_compatible(rec, s_tel):
-            continue
-          hit_pos = pos
-          break
+        if cfg.privacy_mode != "metadata_only":
+          for pos, rec in enumerate(tx_pool):
+            if rec.get("p") != s_idx:
+              continue
+            rec_f = str(rec.get("f") or "")
+            if not rec_f or rec_f.startswith("bytes:") or rec_f != s_full:
+              continue
+            if not _telemetry_compatible(rec, s_tel):
+              continue
+            hit_pos = pos
+            break
         if hit_pos is not None:
           rec_hit = tx_pool.pop(hit_pos)
           emitted_steps.add(s_idx)
@@ -3154,6 +3154,7 @@ def handle_hook(
             matched_meta.append({"step_index": s_idx, "call_index": None, "is_error": False})
         else:
           old_c = emitted_planner_step_calls.pop(str(s_idx), None)
+          had_prior_step_rec = old_c is not None
           if not (
               isinstance(old_c, int)
               and not isinstance(old_c, bool)
@@ -3161,6 +3162,7 @@ def handle_hook(
           ):
             for rec in tx_pool:
               if rec.get("p") == s_idx:
+                had_prior_step_rec = True
                 cand_old_c = rec.get("c")
                 if (
                     isinstance(cand_old_c, int)
@@ -3187,11 +3189,18 @@ def handle_hook(
               and not isinstance(old_c, bool)
               and old_c >= 0
           ):
+            reclaimed_exact_calls.add(old_c)
             emitted_planner_call_indices.discard(old_c)
             if old_c not in pending_llm_call_indices:
               pending_llm_call_indices.append(old_c)
               pending_llm_call_indices.sort()
             _record_llm_call_bound(llm_call_bounds, old_c, exact_step=s_idx)
+          elif had_prior_step_rec:
+            for pend_c in pending_llm_call_indices:
+              if pend_c not in reclaimed_exact_calls:
+                _record_llm_call_bound(
+                    llm_call_bounds, pend_c, min_step=s_idx + 1
+                )
       trunc_ps: set[int] = set()
       trunc_old_cs: set[int] = set()
       for k_step in list(emitted_planner_step_calls.keys()):
