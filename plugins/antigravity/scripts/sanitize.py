@@ -3472,7 +3472,9 @@ def _extract_header_secret_tokens_into(
   if scan_end <= start:
     return seg_count, truncated
 
-  def _add(raw_tok: str, *, split_composite: bool = True) -> None:
+  def _add(
+      raw_tok: str, *, split_composite: bool = True, peel_eq: bool = True
+  ) -> None:
     nonlocal truncated
     tok = _peel_outer_secret_token(raw_tok, False)
     tok_no_tilde = _peel_outer_secret_token(raw_tok, True)
@@ -3481,9 +3483,15 @@ def _extract_header_secret_tokens_into(
         or _REDACTED_VALUE_RE.fullmatch(tok_no_tilde) is not None
     ):
       return
-    candidates = [tok]
-    if tok_no_tilde and tok_no_tilde != tok:
-      candidates.append(tok_no_tilde)
+    candidates: list[str] = []
+    for raw_c in (tok, tok_no_tilde):
+      if not raw_c:
+        continue
+      if raw_c not in candidates:
+        candidates.append(raw_c)
+      unpad = raw_c.rstrip("=")
+      if unpad and unpad != raw_c and unpad not in candidates:
+        candidates.append(unpad)
     for cand in candidates:
       if (
           not cand
@@ -3496,21 +3504,52 @@ def _extract_header_secret_tokens_into(
         return
       seen.add(cand)
       tokens.append(cand)
-    if split_composite and tok and any(c in " \t\r\n:/;," for c in tok):
-      sub_s = 0
-      n_t = len(tok)
-      while sub_s < n_t and not truncated:
-        while sub_s < n_t and tok[sub_s] in " \t\r\n:/;,":
-          sub_s += 1
-        if sub_s >= n_t:
-          break
-        sub_e = sub_s
-        while sub_e < n_t and tok[sub_e] not in " \t\r\n:/;,":
-          sub_e += 1
-        sub_part = tok[sub_s:sub_e]
-        if sub_part != tok:
-          _add(sub_part, split_composite=False)
-        sub_s = sub_e
+    if tok and not truncated:
+      if peel_eq:
+        peel_roots = [tok]
+        if tok_no_tilde and tok_no_tilde != tok:
+          peel_roots.append(tok_no_tilde)
+        for root_eq in peel_roots:
+          cur_eq = root_eq
+          for _ in range(6):
+            if truncated:
+              break
+            eq_p = cur_eq.find("=")
+            if not (
+                0 < eq_p < len(cur_eq) - 1
+                and cur_eq[:eq_p].isascii()
+                and all(c.isalnum() or c in "_-." for c in cur_eq[:eq_p])
+                and cur_eq[eq_p + 1 :].strip("=")
+            ):
+              break
+            rhs_eq = cur_eq[eq_p + 1 :]
+            _add(rhs_eq, split_composite=False, peel_eq=False)
+            cur_eq = _peel_outer_secret_token(rhs_eq, False)
+          else:
+            if not truncated:
+              rem_eq = cur_eq.find("=")
+              if (
+                  0 < rem_eq < len(cur_eq) - 1
+                  and cur_eq[:rem_eq].isascii()
+                  and all(c.isalnum() or c in "_-." for c in cur_eq[:rem_eq])
+                  and cur_eq[rem_eq + 1 :].strip("=")
+              ):
+                truncated = True
+      if split_composite and not truncated and any(c in " \t\r\n:/;," for c in tok):
+        sub_s = 0
+        n_t = len(tok)
+        while sub_s < n_t and not truncated:
+          while sub_s < n_t and tok[sub_s] in " \t\r\n:/;,":
+            sub_s += 1
+          if sub_s >= n_t:
+            break
+          sub_e = sub_s
+          while sub_e < n_t and tok[sub_e] not in " \t\r\n:/;,":
+            sub_e += 1
+          sub_part = tok[sub_s:sub_e]
+          if sub_part != tok:
+            _add(sub_part, split_composite=False, peel_eq=True)
+          sub_s = sub_e
 
   if header in ("cookie", "set-cookie"):
     is_set_cookie = header == "set-cookie"
@@ -3659,12 +3698,13 @@ def _extract_header_secret_tokens_into(
         continue
       if len(parts) > 1 and scheme_clean.isalpha() and first_sep_same_line:
         continue
-    eq_idx = part.find("=")
-    if is_auth and eq_idx > 0:
-      k_low = part[:eq_idx].strip(",;\"'\\").lower()
+    peeled_part = _peel_outer_secret_token(part, True)
+    eq_idx = peeled_part.find("=")
+    if is_auth and eq_idx > 0 and peeled_part[eq_idx + 1 :].strip("="):
+      k_low = peeled_part[:eq_idx].strip(",;\"'\\").lower()
       if k_low in _AUTH_NON_SECRET_PARAM_KEYS:
         continue
-      _add(part[eq_idx + 1 :])
+      _add(peeled_part[eq_idx + 1 :])
     else:
       _add(part)
   if (
@@ -3769,6 +3809,7 @@ _QUOTED_SENSITIVE_NOUNS = frozenset({
     "csrf",
     "xsrf",
     "hmac",
+    "jwt",
 })
 _SAFE_QUOTED_SENSITIVE_STATUS_WORDS = frozenset({
     "reset",
@@ -3874,6 +3915,216 @@ _SAFE_QUOTED_SENSITIVE_PREDICATES = frozenset({
     "not",
     "too",
 })
+_SAFE_QUOTED_SENSITIVE_QUALIFIERS = _SAFE_QUOTED_SENSITIVE_STATUS_WORDS | frozenset({
+    "id",
+    "ids",
+    "user",
+    "users",
+    "app",
+    "db",
+    "account",
+    "private",
+    "public",
+    "signing",
+    "access",
+    "refresh",
+    "shared",
+    "master",
+    "root",
+    "admin",
+    "web",
+    "http",
+    "https",
+    "tls",
+    "ssl",
+    "ssh",
+    "pgp",
+    "gpg",
+    "kms",
+    "gcp",
+    "aws",
+    "azure",
+    "gke",
+    "bq",
+    "sql",
+    "rpc",
+    "grpc",
+    "rest",
+    "url",
+    "uri",
+    "env",
+    "var",
+    "config",
+    "store",
+    "cache",
+    "file",
+    "path",
+    "host",
+    "name",
+    "value",
+    "hash",
+    "digest",
+    "salt",
+    "iv",
+    "mac",
+    "sig",
+    "cert",
+    "pem",
+    "der",
+    "jwk",
+    "jwks",
+    "oidc",
+    "saml",
+    "ldap",
+    "sso",
+    "mfa",
+    "totp",
+    "hotp",
+    "fido",
+    "passkey",
+    "recovery",
+    "backup",
+    "primary",
+    "secondary",
+    "active",
+    "next",
+    "prev",
+    "new",
+    "temp",
+    "tmp",
+    "dev",
+    "prod",
+    "staging",
+    "test",
+    "v1",
+    "v2",
+    "v3",
+    "v4",
+    "callback",
+    "login",
+    "logout",
+    "signin",
+    "signout",
+    "signup",
+    "register",
+    "verify",
+    "confirm",
+    "revoke",
+    "exchange",
+    "introspect",
+    "userinfo",
+    "authorize",
+    "metadata",
+    "status",
+    "health",
+    "ready",
+    "live",
+    "ping",
+    "metrics",
+})
+_SAFE_QUOTED_PATH_SENSITIVE_SEGS = frozenset({
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "secrets",
+})
+_SAFE_GRPC_STATUS_NORM = frozenset(
+    w.replace("_", "").lower() for w in _SAFE_DIAG_QUOTED_UPPER_WORDS
+)
+_SAFE_QUOTED_COLON_PROSE_WORDS = (
+    _SAFE_QUOTED_SENSITIVE_STATUS_WORDS
+    | _SAFE_QUOTED_SENSITIVE_LINK_VERBS
+    | frozenset({
+        "connection",
+        "refused",
+        "upstream",
+        "downstream",
+        "closed",
+        "dropped",
+        "network",
+        "dns",
+        "proxy",
+        "gateway",
+        "backend",
+        "database",
+        "query",
+        "request",
+        "response",
+        "body",
+        "payload",
+        "json",
+        "xml",
+        "tls",
+        "ssl",
+        "handshake",
+        "certificate",
+        "rate",
+        "limit",
+        "exceeded",
+        "quota",
+        "throttled",
+        "busy",
+        "overloaded",
+        "unreachable",
+        "offline",
+        "maintenance",
+        "internal",
+        "external",
+        "unknown",
+        "unexpected",
+        "syntax",
+        "parse",
+        "decode",
+        "encode",
+        "read",
+        "write",
+        "open",
+        "connect",
+        "send",
+        "receive",
+        "broken",
+        "pipe",
+        "eof",
+        "aborted",
+        "cancelled",
+        "canceled",
+        "deadline",
+        "unimplemented",
+        "precondition",
+        "resource",
+        "exhausted",
+        "conflict",
+        "exists",
+        "already",
+        "range",
+        "out",
+        "of",
+        "by",
+        "on",
+        "at",
+        "with",
+        "while",
+        "when",
+        "no",
+        "non",
+        "zero",
+        "ok",
+        "yes",
+        "true",
+        "false",
+        "null",
+        "none",
+        "hi",
+        "hello",
+        "world",
+        "done",
+        "retryable",
+        "transient",
+        "permanent",
+        "say",
+    })
+)
 
 
 def _is_safe_quoted_diag_msg_body(
@@ -4024,6 +4275,42 @@ def _is_safe_quoted_diag_msg_body(
         rhs_tok = rhs_pre.strip("[]")
       if _is_bare_secret_like_msg_part(rhs_pre):
         return False
+      # Reject suspicious single-word or mixed-alphanumeric values immediately
+      # after a diagnostic colon label (e.g. `error: hunter2`, `reason: hunter2`,
+      # `detail: abcdef`) while preserving known status words, HTTP/gRPC codes,
+      # canonical gRPC names, `[REDACTED]`, safe paths/hosts, and multi-word
+      # plain alphabetic prose (e.g. `Error: connection refused`).
+      if (
+          rhs_tok
+          and _EXACT_REDACTED_VALUE_RE.fullmatch(rhs_pre) is None
+          and "=" not in rhs_tok
+          and ":" not in rhs_tok
+      ):
+        rhs_low = rhs_tok.lower()
+        is_known_rhs = (
+            rhs_low in _SAFE_QUOTED_SENSITIVE_STATUS_WORDS
+            or rhs_low in _QUOTED_SENSITIVE_NOUNS
+            or rhs_tok in _SAFE_DIAG_QUOTED_UPPER_WORDS
+            or rhs_tok.replace("_", "").lower() in _SAFE_GRPC_STATUS_NORM
+            or _is_valid_safe_diag_kv(
+                "status", rhs_tok, allow_redacted_val=True
+            )
+            or _is_valid_safe_diag_kv(
+                "code", rhs_tok, allow_redacted_val=True
+            )
+            or (rhs_tok.startswith("/") and _is_safe_diag_path(rhs_tok))
+            or _is_safe_diag_host(rhs_tok)
+        )
+        if not is_known_rhs:
+          # Check whether additional prose tokens follow on the same body.
+          after_rhs = rhs_e
+          while after_rhs < end and _is_horiz_ws(text[after_rhs]):
+            after_rhs += 1
+          has_more_words = after_rhs < end
+          if not has_more_words:
+            return False
+          if any(c.isdigit() for c in rhs_tok):
+            return False
       if key_low in _CLAMP_SAFE_HTTP_CODE_KEYS and rhs_tok:
         if not (
             _is_valid_safe_diag_kv(
@@ -4043,35 +4330,109 @@ def _is_safe_quoted_diag_msg_body(
           return False
     prev_sep = i
     i += 1
-  def _is_quoted_sensitive_word(word_core: str) -> bool:
+  def _classify_quoted_word(word_core: str) -> tuple[bool, bool]:
+    """Returns `(is_sensitive, has_unsafe_component)` for a quoted message word."""
     if not word_core:
-      return False
-    word_low = word_core.lower()
-    if word_low in _QUOTED_SENSITIVE_NOUNS:
-      return True
-    if (
-        word_core.isascii()
-        and all(c.isalnum() or c in "_-." for c in word_core)
-        and is_sensitive_key(word_core)
-    ):
-      return True
-    if "/" in word_core or "." in word_core:
-      for s1 in word_core.split("/"):
-        for sub in s1.split("."):
-          if not sub:
-            continue
-          sub_low = sub.lower()
-          if sub_low in _QUOTED_SENSITIVE_NOUNS or (
-              sub.isascii()
-              and all(c.isalnum() or c in "_-" for c in sub)
-              and is_sensitive_key(sub)
+      return False, False
+    # Split compound tokens on '/', '.', '_', '-', and CamelCase transitions so
+    # every component is audited individually (e.g. `SessionId` / `HmacKey` /
+    # `session_id` arm sensitive checking, `password/hunter2` fails closed, and
+    # unknown wildcard matches like `mysecret` / `supersecret` fail closed
+    # instead of being promoted to benign sensitive nouns).
+    comps: list[str] = []
+    c_i = 0
+    n_w = len(word_core)
+    while c_i < n_w:
+      while c_i < n_w and word_core[c_i] in "/._-":
+        c_i += 1
+      if c_i >= n_w:
+        break
+      c_e = c_i
+      while c_e < n_w and word_core[c_e] not in "/._-":
+        c_e += 1
+      seg = word_core[c_i:c_e]
+      seg_low = seg.lower()
+      if (
+          seg_low in _QUOTED_SENSITIVE_NOUNS
+          or seg_low in _SAFE_QUOTED_SENSITIVE_QUALIFIERS
+      ):
+        comps.append(seg)
+      else:
+        s_start = 0
+        n_seg = len(seg)
+        for k in range(1, n_seg):
+          if seg[k].isupper() and (
+              seg[k - 1].islower()
+              or seg[k - 1].isdigit()
+              or (k + 1 < n_seg and seg[k - 1].isupper() and seg[k + 1].islower())
           ):
-            return True
-    return False
+            comps.append(seg[s_start:k])
+            s_start = k
+        comps.append(seg[s_start:n_seg])
+      c_i = c_e
+    if not comps:
+      return False, False
+    if len(comps) == 1:
+      word_low = comps[0].lower()
+      if word_low in _QUOTED_SENSITIVE_NOUNS:
+        return True, False
+      if (
+          comps[0].isascii()
+          and comps[0].isalnum()
+          and is_sensitive_key(comps[0])
+      ):
+        return True, True
+      return False, False
+    comp_flags: list[tuple[str, bool]] = []
+    any_comp_sens = False
+    for comp in comps:
+      c_low = comp.lower()
+      c_sens = c_low in _QUOTED_SENSITIVE_NOUNS
+      if not c_sens and (
+          comp.isascii()
+          and comp.isalnum()
+          and is_sensitive_key(comp)
+      ):
+        return True, True
+      if c_sens:
+        any_comp_sens = True
+      comp_flags.append((c_low, c_sens))
+    if not any_comp_sens:
+      if (
+          word_core.isascii()
+          and all(c.isalnum() or c in "_-." for c in word_core)
+          and is_sensitive_key(word_core)
+      ):
+        return True, True
+      return False, False
+    for c_low, c_sens in comp_flags:
+      if not c_sens and c_low not in _SAFE_QUOTED_SENSITIVE_QUALIFIERS:
+        return True, True
+    return True, False
+
+  def _classify_quoted_path(path_val: str) -> tuple[bool, bool, bool]:
+    """Returns `(is_ok, is_sens, all_qualifiers)` for a `/` path inside a quoted message."""
+    if not _is_safe_diag_path(path_val):
+      return False, False, False
+    segs = [seg.lower() for seg in path_val.split("/") if seg]
+    if any(seg in _SAFE_QUOTED_PATH_SENSITIVE_SEGS for seg in segs):
+      return False, False, False
+    p_sens, p_bad = _classify_quoted_word(path_val)
+    if p_bad:
+      return False, False, False
+    all_qual = all(
+        seg.isdigit()
+        or seg in _SAFE_QUOTED_SENSITIVE_QUALIFIERS
+        or seg in _QUOTED_SENSITIVE_NOUNS
+        for seg in segs
+    )
+    return True, p_sens, all_qual
 
   scan = start
-  msg_words: list[tuple[str, bool, bool]] = []
+  # Each entry is `(w_low, is_sens_safe_structured, is_colon_safe_structured, is_sens)`.
+  msg_words: list[tuple[str, bool, bool, bool]] = []
   saw_sensitive_word = False
+  saw_colon_label = False
   while scan < end:
     while scan < end and _is_horiz_ws(text[scan]):
       scan += 1
@@ -4083,7 +4444,7 @@ def _is_safe_quoted_diag_msg_body(
     tok_raw = text[scan:tok_end]
     tok_pre = tok_raw.strip(_QUOTED_MSG_OUTER_STRIP_CHARS)
     if _EXACT_REDACTED_VALUE_RE.fullmatch(tok_pre) is not None:
-      msg_words.append(("", True, False))
+      msg_words.append(("", True, True, False))
       scan = tok_end
       continue
     if "[REDACTED" in tok_raw:
@@ -4105,7 +4466,9 @@ def _is_safe_quoted_diag_msg_body(
           or _is_bare_secret_like_msg_part(lhs_p)
       ):
         return False
-      msg_words.append(("", True, False))
+      if tok_raw[sep_idx] == ":":
+        saw_colon_label = True
+      msg_words.append(("", True, True, False))
       scan = tok_end
       continue
     if "=" in tok_raw:
@@ -4124,13 +4487,30 @@ def _is_safe_quoted_diag_msg_body(
           or _EXACT_REDACTED_VALUE_RE.fullmatch(rhs_pre) is not None
           or not rhs_core
       ):
-        msg_words.append(("", True, False))
+        msg_words.append(("", True, True, False))
+      elif lhs_low == "path" and rhs_core.startswith("/"):
+        p_ok, p_sens, p_all_qual = _classify_quoted_path(rhs_core)
+        if not p_ok:
+          return False
+        if p_sens:
+          saw_sensitive_word = True
+        msg_words.append((rhs_core.lower(), p_all_qual, True, False))
       else:
-        rhs_sens = _is_quoted_sensitive_word(rhs_core)
+        rhs_sens, rhs_bad = _classify_quoted_word(rhs_core)
+        if rhs_bad:
+          return False
         if rhs_sens:
           saw_sensitive_word = True
-        msg_words.append((rhs_core.lower(), False, rhs_sens))
+        is_valid_kv = _is_valid_safe_diag_kv(
+            lhs_low,
+            rhs_core,
+            allow_id_keys=True,
+            allow_redacted_val=True,
+            allow_extended_keys=True,
+        )
+        msg_words.append((rhs_core.lower(), False, is_valid_kv and not rhs_sens, rhs_sens))
     elif ":" in tok_raw:
+      saw_colon_label = True
       sub_parts = tok_raw.split(":")
       for sub_p in sub_parts:
         if _is_bare_secret_like_msg_part(sub_p):
@@ -4143,38 +4523,88 @@ def _is_safe_quoted_diag_msg_body(
         if not sub_core:
           continue
         appended_rhs = True
-        if _EXACT_REDACTED_VALUE_RE.fullmatch(sub_pre) is not None or (
-            lhs_low in _CLAMP_SAFE_HTTP_CODE_KEYS and sub_core.isdigit()
+        if (
+            _EXACT_REDACTED_VALUE_RE.fullmatch(sub_pre) is not None
+            or sub_core in _SAFE_DIAG_QUOTED_UPPER_WORDS
+            or (lhs_low in _CLAMP_SAFE_HTTP_CODE_KEYS and sub_core.isdigit())
         ):
-          msg_words.append(("", True, False))
+          msg_words.append(("", True, True, False))
+        elif (
+            _is_valid_safe_diag_kv("status", sub_core, allow_redacted_val=True)
+            or _is_valid_safe_diag_kv("code", sub_core, allow_redacted_val=True)
+            or sub_core.replace("_", "").lower() in _SAFE_GRPC_STATUS_NORM
+        ):
+          msg_words.append((sub_core.lower(), False, True, False))
+        elif sub_core.startswith("/"):
+          p_ok, p_sens, p_all_qual = _classify_quoted_path(sub_core)
+          if not p_ok:
+            return False
+          if p_sens:
+            saw_sensitive_word = True
+          msg_words.append((sub_core.lower(), p_all_qual, True, False))
         else:
-          sub_sens = _is_quoted_sensitive_word(sub_core)
+          sub_sens, sub_bad = _classify_quoted_word(sub_core)
+          if sub_bad:
+            return False
           if sub_sens:
             saw_sensitive_word = True
-          msg_words.append((sub_core.lower(), False, sub_sens))
+          msg_words.append((sub_core.lower(), False, False, sub_sens))
       if not appended_rhs:
-        msg_words.append(("", True, False))
+        msg_words.append(("", True, True, False))
     else:
       if _is_bare_secret_like_msg_part(tok_raw):
         return False
       word_core = tok_pre.strip(_QUOTED_MSG_OUTER_STRIP_CHARS + "[]")
       word_low = word_core.lower()
-      is_sens = _is_quoted_sensitive_word(word_core)
-      if is_sens:
-        saw_sensitive_word = True
-      msg_words.append((word_low, False, is_sens))
+      if word_core.startswith("/"):
+        p_ok, p_sens, p_all_qual = _classify_quoted_path(word_core)
+        if not p_ok:
+          return False
+        if p_sens:
+          saw_sensitive_word = True
+        msg_words.append((word_low, p_all_qual, True, False))
+      else:
+        is_sens, is_bad = _classify_quoted_word(word_core)
+        if is_bad:
+          return False
+        if is_sens:
+          saw_sensitive_word = True
+          msg_words.append((word_low, False, False, True))
+        elif word_core in _SAFE_DIAG_QUOTED_UPPER_WORDS:
+          msg_words.append(("", True, True, False))
+        elif (
+            _is_valid_safe_diag_kv("status", word_core, allow_redacted_val=True)
+            or _is_valid_safe_diag_kv("code", word_core, allow_redacted_val=True)
+            or word_core.replace("_", "").lower() in _SAFE_GRPC_STATUS_NORM
+            or _is_safe_diag_host(word_core)
+        ):
+          msg_words.append((word_low, False, True, False))
+        else:
+          msg_words.append((word_low, False, False, False))
     scan = tok_end
+  if saw_colon_label and not saw_sensitive_word:
+    # Audit every non-structured word in a colon-labeled diagnostic message
+    # (e.g. `error: invalid hunter2`, `error:letmein failed`) against the
+    # benign diagnostic prose vocabulary so multi-word secret tails fail closed.
+    for w_low, _, is_colon_structured, is_sens in msg_words:
+      if is_colon_structured or is_sens or not w_low:
+        continue
+      if w_low not in _SAFE_QUOTED_COLON_PROSE_WORDS:
+        return False
   if saw_sensitive_word:
     # When a quoted message mentions a sensitive credential noun (e.g.
-    # `password`, `token`, `secret`, `key`), fail closed unless every other
-    # word is an explicitly allow-listed benign diagnostic status word (and
-    # linking verbs like `is`/`was` are followed by a status predicate, never
-    # a credential value like `password is hunter2` or `credential is secret`),
-    # and at least one status word or structured `[REDACTED]` token is present.
+    # `password`, `token`, `secret`, `key`, `jwt`), fail closed unless every
+    # other word is an explicitly allow-listed benign diagnostic status word
+    # (or `[REDACTED]` / validated HTTP code KV / safe auth path), linking
+    # verbs like `is`/`was` are followed by a status predicate, and either a
+    # lone benign sensitive noun/compound or at least one status/structured
+    # token is present.
     n_words = len(msg_words)
+    if n_words == 1 and msg_words[0][3]:
+      return True
     saw_status_or_structured = False
-    for w_idx, (w_low, is_structured, is_sens) in enumerate(msg_words):
-      if is_structured:
+    for w_idx, (w_low, is_sens_structured, _, is_sens) in enumerate(msg_words):
+      if is_sens_structured:
         saw_status_or_structured = True
         continue
       if not w_low:
@@ -4183,7 +4613,7 @@ def _is_safe_quoted_diag_msg_body(
         if w_idx > 0 and (
             msg_words[w_idx - 1][0] in _SAFE_QUOTED_SENSITIVE_LINK_VERBS
             or (
-                msg_words[w_idx - 1][2]
+                msg_words[w_idx - 1][3]
                 and (msg_words[w_idx - 1][0], w_low)
                 not in (
                     ("auth", "token"),
@@ -4194,6 +4624,7 @@ def _is_safe_quoted_diag_msg_body(
                     ("csrf", "token"),
                     ("xsrf", "token"),
                     ("hmac", "signature"),
+                    ("jwt", "token"),
                 )
             )
         ):
@@ -6405,11 +6836,14 @@ def _collect_sensitive_header_spans(
             after_has_unsafe_diag = bool(
                 diag_stop_pos != -1 and not after_diag_is_safe
             )
-            after_is_stop = after_ws < next_end and (
-                after_diag_is_safe
-                or _LOG_PREFIX_LINE_RE.match(text, after_ws, next_end)
+            after_log_prefix = bool(
+                after_ws < next_end
+                and _LOG_PREFIX_LINE_RE.match(text, after_ws, next_end)
                 is not None
-                or _is_sibling_http_header_line(
+            )
+            after_sibling_hdr = bool(
+                after_ws < next_end
+                and _is_sibling_http_header_line(
                     text,
                     after_ws,
                     next_end,
@@ -6417,6 +6851,11 @@ def _collect_sensitive_header_spans(
                     base_indent,
                     header_re,
                 )
+            )
+            after_is_stop = after_ws < next_end and (
+                after_diag_is_safe
+                or after_log_prefix
+                or after_sibling_hdr
             )
             accept_first_tok = (
                 after_is_stop
@@ -6598,6 +7037,16 @@ def _collect_sensitive_header_spans(
                   prev_follow_cred_wrap = True
                   continue
                 break
+              if (after_log_prefix or after_sibling_hdr) and not after_diag_is_safe:
+                end = next_end
+                if next_end == next_hdr_stop:
+                  cur_line_start = line_start
+                  cur_line_end = next_end
+                  cur_hdr_stop = next_hdr_stop
+                  wrapped_mid_token = False
+                  wrapped_delim_eol = False
+                  continue
+                break
               end = tok_end
               break
         elif ends_with_delim and wrapped_delim_eol and is_cookie_hdr:
@@ -6734,9 +7183,8 @@ def _collect_sensitive_header_spans(
               if not saw_unsafe_diag_stop:
                 look_end = min(next_end, scan + _BOUNDED_LINE_PREFIX_LOOKAHEAD)
                 if _match_log_prefix_bounded(text, scan, next_end):
-                  if commented_scheme and not strict_row_wrap:
-                    last_tok_end = next_end
-                    scan = next_end
+                  last_tok_end = next_end
+                  scan = next_end
                   break
                 if _is_sibling_http_header_line(
                     text,
@@ -6747,9 +7195,8 @@ def _collect_sensitive_header_spans(
                     header_re,
                     full_limit=next_end,
                 ):
-                  if commented_scheme and not strict_row_wrap:
-                    last_tok_end = next_end
-                    scan = next_end
+                  last_tok_end = next_end
+                  scan = next_end
                   break
                 if continues_param_list:
                   def _find_safe_diag_stop_end(from_pos: int) -> int:
