@@ -8962,13 +8962,13 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "oauth_comment_preserves_inline_log_prefix_stop",
             "Authorization: OAuth # comment\nsecret123456 [INFO] done",
-            "Authorization: [REDACTED] [INFO] done",
+            "Authorization: [REDACTED]",
             "Authorization: [REDACTED]",
         ),
         (
             "oauth_comment_preserves_inline_sibling_header_stop",
             "Authorization: OAuth # comment\nsecret123456 Host: example.com",
-            "Authorization: [REDACTED] Host: example.com",
+            "Authorization: [REDACTED]",
             "Authorization: [REDACTED]",
         ),
         (
@@ -10668,10 +10668,22 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
 
     # Valid 253-char RFC 1035 compact host:<fqdn>:65535 sibling header still stops cleanly.
     fqdn_253 = ("a" * 60) + "." + ("b" * 60) + "." + ("c" * 60) + "." + ("d" * 60) + ".com"
-    valid_host_raw = f"Authorization: Bearer\ntok1 host:{fqdn_253}:65535"
+    valid_host_raw = f"Authorization: Bearer tok1\nhost:{fqdn_253}:65535"
     valid_host_rt = sanitize.redact_text(valid_host_raw)
-    self.assertEqual(valid_host_rt, f"Authorization: [REDACTED] host:{fqdn_253}:65535")
+    self.assertEqual(valid_host_rt, f"Authorization: [REDACTED]\nhost:{fqdn_253}:65535")
+    self.assertEqual(sanitize.redact_text(valid_host_rt), valid_host_rt)
     self.assertNotIn("tok1", valid_host_rt)
+    self.assertTrue(
+        sanitize._is_sibling_http_header_line(
+            f"host:{fqdn_253}:65535",
+            0,
+            min(len(f"host:{fqdn_253}:65535"), sanitize._BOUNDED_LINE_PREFIX_LOOKAHEAD),
+            0,
+            0,
+            sanitize._SENSITIVE_HEADER_WRAPPED_RE,
+            full_limit=len(f"host:{fqdn_253}:65535"),
+        )
+    )
 
     # 2. continues_param_list non-KV intermediate token before a safe diag tail
     #    stays Pass-2 idempotent across redact_text, sanitize_value, and redact_diagnostic.
@@ -11758,7 +11770,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "bearer_comment_quoted_spaces_inline_log_prefix",
             'Authorization:\nBearer # note\n"mysecret with spaces" [INFO] done',
-            "Authorization:\n[REDACTED] [INFO] done",
+            "Authorization:\n[REDACTED]",
             "Authorization:\n[REDACTED]",
             "Authorization: [REDACTED]",
             ("mysecret", "spaces"),
@@ -11766,7 +11778,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "bearer_comment_quoted_spaces_inline_sibling_header",
             'Authorization:\nBearer # note\n"mysecret with spaces" Host: example.com',
-            "Authorization:\n[REDACTED] Host: example.com",
+            "Authorization:\n[REDACTED]",
             "Authorization:\n[REDACTED]",
             "Authorization: [REDACTED]",
             ("mysecret", "spaces"),
@@ -12941,6 +12953,143 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         self.assertEqual(sanitize.sanitize_string(ss1), ss1)
         self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
         self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+  def test_jwt_noun_structured_separation_midline_obsfold_wrapped_b64_and_colon_codes(
+      self,
+  ) -> None:
+    """Treats jwt as a sensitive noun, separates colon-safe structured tokens
+    from sensitive-word exemptions, keeps mid-line sibling headers / commented
+    schemes / obs-fold line-3 continuations strictly idempotent, peels outer
+    wrappers before Base64 padding detection, flags label:[REDACTED] colon
+    labels, preserves OAuth / gRPC colon codes / lone benign compounds / safe
+    bare paths, and enforces deep ident= truncation and tilde peeling."""
+    # 1. jwt sensitive noun & sensitive-word structured-token separation.
+    for label, raw, secret in (
+        ("jwt_invalid_hunter2", 'X-Api-Key: secret123\nstatus=401 err="invalid jwt hunter2"', "hunter2"),
+        ("jwt_is_letmein", 'X-Api-Key: secret123\nstatus=401 err="jwt is letmein"', "letmein"),
+        ("jwt_path_hunter2", 'X-Api-Key: secret123\nstatus=401 err="path=/v1/jwt/hunter2"', "hunter2"),
+        ("jwt_slash_hunter2", 'X-Api-Key: secret123\nstatus=401 err="jwt/hunter2"', "hunter2"),
+        ("password_bare_path", 'X-Api-Key: secret123\nstatus=401 err="password /hunter2"', "hunter2"),
+        ("password_bare_host", 'X-Api-Key: secret123\nstatus=401 err="password hunter2.com"', "hunter2"),
+        ("pin_412", 'X-Api-Key: secret123\nstatus=401 err="pin 412"', "412"),
+        ("password_path_kv_hunter2", 'X-Api-Key: secret123\nstatus=401 err="password path=/v1/hunter2"', "hunter2"),
+        ("unspaced_label_redacted_hunter2", 'X-Api-Key: secret123\nstatus=401 err="error:[REDACTED] hunter2"', "hunter2"),
+        ("oauth_camel_hunter2", 'X-Api-Key: secret123\nstatus=401 err="OAuth hunter2"', "hunter2"),
+        ("error_14_hunter2", 'X-Api-Key: secret123\nstatus=401 err="error: 14 hunter2"', "hunter2"),
+        ("error_notfound_hunter2", 'X-Api-Key: secret123\nstatus=401 err="error: NotFound hunter2"', "hunter2"),
+        ("bare_path_auth_password", 'X-Api-Key: secret123\nstatus=401 err="error: /v1/auth/password"', "password"),
+        ("bare_path_auth_hunter2", 'X-Api-Key: secret123\nstatus=401 err="error: /v1/auth/hunter2"', "hunter2"),
+    ):
+      with self.subTest(quoted_hardening_fail_closed=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertEqual(out, "X-Api-Key: [REDACTED]")
+          self.assertNotIn(secret, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 2. Benign controls: jwt, OAuth, gRPC colon codes/names, host=, lone compounds, safe bare paths.
+    for label, phrase in (
+        ("jwt_callback_path", "path=/v1/jwt/callback"),
+        ("jwt_expired", "jwt expired"),
+        ("invalid_jwt", "invalid jwt"),
+        ("token_redacted_expired", "token [REDACTED] expired"),
+        ("oauth_camel_token_expired", "OAuth token expired"),
+        ("code_16_spaced", "code: 16"),
+        ("code_16_unspaced", "code:16"),
+        ("error_14", "error: 14"),
+        ("error_14_unavailable", "error: 14 UNAVAILABLE"),
+        ("error_notfound_camel", "error: NotFound"),
+        ("error_not_found_snake", "error: not_found"),
+        ("error_host_kv", "error: host=api.example.com"),
+        ("error_401_unspaced", "error:401"),
+        ("error_401_spaced", "error: 401"),
+        ("lone_hmac_key", "hmac_key"),
+        ("lone_session_id", "session_id"),
+        ("lone_api_key_dash", "api-key"),
+        ("lone_key_id", "key_id"),
+        ("lone_camel_session_id", "SessionId"),
+        ("bare_path_auth_callback", "error: /v1/auth/callback"),
+        ("bare_path_health", "error: /v1/health"),
+    ):
+      with self.subTest(quoted_hardening_benign=label):
+        raw = f'X-Api-Key: secret123\nstatus=401 err="{phrase}"'
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertIn(phrase, out)
+          self.assertNotIn("secret123", out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 3. Mid-line sibling headers, commented schemes, and obs-fold line-3 continuations.
+    for label, raw, expected, forbidden in (
+        ("token_scheme_midline_host", "Authorization: Token\nXYZ123 Host: example.com", "Authorization: [REDACTED]", ("XYZ123", "example.com")),
+        ("bearer_comment_midline_info", "Authorization: Bearer # comment\nXYZ123 [INFO] code=200", "Authorization: [REDACTED]", ("XYZ123", "code=200")),
+        ("bearer_scheme_midline_host", "Authorization: Bearer\nXYZ123 Host: example.com", "Authorization: [REDACTED]", ("XYZ123", "example.com")),
+        ("bearer_obsfold_after_warn", "Authorization: Bearer tok1\nXYZ123 [WARN] failed\n  secret_tail_999", "Authorization: [REDACTED]", ("tok1", "XYZ123", "secret_tail_999")),
+        ("xapi_obsfold_after_host", "X-Api-Key: part1\nXYZ123 Host: example.com\n  secret_tail_999", "X-Api-Key: [REDACTED]", ("part1", "XYZ123", "secret_tail_999")),
+    ):
+      with self.subTest(midline_obsfold_idemp=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertEqual(out, expected)
+          for sec in forbidden:
+            self.assertNotIn(sec, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 4. Wrapped/punctuated/escaped Authorization Base64, deep ident= cap, tilde ident=, padded+unpadded retention.
+    for label, raw in (
+        ("bearer_quoted_b64", 'Authorization: Bearer "abcdef=="\nstatus=401 err="abcdef rejected"'),
+        ("bearer_dot_b64", 'Authorization: Bearer abcdef==.\nstatus=401 err="abcdef rejected"'),
+        ("bearer_escaped_quote_b64", 'Authorization: Bearer \\"abcdef==\\"\nstatus=401 err="abcdef rejected"'),
+        ("bearer_padded_b64_exact", 'Authorization: Bearer abcdef==\nstatus=401 err="abcdef== rejected"'),
+        ("deep_ident_eq_trunc", 'X-Api-Key: a=b=c=d=e=f=g=abcdef\nstatus=401 err="abcdef rejected"'),
+        ("tilde_wrapped_ident_eq", 'X-Api-Key: ~prefix=abcdef~\nstatus=401 err="abcdef rejected"'),
+    ):
+      with self.subTest(wrapped_b64_and_deep_eq=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertNotIn("abcdef", out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    with self.subTest(extract_padded_and_unpadded="both_retained"):
+      raw_b = "Bearer abcdef=="
+      toks, trunc = sanitize._extract_header_secret_tokens(
+          raw_b, 0, len(raw_b), header="authorization"
+      )
+      self.assertFalse(trunc)
+      self.assertIn("abcdef==", toks)
+      self.assertIn("abcdef", toks)
+      raw_j = '{\\"Authorization\\": \\"Bearer abcdef==\\"}'
+      j_s = raw_j.index("Bearer")
+      toks_j, trunc_j = sanitize._extract_header_secret_tokens(
+          raw_j, j_s, len(raw_j), header="authorization"
+      )
+      self.assertFalse(trunc_j)
+      self.assertIn("abcdef==", toks_j)
+      self.assertIn("abcdef", toks_j)
 
 
 if __name__ == "__main__":
