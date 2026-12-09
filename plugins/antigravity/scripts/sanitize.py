@@ -2262,6 +2262,7 @@ _SAFE_QUOTED_MSG_COLON_LABELS = frozenset({
     "downstream",
     "request",
     "response",
+    "host",
 })
 _HEX_TRACE_ID_VAL_RE = re.compile(r"(?i)[0-9a-f]{16}(?:[0-9a-f]{16})?")
 _HEX_SPAN_ID_VAL_RE = re.compile(r"(?i)[0-9a-f]{16}")
@@ -4029,6 +4030,103 @@ _SAFE_QUOTED_PATH_SENSITIVE_SEGS = frozenset({
     "secret",
     "secrets",
 })
+_SAFE_LONE_DESCRIPTIVE_SENS_BIGRAMS = frozenset({
+    ("secret", "key"),
+    ("hmac", "key"),
+    ("hmac", "signature"),
+    ("auth", "token"),
+    ("bearer", "token"),
+    ("oauth", "token"),
+    ("csrf", "token"),
+    ("xsrf", "token"),
+    ("session", "token"),
+    ("session", "cookie"),
+    ("jwt", "token"),
+})
+_SAFE_LONE_DESCRIPTIVE_PREFIXES = frozenset({
+    "access",
+    "refresh",
+    "api",
+    "client",
+    "server",
+    "service",
+    "app",
+    "private",
+    "public",
+    "signing",
+    "shared",
+    "master",
+    "id",
+    "tls",
+    "ssl",
+    "ssh",
+    "pgp",
+    "gpg",
+    "kms",
+    "oidc",
+    "saml",
+    "mfa",
+    "totp",
+    "hotp",
+    "recovery",
+    "backup",
+    "primary",
+    "secondary",
+    "active",
+    "web",
+    "http",
+    "https",
+    "grpc",
+    "rpc",
+    "rest",
+    "gcp",
+    "aws",
+    "azure",
+    "gke",
+    "bq",
+    "sql",
+    "db",
+})
+_SAFE_LONE_DESCRIPTIVE_SUFFIXES = frozenset({
+    "id",
+    "ids",
+    "header",
+    "headers",
+    "scheme",
+    "type",
+    "format",
+    "length",
+    "name",
+    "hash",
+    "digest",
+    "scope",
+    "scopes",
+    "policy",
+    "store",
+    "cache",
+    "file",
+    "path",
+    "env",
+    "var",
+    "config",
+    "metadata",
+})
+_SENSITIVE_COMPOUND_UNSAFE_TRAILING_QUALS = frozenset({
+    "admin",
+    "root",
+    "user",
+    "users",
+    "account",
+    "test",
+    "dev",
+    "prod",
+    "staging",
+    "temp",
+    "tmp",
+    "new",
+    "old",
+    "value",
+})
 _SAFE_GRPC_STATUS_NORM = frozenset(
     w.replace("_", "").lower() for w in _SAFE_DIAG_QUOTED_UPPER_WORDS
 )
@@ -4275,6 +4373,25 @@ def _is_safe_quoted_diag_msg_body(
         rhs_tok = rhs_pre.strip("[]")
       if _is_bare_secret_like_msg_part(rhs_pre):
         return False
+      if key_low == "host":
+        if not (
+            rhs_tok
+            and (
+                _EXACT_REDACTED_VALUE_RE.fullmatch(rhs_pre) is not None
+                or _is_safe_diag_host(rhs_tok)
+            )
+        ):
+          return False
+      if (
+          rhs_tok
+          and ":" in rhs_tok
+          and key_low not in _CLAMP_SAFE_HTTP_CODE_KEYS
+          and _EXACT_REDACTED_VALUE_RE.fullmatch(rhs_pre) is None
+          and _is_safe_diag_host(rhs_tok)
+      ):
+        prev_sep = rhs_e - 1
+        i = rhs_e
+        continue
       # Reject suspicious single-word or mixed-alphanumeric values immediately
       # after a diagnostic colon label (e.g. `error: hunter2`, `reason: hunter2`,
       # `detail: abcdef`) while preserving known status words, HTTP/gRPC codes,
@@ -4328,17 +4445,12 @@ def _is_safe_quoted_diag_msg_body(
             )
         ):
           return False
+    elif key_low == "host":
+      return False
     prev_sep = i
     i += 1
-  def _classify_quoted_word(word_core: str) -> tuple[bool, bool]:
-    """Returns `(is_sensitive, has_unsafe_component)` for a quoted message word."""
-    if not word_core:
-      return False, False
-    # Split compound tokens on '/', '.', '_', '-', and CamelCase transitions so
-    # every component is audited individually (e.g. `SessionId` / `HmacKey` /
-    # `session_id` arm sensitive checking, `password/hunter2` fails closed, and
-    # unknown wildcard matches like `mysecret` / `supersecret` fail closed
-    # instead of being promoted to benign sensitive nouns).
+  def _split_quoted_word_components(word_core: str) -> list[str]:
+    """Splits a quoted word on '/', '.', '_', '-', and CamelCase transitions."""
     comps: list[str] = []
     c_i = 0
     n_w = len(word_core)
@@ -4370,19 +4482,31 @@ def _is_safe_quoted_diag_msg_body(
             s_start = k
         comps.append(seg[s_start:n_seg])
       c_i = c_e
+    return comps
+
+  def _classify_quoted_word(word_core: str) -> tuple[bool, bool, bool]:
+    """Returns `(is_sensitive, has_unsafe_component, is_lone_descriptive)` for a quoted word."""
+    if not word_core:
+      return False, False, False
+    # Split compound tokens on '/', '.', '_', '-', and CamelCase transitions so
+    # every component is audited individually (e.g. `SessionId` / `HmacKey` /
+    # `session_id` arm sensitive checking, `password/hunter2` fails closed, and
+    # unknown wildcard matches like `mysecret` / `supersecret` fail closed
+    # instead of being promoted to benign sensitive nouns).
+    comps = _split_quoted_word_components(word_core)
     if not comps:
-      return False, False
+      return False, False, False
     if len(comps) == 1:
       word_low = comps[0].lower()
       if word_low in _QUOTED_SENSITIVE_NOUNS:
-        return True, False
+        return True, False, True
       if (
           comps[0].isascii()
           and comps[0].isalnum()
           and is_sensitive_key(comps[0])
       ):
-        return True, True
-      return False, False
+        return True, True, False
+      return False, False, False
     comp_flags: list[tuple[str, bool]] = []
     any_comp_sens = False
     for comp in comps:
@@ -4393,7 +4517,7 @@ def _is_safe_quoted_diag_msg_body(
           and comp.isalnum()
           and is_sensitive_key(comp)
       ):
-        return True, True
+        return True, True, False
       if c_sens:
         any_comp_sens = True
       comp_flags.append((c_low, c_sens))
@@ -4403,34 +4527,98 @@ def _is_safe_quoted_diag_msg_body(
           and all(c.isalnum() or c in "_-." for c in word_core)
           and is_sensitive_key(word_core)
       ):
-        return True, True
-      return False, False
+        return True, True, False
+      return False, False, False
+    seen_sens_comp = False
+    seen_sens_nouns: set[str] = set()
     for c_low, c_sens in comp_flags:
       if not c_sens and c_low not in _SAFE_QUOTED_SENSITIVE_QUALIFIERS:
-        return True, True
-    return True, False
+        return True, True, False
+      if seen_sens_comp:
+        if (
+            c_low in _SENSITIVE_COMPOUND_UNSAFE_TRAILING_QUALS
+            or c_low in _SAFE_QUOTED_PATH_SENSITIVE_SEGS
+            or (c_sens and c_low in seen_sens_nouns)
+        ):
+          return True, True, False
+      if c_sens:
+        seen_sens_comp = True
+        seen_sens_nouns.add(c_low)
+    # Only allow standalone (lone-word) preservation for clearly descriptive
+    # `_`/`-`/CamelCase field identifiers (never slash/dot-separated compounds,
+    # non-bigram sensitive+sensitive pairs, or credential+role pairs).
+    is_lone_ok = False
+    if (
+        word_core.isascii()
+        and all(c.isalnum() or c in "_-" for c in word_core)
+    ):
+      if len(comp_flags) == 2:
+        (a_low, a_sens), (b_low, b_sens) = comp_flags
+        if a_sens and b_sens:
+          is_lone_ok = (a_low, b_low) in _SAFE_LONE_DESCRIPTIVE_SENS_BIGRAMS
+        elif a_sens and not b_sens:
+          is_lone_ok = b_low in _SAFE_LONE_DESCRIPTIVE_SUFFIXES
+        elif not a_sens and b_sens:
+          is_lone_ok = a_low in _SAFE_LONE_DESCRIPTIVE_PREFIXES
+      elif len(comp_flags) == 3:
+        (a_low, a_sens), (b_low, b_sens), (c_low, c_sens) = comp_flags
+        if not a_sens and b_sens and not c_sens:
+          is_lone_ok = (
+              a_low in _SAFE_LONE_DESCRIPTIVE_PREFIXES
+              and c_low in _SAFE_LONE_DESCRIPTIVE_SUFFIXES
+          )
+        elif not a_sens and b_sens and c_sens:
+          is_lone_ok = (
+              a_low in _SAFE_LONE_DESCRIPTIVE_PREFIXES
+              and (b_low, c_low) in _SAFE_LONE_DESCRIPTIVE_SENS_BIGRAMS
+          )
+        elif a_sens and b_sens and not c_sens:
+          is_lone_ok = (
+              (a_low, b_low) in _SAFE_LONE_DESCRIPTIVE_SENS_BIGRAMS
+              and c_low in _SAFE_LONE_DESCRIPTIVE_SUFFIXES
+          )
+    return True, False, is_lone_ok
 
   def _classify_quoted_path(path_val: str) -> tuple[bool, bool, bool]:
     """Returns `(is_ok, is_sens, all_qualifiers)` for a `/` path inside a quoted message."""
     if not _is_safe_diag_path(path_val):
       return False, False, False
-    segs = [seg.lower() for seg in path_val.split("/") if seg]
-    if any(seg in _SAFE_QUOTED_PATH_SENSITIVE_SEGS for seg in segs):
+    raw_segs = [seg for seg in path_val.split("/") if seg]
+    if not raw_segs:
+      return True, False, True
+    p_sens = False
+    all_qual = True
+    for raw_seg in raw_segs:
+      seg_low = raw_seg.lower()
+      if seg_low in _SAFE_QUOTED_PATH_SENSITIVE_SEGS:
+        return False, False, False
+      s_sens, s_bad, s_lone_ok = _classify_quoted_word(raw_seg)
+      if s_bad:
+        return False, False, False
+      if s_sens:
+        if not s_lone_ok:
+          return False, False, False
+        p_sens = True
+      else:
+        seg_comps = _split_quoted_word_components(raw_seg)
+        if not seg_comps:
+          all_qual = False
+        elif p_sens and any(
+            c.lower() in ("admin", "root") for c in seg_comps
+        ):
+          all_qual = False
+        elif not all(
+            c.isdigit() or c.lower() in _SAFE_QUOTED_SENSITIVE_QUALIFIERS
+            for c in seg_comps
+        ):
+          all_qual = False
+    if p_sens and not all_qual:
       return False, False, False
-    p_sens, p_bad = _classify_quoted_word(path_val)
-    if p_bad:
-      return False, False, False
-    all_qual = all(
-        seg.isdigit()
-        or seg in _SAFE_QUOTED_SENSITIVE_QUALIFIERS
-        or seg in _QUOTED_SENSITIVE_NOUNS
-        for seg in segs
-    )
     return True, p_sens, all_qual
 
   scan = start
-  # Each entry is `(w_low, is_sens_safe_structured, is_colon_safe_structured, is_sens)`.
-  msg_words: list[tuple[str, bool, bool, bool]] = []
+  # Each entry is `(w_low, is_sens_safe_structured, is_colon_safe_structured, is_sens, is_lone_ok)`.
+  msg_words: list[tuple[str, bool, bool, bool, bool]] = []
   saw_sensitive_word = False
   saw_colon_label = False
   while scan < end:
@@ -4444,7 +4632,7 @@ def _is_safe_quoted_diag_msg_body(
     tok_raw = text[scan:tok_end]
     tok_pre = tok_raw.strip(_QUOTED_MSG_OUTER_STRIP_CHARS)
     if _EXACT_REDACTED_VALUE_RE.fullmatch(tok_pre) is not None:
-      msg_words.append(("", True, True, False))
+      msg_words.append(("", True, True, False, False))
       scan = tok_end
       continue
     if "[REDACTED" in tok_raw:
@@ -4468,7 +4656,7 @@ def _is_safe_quoted_diag_msg_body(
         return False
       if tok_raw[sep_idx] == ":":
         saw_colon_label = True
-      msg_words.append(("", True, True, False))
+      msg_words.append(("", True, True, False, False))
       scan = tok_end
       continue
     if "=" in tok_raw:
@@ -4487,16 +4675,16 @@ def _is_safe_quoted_diag_msg_body(
           or _EXACT_REDACTED_VALUE_RE.fullmatch(rhs_pre) is not None
           or not rhs_core
       ):
-        msg_words.append(("", True, True, False))
+        msg_words.append(("", True, True, False, False))
       elif lhs_low == "path" and rhs_core.startswith("/"):
         p_ok, p_sens, p_all_qual = _classify_quoted_path(rhs_core)
         if not p_ok:
           return False
         if p_sens:
           saw_sensitive_word = True
-        msg_words.append((rhs_core.lower(), p_all_qual, True, False))
+        msg_words.append((rhs_core.lower(), p_all_qual, True, False, False))
       else:
-        rhs_sens, rhs_bad = _classify_quoted_word(rhs_core)
+        rhs_sens, rhs_bad, rhs_lone_ok = _classify_quoted_word(rhs_core)
         if rhs_bad:
           return False
         if rhs_sens:
@@ -4508,49 +4696,81 @@ def _is_safe_quoted_diag_msg_body(
             allow_redacted_val=True,
             allow_extended_keys=True,
         )
-        msg_words.append((rhs_core.lower(), False, is_valid_kv and not rhs_sens, rhs_sens))
+        msg_words.append(
+            (rhs_core.lower(), False, is_valid_kv and not rhs_sens, rhs_sens, rhs_lone_ok)
+        )
     elif ":" in tok_raw:
-      saw_colon_label = True
-      sub_parts = tok_raw.split(":")
-      for sub_p in sub_parts:
-        if _is_bare_secret_like_msg_part(sub_p):
+      tok_core_c = tok_pre.strip("[]")
+      if _is_safe_diag_host(tok_core_c):
+        host_part = tok_core_c.split(":", 1)[0]
+        h_sens, h_bad, _ = _classify_quoted_word(host_part)
+        if h_sens or h_bad or _is_bare_secret_like_msg_part(host_part):
           return False
-      lhs_low = sub_parts[0].strip(_QUOTED_MSG_OUTER_STRIP_CHARS + "[]").lower()
-      appended_rhs = False
-      for sub_p in sub_parts[1:]:
-        sub_pre = sub_p.strip(_QUOTED_MSG_OUTER_STRIP_CHARS)
-        sub_core = sub_pre.strip("[]")
-        if not sub_core:
-          continue
-        appended_rhs = True
-        if (
-            _EXACT_REDACTED_VALUE_RE.fullmatch(sub_pre) is not None
-            or sub_core in _SAFE_DIAG_QUOTED_UPPER_WORDS
-            or (lhs_low in _CLAMP_SAFE_HTTP_CODE_KEYS and sub_core.isdigit())
-        ):
-          msg_words.append(("", True, True, False))
-        elif (
-            _is_valid_safe_diag_kv("status", sub_core, allow_redacted_val=True)
-            or _is_valid_safe_diag_kv("code", sub_core, allow_redacted_val=True)
-            or sub_core.replace("_", "").lower() in _SAFE_GRPC_STATUS_NORM
-        ):
-          msg_words.append((sub_core.lower(), False, True, False))
-        elif sub_core.startswith("/"):
-          p_ok, p_sens, p_all_qual = _classify_quoted_path(sub_core)
-          if not p_ok:
+        msg_words.append((tok_core_c.lower(), False, True, False, False))
+        scan = tok_end
+        continue
+      saw_colon_label = True
+      first_colon = tok_raw.find(":")
+      lhs_raw = tok_raw[:first_colon]
+      rhs_raw = tok_raw[first_colon + 1 :]
+      lhs_low = lhs_raw.strip(_QUOTED_MSG_OUTER_STRIP_CHARS + "[]").lower()
+      rhs_pre = rhs_raw.strip(_QUOTED_MSG_OUTER_STRIP_CHARS)
+      rhs_core = rhs_pre.strip("[]")
+      handled_host = False
+      if (
+          rhs_core
+          and lhs_low not in _CLAMP_SAFE_HTTP_CODE_KEYS
+          and _EXACT_REDACTED_VALUE_RE.fullmatch(rhs_pre) is None
+          and not _is_bare_secret_like_msg_part(lhs_raw)
+          and _is_safe_diag_host(rhs_core)
+      ):
+        host_part = rhs_core.split(":", 1)[0]
+        h_sens, h_bad, _ = _classify_quoted_word(host_part)
+        if h_bad or (":" in rhs_core and h_sens) or _is_bare_secret_like_msg_part(host_part):
+          return False
+        if not h_sens:
+          msg_words.append((rhs_core.lower(), False, True, False, False))
+          handled_host = True
+      if not handled_host:
+        sub_parts = tok_raw.split(":")
+        for sub_p in sub_parts:
+          if _is_bare_secret_like_msg_part(sub_p):
             return False
-          if p_sens:
-            saw_sensitive_word = True
-          msg_words.append((sub_core.lower(), p_all_qual, True, False))
-        else:
-          sub_sens, sub_bad = _classify_quoted_word(sub_core)
-          if sub_bad:
-            return False
-          if sub_sens:
-            saw_sensitive_word = True
-          msg_words.append((sub_core.lower(), False, False, sub_sens))
-      if not appended_rhs:
-        msg_words.append(("", True, True, False))
+        appended_rhs = False
+        for sub_p in sub_parts[1:]:
+          sub_pre = sub_p.strip(_QUOTED_MSG_OUTER_STRIP_CHARS)
+          sub_core = sub_pre.strip("[]")
+          if not sub_core:
+            continue
+          appended_rhs = True
+          if (
+              _EXACT_REDACTED_VALUE_RE.fullmatch(sub_pre) is not None
+              or sub_core in _SAFE_DIAG_QUOTED_UPPER_WORDS
+              or (lhs_low in _CLAMP_SAFE_HTTP_CODE_KEYS and sub_core.isdigit())
+          ):
+            msg_words.append(("", True, True, False, False))
+          elif (
+              _is_valid_safe_diag_kv("status", sub_core, allow_redacted_val=True)
+              or _is_valid_safe_diag_kv("code", sub_core, allow_redacted_val=True)
+              or sub_core.replace("_", "").lower() in _SAFE_GRPC_STATUS_NORM
+          ):
+            msg_words.append((sub_core.lower(), False, True, False, False))
+          elif sub_core.startswith("/"):
+            p_ok, p_sens, p_all_qual = _classify_quoted_path(sub_core)
+            if not p_ok:
+              return False
+            if p_sens:
+              saw_sensitive_word = True
+            msg_words.append((sub_core.lower(), p_all_qual, True, False, False))
+          else:
+            sub_sens, sub_bad, sub_lone_ok = _classify_quoted_word(sub_core)
+            if sub_bad:
+              return False
+            if sub_sens:
+              saw_sensitive_word = True
+            msg_words.append((sub_core.lower(), False, False, sub_sens, sub_lone_ok))
+        if not appended_rhs:
+          msg_words.append(("", False, True, False, False))
     else:
       if _is_bare_secret_like_msg_part(tok_raw):
         return False
@@ -4562,31 +4782,31 @@ def _is_safe_quoted_diag_msg_body(
           return False
         if p_sens:
           saw_sensitive_word = True
-        msg_words.append((word_low, p_all_qual, True, False))
+        msg_words.append((word_low, p_all_qual, True, False, False))
       else:
-        is_sens, is_bad = _classify_quoted_word(word_core)
+        is_sens, is_bad, is_lone_ok = _classify_quoted_word(word_core)
         if is_bad:
           return False
         if is_sens:
           saw_sensitive_word = True
-          msg_words.append((word_low, False, False, True))
+          msg_words.append((word_low, False, False, True, is_lone_ok))
         elif word_core in _SAFE_DIAG_QUOTED_UPPER_WORDS:
-          msg_words.append(("", True, True, False))
+          msg_words.append(("", True, True, False, False))
         elif (
             _is_valid_safe_diag_kv("status", word_core, allow_redacted_val=True)
             or _is_valid_safe_diag_kv("code", word_core, allow_redacted_val=True)
             or word_core.replace("_", "").lower() in _SAFE_GRPC_STATUS_NORM
             or _is_safe_diag_host(word_core)
         ):
-          msg_words.append((word_low, False, True, False))
+          msg_words.append((word_low, False, True, False, False))
         else:
-          msg_words.append((word_low, False, False, False))
+          msg_words.append((word_low, False, False, False, False))
     scan = tok_end
   if saw_colon_label and not saw_sensitive_word:
     # Audit every non-structured word in a colon-labeled diagnostic message
     # (e.g. `error: invalid hunter2`, `error:letmein failed`) against the
     # benign diagnostic prose vocabulary so multi-word secret tails fail closed.
-    for w_low, _, is_colon_structured, is_sens in msg_words:
+    for w_low, _, is_colon_structured, is_sens, _ in msg_words:
       if is_colon_structured or is_sens or not w_low:
         continue
       if w_low not in _SAFE_QUOTED_COLON_PROSE_WORDS:
@@ -4597,13 +4817,13 @@ def _is_safe_quoted_diag_msg_body(
     # other word is an explicitly allow-listed benign diagnostic status word
     # (or `[REDACTED]` / validated HTTP code KV / safe auth path), linking
     # verbs like `is`/`was` are followed by a status predicate, and either a
-    # lone benign sensitive noun/compound or at least one status/structured
+    # lone descriptive identifier name or at least one status/structured
     # token is present.
     n_words = len(msg_words)
-    if n_words == 1 and msg_words[0][3]:
+    if n_words == 1 and msg_words[0][3] and msg_words[0][4]:
       return True
     saw_status_or_structured = False
-    for w_idx, (w_low, is_sens_structured, _, is_sens) in enumerate(msg_words):
+    for w_idx, (w_low, is_sens_structured, _, is_sens, _) in enumerate(msg_words):
       if is_sens_structured:
         saw_status_or_structured = True
         continue
