@@ -42066,6 +42066,412 @@ class TestParityAndTranscript(unittest.TestCase):
           [(f"{cid_s65}:inv-1", 65)],
       )
 
+  def test_metadata_only_rollback_scrubs_step_records_numeric_eviction_and_flush_sites(
+      self,
+  ) -> None:
+    """Covers (a) rollback after tightening to metadata_only scrubbing 'f' from
+    emitted_planner_step_records (both direct unit test and end-to-end failed
+    spool enqueue), (b) deterministic numeric eviction across repeated active
+    cursor resets on a 65-step turn, and (c) emitted_planner_step_records
+    population on all four stopped-turn flush paths without cross-turn leak."""
+    import state as state_mod  # noqa: PLC0415
+
+    ws = self.root / "ws_rollback_evict_flush"
+    ws.mkdir(parents=True)
+
+    # (a1) Direct _sanitize_rollback_bytes & rollback_locked_state scrub test.
+    with self.subTest(part="direct_rollback_scrubs_step_records_f"):
+      env_rb = self._hook_env("direct_rb_sr", BQAA_PRIVACY_MODE="full")
+      cid_rb = "conv-direct-rb-sr"
+      raw_prev = {
+          "version": state_mod._STATE_VERSION,
+          "conversation_id": cid_rb,
+          "privacy_mode": "full",
+          "emitted_planner_step_records": {
+              "1": {"c": 0, "f": "0123456789abcdef", "m": "gemini-2.5-pro", "in": 10, "out": 5},
+              "2": {"c": -1, "f": "fedcba9876543210"},
+          },
+      }
+      prev_bytes = (json.dumps(raw_prev) + "\n").encode("utf-8")
+      san_bytes = state_mod._sanitize_rollback_bytes(prev_bytes, privacy_mode="metadata_only")
+      self.assertIsNotNone(san_bytes)
+      assert san_bytes is not None
+      san_doc = json.loads(san_bytes.decode("utf-8"))
+      self.assertEqual(san_doc.get("privacy_mode"), "metadata_only")
+      self.assertEqual(
+          san_doc["emitted_planner_step_records"],
+          {"1": {"c": 0, "m": "gemini-2.5-pro", "in": 10, "out": 5}, "2": {"c": -1}},
+      )
+      self.assertNotIn(b"0123456789abcdef", san_bytes)
+      self.assertNotIn(b"fedcba9876543210", san_bytes)
+
+      # Also verify rollback_locked_state writes scrubbed bytes directly to disk.
+      sdir_rb = Path(env_rb["BQAA_STATE_DIR"])
+      sdir_rb.mkdir(parents=True, exist_ok=True)
+      st_file_rb = sdir_rb / f"conv-{state_mod._conv_digest(cid_rb)}.json"
+      cur_bytes = (json.dumps({"version": state_mod._STATE_VERSION, "conversation_id": cid_rb, "privacy_mode": "metadata_only"}) + "\n").encode("utf-8")
+      st_file_rb.write_bytes(cur_bytes)
+      ok_rb = state_mod.rollback_locked_state(
+          sdir_rb,
+          cid_rb,
+          expected_bytes=cur_bytes,
+          previous_raw_bytes=prev_bytes,
+          privacy_mode="metadata_only",
+      )
+      self.assertTrue(ok_rb)
+      disk_raw = st_file_rb.read_bytes()
+      self.assertNotIn(b"0123456789abcdef", disk_raw)
+      disk_doc = json.loads(disk_raw.decode("utf-8"))
+      self.assertEqual(disk_doc.get("privacy_mode"), "metadata_only")
+      for rec_v in disk_doc["emitted_planner_step_records"].values():
+        self.assertNotIn("f", rec_v)
+
+    # (a2) End-to-end failed-enqueue rollback after switching full -> metadata_only.
+    with self.subTest(part="e2e_failed_enqueue_rollback_scrubs_step_records_f"):
+      env_f = self._hook_env("e2e_rb_sr", BQAA_PRIVACY_MODE="full")
+      bad_spool = self.root / "spool_not_a_dir_file"
+      bad_spool.write_text("not a directory", encoding="utf-8")
+      env_m = {
+          **env_f,
+          "BQAA_PRIVACY_MODE": "metadata_only",
+          "BQAA_SPOOL_DIR": str(bad_spool),
+      }
+      cid_e = "conv-e2e-rb-sr"
+      tx_e = self.root / "e2e_rb_sr.jsonl"
+      tx_e.write_text("", encoding="utf-8")
+
+      def fire_e(ev: str, env_cur: dict[str, str], enq: object, **extra: object) -> None:
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_e,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_e),
+                **extra,
+            },
+            env=env_cur,
+            enqueue_fn=enq,
+            drainer_fn=lambda _c: False,
+        )
+
+      fire_e("PreInvocation", env_f, lambda _c, _r: None, executionId="exec-1", invocationNum=0, lastUserInput="u1")
+      tx_e.write_text(
+          json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+          + "\n"
+          + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "secret_reply_1"})
+          + "\n",
+          encoding="utf-8",
+      )
+      fire_e("PostInvocation", env_f, lambda _c, _r: None, executionId="exec-1", invocationNum=0, modelOutput="secret_reply_1")
+      st_path_e = self._state_file(env_f)
+      st_pre_e = json.loads(st_path_e.read_text(encoding="utf-8"))
+      orig_fp_e = st_pre_e["emitted_planner_step_records"]["1"]["f"]
+      self.assertTrue(orig_fp_e)
+      self.assertEqual(st_pre_e.get("current_call_index"), 0)
+
+      # Trigger real spool enqueue failure (BQAA_SPOOL_DIR is a regular file) so
+      # rollback_locked_state restores the prior full-mode snapshot under metadata_only.
+      fire_e(
+          "PostInvocation",
+          env_m,
+          None,
+          executionId="exec-1",
+          invocationNum=1,
+          modelOutput="reply_2_triggers_rollback",
+      )
+
+      rolled_doc = json.loads(st_path_e.read_text(encoding="utf-8"))
+      # Confirm rollback actually restored current_call_index=0 from pre-hook snapshot!
+      self.assertEqual(rolled_doc.get("current_call_index"), 0)
+      self.assertEqual(rolled_doc.get("privacy_mode"), "metadata_only")
+      self.assertEqual(rolled_doc["emitted_planner_step_records"]["1"].get("c"), 0)
+      self.assertNotIn("f", rolled_doc["emitted_planner_step_records"]["1"])
+
+    # (b) Numeric eviction across repeated resets on a 65-step turn.
+    with self.subTest(part="repeated_resets_beyond_64_preserve_numeric_eviction"):
+      # Direct sanitizer numeric-order check (re-inserted "1" at tail must still be evicted, not "2").
+      raw_map = {str(i): i - 1 for i in range(2, 66)}
+      raw_map["1"] = 0
+      self.assertEqual(
+          list(state_mod._sanitize_step_call_map(raw_map).keys()),
+          [str(i) for i in range(2, 66)],
+      )
+      raw_recs = {str(i): {"c": i - 1} for i in range(2, 66)}
+      raw_recs["1"] = {"c": -1}
+      self.assertEqual(
+          list(state_mod._sanitize_planner_step_records(raw_recs).keys()),
+          [str(i) for i in range(2, 66)],
+      )
+
+      # End-to-end TWO consecutive active cursor resets on a 65-step turn.
+      env_r2 = self._hook_env("rep_reset_65", BQAA_PRIVACY_MODE="full")
+      cid_r2 = "conv-rep-reset-65"
+      tx_r2 = self.root / "rep_reset_65.jsonl"
+      tx_r2_lines = [json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1_very_long_prompt_prefix_1"})]
+      tx_r2.write_text(tx_r2_lines[0] + "\n", encoding="utf-8")
+
+      def fire_r2(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_r2,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_r2),
+                **extra,
+            },
+            env=env_r2,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      for c_i in range(65):
+        s_i = c_i + 1
+        fire_r2("PreInvocation", executionId="exec-1", invocationNum=c_i, lastUserInput="u1_very_long_prompt_prefix_1")
+        line = json.dumps({"step_index": s_i, "type": "PLANNER_RESPONSE", "content": f"ans_{c_i}"})
+        tx_r2_lines.append(line)
+        with tx_r2.open("a", encoding="utf-8") as fh:
+          fh.write(line + "\n")
+        fire_r2("PostInvocation", executionId="exec-1", invocationNum=c_i, modelOutput=f"ans_{c_i}")
+
+      fire_r2("PreInvocation", executionId="exec-1", invocationNum=65, lastUserInput="u1_very_long_prompt_prefix_1")
+      fire_r2("PostInvocation", executionId="exec-1", invocationNum=65, modelOutput="ans_65_pend")
+
+      # Reset #1 on PostToolUse: only evicted step 1 re-emits (call=None); step 2 stays intact.
+      tx_r2_lines[0] = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1_shorter_prompt_2"})
+      with tx_r2.open("r+", encoding="utf-8") as fh:
+        fh.seek(0)
+        fh.write("\n".join(tx_r2_lines) + "\n")
+        fh.truncate()
+      ptu_r1 = fire_r2("PostToolUse", stepIdx=200, toolCall={"id": "tc200", "name": "read_file"}, result="ok")
+      self.assertEqual(
+          [
+              (
+                  json.loads(str(r["attributes"])).get("step_index"),
+                  json.loads(str(r["attributes"])).get("call_index"),
+              )
+              for r in ptu_r1
+              if r["event_type"] == "LLM_RESPONSE"
+          ],
+          [(1, None)],
+      )
+
+      # Reset #2 on Stop: unchanged step 2 MUST remain in emitted_planner_step_records
+      # and MUST NOT be evicted or re-emitted with call_index=1!
+      st_after_r1 = json.loads(self._state_file(env_r2).read_text(encoding="utf-8"))
+      self.assertEqual(
+          list((st_after_r1.get("emitted_planner_step_records") or {}).keys()),
+          [str(i) for i in range(2, 66)],
+      )
+      tx_r2_lines[0] = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+      with tx_r2.open("r+", encoding="utf-8") as fh:
+        fh.seek(0)
+        fh.write("\n".join(tx_r2_lines) + "\n")
+        fh.truncate()
+      s_r2 = fire_r2("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      self.assertEqual(
+          [
+              (
+                  json.loads(str(r["attributes"])).get("step_index"),
+                  json.loads(str(r["attributes"])).get("call_index"),
+              )
+              for r in s_r2
+              if r["event_type"] == "LLM_RESPONSE"
+          ],
+          [],
+      )
+      st_r2 = json.loads(self._state_file(env_r2).read_text(encoding="utf-8"))
+      self.assertEqual(st_r2["last_stopped_turn"].get("et"), 65)
+      with tx_r2.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({"step_index": 66, "type": "PLANNER_RESPONSE", "content": "ans_65_pend"})
+            + "\n"
+            + json.dumps({"step_index": 67, "type": "USER_INPUT", "content": "u2"})
+            + "\n"
+        )
+      pre2_r2 = fire_r2("PreInvocation", executionId="exec-2", invocationNum=0, lastUserInput="u2")
+      self.assertEqual(
+          [
+              r for r in pre2_r2
+              if r["event_type"] == "LLM_RESPONSE" and r.get("invocation_id") == f"{cid_r2}:inv-1"
+          ],
+          [],
+      )
+
+    # (c) All four stopped-turn flush paths populate emitted_planner_step_records.
+    # (c1) Stopped-turn late planner match (~6713, late_rows).
+    with self.subTest(part="flush_site_stopped_late_rows"):
+      env_c1 = self._hook_env("flush_late_rows", BQAA_PRIVACY_MODE="full")
+      cid_c1 = "conv-flush-late-rows"
+      tx_c1 = self.root / "flush_late_rows.jsonl"
+      tx_c1.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"}) + "\n", encoding="utf-8")
+
+      def fire_c1(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_c1,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_c1),
+                **extra,
+            },
+            env=env_c1,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      fire_c1("PreInvocation", executionId="exec-1", invocationNum=0, lastUserInput="u1")
+      fire_c1("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="ans1")
+      fire_c1("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      with tx_c1.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "ans1"}) + "\n")
+      fire_c1("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="ans1")
+      st_c1 = json.loads(self._state_file(env_c1).read_text(encoding="utf-8"))
+      self.assertIn("1", st_c1.get("emitted_planner_step_records") or {})
+      self.assertEqual(st_c1["emitted_planner_step_records"]["1"].get("c"), 0)
+      self.assertTrue(st_c1["emitted_planner_step_records"]["1"].get("f"))
+
+    # (c2) Stopped-turn late_stop_rows flush (~7569).
+    with self.subTest(part="flush_site_late_stop_rows"):
+      env_c2 = self._hook_env("flush_late_stop", BQAA_PRIVACY_MODE="full")
+      cid_c2 = "conv-flush-late-stop"
+      tx_c2 = self.root / "flush_late_stop.jsonl"
+      tx_c2.write_text(
+          json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+          + "\n"
+          + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "call0"})
+          + "\n",
+          encoding="utf-8",
+      )
+
+      def fire_c2(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_c2,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_c2),
+                **extra,
+            },
+            env=env_c2,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      fire_c2("PreInvocation", executionId="exec-1", invocationNum=0, lastUserInput="u1")
+      fire_c2("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="call0")
+      fire_c2("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      with tx_c2.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "late_step2"}) + "\n")
+      fire_c2("PostInvocation", executionId="exec-1", invocationNum=0, modelOutput="call0")
+      st_c2 = json.loads(self._state_file(env_c2).read_text(encoding="utf-8"))
+      self.assertIn("2", st_c2.get("emitted_planner_step_records") or {})
+      self.assertTrue(st_c2["emitted_planner_step_records"]["2"].get("f"))
+
+    # (c3) Stopped-turn same-call sc_rows flush (~7760).
+    with self.subTest(part="flush_site_sc_rows"):
+      env_c3 = self._hook_env("flush_sc_rows", BQAA_PRIVACY_MODE="full")
+      cid_c3 = "conv-flush-sc-rows"
+      tx_c3 = self.root / "flush_sc_rows.jsonl"
+      tx_c3.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"}) + "\n", encoding="utf-8")
+
+      def fire_c3(ev: str, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_c3,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_c3),
+                **extra,
+            },
+            env=env_c3,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      fire_c3("PreInvocation", executionId="exec-1", invocationNum=0, lastUserInput="u1")
+      fire_c3("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      with tx_c3.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "late_sc_ans"})
+            + "\n"
+            + json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "u2"})
+            + "\n"
+        )
+      fire_c3("PostInvocation", executionId="exec-1", invocationNum=1, modelOutput="late_sc_ans")
+      st_c3 = json.loads(self._state_file(env_c3).read_text(encoding="utf-8"))
+      self.assertIn("1", st_c3.get("emitted_planner_step_records") or {})
+      self.assertEqual(st_c3["emitted_planner_step_records"]["1"].get("c"), 1)
+      self.assertTrue(st_c3["emitted_planner_step_records"]["1"].get("f"))
+
+    # (c4) Undrained prior-step lst_tx drain on stopped-turn retry (~3769 via ~7277),
+    # and confirming Turn 2 PreInvocation drain does NOT leak Turn 1 into Turn 2's records.
+    with self.subTest(part="flush_site_undrained_lst_tx_and_no_cross_turn_leak"):
+      env_c4 = self._hook_env("flush_lst_tx", BQAA_PRIVACY_MODE="metadata_only")
+      cid_c4 = "conv-flush-lst-tx"
+      tx_c4_1 = self.root / "flush_lst_tx_1.jsonl"
+      tx_c4_2 = self.root / "flush_lst_tx_2.jsonl"
+      tx_c4_1.write_text(
+          json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u0"})
+          + "\n"
+          + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "a0"})
+          + "\n",
+          encoding="utf-8",
+      )
+      tx_c4_2.write_text("", encoding="utf-8")
+
+      def fire_c4(ev: str, tx_p: Path, **extra: object) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid_c4,
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tx_p),
+                **extra,
+            },
+            env=env_c4,
+            enqueue_fn=lambda _c, r: out.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        return out
+
+      fire_c4("PreInvocation", tx_c4_1, executionId="exec-0", invocationNum=0, lastUserInput="u0")
+      fire_c4("Stop", tx_c4_1, executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+      fire_c4("PreInvocation", tx_c4_2, executionId="exec-1", invocationNum=0, lastUserInput="u1")
+      fire_c4("PostInvocation", tx_c4_2, executionId="exec-1", invocationNum=0, modelOutput="ans1")
+      fire_c4("Stop", tx_c4_1, executionNum=2, terminationReason="COMPLETED", fullyIdle=True)
+      tx_c4_2.write_text(
+          json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u1"})
+          + "\n"
+          + json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "late distinct body"})
+          + "\n",
+          encoding="utf-8",
+      )
+      fire_c4("PostInvocation", tx_c4_2, executionId="exec-1", invocationNum=0, modelOutput="ans1")
+      st_c4 = json.loads(self._state_file(env_c4).read_text(encoding="utf-8"))
+      self.assertIn("1", st_c4.get("emitted_planner_step_records") or {})
+      self.assertNotIn("f", st_c4["emitted_planner_step_records"]["1"])
+
+      # Opening Turn 3 via PreInvocation clears Turn 2's records and never leaks Turn 2 steps.
+      with tx_c4_2.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "trailing_t2"})
+            + "\n"
+            + json.dumps({"step_index": 3, "type": "USER_INPUT", "content": "u3"})
+            + "\n"
+        )
+      fire_c4("PreInvocation", tx_c4_2, executionId="exec-2", invocationNum=0, lastUserInput="u3")
+      st_c4_t3 = json.loads(self._state_file(env_c4).read_text(encoding="utf-8"))
+      self.assertEqual(st_c4_t3.get("emitted_planner_step_records"), {})
+
 
 if __name__ == "__main__":
   unittest.main()
