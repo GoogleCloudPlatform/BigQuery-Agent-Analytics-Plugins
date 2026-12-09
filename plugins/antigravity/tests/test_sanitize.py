@@ -20,6 +20,7 @@ import ast
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import sys
 import tempfile
@@ -6678,9 +6679,10 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           sub_dir = Path(td) / label
           state_mod.append_error_log(sub_dir, raw)
           log_txt = (sub_dir / "errors.log").read_text(encoding="utf-8")
+          log_body = re.sub(r"^\[[^\]]+\]\s*", "", log_txt, flags=re.M)
           for h in must_hide:
-            self.assertNotIn(h, log_txt)
-          self.assertIn(must_keep, log_txt)
+            self.assertNotIn(h, log_body)
+          self.assertIn(must_keep, log_body)
 
   def test_unindented_digest_response_continuation_redacted(self) -> None:
     """Unindented Digest response= continuations (with or without prior comma)
@@ -15115,7 +15117,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("xapi_kv_user_id", "X-Api-Key: k=abcdef\nuser_id=abcdef", "abcdef"),
         ("xapi_nested_eq_rhs", 'X-Api-Key: a=b=abcdef\nstatus=401 err="abcdef rejected"', "abcdef"),
         ("xapi_nested_eq_b64_rhs", 'X-Api-Key: a=b=abcdef==\nstatus=401 err="abcdef rejected"', "abcdef"),
-        ("cookie_nested_eq_short_b64", 'Cookie: sid=a=b=c==\nstatus=401 err="c rejected"', "rejected"),
+        ("cookie_nested_eq_short_b64", 'Cookie: sid=a=b=qz==\nstatus=401 err="qz rejected"', "qz"),
+        ("cookie_nested_eq_single_char_b64", 'Cookie: sid=a=b=c==\nstatus=401 err="c rejected"', "c"),
         ("xapi_colon_subpart_eq", 'X-Api-Key: user:k=abcdef\nstatus=401 err="abcdef rejected"', "abcdef"),
         ("xapi_comma_subpart_eq", 'X-Api-Key: a=1,b=abcdef\nstatus=401 err="abcdef rejected"', "abcdef"),
         ("xapi_semi_subpart_eq", 'X-Api-Key: a=1;b=abcdef\nstatus=401 err="abcdef rejected"', "abcdef"),
@@ -15328,6 +15331,169 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       self.assertFalse(trunc_j)
       self.assertIn("abcdef==", toks_j)
       self.assertIn("abcdef", toks_j)
+
+  def test_lone_compound_unspaced_colon_host_and_split_path_components(
+      self,
+  ) -> None:
+    """Tightens lone-compound preservation to descriptive field names,
+    recognizes unspaced safe hosts after diagnostic colons, and classifies
+    quoted path segments via split compound components."""
+    # 1. Non-descriptive slash/role/sensitive-pair compounds fail closed.
+    for label, phrase, secret in (
+        ("password_slash_admin", "password/admin", "admin"),
+        ("password_slash_secret", "password/secret", "secret"),
+        ("password_slash_root", "password/root", "root"),
+        ("password_slash_password", "password/password", "password"),
+        ("password_slash_token_lone", "password/token", "token"),
+        ("password_slash_hunter2", "password/hunter2", "hunter2"),
+        ("password_underscore_admin", "password_admin", "admin"),
+        ("password_underscore_root", "password_root", "root"),
+        ("password_dash_admin", "password-admin", "admin"),
+        ("secret_underscore_admin", "secret_admin", "admin"),
+        ("password_underscore_secret", "password_secret", "secret"),
+        ("password_dash_password", "password-password", "password"),
+        ("token_underscore_secret", "token_secret", "secret"),
+        ("password_dot_admin", "password.admin", "admin"),
+        ("secret_dot_key_lone", "secret.key", "secret.key"),
+        ("status_kv_password_slash_admin", "status=401 password/admin", "admin"),
+        ("status_kv_password_underscore_root", "status=401 password_root", "root"),
+        ("admin_underscore_password_lone", "admin_password", "admin"),
+        ("root_underscore_password_lone", "root_password", "root"),
+        ("error_colon_localhost_hunter2", "error:localhost hunter2", "hunter2"),
+        ("error_colon_host_hunter2", "error:api.example.com hunter2", "hunter2"),
+        ("host_colon_api_hunter2", "host:api.example.com hunter2", "hunter2"),
+        ("host_colon_spaced_hunter2", "host: hunter2", "hunter2"),
+        ("host_colon_unspaced_hunter2", "host:hunter2", "hunter2"),
+        ("password_colon_localhost", "password:localhost", "localhost"),
+        ("password_space_error_localhost", "password error:localhost", "localhost"),
+        ("password_space_hunter2_host", "password hunter2.com", "hunter2"),
+        ("error_colon_secret_key", "error:secret.key", "secret.key"),
+        ("error_spaced_secret_key", "error: secret.key", "secret.key"),
+        ("host_spaced_secret_key", "host: secret.key", "secret.key"),
+        ("host_kv_secret_key", "error: host=secret.key", "secret.key"),
+        ("error_colon_secret_key_port", "error:secret.key:8080", "secret.key"),
+        ("error_spaced_secret_key_port", "error: secret.key:8080", "secret.key"),
+        ("error_spaced_localhost_port_hunter2", "error: localhost:8080 hunter2", "hunter2"),
+        ("host_empty_rhs", "host:", "host:"),
+        ("host_redacted_hunter2", "host:[REDACTED] hunter2", "hunter2"),
+        ("error_colon_password_com", "error:password.com", "password.com"),
+        ("camel_password_admin", "PasswordAdmin", "PasswordAdmin"),
+        ("camel_password_root", "PasswordRoot", "PasswordRoot"),
+        ("camel_password_secret", "PasswordSecret", "PasswordSecret"),
+        ("camel_token_secret", "TokenSecret", "TokenSecret"),
+        ("camel_password_password", "PasswordPassword", "PasswordPassword"),
+        ("status_colon_localhost", "status:localhost", "localhost"),
+        ("path_auth_hunter2", "path=/v1/auth/hunter2", "hunter2"),
+        ("path_jwt_hunter2", "path=/v1/jwt/hunter2", "hunter2"),
+        ("path_session_id_hunter2", "path=/v1/session_id/hunter2", "hunter2"),
+        ("path_password_slash_admin", "path=/v1/password/admin", "admin"),
+        ("path_password_underscore_admin", "path=/v1/password_admin", "admin"),
+        ("path_password_underscore_secret", "path=/v1/password_secret", "secret"),
+        ("path_auth_password", "path=/v1/auth/password", "password"),
+        ("path_session_id_trailing_hunter2", "path=/v1/session_id hunter2", "hunter2"),
+        ("path_session_id_admin", "path=/v1/session_id/admin", "admin"),
+        ("path_token_root", "path=/v1/token/root", "root"),
+        ("path_auth_hunter2_callback", "path=/v1/auth/hunter2_callback", "hunter2"),
+        ("bare_path_session_id_hunter2", "error: /v1/session_id/hunter2", "hunter2"),
+        ("bare_path_password_admin", "error: /v1/password_admin", "admin"),
+    ):
+      with self.subTest(fail_closed=label):
+        raw = f'X-Api-Key: secret123\nstatus=401 err="{phrase}"'
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertEqual(out, "X-Api-Key: [REDACTED]")
+          self.assertNotIn(secret, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 2. Descriptive field identifiers, unspaced safe colon hosts, and split
+    #    descriptive path segments stay preserved and idempotent.
+    for label, phrase in (
+        ("lone_session_id", "session_id"),
+        ("lone_camel_session_id", "SessionId"),
+        ("lone_key_id", "key_id"),
+        ("lone_camel_key_id", "KeyId"),
+        ("lone_hmac_key", "hmac_key"),
+        ("lone_camel_hmac_key", "HmacKey"),
+        ("lone_api_key_dash", "api-key"),
+        ("lone_api_key_under", "api_key"),
+        ("lone_camel_api_key", "ApiKey"),
+        ("lone_access_token", "access_token"),
+        ("lone_camel_access_token", "AccessToken"),
+        ("lone_secret_key", "secret_key"),
+        ("lone_camel_secret_key", "SecretKey"),
+        ("lone_client_secret", "client_secret"),
+        ("lone_camel_client_secret", "ClientSecret"),
+        ("lone_auth_token", "auth_token"),
+        ("lone_camel_auth_token", "AuthToken"),
+        ("lone_refresh_token", "refresh_token"),
+        ("lone_camel_refresh_token", "RefreshToken"),
+        ("lone_signing_key", "signing_key"),
+        ("lone_camel_signing_key", "SigningKey"),
+        ("lone_private_key", "private_key"),
+        ("lone_camel_private_key", "PrivateKey"),
+        ("lone_token_id", "token_id"),
+        ("lone_camel_token_id", "TokenId"),
+        ("lone_api_key_id", "api_key_id"),
+        ("unspaced_error_localhost", "error:localhost"),
+        ("unspaced_error_api_host", "error:api.example.com"),
+        ("unspaced_host_api_host", "host:api.example.com"),
+        ("unspaced_error_localhost_port", "error:localhost:8080"),
+        ("spaced_error_localhost_port", "error: localhost:8080"),
+        ("spaced_host_api_host", "host: api.example.com"),
+        ("spaced_host_localhost_port", "host: localhost:8080"),
+        ("unspaced_host_localhost_port", "host:localhost:8080"),
+        ("spaced_host_redacted", "host: [REDACTED]"),
+        ("unspaced_host_redacted", "host:[REDACTED]"),
+        ("unspaced_host_api_port", "host:api.example.com:443"),
+        ("unspaced_error_ipv4_port", "error:127.0.0.1:8080"),
+        ("unspaced_error_localhost_failed", "error:localhost:8080 failed"),
+        ("path_v1_session_id", "path=/v1/session_id"),
+        ("path_v1_key_id", "path=/v1/key_id"),
+        ("path_v1_camel_session_id", "path=/v1/SessionId"),
+        ("path_v1_auth_callback", "path=/v1/auth/callback"),
+        ("path_v1_jwt_callback", "path=/v1/jwt/callback"),
+        ("path_v1_auth_login_callback", "path=/v1/auth/login_callback"),
+        ("bare_path_v1_session_id", "error: /v1/session_id"),
+        ("unspaced_bare_path_v1_session_id", "error:/v1/session_id"),
+        ("bare_path_v1_key_id", "error: /v1/key_id"),
+    ):
+      with self.subTest(benign_preserved=label):
+        raw = f'X-Api-Key: secret123\nstatus=401 err="{phrase}"'
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=500)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertIn(f'err="{phrase}"', out)
+          self.assertNotIn("secret123", out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+
+    # 3. Stripping the leading errors.log UTC timestamp prevents short digit
+    #    secret probes from colliding with wall-clock microseconds.
+    with self.subTest(errors_log_timestamp_strip="all_digit_probe"):
+      import state as state_mod  # noqa: PLC0415
+
+      raw_num = "Cookie: a=" + ("1" * 66) + "\n222222222222!; c=SECRET_VALUE_999"
+      with tempfile.TemporaryDirectory(prefix="bqaa_ts_strip_") as td:
+        state_mod.append_error_log(td, raw_num)
+        log_txt = (Path(td) / "errors.log").read_text(encoding="utf-8")
+        # Simulate a wall-clock microsecond timestamp containing '1111'.
+        forced_ts = re.sub(
+            r"^\[[^\]]+\]", "[2026-12-09T03:38:10.111136Z]", log_txt, flags=re.M
+        )
+        self.assertIn("1111", forced_ts)
+        log_body = re.sub(r"^\[[^\]]+\]\s*", "", forced_ts, flags=re.M)
+        self.assertNotIn("1111", log_body)
+        self.assertIn("c=[REDACTED]", log_body)
 
 
 if __name__ == "__main__":
