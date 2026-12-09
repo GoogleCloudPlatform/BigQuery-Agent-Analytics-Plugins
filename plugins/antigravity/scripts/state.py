@@ -583,8 +583,8 @@ def _sanitize_step_index(raw: Any) -> int | None:
 def _sanitize_step_call_map(raw: Any) -> dict[str, int]:
   if not isinstance(raw, dict):
     return {}
-  out: dict[str, int] = {}
-  for k, v in list(raw.items())[-_MAX_PLANNER_STEPS:]:
+  parsed_items: dict[int, int] = {}
+  for k, v in raw.items():
     if isinstance(k, bool) or not isinstance(k, (int, str)):
       continue
     try:
@@ -592,8 +592,11 @@ def _sanitize_step_call_map(raw: Any) -> dict[str, int]:
     except (TypeError, ValueError):
       continue
     if step_i >= 0 and isinstance(v, int) and not isinstance(v, bool) and v >= 0:
-      out[str(step_i)] = v
-  return out
+      parsed_items[step_i] = v
+  return {
+      str(step_i): parsed_items[step_i]
+      for step_i in sorted(parsed_items)[-_MAX_PLANNER_STEPS:]
+  }
 
 
 def _sanitize_planner_step_records(
@@ -603,8 +606,8 @@ def _sanitize_planner_step_records(
 ) -> dict[str, dict[str, Any]]:
   if not isinstance(raw, dict):
     return {}
-  out: dict[str, dict[str, Any]] = {}
-  for k, v in list(raw.items())[-_MAX_PLANNER_STEPS:]:
+  parsed_items: dict[int, dict[str, Any]] = {}
+  for k, v in raw.items():
     if isinstance(k, bool) or not isinstance(k, (int, str)):
       continue
     if not isinstance(v, Mapping):
@@ -638,8 +641,11 @@ def _sanitize_planner_step_records(
       tv = v.get(tk)
       if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
         clean[tk] = tv
-    out[str(step_i)] = clean
-  return out
+    parsed_items[step_i] = clean
+  return {
+      str(step_i): parsed_items[step_i]
+      for step_i in sorted(parsed_items)[-_MAX_PLANNER_STEPS:]
+  }
 
 
 def _sanitize_llm_call_bounds(raw: Any) -> dict[str, dict[str, int]]:
@@ -1389,9 +1395,9 @@ def _read_replay_file(
     ][-_MAX_EMITTED_STEPS:]
   p_steps = parsed.get("emitted_planner_steps")
   if isinstance(p_steps, list):
-    merged["emitted_planner_steps"] = [
+    merged["emitted_planner_steps"] = sorted({
         x for x in p_steps if isinstance(x, int) and not isinstance(x, bool)
-    ][-_MAX_PLANNER_STEPS:]
+    })[-_MAX_PLANNER_STEPS:]
   a_steps = parsed.get("awaiting_emitted_steps")
   if isinstance(a_steps, list):
     merged["awaiting_emitted_steps"] = [
@@ -1546,8 +1552,14 @@ def _read_state_file(
     merged["pending_planner_tool_names"] = []
   if not isinstance(merged.get("emitted_steps"), list):
     merged["emitted_steps"] = []
-  if not isinstance(merged.get("emitted_planner_steps"), list):
-    merged["emitted_planner_steps"] = []
+  raw_p_steps = merged.get("emitted_planner_steps")
+  merged["emitted_planner_steps"] = (
+      sorted({
+          x for x in raw_p_steps if isinstance(x, int) and not isinstance(x, bool)
+      })[-_MAX_PLANNER_STEPS:]
+      if isinstance(raw_p_steps, list)
+      else []
+  )
   raw_await_steps = merged.get("awaiting_emitted_steps")
   merged["awaiting_emitted_steps"] = (
       [
@@ -1766,6 +1778,11 @@ def _drop_text_for_privacy_mode(
       state["last_stopped_turn"] = _sanitize_last_stopped_turn(
           state.get("last_stopped_turn"), privacy_mode="metadata_only"
       )
+    step_recs_drop = state.get("emitted_planner_step_records")
+    if isinstance(step_recs_drop, dict):
+      state["emitted_planner_step_records"] = _sanitize_planner_step_records(
+          step_recs_drop, privacy_mode="metadata_only"
+      )
     retries = state.get("stop_retry_replies")
     if isinstance(retries, dict):
       for entry in retries.values():
@@ -1845,8 +1862,10 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
     state["emitted_steps"] = emitted[-_MAX_EMITTED_STEPS:]
 
   p_steps = state.get("emitted_planner_steps")
-  if isinstance(p_steps, list) and len(p_steps) > _MAX_PLANNER_STEPS:
-    state["emitted_planner_steps"] = p_steps[-_MAX_PLANNER_STEPS:]
+  if isinstance(p_steps, list):
+    state["emitted_planner_steps"] = sorted({
+        x for x in p_steps if isinstance(x, int) and not isinstance(x, bool)
+    })[-_MAX_PLANNER_STEPS:]
 
   u_hashes = state.get("pending_hook_user_hashes")
   if isinstance(u_hashes, list) and len(u_hashes) > _MAX_USER_INPUT_HASHES:
@@ -1884,9 +1903,10 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
     state["emitted_planner_call_indices"] = emitted_calls[-_MAX_PENDING_LLM_CALLS:]
 
   step_calls = state.get("emitted_planner_step_calls")
-  if isinstance(step_calls, dict) and len(step_calls) > _MAX_PLANNER_STEPS:
-    keys = list(step_calls.keys())[-_MAX_PLANNER_STEPS:]
-    state["emitted_planner_step_calls"] = {k: step_calls[k] for k in keys}
+  if isinstance(step_calls, dict):
+    state["emitted_planner_step_calls"] = _sanitize_step_call_map(step_calls)
+  else:
+    state["emitted_planner_step_calls"] = {}
 
   save_pm_records = _sanitize_privacy_mode(state.get("privacy_mode"))
   step_recs = state.get("emitted_planner_step_records")
@@ -3969,7 +3989,9 @@ def _build_replay_checkpoint(
   )
   planner_raw = raw_state.get("emitted_planner_steps")
   emitted_planner_steps = (
-      [x for x in planner_raw if isinstance(x, int) and not isinstance(x, bool)][-_MAX_PLANNER_STEPS:]
+      sorted({
+          x for x in planner_raw if isinstance(x, int) and not isinstance(x, bool)
+      })[-_MAX_PLANNER_STEPS:]
       if isinstance(planner_raw, list)
       else []
   )
