@@ -16845,31 +16845,82 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn(sec, rt1)
           self.assertNotIn(sec, rd1)
 
-    # 7. Linear O(N) scaling on repeated inline status=200 tokens before a
-    #    long line-3 tail (prevents quadratic re-scanning of line 3).
+    # 7. Deterministic O(N) work-counter scaling on repeated inline status=200
+    #    tokens before a long line-3 tail (8 KB vs 32 KB: 4x payload growth
+    #    must stay strictly O(1) in line-3 lookahead calls and linear in time).
     for label, prefix in (
-        ("auth_bearer_16kb", "Authorization: Bearer\ntok"),
-        ("xak_token_16kb", "X-Api-Key:\nTOKEN:\ntok"),
+        ("auth_bearer_8kb_vs_32kb", "Authorization: Bearer\ntok"),
+        ("xak_token_8kb_vs_32kb", "X-Api-Key:\nTOKEN:\ntok"),
     ):
       with self.subTest(linear_scaling=label):
-        payload = (
-            prefix
-            + (" status=200" * 745)
-            + " badtok\nSecretKey is "
-            + ("the " * 2048)
+        orig_row_cont = sanitize._is_row_unindented_header_cont
+        orig_post_diag = sanitize._is_valid_post_diag_kv_tail
+        work_chars_rt: list[int] = []
+        work_chars_rd: list[int] = []
+        for n_kv, n_the in ((370, 1024), (1490, 4096)):
+          payload = (
+              prefix
+              + (" status=200" * n_kv)
+              + " badtok\nSecretKey is "
+              + ("the " * n_the)
+          )
+          rt_counter = [0, 0]
+
+          def _count_row_cont(
+              txt: str,
+              c_start: int,
+              l_stop: int,
+              hdr: str,
+              **kw: object,
+          ) -> bool:
+            rt_counter[0] += 1
+            rt_counter[1] += max(0, l_stop - c_start)
+            return orig_row_cont(txt, c_start, l_stop, hdr, **kw)
+
+          rd_counter = [0, 0]
+
+          def _count_post_diag(
+              txt: str,
+              s_pos: int,
+              e_pos: int,
+              **kw: object,
+          ) -> bool:
+            rd_counter[0] += 1
+            rd_counter[1] += max(0, e_pos - s_pos)
+            return orig_post_diag(txt, s_pos, e_pos, **kw)
+
+          t0 = time_mod.perf_counter()
+          with mock.patch.object(
+              sanitize, "_is_row_unindented_header_cont", side_effect=_count_row_cont
+          ):
+            rt1 = sanitize.redact_text(payload)
+          rt_elapsed = time_mod.perf_counter() - t0
+          t0 = time_mod.perf_counter()
+          with mock.patch.object(
+              sanitize, "_is_valid_post_diag_kv_tail", side_effect=_count_post_diag
+          ):
+            rd1 = sanitize.redact_diagnostic(payload, max_chars=500)
+          rd_elapsed = time_mod.perf_counter() - t0
+          self.assertLess(rt_elapsed, 2.0)
+          self.assertLess(rd_elapsed, 2.0)
+          self.assertLessEqual(rt_counter[0], 10)
+          self.assertLessEqual(rd_counter[0], 10)
+          work_chars_rt.append(rt_counter[1])
+          work_chars_rd.append(rd_counter[1])
+          self.assertNotIn("badtok", rt1)
+          self.assertNotIn("badtok", rd1)
+          self.assertEqual(sanitize.redact_text(rt1), rt1)
+          self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+        self.assertLessEqual(
+            work_chars_rt[1] / max(1, work_chars_rt[0]),
+            6.0,
+            f"Non-linear line-3 lookahead work on redact_text: {work_chars_rt}",
         )
-        t0 = time_mod.perf_counter()
-        rt1 = sanitize.redact_text(payload)
-        rt_elapsed = time_mod.perf_counter() - t0
-        t0 = time_mod.perf_counter()
-        rd1 = sanitize.redact_diagnostic(payload, max_chars=500)
-        rd_elapsed = time_mod.perf_counter() - t0
-        self.assertLess(rt_elapsed, 2.0)
-        self.assertLess(rd_elapsed, 2.0)
-        self.assertNotIn("badtok", rt1)
-        self.assertNotIn("badtok", rd1)
-        self.assertEqual(sanitize.redact_text(rt1), rt1)
-        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
+        self.assertLessEqual(
+            work_chars_rd[1] / max(1, work_chars_rd[0]),
+            6.0,
+            f"Non-linear post-diag tail work on redact_diagnostic: {work_chars_rd}",
+        )
 
   def test_mime_allowlist_status_unicode_multiline_rd_latch_cookie_parity_and_host_labels(
       self,
@@ -17007,6 +17058,451 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       self.assertEqual(sanitize.redact_text(rt1), rt1)
       self.assertEqual(sanitize.sanitize_string(raw_ok), rt1)
       self.assertEqual(sanitize.sanitize_value({"m": raw_ok})["m"], rt1)
+
+  def test_status_cache_keys_non_alnum_operators_cookie_semicolon_tails_and_diag_stop_latching(
+      self,
+  ) -> None:
+    """Prevents status_step_cache poisoning across growing secret sets, avoids
+    mid-line truncation on non-alnum operators, aligns list-prefixed status
+    lines across row and diagnostic paths, preserves semicolon-bearing cookie
+    post-diagnostic tails while arming inline cookie/Set-Cookie stops, validates
+    trailing lines after wrapped sibling headers and all diagnostic-stop break
+    sites, latches bare EOF headers across blank lines, masks unclosed leading
+    quotes after Bearer, and keeps benign quoted lines after status lines
+    idempotent on diagnostics."""
+    # 1. Status-chain KV cache keying prevents stale empty-secret cache hits.
+    raw_cache_poison = (
+        "Authorization: Bearer\n"
+        "[REDACTED] status=200 otp=deadbeefcafebabe\n"
+        "TOKEN: validation succeeded\n"
+        "trace_id=deadbeefcafebabe"
+    )
+    with self.subTest(status_step_cache_keying="reflected_otp_trace_id"):
+      rt1 = sanitize.redact_text(raw_cache_poison)
+      ss1 = sanitize.sanitize_string(raw_cache_poison)
+      sv1 = sanitize.sanitize_value({"m": raw_cache_poison})["m"]
+      rd1 = sanitize.redact_diagnostic(raw_cache_poison, max_chars=2000)
+      for out in (rt1, ss1, sv1, rd1):
+        self.assertEqual(out, "Authorization: [REDACTED]")
+        self.assertNotIn("deadbeefcafebabe", out)
+      self.assertEqual(sanitize.redact_text(rt1), rt1)
+      self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    # 2. Non-alnum preposition-clearing operators never truncate mid-line in
+    #    auth_scheme_only / secret_label_cont.
+    for op in (
+        ">",
+        "~>",
+        ">>",
+        ";",
+        ",",
+        ".",
+        "!",
+        "?",
+        "::",
+        "...",
+        "\\",
+        "()",
+        "[]",
+        "{}",
+        "||",
+        "&&",
+        "|",
+        ":=",
+    ):
+      with self.subTest(non_alnum_operator=op):
+        raw_op = (
+            f"Authorization: Bearer\nSecretKey is stored in {op} sandbox\n"
+            "  indented_secret"
+        )
+        rt1 = sanitize.redact_text(raw_op)
+        ss1 = sanitize.sanitize_string(raw_op)
+        sv1 = sanitize.sanitize_value({"m": raw_op})["m"]
+        rd1 = sanitize.redact_diagnostic(raw_op, max_chars=2000)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertEqual(out, "Authorization: [REDACTED]")
+          self.assertNotIn("sandbox", out)
+          self.assertNotIn("indented_secret", out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    # 3. List-prefixed status lines after value-bearing headers redact evenly
+    #    across row and diagnostic paths.
+    for label, raw_ls, expected_rt, expected_rd, leaked in (
+        ("xak_dash_status", "X-Api-Key: part1\n- TOKEN: validation succeeded\n- letmein", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "letmein")),
+        ("auth_star_status", "Authorization: Bearer secret1\n* TOKEN: validation succeeded\n* letmein", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("secret1", "letmein")),
+        ("cookie_dash_status", "Cookie: sid=secret1\n- TOKEN: validation succeeded\n- letmein", "Cookie: sid=[REDACTED]", "Cookie: sid=[REDACTED]", ("secret1", "letmein")),
+        ("xak_plus_status", "X-Api-Key: part1\n+ TOKEN: validation succeeded\n+ letmein", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "letmein")),
+        ("xak_gt_status", "X-Api-Key: part1\n> TOKEN: validation succeeded\n> letmein", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "letmein")),
+        ("xak_pipe_status", "X-Api-Key: part1\n| TOKEN: validation succeeded\n| letmein", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "letmein")),
+        ("xak_colon_status", "X-Api-Key: part1\n: TOKEN: validation succeeded\n: letmein", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "letmein")),
+        ("cookie_semi_status_gt_secret", "Cookie: a=secret1;\nTOKEN: validation succeeded\n> letmein", "Cookie: a=[REDACTED];\n[REDACTED]", "Cookie: a=[REDACTED]; [REDACTED]", ("secret1", "letmein")),
+    ):
+      with self.subTest(list_status_value_bearing=label):
+        rt1 = sanitize.redact_text(raw_ls)
+        ss1 = sanitize.sanitize_string(raw_ls)
+        sv1 = sanitize.sanitize_value({"m": raw_ls})["m"]
+        rd1 = sanitize.redact_diagnostic(raw_ls, max_chars=2000)
+        for out in (rt1, ss1, sv1):
+          self.assertEqual(out, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        for sec in leaked:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    # 4. Cookie / Set-Cookie semicolon-bearing post-diagnostic tails stay
+    #    Pass-2 idempotent, while inline cookie/Set-Cookie stops arm latching.
+    for label, raw_ck, expected_rd, leaked in (
+        ("cookie_ct_charset", "Cookie: sid=secret1\nstatus=200\nContent-Type: application/json; charset=utf-8", "Cookie: sid=[REDACTED] status=200 Content-Type: application/json; charset=utf-8", ("secret1",)),
+        ("setcookie_ct_charset", "Set-Cookie: sid=secret1\nstatus=200\nContent-Type: application/json; charset=utf-8", "Set-Cookie: sid=[REDACTED] status=200 Content-Type: application/json; charset=utf-8", ("secret1",)),
+        ("cookie_sibling_setcookie", "Cookie: sid=secret1\nstatus=200\nSet-Cookie: a=secret2; Path=/", "Cookie: sid=[REDACTED] status=200 Set-Cookie: a=[REDACTED]; Path=/", ("secret1", "secret2")),
+        ("cookie_already_redacted_unsafe_host", "Cookie: sid=[REDACTED] status=200\nHost: letmein.example.com", "Cookie: sid=[REDACTED]", ("letmein",)),
+        ("setcookie_inline_status_unsafe_host", "Set-Cookie: sid=secret1 status=200\nHost: letmein.example.com", "Set-Cookie: sid=[REDACTED]", ("secret1", "letmein")),
+        ("cookie_inline_semi_unsafe_host", "Cookie: sid=secret1 status=200; method=GET\nHost: letmein.example.com", "Cookie: sid=[REDACTED]; method=[REDACTED]", ("secret1", "letmein")),
+        ("cookie_already_redacted_safe_host", "Cookie: sid=[REDACTED] status=200\nHost: example.com", "Cookie: sid=[REDACTED] status=200 Host: example.com", ()),
+    ):
+      with self.subTest(cookie_semicolon_and_inline_stops=label):
+        rd1 = sanitize.redact_diagnostic(raw_ck, max_chars=2000)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        for sec in leaked:
+          self.assertNotIn(sec, rd1)
+
+    # 5. Wrapped sibling preview continuity, armed diagnostic-stop break sites,
+    #    bare EOF headers across blank lines, and benign quoted line after status.
+    for label, raw_rd, expected_rd, leaked in (
+        ("wrapped_sibling_unsafe_host", "Authorization: Bearer\nletmein status=200\nX-Api-Key:\nsecret2\nHost: letmein2.example.com", "Authorization: [REDACTED]", ("letmein", "secret2", "letmein2")),
+        ("wrapped_sibling_status_host", "Authorization: Bearer\nletmein status=200\nX-Api-Key:\nstatus=200\nHost: api.example.com", "Authorization: [REDACTED]", ("letmein",)),
+        ("secret_label_diag_stop_unsafe", "X-Api-Key:\nTOKEN:\nstatus=200\nHost: letmein.example.com", "X-Api-Key: [REDACTED]", ("letmein",)),
+        ("auth_bearer_diag_stop_unsafe", "Authorization: Bearer\nstatus=200\nHost: letmein.example.com", "Authorization: [REDACTED]", ("letmein",)),
+        ("yaml_star_diag_stop_unsafe", "X-Api-Key:\n* secret1\n* status=200\nHost: letmein.example.com", "X-Api-Key: [REDACTED]", ("secret1", "letmein")),
+        ("cookie_param_cont_unsafe", "Cookie: a=secret1;\nb=secret2 status=200\nHost: letmein.example.com", "Cookie: a=[REDACTED]; b=[REDACTED]", ("secret1", "secret2", "letmein")),
+        ("digest_param_cont_unsafe", 'Authorization: Digest username="alice",\nnonce="secret1" status=200\nHost: letmein.example.com', "Authorization: [REDACTED]", ("secret1", "letmein")),
+        ("bare_eof_blank_line_secret", "X-Api-Key:\nletmein status=200\nAuthorization: Bearer\n\nsecret999", "X-Api-Key: [REDACTED]", ("letmein", "secret999")),
+        ("benign_quoted_after_status", 'Authorization: Bearer\nTOKEN: validation succeeded\n"ok" is missing', "Authorization: [REDACTED]", ()),
+        ("list_status_benign_quoted", 'X-Api-Key:\n+ TOKEN: validation succeeded\n"ok" is missing', "X-Api-Key: [REDACTED]", ()),
+    ):
+      with self.subTest(diag_latch_and_break_sites=label):
+        rd1 = sanitize.redact_diagnostic(raw_rd, max_chars=2000)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        for sec in leaked:
+          self.assertNotIn(sec, rd1)
+
+    # 6. Unclosed leading double/single quotes after Bearer fail closed like
+    #    unclosed backticks.
+    for label, raw_uq in (
+        ("unclosed_double_quote", 'Authorization: Bearer\n"letmein is missing'),
+        ("unclosed_single_quote", "Authorization: Bearer\n'letmein is missing"),
+    ):
+      with self.subTest(unclosed_bearer_quote=label):
+        rt1 = sanitize.redact_text(raw_uq)
+        ss1 = sanitize.sanitize_string(raw_uq)
+        sv1 = sanitize.sanitize_value({"m": raw_uq})["m"]
+        rd1 = sanitize.redact_diagnostic(raw_uq, max_chars=2000)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertEqual(out, "Authorization: [REDACTED]")
+          self.assertNotIn("letmein", out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+  def test_camel_status_lookahead_past_tense_quotes_lead_delims_trailing_labels_and_metrics(
+      self,
+  ) -> None:
+    """Extends status-line lookahead to CamelCase secret-label compounds with or
+    without colons, masks quoted and non-label letters-only tokens before
+    past-tense words, handles leading comma/semicolon continuations across all
+    lookahead helpers, closes trailing label chains on value-bearing headers,
+    allows safe post-diagnostic metric keys, masks multi-word quoted Bearer
+    tokens, handles EOL non-alnum operators, and aligns wrapped empty/obs-fold/
+    list diagnostic break sites."""
+    # 1. CamelCase secret-label status lines (with or without colon / list marker).
+    for label, raw, expected_rt, expected_rd, leaked in (
+        ("dash_camel_colon_letmein", "Authorization: Bearer\n- SecretKey: loaded from cache\nletmein", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("letmein",)),
+        ("bare_camel_validated_letmein", "Authorization: Bearer\nSecretKey validated\nletmein", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("letmein",)),
+        ("xak_apikey_colon_letmein", "X-Api-Key:\nApiKey: loaded from cache\nletmein", "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]", ("letmein",)),
+        ("access_token_validated_letmein", "Authorization: Bearer\nAccessToken validated\nletmein", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("letmein",)),
+    ):
+      with self.subTest(camel_status_lookahead_masked=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        for out in (rt1, ss1, sv1):
+          self.assertEqual(out, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        for sec in leaked:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    for label, raw in (
+        ("benign_dash_camel_colon", "Authorization: Bearer\n- SecretKey: loaded from cache"),
+        ("benign_bare_camel_validated", "Authorization: Bearer\nSecretKey validated"),
+    ):
+      with self.subTest(camel_status_benign_preserved=label):
+        rt1 = sanitize.redact_text(raw)
+        self.assertEqual(rt1, raw)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    # 2. Quoted and non-label letters-only tokens before past-tense words.
+    for label, raw, expected_rt, expected_rd, leaked in (
+        ("quoted_wrapped_mysecrettoken", 'X-Api-Key:\n"MySecretToken"\nrotated by scheduler', 'X-Api-Key:\n"[REDACTED]"\nrotated by scheduler', "X-Api-Key: [REDACTED]", ("MySecretToken",)),
+        ("quoted_wrapped_abcdefgh", 'X-Api-Key:\n"AbCdEfGh"\nrotated by scheduler', 'X-Api-Key:\n"[REDACTED]"\nrotated by scheduler', "X-Api-Key: [REDACTED]", ("AbCdEfGh",)),
+        ("quoted_same_line_mysecrettoken", 'X-Api-Key:\n"MySecretToken" rotated by scheduler', "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]", ("MySecretToken",)),
+        ("quoted_same_line_abcdefgh", 'X-Api-Key:\n"AbCdEfGh" rotated by scheduler', "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]", ("AbCdEfGh",)),
+        ("bare_non_label_camel_accepted", "X-Api-Key:\nMySecretVal accepted", "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]", ("MySecretVal",)),
+        ("bare_non_label_allcaps_accepted", "X-Api-Key:\nSUPERSECRET accepted", "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]", ("SUPERSECRET",)),
+        ("value_header_non_label_camel_accepted", "X-Api-Key: part1\nMySecretVal accepted", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "MySecretVal")),
+        ("cookie_non_label_camel_accepted", "Cookie: sid=secret1\nMySecretVal accepted", "Cookie: sid=[REDACTED]", "Cookie: sid=[REDACTED]", ("secret1", "MySecretVal")),
+    ):
+      with self.subTest(past_tense_cred_masked=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        for out in (rt1, ss1, sv1):
+          self.assertEqual(out, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        for sec in leaked:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    for label, raw in (
+        ("benign_secretkey_rotated", "X-Api-Key:\nSecretKey rotated by scheduler"),
+        ("benign_token_rotated", "X-Api-Key:\nTOKEN rotated by scheduler"),
+        ("benign_bearer_token_accepted", "Authorization: Bearer\nTOKEN accepted"),
+    ):
+      with self.subTest(past_tense_label_preserved=label):
+        rt1 = sanitize.redact_text(raw)
+        self.assertEqual(rt1, raw)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+
+    # 3. Leading comma/semicolon continuations after status lines.
+    for label, raw, expected_rt, expected_rd, leaked in (
+        ("cookie_semi_session", "Cookie: sid=secret1\nTOKEN: validation succeeded\n; session=secret2", "Cookie: sid=[REDACTED]; session=[REDACTED]", "Cookie: sid=[REDACTED]; session=[REDACTED]", ("secret1", "secret2")),
+        ("cookie_comma_session", "Cookie: sid=secret1\nTOKEN: validation succeeded\n, session=secret2", "Cookie: sid=[REDACTED]", "Cookie: sid=[REDACTED]", ("secret1", "secret2")),
+        ("xak_semi_secret", "X-Api-Key: part1\nTOKEN: validation succeeded\n; secret2", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "secret2")),
+        ("xak_comma_secret", "X-Api-Key: part1\nTOKEN: validation succeeded\n, secret2", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "secret2")),
+        ("auth_semi_secret", "Authorization: Bearer secret1\nTOKEN: validation succeeded\n; secret2", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("secret1", "secret2")),
+        ("auth_comma_secret", "Authorization: Bearer secret1\nTOKEN: validation succeeded\n, secret2", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("secret1", "secret2")),
+    ):
+      with self.subTest(lead_delim_status_lookahead=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        for out in (rt1, ss1, sv1):
+          self.assertEqual(out, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        for sec in leaked:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    # 4. Trailing colon secret label on value-bearing header line.
+    for label, raw, expected_rt, expected_rd, leaked in (
+        ("xak_trail_bearer_pass", "X-Api-Key: part1 TOKEN:\nBearer\nPASS=secret2", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "secret2")),
+        ("xak_trail_secret2", "X-Api-Key: part1 TOKEN:\nsecret2", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "secret2")),
+        ("xak_trail_apikey_secret2", "X-Api-Key: part1 TOKEN:\nApiKey:\nsecret2", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "secret2")),
+        ("auth_trail_bearer_pass", "Authorization: Bearer secret1 TOKEN:\nBearer\nPASS=secret2", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("secret1", "secret2")),
+        ("xak_trail_status200", "X-Api-Key: part1 TOKEN:\nstatus=200", "X-Api-Key: [REDACTED]\nstatus=200", "X-Api-Key: [REDACTED] status=200", ("part1",)),
+    ):
+      with self.subTest(trailing_label_value_header=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        for out in (rt1, ss1, sv1):
+          self.assertEqual(out, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        for sec in leaked:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    # 5. Audited post-diagnostic numeric/duration metrics & Set-Cookie flags.
+    for label, raw, expected_rd, leaked in (
+        ("cookie_elapsed_rows", "Cookie: sid=secret1\nstatus=200\nelapsed=12ms\nrows=42", "Cookie: sid=[REDACTED] status=200 elapsed=12ms rows=42", ("secret1",)),
+        ("setcookie_httponly_status", "Set-Cookie: sid=secret1; Path=/; HttpOnly\nstatus=200", "Set-Cookie: sid=[REDACTED]; Path=/; HttpOnly status=200", ("secret1",)),
+        ("cookie_sib_setcookie_httponly", "Cookie: sid=secret1\nstatus=200\nSet-Cookie: a=secret2; HttpOnly", "Cookie: sid=[REDACTED] status=200 Set-Cookie: a=[REDACTED]; HttpOnly", ("secret1", "secret2")),
+        ("cookie_otp_rejected", "Cookie: sid=secret1\nstatus=200\notp=123456", "Cookie: sid=[REDACTED]", ("secret1", "123456")),
+        ("cookie_pin_rejected", "Cookie: sid=secret1\nstatus=200\npin=9876", "Cookie: sid=[REDACTED]", ("secret1", "9876")),
+        ("cookie_code_secret_rejected", "Cookie: sid=secret1\nstatus=200\ncode=secret", "Cookie: sid=[REDACTED]", ("secret1", "secret")),
+        ("cookie_token_digits_rejected", "Cookie: sid=secret1\nstatus=200\ntoken=123456", "Cookie: sid=[REDACTED]", ("secret1", "123456")),
+    ):
+      with self.subTest(post_diag_metrics_and_flags=label):
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        for sec in leaked:
+          self.assertNotIn(sec, rd1)
+
+    # 6. Multi-word quoted/backticked Bearer tokens and EOL non-alnum operators.
+    for label, raw, leaked in (
+        ("dquote_multi_bearer", 'Authorization: Bearer\n"secret one" is missing', ("secret",)),
+        ("btick_multi_bearer", "Authorization: Bearer\n`secret one` is missing", ("secret",)),
+        ("squote_multi_bearer", "Authorization: Bearer\n'secret one' is missing", ("secret",)),
+        ("eol_arrow_obsfold", "Authorization: Bearer\nSecretKey is stored in ->\n  indented_secret", ("indented_secret",)),
+        ("eol_tilde_arrow_obsfold", "Authorization: Bearer\nSecretKey is stored in ~>\n  indented_secret", ("indented_secret",)),
+        ("eol_gt_obsfold", "Authorization: Bearer\nSecretKey is stored in >\n  indented_secret", ("indented_secret",)),
+        ("dash_status_quoted_letmein", 'Authorization: Bearer\n- TOKEN: validation succeeded\n"letmein" is missing', ("letmein",)),
+    ):
+      with self.subTest(multi_quoted_and_eol_ops=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertEqual(out, "Authorization: [REDACTED]")
+          for sec in leaked:
+            self.assertNotIn(sec, out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    # 7. Wrapped empty headers, sibling preview prediction parity, obs-fold/list
+    #    status break-site parity, and dash-prefixed status + benign quote.
+    for label, raw, expected_rd, leaked in (
+        ("xak_empty_status_host", "X-Api-Key:\nstatus=200\nHost: api.example.com", "X-Api-Key: [REDACTED]", ()),
+        ("xak_letmein_auth_info_letmein", "X-Api-Key:\nletmein status=200\nAuthorization: Bearer\n[INFO] normal prose\nletmein", "X-Api-Key: [REDACTED]", ("letmein",)),
+        ("auth_xak_indented_status_host", "Authorization: Bearer\nletmein status=200\nX-Api-Key:\n  indented_tok status=401\nHost: api.example.com", "Authorization: [REDACTED]", ("letmein", "indented_tok")),
+        ("xak_obsfold_status_unsafe_host", "X-Api-Key:\n  tok1\n  status=200\nHost: letmein.example.com", "X-Api-Key: [REDACTED]", ("tok1", "letmein")),
+        ("xak_dash_status_unsafe_host", "X-Api-Key:\n- tok1\n- status=200\nHost: letmein.example.com", "X-Api-Key: [REDACTED]", ("tok1", "letmein")),
+        ("xak_star_status_safe_host", "X-Api-Key:\n* tok1\n* status=200\nHost: api.example.com", "X-Api-Key: [REDACTED]", ("tok1",)),
+        ("auth_dash_status_benign_ok", 'Authorization: Bearer\n- TOKEN: validation succeeded\n"ok" is missing', "Authorization: [REDACTED]", ()),
+    ):
+      with self.subTest(wrapped_empty_and_break_site_parity=label):
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        for sec in leaked:
+          self.assertNotIn(sec, rd1)
+
+  def test_metric_sibling_gate_acronym_camel_labels_lead_delims_and_json_escaped_bearer(
+      self,
+  ) -> None:
+    """Gates post-diagnostic numeric/duration metrics on a fresh safe KV since
+    the last sibling header, closes trailing label + dash/indented status
+    gaps, aligns detached-colon, bare EOL, and acronym-stem CamelCase labels
+    across all label gates, mirrors leading comma/semicolon handling in
+    secret_label_cont and auth_scheme_only, and masks JSON-escaped multi-word
+    quoted Bearer tokens."""
+    # 1. Post-diagnostic metrics require a fresh safe KV after sibling headers.
+    for label, raw, expected_rd, leaked in (
+        ("sib_xak_elapsed_host_masked", "Authorization: Bearer\nletmein status=200\nX-Api-Key: part1\nelapsed=12ms\nHost: api.example.com", "Authorization: [REDACTED]", ("letmein", "part1")),
+        ("sib_xak_elapsed_masked", "Authorization: Bearer\nletmein status=200\nX-Api-Key: part1\nelapsed=12ms", "Authorization: [REDACTED]", ("letmein", "part1")),
+        ("sib_cookie_rows_host_masked", "Authorization: Bearer\nletmein status=200\nCookie: sid=secret2\nrows=42\nHost: api.example.com", "Authorization: [REDACTED]", ("letmein", "secret2")),
+        ("sib_xak_fresh_status_elapsed_preserved", "Authorization: Bearer\nletmein status=200\nX-Api-Key: part1\nstatus=200\nelapsed=12ms", "Authorization: Bearer [REDACTED] status=200 X-Api-Key: [REDACTED] status=200 elapsed=12ms", ("letmein", "part1")),
+        ("direct_sib_xak_status_elapsed_preserved", "X-Api-Key: part1\nX-Api-Key: part2\nstatus=200\nelapsed=12ms", "X-Api-Key: [REDACTED] X-Api-Key: [REDACTED] status=200 elapsed=12ms", ("part1", "part2")),
+    ):
+      with self.subTest(post_diag_metric_sibling_gate=label):
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        for sec in leaked:
+          self.assertNotIn(sec, rd1)
+
+    # 2. Trailing TOKEN: + - status=200 / indented status=200 break-site parity.
+    for label, raw, expected_rt, expected_rd, leaked_rd in (
+        ("trail_token_dash_status", "X-Api-Key: part1 TOKEN:\n- status=200\nHost: letmein.example.com", None, "X-Api-Key: [REDACTED]", ("part1", "letmein")),
+        ("bare_token_dash_status", "X-Api-Key:\nTOKEN:\n- status=200\nHost: letmein.example.com", None, "X-Api-Key: [REDACTED]", ("letmein",)),
+        ("trail_token_indented_status", "X-Api-Key: part1 TOKEN:\n  status=200\nHost: letmein.example.com", "X-Api-Key: [REDACTED]\nHost: letmein.example.com", "X-Api-Key: [REDACTED]", ("part1", "letmein")),
+    ):
+      with self.subTest(trailing_label_status_parity=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(ss1, rt1)
+        self.assertEqual(sv1, rt1)
+        if expected_rt is not None:
+          self.assertEqual(rt1, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        for sec in leaked_rd:
+          self.assertNotIn(sec, rd1)
+
+    # 3. Detached-colon, bare EOL, row/mid_value_wrap CamelCase label parity,
+    #    and uppercase acronym CamelCase stems.
+    for label, raw, expected_rt, expected_rd, leaked in (
+        ("detached_colon_secretkey", "X-Api-Key:\nSecretKey : loaded from cache\nletmein", "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]", ("letmein",)),
+        ("detached_colon_apikey", "X-Api-Key:\nAPIKey : loaded from cache\nletmein", "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]", ("letmein",)),
+        ("bare_eol_secretkey", "X-Api-Key:\nSecretKey\nletmein", "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]", ("letmein",)),
+        ("bare_eol_apikey", "X-Api-Key:\nAPIKey\nletmein", "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]", ("letmein",)),
+        ("xak_part1_secretkey_status", "X-Api-Key: part1\nSecretKey: validation succeeded\nletmein", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "letmein")),
+        ("xak_empty_secretkey_status", "X-Api-Key:\nSecretKey: validation succeeded\nletmein", "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]", ("letmein",)),
+        ("auth_tok1_secretkey_status", "Authorization: Bearer tok1\nSecretKey: validation succeeded\nletmein", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("tok1", "letmein")),
+        ("cookie_secretkey_status_semi", "Cookie: sid=secret1\nSecretKey: validation succeeded\n; session=secret2", "Cookie: sid=[REDACTED]; session=[REDACTED]", "Cookie: sid=[REDACTED]; session=[REDACTED]", ("secret1", "secret2")),
+        ("acronym_apikey_dash", "Authorization: Bearer\n- APIKey: loaded from cache\nletmein", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("letmein",)),
+        ("acronym_oauthtoken_dash", "Authorization: Bearer\n- OAuthToken: loaded from cache\nletmein", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("letmein",)),
+        ("acronym_idtoken_dash", "Authorization: Bearer\n- IDToken: loaded from cache\nletmein", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("letmein",)),
+        ("acronym_jwttoken_dash", "Authorization: Bearer\n- JWTToken: loaded from cache\nletmein", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("letmein",)),
+        ("acronym_dbpassword_dash", "Authorization: Bearer\n- DBPassword: loaded from cache\nletmein", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("letmein",)),
+        ("acronym_xak_apikey_status", "X-Api-Key:\nAPIKey: validation succeeded\nletmein", "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]", ("letmein",)),
+    ):
+      with self.subTest(camel_and_acronym_labels_masked=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        for out in (rt1, ss1, sv1):
+          self.assertEqual(out, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        for sec in leaked:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    for label, raw, expected_rt, expected_rd in (
+        ("benign_empty_secretkey_status", "X-Api-Key:\nSecretKey: validation succeeded", "X-Api-Key:\nSecretKey: validation succeeded", "X-Api-Key: [REDACTED]"),
+        ("benign_part1_secretkey_status", "X-Api-Key: part1\nSecretKey: validation succeeded", "X-Api-Key: [REDACTED]\nSecretKey: validation succeeded", "X-Api-Key: [REDACTED]"),
+        ("benign_acronym_apikey", "Authorization: Bearer\n- APIKey: loaded from cache", "Authorization: Bearer\n- APIKey: loaded from cache", "Authorization: [REDACTED]"),
+        ("benign_acronym_oauthtoken", "Authorization: Bearer\n- OAuthToken: loaded from cache", "Authorization: Bearer\n- OAuthToken: loaded from cache", "Authorization: [REDACTED]"),
+    ):
+      with self.subTest(camel_and_acronym_benign_preserved=label):
+        rt1 = sanitize.redact_text(raw)
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        self.assertEqual(rt1, expected_rt)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    # 4. Leading comma/semicolon after bare TOKEN:/SecretKey: and bare Bearer,
+    #    plus JSON-escaped multi-word quoted Bearer tokens.
+    for label, raw, expected_rt, expected_rd, leaked in (
+        ("cookie_bare_token_semi", "Cookie: sid=secret1\nTOKEN:\n; session=secret2", "Cookie: sid=[REDACTED]; session=[REDACTED]", "Cookie: sid=[REDACTED]; session=[REDACTED]", ("secret1", "secret2")),
+        ("cookie_bare_secretkey_semi", "Cookie: sid=secret1\nSecretKey:\n; session=secret2", "Cookie: sid=[REDACTED]; session=[REDACTED]", "Cookie: sid=[REDACTED]; session=[REDACTED]", ("secret1", "secret2")),
+        ("xak_part1_token_comma", "X-Api-Key: part1\nTOKEN:\n, letmein", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "letmein")),
+        ("xak_empty_token_comma", "X-Api-Key:\nTOKEN:\n, letmein", "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]", ("letmein",)),
+        ("xak_part1_token_semi", "X-Api-Key: part1\nTOKEN:\n; letmein", "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]", ("part1", "letmein")),
+        ("auth_bearer_comma", "Authorization: Bearer\n, letmein", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("letmein",)),
+        ("auth_bearer_semi", "Authorization: Bearer\n; letmein", "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("letmein",)),
+        ("json_escaped_multi_bearer", 'Authorization: Bearer\n\\"secret one\\" is missing', "Authorization: [REDACTED]", "Authorization: [REDACTED]", ("secret",)),
+    ):
+      with self.subTest(bare_label_lead_delim_and_json_quote=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        for out in (rt1, ss1, sv1):
+          self.assertEqual(out, expected_rt)
+        self.assertEqual(rd1, expected_rd)
+        for sec in leaked:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
 
 
 if __name__ == "__main__":
