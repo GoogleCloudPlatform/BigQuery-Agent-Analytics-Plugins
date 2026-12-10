@@ -144,24 +144,87 @@ jobs:
 
   release:
     name: Draft the release
+    if: github.repository == 'GoogleCloudPlatform/BigQuery-Agent-Analytics-Plugins'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     needs: [verify, build]
     permissions:
-      contents: write
+      contents: read
+      id-token: write
     env:
       VERSION: ${{ needs.verify.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: mod-release
           path: out
 
-      - name: Draft a pre-release with the archive and its checksum
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3.0.0
+        with:
+          workload_identity_provider: "projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github"
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db  # v3.0.1
+
+      - name: Stage release archive and trigger OSS Exit Gate draft pre-release
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          AR_PROJECT: oss-exit-gate-prod
+          AR_LOCATION: us
+          AR_REPO: bq-agent-analytics-plugins--githubreleases
+          PACKAGE_NAME: bq-agent-analytics-plugins
+          MANIFEST_BUCKET: gs://oss-exit-gate-prod-projects-bucket/bq-agent-analytics-plugins/githubreleases/manifests
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" --draft --prerelease --latest=false \
-            --title "Coding-agent mod ${VERSION}" \
-            --notes "The coding-agent mod (plugins/claude_code_mod) at ${VERSION}, early access. Install it from the bqaa-tracing marketplace; organizations deploying a folder copy this archive and check it against SHA256SUMS." \
-            out/*.tar.gz out/SHA256SUMS
+          set -euo pipefail
+          umask 077
+          stage_dir="$(mktemp -d "${RUNNER_TEMP}/exit-gate-stage.XXXXXX")"
+          manifest_file="${RUNNER_TEMP}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+          trap 'rm -rf "${stage_dir}" "${manifest_file}"' EXIT
+
+          cp -p out/*.tar.gz out/SHA256SUMS "${stage_dir}/"
+          printf '%s\n' "The coding-agent mod (plugins/claude_code_mod) at ${VERSION}, early access. Install it from the bqaa-tracing marketplace; organizations deploying a folder copy this archive and check it against SHA256SUMS." > "${stage_dir}/EXIT_GATE_CHANGELOG"
+
+          base_ver="$(printf '%s' "${VERSION}" | tr '[:upper:]/+' '[:lower:]--' | sed 's/^[^a-z0-9]*//; s/[^a-z0-9._-]/-/g; s/[^a-z0-9]*$//')"
+          base_ver="${base_ver:-0.0.0}"
+          staging_version="${base_ver}-r${RUN_ID}-${RUN_ATTEMPT}"
+
+          gcloud artifacts generic upload \
+            --project="${AR_PROJECT}" \
+            --location="${AR_LOCATION}" \
+            --repository="${AR_REPO}" \
+            --package="${PACKAGE_NAME}" \
+            --version="${staging_version}" \
+            --source-directory="${stage_dir}"
+
+          jq -n \
+            --arg pkg "${PACKAGE_NAME}" \
+            --arg ver "${staging_version}" \
+            --arg tag "${TAG_NAME}" \
+            --arg title "Coding-agent mod ${VERSION}" \
+            '{
+              publish_all: false,
+              publishing_groups: [
+                {
+                  packages: [
+                    { name: $pkg, version: $ver }
+                  ]
+                }
+              ],
+              registry_config: {
+                github_releases: {
+                  name: $title,
+                  tag: $tag,
+                  is_draft: true,
+                  is_prerelease: true,
+                  is_latest: false
+                }
+              }
+            }' > "${manifest_file}"
+
+          unset CLOUDSDK_CORE_PROJECT
+          gcloud storage cp --if-generation-match=0 \
+            "${manifest_file}" \
+            "${MANIFEST_BUCKET}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
