@@ -19,9 +19,12 @@ Uses only the Python standard library so it runs hermetically without pip
 installs or network access outside loopback.
 """
 
+from __future__ import annotations
+
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1043,6 +1046,576 @@ class TestCheckModReleaseSync(unittest.TestCase):
                 repo, env, args=["--repo", bad_repo, "--offline"]
             )
             self.assertEqual(rc, 2, f"expected rc=2 for {bad_repo}: {out}")
+
+
+class TestReleaseModWorkflow(unittest.TestCase):
+    """Validates .github/workflows/release-mod.yml Exit Gate release invariants."""
+
+    _WORKFLOW_PATH = _REPO_ROOT / ".github" / "workflows" / "release-mod.yml"
+    _AR_GENERIC_VER_RE = re.compile(
+        r"^[a-z0-9](?:[a-z0-9.+~:-]{0,126}[a-z0-9])?$"
+    )
+    _LITERAL_BLOCK_RE = re.compile(
+        r"^\|(?:([+-])([1-9])?|([1-9])([+-])?)?(?:\s+#.*)?$"
+    )
+    _DOUBLE_QUOTE_ESCAPES = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "0": "\0",
+        "b": "\b",
+        "f": "\f",
+        " ": " ",
+    }
+
+    @classmethod
+    def _parse_yaml_scalar(cls, raw: str) -> str:
+        """Parses a single-line YAML scalar (single/double quoted or unquoted)."""
+        s = raw.strip()
+        if not s:
+            return ""
+        if s[0] == "'":
+            buf: list[str] = []
+            i = 1
+            n = len(s)
+            while i < n:
+                if s[i] == "'":
+                    if i + 1 < n and s[i + 1] == "'":
+                        buf.append("'")
+                        i += 2
+                        continue
+                    rest = s[i + 1 :]
+                    if rest == "" or (
+                        rest[0].isspace()
+                        and (rest.lstrip() == "" or rest.lstrip().startswith("#"))
+                    ):
+                        return "".join(buf)
+                    return s
+                buf.append(s[i])
+                i += 1
+            return s
+        if s[0] == '"':
+            buf = []
+            i = 1
+            n = len(s)
+            while i < n:
+                ch = s[i]
+                if ch == "\\" and i + 1 < n:
+                    nxt = s[i + 1]
+                    buf.append(cls._DOUBLE_QUOTE_ESCAPES.get(nxt, nxt))
+                    i += 2
+                    continue
+                if ch == '"':
+                    rest = s[i + 1 :]
+                    if rest == "" or (
+                        rest[0].isspace()
+                        and (rest.lstrip() == "" or rest.lstrip().startswith("#"))
+                    ):
+                        return "".join(buf)
+                    return s
+                buf.append(ch)
+                i += 1
+            return s
+        if s.startswith("#"):
+            return ""
+        return re.sub(r"\s+#.*$", "", s).strip()
+
+    @staticmethod
+    def _finalize_block_scalar(lines_buf: list[str], chomp: str) -> str:
+        buf = list(lines_buf)
+        if chomp == "-":
+            while buf and buf[-1] == "":
+                buf.pop()
+            return "\n".join(buf)
+        if chomp == "+":
+            if not buf:
+                return ""
+            return "\n".join(buf) + "\n"
+        while buf and buf[-1] == "":
+            buf.pop()
+        if not buf:
+            return ""
+        return "\n".join(buf) + "\n"
+
+    @classmethod
+    def _release_job_lines(cls, text: str | None = None) -> list[str]:
+        raw_text = (
+            cls._WORKFLOW_PATH.read_text(encoding="utf-8")
+            if text is None
+            else text
+        )
+        lines = raw_text.splitlines()
+        jobs_idx: int | None = None
+        jobs_indent = 0
+        for idx, line in enumerate(lines):
+            m_jobs = re.match(r"^([ ]*)jobs:(?:\s+#.*|\s*)$", line)
+            if m_jobs is not None:
+                jobs_idx = idx
+                jobs_indent = len(m_jobs.group(1))
+                break
+        if jobs_idx is None:
+            raise AssertionError("jobs: block not found in release-mod.yml")
+
+        job_child_indent: int | None = None
+        start: int | None = None
+        release_indent = 0
+        for idx in range(jobs_idx + 1, len(lines)):
+            line = lines[idx]
+            stripped = line.lstrip(" ")
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(stripped)
+            if indent <= jobs_indent:
+                break
+            if job_child_indent is None:
+                job_child_indent = indent
+            if indent == job_child_indent and re.match(
+                r"^release:(?:\s+#.*|\s*)$", stripped
+            ):
+                start = idx + 1
+                release_indent = indent
+                break
+        if start is None:
+            raise AssertionError("release job not found in release-mod.yml")
+
+        end = len(lines)
+        for idx in range(start, len(lines)):
+            line = lines[idx]
+            stripped = line.lstrip(" ")
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(stripped)
+            if indent <= release_indent:
+                end = idx
+                break
+        return lines[start:end]
+
+    @classmethod
+    def _parse_release_steps(cls, text: str | None = None) -> list[dict[str, str]]:
+        job_lines = cls._release_job_lines(text)
+        job_child_indent: int | None = None
+        steps_start: int | None = None
+        steps_indent = 0
+        for idx, line in enumerate(job_lines):
+            stripped = line.lstrip(" ")
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(stripped)
+            if job_child_indent is None:
+                job_child_indent = indent
+            if indent == job_child_indent and re.match(
+                r"^steps:(?:\s+#.*|\s*)$", stripped
+            ):
+                steps_start = idx + 1
+                steps_indent = indent
+                break
+        if steps_start is None:
+            raise AssertionError("steps: block not found in release job")
+
+        item_indent: int | None = None
+        raw_steps: list[list[str]] = []
+        current: list[str] = []
+        for line in job_lines[steps_start:]:
+            stripped = line.lstrip(" ")
+            if not stripped or stripped.startswith("#"):
+                if current:
+                    current.append(line)
+                continue
+            indent = len(line) - len(stripped)
+            is_seq_item = re.match(r"^-(?:[ \t]|$)", stripped) is not None
+            if item_indent is None:
+                if indent < steps_indent or not is_seq_item:
+                    break
+                item_indent = indent
+                current = [line]
+                continue
+            if indent < item_indent:
+                break
+            if indent == item_indent:
+                if is_seq_item:
+                    if current:
+                        raw_steps.append(current)
+                    current = [line]
+                    continue
+                break
+            if current:
+                current.append(line)
+        if current:
+            raw_steps.append(current)
+
+        assert item_indent is not None or not raw_steps
+        parsed: list[dict[str, str]] = []
+        for block in raw_steps:
+            assert item_indent is not None
+            entry: dict[str, str] = {"uses": "", "version": "", "run": ""}
+            step_lines: list[str] = []
+            key_indent: int | None = None
+            after_dash = block[0][item_indent + 1 :]
+            if after_dash.strip() and not after_dash.lstrip().startswith("#"):
+                pad = len(after_dash) - len(after_dash.lstrip(" "))
+                key_indent = item_indent + 1 + pad
+                step_lines.append((" " * key_indent) + after_dash[pad:])
+            step_lines.extend(block[1:])
+
+            in_with = False
+            with_indent = -1
+            with_child_indent: int | None = None
+            in_run = False
+            run_chomp = ""
+            run_block_indent: int | None = None
+            run_pending_blanks: list[str] = []
+            run_lines: list[str] = []
+
+            def _flush_run() -> None:
+                nonlocal in_run, run_chomp, run_block_indent
+                if run_block_indent is None:
+                    # Block scalar had no non-blank content lines; preserve
+                    # blank count for '+' chomping and drop for clip/strip.
+                    entry["run"] = cls._finalize_block_scalar(
+                        ["" for _ in run_pending_blanks], run_chomp
+                    )
+                else:
+                    entry["run"] = cls._finalize_block_scalar(
+                        run_lines, run_chomp
+                    )
+                in_run = False
+                run_chomp = ""
+                run_block_indent = None
+                run_pending_blanks.clear()
+                run_lines.clear()
+
+            i = 0
+            while i < len(step_lines):
+                raw = step_lines[i]
+                if in_run:
+                    if raw.strip() == "":
+                        if run_block_indent is None:
+                            run_pending_blanks.append(raw)
+                        else:
+                            run_lines.append(
+                                raw[run_block_indent:]
+                                if len(raw) > run_block_indent
+                                else ""
+                            )
+                        i += 1
+                        continue
+                    ln_indent = len(raw) - len(raw.lstrip(" "))
+                    if run_block_indent is None:
+                        assert key_indent is not None
+                        if ln_indent <= key_indent:
+                            _flush_run()
+                            continue
+                        run_block_indent = ln_indent
+                        for blank in run_pending_blanks:
+                            run_lines.append(
+                                blank[run_block_indent:]
+                                if len(blank) > run_block_indent
+                                else ""
+                            )
+                        run_pending_blanks.clear()
+                        run_lines.append(raw[run_block_indent:])
+                        i += 1
+                        continue
+                    if ln_indent >= run_block_indent:
+                        run_lines.append(raw[run_block_indent:])
+                        i += 1
+                        continue
+                    _flush_run()
+                    continue
+
+                stripped = raw.lstrip(" ")
+                if not stripped or stripped.startswith("#"):
+                    i += 1
+                    continue
+                ln_indent = len(raw) - len(stripped)
+                if key_indent is None:
+                    key_indent = ln_indent
+                if in_with:
+                    if ln_indent <= with_indent:
+                        in_with = False
+                        with_child_indent = None
+                    else:
+                        if with_child_indent is None:
+                            with_child_indent = ln_indent
+                        if ln_indent == with_child_indent:
+                            m_ver = re.match(
+                                r"^version:(?:[ \t]+(.*)|[ \t]*)$", stripped
+                            )
+                            if m_ver is not None:
+                                entry["version"] = cls._parse_yaml_scalar(
+                                    m_ver.group(1) or ""
+                                )
+                        i += 1
+                        continue
+
+                if ln_indent == key_indent:
+                    m_uses = re.match(r"^uses:(?:[ \t]+(.*)|[ \t]*)$", stripped)
+                    if m_uses is not None:
+                        entry["uses"] = cls._parse_yaml_scalar(
+                            m_uses.group(1) or ""
+                        )
+                        i += 1
+                        continue
+                    if re.match(r"^with:(?:\s+#.*|\s*)$", stripped) is not None:
+                        in_with = True
+                        with_indent = key_indent
+                        with_child_indent = None
+                        i += 1
+                        continue
+                    m_run = re.match(r"^run:(?:[ \t]+(.*)|[ \t]*)$", stripped)
+                    if m_run is not None:
+                        run_val = (m_run.group(1) or "").strip()
+                        m_blk = cls._LITERAL_BLOCK_RE.match(run_val)
+                        if m_blk is not None:
+                            run_chomp = m_blk.group(1) or m_blk.group(4) or ""
+                            ind_str = m_blk.group(2) or m_blk.group(3) or ""
+                            run_block_indent = (
+                                (key_indent + int(ind_str)) if ind_str else None
+                            )
+                            in_run = True
+                            run_pending_blanks.clear()
+                            run_lines.clear()
+                        else:
+                            entry["run"] = cls._parse_yaml_scalar(run_val)
+                        i += 1
+                        continue
+                i += 1
+
+            if in_run:
+                _flush_run()
+            parsed.append(entry)
+        return parsed
+
+    def _assert_setup_gcloud_pinned_precedes_auth(
+        self, steps: list[dict[str, str]]
+    ) -> None:
+        sdk_indices = [
+            i for i, s in enumerate(steps)
+            if s["uses"].startswith("google-github-actions/setup-gcloud@")
+        ]
+        auth_indices = [
+            i for i, s in enumerate(steps)
+            if s["uses"].startswith("google-github-actions/auth@")
+        ]
+        self.assertEqual(len(sdk_indices), 1, f"expected 1 setup-gcloud step: {steps}")
+        self.assertEqual(len(auth_indices), 1, f"expected 1 auth step: {steps}")
+        sdk_idx = sdk_indices[0]
+        auth_idx = auth_indices[0]
+        self.assertLess(
+            sdk_idx,
+            auth_idx,
+            "setup-gcloud must run before google-github-actions/auth so the SDK "
+            "is installed before WIF credentials exist on disk",
+        )
+        sdk_version = steps[sdk_idx]["version"]
+        self.assertNotEqual(sdk_version.lower(), "latest")
+        self.assertRegex(
+            sdk_version,
+            r"^\d+\.\d+\.\d+$",
+            f"setup-gcloud version must be pinned to an explicit release, got {sdk_version!r}",
+        )
+
+    def test_setup_gcloud_pinned_precedes_auth(self):
+        self._assert_setup_gcloud_pinned_precedes_auth(self._parse_release_steps())
+
+    def test_live_base_ver_sanitizer_replaces_underscores_and_is_ar_valid(self):
+        steps = self._parse_release_steps()
+        run_scripts = [s["run"] for s in steps if "base_ver=" in s["run"]]
+        self.assertEqual(len(run_scripts), 1, "expected 1 release run script with base_ver")
+        run_script = run_scripts[0]
+        match = re.search(
+            r"^(base_ver=\".*\"\nbase_ver=\"\$\{base_ver:-0\.0\.0\}\"\nstaging_version=.*)$",
+            run_script,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(match, f"base_ver snippet not found in:\n{run_script}")
+        snippet = match.group(1)
+        cases = (
+            ("0.2.0", "0.2.0"),
+            ("0.2.0-rc.1", "0.2.0-rc.1"),
+            ("0.2.0_beta+meta", "0.2.0-beta-meta"),
+            ("___1.0_rc1___", "1.0-rc1"),
+            ("V1.2.3/Foo_Bar+Baz", "v1.2.3-foo-bar-baz"),
+            ("___", "0.0.0"),
+            ("0.2.0__rc_1", "0.2.0--rc-1"),
+        )
+        for raw_ver, expected_base in cases:
+            with self.subTest(version=raw_ver):
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "VERSION": raw_ver,
+                        "RUN_ID": "123456",
+                        "RUN_ATTEMPT": "1",
+                    }
+                )
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        snippet + '\nprintf "%s\\n%s" "$base_ver" "$staging_version"',
+                    ],
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                out_base, out_staging = proc.stdout.split("\n", 1)
+                self.assertEqual(out_base, expected_base)
+                self.assertNotIn("_", out_base)
+                self.assertRegex(out_base, self._AR_GENERIC_VER_RE)
+                self.assertEqual(out_staging, f"{expected_base}-r123456-1")
+                self.assertNotIn("_", out_staging)
+                self.assertRegex(out_staging, self._AR_GENERIC_VER_RE)
+
+    def test_parser_yaml_scalars_and_quoted_uses(self):
+        self.assertEqual(
+            self._parse_yaml_scalar("'google-github-actions/setup-gcloud@sha'  # v3.0.1"),
+            "google-github-actions/setup-gcloud@sha",
+        )
+        self.assertEqual(
+            self._parse_yaml_scalar('"google-github-actions/auth@sha" # v3.0.0'),
+            "google-github-actions/auth@sha",
+        )
+        self.assertEqual(
+            self._parse_yaml_scalar("'val # not a comment''s' # trailing"),
+            "val # not a comment's",
+        )
+        self.assertEqual(
+            self._parse_yaml_scalar('"a \\"b\\" # keep" # drop'),
+            'a "b" # keep',
+        )
+        self.assertEqual(
+            self._parse_yaml_scalar("593.0.0  # pinned"),
+            "593.0.0",
+        )
+        self.assertEqual(self._parse_yaml_scalar("# comment only"), "")
+        # Malformed quotes are preserved rather than silently truncated.
+        self.assertEqual(self._parse_yaml_scalar("'unterminated"), "'unterminated")
+        self.assertEqual(self._parse_yaml_scalar('"unterminated'), '"unterminated')
+        self.assertEqual(self._parse_yaml_scalar("'a'junk"), "'a'junk")
+
+        synthetic_ok = "\n".join(
+            [
+                "jobs:",
+                "  release:",
+                "    steps:",
+                "      - uses: 'google-github-actions/setup-gcloud@aaa'  # v3.0.1",
+                "        with:",
+                '          version: "593.0.0"  # pinned',
+                "      - name: Auth",
+                '        uses: "google-github-actions/auth@bbb"  # v3.0.0',
+            ]
+        )
+        steps_ok = self._parse_release_steps(synthetic_ok)
+        self._assert_setup_gcloud_pinned_precedes_auth(steps_ok)
+        self.assertEqual(steps_ok[0]["uses"], "google-github-actions/setup-gcloud@aaa")
+        self.assertEqual(steps_ok[0]["version"], "593.0.0")
+        self.assertEqual(steps_ok[1]["uses"], "google-github-actions/auth@bbb")
+
+        synthetic_dup = synthetic_ok + "\n" + "\n".join(
+            [
+                "      - name: Duplicate quoted setup-gcloud",
+                '        uses: "google-github-actions/setup-gcloud@ccc"',
+            ]
+        )
+        steps_dup = self._parse_release_steps(synthetic_dup)
+        with self.assertRaises(AssertionError):
+            self._assert_setup_gcloud_pinned_precedes_auth(steps_dup)
+
+    def test_parser_run_block_scalars_chomping_and_variable_indentation(self):
+        synthetic = "\n".join(
+            [
+                "jobs: # top-level jobs",
+                "    release: # target job",
+                "        steps: # 4-space job indentation",
+                "          - name: Strip chomp with keys after run",
+                "            run: |- # strip trailing blank lines",
+                "                # bash comment inside run",
+                "                echo first",
+                "",
+                "                echo second",
+                "",
+                "            env:",
+                "                FOO: bar",
+                "            uses: 'org/after-run@111'",
+                "          - name: Keep chomp and explicit indent indicator",
+                "            run: |+2",
+                "              echo keep",
+                "                indented_line",
+                "",
+                "          - name: Explicit indent before chomp and 12-space body",
+                "            run: |2-  # comment",
+                "              echo strip2",
+                "                nested",
+                "",
+                "          - name: Default clip chomp",
+                "            run: | # comment",
+                "                echo clip",
+                "",
+                "",
+                "          -",
+                "            name: Bare dash single-line run",
+                '            run: "echo hello # not a comment" # trailing',
+                "        outputs:",
+                "            ignored: true",
+                "    after_release:",
+                "        steps:",
+                "          - uses: google-github-actions/setup-gcloud@leaked",
+            ]
+        )
+        steps = self._parse_release_steps(synthetic)
+        self.assertEqual(len(steps), 5, steps)
+        self.assertEqual(
+            steps[0]["run"],
+            "# bash comment inside run\necho first\n\necho second",
+        )
+        self.assertEqual(steps[0]["uses"], "org/after-run@111")
+        self.assertEqual(steps[1]["run"], "echo keep\n  indented_line\n\n")
+        self.assertEqual(steps[2]["run"], "echo strip2\n  nested")
+        self.assertEqual(steps[3]["run"], "echo clip\n")
+        self.assertEqual(steps[4]["run"], "echo hello # not a comment")
+
+    def test_parser_with_scoping_comments_blanks_and_same_indent_steps(self):
+        synthetic = "\n".join(
+            [
+                "jobs:",
+                "  verify:",
+                "    steps:",
+                "      - run: echo ignored",
+                "  release:",
+                "    steps:",
+                "    - name: Same-indent step with nested uses inside with",
+                "      uses: 'google-github-actions/setup-gcloud@aaa'",
+                "      with:",
+                "",
+                "          # comment inside with block must not terminate with:",
+                "          uses: should-not-overwrite-step-uses",
+                "          nested:",
+                "            version: 0.0.0",
+                "          version: '593.0.0'  # pinned",
+                "      env:",
+                "          version: 9.9.9",
+                "    - name: Auth after same-indent step",
+                "      uses: google-github-actions/auth@bbb",
+                "    outputs:",
+                "      ver: 1",
+                "  publish:",
+                "    steps:",
+                "      - uses: google-github-actions/setup-gcloud@other-job",
+            ]
+        )
+        steps = self._parse_release_steps(synthetic)
+        self.assertEqual(len(steps), 2, steps)
+        self._assert_setup_gcloud_pinned_precedes_auth(steps)
+        self.assertEqual(steps[0]["uses"], "google-github-actions/setup-gcloud@aaa")
+        self.assertEqual(steps[0]["version"], "593.0.0")
+        self.assertEqual(steps[1]["uses"], "google-github-actions/auth@bbb")
 
 
 if __name__ == "__main__":
