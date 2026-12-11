@@ -209,12 +209,15 @@ package lives in the SDK repository; offline parity and hook tests run here in
 - **Mod**: push a `mod-vX.Y.Z` tag whose version is the one in
   `plugins/claude_code_mod/.claude-plugin/plugin.json`. The
   [`release-mod.yml`](.github/workflows/release-mod.yml) workflow verifies it
-  and drafts a GitHub release (initially marked pre-release) holding
-  `bigquery-agent-analytics-mod-X.Y.Z.tar.gz` and `SHA256SUMS`. Once
-  published (for example `mod-v0.1.0`, published as Latest), the served copy is
-  synced from that archive with `plugins/claude_code_mod/sync_dist.sh` and the
-  merge commit tagged `mod-dist-vX.Y.Z`, the ref for organizations that
-  register this repository as their marketplace.
+  and hands the staged archive (`bigquery-agent-analytics-mod-X.Y.Z.tar.gz`)
+  and `SHA256SUMS` off to OSS Exit Gate to create an asynchronous draft
+  pre-release on GitHub. Check the workflow's job summary for the staged
+  version and manifest URI, confirm the asynchronous draft pre-release and its
+  assets before publishing, and once published (for example `mod-v0.1.0`,
+  published as Latest), sync the served copy from that archive with
+  `plugins/claude_code_mod/sync_dist.sh` and tag the merge commit
+  `mod-dist-vX.Y.Z`, the ref for organizations that register this repository as
+  their marketplace.
 - **Tracing plugin**: released from the SDK repository as `tracing-vX.Y.Z`; its
   built copy is committed here after each release.
 

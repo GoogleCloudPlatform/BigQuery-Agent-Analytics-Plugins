@@ -25,17 +25,21 @@
 #   build    - build_dist.sh into bigquery-agent-analytics-mod-X.Y.Z/, a
 #              reproducible archive of it
 #              (bigquery-agent-analytics-mod-X.Y.Z.tar.gz) and SHA256SUMS.
-#   release  - stages the archive and SHA256SUMS in OSS Exit Gate Artifact
-#              Registry (bq-agent-analytics-plugins--githubreleases) and uploads
-#              a release manifest to trigger asynchronous DRAFT pre-release
-#              creation. Prerequisites: the OSS Exit Gate project must be
+#   release  - stages the archive, SHA256SUMS, and EXIT_GATE_CHANGELOG in OSS
+#              Exit Gate Artifact Registry
+#              (bq-agent-analytics-plugins--githubreleases) and uploads a
+#              release manifest to trigger asynchronous DRAFT pre-release
+#              creation. EXIT_GATE_CHANGELOG is consumed exclusively as the
+#              GitHub release notes body and is excluded from uploaded release
+#              assets. Prerequisites: the OSS Exit Gate project must be
 #              provisioned with a repository-scoped GitHub PAT and a registered
 #              builder matching this workflow path on @refs/tags/*. Moving or
 #              renaming .github/workflows/release-mod.yml will break WIF builder
 #              authorization until updated in the Exit Gate project config.
-#              After Exit Gate creates the draft pre-release, a maintainer publishes
-#              it, then syncs plugins/claude_code_dist/bigquery-agent-analytics-mod
-#              from the archive and bumps the catalog entry, and tags the
+#              Verify the job summary's staged version and manifest URI, confirm
+#              the asynchronous draft pre-release on GitHub before publishing
+#              it, then sync plugins/claude_code_dist/bigquery-agent-analytics-mod
+#              from the archive and bump the catalog entry, and tag the
 #              merged sync mod-dist-vX.Y.Z, the ref for organizations that
 #              register this repository as their marketplace
 #              (plugins/claude_code_dist/README.md has the routine). An
@@ -166,13 +170,15 @@ jobs:
           name: mod-release
           path: out
 
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db  # v3.0.1
+        with:
+          version: '593.0.0'
+
       - name: Authenticate to Google Cloud (OSS Exit Gate)
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3.0.0
         with:
           workload_identity_provider: "projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github"
-
-      - name: Set up Cloud SDK
-        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db  # v3.0.1
 
       - name: Stage release archive and trigger OSS Exit Gate draft pre-release
         env:
@@ -192,9 +198,11 @@ jobs:
           trap 'rm -rf "${stage_dir}" "${manifest_file}"' EXIT
 
           cp -p "out/bigquery-agent-analytics-mod-${VERSION}.tar.gz" out/SHA256SUMS "${stage_dir}/"
+          # EXIT_GATE_CHANGELOG is consumed by OSS Exit Gate exclusively as the
+          # GitHub release notes body and is excluded from uploaded release assets.
           printf '%s\n' "The coding-agent mod (plugins/claude_code_mod) at ${VERSION}, early access. Install it from the bqaa-tracing marketplace; organizations deploying a folder copy this archive and check it against SHA256SUMS." > "${stage_dir}/EXIT_GATE_CHANGELOG"
 
-          base_ver="$(printf '%s' "${VERSION}" | tr '[:upper:]/+' '[:lower:]--' | sed 's/^[^a-z0-9]*//; s/[^a-z0-9._-]/-/g; s/[^a-z0-9]*$//')"
+          base_ver="$(printf '%s' "${VERSION}" | tr '[:upper:]/+' '[:lower:]--' | sed 's/^[^a-z0-9]*//; s/[^a-z0-9.-]/-/g; s/[^a-z0-9]*$//')"
           base_ver="${base_ver:-0.0.0}"
           staging_version="${base_ver}-r${RUN_ID}-${RUN_ATTEMPT}"
 
