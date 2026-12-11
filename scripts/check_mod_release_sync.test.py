@@ -19,9 +19,12 @@ Uses only the Python standard library so it runs hermetically without pip
 installs or network access outside loopback.
 """
 
+from __future__ import annotations
+
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1043,6 +1046,166 @@ class TestCheckModReleaseSync(unittest.TestCase):
                 repo, env, args=["--repo", bad_repo, "--offline"]
             )
             self.assertEqual(rc, 2, f"expected rc=2 for {bad_repo}: {out}")
+
+
+class TestReleaseModWorkflow(unittest.TestCase):
+    """Validates .github/workflows/release-mod.yml Exit Gate release invariants."""
+
+    _WORKFLOW_PATH = _REPO_ROOT / ".github" / "workflows" / "release-mod.yml"
+    _AR_GENERIC_VER_RE = re.compile(
+        r"^[a-z0-9](?:[a-z0-9.+~:-]{0,126}[a-z0-9])?$"
+    )
+
+    @classmethod
+    def _release_job_lines(cls) -> list[str]:
+        lines = cls._WORKFLOW_PATH.read_text(encoding="utf-8").splitlines()
+        start = None
+        for idx, line in enumerate(lines):
+            if re.match(r"^  release:\s*$", line):
+                start = idx + 1
+                break
+        if start is None:
+            raise AssertionError("release job not found in release-mod.yml")
+        end = len(lines)
+        for idx in range(start, len(lines)):
+            if re.match(r"^  [A-Za-z0-9_-]+:\s*$", lines[idx]):
+                end = idx
+                break
+        return lines[start:end]
+
+    @classmethod
+    def _parse_release_steps(cls) -> list[dict[str, str]]:
+        job_lines = cls._release_job_lines()
+        steps_start = None
+        for idx, line in enumerate(job_lines):
+            if re.match(r"^    steps:\s*$", line):
+                steps_start = idx + 1
+                break
+        if steps_start is None:
+            raise AssertionError("steps: block not found in release job")
+        raw_steps: list[list[str]] = []
+        current: list[str] = []
+        for line in job_lines[steps_start:]:
+            if re.match(r"^      - ", line):
+                if current:
+                    raw_steps.append(current)
+                current = [line]
+            elif current:
+                current.append(line)
+        if current:
+            raw_steps.append(current)
+        parsed: list[dict[str, str]] = []
+        for block in raw_steps:
+            entry: dict[str, str] = {"uses": "", "version": "", "run": ""}
+            in_with = False
+            in_run = False
+            run_lines: list[str] = []
+            for raw in block:
+                if in_run:
+                    if raw == "" or raw.startswith("          "):
+                        run_lines.append(raw[10:] if raw.startswith("          ") else "")
+                        continue
+                    in_run = False
+                stripped = raw.strip()
+                if stripped.startswith("- uses:"):
+                    entry["uses"] = stripped.split(":", 1)[1].strip().split("#", 1)[0].strip()
+                    in_with = False
+                elif stripped.startswith("uses:"):
+                    entry["uses"] = stripped.split(":", 1)[1].strip().split("#", 1)[0].strip()
+                    in_with = False
+                elif stripped == "with:":
+                    in_with = True
+                elif stripped == "run: |":
+                    in_with = False
+                    in_run = True
+                elif in_with and raw.startswith("          version:"):
+                    val = raw.split(":", 1)[1].strip().split("#", 1)[0].strip()
+                    entry["version"] = val.strip("'\"")
+                elif not raw.startswith("          "):
+                    in_with = False
+            entry["run"] = "\n".join(run_lines)
+            parsed.append(entry)
+        return parsed
+
+    def test_setup_gcloud_pinned_precedes_auth(self):
+        steps = self._parse_release_steps()
+        sdk_indices = [
+            i for i, s in enumerate(steps)
+            if s["uses"].startswith("google-github-actions/setup-gcloud@")
+        ]
+        auth_indices = [
+            i for i, s in enumerate(steps)
+            if s["uses"].startswith("google-github-actions/auth@")
+        ]
+        self.assertEqual(len(sdk_indices), 1, f"expected 1 setup-gcloud step: {steps}")
+        self.assertEqual(len(auth_indices), 1, f"expected 1 auth step: {steps}")
+        sdk_idx = sdk_indices[0]
+        auth_idx = auth_indices[0]
+        self.assertLess(
+            sdk_idx,
+            auth_idx,
+            "setup-gcloud must run before google-github-actions/auth so the SDK "
+            "is installed before WIF credentials exist on disk",
+        )
+        sdk_version = steps[sdk_idx]["version"]
+        self.assertNotEqual(sdk_version.lower(), "latest")
+        self.assertRegex(
+            sdk_version,
+            r"^\d+\.\d+\.\d+$",
+            f"setup-gcloud version must be pinned to an explicit release, got {sdk_version!r}",
+        )
+
+    def test_live_base_ver_sanitizer_replaces_underscores_and_is_ar_valid(self):
+        steps = self._parse_release_steps()
+        run_scripts = [s["run"] for s in steps if "base_ver=" in s["run"]]
+        self.assertEqual(len(run_scripts), 1, "expected 1 release run script with base_ver")
+        run_script = run_scripts[0]
+        match = re.search(
+            r"^(base_ver=\".*\"\nbase_ver=\"\$\{base_ver:-0\.0\.0\}\"\nstaging_version=.*)$",
+            run_script,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(match, f"base_ver snippet not found in:\n{run_script}")
+        snippet = match.group(1)
+        cases = (
+            ("0.2.0", "0.2.0"),
+            ("0.2.0-rc.1", "0.2.0-rc.1"),
+            ("0.2.0_beta+meta", "0.2.0-beta-meta"),
+            ("___1.0_rc1___", "1.0-rc1"),
+            ("V1.2.3/Foo_Bar+Baz", "v1.2.3-foo-bar-baz"),
+            ("___", "0.0.0"),
+            ("0.2.0__rc_1", "0.2.0--rc-1"),
+        )
+        for raw_ver, expected_base in cases:
+            with self.subTest(version=raw_ver):
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "VERSION": raw_ver,
+                        "RUN_ID": "123456",
+                        "RUN_ATTEMPT": "1",
+                    }
+                )
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        "-euo",
+                        "pipefail",
+                        "-c",
+                        snippet + '\nprintf "%s\\n%s" "$base_ver" "$staging_version"',
+                    ],
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                out_base, out_staging = proc.stdout.split("\n", 1)
+                self.assertEqual(out_base, expected_base)
+                self.assertNotIn("_", out_base)
+                self.assertRegex(out_base, self._AR_GENERIC_VER_RE)
+                self.assertEqual(out_staging, f"{expected_base}-r123456-1")
+                self.assertNotIn("_", out_staging)
+                self.assertRegex(out_staging, self._AR_GENERIC_VER_RE)
 
 
 if __name__ == "__main__":

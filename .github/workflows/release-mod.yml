@@ -170,7 +170,11 @@ jobs:
           name: mod-release
           path: out
 
-      - name: Set up Cloud SDK
+      # Install the pinned Cloud SDK before auth so no download/unpack runs while
+      # WIF credentials exist on disk. The unauthenticated warning annotation
+      # from setup-gcloud is expected; the auth step below exports
+      # CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE, which gcloud honors natively.
+      - name: Set up Cloud SDK (pinned version, BEFORE credentials exist)
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db  # v3.0.1
         with:
           version: '593.0.0'
