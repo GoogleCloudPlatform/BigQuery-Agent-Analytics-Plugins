@@ -25,7 +25,15 @@
 #   build    - build_dist.sh into bigquery-agent-analytics-mod-X.Y.Z/, a
 #              reproducible archive of it
 #              (bigquery-agent-analytics-mod-X.Y.Z.tar.gz) and SHA256SUMS.
-#   release  - a DRAFT pre-release with both files. A maintainer publishes
+#   release  - stages the archive and SHA256SUMS in OSS Exit Gate Artifact
+#              Registry (bq-agent-analytics-plugins--githubreleases) and uploads
+#              a release manifest to trigger asynchronous DRAFT pre-release
+#              creation. Prerequisites: the OSS Exit Gate project must be
+#              provisioned with a repository-scoped GitHub PAT and a registered
+#              builder matching this workflow path on @refs/tags/*. Moving or
+#              renaming .github/workflows/release-mod.yml will break WIF builder
+#              authorization until updated in the Exit Gate project config.
+#              After Exit Gate creates the draft pre-release, a maintainer publishes
 #              it, then syncs plugins/claude_code_dist/bigquery-agent-analytics-mod
 #              from the archive and bumps the catalog entry, and tags the
 #              merged sync mod-dist-vX.Y.Z, the ref for organizations that
@@ -149,7 +157,6 @@ jobs:
     timeout-minutes: 10
     needs: [verify, build]
     permissions:
-      contents: read
       id-token: write
     env:
       VERSION: ${{ needs.verify.outputs.version }}
@@ -184,7 +191,7 @@ jobs:
           manifest_file="${RUNNER_TEMP}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
           trap 'rm -rf "${stage_dir}" "${manifest_file}"' EXIT
 
-          cp -p out/*.tar.gz out/SHA256SUMS "${stage_dir}/"
+          cp -p "out/bigquery-agent-analytics-mod-${VERSION}.tar.gz" out/SHA256SUMS "${stage_dir}/"
           printf '%s\n' "The coding-agent mod (plugins/claude_code_mod) at ${VERSION}, early access. Install it from the bqaa-tracing marketplace; organizations deploying a folder copy this archive and check it against SHA256SUMS." > "${stage_dir}/EXIT_GATE_CHANGELOG"
 
           base_ver="$(printf '%s' "${VERSION}" | tr '[:upper:]/+' '[:lower:]--' | sed 's/^[^a-z0-9]*//; s/[^a-z0-9._-]/-/g; s/[^a-z0-9]*$//')"
@@ -224,7 +231,18 @@ jobs:
               }
             }' > "${manifest_file}"
 
+          manifest_uri="${MANIFEST_BUCKET}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
           unset CLOUDSDK_CORE_PROJECT
           gcloud storage cp --if-generation-match=0 \
             "${manifest_file}" \
-            "${MANIFEST_BUCKET}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+            "${manifest_uri}"
+
+          echo "Staged version: ${staging_version}"
+          echo "Manifest uploaded: ${manifest_uri}"
+          {
+            echo "### OSS Exit Gate release handoff"
+            echo "- Tag: \`${TAG_NAME}\` (title: \`Coding-agent mod ${VERSION}\`)"
+            echo "- Staged Artifact Registry version: \`${staging_version}\`"
+            echo "- Manifest uploaded: \`${manifest_uri}\`"
+            echo "- Note: Draft pre-release creation proceeds asynchronously via OSS Exit Gate."
+          } >> "${GITHUB_STEP_SUMMARY}"
