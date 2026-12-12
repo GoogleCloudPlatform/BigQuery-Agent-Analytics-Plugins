@@ -17722,7 +17722,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "X-Api-Key: deadbeefcafebabe\nTOKEN: validated\nstatus=200",
             ("deadbeefcafebabe",),
             "X-Api-Key: [REDACTED]\nTOKEN: validated\nstatus=200",
-            "X-Api-Key: [REDACTED] TOKEN: validated status=200",
+            "X-Api-Key: [REDACTED] status=200",
         ),
     ):
       with self.subTest(secret_forwarding_and_cache=label):
@@ -17730,8 +17730,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
         self.assertEqual(rt1, expected_rt)
         self.assertEqual(sanitize.redact_text(rt1), rt1)
-        if expected_rd != "X-Api-Key: [REDACTED] TOKEN: validated status=200":
-          self.assertEqual(rd1, expected_rd)
+        self.assertEqual(rd1, expected_rd)
         self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
         for sec in leaked:
           self.assertNotIn(sec, rt1)
@@ -18042,11 +18041,12 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("closed_wrapper_then_indented_line", "(Authorization: Bearer\ntok1 ), next_field\n  indented_line3", ("tok1",), "(Authorization: [REDACTED] ), next_field\n  indented_line3", "(Authorization: [REDACTED] ), next_field indented_line3"),
         ("dot_before_closed_wrapper_then_indent", "(Authorization: [REDACTED]. ), next_field\n  indented_line3", (), "(Authorization: [REDACTED]. ), next_field\n  indented_line3", "(Authorization: [REDACTED]. ), next_field indented_line3"),
         ("unmatched_paren_then_arrow_tok", "Authorization: Bearer\ntok1 )\n->\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
-        ("unmatched_paren_then_status_arrow", "Authorization: Bearer\ntok1 )\nstatus=200\n->\ntok2", ("tok1",), "Authorization: [REDACTED]\nstatus=200\n->\ntok2", "Authorization: [REDACTED]"),
-        ("unmatched_paren_then_status_prose", "Authorization: Bearer\ntok1 )\nstatus=200\nsome_secret_prose", ("tok1",), "Authorization: [REDACTED]\nstatus=200\nsome_secret_prose", "Authorization: [REDACTED]"),
+        ("unmatched_paren_then_status_arrow", "Authorization: Bearer\ntok1 )\nstatus=200\n->\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("unmatched_paren_then_status_prose", "Authorization: Bearer\ntok1 )\nstatus=200\nsome_secret_prose", ("tok1", "some_secret_prose"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("unmatched_paren_then_status_benign_prose", "Authorization: Bearer\ntok1 )\nstatus=200\nSome benign prose line.", ("tok1",), "Authorization: [REDACTED]\nstatus=200\nSome benign prose line.", "Authorization: [REDACTED]"),
         ("xak_unmatched_paren_then_arrow", "X-Api-Key: val1 )\n->\ntok2", ("val1", "tok2"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
-        ("xak_unmatched_paren_then_status_arrow", "X-Api-Key: val1 )\nstatus=200\n->\ntok2", ("val1",), "X-Api-Key: [REDACTED]\nstatus=200\n->\ntok2", "X-Api-Key: [REDACTED]"),
-        ("xak_unmatched_paren_then_status_prose", "X-Api-Key: val1 )\nstatus=200\nsecret_prose_line", ("val1",), "X-Api-Key: [REDACTED]\nstatus=200\nsecret_prose_line", "X-Api-Key: [REDACTED]"),
+        ("xak_unmatched_paren_then_status_arrow", "X-Api-Key: val1 )\nstatus=200\n->\ntok2", ("val1", "tok2"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("xak_unmatched_paren_then_status_prose", "X-Api-Key: val1 )\nstatus=200\nsecret_prose_line", ("val1", "secret_prose_line"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
         ("unmatched_paren_then_tok2", "Authorization: Bearer\ntok1 )\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
         ("line3_standalone_paren_then_arrow", "Authorization: Bearer\ntok1\n)\n->\ntok2", ("tok1",), "Authorization: [REDACTED]\n)\n->\ntok2", "Authorization: [REDACTED]"),
         ("setcookie_token_multichar_closer", "Set-Cookie: sid=secretA1\nTOKEN:\nsecretB2 }, next_field\nsecretB2 status=200", ("secretA1", "secretB2"), "Set-Cookie: sid=[REDACTED], [REDACTED] status=200", "Set-Cookie: sid=[REDACTED], [REDACTED] status=200"),
@@ -18119,6 +18119,390 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
       self.assertNotIn("tailsecret", op_out)
       self.assertEqual(sanitize.redact_text(op_out), op_out)
     self.assertLess(fw_times[1], 1.0)
+
+  def test_per_line_encloser_tracking_cookie_nameless_wrap_angle_arrows_and_marker_len(
+      self,
+  ) -> None:
+    """Tracks per-line quote-aware enclosing brackets monotonically in O(N)
+    without a 256-byte lookback cliff, preserves Cookie/Set-Cookie nameless
+    wrap idempotency, propagates mid_value_wrap_cont colon labels and reachable
+    strict_row_wrap echo absorption, unifies `>` vs `<=>`/`=>` handling, and
+    respects `_MAX_REDACTED_MARKER_LEN` for long custom redacted tags."""
+    # 1. Long >256-byte quoted unclosed '(' and >256-byte open '(' cliff cases.
+    long_x280 = "x" * 280
+    long_x245 = "x" * 245
+    ghp_sample = "ghp" + "_" + ("K" * 36)
+    gapi_env_prefix = "AIza" + "SyA12345678901234567890123_secret_key"
+    for label, raw, expect_rt, expect_rd, leaked in (
+        (
+            "long_quoted_unclosed_paren_over_256b",
+            f'msg="{long_x280} (" Authorization: Bearer\ntok1 ), more',
+            f'msg="{long_x280} (" Authorization: [REDACTED]',
+            f'msg="{long_x280} (" Authorization: [REDACTED]',
+            ("tok1", "more"),
+        ),
+        (
+            "long_open_paren_over_256b_preserved",
+            f"(a={long_x280} Authorization: Bearer\ntok1 ), status=200",
+            f"(a={long_x280} Authorization: [REDACTED] ), status=200",
+            f"(a={long_x280} Authorization: [REDACTED] ), status=200",
+            ("tok1",),
+        ),
+        (
+            "open_paren_cliff_across_earlier_redaction",
+            f"(token=a {long_x245} Authorization: Bearer\ntok1 ), status=200",
+            f"(token=[REDACTED] {long_x245} Authorization: [REDACTED] ), status=200",
+            f"(token=[REDACTED] {long_x245} Authorization: [REDACTED] ), status=200",
+            ("tok1",),
+        ),
+        (
+            "setcookie_nameless_val_semi_status_closer",
+            "Set-Cookie: sid=secA1;\nval1\n; status=200\nsecB2), status=200",
+            "Set-Cookie: sid=[REDACTED];\n[REDACTED]; status=[REDACTED]), status=200",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]; status=[REDACTED], status=[REDACTED]",
+            ("secA1", "val1", "secB2"),
+        ),
+        (
+            "cookie_nameless_val_semi_status_closer",
+            "Cookie: sid=secA1;\nval1\n; status=200\nsecB2), status=200",
+            "Cookie: sid=[REDACTED];\n[REDACTED]; status=[REDACTED]), status=200",
+            "Cookie: sid=[REDACTED]; [REDACTED]; status=[REDACTED]",
+            ("secA1", "val1", "secB2"),
+        ),
+        (
+            "mid_value_wrap_cont_colon_label_secret",
+            "X-Api-Key: part1\ntok2-> TOKEN:\nsecret3",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "tok2", "secret3"),
+        ),
+        (
+            "unmatched_paren_status_echoed_trace_id",
+            "Authorization: Bearer\ntok1 )\nstatus=200\ntrace_id=tok1",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("tok1",),
+        ),
+        (
+            "angle_bi_fat_arrow_eol_redacts_secret",
+            "<Authorization: Bearer\nabc<=>\nsecret2",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "secret2"),
+        ),
+        (
+            "angle_b64_eq_preserves_next_field",
+            "<Authorization: Bearer\nabc=> next_field",
+            "<Authorization: [REDACTED]> next_field",
+            "<Authorization: [REDACTED]> next_field",
+            ("abc",),
+        ),
+        (
+            "angle_b64_eq_preserves_status",
+            "<Authorization: Bearer\nabc=> status=401",
+            "<Authorization: [REDACTED]> status=401",
+            "<Authorization: [REDACTED]> status=401",
+            ("abc",),
+        ),
+        (
+            "trailing_spaced_gt_unmatched_idemp",
+            "Authorization: Bearer\ntok1 >\nstatus=200",
+            "Authorization: [REDACTED]\nstatus=200",
+            "Authorization: [REDACTED] status=200",
+            ("tok1",),
+        ),
+        (
+            "trailing_spaced_gt_unmatched_secret",
+            "Authorization: Bearer\ntok1 > secret2",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("tok1", "secret2"),
+        ),
+        (
+            "opened_angle_spaced_gt_preserves_next_field",
+            "<Authorization: Bearer\ntok1 > next_field",
+            "<Authorization: [REDACTED] > next_field",
+            "<Authorization: [REDACTED] > next_field",
+            ("tok1",),
+        ),
+        (
+            "long_custom_redacted_marker_over_40_chars",
+            "X-Api-Key: [REDACTED:custom-redaction-marker-tag-value-over-40-chars]\nletmein99",
+            "X-Api-Key: [REDACTED:custom-redaction-marker-tag-value-over-40-chars]\nletmein99",
+            "X-Api-Key: [REDACTED]",
+            (),
+        ),
+        (
+            "long_custom_redacted_marker_standalone_arrow",
+            "X-Api-Key: [REDACTED:custom-redaction-marker-tag-value-over-40-chars]\n->\ntok2",
+            "X-Api-Key: [REDACTED:custom-redaction-marker-tag-value-over-40-chars]\n->\ntok2",
+            "X-Api-Key: [REDACTED]",
+            (),
+        ),
+        (
+            "long_custom_redacted_marker_open_bracket_arrow",
+            "[X-Api-Key: [REDACTED:custom-redaction-marker-tag-value-over-40-chars]\n->\ntok2",
+            "[X-Api-Key: [REDACTED:custom-redaction-marker-tag-value-over-40-chars]\n->\ntok2",
+            "[X-Api-Key: [REDACTED]",
+            (),
+        ),
+        (
+            "lt_comparison_operator_before_fat_arrow",
+            "if latency < 5ms: Authorization: Bearer\nabc=> LEAKED_SECRET",
+            "if latency < 5ms: Authorization: [REDACTED]",
+            "if latency < 5ms: Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "lt_comparison_operator_over_256b_before_fat_arrow",
+            f"if latency < 5ms: {long_x280} Authorization: Bearer\nabc=> LEAKED_SECRET",
+            f"if latency < 5ms: {long_x280} Authorization: [REDACTED]",
+            f"if latency < 5ms: {long_x280} Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "lt_le_operator_not_encloser",
+            "if a<=5: Authorization: Bearer\nabc=> LEAKED_SECRET",
+            "if a<=5: Authorization: [REDACTED]",
+            "if a<=5: Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "lt_ne_operator_not_encloser",
+            "if a<>5: Authorization: Bearer\nabc=> LEAKED_SECRET",
+            "if a<>5: Authorization: [REDACTED]",
+            "if a<>5: Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "lt_shift_operator_not_encloser",
+            "if a<<2: Authorization: Bearer\nabc=> LEAKED_SECRET",
+            "if a<<2: Authorization: [REDACTED]",
+            "if a<<2: Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "earlier_env_span_with_paren_short",
+            "api_key=sec(ret123 Authorization: Bearer\ntok1 ), LEAKED_SECRET",
+            "api_key=[REDACTED] Authorization: [REDACTED]",
+            "api_key=[REDACTED] Authorization: [REDACTED]",
+            ("ret123", "tok1", "LEAKED_SECRET"),
+        ),
+        (
+            "earlier_env_span_with_paren_over_256b",
+            f"api_key=sec(ret123 {long_x280} Authorization: Bearer\ntok1 ), LEAKED_SECRET",
+            f"api_key=[REDACTED] {long_x280} Authorization: [REDACTED]",
+            f"api_key=[REDACTED] {long_x280} Authorization: [REDACTED]",
+            ("ret123", "tok1", "LEAKED_SECRET"),
+        ),
+        (
+            "earlier_cli_span_with_paren_over_256b",
+            f"--api-key=sec(ret123 {long_x280} Authorization: Bearer\ntok1 ), LEAKED_SECRET",
+            f"--api-key=[REDACTED] {long_x280} Authorization: [REDACTED]",
+            f"--api-key=[REDACTED] {long_x280} Authorization: [REDACTED]",
+            ("ret123", "tok1", "LEAKED_SECRET"),
+        ),
+        (
+            "earlier_header_trailing_single_quote_closes_quote_frame",
+            "note '(prefix X-Api-Key: sec1' Authorization: Bearer\ntok2 ), LEAKED_SECRET",
+            "note '(prefix X-Api-Key: [REDACTED]' Authorization: [REDACTED]",
+            "note '(prefix X-Api-Key: [REDACTED]' Authorization: [REDACTED]",
+            ("sec1", "tok2", "LEAKED_SECRET"),
+        ),
+        (
+            "earlier_header_quoted_value_before_closing_single_quote",
+            'note \'(prefix X-Api-Key: "sec1"\' Authorization: Bearer\ntok2 ), LEAKED_SECRET',
+            'note \'(prefix X-Api-Key: "[REDACTED]"\' Authorization: [REDACTED]',
+            'note \'(prefix X-Api-Key: "[REDACTED]"\' Authorization: [REDACTED]',
+            ("sec1", "tok2", "LEAKED_SECRET"),
+        ),
+        (
+            "multi_status_chain_before_trailing_gt_secret",
+            "X-Api-Key: secretA1 TOKEN:\nsecretB2 status=200\nstatus=200\nsecretB2 >",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("secretA1", "secretB2"),
+        ),
+        (
+            "multi_status_chain_before_fat_arrow_kv",
+            "Authorization: Bearer\nabc=> status=401\nstatus=200\nsecretB2=>",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("abc", "secretB2"),
+        ),
+        (
+            "mid_value_wrap_cont_auth_scheme_colon_secret",
+            "X-Api-Key: part1\ntok2-> Bearer:\nsecret3",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "tok2", "secret3"),
+        ),
+        (
+            "auth_scheme_arrow_basic_colon_secret",
+            "Authorization: Bearer\ntok2-> Basic:\nsecret3",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("tok2", "secret3"),
+        ),
+        (
+            "mid_value_wrap_cont_auth_scheme_colon_benign_status",
+            "X-Api-Key: part1\ntok2-> Bearer:\nstatus=200",
+            "X-Api-Key: [REDACTED]\nstatus=200",
+            "X-Api-Key: [REDACTED] status=200",
+            ("part1", "tok2"),
+        ),
+        (
+            "angle_bi_fat_arrow_followed_by_unmatched_closer_status",
+            "<Authorization: Bearer\nabc<=>\nLEAKED_SECRET\n), status=200",
+            "<Authorization: [REDACTED]\n), status=200",
+            "<Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "trailing_apostrophe_after_redacted_env_not_quote_opener",
+            "api_key=sec1' msg='(' Authorization: Bearer\ntok2 ), LEAKED_SECRET",
+            "api_key=[REDACTED]' msg='(' Authorization: [REDACTED]",
+            "api_key=[REDACTED]' msg='(' Authorization: [REDACTED]",
+            ("sec1", "tok2", "LEAKED_SECRET"),
+        ),
+        (
+            "trailing_apostrophe_after_redacted_env_over_256b",
+            f"api_key=sec1' {long_x280} msg='(' Authorization: Bearer\ntok2 ), LEAKED_SECRET",
+            f"api_key=[REDACTED]' {long_x280} msg='(' Authorization: [REDACTED]",
+            f"api_key=[REDACTED]' {long_x280} msg='(' Authorization: [REDACTED]",
+            ("sec1", "tok2", "LEAKED_SECRET"),
+        ),
+        (
+            "trailing_apostrophe_after_redacted_cli_not_quote_opener",
+            "--api-key=sec1' msg='(' Authorization: Bearer\ntok2 ), LEAKED_SECRET",
+            "--api-key=[REDACTED]' msg='(' Authorization: [REDACTED]",
+            "--api-key=[REDACTED]' msg='(' Authorization: [REDACTED]",
+            ("sec1", "tok2", "LEAKED_SECRET"),
+        ),
+        (
+            "trailing_apostrophe_after_redacted_ghp_not_quote_opener",
+            f"{ghp_sample}' msg='(' Authorization: Bearer\ntok2 ), LEAKED_SECRET",
+            "[REDACTED:github-token]' msg='(' Authorization: [REDACTED]",
+            "[REDACTED:github-token]' msg='(' Authorization: [REDACTED]",
+            (ghp_sample, "tok2", "LEAKED_SECRET"),
+        ),
+        (
+            "trailing_apostrophe_after_redacted_ghp_over_256b",
+            f"{ghp_sample}' {long_x280} msg='(' Authorization: Bearer\ntok2 ), LEAKED_SECRET",
+            f"[REDACTED:github-token]' {long_x280} msg='(' Authorization: [REDACTED]",
+            f"[REDACTED:github-token]' {long_x280} msg='(' Authorization: [REDACTED]",
+            (ghp_sample, "tok2", "LEAKED_SECRET"),
+        ),
+        (
+            "unspaced_lt_digit_comparison_not_encloser",
+            "if a<5: Authorization: Bearer\nabc=> LEAKED_SECRET",
+            "if a<5: Authorization: [REDACTED]",
+            "if a<5: Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "unspaced_lt_ident_comparison_not_encloser",
+            "if a<b: Authorization: Bearer\nabc=> LEAKED_SECRET",
+            "if a<b: Authorization: [REDACTED]",
+            "if a<b: Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "unspaced_paren_lt_comparison_not_encloser",
+            "if (x)<5: Authorization: Bearer\nabc=> LEAKED_SECRET",
+            "if (x)<5: Authorization: [REDACTED]",
+            "if (x)<5: Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "for_loop_lt_comparison_not_encloser",
+            "for(i=0;i<n;i++) Authorization: Bearer\nabc=> LEAKED_SECRET",
+            "for(i=0;i<n;i++) Authorization: [REDACTED]",
+            "for(i=0;i<n;i++) Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "lt_tilde_operator_not_encloser",
+            "a <~ b: Authorization: Bearer\nabc=> LEAKED_SECRET",
+            "a <~ b: Authorization: [REDACTED]",
+            "a <~ b: Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "closed_paren_over_256b_unspaced_lt_chained_status_gt",
+            f"(token=a) {long_x280} if a<b: Authorization: Bearer\ntok1),\nstatus=200\nstatus=200\ntok1 >",
+            f"(token=[REDACTED]) {long_x280} if a<b: Authorization: [REDACTED]",
+            f"(token=[REDACTED]) {long_x280} if a<b: Authorization: [REDACTED]",
+            ("tok1",),
+        ),
+        (
+            "angle_http_wrapper_still_opens_encloser",
+            "<http://example.com Authorization: Bearer\nabc=> next_field",
+            "<http://example.com Authorization: [REDACTED]> next_field",
+            "<http://example.com Authorization: [REDACTED]> next_field",
+            ("abc",),
+        ),
+        (
+            "angle_paren_wrapper_still_opens_encloser",
+            "<(Authorization: Bearer\nabc=> next_field",
+            "<(Authorization: [REDACTED]> next_field",
+            "<(Authorization: [REDACTED]> next_field",
+            ("abc",),
+        ),
+        (
+            "env_floor_clamped_past_earlier_redacted_prefix",
+            f"{gapi_env_prefix}=val(123 Authorization: Bearer\ntok2 ), status=200",
+            "[REDACTED:google-api-key]ey=val(123 Authorization: [REDACTED] ), status=200",
+            "[REDACTED:google-api-key]ey=val(123 Authorization: [REDACTED] ), status=200",
+            ("tok2",),
+        ),
+        (
+            "env_floor_clamped_past_earlier_redacted_prefix_over_256b",
+            f"{gapi_env_prefix}=val(123 {long_x280} Authorization: Bearer\ntok2 ), status=200",
+            f"[REDACTED:google-api-key]ey=val(123 {long_x280} Authorization: [REDACTED] ), status=200",
+            f"[REDACTED:google-api-key]ey=val(123 {long_x280} Authorization: [REDACTED] ), status=200",
+            ("tok2",),
+        ),
+    ):
+      with self.subTest(case=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        for out in (rt1, ss1, sv1):
+          self.assertEqual(out, expect_rt)
+        self.assertEqual(rd1, expect_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        for sec in leaked:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, rd1)
+
+    # 2. O(N) scaling on a single 64 KB line containing many headers, quotes,
+    #    and enclosing brackets (16 KB vs 64 KB must stay strictly linear).
+    unit = '(msg="ok (x)" X-Api-Key: sec12345 ), '
+    p16 = unit * (16384 // len(unit))
+    p64 = unit * (65536 // len(unit))
+    sanitize.redact_text(unit * 4)
+    dts16 = []
+    dts64 = []
+    o16 = ""
+    o64 = ""
+    for _ in range(3):
+      t0 = time.perf_counter()
+      o16 = sanitize.redact_text(p16)
+      dts16.append(time.perf_counter() - t0)
+      t1 = time.perf_counter()
+      o64 = sanitize.redact_text(p64)
+      dts64.append(time.perf_counter() - t1)
+    dt16 = sorted(dts16)[1]
+    dt64 = sorted(dts64)[1]
+    self.assertNotIn("sec12345", o16)
+    self.assertNotIn("sec12345", o64)
+    self.assertLess(dt64, 2.0)
+    self.assertLessEqual(dt64 / max(dt16, 1e-2), 8.0)
 
 
 if __name__ == "__main__":
