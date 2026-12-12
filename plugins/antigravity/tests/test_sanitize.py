@@ -18991,8 +18991,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "angle_setcookie_eq_arrow_comma_next_field_idemp",
             "<Set-Cookie: sid=secA1\nabc=>, next_field",
-            "<Set-Cookie: sid=[REDACTED], [REDACTED]",
-            "<Set-Cookie: sid=[REDACTED], [REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]",
             ("secA1", "abc"),
         ),
         (
@@ -19063,22 +19063,22 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "angle_cookie_eq_arrow_comma_nl_next_field_idemp",
             "<Cookie: sid=secA1\nabc=>,\nnext_field",
-            "<Cookie: sid=[REDACTED]\nnext_field",
+            "<Cookie: sid=[REDACTED]",
             "<Cookie: sid=[REDACTED]",
             ("secA1", "abc"),
         ),
         (
             "angle_setcookie_eq_arrow_comma_nl_next_field_idemp",
             "<Set-Cookie: sid=secA1\nabc=>,\nnext_field",
-            "<Set-Cookie: sid=[REDACTED],\n[REDACTED]",
-            "<Set-Cookie: sid=[REDACTED], [REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]",
             ("secA1", "abc"),
         ),
         (
             "angle_cookie_eq_arrow_semi_nl_path_httponly_idemp",
             "<Cookie: sid=secA1\nabc=>;\nPath=/; HttpOnly",
-            "<Cookie: sid=[REDACTED];\nPath=[REDACTED]; [REDACTED]",
-            "<Cookie: sid=[REDACTED]; Path=[REDACTED]; [REDACTED]",
+            "<Cookie: sid=[REDACTED];\nPath=/; HttpOnly",
+            "<Cookie: sid=[REDACTED]; Path=/; HttpOnly",
             ("secA1", "abc"),
         ),
         (
@@ -19133,9 +19133,9 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "xak_eq_arrow_semi_nl_bearer_sec_rd_idemp",
             "X-Api-Key: part1\nabc=>;\nBearer sec",
-            "X-Api-Key: [REDACTED]\nBearer sec",
             "X-Api-Key: [REDACTED]",
-            ("part1", "abc"),
+            "X-Api-Key: [REDACTED]",
+            ("part1", "abc", "sec"),
         ),
     ):
       with self.subTest(case=label):
@@ -19177,6 +19177,1081 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertNotIn("tok1", no64)
     self.assertLess(m64, 2.0)
     self.assertLessEqual(m64 / max(m16, 1e-2), 8.0)
+
+  def test_safe_field_preservation_md_quotes_angle_wrappers_indented_errors_and_cookie_parity(
+      self,
+  ) -> None:
+    """Preserves safe extended bullet fields, Markdown-quoted status/code lines,
+    quoted/compact angle wrappers, indented log-prefix lines across two
+    diagnostic passes, and canonical Cookie attributes while closing Cookie
+    comma-newline leaks and aligning `->`/`=>`/`~>` and inline comma shapes."""
+    import bigquery_rest  # pylint: disable=g-import-not-at-top
+    import state  # pylint: disable=g-import-not-at-top
+
+    # 1. Bullet lists of safe extended HTTP fields across all 5 non-cookie headers.
+    for hdr in (
+        "Authorization",
+        "Proxy-Authorization",
+        "X-Api-Key",
+        "X-Auth-Token",
+        "X-Goog-Api-Key",
+    ):
+      for suffix_label, field2 in (("method", "method=GET"), ("latency", "latency=12ms")):
+        raw = f"{hdr}:\n* [REDACTED]\n* status=401\n* {field2}"
+        exp_rt = f"{hdr}:\n[REDACTED]\n* status=401\n* {field2}"
+        exp_rd = f"{hdr}: [REDACTED] * status=401 * {field2}"
+        with self.subTest(bullet_safe=f"{hdr}_{suffix_label}"):
+          rt1 = sanitize.redact_text(raw)
+          ss1 = sanitize.sanitize_string(raw)
+          sv1 = sanitize.sanitize_value({"m": raw})["m"]
+          rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+          for out in (rt1, ss1, sv1):
+            self.assertEqual(out, exp_rt)
+          self.assertEqual(rd1, exp_rd)
+          self.assertEqual(sanitize.redact_text(rt1), rt1)
+          self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    for label, raw, expect_rt, expect_rd, leaked in (
+        # 1b. Unsafe second bullet still fails closed.
+        (
+            "bullet_unsafe_otp_second_item_redacted",
+            "Authorization:\n* [REDACTED]\n* status=401\n* otp=123456",
+            "Authorization:\n[REDACTED]",
+            "Authorization: [REDACTED]",
+            ("123456",),
+        ),
+        # 2. Markdown-quoted header followed by quoted status/code lines.
+        (
+            "md_quote_header_preserves_status_and_code",
+            "> Authorization: [REDACTED]\n> status=403\n> code=7",
+            "> Authorization: [REDACTED]\n> status=403\n> code=7",
+            "> Authorization: [REDACTED] > status=403 > code=7",
+            (),
+        ),
+        (
+            "md_quote_xak_secret_preserves_status_and_code",
+            "> X-Api-Key: secret123\n> status=403\n> code=7",
+            "> X-Api-Key: [REDACTED]\n> status=403\n> code=7",
+            "> X-Api-Key: [REDACTED] > status=403 > code=7",
+            ("secret123",),
+        ),
+        (
+            "md_quote_unsafe_line3_redacted_in_diagnostic",
+            "> Authorization: [REDACTED]\n> status=403\n> secret2",
+            "> Authorization: [REDACTED]\n> status=403\n> secret2",
+            "> Authorization: [REDACTED]",
+            (),
+        ),
+        # 3. Quoted and compact angle wrappers preserve closing `>` and status.
+        (
+            "json_quoted_angle_wrapper_preserves_status",
+            '{"message": "<Authorization: [REDACTED]> status=401", "id": 42}',
+            '{"message": "<Authorization: [REDACTED]> status=401", "id": 42}',
+            '{"message": "<Authorization: [REDACTED]> status=401", "id": 42}',
+            (),
+        ),
+        (
+            "single_quoted_angle_wrapper_preserves_status",
+            "{'message': '<Authorization: [REDACTED]> status=401', 'id': 42}",
+            "{'message': '<Authorization: [REDACTED]> status=401', 'id': 42}",
+            "{'message': '<Authorization: [REDACTED]> status=401', 'id': 42}",
+            (),
+        ),
+        (
+            "compact_angle_authorization_preserves_status",
+            "<Authorization:[REDACTED]> status=401",
+            "<Authorization:[REDACTED]> status=401",
+            "<Authorization:[REDACTED]> status=401",
+            (),
+        ),
+        (
+            "compact_angle_xak_preserves_status",
+            "<X-Api-Key:[REDACTED]> status=401",
+            "<X-Api-Key:[REDACTED]> status=401",
+            "<X-Api-Key:[REDACTED]> status=401",
+            (),
+        ),
+        # 4. Indented log-prefix line after `<Authorization: Bearer\nabc=>\n`.
+        (
+            "indented_error_log_line_preserved_across_two_rd_passes",
+            "<Authorization: Bearer\nabc=>\n  [ERROR] Retry timed out",
+            "<Authorization: [REDACTED]>\n  [ERROR] Retry timed out",
+            "<Authorization: [REDACTED]> [ERROR] Retry timed out",
+            ("abc",),
+        ),
+        (
+            "indented_secret_line_still_redacted",
+            "<Authorization: Bearer\nabc=>\n  secret_continuation_val",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "secret_continuation_val"),
+        ),
+        # 5. Request Cookie continuations preserve canonical attributes.
+        (
+            "cookie_line1_eq_arrow_semi_nl_path_httponly_preserved",
+            "<Cookie: session=demo abc=>;\nPath=/; HttpOnly",
+            "<Cookie: session=[REDACTED];\nPath=/; HttpOnly",
+            "<Cookie: session=[REDACTED]; Path=/; HttpOnly",
+            ("demo", "abc"),
+        ),
+        (
+            "cookie_eq_arrow_semi_nl_domain_samesite_secure_preserved",
+            "<Cookie: sid=secA1\nabc=>;\nDomain=example.com; SameSite=Lax; Secure",
+            "<Cookie: sid=[REDACTED];\nDomain=example.com; SameSite=Lax; Secure",
+            "<Cookie: sid=[REDACTED]; Domain=example.com; SameSite=Lax; Secure",
+            ("secA1", "abc"),
+        ),
+        # 6. Cookie `abc=>,\nsecret_token_value` redacts in both rt and rd.
+        (
+            "cookie_line1_eq_arrow_comma_nl_secret_redacted",
+            "<Cookie: session=demo abc=>,\nsecret_token_value",
+            "<Cookie: session=[REDACTED]",
+            "<Cookie: session=[REDACTED]",
+            ("demo", "abc", "secret_token_value"),
+        ),
+        (
+            "cookie_line2_eq_arrow_comma_nl_secret_redacted",
+            "<Cookie: sid=secA1\nabc=>,\nsecret_token_value",
+            "<Cookie: sid=[REDACTED]",
+            "<Cookie: sid=[REDACTED]",
+            ("secA1", "abc", "secret_token_value"),
+        ),
+        (
+            "setcookie_line1_eq_arrow_comma_nl_secret_redacted",
+            "<Set-Cookie: session=demo abc=>,\nsecret_token_value",
+            "<Set-Cookie: session=[REDACTED]",
+            "<Set-Cookie: session=[REDACTED]",
+            ("demo", "abc", "secret_token_value"),
+        ),
+        (
+            "setcookie_eq_arrow_comma_nl_status_preserved_idemp",
+            "<Set-Cookie: sid=secA1\nabc=>,\nstatus=200",
+            "<Set-Cookie: sid=[REDACTED]\nstatus=200",
+            "<Set-Cookie: sid=[REDACTED] status=200",
+            ("secA1", "abc"),
+        ),
+        # 7. Cookie & Set-Cookie arrow parity across all 3 operators (`->`, `=>`, `~>`).
+        (
+            "cookie_dash_arrow_next_field_idemp",
+            "<Cookie: sid=demo\nabc-> next_field",
+            "<Cookie: sid=[REDACTED]",
+            "<Cookie: sid=[REDACTED]",
+            ("demo", "abc", "next_field"),
+        ),
+        (
+            "setcookie_dash_arrow_next_field_idemp",
+            "<Set-Cookie: sid=demo\nabc-> next_field",
+            "<Set-Cookie: sid=[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]",
+            ("demo", "abc", "next_field"),
+        ),
+        (
+            "cookie_tilde_arrow_next_field_idemp",
+            "<Cookie: sid=demo\nabc~> next_field",
+            "<Cookie: sid=[REDACTED]",
+            "<Cookie: sid=[REDACTED]",
+            ("demo", "abc", "next_field"),
+        ),
+        (
+            "setcookie_tilde_arrow_next_field_idemp",
+            "<Set-Cookie: sid=demo\nabc~> next_field",
+            "<Set-Cookie: sid=[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]",
+            ("demo", "abc", "next_field"),
+        ),
+        (
+            "cookie_eq_arrow_next_field_parity",
+            "<Cookie: sid=demo\nabc=> next_field",
+            "<Cookie: sid=[REDACTED]",
+            "<Cookie: sid=[REDACTED]",
+            ("demo", "abc", "next_field"),
+        ),
+        (
+            "setcookie_eq_arrow_next_field_parity",
+            "<Set-Cookie: sid=demo\nabc=> next_field",
+            "<Set-Cookie: sid=[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]",
+            ("demo", "abc", "next_field"),
+        ),
+        # 8. Inline `abc=>, next_field` matches between Cookie and Set-Cookie.
+        (
+            "cookie_inline_eq_arrow_comma_next_field_parity",
+            "<Cookie: sid=demo abc=>, next_field",
+            "<Cookie: sid=[REDACTED]",
+            "<Cookie: sid=[REDACTED]",
+            ("demo", "abc", "next_field"),
+        ),
+        (
+            "setcookie_inline_eq_arrow_comma_next_field_parity",
+            "<Set-Cookie: sid=demo abc=>, next_field",
+            "<Set-Cookie: sid=[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]",
+            ("demo", "abc", "next_field"),
+        ),
+        # 9. Cookie obs-fold continuations after arrow suffixes, request Cookie
+        #    attribute clamping idempotency, echoed trace_id & bulleted otp
+        #    after cookie arrow-comma wraps, indented `Bearer:` schemes, and
+        #    quoted angle `~>,` / `->,` / `=>,` continuations.
+        (
+            "cookie_dash_arrow_followed_by_indented_obsfold_secret",
+            "<Cookie: sid=sec1\nabc-> next_field\n  LEAKED_SECRET",
+            "<Cookie: sid=[REDACTED]",
+            "<Cookie: sid=[REDACTED]",
+            ("sec1", "abc", "next_field", "LEAKED_SECRET"),
+        ),
+        (
+            "setcookie_dash_arrow_comma_followed_by_indented_obsfold_secret",
+            "Set-Cookie: sid=sec1->,\nabc-> next_field\n  LEAKED_SECRET",
+            "Set-Cookie: sid=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]",
+            ("sec1", "abc", "next_field", "LEAKED_SECRET"),
+        ),
+        (
+            "cookie_path_attr_newline_status_rd_idemp",
+            "Cookie: sid=sec1; Path=/\nstatus=200",
+            "Cookie: sid=[REDACTED]; Path=/\nstatus=200",
+            "Cookie: sid=[REDACTED]; Path=/ status=200",
+            ("sec1",),
+        ),
+        (
+            "cookie_path_httponly_attr_newline_status_rd_idemp",
+            "Cookie: sid=sec1; Path=/; HttpOnly\nstatus=200",
+            "Cookie: sid=[REDACTED]; Path=/; HttpOnly\nstatus=200",
+            "Cookie: sid=[REDACTED]; Path=/; HttpOnly status=200",
+            ("sec1",),
+        ),
+        (
+            "setcookie_eq_arrow_comma_status_then_echoed_trace_id_redacted",
+            "Set-Cookie: sid=secretA1=>,\nstatus=200\ntrace_id=secretA1",
+            "Set-Cookie: sid=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]",
+            ("secretA1",),
+        ),
+        (
+            "cookie_eq_arrow_comma_status_then_echoed_trace_id_redacted",
+            "Cookie: sid=secretA1=>,\nstatus=200\ntrace_id=secretA1",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("secretA1",),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_bullet_status_otp_rd_idemp",
+            "Set-Cookie: sid=secretA1~>,\n* status=401\n* otp=987654",
+            "Set-Cookie: sid=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]",
+            ("secretA1", "987654"),
+        ),
+        (
+            "cookie_tilde_arrow_comma_bullet_status_otp_rd_idemp",
+            "Cookie: sid=secretA1~>,\n* status=401\n* otp=987654",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("secretA1", "987654"),
+        ),
+        (
+            "angle_eq_arrow_followed_by_indented_bearer_colon_secret",
+            "<Authorization: Bearer\nabc=>\n  Bearer: LEAKED_SECRET",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "angle_eq_arrow_followed_by_indented_bare_bearer_colon_secret",
+            "<Authorization: Bearer\nabc=>\n  Bearer:\n  LEAKED_SECRET",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "angle_eq_arrow_hash_ok_followed_by_indented_bearer_colon_secret",
+            "<Authorization: Bearer\nabc=> # ok\n  Bearer:\n  LEAKED_SECRET",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "LEAKED_SECRET"),
+        ),
+        (
+            "json_quoted_angle_tilde_arrow_comma_nl_secret_redacted",
+            '{"message": "<Authorization: Bearer\nSecTwo876543~>,\nSecThr765432',
+            '{"message": "<Authorization: [REDACTED]',
+            '{"message": "<Authorization: [REDACTED]',
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "json_quoted_angle_dash_arrow_comma_nl_secret_redacted",
+            '{"message": "<Authorization: Bearer\nSecTwo876543->,\nSecThr765432',
+            '{"message": "<Authorization: [REDACTED]',
+            '{"message": "<Authorization: [REDACTED]',
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "json_quoted_angle_eq_arrow_comma_nl_secret_redacted",
+            '{"message": "<Authorization: Bearer\nSecTwo876543=>,\nSecThr765432',
+            '{"message": "<Authorization: [REDACTED]',
+            '{"message": "<Authorization: [REDACTED]',
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "x_api_key_eq_arrow_semicolon_bearer_indented_error_rd_idemp",
+            "X-Api-Key: part1\nabc=>;\nBearer sec\n  [ERROR] Retry timed out",
+            "X-Api-Key: [REDACTED]\n  [ERROR] Retry timed out",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "abc", "sec"),
+        ),
+        (
+            "angle_auth_tilde_arrow_comma_indented_iso_log_rd_idemp",
+            "<Authorization: Bearer\nSecTwo876543~>,\n  2026-12-12T00:00:00Z INFO retry ok",
+            "<Authorization: [REDACTED]\n  2026-12-12T00:00:00Z INFO retry ok",
+            "<Authorization: [REDACTED]",
+            ("SecTwo876543",),
+        ),
+        (
+            "angle_x_api_key_eq_arrow_semicolon_bearer_indented_error_rd_idemp",
+            "<X-Api-Key: part1\nabc=>;\nBearer sec\n  [ERROR] Retry timed out",
+            "<X-Api-Key: [REDACTED]\n  [ERROR] Retry timed out",
+            "<X-Api-Key: [REDACTED]",
+            ("part1", "abc", "sec"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_md_quote_basic_secret_rd_closed",
+            "Set-Cookie: sid=sec1~>,\n> status=403\n> code=7\n  Basic: LEAKED_SECRET",
+            "Set-Cookie: sid=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]",
+            ("sec1", "LEAKED_SECRET"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_md_quote_indented_iso_log_rd_idemp",
+            "Set-Cookie: sid=SecTwo876543~>,\n> status=403\n> code=7\n  2026-12-12T00:00:00Z INFO retry ok",
+            "Set-Cookie: sid=[REDACTED]\n  2026-12-12T00:00:00Z INFO retry ok",
+            "Set-Cookie: sid=[REDACTED]",
+            ("SecTwo876543",),
+        ),
+        (
+            "cookie_eq_arrow_comma_md_quote_echoed_trace_token_rd_closed",
+            "Cookie: sid=sec1=>,\n> status=403\n> trace_id=sec1\n  Token: SecThr765432",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("sec1", "SecThr765432"),
+        ),
+        (
+            "multi_header_cookie_x_api_key_md_quote_status_rd_idemp",
+            "Cookie: sid=sec1\nX-Api-Key: sec2\n> status=403\n> code=7",
+            "Cookie: sid=[REDACTED]\nX-Api-Key: [REDACTED]\n> status=403\n> code=7",
+            "Cookie: sid=[REDACTED] X-Api-Key: [REDACTED]",
+            ("sec1", "sec2"),
+        ),
+        (
+            "multi_header_auth_x_api_key_md_quote_method_rd_idemp",
+            "Authorization: Bearer sec1\nX-Api-Key: sec2\n> status=403\n> method=GET",
+            "Authorization: [REDACTED]\nX-Api-Key: [REDACTED]\n> status=403\n> method=GET",
+            "Authorization: [REDACTED] X-Api-Key: [REDACTED]",
+            ("sec1", "sec2"),
+        ),
+        (
+            "x_api_key_redacted_path_suffix_md_quote_status_rd_idemp",
+            "X-Api-Key: [REDACTED]; Path=/\n> status=403\n> code=7",
+            "X-Api-Key: [REDACTED]; Path=/\n> status=403\n> code=7",
+            "X-Api-Key: [REDACTED]",
+            (),
+        ),
+        (
+            "quoted_x_api_key_redacted_path_suffix_md_quote_status_rd_idemp",
+            "> X-Api-Key: [REDACTED]; Path=/\n> status=403\n> code=7",
+            "> X-Api-Key: [REDACTED]; Path=/\n> status=403\n> code=7",
+            "> X-Api-Key: [REDACTED]",
+            (),
+        ),
+        (
+            "yaml_cookie_tilde_arrow_comma_wrapped_path_httponly_secret_rt_idemp",
+            "- Cookie: sid=SecTwo876543~>,\n; Path=/; HttpOnly\nSecTwo876543>\n> status=403\n> method=GET",
+            "- Cookie: sid=[REDACTED]; Path=/; [REDACTED]\n> status=403\n> method=GET",
+            "- Cookie: sid=[REDACTED]; Path=/; [REDACTED]",
+            ("SecTwo876543",),
+        ),
+        (
+            "prefixed_cookie_dash_arrow_semi_comment_path_httponly_secret_rt_idemp",
+            "msg: Cookie: sid=SecTwo876543->;\n=> # ok\n; Path=/; HttpOnly\nLEAKED_SECRET",
+            "msg: Cookie: sid=[REDACTED];\n[REDACTED]; Path=/; [REDACTED]",
+            "msg: Cookie: sid=[REDACTED]; [REDACTED]; Path=/; [REDACTED]",
+            ("SecTwo876543", "LEAKED_SECRET"),
+        ),
+        (
+            "auth_sibling_cookie_wrapped_httponly_rd_idemp",
+            "Authorization: Bearer SecOne123456\nCookie: sid=SecOne123456\ncode=7\nstatus=403\nPath=/; HttpOnly",
+            "Authorization: Bearer [REDACTED]\nCookie: sid=[REDACTED]\ncode=7\nstatus=403\nPath=/; HttpOnly",
+            "Authorization: Bearer [REDACTED] Cookie: sid=[REDACTED]; HttpOnly",
+            ("SecOne123456",),
+        ),
+        (
+            "bracket_setcookie_dash_arrow_comma_bearer_rd_idemp",
+            "[Set-Cookie: sid=SecTwo876543->,\nBearer SecTwo876543",
+            "[Set-Cookie: sid=[REDACTED]\nBearer [REDACTED]",
+            "[Set-Cookie: sid=[REDACTED]",
+            ("SecTwo876543",),
+        ),
+        (
+            "setcookie_wrapped_tilde_arrow_comma_next_field_rd_idemp",
+            "Set-Cookie: sid=SecTwo876543>;\nabc~>,\nnext_field=ok",
+            "Set-Cookie: sid=[REDACTED];\n[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]",
+            ("SecTwo876543",),
+        ),
+        (
+            "comparison_prefix_x_goog_api_key_tilde_arrow_semi_md_quote_rd_idemp",
+            "if x < 5: X-Goog-Api-Key: SecTwo876543~>;\n> status=403\n=> # ok\nstatus=403; code=7",
+            "if x < 5: X-Goog-Api-Key: [REDACTED]\n> status=403\n=> # ok\nstatus=403; code=7",
+            "if x < 5: X-Goog-Api-Key: [REDACTED]",
+            ("SecTwo876543",),
+        ),
+        (
+            "quoted_cookie_setcookie_indented_md_quote_basic_secret_rd_closed",
+            "> Cookie: sid=SecOne123456\nSet-Cookie: sid=SecTwo876543~>,\n  > status=403\n  Basic: LEAKED_SECRET",
+            "> Cookie: sid=[REDACTED]\nSet-Cookie: sid=[REDACTED]",
+            "> Cookie: sid=[REDACTED] Set-Cookie: sid=[REDACTED]",
+            ("SecOne123456", "SecTwo876543", "LEAKED_SECRET"),
+        ),
+        (
+            "indented_setcookie_eq_arrow_comma_md_quote_secret_redacted",
+            "  Set-Cookie: sid=SecTwo876543=>,\n  > status=403\nLEAKED_SECRET",
+            "  Set-Cookie: sid=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]",
+            ("SecTwo876543", "LEAKED_SECRET"),
+        ),
+        (
+            "comparison_setcookie_eq_arrow_comma_dash_status_secret_redacted",
+            "if x < 5: Set-Cookie: sid=SecTwo876543=>,\n- status=403\nSecThr765432",
+            "if x < 5: Set-Cookie: sid=[REDACTED]",
+            "if x < 5: Set-Cookie: sid=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_domain_obs_fold_secret_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nDomain=example.com; SameSite=Lax; Secure\n  SecThr765432",
+            "Set-Cookie: sid=[REDACTED]; SameSite=Lax; [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; SameSite=Lax; [REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "cookie_tilde_arrow_comma_domain_obs_fold_secret_redacted",
+            "Cookie: sid=SecTwo876543~>,\nDomain=example.com; SameSite=Lax; Secure\n  SecThr765432",
+            "Cookie: sid=[REDACTED]; SameSite=Lax; [REDACTED]",
+            "Cookie: sid=[REDACTED]; SameSite=Lax; [REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_domain_obs_fold_bearer_secret_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nDomain=example.com; SameSite=Lax; Secure\n  - Bearer: SecThr765432",
+            "Set-Cookie: sid=[REDACTED]; SameSite=Lax; [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; SameSite=Lax; [REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_domain_no_obs_fold_preserved",
+            "Set-Cookie: sid=SecTwo876543~>,\nDomain=example.com; SameSite=Lax; Secure",
+            "Set-Cookie: sid=[REDACTED]\nDomain=example.com; SameSite=Lax; Secure",
+            "Set-Cookie: sid=[REDACTED]; SameSite=Lax; Secure",
+            ("SecTwo876543",),
+        ),
+        (
+            "setcookie_eq_arrow_comma_wrapped_tilde_next_field_obs_fold_redacted",
+            "Set-Cookie: sid=SecTwo876543=>,\nabc~>,\nnext_field=ok\n  SecThr765432",
+            "Set-Cookie: sid=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "cookie_eq_arrow_comma_wrapped_tilde_next_field_obs_fold_redacted",
+            "Cookie: sid=SecTwo876543=>,\nabc~>,\nnext_field=ok\n  SecThr765432",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_semicolon_wrapped_tilde_next_field_obs_fold_redacted",
+            "Set-Cookie: sid=SecTwo876543>;\nabc~>,\nnext_field=ok\n  SecThr765432",
+            "Set-Cookie: sid=[REDACTED];\n[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_star_status_obs_fold_bearer_redacted",
+            "[Set-Cookie: sid=SecTwo876543~>,\n* status=401\n  - Bearer: SecThr765432",
+            "[Set-Cookie: sid=[REDACTED]",
+            "[Set-Cookie: sid=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "sibling_cookie_x_api_key_tilde_arrow_bullet_method_rd_idemp",
+            "Cookie: sid=SecOne987654\nX-Api-Key: SecTwo876543\nabc~> next_field\n* status=401\n* method=GET",
+            "Cookie: sid=[REDACTED]\nX-Api-Key: [REDACTED]\n* method=GET",
+            "Cookie: sid=[REDACTED] X-Api-Key: [REDACTED]",
+            ("SecOne987654", "SecTwo876543"),
+        ),
+        (
+            "sibling_auth_x_api_key_eq_arrow_bullet_latency_rd_idemp",
+            "Authorization: Bearer SecOne987654\nX-Api-Key: SecTwo876543\nabc=> next_field\n* status=401\n* latency=12ms",
+            "Authorization: Bearer [REDACTED]\nX-Api-Key: [REDACTED]\n* latency=12ms",
+            "Authorization: Bearer [REDACTED] X-Api-Key: [REDACTED]",
+            ("SecOne987654", "SecTwo876543"),
+        ),
+        (
+            "sibling_cookie_x_api_key_bullet_status_method_rd_idemp",
+            "Cookie: sid=SecOne987654\nX-Api-Key: SecTwo876543\n* status=401\n* method=GET",
+            "Cookie: sid=[REDACTED]\nX-Api-Key: [REDACTED]\n* status=401\n* method=GET",
+            "Cookie: sid=[REDACTED] X-Api-Key: [REDACTED]",
+            ("SecOne987654", "SecTwo876543"),
+        ),
+        (
+            "sibling_auth_x_api_key_bullet_status_latency_rd_idemp",
+            "Authorization: Bearer SecOne987654\nX-Api-Key: SecTwo876543\n* status=401\n* latency=12ms",
+            "Authorization: Bearer [REDACTED]\nX-Api-Key: [REDACTED]\n* status=401\n* latency=12ms",
+            "Authorization: Bearer [REDACTED] X-Api-Key: [REDACTED]",
+            ("SecOne987654", "SecTwo876543"),
+        ),
+        (
+            "compact_angle_x_api_key_redacted_path_md_quote_status_rd_idemp",
+            "<X-Api-Key:[REDACTED]; Path=/\n> status=403\n> method=GET",
+            "<X-Api-Key:[REDACTED]; Path=/\n> status=403\n> method=GET",
+            "<X-Api-Key:[REDACTED]",
+            (),
+        ),
+        (
+            "json_quoted_angle_x_api_key_redacted_path_md_quote_status_rd_idemp",
+            '{"message": "<X-Api-Key: [REDACTED]; Path=/\n> status=403\n> method=GET',
+            '{"message": "<X-Api-Key: [REDACTED]; Path=/\n> status=403\n> method=GET',
+            '{"message": "<X-Api-Key: [REDACTED]',
+            (),
+        ),
+        (
+            "yaml_empty_x_goog_api_key_dash_arrow_bullet_method_rd_idemp",
+            "- X-Goog-Api-Key:\nnext_field=SecThr765432\nabc-> next_field\n* method=GET",
+            "- X-Goog-Api-Key:\n[REDACTED]\nabc-> next_field\n* method=GET",
+            "- X-Goog-Api-Key: [REDACTED] * method=GET",
+            ("SecThr765432",),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_domain_trailing_otp_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nDomain=example.com; otp=987654",
+            "Set-Cookie: sid=[REDACTED]; otp=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; otp=[REDACTED]",
+            ("SecTwo876543", "987654"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_domain_trailing_csrf_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nDomain=example.com; csrf=AbCdEf123456",
+            "Set-Cookie: sid=[REDACTED]; csrf=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; csrf=[REDACTED]",
+            ("SecTwo876543", "AbCdEf123456"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_domain_invalid_samesite_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nDomain=example.com; SameSite=EvilSecret99",
+            "Set-Cookie: sid=[REDACTED]; SameSite=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; SameSite=[REDACTED]",
+            ("SecTwo876543", "EvilSecret99"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_domain_invalid_max_age_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nDomain=example.com; Max-Age=abc",
+            "Set-Cookie: sid=[REDACTED]; Max-Age=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Max-Age=[REDACTED]",
+            ("SecTwo876543", "abc"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_domain_httponly_otp_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nDomain=example.com; HttpOnly; otp=987654",
+            "Set-Cookie: sid=[REDACTED]; HttpOnly; otp=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; HttpOnly; otp=[REDACTED]",
+            ("SecTwo876543", "987654"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_domain_session2_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nDomain=example.com; session2=SecThr765432",
+            "Set-Cookie: sid=[REDACTED]; session2=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; session2=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_eq_arrow_comma_samesite_session2_redacted",
+            "Set-Cookie: sid=SecTwo876543=>,\nSameSite=Lax; session2=SecThr765432",
+            "Set-Cookie: sid=[REDACTED]; session2=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; session2=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_expires_session2_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nExpires=Wed, 21 Oct 2026 07:28:00 GMT; session2=SecThr765432",
+            "Set-Cookie: sid=[REDACTED], [REDACTED]; session2=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED], [REDACTED]; session2=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "cookie_tilde_arrow_comma_domain_lowercase_path_secret_redacted",
+            "Cookie: sid=SecTwo876543~>,\nDomain=example.com; path=/secret",
+            "Cookie: sid=[REDACTED]; path=[REDACTED]",
+            "Cookie: sid=[REDACTED]; path=[REDACTED]",
+            ("SecTwo876543", "/secret"),
+        ),
+        (
+            "cookie_tilde_arrow_comma_domain_sid2_redacted",
+            "Cookie: sid=SecTwo876543~>,\nDomain=example.com; sid2=AbCdEf123456",
+            "Cookie: sid=[REDACTED]; sid2=[REDACTED]",
+            "Cookie: sid=[REDACTED]; sid2=[REDACTED]",
+            ("SecTwo876543", "AbCdEf123456"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_domain_comma_sid2_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nDomain=example.com, sid2=SecThr765432",
+            "Set-Cookie: sid=[REDACTED], sid2=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED], sid2=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_bare_secure_obs_fold_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nSecure\n  SecThr765432",
+            "Set-Cookie: sid=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_eq_arrow_comma_bare_partitioned_obs_fold_redacted",
+            "Set-Cookie: sid=SecTwo876543=>,\nPartitioned\n  SecThr765432",
+            "Set-Cookie: sid=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "cookie_tilde_arrow_comma_bare_secure_obs_fold_redacted",
+            "Cookie: sid=SecTwo876543~>,\nSecure\n  SecThr765432",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_secure_trailing_otp_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nSecure; otp=987654",
+            "Set-Cookie: sid=[REDACTED]; otp=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; otp=[REDACTED]",
+            ("SecTwo876543", "987654"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_standalone_secure_preserved",
+            "Set-Cookie: sid=SecTwo876543~>,\nSecure",
+            "Set-Cookie: sid=[REDACTED]\nSecure",
+            "Set-Cookie: sid=[REDACTED]",
+            ("SecTwo876543",),
+        ),
+        (
+            "sibling_cookie_wrapped_leading_semi_otp_rd_idemp",
+            "Cookie: sid=SecOne987654\nCookie: sid=SecOne123456; Path=/; HttpOnly\n; otp=987654",
+            "Cookie: sid=[REDACTED]\nCookie: sid=[REDACTED]; Path=/; HttpOnly\n; otp=[REDACTED]",
+            "Cookie: sid=[REDACTED] Cookie: sid=[REDACTED]; Path=/; HttpOnly ; otp=[REDACTED]",
+            ("SecOne987654", "SecOne123456", "987654"),
+        ),
+        (
+            "sibling_auth_cookie_wrapped_leading_semi_otp_rd_idemp",
+            "Authorization: Bearer SecOne987654\nCookie: sid=[REDACTED]; Path=/\n; otp=987654\nstatus=200",
+            "Authorization: Bearer [REDACTED]\nCookie: sid=[REDACTED]; Path=/\n; otp=[REDACTED]\nstatus=200",
+            "Authorization: Bearer [REDACTED] Cookie: sid=[REDACTED]; Path=/ ; otp=[REDACTED] status=200",
+            ("SecOne987654", "987654"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_compact_secure_semi_otp_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nSecure;otp=987654",
+            "Set-Cookie: sid=[REDACTED];otp=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED];otp=[REDACTED]",
+            ("SecTwo876543", "987654"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_compact_partitioned_semi_otp_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nPartitioned;otp=987654",
+            "Set-Cookie: sid=[REDACTED];otp=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED];otp=[REDACTED]",
+            ("SecTwo876543", "987654"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_compact_secure_double_semi_otp_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nSecure;;otp=987654",
+            "Set-Cookie: sid=[REDACTED];;otp=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED];;otp=[REDACTED]",
+            ("SecTwo876543", "987654"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_compact_secure_comma_sid2_redacted",
+            "Set-Cookie: sid=SecTwo876543~>,\nSecure,sid2=SecThr765432",
+            "Set-Cookie: sid=[REDACTED],sid2=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED],sid2=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_eq_arrow_comma_compact_httponly_semi_otp_redacted",
+            "Set-Cookie: sid=SecTwo876543=>,\nHttpOnly;otp=987654",
+            "Set-Cookie: sid=[REDACTED];otp=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED];otp=[REDACTED]",
+            ("SecTwo876543", "987654"),
+        ),
+        (
+            "setcookie_dash_arrow_comma_compact_httponly_comma_sid2_redacted",
+            "Set-Cookie: sid=SecTwo876543->,\nHttpOnly,sid2=SecThr765432",
+            "Set-Cookie: sid=[REDACTED],sid2=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED],sid2=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "cookie_eq_arrow_comma_compact_secure_semi_otp_redacted",
+            "Cookie: sid=SecTwo876543=>,\nSecure;otp=987654",
+            "Cookie: sid=[REDACTED];otp=[REDACTED]",
+            "Cookie: sid=[REDACTED];otp=[REDACTED]",
+            ("SecTwo876543", "987654"),
+        ),
+        (
+            "cookie_dash_arrow_comma_compact_partitioned_comma_sid2_redacted",
+            "Cookie: sid=SecTwo876543->,\nPartitioned,sid2=SecThr765432",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_compact_secure_httponly_preserved",
+            "Set-Cookie: sid=SecTwo876543~>,\nSecure;HttpOnly",
+            "Set-Cookie: sid=[REDACTED]\nSecure;HttpOnly",
+            "Set-Cookie: sid=[REDACTED];HttpOnly",
+            ("SecTwo876543",),
+        ),
+        (
+            "long_cookie_72col_eq_arrow_comma_domain_comma_sid2_redacted",
+            "Cookie: sid=" + ("A" * 64) + "=>,\nDomain=example.com, sid2=SecThr765432",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("A" * 64, "SecThr765432"),
+        ),
+        (
+            "long_cookie_72col_multi_attr_eq_arrow_comma_domain_comma_sid2_redacted",
+            "Cookie: a=1; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=abcdefghijkl=>,\nDomain=example.com, sid2=SecThr765432",
+            "Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED]",
+            "Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED]",
+            ("abcdefghijkl", "SecThr765432"),
+        ),
+        (
+            "long_cookie_72col_eq_arrow_comma_secure_comma_sid2_redacted",
+            "Cookie: sid=" + ("A" * 64) + "=>,\nSecure, sid2=SecThr765432",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("A" * 64, "SecThr765432"),
+        ),
+        (
+            "long_cookie_72col_eq_arrow_comma_partitioned_semi_sid2_redacted",
+            "Cookie: sid=" + ("A" * 64) + "=>,\nPartitioned;sid2=SecThr765432",
+            "Cookie: sid=[REDACTED];sid2=[REDACTED]",
+            "Cookie: sid=[REDACTED];sid2=[REDACTED]",
+            ("A" * 64, "SecThr765432"),
+        ),
+        (
+            "long_cookie_72col_eq_arrow_comma_secure_obs_fold_redacted",
+            "Cookie: sid=" + ("A" * 64) + "=>,\nSecure\n  SecThr765432",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("A" * 64, "SecThr765432"),
+        ),
+        (
+            "long_cookie_72col_eq_arrow_comma_safe_domain_preserved",
+            "Cookie: sid=" + ("A" * 64) + "=>,\nDomain=example.com; SameSite=Lax; Secure",
+            "Cookie: sid=[REDACTED]\nDomain=example.com; SameSite=Lax; Secure",
+            "Cookie: sid=[REDACTED]; SameSite=Lax; Secure",
+            ("A" * 64,),
+        ),
+        (
+            "long_setcookie_72col_tilde_arrow_comma_secure_httponly_tok_rt_idemp",
+            "Set-Cookie: a=1; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=abcdefghijkl~>,\nSecure;HttpOnly\ntok=SecThr765432",
+            "Set-Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED];[REDACTED]",
+            "Set-Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED];[REDACTED]",
+            ("abcdefghijkl", "SecThr765432"),
+        ),
+        (
+            "long_setcookie_72col_tilde_arrow_comma_domain_chain_csrf_rt_idemp",
+            "Set-Cookie: a=1; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=abcdefghijkl~>,\nDomain=example.com; path=/secret\nDomain=example.com; csrf=AbCdEf123456\nSecThr765432",
+            "Set-Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED]; path=[REDACTED]; csrf=[REDACTED]",
+            "Set-Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED]; path=[REDACTED]; csrf=[REDACTED]",
+            ("abcdefghijkl", "AbCdEf123456", "SecThr765432"),
+        ),
+        (
+            "long_cookie_72col_tilde_arrow_comma_secure_httponly_domain_comma_sid2_rt_idemp",
+            "Cookie: a=1; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=abcdefghijkl~>,\nSecure;HttpOnly\nDomain=example.com, sid2=SecThr765432",
+            "Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED];[REDACTED]",
+            "Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED];[REDACTED]",
+            ("abcdefghijkl", "SecThr765432"),
+        ),
+        (
+            "medium_cookie_redacted_tilde_arrow_comma_secure_httponly_tok_rt_idemp",
+            "msg: Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly;~>,\nSecure;HttpOnly\ntok=SecThr765432",
+            "msg: Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly;[REDACTED];[REDACTED]",
+            "msg: Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly;[REDACTED];[REDACTED]",
+            ("SecThr765432",),
+        ),
+        (
+            "json_angle_cookie_redacted_dash_arrow_comma_secure_httponly_tok_bearer_rt_idemp",
+            '{"message": "<Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly->,\nSecure;HttpOnly\ntok=SecThr765432\n  Bearer: SecThr765432',
+            '{"message": "<Cookie: sid=[REDACTED:cookie]; Path=/; [REDACTED];[REDACTED]',
+            '{"message": "<Cookie: sid=[REDACTED:cookie]; Path=/; [REDACTED];[REDACTED]',
+            ("SecThr765432",),
+        ),
+        (
+            "short_cookie_tilde_arrow_comma_secure_httponly_tok_rt_idemp",
+            "Cookie: sid=SecOne987654~>,\nSecure;HttpOnly\ntok=SecThr765432",
+            "Cookie: sid=[REDACTED];[REDACTED]",
+            "Cookie: sid=[REDACTED];[REDACTED]",
+            ("SecOne987654", "SecThr765432"),
+        ),
+        (
+            "short_cookie_tilde_arrow_comma_secure_httponly_domain_tok_4line_rt_idemp",
+            "Cookie: sid=SecOne987654~>,\nSecure;HttpOnly\nDomain=example.com; SameSite=Lax; Secure\ntok=SecThr765432",
+            "Cookie: sid=[REDACTED];[REDACTED]; SameSite=Lax; [REDACTED]",
+            "Cookie: sid=[REDACTED];[REDACTED]; SameSite=Lax; [REDACTED]",
+            ("SecOne987654", "SecThr765432"),
+        ),
+        (
+            "short_cookie_tilde_arrow_comma_secure_httponly_status200_preserved",
+            "Cookie: sid=SecOne987654~>,\nSecure;HttpOnly\nstatus=200",
+            "Cookie: sid=[REDACTED]\nSecure;HttpOnly\nstatus=200",
+            "Cookie: sid=[REDACTED];[REDACTED]",
+            ("SecOne987654",),
+        ),
+        (
+            "setcookie_redacted_dash_arrow_comma_invalid_max_age_flag_tok_rt_idemp",
+            '{"message": "<Set-Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly->,\nDomain=example.com; Max-Age=abc\nHttpOnly;Secure\ntok=SecThr765432',
+            '{"message": "<Set-Cookie: sid=[REDACTED:cookie]; Path=/; [REDACTED]; Max-Age=[REDACTED];[REDACTED]',
+            '{"message": "<Set-Cookie: sid=[REDACTED:cookie]; Path=/; [REDACTED]; Max-Age=[REDACTED];[REDACTED]',
+            ("SecThr765432",),
+        ),
+        (
+            "cookie_72col_tilde_arrow_comma_quote_flag_tok_bearer_rt_idemp",
+            "Cookie: a=1; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=abcdefghijkl~>,\n> status=403\n> code=7\nHttpOnly;Secure\ntok=SecThr765432\n  Bearer: SecThr765432",
+            "Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED];[REDACTED]",
+            "Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED];[REDACTED]",
+            ("abcdefghijkl", "SecThr765432"),
+        ),
+        (
+            "msg_cookie_tilde_arrow_comma_safe_flag_then_safe_domain_rt_idemp",
+            "msg: Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly;~>,\nSecure;HttpOnly\nDomain=example.com; SameSite=Lax; Secure",
+            "msg: Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly;[REDACTED]\nSecure;HttpOnly\nDomain=example.com; SameSite=Lax; Secure",
+            "msg: Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly;[REDACTED];[REDACTED]; SameSite=Lax; Secure",
+            (),
+        ),
+        (
+            "long_cookie_72col_tilde_arrow_comma_safe_flag_then_safe_domain_rt_idemp",
+            "Cookie: a=1; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=SecTwo876543~>,\nSecure;HttpOnly\nDomain=example.com; SameSite=Lax; Secure",
+            "Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED]\nSecure;HttpOnly\nDomain=example.com; SameSite=Lax; Secure",
+            "Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED];[REDACTED]; SameSite=Lax; Secure",
+            ("SecTwo876543",),
+        ),
+        (
+            "long_setcookie_72col_eq_arrow_comma_safe_flag_then_safe_domain_rt_idemp",
+            "Set-Cookie: a=1; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=SecTwo876543=>,\nSecure;HttpOnly\nDomain=example.com; SameSite=Lax; Secure",
+            "Set-Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED]\nSecure;HttpOnly\nDomain=example.com; SameSite=Lax; Secure",
+            "Set-Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED];[REDACTED]; SameSite=Lax; Secure",
+            ("SecTwo876543",),
+        ),
+        (
+            "cookie_tilde_arrow_comma_reversed_safe_domain_then_safe_flag_rt_idemp",
+            "Cookie: sid=SecTwo876543~>,\nDomain=example.com; SameSite=Lax; Secure\nSecure;HttpOnly",
+            "Cookie: sid=[REDACTED]\nDomain=example.com; SameSite=Lax; Secure\nSecure;HttpOnly",
+            "Cookie: sid=[REDACTED]; SameSite=Lax; [REDACTED];HttpOnly",
+            ("SecTwo876543",),
+        ),
+        (
+            "setcookie_eq_arrow_comma_reversed_safe_domain_flag_then_tok_4line_redacted",
+            "Set-Cookie: sid=SecTwo876543=>,\nDomain=example.com; SameSite=Lax; Secure\nSecure;HttpOnly\ntok=SecThr765432",
+            "Set-Cookie: sid=[REDACTED]; SameSite=Lax; [REDACTED];[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; SameSite=Lax; [REDACTED];[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "long_cookie_72col_tilde_arrow_comma_flag_domain_tok_4line_redacted",
+            "Cookie: a=1; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=SecTwo876543~>,\nSecure;HttpOnly\nDomain=example.com; SameSite=Lax; Secure\ntok=SecThr765432",
+            "Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED];[REDACTED]; SameSite=Lax; [REDACTED]",
+            "Cookie: a=[REDACTED]; Path=/very/long/application/endpoint/path/segment; HttpOnly; tok=[REDACTED];[REDACTED]; SameSite=Lax; [REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "cookie_tilde_arrow_comma_unsafe_sid2_then_safe_flag_chain_rt_idemp",
+            "<{Cookie: sid=SecOne987654~>,\nPartitioned;sid2=SecThr765432\nHttpOnly;Secure\nSecure;HttpOnly",
+            "<{Cookie: sid=[REDACTED];sid2=[REDACTED]\nHttpOnly;Secure\nSecure;HttpOnly",
+            "<{Cookie: sid=[REDACTED];sid2=[REDACTED];[REDACTED];HttpOnly",
+            ("SecOne987654", "SecThr765432"),
+        ),
+        (
+            "setcookie_redacted_eq_arrow_comma_invalid_samesite_then_safe_flag_domain_rt_idemp",
+            "(Set-Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly=>,\nDomain=example.com; SameSite=EvilSecret99\nSecure;HttpOnly\nDomain=example.com; SameSite=Lax; Secure",
+            "(Set-Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly=[REDACTED]; SameSite=[REDACTED]\nSecure;HttpOnly\nDomain=example.com; SameSite=Lax; Secure",
+            "(Set-Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly=[REDACTED]; SameSite=[REDACTED];[REDACTED]; SameSite=Lax; Secure",
+            ("EvilSecret99",),
+        ),
+        (
+            "cookie_leading_semi_path_httponly_then_flag_tok_bearer_rt_idemp",
+            "(Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly=>,\n; Path=/; HttpOnly\nHttpOnly;Secure\ntok=SecThr765432\n  Bearer: SecThr765432",
+            "(Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly=[REDACTED]; Path=/; [REDACTED];[REDACTED]",
+            "(Cookie: sid=[REDACTED:cookie]; Path=/; HttpOnly=[REDACTED]; Path=/; [REDACTED];[REDACTED]",
+            ("SecThr765432",),
+        ),
+        (
+            "auth_param_eq_arrow_semi_path_compact_flag_rt_idemp",
+            "<{Authorization: Bearer[REDACTED]; Path=/\nabc=>;\n; Path=/; HttpOnly\nHttpOnly;Secure",
+            "<{Authorization: [REDACTED]",
+            "<{Authorization: [REDACTED]",
+            ("abc",),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_secret_trailing_semi_flag_secret_rt_idemp",
+            "Set-Cookie: sid=SecTwo876543~>,\nSecThr765432\nSecure;\nSecThr765432",
+            "Set-Cookie: sid=[REDACTED];\n[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "cookie_dash_arrow_comma_secret_trailing_semi_domain_secret_rt_idemp",
+            "Cookie: sid=SecTwo876543->,\nSecThr765432\nDomain=example.com;\nSecThr765432",
+            "Cookie: sid=[REDACTED];\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_secret_trailing_semi_flag_status200_rt_idemp",
+            "Set-Cookie: sid=SecTwo876543~>,\nSecThr765432\nSecure;\nstatus=200",
+            "Set-Cookie: sid=[REDACTED];\nstatus=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; status=[REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "setcookie_tilde_arrow_comma_secret_trailing_semi_flag_prose_preserved",
+            "Set-Cookie: sid=SecTwo876543~>,\nSecThr765432\nSecure;\nhello world",
+            "Set-Cookie: sid=[REDACTED];\nhello world",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]",
+            ("SecTwo876543", "SecThr765432"),
+        ),
+        (
+            "x_api_key_arrow_comma_secret_trailing_semi_flag_secret_rt_idemp",
+            "X-Api-Key: [REDACTED]-> next_field\nabc=>,\nSecThr765432\nSecure;\nSecThr765432",
+            "X-Api-Key: [REDACTED]\nSecThr765432",
+            "X-Api-Key: [REDACTED]",
+            ("abc",),
+        ),
+        (
+            "x_api_key_arrow_comma_secret_trailing_comma_flag_secret_rt_idemp",
+            "X-Api-Key: [REDACTED]-> next_field\nabc=>,\nSecThr765432\nSecure,\nSecThr765432",
+            "X-Api-Key: [REDACTED]\nSecThr765432",
+            "X-Api-Key: [REDACTED]",
+            ("abc",),
+        ),
+        (
+            "x_api_key_arrow_comma_secret_trailing_semi_flag_status200_rt_idemp",
+            "X-Api-Key: [REDACTED]-> next_field\nabc=>,\nSecThr765432\nSecure;\nstatus=200",
+            "X-Api-Key: [REDACTED]\nstatus=200",
+            "X-Api-Key: [REDACTED]",
+            ("abc", "SecThr765432"),
+        ),
+        (
+            "auth_bearer_arrow_comma_secret_trailing_semi_flag_rt_idemp",
+            "Authorization: Bearer [REDACTED]-> next_field\nabc=>,\nSecThr765432\nSecure;\nSecThr765432",
+            "Authorization: [REDACTED]\nSecure;\nSecThr765432",
+            "Authorization: [REDACTED]",
+            ("abc",),
+        ),
+        (
+            "cookie_arrow_comma_secret_trailing_comma_flag_rt_idemp",
+            "Cookie: sid=SecTwo876543=>,\nsid2=SecThr765432\nSecThr765432\nSecure,\nSecThr765432",
+            "Cookie: sid=[REDACTED]\nSecThr765432",
+            "Cookie: sid=[REDACTED]",
+            ("SecTwo876543",),
+        ),
+        (
+            "cookie_72col_arrow_comma_trailing_semi_bullet_latency_rt_idemp",
+            "(Cookie: sid=" + ("A" * 64) + "=>,\nabc=> next_field\nHttpOnly;\n* latency=12ms",
+            "(Cookie: sid=[REDACTED];\n[REDACTED]",
+            "(Cookie: sid=[REDACTED]; [REDACTED]",
+            ("A" * 64, "abc"),
+        ),
+        (
+            "x_api_key_arrow_semi_trailing_semi_flag_obs_fold_secret_redacted",
+            '{"message": "X-Api-Key:[REDACTED]; Path=/\nabc=>;\nSecure;\n  SecThr765432',
+            '{"message": "X-Api-Key:[REDACTED]',
+            '{"message": "X-Api-Key:[REDACTED]',
+            ("abc", "SecThr765432"),
+        ),
+        (
+            "x_goog_api_key_angle_arrow_comma_trailing_semi_flag_obs_fold_bearer_redacted",
+            '{"message": "<X-Goog-Api-Key: [REDACTED]; Path=/\nabc=>,\nHttpOnly;\n  - Bearer: SecThr765432',
+            '{"message": "<X-Goog-Api-Key: [REDACTED]',
+            '{"message": "<X-Goog-Api-Key: [REDACTED]',
+            ("abc", "SecThr765432"),
+        ),
+    ):
+      with self.subTest(case=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        for out in (rt1, ss1, sv1):
+          self.assertEqual(out, expect_rt)
+        self.assertEqual(rd1, expect_rd)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        for sec in leaked:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, rd1)
+
+    # Integration checks: `state.append_error_log` (Bullet #2) and
+    # `bigquery_rest.format_api_error` (Bullet #4).
+    with tempfile.TemporaryDirectory() as td:
+      state.append_error_log(
+          td, "> Authorization: [REDACTED]\n> status=403\n> code=7"
+      )
+      err_text = (Path(td) / "errors.log").read_text(encoding="utf-8")
+      self.assertIn(
+          "> Authorization: [REDACTED] > status=403 > code=7", err_text
+      )
+    api_err = bigquery_rest.format_api_error(
+        400, "<Authorization: Bearer\nabc=>\n  [ERROR] Retry timed out"
+    )
+    self.assertEqual(
+        api_err, "HTTP 400: <Authorization: [REDACTED]> [ERROR] Retry timed out"
+    )
+    self.assertNotIn("abc", api_err)
+    cookie_api_err = bigquery_rest.format_api_error(
+        401, "Cookie: sid=sec1; Path=/; HttpOnly\nstatus=200"
+    )
+    self.assertEqual(
+        cookie_api_err,
+        "HTTP 401: Cookie: sid=[REDACTED]; Path=/; HttpOnly status=200",
+    )
+    self.assertNotIn("sec1", cookie_api_err)
+    for status_code, body, expect_api_err, secret_marker in (
+        (
+            403,
+            "Set-Cookie: sid=sec1~>,\n> status=403\n> code=7\n  Basic: LEAKED_SECRET",
+            "HTTP 403: Set-Cookie: sid=[REDACTED]",
+            "LEAKED_SECRET",
+        ),
+        (
+            401,
+            "X-Api-Key: part1\nabc=>;\nBearer sec\n  [ERROR] Retry timed out",
+            "HTTP 401: X-Api-Key: [REDACTED]",
+            "part1",
+        ),
+        (
+            401,
+            "Cookie: sid=sec1\nX-Api-Key: sec2\n> status=403\n> code=7",
+            "HTTP 401: Cookie: sid=[REDACTED] X-Api-Key: [REDACTED]",
+            "sec2",
+        ),
+    ):
+      with self.subTest(api_error=expect_api_err):
+        formatted = bigquery_rest.format_api_error(status_code, body)
+        self.assertEqual(formatted, expect_api_err)
+        self.assertEqual(
+            sanitize.redact_diagnostic(formatted, max_chars=2000), formatted
+        )
+        self.assertNotIn(secret_marker, formatted)
 
 
 if __name__ == "__main__":

@@ -995,6 +995,7 @@ class _HeaderScanContext:
       "encloser_q_stack",
       "encloser_lead_bs",
       "encloser_after_redacted",
+      "encloser_prev_open_quote",
       "encloser_skip_until",
       "encloser_env_floor",
       "env_line_cache",
@@ -1034,6 +1035,7 @@ class _HeaderScanContext:
     self.encloser_q_stack: list[tuple[str, int, list[int]]] = []
     self.encloser_lead_bs = 0
     self.encloser_after_redacted = False
+    self.encloser_prev_open_quote = False
     self.encloser_skip_until = 0
     self.encloser_env_floor = 0
     self.env_line_cache: list[int] = [-1]
@@ -1056,6 +1058,7 @@ class _HeaderScanContext:
     q_stack = self.encloser_q_stack
     lead_bs = self.encloser_lead_bs
     after_redacted = self.encloser_after_redacted
+    prev_open_quote = self.encloser_prev_open_quote
     line_s = self.line_start
     env_floor = self.encloser_env_floor if self.encloser_env_floor > line_s else line_s
     earlier_starts = self.earlier_starts
@@ -1071,6 +1074,7 @@ class _HeaderScanContext:
             env_floor = idx
           lead_bs = 0
           after_redacted = True
+          prev_open_quote = False
           continue
         if bi > 0 and earlier_ends[bi - 1] > env_floor:
           env_floor = earlier_ends[bi - 1]
@@ -1086,9 +1090,11 @@ class _HeaderScanContext:
         if ch == "\\":
           lead_bs += 1
           after_redacted = False
+          prev_open_quote = False
           idx += 1
           continue
         if ch == '"':
+          opened_q = False
           if lead_bs <= 7:
             matched_i = -1
             for si in range(len(q_stack) - 1, -1, -1):
@@ -1102,11 +1108,14 @@ class _HeaderScanContext:
               q_stack.append(
                   ('"', _quote_open_bs_level(lead_bs), [0, 0, 0, 0, 0, 0, 0, 0])
               )
+              opened_q = True
           lead_bs = 0
           after_redacted = False
+          prev_open_quote = opened_q
           idx += 1
           continue
         if ch == "'":
+          opened_q = False
           if lead_bs <= 7:
             matched_i = -1
             for si in range(len(q_stack) - 1, -1, -1):
@@ -1127,13 +1136,17 @@ class _HeaderScanContext:
                 )
             ):
               q_stack.append(("'", 0, [0, 0, 0, 0, 0, 0, 0, 0]))
+              opened_q = True
           lead_bs = 0
           after_redacted = False
+          prev_open_quote = opened_q
           idx += 1
           continue
         lead_bs = 0
         was_after_redacted = after_redacted
         after_redacted = False
+        was_open_quote = prev_open_quote
+        prev_open_quote = False
         if ch == "=":
           env_end = _sensitive_env_val_end_at_eq(
               text,
@@ -1167,6 +1180,7 @@ class _HeaderScanContext:
                 and idx + 1 < text_len
                 and (
                     idx == line_s
+                    or was_open_quote
                     or _is_horiz_ws(text[idx - 1])
                     or text[idx - 1] in "([{:,;=+-*/|&!?"
                 )
@@ -1175,9 +1189,9 @@ class _HeaderScanContext:
               if nxt_ch in "\"'([{":
                 is_valid_open = True
               elif nxt_ch.isalpha():
-                # Open `<` only for genuine URI (`<http://...`) or HTTP header
-                # (`<Authorization: ...`, `<Cookie: ...`) wrappers, never bare
-                # unspaced identifiers or conditionals like `<maxRetries:`.
+                # Open `<` only for genuine URI (`<http://...`) or sensitive
+                # HTTP header (`<Authorization:...`, `<Cookie:...`) wrappers,
+                # never bare unspaced identifiers or conditionals like `<maxRetries:`.
                 tag_k = idx + 2
                 tag_lim = min(text_len, idx + 34)
                 while tag_k < tag_lim and (
@@ -1188,9 +1202,7 @@ class _HeaderScanContext:
                   if text.startswith("://", tag_k):
                     is_valid_open = True
                   elif (
-                      tag_k + 1 < text_len
-                      and _is_horiz_ws(text[tag_k + 1])
-                      and _SENSITIVE_HEADER_UNBOUNDED_RE.match(text, idx + 1)
+                      _SENSITIVE_HEADER_UNBOUNDED_RE.match(text, idx + 1)
                       is not None
                   ):
                     is_valid_open = True
@@ -1212,9 +1224,11 @@ class _HeaderScanContext:
           env_floor = idx
         lead_bs = 0
         after_redacted = True
+        prev_open_quote = False
     self.encloser_pos = idx
     self.encloser_lead_bs = lead_bs
     self.encloser_after_redacted = after_redacted
+    self.encloser_prev_open_quote = prev_open_quote
     self.encloser_env_floor = env_floor
     open_closers: list[str] = []
     for b_idx in range(4):
@@ -1246,12 +1260,14 @@ class _HeaderScanContext:
           self.encloser_env_floor = span_end
         self.encloser_lead_bs = 0
         self.encloser_after_redacted = True
+        self.encloser_prev_open_quote = False
     else:
       self.encloser_pos = self.line_stop
       if self.line_stop > self.encloser_env_floor:
         self.encloser_env_floor = self.line_stop
       self.encloser_lead_bs = 0
       self.encloser_after_redacted = True
+      self.encloser_prev_open_quote = False
       if span_end > self.encloser_skip_until:
         self.encloser_skip_until = span_end
 
@@ -1339,6 +1355,7 @@ class _HeaderScanContext:
       self.encloser_q_stack.clear()
       self.encloser_lead_bs = 0
       self.encloser_after_redacted = False
+      self.encloser_prev_open_quote = False
       if self.encloser_skip_until > self.encloser_pos:
         self.encloser_pos = min(self.line_stop, self.encloser_skip_until)
         self.encloser_after_redacted = True
@@ -1656,6 +1673,11 @@ def _split_set_cookie_ranges(
       i += 1
       continue
     if ch == ",":
+      # Do not split comma immediately following a wrapped arrow suffix
+      # (`->,`, `=>,`, `~>,`) so Cookie and Set-Cookie emit identical shapes.
+      if i - start >= 2 and text[i - 1] == ">" and text[i - 2] in "-=~":
+        i += 1
+        continue
       # Keep the weekday comma inside an Expires= HTTP-date attribute
       # (e.g. "Expires=Wed, 21 Oct 2026 07:28:00 GMT").
       if seen_semicolon and (i - seg_start) <= 32:
@@ -1888,6 +1910,26 @@ def _interval_overlap_kind(
   return 1
 
 
+_CANONICAL_COOKIE_ATTR_NAMES = frozenset({
+    "Path",
+    "Domain",
+    "Expires",
+    "Max-Age",
+    "SameSite",
+    "Priority",
+})
+
+
+def _is_cookie_attr_name_allowed(name_clean: str, set_cookie: bool) -> bool:
+  """True when `name_clean` is eligible as a non-secret cookie attribute name.
+
+  `Set-Cookie` matches RFC 6265 attributes case-insensitively; request `Cookie`
+  headers allow only canonical capitalized attribute names so lowercase
+  diagnostic keys (e.g. `path=/secret`) continue to fail closed.
+  """
+  return set_cookie or name_clean in _CANONICAL_COOKIE_ATTR_NAMES
+
+
 def _collect_cookie_list_spans(
     text: str,
     start: int,
@@ -1924,7 +1966,7 @@ def _collect_cookie_list_spans(
         body = text[body_start:body_end]
         if not _REDACTED_VALUE_RE.fullmatch(body):
           eq_idx = text.find("=", body_start, body_end)
-          is_attribute = set_cookie and seg_idx > 0
+          is_attribute = seg_idx > 0
           if eq_idx == -1:
             if not (is_attribute and body.lower() in _SET_COOKIE_FLAG_ATTRS):
               out_spans.append((body_start, seg_end, REDACTED, 1, 2))
@@ -1947,7 +1989,9 @@ def _collect_cookie_list_spans(
               out_spans.append((body_start, seg_end, REDACTED, 1, 2))
             elif not _REDACTED_VALUE_RE.fullmatch(val_clean):
               keep_attr = False
-              if is_attribute:
+              if is_attribute and _is_cookie_attr_name_allowed(
+                  name_clean, set_cookie
+              ):
                 attr_low = name_clean.lower()
                 val_overlap = _interval_overlap_kind(
                     earlier_intervals, earlier_cursor, val_start, body_end
@@ -3893,13 +3937,14 @@ def _arrow_op_at_token_end(
     allow_eq_angle_closer: bool = False,
 ) -> bool:
   """True when `text[tok_start:k]` is a bare arrow operator (`->`, `=>`, `~>`,
-  `<->`, `<=>`) or an attached token ending with `->`, `=>`, or `~>` (while
-  preserving Base64 `=` before an enclosing `>` when `allow_eq_angle_closer`)."""
+  `<->`, `<=>`) or an attached token ending with `->`, `=>`, or `~>` (optionally
+  followed by `;` or `,`, while preserving Base64 `=` before an enclosing `>`
+  when `allow_eq_angle_closer`)."""
   if text[tok_start:k] in _ARROW_OP_TOKENS:
     return True
   if (
       tok_end < k
-      and text[tok_end:k] == ">"
+      and text[tok_end:k] in (">", ">;", ">,")
       and tok_end > tok_start
       and text[tok_end - 1] in "-=~"
   ):
@@ -3911,6 +3956,29 @@ def _arrow_op_at_token_end(
       return False
     return True
   return False
+
+
+def _is_cookie_arrow_suffix(
+    text: str, tok_start: int, tok_end: int, tok_k: int
+) -> bool:
+  """True when `text[tok_start:tok_k]` ends with a wrapped arrow suffix
+  (`->`, `=>`, `~>`, `<->`, `<=>`) optionally followed by `;` or `,`."""
+  return (
+      tok_end < tok_k
+      and tok_end > tok_start
+      and text[tok_end - 1] in "-=~"
+      and text[tok_end:tok_k] in (">", ">;", ">,")
+  )
+
+
+def _ends_with_cookie_arrow_comma(text: str, floor: int, pos: int) -> bool:
+  """True when `text[floor:pos]` ends with `->,`, `=>,`, or `~>,`."""
+  return (
+      pos - floor >= 3
+      and text[pos - 1] == ","
+      and text[pos - 2] == ">"
+      and text[pos - 3] in "-=~"
+  )
 
 
 def _line_starts_follow_word_phrase(text: str, start: int, end: int) -> bool:
@@ -4686,6 +4754,8 @@ def _is_row_unindented_header_cont(
   if header in ("cookie", "set-cookie"):
     m_ck = _COOKIE_NAME_RE.match(text, pos, tok_end)
     if m_ck is not None and m_ck.end() < tok_end and text[m_ck.end()] == "=":
+      return True
+    if _is_cookie_arrow_suffix(text, pos, clean_end, tok_end):
       return True
     return first_is_cred
   if first_is_cred:
@@ -5629,6 +5699,53 @@ def _is_valid_set_cookie_attr(attr_low: str, val_clean: str) -> bool:
     return val_clean.lower() in ("low", "medium", "high")
   shape = _SET_COOKIE_ATTR_SHAPES.get(attr_low)
   return shape is not None and shape.fullmatch(val_clean) is not None
+
+
+def _is_safe_cookie_attr_only_line(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    set_cookie: bool,
+) -> bool:
+  """True iff every `;`-separated segment in `text[start:end]` is a validated
+  safe cookie attribute (`name=val`) or flag (`Secure`, `HttpOnly`, etc.)."""
+  if end <= start or end - start > 1024:
+    return False
+  seg_start = start
+  seg_count = 0
+  while True:
+    semi = text.find(";", seg_start, end)
+    seg_end = end if semi == -1 else semi
+    b_s = seg_start
+    while b_s < seg_end and _is_horiz_ws(text[b_s]):
+      b_s += 1
+    b_e = seg_end
+    while b_e > b_s and _is_horiz_ws(text[b_e - 1]):
+      b_e -= 1
+    if b_s >= b_e:
+      return False
+    seg_count += 1
+    if seg_count > 32:
+      return False
+    eq_idx = text.find("=", b_s, b_e)
+    if eq_idx == -1:
+      if text[b_s:b_e].lower() not in _SET_COOKIE_FLAG_ATTRS:
+        return False
+    else:
+      name_clean = text[b_s:eq_idx].strip(" \t\r\n")
+      val_clean = text[eq_idx + 1 : b_e].strip(" \t\r\n")
+      if (
+          not name_clean
+          or not val_clean
+          or not _is_cookie_attr_name_allowed(name_clean, set_cookie)
+          or not _is_valid_set_cookie_attr(name_clean.lower(), val_clean)
+      ):
+        return False
+    if semi == -1:
+      break
+    seg_start = semi + 1
+  return seg_count > 0
 
 
 def _is_valid_safe_diag_kv(
@@ -7638,7 +7755,7 @@ def _is_already_redacted_cookie_segment(
     return True, True
   eq_idx = body.find("=")
   if eq_idx == -1:
-    if set_cookie and is_attribute and body.lower() in _SET_COOKIE_FLAG_ATTRS:
+    if is_attribute and body.lower() in _SET_COOKIE_FLAG_ATTRS:
       return True, False
     return False, False
   name_clean = body[:eq_idx].strip(" \t\r\n")
@@ -7658,7 +7775,7 @@ def _is_already_redacted_cookie_segment(
   )
   if _EXACT_REDACTED_VALUE_RE.fullmatch(val_unq) is not None:
     return True, True
-  if set_cookie and is_attribute:
+  if is_attribute and _is_cookie_attr_name_allowed(name_clean, set_cookie):
     if _is_valid_set_cookie_attr(name_clean.lower(), val_clean):
       return True, False
   return False, False
@@ -7770,7 +7887,7 @@ def _clamp_already_redacted_cookie_before_safe_kv(
       while body_end > body_start and _is_horiz_ws(text[body_end - 1]):
         body_end -= 1
       if body_start < body_end:
-        is_attr = set_cookie and seg_idx > 0
+        is_attr = seg_idx > 0
         seg_ok, seg_red = _is_already_redacted_cookie_segment(
             text[body_start:body_end],
             set_cookie=set_cookie,
@@ -7939,8 +8056,13 @@ def _match_already_redacted_cookie_header_end(
       return -1
     v_p = rm_first.end()
   segs = 1
-  while v_p < end and text[v_p] == ";":
-    v_p += 1
+  while v_p < end:
+    ws_semi = v_p
+    while ws_semi < end and _is_horiz_ws(text[ws_semi]):
+      ws_semi += 1
+    if ws_semi >= end or text[ws_semi] != ";":
+      break
+    v_p = ws_semi + 1
     while v_p < end and _is_horiz_ws(text[v_p]):
       v_p += 1
     if v_p >= end:
@@ -7955,8 +8077,6 @@ def _match_already_redacted_cookie_header_end(
         or _is_horiz_ws(text[rm_bare.end()])
     ):
       v_p = rm_bare.end()
-      if v_p < end and text[v_p] != ";":
-        break
       continue
     m_seg = _COOKIE_NAME_RE.match(text, v_p, end)
     if m_seg is None:
@@ -7964,8 +8084,12 @@ def _match_already_redacted_cookie_header_end(
     seg_end = m_seg.end()
     if seg_end < end and text[seg_end] == "=":
       av_start = seg_end + 1
-      seg_low = text[v_p:seg_end].lower()
-      if is_set_cookie and seg_low in _SET_COOKIE_ATTR_SHAPES:
+      seg_name = text[v_p:seg_end]
+      seg_low = seg_name.lower()
+      if (
+          _is_cookie_attr_name_allowed(seg_name, is_set_cookie)
+          and seg_low in _SET_COOKIE_ATTR_SHAPES
+      ):
         m_shape = _SET_COOKIE_ATTR_SHAPES[seg_low].match(text, av_start, end)
         if m_shape is not None and not _is_valid_set_cookie_attr(
             seg_low, text[av_start : m_shape.end()]
@@ -7981,14 +8105,12 @@ def _match_already_redacted_cookie_header_end(
         if rm_seg is None:
           return -1
         v_p = rm_seg.end()
-    elif is_set_cookie and text[v_p:seg_end].lower() in _SET_COOKIE_FLAG_ATTRS:
+    elif text[v_p:seg_end].lower() in _SET_COOKIE_FLAG_ATTRS:
       v_p = seg_end
     else:
       return -1
-    if v_p < end and text[v_p] != ";":
-      if not _is_horiz_ws(text[v_p]):
-        return -1
-      break
+    if v_p < end and text[v_p] != ";" and not _is_horiz_ws(text[v_p]):
+      return -1
   if v_p < end and not _is_horiz_ws(text[v_p]):
     return -1
   return v_p
@@ -8856,6 +8978,7 @@ def _collect_sensitive_header_spans(
         else _SENSITIVE_HEADER_RE
     )
   pos = 0
+  sens_hdr_seen_count = 0
   ctx = _HeaderScanContext(boundaries, earlier_starts, earlier_ends, nul_bounds)
   cached_indent_line_start = -1
   cached_base_indent = 0
@@ -8884,6 +9007,8 @@ def _collect_sensitive_header_spans(
       else:
         pos = m.end()
         continue
+    has_earlier_sens_hdr = sens_hdr_seen_count > 0
+    sens_hdr_seen_count += 1
     ctx.advance_to(text, match_start)
     hdr_open_enclosers = ctx.unclosed_enclosers_at(text, match_start)
     saved_quote_stack = list(ctx.quote_stack)
@@ -9478,6 +9603,41 @@ def _collect_sensitive_header_spans(
             cookie_semicolon_strict=is_cookie_hdr,
         )
 
+      def _is_auth_scheme_colon_line(pos: int, ln_e: int) -> bool:
+        """True when `text[pos:ln_e]` starts with a bare or colon-delimited
+        HTTP auth scheme (e.g. `Bearer:`, `Bearer: <secret>`, `Basic: ...`)."""
+        if _is_bare_auth_scheme_line(text, pos, ln_e):
+          return True
+        col_i = pos
+        while col_i < ln_e and (text[col_i].isalnum() or text[col_i] == "-"):
+          col_i += 1
+        if col_i > pos and col_i < ln_e and text[col_i] == ":":
+          sch = text[pos:col_i]
+          return (
+              sch.lower() in _ROW_KNOWN_AUTH_SCHEMES
+              or _is_known_http_auth_scheme(sch)
+          )
+        return False
+
+      def _is_indented_log_or_sibling_header(ob_nl: int) -> tuple[bool, bool]:
+        """For an indented line starting at `ob_nl`, returns
+        `(is_blank, is_log_or_sibling)` where `is_log_or_sibling` is True when
+        the line is a log-prefix line or non-auth-scheme sibling HTTP header
+        (never bare or valued auth schemes such as `Bearer:` or `Basic:`)."""
+        ws_p = ob_nl
+        while ws_p < next_nul and _is_horiz_ws(text[ws_p]):
+          ws_p += 1
+        if ws_p >= next_nul or text[ws_p] in "\r\n":
+          return True, False
+        if _LOG_PREFIX_LINE_RE.match(text, ws_p, next_nul) is not None:
+          return False, True
+        ln_e = min(_line_stop(text, ws_p), next_nul)
+        if _is_auth_scheme_colon_line(ws_p, ln_e):
+          return False, False
+        return False, _is_sibling_http_header_line(
+            text, ws_p, next_nul, ws_p - ob_nl, base_indent, header_re
+        )
+
       def _next_line_absorbs_on_row_pass2(
           after_pos: int, secret_upto: int
       ) -> bool:
@@ -9514,12 +9674,12 @@ def _collect_sensitive_header_spans(
           if ob_nl >= next_nul or text[ob_nl] in "\r\n":
             return _finish(static_key, False)
           if _is_horiz_ws(text[ob_nl]):
-            # Whitespace-only lines are blank lines, not obs-fold continuations.
-            ws_p = ob_nl
-            while ws_p < next_nul and _is_horiz_ws(text[ws_p]):
-              ws_p += 1
-            res_ws = ws_p < next_nul and text[ws_p] not in "\r\n"
-            return _finish(static_key, res_ws)
+            # Whitespace-only lines and indented log/sibling-header lines are
+            # not obs-fold continuations.
+            is_blank_i, is_log_or_sib_i = _is_indented_log_or_sibling_header(
+                ob_nl
+            )
+            return _finish(static_key, not is_blank_i and not is_log_or_sib_i)
           nl_end = min(_line_stop(text, ob_nl), next_nul)
           if _is_sibling_http_header_line(
               text, ob_nl, next_nul, 0, base_indent, header_re
@@ -9578,8 +9738,8 @@ def _collect_sensitive_header_spans(
                   li_p,
                   next_nul,
                   closer,
-                  allow_quoted_msg=False,
-                  allow_extended_keys=False,
+                  allow_quoted_msg=True,
+                  allow_extended_keys=True,
                   earlier_starts=earlier_starts,
                   earlier_ends=earlier_ends,
                   secret_tokens=cur_secrets,
@@ -9662,6 +9822,12 @@ def _collect_sensitive_header_spans(
                 )
             )
             return _finish(st_key, res_st)
+          if is_cookie_hdr and _is_safe_cookie_attr_only_line(
+              text, ob_nl, nl_end, set_cookie=(header == "set-cookie")
+          ):
+            chain_keys.append(static_key)
+            cur_after = nl_end
+            continue
           res_cont = _cached_row_unindented_header_cont(
               ob_nl,
               nl_end,
@@ -9748,10 +9914,10 @@ def _collect_sensitive_header_spans(
           if ob_nl >= next_nul or text[ob_nl] in "\r\n":
             return _done(False)
           if _is_horiz_ws(text[ob_nl]):
-            ws_p = ob_nl
-            while ws_p < next_nul and _is_horiz_ws(text[ws_p]):
-              ws_p += 1
-            return _done(ws_p < next_nul and text[ws_p] not in "\r\n")
+            is_blank_i, is_log_or_sib_i = _is_indented_log_or_sibling_header(
+                ob_nl
+            )
+            return _done(not is_blank_i and not is_log_or_sib_i)
           nxt_e = min(_line_stop(text, ob_nl), next_nul)
           if (
               _is_sibling_http_header_line(
@@ -9795,6 +9961,8 @@ def _collect_sensitive_header_spans(
       ) -> bool:
         """True when stopping inline at `scan_pos` on `redact_diagnostic` will
         remain Pass-2 idempotent under `_is_valid_post_diag_kv_tail`."""
+        if strip_list_marker and has_earlier_sens_hdr:
+          return False
         if ignore_hdr_secrets:
           cur_secrets: tuple[str, ...] = ()
           cur_trunc = False
@@ -10174,6 +10342,31 @@ def _collect_sensitive_header_spans(
             _get_hdr_secrets_truncated(),
         )
 
+      def _is_unsafe_cookie_arrow_flag_line(
+          line_cs: int, line_end: int, secret_upto: int
+      ) -> bool:
+        """True when a line starting with a cookie flag (`Secure`, `HttpOnly`,
+        `Partitioned`, etc.) after an arrow-comma wrap either contains a
+        non-safe trailing segment or is followed by an absorbable row."""
+        if line_cs >= line_end:
+          return False
+        fl_e = line_cs
+        while (
+            fl_e < line_end
+            and not _is_horiz_ws(text[fl_e])
+            and text[fl_e] not in ";,"
+        ):
+          fl_e += 1
+        return text[line_cs:fl_e].lower() in _SET_COOKIE_FLAG_ATTRS and (
+            not _is_safe_cookie_attr_only_line(
+                text,
+                line_cs,
+                line_end,
+                set_cookie=(header == "set-cookie"),
+            )
+            or _next_line_absorbs_on_row_pass2(line_end, secret_upto)
+        )
+
       if (
           is_cookie_hdr
           and not strict_row_wrap
@@ -10303,6 +10496,10 @@ def _collect_sensitive_header_spans(
             cont_delims
             and prev_trim_end > start
             and text[prev_trim_end - 1] in cont_delims
+            and not (
+                is_cookie_hdr
+                and _ends_with_cookie_arrow_comma(text, start, prev_trim_end)
+            )
         )
         auth_scheme_only = False
         row_after_scheme = False
@@ -10509,8 +10706,89 @@ def _collect_sensitive_header_spans(
                 match_start,
                 open_enclosers=rd_closer_open,
             ):
-              if uc_tok != ">" or not in_yaml_list:
+              if uc_tok != ">":
                 is_standalone_unmatched_closer_rd = True
+              elif not in_yaml_list:
+                # Preserve Markdown blockquote lines (`> status=403\n> code=7`)
+                # only when the header line itself is Markdown-quoted with no
+                # earlier sensitive header span and no unclamped trailing suffix
+                # so Pass 2 of `redact_diagnostic` stays idempotent.
+                uc_gt_safe = False
+                if not is_cookie_hdr and not has_earlier_sens_hdr:
+                  hq_p = hdr_line_start
+                  while hq_p < match_start and _is_horiz_ws(text[hq_p]):
+                    hq_p += 1
+                  hdr_is_md_quoted = (
+                      hq_p + 1 < match_start
+                      and text[hq_p] == ">"
+                      and _is_horiz_ws(text[hq_p + 1])
+                  )
+                  if hdr_is_md_quoted and (
+                      _clamp_already_redacted_header_before_safe_kv(
+                          text,
+                          start,
+                          end,
+                          closer=closer,
+                          header=header,
+                          allow_post_diag_tail=True,
+                          line_start=hdr_line_start,
+                          match_start=match_start,
+                          open_enclosers=hdr_open_enclosers,
+                      )
+                      == end
+                  ):
+                    uc_rest = uc_tok_end
+                    while uc_rest < cur_trim_ln_end and _is_horiz_ws(
+                        text[uc_rest]
+                    ):
+                      uc_rest += 1
+                    if (
+                        uc_rest < cur_trim_ln_end
+                        and _match_diag_kv_prefix(
+                            text, uc_rest, cur_trim_ln_end, closer
+                        )
+                        in _DIAG_STOP_KEYS
+                        and _is_safe_wrapped_diag_stop_line(
+                            text,
+                            uc_rest,
+                            next_nul,
+                            closer,
+                            allow_quoted_msg=True,
+                            earlier_starts=earlier_starts,
+                            earlier_ends=earlier_ends,
+                            secret_tokens=_get_hdr_secret_tokens(),
+                            secrets_truncated=_get_hdr_secrets_truncated(),
+                        )
+                        and _rd_inline_stop_tail_is_idempotent(
+                            uc_rest,
+                            cur_trim_ln_end,
+                            end,
+                            strip_list_marker=">",
+                        )
+                    ):
+                      uc_gt_safe = True
+                if not uc_gt_safe:
+                  is_standalone_unmatched_closer_rd = True
+            elif (
+                not is_cookie_hdr
+                and uc_tok_end < cur_trim_ln_end
+                and uc_tok in (">", ")", "]", "}")
+                and uc_tok in hdr_open_enclosers
+                and end == hdr_stop
+                and _clamp_already_redacted_header_before_safe_kv(
+                    text,
+                    start,
+                    end,
+                    closer=closer,
+                    header=header,
+                    allow_post_diag_tail=True,
+                    line_start=hdr_line_start,
+                    match_start=match_start,
+                    open_enclosers=hdr_open_enclosers,
+                )
+                < end
+            ):
+              is_standalone_unmatched_closer_rd = True
         is_non_sens_sib_or_list_hdr = bool(
             header_re.match(text, content_start, next_nul) is None
             and (
@@ -10700,8 +10978,19 @@ def _collect_sensitive_header_spans(
                   )
               )
           )
+          is_cookie_arrow_comma_flag_cont = bool(
+              is_cookie_hdr
+              and (
+                  _ends_with_cookie_arrow_comma(text, start, prev_trim_end)
+                  or cur_after_follow_cred
+              )
+              and _is_unsafe_cookie_arrow_flag_line(
+                  content_start, next_line_end, end
+              )
+          )
           if (
               not is_cookie_lead_semi_kv
+              and not is_cookie_arrow_comma_flag_cont
               and not is_lead_delim_unsafe_diag
               and not has_unsafe_diag_tail_row
               and not is_unsafe_after_row_diag_stop
@@ -10879,6 +11168,20 @@ def _collect_sensitive_header_spans(
               if not sh_has_val_line:
                 is_bare_eof_sens_hdr = True
                 cur_absorb_next_line_rd = True
+        is_cookie_arrow_comma_prev = bool(
+            is_cookie_hdr
+            and _ends_with_cookie_arrow_comma(text, start, prev_trim_end)
+        )
+        if not strict_row_wrap and not cur_absorb_next_line_rd:
+          if (
+              is_standalone_unmatched_closer_rd
+              and not _next_line_is_safe_rd_diag_stop(cur_next_ln_end, end)
+          ) or (
+              is_cookie_arrow_comma_prev
+              and header_re.match(text, content_start, next_nul) is None
+              and not _next_line_is_safe_rd_diag_stop(cur_hdr_stop, end)
+          ):
+            cur_absorb_next_line_rd = True
         rd_force_absorb_line = bool(
             (cur_absorb_next_line_rd or is_bare_eof_sens_hdr)
             and not strict_row_wrap
@@ -10957,7 +11260,16 @@ def _collect_sensitive_header_spans(
                           )
                           or (
                               not is_cookie_hdr
-                              and text[prev_trim_end - 1] in ")]}>"
+                              and (
+                                  text[prev_trim_end - 1] in ")]}>"
+                                  or (
+                                      not strict_row_wrap
+                                      and prev_trim_end >= start + 3
+                                      and text[prev_trim_end - 1] in ";,"
+                                      and text[prev_trim_end - 2] == ">"
+                                      and text[prev_trim_end - 3] in "-=~"
+                                  )
+                              )
                               and (
                                   (
                                       not strict_row_wrap
@@ -10992,6 +11304,7 @@ def _collect_sensitive_header_spans(
                                   )
                               )
                           )
+                          or is_cookie_arrow_comma_prev
                           or (
                               header == "cookie"
                               and text[content_start] == ","
@@ -11087,6 +11400,16 @@ def _collect_sensitive_header_spans(
                     content_start,
                     cur_next_ln_end,
                 )
+            )
+            and not (
+                (
+                    next_indent > base_indent
+                    or (
+                        not is_cookie_hdr
+                        and (cur_after_follow_cred or saw_secret_label_wrap)
+                    )
+                )
+                and _is_auth_scheme_colon_line(content_start, cur_next_ln_end)
             )
             and _is_sibling_http_header_line(
                 text, content_start, next_nul, next_indent, base_indent, header_re
@@ -11343,7 +11666,45 @@ def _collect_sensitive_header_spans(
         elif mid_value_wrap:
           if is_standalone_arrow_line or is_standalone_unmatched_closer_rd:
             mid_value_wrap = False
-          else:
+          elif strict_row_wrap and (
+              is_cookie_arrow_comma_prev
+              or (is_cookie_hdr and cur_after_follow_cred)
+          ):
+            ck_tok_e = content_start
+            while ck_tok_e < cur_trim_ln_end and not _is_horiz_ws(
+                text[ck_tok_e]
+            ):
+              ck_tok_e += 1
+            if (
+                text[content_start:ck_tok_e] in _ARROW_OP_TOKENS
+                or (
+                    content_start + 1 < next_nul
+                    and text[content_start] in "-*+>|:"
+                    and _is_horiz_ws(text[content_start + 1])
+                    and _next_line_absorbs_on_row_pass2(cur_next_ln_end, end)
+                )
+                or _is_unsafe_cookie_arrow_flag_line(
+                    content_start, cur_next_ln_end, end
+                )
+            ):
+              mid_value_wrap = False
+              cur_after_follow_cred = True
+          if (
+              mid_value_wrap
+              and strict_row_wrap
+              and is_cookie_hdr
+              and _is_safe_cookie_attr_only_line(
+                  text,
+                  content_start,
+                  cur_next_ln_end,
+                  set_cookie=(header == "set-cookie"),
+              )
+          ):
+            if not _next_line_absorbs_on_row_pass2(cur_next_ln_end, end):
+              break
+            mid_value_wrap = False
+            cur_after_follow_cred = True
+          if mid_value_wrap:
             leading_cookie_delim = (
                 (is_cookie_hdr or (is_auth_hdr and _is_param_auth()))
                 and bool(cont_delims)
@@ -11415,7 +11776,6 @@ def _collect_sensitive_header_spans(
             mid_value_wrap = False
           if (
               not strict_row_wrap
-              and not is_cookie_hdr
               and mid_value_wrap
               and content_start + 1 < next_nul
               and text[content_start] in "-*+>|:"
@@ -11427,11 +11787,14 @@ def _collect_sensitive_header_spans(
             if (
                 _match_diag_kv_prefix(text, rd_li_p, cur_next_ln_end, closer)
                 in _DIAG_STOP_KEYS
-                and not _rd_inline_stop_tail_is_idempotent(
-                    rd_li_p,
-                    cur_next_ln_end,
-                    end,
-                    strip_list_marker=text[content_start],
+                and (
+                    is_cookie_hdr
+                    or not _rd_inline_stop_tail_is_idempotent(
+                        rd_li_p,
+                        cur_next_ln_end,
+                        end,
+                        strip_list_marker=text[content_start],
+                    )
                 )
             ):
               mid_value_wrap = False
@@ -11479,7 +11842,12 @@ def _collect_sensitive_header_spans(
               if (
                   strict_row_wrap
                   and (
-                      is_cookie_hdr
+                      (
+                          is_cookie_hdr
+                          and not _ends_with_cookie_arrow_comma(
+                              text, start, prev_trim_end
+                          )
+                      )
                       or not (
                           _next_line_absorbs_on_row_pass2(cur_next_ln_end, end)
                           or (
@@ -11506,7 +11874,15 @@ def _collect_sensitive_header_spans(
             # fail closed and absorb the entire line into the redacted header.
             mid_value_wrap = False
           elif kv_key is not None and (
-              not is_cookie_hdr or not prev_wrapped_col
+              not is_cookie_hdr
+              or not prev_wrapped_col
+              or (
+                  strict_row_wrap
+                  and (
+                      is_cookie_arrow_comma_prev
+                      or (is_cookie_hdr and cur_after_follow_cred)
+                  )
+              )
           ):
             if (
                 not strict_row_wrap
@@ -11528,6 +11904,22 @@ def _collect_sensitive_header_spans(
                     and (
                         is_sensitive_key(kv_key)
                         or kv_key in _ROW_SHORT_SECRET_LABELS
+                    )
+                )
+                or (
+                    strict_row_wrap
+                    and (
+                        is_cookie_arrow_comma_prev
+                        or (is_cookie_hdr and cur_after_follow_cred)
+                    )
+                    and (
+                        _next_line_absorbs_on_row_pass2(cur_next_ln_end, end)
+                        or not _is_safe_cookie_attr_only_line(
+                            text,
+                            content_start,
+                            cur_next_ln_end,
+                            set_cookie=(header == "set-cookie"),
+                        )
                     )
                 )
                 or _line_has_unsafe_diag_stop_tail(
@@ -11639,7 +12031,12 @@ def _collect_sensitive_header_spans(
               if (
                   strict_row_wrap
                   and (
-                      is_cookie_hdr
+                      (
+                          is_cookie_hdr
+                          and not _ends_with_cookie_arrow_comma(
+                              text, start, prev_trim_end
+                          )
+                      )
                       or not (
                           _next_line_absorbs_on_row_pass2(cur_next_ln_end, end)
                           or (
@@ -11850,10 +12247,10 @@ def _collect_sensitive_header_spans(
           if ob_nl >= next_nul or text[ob_nl] in "\r\n":
             return True
           if _is_horiz_ws(text[ob_nl]):
-            ws_p = ob_nl
-            while ws_p < next_nul and _is_horiz_ws(text[ws_p]):
-              ws_p += 1
-            return ws_p >= next_nul or text[ws_p] in "\r\n"
+            is_blank_i, is_log_or_sib_i = _is_indented_log_or_sibling_header(
+                ob_nl
+            )
+            return is_blank_i or is_log_or_sib_i
           nxt_e = min(_line_stop(text, ob_nl), next_nul)
           if (
               _is_sibling_http_header_line(
@@ -12053,6 +12450,9 @@ def _collect_sensitive_header_spans(
             first_tok = text[content_start:tok_end]
             if not any(ch.isalnum() for ch in first_tok):
               break
+            is_cookie_arrow_first_tok = is_cookie_hdr and _is_cookie_arrow_suffix(
+                text, content_start, tok_end, tok_k
+            )
             is_non_cred_keyword = (
                 first_tok in _SQL_AND_CLI_STOP_WORDS
                 or first_tok.lower() in _SHORT_PROSE_STOP_WORDS
@@ -12161,28 +12561,28 @@ def _collect_sensitive_header_spans(
                 wrapped_delim_eol = False
                 prev_follow_cred_wrap = True
                 saw_secret_label_wrap = True
+                if not strict_row_wrap and not _next_line_is_safe_rd_diag_stop(
+                    next_hdr_stop, tok_k
+                ):
+                  absorb_next_line_rd = True
                 continue
               if (
-                  is_cookie_hdr
-                  and tok_end < tok_k
-                  and (
-                      text[tok_end:tok_k] == ">"
-                      or (
-                          text[tok_end:tok_k] in (">;", ">,")
-                          and tok_end > content_start
-                          and text[tok_end - 1] in "-=~"
-                      )
+                  is_cookie_arrow_first_tok
+                  or (
+                      is_cookie_hdr
+                      and tok_end < tok_k
+                      and text[tok_end:tok_k] == ">"
                   )
               ):
                 end = tok_k
                 cur_line_start = line_start
                 cur_line_end = tok_k
                 cur_hdr_stop = next_hdr_stop
-                wrapped_mid_token = bool(text[tok_k - 1] in cont_delims)
+                wrapped_mid_token = bool(text[tok_k - 1] == ";")
                 wrapped_delim_eol = False
                 if (
                     not strict_row_wrap
-                    and text[tok_k - 1] not in cont_delims
+                    and text[tok_k - 1] != ";"
                     and not _next_line_is_safe_rd_diag_stop(
                         next_hdr_stop, tok_k
                     )
@@ -12236,6 +12636,22 @@ def _collect_sensitive_header_spans(
                 cur_line_end = tok_k
                 continue
               cur_line_end = tok_end
+              if (
+                  tok_end < tok_k
+                  and all(ch in ";," for ch in text[tok_end:tok_k])
+                  and (
+                      not is_cookie_hdr
+                      or (
+                          header == "cookie"
+                          and all(ch == "," for ch in text[tok_end:tok_k])
+                      )
+                  )
+              ):
+                end = tok_k
+                cur_line_end = tok_k
+                if _next_line_absorbs_on_row_pass2(next_hdr_stop, tok_k):
+                  continue
+                break
               if tok_end < tok_k and any(
                   ch in _LONE_CRED_CLOSING_PUNCT for ch in text[tok_end:tok_k]
               ):
@@ -12470,6 +12886,20 @@ def _collect_sensitive_header_spans(
                 or after_has_unsafe_diag
                 or closed_dquote_on_line
                 or is_secret_label_follow_cred
+                or is_cookie_arrow_first_tok
+                or (
+                    not is_cookie_hdr
+                    and not strict_row_wrap
+                    and _arrow_op_at_token_end(
+                        text,
+                        content_start,
+                        tok_end,
+                        tok_k,
+                        allow_eq_angle_closer=_allow_eq_angle_closer_for_tok(
+                            tok_k, tok_end
+                        ),
+                    )
+                )
                 or (
                     not is_prose_starter
                     and not is_first_secret_label
@@ -12829,14 +13259,35 @@ def _collect_sensitive_header_spans(
                 mid_value_wrap_cont = True
                 param_scan_start = content_start
                 param_init_end = content_start
+              elif is_cookie_arrow_first_tok:
+                end = next_end
+                if next_end == next_hdr_stop:
+                  cur_line_start = line_start
+                  cur_line_end = next_end
+                  cur_hdr_stop = next_hdr_stop
+                  wrapped_mid_token = False
+                  wrapped_delim_eol = False
+                  if not strict_row_wrap and not _next_line_is_safe_rd_diag_stop(
+                      next_hdr_stop, next_end
+                  ):
+                    absorb_next_line_rd = True
+                  continue
+                break
               elif (
-                  is_cookie_hdr
-                  and tok_end < tok_k
-                  and text[tok_end:tok_k] in (">", ">;", ">,")
-                  and tok_end > content_start
-                  and text[tok_end - 1] in "-=~"
+                  strict_row_wrap
+                  and header == "cookie"
+                  and tok_end < next_end
+                  and text[tok_end] == ","
+                  and after_ws < next_end
               ):
                 end = next_end
+                if next_end == next_hdr_stop:
+                  cur_line_start = line_start
+                  cur_line_end = next_end
+                  cur_hdr_stop = next_hdr_stop
+                  wrapped_mid_token = prev_wrapped_col
+                  wrapped_delim_eol = False
+                  continue
                 break
               else:
                 end = tok_end
@@ -13108,6 +13559,15 @@ def _collect_sensitive_header_spans(
                               nonlocal saw_rd_next_line_unsafe
                               saw_rd_next_line_unsafe = True
                               return next_end
+                            if (
+                                strict_row_wrap
+                                and is_cookie_hdr
+                                and not any(
+                                    ch.isalnum()
+                                    for ch in text[from_pos:p_prev]
+                                )
+                            ):
+                              return next_end
                             return p_prev
                           else:
                             return next_end
@@ -13159,7 +13619,16 @@ def _collect_sensitive_header_spans(
                       expires_date_tokens = 0
                   else:
                     if not is_cookie_hdr:
-                      _resolve_param_list_stop(scan)
+                      if (
+                          last_tok_end > content_start
+                          and last_tok_end < scan
+                          and text[last_tok_end] in cont_delims
+                          and scan == last_tok_end + 1
+                      ):
+                        last_tok_end = next_end
+                        scan = next_end
+                      else:
+                        _resolve_param_list_stop(scan)
                       break
                     if prev_ended_with_delim and text[scan] in cont_delims:
                       scan += 1
@@ -13184,10 +13653,16 @@ def _collect_sensitive_header_spans(
                       last_tok_end = flag_end
                       expires_date_tokens = 0
                       continue
-                    if header != "set-cookie":
+                    if (
+                        prev_ended_with_delim
+                        and raw_flag.rstrip(";,").lower()
+                        in _SET_COOKIE_FLAG_ATTRS
+                    ):
+                      expires_date_tokens = 0
+                    elif header != "set-cookie":
                       _resolve_param_list_stop(scan)
                       break
-                    if (
+                    elif (
                         expires_date_tokens > 0
                         and _RFC_DATE_TOKEN_RE.fullmatch(raw_flag) is not None
                     ):
@@ -13196,11 +13671,6 @@ def _collect_sensitive_header_spans(
                           raw_flag.rstrip(",;").lower() in ("gmt", "utc")
                       ):
                         expires_date_tokens = 0
-                    elif (
-                        prev_ended_with_delim
-                        and raw_flag.rstrip(";,").lower() in _SET_COOKIE_FLAG_ATTRS
-                    ):
-                      expires_date_tokens = 0
                     else:
                       _resolve_param_list_stop(scan)
                       break
@@ -13560,7 +14030,19 @@ def _collect_sensitive_header_spans(
           if last_tok_end == content_start:
             if (
                 is_cookie_hdr
-                and next_indent > base_indent
+                and (
+                    next_indent > base_indent
+                    or (
+                        strict_row_wrap
+                        and ends_with_delim
+                        and wrapped_delim_eol
+                        and _cached_row_unindented_header_cont(
+                            content_start,
+                            next_end,
+                            after_secret_label=False,
+                        )
+                    )
+                )
                 and not _is_safe_wrapped_diag_stop_line(
                     text,
                     content_start,
@@ -13685,6 +14167,14 @@ def _collect_sensitive_header_spans(
             prev_follow_cred_wrap = True
             if saw_eol_arrow_op or saw_eol_colon_label:
               saw_secret_label_wrap = True
+            if (
+                saw_eol_arrow_op
+                and not strict_row_wrap
+                and not _next_line_is_safe_rd_diag_stop(
+                    next_hdr_stop, last_tok_end
+                )
+            ):
+              absorb_next_line_rd = True
             if saw_rd_next_line_unsafe:
               absorb_next_line_rd = True
           if (
@@ -13707,7 +14197,12 @@ def _collect_sensitive_header_spans(
         cur_line_start = line_start
         cur_line_end = next_end
         cur_hdr_stop = next_hdr_stop
-        wrapped_mid_token = False
+        wrapped_mid_token = bool(
+            strict_row_wrap
+            and is_cookie_hdr
+            and prev_wrapped_col
+            and next_end == next_hdr_stop
+        )
         wrapped_delim_eol = False
         if is_standalone_arrow_line:
           saw_secret_label_wrap = True
@@ -13722,13 +14217,20 @@ def _collect_sensitive_header_spans(
                 in _DIAG_STOP_KEYS
             )
             or (
-                not is_cookie_hdr
-                and (absorb_unsafe_diag_line or cur_after_follow_cred)
-                and content_start + 1 < next_end
-                and text[content_start] in "-*+>|:"
-                and _is_horiz_ws(text[content_start + 1])
+                (
+                    (not is_cookie_hdr and (absorb_unsafe_diag_line or cur_after_follow_cred))
+                    or (is_cookie_hdr and (cur_after_follow_cred or is_cookie_arrow_comma_prev))
+                )
                 and next_end == next_hdr_stop
                 and _next_line_absorbs_on_row_pass2(next_hdr_stop, next_end)
+                and (
+                    is_cookie_hdr
+                    or (
+                        content_start + 1 < next_end
+                        and text[content_start] in "-*+>|:"
+                        and _is_horiz_ws(text[content_start + 1])
+                    )
+                )
             )
             or (
                 absorb_unsafe_diag_line
