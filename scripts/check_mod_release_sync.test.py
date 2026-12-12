@@ -1329,6 +1329,14 @@ class TestReleaseModWorkflow(unittest.TestCase):
                 root_indent = indent
             elif indent <= root_indent:
                 cls._assert_no_tab_indent(raw_after_spaces, line, "root")
+            if (
+                indent > 0
+                and indent <= root_indent
+                and re.match(r"^(?:---|\.\.\.)(?:\s+#.*|\s*)$", stripped)
+            ):
+                raise AssertionError(
+                    f"unsupported indented YAML document marker at root: {line!r}"
+                )
             if indent == root_indent:
                 jobs_rest = cls._match_mapping_key(stripped, "jobs")
                 if jobs_rest is not None:
@@ -2778,19 +2786,23 @@ class TestReleaseModWorkflow(unittest.TestCase):
         sha_a = "a" * 40
         sha_b = "b" * 40
 
-        # 1. Positive: root tab-prefixed comment, tabbed env block scalar, sibling jobs
-        #    with `{ ... }` and tabs inside `run: |`, and spaced unquoted keys (`key :`)
-        #    all parse cleanly without false positives.
+        # 1. Positive: root tab-prefixed comment, tabbed env block scalar with indented
+        #    `---`/`...` lines, sibling jobs with `{ ... }`, `---`/`...`, and tabs inside
+        #    `run: |`, and spaced unquoted keys (`key :`) all parse cleanly without false positives.
         valid_yaml = "\n".join(
             [
                 "\t# root comment after tab",
                 "env:",
                 "  SCRIPT: |",
+                "    ---",
+                "    ...",
                 "    \techo root_env_tab",
                 "jobs :",
                 "  verify:",
                 "    steps:",
                 "      - run: |",
+                "          ---",
+                "          ...",
                 "          { echo pre_release_brace; }",
                 "          \techo pre_release_tab",
                 "  release :",
@@ -2800,17 +2812,21 @@ class TestReleaseModWorkflow(unittest.TestCase):
                 "          version : '593.0.0'",
                 f"      - uses\t: google-github-actions/auth@{sha_b}",
                 "      - run : |-",
+                "          ---",
+                "          ...",
                 "          \techo spaced_run_key",
                 "  publish:",
                 "    steps:",
                 "      - run: |",
+                "          ---",
+                "          ...",
                 "          { echo post_release_brace; }",
                 "          \techo post_release_tab",
             ]
         )
         valid_steps = self._parse_release_steps(valid_yaml)
         self._assert_setup_gcloud_pinned_precedes_auth(valid_steps)
-        self.assertEqual(valid_steps[2]["run"], "\techo spaced_run_key")
+        self.assertEqual(valid_steps[2]["run"], "---\n...\n\techo spaced_run_key")
         # Ensure spaced key matching does not false-match keys that only share a prefix.
         self.assertIsNone(self._match_mapping_key("uses_extra : foo", "uses"))
         self.assertIsNone(self._match_mapping_key("<<:nospace", "<<"))
@@ -3156,6 +3172,183 @@ class TestReleaseModWorkflow(unittest.TestCase):
                     ]
                 ),
                 r"unsupported YAML merge key '<<:' in release job: '<< : \*release_template'",
+            ),
+            (
+                "space_indented_doc_start_before_col0_jobs",
+                "\n".join(
+                    [
+                        "  ---",
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported indented YAML document marker at root: '  ---'",
+            ),
+            (
+                "space_indented_doc_end_before_col0_jobs",
+                "\n".join(
+                    [
+                        "  ...",
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported indented YAML document marker at root: '  \.\.\.'",
+            ),
+            (
+                "space_indented_doc_start_before_indented_jobs",
+                "\n".join(
+                    [
+                        "  ---",
+                        "  jobs:",
+                        "    release:",
+                        "      steps:",
+                        f"        - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported indented YAML document marker at root: '  ---'",
+            ),
+            (
+                "space_indented_doc_end_before_indented_jobs",
+                "\n".join(
+                    [
+                        "  ...",
+                        "  jobs:",
+                        "    release:",
+                        "      steps:",
+                        f"        - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported indented YAML document marker at root: '  \.\.\.'",
+            ),
+            (
+                "jobs_pre_release_col0_tab",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  verify:",
+                        "    steps:",
+                        "      - run: echo ok",
+                        "\tbad_root:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported tab indentation in jobs: '\\tbad_root:'",
+            ),
+            (
+                "jobs_first_child_tab",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  \tverify:",
+                        "    steps:",
+                        "      - run: echo ok",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported tab indentation in jobs: '  \\tverify:'",
+            ),
+            (
+                "release_job_end_scan_tab",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                        "  \tbad_in_release:",
+                    ]
+                ),
+                r"unsupported tab indentation in release job: '  \\tbad_in_release:'",
+            ),
+            (
+                "release_job_first_child_tab",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    \tneeds: [verify]",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported tab indentation in release job: '    \\tneeds: \[verify\]'",
+            ),
+            (
+                "plain_uses_tab_after_value",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                        "        \tname: after_uses",
+                    ]
+                ),
+                r"unsupported tab indentation in uses: '        \\tname: after_uses'",
+            ),
+            (
+                "bare_step_first_key_tab",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      -",
+                        f"        \tuses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported tab indentation in release step: '        \\tuses:",
+            ),
+            (
+                "leaving_with_tab",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                        "        with:",
+                        "          version: '593.0.0'",
+                        "       \tname: after_with",
+                    ]
+                ),
+                r"unsupported tab indentation in with: '       \\tname: after_with'",
+            ),
+            (
+                "with_first_child_tab",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                        "        with:",
+                        "          \tversion: '593.0.0'",
+                    ]
+                ),
+                r'unsupported tab indentation in with: "          \\tversion:',
+            ),
+            (
+                "later_step_key_mid_indent_tab",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - name: step1",
+                        f"       \tuses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported tab indentation in release step: '       \\tuses:",
             ),
         ):
             with self.subTest(case=label):
