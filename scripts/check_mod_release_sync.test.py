@@ -1053,10 +1053,11 @@ class TestReleaseModWorkflow(unittest.TestCase):
 
     _WORKFLOW_PATH = _REPO_ROOT / ".github" / "workflows" / "release-mod.yml"
     _AR_GENERIC_VER_RE = re.compile(
-        r"\A[a-z0-9](?:[a-z0-9.+~:-]{0,126}[a-z0-9])?\Z"
+        r"\A[a-z0-9](?:[a-z0-9.+~:-]{0,126}[a-z0-9])?\Z",
+        re.ASCII,
     )
-    _SDK_VERSION_RE = re.compile(r"\A\d+\.\d+\.\d+\Z")
-    _FULL_SHA_RE = re.compile(r"\A[0-9a-fA-F]{40}\Z")
+    _SDK_VERSION_RE = re.compile(r"\A\d+\.\d+\.\d+\Z", re.ASCII)
+    _FULL_SHA_RE = re.compile(r"\A[0-9a-fA-F]{40}\Z", re.ASCII)
     _BLOCK_SCALAR_RE = re.compile(
         r"^([|>])(?:([+-])([1-9])?|([1-9])([+-])?)?(?:\s+#.*)?$"
     )
@@ -1083,11 +1084,11 @@ class TestReleaseModWorkflow(unittest.TestCase):
     _HEX_ESCAPE_WIDTHS = {"x": 2, "u": 4, "U": 8}
 
     @classmethod
-    def _parse_yaml_scalar(cls, raw: str) -> str:
-        """Parses a single-line YAML scalar (single/double quoted or unquoted)."""
+    def _parse_yaml_scalar_checked(cls, raw: str) -> tuple[str, bool]:
+        """Parses a single-line YAML scalar, returning `(value, is_valid)`."""
         s = raw.strip()
         if not s:
-            return ""
+            return "", True
         if s[0] == "'":
             buf: list[str] = []
             i = 1
@@ -1102,11 +1103,11 @@ class TestReleaseModWorkflow(unittest.TestCase):
                     if rest == "" or (
                         rest[0].isspace() and rest.lstrip().startswith("#")
                     ):
-                        return "".join(buf)
-                    return s
+                        return "".join(buf), True
+                    return s, False
                 buf.append(s[i])
                 i += 1
-            return s
+            return s, False
         if s[0] == '"':
             buf = []
             i = 1
@@ -1137,23 +1138,102 @@ class TestReleaseModWorkflow(unittest.TestCase):
                     if rest == "" or (
                         rest[0].isspace() and rest.lstrip().startswith("#")
                     ):
-                        return "".join(buf)
-                    return s
+                        return "".join(buf), True
+                    return s, False
                 buf.append(ch)
                 i += 1
-            return s
+            return s, False
         if s.startswith("#"):
-            return ""
-        return re.sub(r"\s+#.*$", "", s).strip()
+            return "", True
+        return re.sub(r"\s+#.*$", "", s).strip(), True
+
+    @classmethod
+    def _parse_yaml_scalar(cls, raw: str) -> str:
+        """Parses a single-line YAML scalar (single/double quoted or unquoted)."""
+        val, _ = cls._parse_yaml_scalar_checked(raw)
+        return val
+
+    @classmethod
+    def _parse_closed_yaml_scalar(cls, raw: str, field_name: str) -> str:
+        """Parses a single-line YAML scalar and fails closed on malformed quotes."""
+        val, ok = cls._parse_yaml_scalar_checked(raw)
+        if not ok:
+            raise AssertionError(
+                f"malformed or unclosed quoted {field_name}: {raw!r}"
+            )
+        return val
+
+    @staticmethod
+    def _assert_no_unsupported_yaml_syntax(val: str, context: str) -> None:
+        s = val.lstrip(" \t")
+        if s and s[0] in ("{", "[", "&", "*", "!"):
+            raise AssertionError(
+                f"unsupported flow/anchor/tag/alias YAML syntax in {context}: {s!r}"
+            )
+
+    @classmethod
+    def _match_mapping_key(cls, stripped: str, key: str) -> str | None:
+        """Matches an unquoted or single/double-quoted YAML mapping key.
+
+        Returns the text after the `:` separator (or `None` when not matched).
+        """
+        if not stripped:
+            return None
+        if stripped[0] in ("'", '"'):
+            q = stripped[0]
+            i = 1
+            n = len(stripped)
+            close_idx = -1
+            while i < n:
+                if q == "'":
+                    if stripped[i] == "'":
+                        if i + 1 < n and stripped[i + 1] == "'":
+                            i += 2
+                            continue
+                        close_idx = i
+                        break
+                else:
+                    if stripped[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if stripped[i] == '"':
+                        close_idx = i
+                        break
+                i += 1
+            if close_idx == -1:
+                return None
+            after_q = stripped[close_idx + 1 :]
+            after_ws = after_q.lstrip(" \t")
+            if not after_ws.startswith(":"):
+                return None
+            rest = after_ws[1:]
+            if rest and rest[0] not in (" ", "\t"):
+                return None
+            parsed_key, ok = cls._parse_yaml_scalar_checked(
+                stripped[: close_idx + 1]
+            )
+            if not ok or parsed_key != key:
+                return None
+            return rest
+        if stripped.startswith(key + ":"):
+            rest = stripped[len(key) + 1 :]
+            if not rest or rest[0] in (" ", "\t"):
+                return rest
+        return None
 
     @staticmethod
     def _fold_block_lines(lines_buf: list[str]) -> str:
-        """Applies YAML 1.2 folded block scalar (>) line folding."""
+        """Applies YAML 1.2 folded block scalar (>) line folding on trimmed content."""
         if not lines_buf:
             return ""
         out: list[str] = []
         i = 0
         n = len(lines_buf)
+        # Preserve any leading empty lines verbatim.
+        while i < n and lines_buf[i] == "":
+            out.append("\n")
+            i += 1
+        prev_more_indented: bool | None = None
         while i < n:
             ln = lines_buf[i]
             if ln == "":
@@ -1161,25 +1241,23 @@ class TestReleaseModWorkflow(unittest.TestCase):
                 while i < n and lines_buf[i] == "":
                     blanks += 1
                     i += 1
-                if not out or i >= n:
-                    out.append("\n" * blanks)
+                if i >= n:
+                    break
+                next_more_indented = lines_buf[i][0] in (" ", "\t")
+                if prev_more_indented or next_more_indented:
+                    out.append("\n" * (blanks + 1))
                 else:
-                    # One blank line ends a paragraph with a single newline;
-                    # additional blank lines each contribute one newline.
                     out.append("\n" * blanks)
+                prev_more_indented = None
                 continue
-            is_more_indented = ln[0] in (" ", "\t")
-            if is_more_indented:
-                if out and not out[-1].endswith("\n"):
+            curr_more_indented = ln[0] in (" ", "\t")
+            if prev_more_indented is not None:
+                if prev_more_indented or curr_more_indented:
                     out.append("\n")
-                out.append(ln)
-                if i + 1 < n and lines_buf[i + 1] != "":
-                    out.append("\n")
-                i += 1
-                continue
-            if out and not out[-1].endswith("\n"):
-                out.append(" ")
+                else:
+                    out.append(" ")
             out.append(ln)
+            prev_more_indented = curr_more_indented
             i += 1
         return "".join(out)
 
@@ -1188,29 +1266,24 @@ class TestReleaseModWorkflow(unittest.TestCase):
         cls, lines_buf: list[str], style: str, chomp: str
     ) -> str:
         buf = list(lines_buf)
-        if chomp == "-":
-            while buf and buf[-1] == "":
-                buf.pop()
-            if not buf:
-                return ""
-            return cls._fold_block_lines(buf) if style == ">" else "\n".join(buf)
-        if chomp == "+":
-            if not buf:
-                return ""
-            body = cls._fold_block_lines(buf) if style == ">" else "\n".join(buf)
-            return body + "\n"
+        trailing_blanks = 0
         while buf and buf[-1] == "":
             buf.pop()
+            trailing_blanks += 1
         if not buf:
-            return ""
+            return ("\n" * trailing_blanks) if chomp == "+" else ""
         body = cls._fold_block_lines(buf) if style == ">" else "\n".join(buf)
+        if chomp == "-":
+            return body
+        if chomp == "+":
+            return body + ("\n" * (1 + trailing_blanks))
         return body + "\n"
 
     @staticmethod
     def _split_action_uses(uses: str) -> tuple[str, str]:
-        """Splits a `uses:` value into `(normalized_action, ref)`."""
+        """Splits a `uses:` value into `(lowercased_action, ref)` without stripping."""
         action, sep, ref = uses.partition("@")
-        return action.strip().lower(), (ref if sep else "")
+        return action.lower(), (ref if sep else "")
 
     @classmethod
     def _release_job_lines(cls, text: str | None = None) -> list[str]:
@@ -1234,12 +1307,14 @@ class TestReleaseModWorkflow(unittest.TestCase):
             indent = len(line) - len(stripped)
             if root_indent is None:
                 root_indent = indent
-            if indent == root_indent and re.match(
-                r"^jobs:(?:\s+#.*|\s*)$", stripped
-            ):
-                jobs_idx = idx
-                jobs_indent = indent
-                break
+            if indent == root_indent:
+                jobs_rest = cls._match_mapping_key(stripped, "jobs")
+                if jobs_rest is not None:
+                    jobs_rest_s = jobs_rest.strip()
+                    if not jobs_rest_s or jobs_rest_s.startswith("#"):
+                        jobs_idx = idx
+                        jobs_indent = indent
+                        break
         if jobs_idx is None:
             raise AssertionError("jobs: block not found in release-mod.yml")
 
@@ -1256,12 +1331,14 @@ class TestReleaseModWorkflow(unittest.TestCase):
                 break
             if job_child_indent is None:
                 job_child_indent = indent
-            if indent == job_child_indent and re.match(
-                r"^release:(?:\s+#.*|\s*)$", stripped
-            ):
-                start = idx + 1
-                release_indent = indent
-                break
+            if indent == job_child_indent:
+                rel_rest = cls._match_mapping_key(stripped, "release")
+                if rel_rest is not None:
+                    rel_rest_s = rel_rest.strip()
+                    if not rel_rest_s or rel_rest_s.startswith("#"):
+                        start = idx + 1
+                        release_indent = indent
+                        break
         if start is None:
             raise AssertionError("release job not found in release-mod.yml")
 
@@ -1291,14 +1368,13 @@ class TestReleaseModWorkflow(unittest.TestCase):
             if job_child_indent is None:
                 job_child_indent = indent
             if indent == job_child_indent:
-                m_steps = re.match(r"^steps:(?:[ \t]+(.*)|[ \t]*)$", stripped)
-                if m_steps is not None:
-                    steps_rest = (m_steps.group(1) or "").strip()
+                steps_rest_raw = cls._match_mapping_key(stripped, "steps")
+                if steps_rest_raw is not None:
+                    steps_rest = steps_rest_raw.strip()
                     if steps_rest and not steps_rest.startswith("#"):
-                        if steps_rest[0] in ("[", "{"):
-                            raise AssertionError(
-                                "unsupported flow collection in release steps"
-                            )
+                        cls._assert_no_unsupported_yaml_syntax(
+                            steps_rest, "release steps"
+                        )
                     steps_start = idx + 1
                     steps_indent = indent
                     break
@@ -1319,10 +1395,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
             if item_indent is None:
                 if indent < steps_indent:
                     break
-                if stripped[0] in ("[", "{"):
-                    raise AssertionError(
-                        "unsupported flow collection in release steps"
-                    )
+                cls._assert_no_unsupported_yaml_syntax(stripped, "release steps")
                 if not is_seq_item:
                     break
                 item_indent = indent
@@ -1350,12 +1423,11 @@ class TestReleaseModWorkflow(unittest.TestCase):
             step_lines: list[str] = []
             key_indent: int | None = None
             after_dash = block[0][item_indent + 1 :]
-            after_dash_stripped = after_dash.lstrip(" ")
+            after_dash_stripped = after_dash.lstrip(" \t")
             if after_dash_stripped and not after_dash_stripped.startswith("#"):
-                if after_dash_stripped[0] in ("{", "["):
-                    raise AssertionError(
-                        "unsupported flow collection in release steps"
-                    )
+                cls._assert_no_unsupported_yaml_syntax(
+                    after_dash_stripped, "release steps"
+                )
                 pad = len(after_dash) - len(after_dash_stripped)
                 key_indent = item_indent + 1 + pad
                 step_lines.append((" " * key_indent) + after_dash_stripped)
@@ -1377,6 +1449,9 @@ class TestReleaseModWorkflow(unittest.TestCase):
                 nonlocal in_block_field, block_style, block_chomp, block_indent
                 assert in_block_field is not None
                 field = in_block_field
+                # Note: block `uses:` with `|`/`>` (clip) or `|+`/`>+` (keep)
+                # retains a trailing newline so `_FULL_SHA_RE` intentionally
+                # rejects unstripped block refs.
                 if block_indent is None:
                     val = cls._finalize_block_scalar(
                         ["" for _ in block_pending_blanks],
@@ -1457,10 +1532,23 @@ class TestReleaseModWorkflow(unittest.TestCase):
                     if ln_indent_u <= key_indent:
                         _flush_plain_uses()
                         continue
-                    if not plain_uses_parts and stripped_u[0] in ("'", '"'):
-                        part_u = cls._parse_yaml_scalar(stripped_u)
-                    else:
-                        part_u = re.sub(r"\s+#.*$", "", stripped_u).strip()
+                    if not plain_uses_parts:
+                        cls._assert_no_unsupported_yaml_syntax(
+                            stripped_u, "uses"
+                        )
+                        if stripped_u[0] in ("'", '"'):
+                            val_u = cls._parse_closed_yaml_scalar(
+                                stripped_u, "uses"
+                            )
+                            if not val_u.strip():
+                                raise AssertionError(
+                                    "empty uses: in release step"
+                                )
+                            entry["uses"] = val_u
+                            in_plain_uses = False
+                            i += 1
+                            continue
+                    part_u = re.sub(r"\s+#.*$", "", stripped_u).strip()
                     if part_u:
                         plain_uses_parts.append(part_u)
                     i += 1
@@ -1472,10 +1560,9 @@ class TestReleaseModWorkflow(unittest.TestCase):
                     continue
                 ln_indent = len(raw) - len(stripped)
                 if key_indent is None:
-                    if stripped[0] in ("{", "["):
-                        raise AssertionError(
-                            "unsupported flow collection in release steps"
-                        )
+                    cls._assert_no_unsupported_yaml_syntax(
+                        stripped, "release steps"
+                    )
                     key_indent = ln_indent
                 if in_with:
                     if ln_indent <= with_indent:
@@ -1485,20 +1572,26 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         if with_child_indent is None:
                             with_child_indent = ln_indent
                         if ln_indent == with_child_indent:
-                            m_ver = re.match(
-                                r"^version:(?:[ \t]+(.*)|[ \t]*)$", stripped
+                            ver_rest = cls._match_mapping_key(
+                                stripped, "version"
                             )
-                            if m_ver is not None:
-                                entry["version"] = cls._parse_yaml_scalar(
-                                    m_ver.group(1) or ""
+                            if ver_rest is not None:
+                                ver_raw = ver_rest.strip()
+                                cls._assert_no_unsupported_yaml_syntax(
+                                    ver_raw, "with.version"
+                                )
+                                entry["version"] = (
+                                    cls._parse_closed_yaml_scalar(
+                                        ver_raw, "with.version"
+                                    )
                                 )
                         i += 1
                         continue
 
                 if ln_indent == key_indent:
-                    m_uses = re.match(r"^uses:(?:[ \t]+(.*)|[ \t]*)$", stripped)
-                    if m_uses is not None:
-                        uses_raw = (m_uses.group(1) or "").strip()
+                    uses_rest = cls._match_mapping_key(stripped, "uses")
+                    if uses_rest is not None:
+                        uses_raw = uses_rest.strip()
                         m_ublk = cls._BLOCK_SCALAR_RE.match(uses_raw)
                         if m_ublk is not None:
                             block_style = m_ublk.group(1)
@@ -1513,25 +1606,41 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         elif not uses_raw or uses_raw.startswith("#"):
                             in_plain_uses = True
                             plain_uses_parts.clear()
-                        elif uses_raw[0] in ("'", '"'):
-                            val_u = cls._parse_yaml_scalar(uses_raw)
-                            if not val_u.strip():
-                                raise AssertionError("empty uses: in release step")
-                            entry["uses"] = val_u
                         else:
-                            in_plain_uses = True
-                            plain_uses_parts = [cls._parse_yaml_scalar(uses_raw)]
+                            cls._assert_no_unsupported_yaml_syntax(
+                                uses_raw, "uses"
+                            )
+                            if uses_raw[0] in ("'", '"'):
+                                val_u = cls._parse_closed_yaml_scalar(
+                                    uses_raw, "uses"
+                                )
+                                if not val_u.strip():
+                                    raise AssertionError(
+                                        "empty uses: in release step"
+                                    )
+                                entry["uses"] = val_u
+                            else:
+                                in_plain_uses = True
+                                plain_uses_parts = [
+                                    cls._parse_yaml_scalar(uses_raw)
+                                ]
                         i += 1
                         continue
-                    if re.match(r"^with:(?:\s+#.*|\s*)$", stripped) is not None:
+                    with_rest = cls._match_mapping_key(stripped, "with")
+                    if with_rest is not None:
+                        with_rest_s = with_rest.strip()
+                        if with_rest_s and not with_rest_s.startswith("#"):
+                            cls._assert_no_unsupported_yaml_syntax(
+                                with_rest_s, "with"
+                            )
                         in_with = True
                         with_indent = key_indent
                         with_child_indent = None
                         i += 1
                         continue
-                    m_run = re.match(r"^run:(?:[ \t]+(.*)|[ \t]*)$", stripped)
-                    if m_run is not None:
-                        run_val = (m_run.group(1) or "").strip()
+                    run_rest = cls._match_mapping_key(stripped, "run")
+                    if run_rest is not None:
+                        run_val = run_rest.strip()
                         m_blk = cls._BLOCK_SCALAR_RE.match(run_val)
                         if m_blk is not None:
                             block_style = m_blk.group(1)
@@ -1559,6 +1668,16 @@ class TestReleaseModWorkflow(unittest.TestCase):
     def _assert_setup_gcloud_pinned_precedes_auth(
         self, steps: list[dict[str, str]]
     ) -> None:
+        target_actions = {
+            "google-github-actions/setup-gcloud",
+            "google-github-actions/auth",
+        }
+        for s in steps:
+            raw_action, _ = self._split_action_uses(s["uses"])
+            if raw_action != raw_action.strip() and raw_action.strip() in target_actions:
+                raise AssertionError(
+                    f"unexpected surrounding whitespace in action name: {s['uses']!r}"
+                )
         sdk_indices = [
             i for i, s in enumerate(steps)
             if self._split_action_uses(s["uses"])[0]
@@ -1995,6 +2114,278 @@ class TestReleaseModWorkflow(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self._assert_setup_gcloud_pinned_precedes_auth(
                         self._parse_release_steps(bad_ref_yaml)
+                    )
+
+    def test_parser_edge_cases_folded_blocks_tabs_quoted_keys_anchors_and_whitespace(self):
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+        sha_c = "c" * 40
+
+        # 1. Next-line quoted `uses:` preserves trailing `\n` (rejected by SHA check).
+        next_line_quoted_nl = "\n".join(
+            [
+                "jobs:",
+                "  release:",
+                "    steps:",
+                "      - uses:",
+                f'          "google-github-actions/setup-gcloud@{sha_a}\\n"',
+                "        with:",
+                "          version: '593.0.0'",
+                f"      - uses: google-github-actions/auth@{sha_b}",
+            ]
+        )
+        steps_nl = self._parse_release_steps(next_line_quoted_nl)
+        self.assertTrue(steps_nl[0]["uses"].endswith("\n"))
+        with self.assertRaises(AssertionError):
+            self._assert_setup_gcloud_pinned_precedes_auth(steps_nl)
+
+        # 2. Action names with surrounding whitespace are rejected (both primary and duplicate).
+        for label, ws_yaml in (
+            (
+                "leading_newline_primary",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f'      - uses: "\\ngoogle-github-actions/setup-gcloud@{sha_a}"',
+                        "        with:",
+                        "          version: '593.0.0'",
+                        f"      - uses: google-github-actions/auth@{sha_b}",
+                    ]
+                ),
+            ),
+            (
+                "trailing_space_before_at_primary",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f'      - uses: "google-github-actions/setup-gcloud @{sha_a}"',
+                        "        with:",
+                        "          version: '593.0.0'",
+                        f"      - uses: google-github-actions/auth@{sha_b}",
+                    ]
+                ),
+            ),
+            (
+                "trailing_space_before_at_duplicate",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                        "        with:",
+                        "          version: '593.0.0'",
+                        f"      - uses: google-github-actions/auth@{sha_b}",
+                        f'      - uses: "google-github-actions/setup-gcloud @{sha_c}"',
+                    ]
+                ),
+            ),
+        ):
+            with self.subTest(whitespace_action=label):
+                with self.assertRaises(AssertionError):
+                    self._assert_setup_gcloud_pinned_precedes_auth(
+                        self._parse_release_steps(ws_yaml)
+                    )
+
+        # 3. Tab after `-`: `-\t`, `-\t# comment`, `-\tuses: ...` work; `-\t{...}` fails closed.
+        tab_ok_yaml = "\n".join(
+            [
+                "jobs:",
+                "  release:",
+                "    steps:",
+                "      -\t",
+                f"        uses: google-github-actions/setup-gcloud@{sha_a}",
+                "        with:",
+                "          version: '593.0.0'",
+                "      -\t# comment after tab",
+                f"        uses: google-github-actions/auth@{sha_b}",
+                f"      -\tuses: org/other@{sha_c}",
+            ]
+        )
+        tab_steps = self._parse_release_steps(tab_ok_yaml)
+        self.assertEqual(len(tab_steps), 3)
+        self._assert_setup_gcloud_pinned_precedes_auth(tab_steps)
+        self.assertEqual(tab_steps[2]["uses"], f"org/other@{sha_c}")
+
+        tab_flow_yaml = (
+            f"jobs:\n  release:\n    steps:\n      -\t{{uses: google-github-actions/setup-gcloud@{sha_a}}}\n"
+        )
+        with self.assertRaises(AssertionError):
+            self._parse_release_steps(tab_flow_yaml)
+
+        # 4. Multi-line YAML 1.2 folded block scalar rules (>, >-, >+).
+        fold_cases = (
+            ("2lines", ["line1", "line2"], ">", "line1 line2\n"),
+            ("2lines_strip", ["line1", "line2"], ">-", "line1 line2"),
+            ("1blank", ["para1", "", "para2"], ">-", "para1\npara2"),
+            ("2blanks", ["para1", "", "", "para2"], ">-", "para1\n\npara2"),
+            ("more_indented", ["  ind1", "  ind2"], ">-", "  ind1\n  ind2"),
+            ("para_ind_para", ["para1", "  ind1", "para2"], ">-", "para1\n  ind1\npara2"),
+            ("ind_blank_para", ["  ind1", "", "para2"], ">-", "  ind1\n\npara2"),
+            ("para_blank_ind", ["para1", "", "  ind1"], ">-", "para1\n\n  ind1"),
+            ("ind_blank_ind", ["  ind1", "", "  ind2"], ">-", "  ind1\n\n  ind2"),
+            ("lead_blank", ["", "para1"], ">-", "\npara1"),
+            ("2lead_blanks", ["", "", "para1"], ">", "\n\npara1\n"),
+            ("only_blank_clip", [""], ">", ""),
+            ("only_blank_strip", [""], ">-", ""),
+            ("only_blank_keep", [""], ">+", "\n"),
+            ("2only_blanks_keep", ["", ""], ">+", "\n\n"),
+            ("trail_blank_keep", ["para1", ""], ">+", "para1\n\n"),
+            (
+                "complex",
+                [
+                    "",
+                    "para1",
+                    "para2",
+                    "",
+                    "para3",
+                    "",
+                    "",
+                    "  ind1",
+                    "  ind2",
+                    "",
+                    "para4",
+                    "  ind3",
+                    "para5",
+                    "",
+                ],
+                ">",
+                "\npara1 para2\npara3\n\n\n  ind1\n  ind2\n\npara4\n  ind3\npara5\n",
+            ),
+        )
+        for label, body, hdr, expected in fold_cases:
+            with self.subTest(fold=label):
+                style = hdr[0]
+                chomp = hdr[1:] if len(hdr) > 1 else ""
+                self.assertEqual(
+                    self._finalize_block_scalar(body, style, chomp),
+                    expected,
+                )
+
+        # 5. Backslash-continued / unclosed quoted uses:, quoted keys, and anchors/tags/aliases.
+        for label, bad_yaml in (
+            (
+                "backslash_continued_double_quote",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        '      - uses: "google-github-actions/\\',
+                        f'          setup-gcloud@{sha_a}"',
+                    ]
+                ),
+            ),
+            (
+                "unclosed_single_quote_uses",
+                "jobs:\n  release:\n    steps:\n      - uses: 'google-github-actions/setup-gcloud\n",
+            ),
+            (
+                "anchored_flow_step",
+                f"jobs:\n  release:\n    steps:\n      - &x {{uses: google-github-actions/setup-gcloud@{sha_a}}}\n",
+            ),
+            (
+                "tagged_flow_step",
+                f"jobs:\n  release:\n    steps:\n      - !step {{uses: google-github-actions/setup-gcloud@{sha_a}}}\n",
+            ),
+            (
+                "alias_step",
+                "jobs:\n  release:\n    steps:\n      - *anchor_step\n",
+            ),
+            (
+                "anchored_flow_steps_list",
+                f"jobs:\n  release:\n    steps: &y [{{uses: google-github-actions/setup-gcloud@{sha_a}}}]\n",
+            ),
+            (
+                "alias_uses_value",
+                "jobs:\n  release:\n    steps:\n      - uses: *sdk_action\n",
+            ),
+        ):
+            with self.subTest(fail_closed_yaml=label):
+                with self.assertRaises(AssertionError):
+                    self._parse_release_steps(bad_yaml)
+
+        quoted_keys_yaml = "\n".join(
+            [
+                "'jobs':",
+                '  "release":',
+                "    'steps':",
+                f"      - 'uses': 'google-github-actions/setup-gcloud@{sha_a}'",
+                '        "with":',
+                "          'version': '593.0.0'",
+                f'      - "uses": "google-github-actions/auth@{sha_b}"',
+                "      - 'run': |-",
+                "          echo quoted_run_key",
+            ]
+        )
+        qk_steps = self._parse_release_steps(quoted_keys_yaml)
+        self._assert_setup_gcloud_pinned_precedes_auth(qk_steps)
+        self.assertEqual(qk_steps[2]["run"], "echo quoted_run_key")
+        # Duplicate under quoted `'uses':` is caught.
+        with self.assertRaises(AssertionError):
+            self._assert_setup_gcloud_pinned_precedes_auth(
+                self._parse_release_steps(
+                    quoted_keys_yaml
+                    + f"\n      - 'uses': google-github-actions/setup-gcloud@{sha_c}"
+                )
+            )
+
+        # 6. Unicode digits in version, 41-char hex SHA, clip `uses: >`, and `_AR_GENERIC_VER_RE` `\A...\Z`.
+        self.assertIsNone(self._AR_GENERIC_VER_RE.search("0.2.0\n"))
+        self.assertIsNotNone(self._AR_GENERIC_VER_RE.search("0.2.0"))
+        for label, bad_pin_yaml in (
+            (
+                "unicode_digits_version",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                        "        with:",
+                        "          version: '\u0665\u0669\u0663.0.0'",
+                        f"      - uses: google-github-actions/auth@{sha_b}",
+                    ]
+                ),
+            ),
+            (
+                "sha_41_hex_chars",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}a",
+                        "        with:",
+                        "          version: '593.0.0'",
+                        f"      - uses: google-github-actions/auth@{sha_b}",
+                    ]
+                ),
+            ),
+            (
+                "folded_clip_uses_trailing_nl",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - uses: >",
+                        f"          google-github-actions/setup-gcloud@{sha_a}",
+                        "        with:",
+                        "          version: '593.0.0'",
+                        f"      - uses: google-github-actions/auth@{sha_b}",
+                    ]
+                ),
+            ),
+        ):
+            with self.subTest(strict_pin=label):
+                with self.assertRaises(AssertionError):
+                    self._assert_setup_gcloud_pinned_precedes_auth(
+                        self._parse_release_steps(bad_pin_yaml)
                     )
 
 
