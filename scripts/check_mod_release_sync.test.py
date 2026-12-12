@@ -1320,14 +1320,14 @@ class TestReleaseModWorkflow(unittest.TestCase):
             if (
                 not stripped
                 or stripped.startswith("#")
-                or re.match(r"^(?:---|\.\.\.)(?:\s+#.*|\s*)$", stripped)
+                or re.match(r"^(?:---|\.\.\.)(?:\s+#.*|\s*)$", line)
             ):
                 continue
             indent = len(line) - len(raw_after_spaces)
             if root_indent is None:
                 cls._assert_no_tab_indent(raw_after_spaces, line, "root")
                 root_indent = indent
-            if indent <= root_indent:
+            elif indent <= root_indent:
                 cls._assert_no_tab_indent(raw_after_spaces, line, "root")
             if indent == root_indent:
                 jobs_rest = cls._match_mapping_key(stripped, "jobs")
@@ -1356,7 +1356,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
             if job_child_indent is None:
                 cls._assert_no_tab_indent(raw_after_spaces, line, "jobs")
                 job_child_indent = indent
-            if indent <= job_child_indent:
+            elif indent <= job_child_indent:
                 cls._assert_no_tab_indent(raw_after_spaces, line, "jobs")
             if indent == job_child_indent:
                 cls._assert_no_unsupported_step_line(stripped, "jobs")
@@ -1418,7 +1418,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                     raw_after_spaces, line, "release job"
                 )
                 job_child_indent = indent
-            if indent <= job_child_indent:
+            elif indent <= job_child_indent:
                 cls._assert_no_tab_indent(
                     raw_after_spaces, line, "release job"
                 )
@@ -1651,11 +1651,8 @@ class TestReleaseModWorkflow(unittest.TestCase):
                     cls._assert_no_tab_indent(
                         raw_after_spaces, raw, "release step"
                     )
-                    cls._assert_no_unsupported_step_line(
-                        stripped, "release steps"
-                    )
                     key_indent = ln_indent
-                if in_with:
+                elif in_with:
                     if ln_indent <= with_indent:
                         cls._assert_no_tab_indent(
                             raw_after_spaces, raw, "with"
@@ -1668,7 +1665,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                                 raw_after_spaces, raw, "with"
                             )
                             with_child_indent = ln_indent
-                        if ln_indent <= with_child_indent:
+                        elif ln_indent <= with_child_indent:
                             cls._assert_no_tab_indent(
                                 raw_after_spaces, raw, "with"
                             )
@@ -1691,8 +1688,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                                 )
                         i += 1
                         continue
-
-                if ln_indent <= key_indent:
+                elif ln_indent <= key_indent:
                     cls._assert_no_tab_indent(
                         raw_after_spaces, raw, "release step"
                     )
@@ -2820,30 +2816,40 @@ class TestReleaseModWorkflow(unittest.TestCase):
         self.assertIsNone(self._match_mapping_key("<<:nospace", "<<"))
 
         # 2. Negative: jobs-level unsupported tokens (before & after release),
-        #    post-release tabs, root tabs, mid-indent tabs across all blocks,
-        #    and spaced merge keys (`<< :`, `<<\t:`) all fail closed.
-        for label, bad_yaml in (
+        #    post-release tabs, root tabs & tab-prefixed doc markers, mid-indent tabs
+        #    across all blocks, and spaced merge keys (`<< :`, `<<\t:`) all fail closed
+        #    with the specific expected error (valid trailing blocks ensure no pre-header
+        #    case can pass via a missing-block error).
+        for label, bad_yaml, expected_err_re in (
             (
                 "jobs_pre_release_anchor",
                 "\n".join(
                     [
                         "jobs:",
-                        "  &dup release:",
+                        "  &dup verify:",
+                        "    steps:",
+                        "      - run: echo ok",
+                        "  release:",
                         "    steps:",
                         f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
                     ]
                 ),
+                r"unsupported flow/anchor/tag/alias YAML syntax in jobs: '&dup verify:'",
             ),
             (
                 "jobs_pre_release_tag",
                 "\n".join(
                     [
                         "jobs:",
-                        "  !!str release:",
+                        "  !!str verify:",
+                        "    steps:",
+                        "      - run: echo ok",
+                        "  release:",
                         "    steps:",
                         f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
                     ]
                 ),
+                r"unsupported flow/anchor/tag/alias YAML syntax in jobs: '!!str verify:'",
             ),
             (
                 "jobs_pre_release_alias",
@@ -2856,6 +2862,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
                     ]
                 ),
+                r"unsupported flow/anchor/tag/alias YAML syntax in jobs: '\*shared_job'",
             ),
             (
                 "jobs_pre_release_flow_map",
@@ -2868,6 +2875,23 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
                     ]
                 ),
+                r"unsupported flow/anchor/tag/alias YAML syntax in jobs: '\{ verify: \{\} \}'",
+            ),
+            (
+                "jobs_pre_release_mid_indent_tab",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "    verify:",
+                        "      steps:",
+                        "        - run: echo ok",
+                        "   \tbad_job:",
+                        "    release:",
+                        "      steps:",
+                        f"        - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported tab indentation in jobs: '   \\tbad_job:'",
             ),
             (
                 "jobs_post_release_anchor",
@@ -2882,6 +2906,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         "      - run: echo ok",
                     ]
                 ),
+                r"unsupported flow/anchor/tag/alias YAML syntax in jobs: '&dup publish:'",
             ),
             (
                 "jobs_post_release_alias",
@@ -2894,6 +2919,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         "  *post_job_alias",
                     ]
                 ),
+                r"unsupported flow/anchor/tag/alias YAML syntax in jobs: '\*post_job_alias'",
             ),
             (
                 "jobs_post_release_mid_indent_tab",
@@ -2909,6 +2935,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         " \tbad_job:",
                     ]
                 ),
+                r"unsupported tab indentation in jobs: ' \\tbad_job:'",
             ),
             (
                 "jobs_post_release_col0_tab",
@@ -2924,6 +2951,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         "\tbad_root:",
                     ]
                 ),
+                r"unsupported tab indentation in jobs: '\\tbad_root:'",
             ),
             (
                 "jobs_post_release_sibling_indent_tab",
@@ -2939,6 +2967,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         "  \tbad_sibling:",
                     ]
                 ),
+                r"unsupported tab indentation in jobs: '  \\tbad_sibling:'",
             ),
             (
                 "root_tab_before_jobs_first_line",
@@ -2950,6 +2979,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
                     ]
                 ),
+                r"unsupported tab indentation in root: '\\tjobs:'",
             ),
             (
                 "root_tab_before_jobs_after_name",
@@ -2962,6 +2992,47 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
                     ]
                 ),
+                r"unsupported tab indentation in root: '\\tjobs:'",
+            ),
+            (
+                "root_tab_prefixed_doc_start_marker",
+                "\n".join(
+                    [
+                        "\t---",
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported tab indentation in root: '\\t---'",
+            ),
+            (
+                "root_tab_prefixed_doc_end_marker",
+                "\n".join(
+                    [
+                        "\t...",
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported tab indentation in root: '\\t\.\.\.'",
+            ),
+            (
+                "indented_root_mid_indent_tab",
+                "\n".join(
+                    [
+                        "  name: Release",
+                        " \tbad_root: 1",
+                        "  jobs:",
+                        "    release:",
+                        "      steps:",
+                        f"        - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported tab indentation in root: ' \\tbad_root: 1'",
             ),
             (
                 "mid_indent_tab_in_release_job_before_steps",
@@ -2970,10 +3041,12 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         "jobs:",
                         "  release:",
                         "    needs: [verify, build]",
-                        "   \tsteps:",
+                        "   \tneeds_extra: true",
+                        "    steps:",
                         f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
                     ]
                 ),
+                r"unsupported tab indentation in release job: '   \\tneeds_extra: true'",
             ),
             (
                 "mid_indent_tab_first_line_under_steps",
@@ -2983,8 +3056,10 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         "  release:",
                         "    steps:",
                         f"   \t- uses: google-github-actions/setup-gcloud@{sha_a}",
+                        f"      - uses: google-github-actions/auth@{sha_b}",
                     ]
                 ),
+                r"unsupported tab indentation in release steps: '   \\t- uses:",
             ),
             (
                 "mid_indent_tab_between_steps",
@@ -2997,6 +3072,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         f"     \t- uses: google-github-actions/auth@{sha_b}",
                     ]
                 ),
+                r"unsupported tab indentation in release steps: '     \\t- uses:",
             ),
             (
                 "mid_indent_tab_after_steps_in_release_job",
@@ -3011,6 +3087,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         "   \textra: 1",
                     ]
                 ),
+                r"unsupported tab indentation in release job: '   \\textra: 1'",
             ),
             (
                 "mid_indent_tab_in_with_block",
@@ -3025,6 +3102,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         "         \tversion: '593.0.0'",
                     ]
                 ),
+                r'unsupported tab indentation in with: "         \\tversion:',
             ),
             (
                 "spaced_merge_key_in_step",
@@ -3037,6 +3115,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         "        << : *anchored_step",
                     ]
                 ),
+                r"unsupported YAML merge key '<<:' in release steps: '<< : \*anchored_step'",
             ),
             (
                 "tab_spaced_merge_key_in_with",
@@ -3050,6 +3129,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         "          <<\t: *with_anchor",
                     ]
                 ),
+                r"unsupported YAML merge key '<<:' in with: '<<\\t: \*with_anchor'",
             ),
             (
                 "spaced_merge_key_in_jobs",
@@ -3062,6 +3142,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
                     ]
                 ),
+                r"unsupported YAML merge key '<<:' in jobs: '<< : \*jobs_template'",
             ),
             (
                 "spaced_merge_key_in_release_job",
@@ -3074,10 +3155,11 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
                     ]
                 ),
+                r"unsupported YAML merge key '<<:' in release job: '<< : \*release_template'",
             ),
         ):
-            with self.subTest(issue_213=label):
-                with self.assertRaises(AssertionError):
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(AssertionError, expected_err_re):
                     self._parse_release_steps(bad_yaml)
 
 
