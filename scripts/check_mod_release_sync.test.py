@@ -2832,10 +2832,10 @@ class TestReleaseModWorkflow(unittest.TestCase):
         self.assertIsNone(self._match_mapping_key("<<:nospace", "<<"))
 
         # 2. Negative: jobs-level unsupported tokens (before & after release),
-        #    post-release tabs, root tabs & tab-prefixed doc markers, mid-indent tabs
-        #    across all blocks, and spaced merge keys (`<< :`, `<<\t:`) all fail closed
-        #    with the specific expected error (valid trailing blocks ensure no pre-header
-        #    case can pass via a missing-block error).
+        #    post-release tabs, root tabs, indented & tab-prefixed doc markers,
+        #    mid-indent tabs across all blocks, and spaced merge keys (`<< :`, `<<\t:`)
+        #    all fail closed with the specific expected error (valid trailing blocks
+        #    ensure no pre-header case can pass via a missing-block error).
         for label, bad_yaml, expected_err_re in (
             (
                 "jobs_pre_release_anchor",
@@ -3224,6 +3224,48 @@ class TestReleaseModWorkflow(unittest.TestCase):
                     ]
                 ),
                 r"unsupported indented YAML document marker at root: '  \.\.\.'",
+            ),
+            (
+                "space_indented_doc_start_less_than_root_indent",
+                "\n".join(
+                    [
+                        "  name: Release",
+                        " ---",
+                        "  jobs:",
+                        "    release:",
+                        "      steps:",
+                        f"        - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported indented YAML document marker at root: ' ---'",
+            ),
+            (
+                "space_indented_doc_start_comment_less_than_root_indent",
+                "\n".join(
+                    [
+                        "  name: Release",
+                        " --- # comment",
+                        "  jobs:",
+                        "    release:",
+                        "      steps:",
+                        f"        - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported indented YAML document marker at root: ' --- # comment'",
+            ),
+            (
+                "space_indented_doc_end_less_than_root_indent",
+                "\n".join(
+                    [
+                        "  name: Release",
+                        " ...",
+                        "  jobs:",
+                        "    release:",
+                        "      steps:",
+                        f"        - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+                r"unsupported indented YAML document marker at root: ' \.\.\.'",
             ),
             (
                 "jobs_pre_release_col0_tab",
