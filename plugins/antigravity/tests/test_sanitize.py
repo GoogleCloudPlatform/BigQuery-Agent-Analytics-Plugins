@@ -5442,7 +5442,27 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     out_tok_adv = sanitize.redact_diagnostic(adv_wrapped_tokens, max_chars=0)
     self.assertLess(time.monotonic() - t0, 2.0)
     self.assertNotIn(tok40, out_tok_adv)
-    self.assertIn("status=401", out_tok_adv)
+    self.assertEqual(out_tok_adv, "Authorization: [REDACTED]")
+    self.assertEqual(
+        sanitize.redact_diagnostic(out_tok_adv, max_chars=0), out_tok_adv
+    )
+    t0 = time.monotonic()
+    out_tok_rt = sanitize.redact_text(adv_wrapped_tokens)
+    self.assertLess(time.monotonic() - t0, 2.0)
+    self.assertNotIn(tok40, out_tok_rt)
+    self.assertIn("status=401", out_tok_rt)
+    bounded_wrapped_tokens = (
+        f"Authorization: Token\n{tok40} status=401\n"
+    ) * 4
+    out_tok_bounded = sanitize.redact_diagnostic(
+        bounded_wrapped_tokens, max_chars=0
+    )
+    self.assertNotIn(tok40, out_tok_bounded)
+    self.assertIn("status=401", out_tok_bounded)
+    self.assertEqual(
+        sanitize.redact_diagnostic(out_tok_bounded, max_chars=0),
+        out_tok_bounded,
+    )
 
     # Strictly O(n) scaling on decreasing backslash counts (m=400, ~82KB) with max_chars=0.
     bs = "\\"
@@ -16847,7 +16867,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
 
     # 7. Deterministic O(N) work-counter scaling on repeated inline status=200
     #    tokens before a long line-3 tail (8 KB vs 32 KB: 4x payload growth
-    #    must stay strictly O(1) in line-3 lookahead calls and linear in time).
+    #    must stay strictly O(1) in line-3 lookahead calls and linear in time)
+    #    plus non-vacuous redact_diagnostic post-diag tail cache scaling.
     for label, prefix in (
         ("auth_bearer_8kb_vs_32kb", "Authorization: Bearer\ntok"),
         ("xak_token_8kb_vs_32kb", "X-Api-Key:\nTOKEN:\ntok"),
@@ -16856,7 +16877,6 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         orig_row_cont = sanitize._is_row_unindented_header_cont
         orig_post_diag = sanitize._is_valid_post_diag_kv_tail
         work_chars_rt: list[int] = []
-        work_chars_rd: list[int] = []
         for n_kv, n_the in ((370, 1024), (1490, 4096)):
           payload = (
               prefix
@@ -16877,6 +16897,27 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             rt_counter[1] += max(0, l_stop - c_start)
             return orig_row_cont(txt, c_start, l_stop, hdr, **kw)
 
+          t0 = time_mod.perf_counter()
+          with mock.patch.object(
+              sanitize, "_is_row_unindented_header_cont", side_effect=_count_row_cont
+          ):
+            rt1 = sanitize.redact_text(payload)
+          rt_elapsed = time_mod.perf_counter() - t0
+          self.assertLess(rt_elapsed, 2.0)
+          self.assertGreater(rt_counter[0], 0)
+          self.assertLessEqual(rt_counter[0], 10)
+          work_chars_rt.append(rt_counter[1])
+          self.assertNotIn("badtok", rt1)
+          self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertLessEqual(
+            work_chars_rt[1] / max(1, work_chars_rt[0]),
+            6.0,
+            f"Non-linear line-3 lookahead work on redact_text: {work_chars_rt}",
+        )
+        work_chars_rd: list[int] = []
+        for n_blocks in (16, 64):
+          rd_block = f"{prefix} status=200\nHost: letmein.example.com"
+          rd_payload = "\x00".join([rd_block] * n_blocks)
           rd_counter = [0, 0]
 
           def _count_post_diag(
@@ -16891,31 +16932,16 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
 
           t0 = time_mod.perf_counter()
           with mock.patch.object(
-              sanitize, "_is_row_unindented_header_cont", side_effect=_count_row_cont
-          ):
-            rt1 = sanitize.redact_text(payload)
-          rt_elapsed = time_mod.perf_counter() - t0
-          t0 = time_mod.perf_counter()
-          with mock.patch.object(
               sanitize, "_is_valid_post_diag_kv_tail", side_effect=_count_post_diag
           ):
-            rd1 = sanitize.redact_diagnostic(payload, max_chars=500)
+            rd1 = sanitize.redact_diagnostic(rd_payload, max_chars=0)
           rd_elapsed = time_mod.perf_counter() - t0
-          self.assertLess(rt_elapsed, 2.0)
           self.assertLess(rd_elapsed, 2.0)
-          self.assertLessEqual(rt_counter[0], 10)
+          self.assertGreater(rd_counter[0], 0)
           self.assertLessEqual(rd_counter[0], 10)
-          work_chars_rt.append(rt_counter[1])
           work_chars_rd.append(rd_counter[1])
-          self.assertNotIn("badtok", rt1)
-          self.assertNotIn("badtok", rd1)
-          self.assertEqual(sanitize.redact_text(rt1), rt1)
-          self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=500), rd1)
-        self.assertLessEqual(
-            work_chars_rt[1] / max(1, work_chars_rt[0]),
-            6.0,
-            f"Non-linear line-3 lookahead work on redact_text: {work_chars_rt}",
-        )
+          self.assertNotIn("letmein", rd1)
+          self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=0), rd1)
         self.assertLessEqual(
             work_chars_rd[1] / max(1, work_chars_rd[0]),
             6.0,
@@ -17503,6 +17529,596 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           self.assertNotIn(sec, rd1)
         self.assertEqual(sanitize.redact_text(rt1), rt1)
         self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+  def test_preview_cap_cookie_strict_secret_forwarding_labels_arrows_wrappers_and_op_scaling(
+      self,
+  ) -> None:
+    """Enforces 512-byte preview fail-closed bounds, cookie strictness and cache
+    isolation, full secret-token forwarding and non-poisoned step caches,
+    bare-EOL secret labels, bare auth scheme forms, attached and EOL arrow
+    operators, quote-aware sibling previews, multi-char closing wrappers,
+    reflected hosts after TOKEN:, empty-header method=GET preservation, and
+    O(N) operator-line scaling."""
+    # 1. Tails exceeding 512 bytes fail closed without CAP/peek_cap leaks.
+    tail_exact = "status=200\n" + (("X-Api-Key: " + "a" * 38 + "\n") * 10) + "\n"
+    tail_cap = "status=200\n" + (("X-Api-Key: " + "a" * 37 + "\n") * 10)
+    for label, raw, leaked in (
+        (
+            "over_512_blank_after_bearer",
+            "Authorization: Bearer\nletmein "
+            + tail_exact
+            + "Authorization: Bearer\n\nLEAKED_AFTER_BLANK",
+            ("letmein", "LEAKED_AFTER_BLANK"),
+        ),
+        (
+            "over_512_evil_host",
+            "Authorization: Bearer\nletmein "
+            + tail_exact
+            + "X-Api-Key: partN\nHost: evilsecret.example.com",
+            ("letmein", "partN", "evilsecret"),
+        ),
+        (
+            "wrapped_sibling_crossing_512",
+            "Authorization: Bearer\nletmein "
+            + tail_cap
+            + "X-Api-Key:\n"
+            + ("b" * 30)
+            + "\nHost: evilsecret.example.com",
+            ("letmein", "evilsecret"),
+        ),
+    ):
+      with self.subTest(preview_cap_fail_closed=label):
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        self.assertEqual(rd1, "Authorization: [REDACTED]")
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        for sec in leaked:
+          self.assertNotIn(sec, rd1)
+
+    # 2. Cookie semicolon/comma strictness and post-diag preview cache isolation.
+    for label, raw, expected_rd in (
+        (
+            "cookie_elapsed_semi",
+            "Cookie: sid=secret1\nstatus=200\nelapsed=12ms;\nHost: api.example.com",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+        ),
+        (
+            "cookie_elapsed_comma",
+            "Cookie: sid=secret1\nstatus=200\nelapsed=12ms,\nContent-Type: application/json",
+            "Cookie: sid=[REDACTED]",
+        ),
+        (
+            "cookie_rows_semi",
+            "Cookie: sid=secret1\nstatus=200\nrows=42;\nHost: api.example.com",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+        ),
+        (
+            "cookie_size_semi",
+            "Cookie: sid=secret1\nstatus=200\nsize=100;\nHost: api.example.com",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+        ),
+        (
+            "cookie_port_comma",
+            "Cookie: sid=secret1\nstatus=200\nport=443,\nHost: api.example.com",
+            "Cookie: sid=[REDACTED]",
+        ),
+        (
+            "cookie_safe_elapsed_host",
+            "Cookie: sid=secret1\nstatus=200\nelapsed=12ms\nHost: api.example.com",
+            "Cookie: sid=[REDACTED] status=200 elapsed=12ms Host: api.example.com",
+        ),
+        (
+            "cookie_sibling_hdr_metrics",
+            "Cookie: sid=[REDACTED] status=200 X-Api-Key: [REDACTED] status=200 elapsed=12ms",
+            "Cookie: sid=[REDACTED] status=200 X-Api-Key: [REDACTED] status=200 elapsed=12ms",
+        ),
+    ):
+      with self.subTest(cookie_strict_tail=label):
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        self.assertNotIn("secret1", rd1)
+
+    with self.subTest(cookie_cache_isolation="non_cookie_then_cookie_same_preview"):
+      combined = (
+          "Authorization: Bearer\nletmein status=200\nelapsed=12ms,\nHost: api.example.com\n\n"
+          "Cookie: sid=secret1\nstatus=200\nelapsed=12ms,\nHost: api.example.com"
+      )
+      rd1 = sanitize.redact_diagnostic(combined, max_chars=2000)
+      self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+      self.assertNotIn("letmein", rd1)
+      self.assertNotIn("secret1", rd1)
+      self.assertIn("Authorization: Bearer [REDACTED] status=200 elapsed=12ms, Host: api.example.com", rd1)
+      self.assertIn("Cookie: sid=[REDACTED]", rd1)
+      self.assertNotIn("Cookie: sid=[REDACTED] status=200 elapsed=12ms,", rd1)
+
+    # 3. Secret-token forwarding through secret-label/status lookahead & cache isolation.
+    for label, raw, leaked, expected_rt, expected_rd in (
+        (
+            "label_trace_id_echo",
+            "X-Api-Key: deadbeefcafebabe\nTOKEN:\ntrace_id=deadbeefcafebabe",
+            ("deadbeefcafebabe",),
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "label_lead_semi_trace_echo",
+            "X-Api-Key: deadbeefcafebabe\nTOKEN:\n; trace_id=deadbeefcafebabe",
+            ("deadbeefcafebabe",),
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "inline_stop_then_label_echo",
+            "X-Api-Key: deadbeefcafebabe\npart1 status=200\nTOKEN:\ntrace_id=deadbeefcafebabe",
+            ("deadbeefcafebabe",),
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "status_inline_tail_echo",
+            "X-Api-Key: deadbeefcafebabe\nTOKEN: validated\nfoo trace_id=deadbeefcafebabe",
+            ("deadbeefcafebabe",),
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "status_then_label_trace_echo",
+            "X-Api-Key: deadbeefcafebabe\nTOKEN: validated\nKEY:\ntrace_id=deadbeefcafebabe",
+            ("deadbeefcafebabe",),
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "bearer_status_line4_prose_trace_echo",
+            "Authorization: Bearer\n[REDACTED] status=200 otp=deadbeefcafebabe\nTOKEN: validation succeeded\nRequest failed status=200 trace_id=deadbeefcafebabe",
+            ("deadbeefcafebabe",),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "xak_status_line4_prose_trace_echo",
+            "X-Api-Key: part1 TOKEN:\ndeadbeefcafebabe status=200\nKEY: validation succeeded\nRequest failed status=200 trace_id=deadbeefcafebabe",
+            ("part1", "deadbeefcafebabe"),
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "bearer_direct_line3_prose_trace_echo",
+            "Authorization: Bearer\n[REDACTED] status=200 otp=deadbeefcafebabe\nRequest failed status=200 trace_id=deadbeefcafebabe",
+            ("deadbeefcafebabe",),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "cookie_direct_line2_prose_trace_echo",
+            "Cookie: sid=hunter2xyz\nRequest failed status=200 trace_id=hunter2xyz",
+            ("hunter2xyz",),
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+        ),
+        (
+            "bearer_status_line4_prose_benign_twin",
+            "Authorization: Bearer\n[REDACTED] status=200 otp=safe9999\nTOKEN: validation succeeded\nRequest failed status=200 trace_id=1234567890abcdef",
+            ("safe9999",),
+            "Authorization: [REDACTED]\nTOKEN: validation succeeded\nRequest failed status=200 trace_id=1234567890abcdef",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "xak_status_line4_prose_benign_twin",
+            "X-Api-Key: part1 TOKEN:\ndeadbeefcafebabe status=200\nKEY: validation succeeded\nRequest failed status=200 trace_id=1234567890abcdef",
+            ("part1", "deadbeefcafebabe"),
+            "X-Api-Key: [REDACTED] status=200\nKEY: validation succeeded\nRequest failed status=200 trace_id=1234567890abcdef",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "label_benign_status_preserved",
+            "X-Api-Key: deadbeefcafebabe\nTOKEN:\nstatus=200",
+            ("deadbeefcafebabe",),
+            "X-Api-Key: [REDACTED]\nTOKEN:\nstatus=200",
+            "X-Api-Key: [REDACTED] status=200",
+        ),
+        (
+            "status_benign_preserved",
+            "X-Api-Key: deadbeefcafebabe\nTOKEN: validated\nstatus=200",
+            ("deadbeefcafebabe",),
+            "X-Api-Key: [REDACTED]\nTOKEN: validated\nstatus=200",
+            "X-Api-Key: [REDACTED] TOKEN: validated status=200",
+        ),
+    ):
+      with self.subTest(secret_forwarding_and_cache=label):
+        rt1 = sanitize.redact_text(raw)
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        self.assertEqual(rt1, expected_rt)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        if expected_rd != "X-Api-Key: [REDACTED] TOKEN: validated status=200":
+          self.assertEqual(rd1, expected_rd)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        for sec in leaked:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, rd1)
+
+    # 4. Bare-EOL secret labels, bare auth stop guards, bare auth schemes after
+    #    LABEL:, attached & EOL arrows, quote-aware sibling previews, reflected
+    #    hosts after TOKEN:, and empty-header method=GET preservation.
+    for label, raw, leaked, expect_rt, expect_rd in (
+        (
+            "bearer_bare_secretkey",
+            "Authorization: Bearer\nSecretKey\nletmein",
+            ("letmein",),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "bearer_bare_token",
+            "Authorization: Bearer\nTOKEN\nletmein",
+            ("letmein",),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "bearer_bare_apikey",
+            "Authorization: Bearer\nAPIKey\nletmein",
+            ("letmein",),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "xak_label_bare_secretkey",
+            "X-Api-Key:\nTOKEN:\nSecretKey\nletmein",
+            ("letmein",),
+            "X-Api-Key:\n[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "bearer_rows_unsafe_host",
+            "Authorization: Bearer\nrows=42\nHost: letmein.example.com",
+            ("letmein",),
+            None,
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "custom_scheme_rows_unsafe_host",
+            "Authorization: CustomScheme\nrows=42\nHost: letmein.example.com",
+            ("letmein",),
+            None,
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "label_bearer_comment",
+            "X-Api-Key: part1 TOKEN:\nBearer # auth\nletmein",
+            ("part1", "letmein"),
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "label_list_bearer",
+            "X-Api-Key: part1 TOKEN:\n- Bearer\n- letmein",
+            ("part1", "letmein"),
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "label_bearer_colon",
+            "X-Api-Key: part1 TOKEN:\nBearer:\nletmein",
+            ("part1", "letmein"),
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "attached_arrow_op",
+            "Authorization: Bearer\ntok1-> secret2",
+            ("tok1", "secret2"),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "attached_fat_arrow_op",
+            "Authorization: Bearer\ntok1=> secret2",
+            ("tok1", "secret2"),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "attached_tilde_arrow_op",
+            "Authorization: Bearer\ntok1~> secret2",
+            ("tok1", "secret2"),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "eol_arrow_indent",
+            "Authorization: Bearer\ntok1 ->\n  secret2",
+            ("tok1", "secret2"),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "eol_fat_arrow_indent",
+            "Authorization: Bearer\ntok1 =>\n  secret2",
+            ("tok1", "secret2"),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "eol_bi_arrow_indent",
+            "Authorization: Bearer\ntok1 <->\n  secret2",
+            ("tok1", "secret2"),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "eol_bi_fat_arrow_indent",
+            "Authorization: Bearer\ntok1 <=>\n  secret2",
+            ("tok1", "secret2"),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "eol_arrow_unindent",
+            "Authorization: Bearer\ntok1 ->\nsecret2",
+            ("tok1", "secret2"),
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "quote_sibling_preview_xak",
+            'X-Api-Key:\nsecret1 status=200\nAuthorization: Bearer\n"secret2 status=200\nelapsed=12ms',
+            ("secret1", "secret2"),
+            None,
+            "X-Api-Key: [REDACTED] Authorization: [REDACTED]",
+        ),
+        (
+            "quote_sibling_preview_bearer",
+            'Authorization: Bearer\nsecret1 status=200\nAuthorization: Bearer\n"secret2 status=200\nelapsed=12ms',
+            ("secret1", "secret2"),
+            None,
+            "Authorization: [REDACTED]",
+        ),
+        (
+            "reflected_host_semi_part1",
+            "X-Api-Key: part1 TOKEN:\n; Host: part1.example.com",
+            ("part1",),
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "reflected_host_semi_secret1",
+            "X-Api-Key: secret1 TOKEN:\n; Host: secret1.example.com",
+            ("secret1",),
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "reflected_host_plain_secret1",
+            "X-Api-Key: secret1 TOKEN:\nHost: secret1.example.com",
+            ("secret1",),
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "empty_hdr_status_method_preserved",
+            "X-Api-Key:\nstatus=200\nmethod=GET",
+            (),
+            "X-Api-Key:\n[REDACTED]\nmethod=GET",
+            "X-Api-Key: [REDACTED] method=GET",
+        ),
+        (
+            "empty_hdr_status_token_redacted",
+            "X-Api-Key:\nstatus=200\ntoken=letmein",
+            ("letmein",),
+            "X-Api-Key:\n[REDACTED]\ntoken=[REDACTED]",
+            "X-Api-Key: [REDACTED]",
+        ),
+        (
+            "empty_hdr_status_host_redacted",
+            "X-Api-Key:\nstatus=200\nHost: api.example.com",
+            (),
+            None,
+            "X-Api-Key: [REDACTED]",
+        ),
+    ):
+      with self.subTest(followup_case=label):
+        rt1 = sanitize.redact_text(raw)
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        if expect_rt is not None:
+          self.assertEqual(rt1, expect_rt)
+        if expect_rd is not None:
+          self.assertEqual(rd1, expect_rd)
+        for sec in leaked:
+          self.assertNotIn(sec, rd1)
+          if expect_rt is not None:
+            self.assertNotIn(sec, rt1)
+
+    # 5. Multi-character closing wrappers after redacted tokens stay preserved
+    #    and strictly Pass-2 idempotent across all entry points.
+    for label, raw, expected in (
+        ("close_paren_comma", "(Authorization: Bearer\ntok1 ), next_field", "(Authorization: [REDACTED] ), next_field"),
+        ("close_bracket_comma", "[Authorization: Bearer\ntok1 ], next_field", "[Authorization: [REDACTED] ], next_field"),
+        ("close_brace_comma", "{Authorization: Bearer\ntok1 }, next_field", "{Authorization: [REDACTED] }, next_field"),
+        ("close_double_paren", "((Authorization: Bearer\ntok1 )) next_field", "((Authorization: [REDACTED] )) next_field"),
+        ("call_paren_comma", "call(a=1, Authorization: Bearer\ntok1 ), next_field", "call(a=1, Authorization: [REDACTED] ), next_field"),
+        ("opened_paren_status", "(Authorization: Bearer\ntok1 ), status=200", "(Authorization: [REDACTED] ), status=200"),
+        ("double_paren_status", "((Authorization: Bearer\ntok1 )) status=200", "((Authorization: [REDACTED] )) status=200"),
+        ("unopened_paren_status", "Authorization: Bearer\ntok1 ), status=200", "Authorization: [REDACTED] status=200"),
+        ("unopened_attached_paren_status", "Authorization: Bearer\ntok1), status=200", "Authorization: [REDACTED] status=200"),
+        ("mw_attached_paren_status", "Authorization: Bearer\ntok1\ntok2), status=200", "Authorization: [REDACTED] status=200"),
+        ("mw_attached_paren_multi_status", "Authorization: Bearer\ntok1\ntok2), tok3 status=200", "Authorization: [REDACTED] status=200"),
+        ("mw_opened_attached_paren_status", "(Authorization: Bearer\ntok1\ntok2), status=200", "(Authorization: [REDACTED]), status=200"),
+        ("bracket_lead_comma_status", "[Authorization: Bearer\ntok1 ,] status=200", "[Authorization: [REDACTED] status=200"),
+        ("opened_attached_paren_next", "(Authorization: Bearer\ntok1), next_field", "(Authorization: [REDACTED]), next_field"),
+        ("quoted_unclosed_paren_secret", 'msg="unclosed (" Authorization: Bearer\ntok1 ), secret_after', 'msg="unclosed (" Authorization: [REDACTED]'),
+        ("json_escaped_unclosed_paren_secret", '{"log": "msg=\\"unclosed (\\" Authorization: Bearer\ntok1 ), secret_after"}', '{"log": "msg=\\"unclosed (\\" Authorization: [REDACTED]"}'),
+        ("quoted_close_paren_next", 'call(a=")", Authorization: Bearer\ntok1 ), next_field', 'call(a=")", Authorization: [REDACTED] ), next_field'),
+        ("json_escaped_call_close_paren_next", '{"log": "call(a=\\")\\", Authorization: Bearer\ntok1 ), next_field"}', '{"log": "call(a=\\")\\", Authorization: [REDACTED] ), next_field"}'),
+        ("apostrophe_open_paren_next", "I can't (Authorization: Bearer\ntok1 ), next_field", "I can't (Authorization: [REDACTED] ), next_field"),
+        ("leading_comma_paren_next", "(Authorization: Bearer\ntok1 ,) next_field", "(Authorization: [REDACTED]"),
+        ("line3_mismatched_bracket_closer", "[Authorization: Bearer\n<->\ntok2 ), next_field", "[Authorization: [REDACTED]"),
+        ("line3_unopened_closer", "Authorization: Bearer\ntok1\ntok2 ), next_field", "Authorization: [REDACTED]"),
+        ("line3_opened_closer", "(Authorization: Bearer\ntok1\ntok2 ), next_field", "(Authorization: [REDACTED] ), next_field"),
+        ("unopened_paren_secret", "Authorization: Bearer\ntok1 ) secret2", "Authorization: [REDACTED]"),
+        ("angle_closer_b64_eq", "<Authorization: Bearer\nabc=> status=401", "<Authorization: [REDACTED]> status=401"),
+    ):
+      with self.subTest(multichar_closing_wrapper=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        for out in (rt1, ss1, sv1, rd1):
+          self.assertEqual(out, expected)
+          self.assertNotIn("tok1", out)
+          self.assertNotIn("secret2", out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+
+    # 6. Attached/standalone EOL arrows, reflected Host: echoes after TOKEN:/status
+    #    lines, benign Host: diagnostic idempotency, wrapped empty-header bare
+    #    auth schemes, and top-level Authorization: Bearer:.
+    for label, raw, leaked, expect_rt, expect_rd in (
+        ("attached_eol_arrow", "Authorization: Bearer\ntok1->\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("attached_eol_fat", "Authorization: Bearer\ntok1=>\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("attached_eol_tilde", "Authorization: Bearer\ntok1~>\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("xak_attached_eol_arrow", "X-Api-Key: part1 TOKEN:\nletmein->\nletmein", ("part1", "letmein"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("spaced_tilde_eol_indent", "Authorization: Bearer\ntok1 ~>\n  secret2", ("tok1", "secret2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("spaced_tilde_eol_unindent", "Authorization: Bearer\ntok1 ~>\nsecret2", ("tok1", "secret2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("standalone_arrow_line", "Authorization: Bearer\ntok1\n->\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("standalone_fat_arrow_line", "Authorization: Bearer\ntok1\n=>\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("standalone_tilde_arrow_line", "Authorization: Bearer\ntok1\n~>\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("standalone_bi_arrow_line", "Authorization: Bearer\ntok1\n<->\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("standalone_bi_fat_line", "Authorization: Bearer\ntok1\n<=>\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("standalone_arrow_indented_tok", "Authorization: Bearer\ntok1\n->\n  tok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("xak_standalone_arrow_line", "X-Api-Key: part1 TOKEN:\ntok1\n->\nsecret2", ("part1", "tok1", "secret2"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("inline_deadbeef_arrow", "X-Api-Key: part1 TOKEN:\ndeadbeef-> secret2", ("part1", "deadbeef", "secret2"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("inline_deadbeef_bi_arrow", "X-Api-Key: part1 TOKEN:\ndeadbeef<-> secret2", ("part1", "deadbeef", "secret2"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("inline_deadbeef_bi_fat", "X-Api-Key: part1 TOKEN:\ndeadbeef<=> secret2", ("part1", "deadbeef", "secret2"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("secretkey_then_inline_arrow", "Authorization: Bearer\nSecretKey\ntok1 -> secret2", ("tok1", "secret2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("dash_bearer_then_inline_arrow", "X-Api-Key:\n- Bearer\ntok1 -> secret2", ("tok1", "secret2"), "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("label_bearer_colon_inline_arrow", "X-Api-Key: part1 TOKEN:\nBearer:\ntok1 -> secret2", ("part1", "tok1", "secret2"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("standalone_arrow_then_inline_arrow", "Authorization: Bearer\n->\ntok1 -> secret2", ("tok1", "secret2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("chained_eol_arrows", "Authorization: Bearer\ntok1=>\ntok2->\ntok3", ("tok1", "tok2", "tok3"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("bearer_colon_tilde_chain", "Authorization: Bearer:\n~>\ntok1~>\nsecret2", ("tok1", "secret2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("dash_host_after_tok_echo", "X-Api-Key: secret1\nTOKEN:\n- Host: secret1.example.com", ("secret1",), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("dash_host_after_status_echo", "X-Api-Key: secret1\nTOKEN: validation succeeded\n- Host: secret1.example.com", ("secret1",), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("dash_host_after_tok_benign", "X-Api-Key: secret1\nTOKEN:\n- Host: api.example.com", ("secret1",), "X-Api-Key: [REDACTED]\nTOKEN:\n- Host: api.example.com", "X-Api-Key: [REDACTED]"),
+        ("eol_arrow_then_status", "Authorization: Bearer\ntok1->\nstatus=200", ("tok1",), "Authorization: [REDACTED]\nstatus=200", "Authorization: [REDACTED] status=200"),
+        ("mw_attached_unmatched_eol", "X-Api-Key: part1\ntok1),\nstatus=200", ("part1", "tok1"), "X-Api-Key: [REDACTED]\nstatus=200", "X-Api-Key: [REDACTED] status=200"),
+        ("mw_attached_matched_eol", "(X-Api-Key: part1\ntok1),\nstatus=200", ("part1", "tok1"), "(X-Api-Key: [REDACTED]),\nstatus=200", "(X-Api-Key: [REDACTED]), status=200"),
+        ("lead_comma_paren_eol", "Authorization: Bearer\ntok1 ,)\nstatus=200", ("tok1",), "Authorization: [REDACTED]\nstatus=200", "Authorization: [REDACTED] status=200"),
+        ("lead_comma_paren_eol_opened", "(Authorization: Bearer\ntok1 ,)\nstatus=200", ("tok1",), "(Authorization: [REDACTED]\nstatus=200", "(Authorization: [REDACTED] status=200"),
+        ("xak_lead_comma_paren_eol", "X-Api-Key: part1\ntok1 ,)\nstatus=200", ("part1", "tok1"), "X-Api-Key: [REDACTED]\nstatus=200", "X-Api-Key: [REDACTED] status=200"),
+        ("standalone_lead_comma_paren", "Authorization: Bearer\ntok1\n,)", ("tok1",), "Authorization: [REDACTED]\n,)", "Authorization: [REDACTED]"),
+        ("standalone_lead_comma_paren_opened", "(Authorization: Bearer\ntok1\n,)", ("tok1",), "(Authorization: [REDACTED]\n,)", "(Authorization: [REDACTED]"),
+        ("standalone_semi_paren", "Authorization: Bearer\ntok1\n;)", ("tok1",), "Authorization: [REDACTED]\n;)", "Authorization: [REDACTED]"),
+        ("standalone_unmatched_paren", "Authorization: Bearer\ntok1\n)", ("tok1",), "Authorization: [REDACTED]\n)", "Authorization: [REDACTED]"),
+        ("standalone_matched_paren", "(Authorization: Bearer\ntok1\n)", ("tok1",), "(Authorization: [REDACTED]\n)", "(Authorization: [REDACTED] )"),
+        ("unmatched_closer_eol_status", "Authorization: Bearer\ntok1 ),\nstatus=200", ("tok1",), "Authorization: [REDACTED]\nstatus=200", "Authorization: [REDACTED] status=200"),
+        ("matched_closer_eol_status", "(Authorization: Bearer\ntok1 ),\nstatus=200", ("tok1",), "(Authorization: [REDACTED] ),\nstatus=200", "(Authorization: [REDACTED] ), status=200"),
+        ("attached_unmatched_eol_status", "Authorization: Bearer\ntok1),\nstatus=200", ("tok1",), "Authorization: [REDACTED]\nstatus=200", "Authorization: [REDACTED] status=200"),
+        ("empty_tok_letmein_host", "X-Api-Key:\nTOKEN:\nletmein\nHost: letmein.example.com", ("letmein",), "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("part1_tok_letmein_host", "X-Api-Key: part1\nTOKEN:\nletmein\nHost: letmein.example.com", ("part1", "letmein"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("trail_tok_deadbeef_semi_host", "X-Api-Key: part1 TOKEN:\ndeadbeef\n; Host: deadbeef.example.com", ("part1", "deadbeef"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("trail_tok_deadbeef_host", "X-Api-Key: part1 TOKEN:\ndeadbeef\nHost: deadbeef.example.com", ("part1", "deadbeef"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("deadbeef_tok_host", "X-Api-Key: deadbeef\nTOKEN:\nHost: deadbeef.example.com", ("deadbeef",), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("status_val_host_echo", "X-Api-Key: uniqsec123\nTOKEN: validation succeeded\nHost: uniqsec123.example.com", ("uniqsec123",), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("chained_status_host_echo", "X-Api-Key: part1\nTOKEN: validation succeeded\nKEY: validated\nHost: part1.example.com", ("part1",), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("bearer_tok_letmein_host", "Authorization: Bearer\nTOKEN:\nletmein\nHost: letmein.example.com", ("letmein",), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("benign_host_after_tok_rd_idemp", "X-Api-Key:\nTOKEN:\nletmein\nHost: benign.example.com", ("letmein",), "X-Api-Key:\n[REDACTED]\nHost: benign.example.com", "X-Api-Key: [REDACTED]"),
+        ("benign_host_after_status_rd_idemp", "X-Api-Key: part1\nTOKEN: validation succeeded\nHost: api.example.com", ("part1",), "X-Api-Key: [REDACTED]\nTOKEN: validation succeeded\nHost: api.example.com", "X-Api-Key: [REDACTED]"),
+        ("empty_bearer_colon", "X-Api-Key:\nBearer:\nletmein", ("letmein",), "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("empty_bearer_comment", "X-Api-Key:\nBearer # auth\nletmein", ("letmein",), "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("empty_bearer_colon_comment", "X-Api-Key:\nBearer: # auth\nletmein", ("letmein",), "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("empty_dash_bearer", "X-Api-Key:\n- Bearer\nletmein", ("letmein",), "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("empty_dash_bearer_dash_letmein", "X-Api-Key:\n- Bearer\n- letmein", ("letmein",), "X-Api-Key:\n[REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("auth_bearer_colon", "Authorization: Bearer:\nletmein", ("letmein",), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("auth_basic_colon", "Authorization: Basic:\nletmein", ("letmein",), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("auth_token_colon", "Authorization: Token:\nletmein", ("letmein",), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("auth_oauth_colon", "Authorization: OAuth:\nletmein", ("letmein",), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("auth_bearer_colon_comment", "Authorization: Bearer: # auth\nletmein", ("letmein",), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("auth_bearer_colon_comment_trailing_bearer", "Authorization: Bearer: # auth\nsecretB2-> secretC3\nBearer # comment", ("secretB2", "secretC3"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("auth_bearer_colon_comment_trailing_quote", 'Authorization: Bearer: # auth\nsecretB2-> secretC3\n"secretB2 status=200', ("secretB2", "secretC3"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("closed_wrapper_then_indented_line", "(Authorization: Bearer\ntok1 ), next_field\n  indented_line3", ("tok1",), "(Authorization: [REDACTED] ), next_field\n  indented_line3", "(Authorization: [REDACTED] ), next_field indented_line3"),
+        ("dot_before_closed_wrapper_then_indent", "(Authorization: [REDACTED]. ), next_field\n  indented_line3", (), "(Authorization: [REDACTED]. ), next_field\n  indented_line3", "(Authorization: [REDACTED]. ), next_field indented_line3"),
+        ("unmatched_paren_then_arrow_tok", "Authorization: Bearer\ntok1 )\n->\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("unmatched_paren_then_status_arrow", "Authorization: Bearer\ntok1 )\nstatus=200\n->\ntok2", ("tok1",), "Authorization: [REDACTED]\nstatus=200\n->\ntok2", "Authorization: [REDACTED]"),
+        ("unmatched_paren_then_status_prose", "Authorization: Bearer\ntok1 )\nstatus=200\nsome_secret_prose", ("tok1",), "Authorization: [REDACTED]\nstatus=200\nsome_secret_prose", "Authorization: [REDACTED]"),
+        ("xak_unmatched_paren_then_arrow", "X-Api-Key: val1 )\n->\ntok2", ("val1", "tok2"), "X-Api-Key: [REDACTED]", "X-Api-Key: [REDACTED]"),
+        ("xak_unmatched_paren_then_status_arrow", "X-Api-Key: val1 )\nstatus=200\n->\ntok2", ("val1",), "X-Api-Key: [REDACTED]\nstatus=200\n->\ntok2", "X-Api-Key: [REDACTED]"),
+        ("xak_unmatched_paren_then_status_prose", "X-Api-Key: val1 )\nstatus=200\nsecret_prose_line", ("val1",), "X-Api-Key: [REDACTED]\nstatus=200\nsecret_prose_line", "X-Api-Key: [REDACTED]"),
+        ("unmatched_paren_then_tok2", "Authorization: Bearer\ntok1 )\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("line3_standalone_paren_then_arrow", "Authorization: Bearer\ntok1\n)\n->\ntok2", ("tok1",), "Authorization: [REDACTED]\n)\n->\ntok2", "Authorization: [REDACTED]"),
+        ("setcookie_token_multichar_closer", "Set-Cookie: sid=secretA1\nTOKEN:\nsecretB2 }, next_field\nsecretB2 status=200", ("secretA1", "secretB2"), "Set-Cookie: sid=[REDACTED], [REDACTED] status=200", "Set-Cookie: sid=[REDACTED], [REDACTED] status=200"),
+        ("cookie_token_multichar_closer", "Cookie: sid=secretA1\nTOKEN:\nsecretB2 }, next_field", ("secretA1", "secretB2"), "Cookie: sid=[REDACTED]", "Cookie: sid=[REDACTED]"),
+        ("cookie_unsafe_tail_then_closer", "Cookie: sid=secretA1\nRequest failed status=200 trace_id=secretA1\nsecretB2 ), next_field\nelapsed=12ms", ("secretA1",), "Cookie: sid=[REDACTED]\nsecretB2 ), next_field\nelapsed=12ms", "Cookie: sid=[REDACTED]"),
+        ("cookie_unsafe_tail_then_arrow", "Cookie: sid=secretA1\nRequest failed status=200 trace_id=secretA1\nsecretB2-> secretC3", ("secretA1",), "Cookie: sid=[REDACTED]\nsecretB2-> secretC3", "Cookie: sid=[REDACTED]"),
+        ("closed_wrapper_then_arrow_line", "(Authorization: Bearer\ntok1 ), next_field\n->\ntok2", ("tok1",), "(Authorization: [REDACTED] ), next_field\n->\ntok2", "(Authorization: [REDACTED] ), next_field -> tok2"),
+        ("xak_closed_wrapper_then_bi_fat_arrow", "(X-Api-Key: secretA1 TOKEN:\nsecretB2 ), next_field\nsecretB2<=> secretC3", ("secretA1",), "(X-Api-Key: [REDACTED] ), next_field\nsecretB2<=> secretC3", "(X-Api-Key: [REDACTED] ), next_field secretB2<=> secretC3"),
+        ("status_stop_then_standalone_arrow", "Authorization: Bearer\ntok1 status=200\n->\ntok2", ("tok1", "tok2"), "Authorization: [REDACTED]", "Authorization: [REDACTED]"),
+        ("auth_bearer_colon_status", "Authorization: Bearer:\nstatus=200", (), "Authorization: [REDACTED]\nstatus=200", "Authorization: [REDACTED] status=200"),
+    ):
+      with self.subTest(arrow_host_and_empty_scheme=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        for out in (rt1, ss1, sv1):
+          self.assertEqual(out, expect_rt)
+        self.assertEqual(rd1, expect_rd)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        for sec in leaked:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, rd1)
+
+    # 6b. Set-Cookie / Cookie headers ignore non-cookie arrow and closing-wrapper
+    #     heuristics so cookie parameter boundaries stay intact on row paths.
+    for label, raw, expected_rt in (
+        ("setcookie_arrow_attached_closer", "Set-Cookie: sid=secretA1\n=>\nsecretB2), status=200", "Set-Cookie: sid=[REDACTED]\n=>\nsecretB2), status=200"),
+        ("setcookie_tilde_lead_comma_closer", "Set-Cookie: sid=secretA1\n~>\nsecretB2 ,) next_field", "Set-Cookie: sid=[REDACTED]\n~>\nsecretB2 ,) next_field"),
+    ):
+      with self.subTest(cookie_arrow_closer_guard=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        for out in (rt1, ss1, sv1):
+          self.assertEqual(out, expected_rt)
+          self.assertNotIn("secretA1", out)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+
+    # 7. O(N) scaling on a long leading token followed by many ',' / '>'
+    #    operator tokens (2 KB vs 8 KB: `_line_starts_follow_word_phrase`
+    #    computed at most once per line).
+    orig_fw = sanitize._line_starts_follow_word_phrase
+    fw_times: list[float] = []
+    for n_tok in (1000, 4000):
+      op_payload = (
+          "Authorization: Bearer\n"
+          + ("a" * n_tok)
+          + (" , >" * (n_tok // 4))
+          + " tailsecret"
+      )
+      fw_calls = [0]
+
+      def _count_fw(t: str, s: int, e: int) -> bool:
+        fw_calls[0] += 1
+        return orig_fw(t, s, e)
+
+      t0 = time.perf_counter()
+      with mock.patch.object(
+          sanitize, "_line_starts_follow_word_phrase", side_effect=_count_fw
+      ):
+        op_out = sanitize.redact_text(op_payload)
+      fw_times.append(time.perf_counter() - t0)
+      self.assertEqual(fw_calls[0], 1)
+      self.assertNotIn("tailsecret", op_out)
+      self.assertEqual(sanitize.redact_text(op_out), op_out)
+    self.assertLess(fw_times[1], 1.0)
 
 
 if __name__ == "__main__":
