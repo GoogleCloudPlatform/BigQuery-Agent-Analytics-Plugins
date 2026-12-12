@@ -1172,6 +1172,14 @@ class TestReleaseModWorkflow(unittest.TestCase):
             )
 
     @classmethod
+    def _assert_no_unsupported_step_line(cls, stripped: str, context: str) -> None:
+        cls._assert_no_unsupported_yaml_syntax(stripped, context)
+        if cls._match_mapping_key(stripped, "<<") is not None:
+            raise AssertionError(
+                f"unsupported YAML merge key '<<:' in {context}: {stripped!r}"
+            )
+
+    @classmethod
     def _match_mapping_key(cls, stripped: str, key: str) -> str | None:
         """Matches an unquoted or single/double-quoted YAML mapping key.
 
@@ -1297,14 +1305,15 @@ class TestReleaseModWorkflow(unittest.TestCase):
         jobs_idx: int | None = None
         jobs_indent = 0
         for idx, line in enumerate(lines):
-            stripped = line.lstrip(" ")
+            raw_after_spaces = line.lstrip(" ")
+            stripped = raw_after_spaces.lstrip(" \t")
             if (
                 not stripped
                 or stripped.startswith("#")
                 or re.match(r"^(?:---|\.\.\.)(?:\s+#.*|\s*)$", stripped)
             ):
                 continue
-            indent = len(line) - len(stripped)
+            indent = len(line) - len(raw_after_spaces)
             if root_indent is None:
                 root_indent = indent
             if indent == root_indent:
@@ -1323,15 +1332,32 @@ class TestReleaseModWorkflow(unittest.TestCase):
         release_indent = 0
         for idx in range(jobs_idx + 1, len(lines)):
             line = lines[idx]
-            stripped = line.lstrip(" ")
+            raw_after_spaces = line.lstrip(" ")
+            stripped = raw_after_spaces.lstrip(" \t")
             if not stripped or stripped.startswith("#"):
                 continue
-            indent = len(line) - len(stripped)
+            indent = len(line) - len(raw_after_spaces)
             if indent <= jobs_indent:
+                if raw_after_spaces.startswith("\t"):
+                    raise AssertionError(
+                        f"unsupported tab indentation in jobs: {line!r}"
+                    )
                 break
             if job_child_indent is None:
+                if raw_after_spaces.startswith("\t"):
+                    raise AssertionError(
+                        f"unsupported tab indentation in jobs: {line!r}"
+                    )
                 job_child_indent = indent
             if indent == job_child_indent:
+                if raw_after_spaces.startswith("\t"):
+                    raise AssertionError(
+                        f"unsupported tab indentation in jobs: {line!r}"
+                    )
+                if cls._match_mapping_key(stripped, "<<") is not None:
+                    raise AssertionError(
+                        f"unsupported YAML merge key '<<:' in jobs: {stripped!r}"
+                    )
                 rel_rest = cls._match_mapping_key(stripped, "release")
                 if rel_rest is not None:
                     rel_rest_s = rel_rest.strip()
@@ -1345,13 +1371,34 @@ class TestReleaseModWorkflow(unittest.TestCase):
         end = len(lines)
         for idx in range(start, len(lines)):
             line = lines[idx]
-            stripped = line.lstrip(" ")
+            raw_after_spaces = line.lstrip(" ")
+            stripped = raw_after_spaces.lstrip(" \t")
             if not stripped or stripped.startswith("#"):
                 continue
-            indent = len(line) - len(stripped)
+            indent = len(line) - len(raw_after_spaces)
             if indent <= release_indent:
+                if raw_after_spaces.startswith("\t"):
+                    raise AssertionError(
+                        f"unsupported tab indentation in release job: {line!r}"
+                    )
                 end = idx
                 break
+        for idx in range(end, len(lines)):
+            line = lines[idx]
+            raw_after_spaces = line.lstrip(" ")
+            stripped = raw_after_spaces.lstrip(" \t")
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(raw_after_spaces)
+            if indent <= jobs_indent:
+                break
+            if (
+                indent == job_child_indent
+                and cls._match_mapping_key(stripped, "<<") is not None
+            ):
+                raise AssertionError(
+                    f"unsupported YAML merge key '<<:' in jobs: {stripped!r}"
+                )
         return lines[start:end]
 
     @classmethod
@@ -1361,13 +1408,23 @@ class TestReleaseModWorkflow(unittest.TestCase):
         steps_start: int | None = None
         steps_indent = 0
         for idx, line in enumerate(job_lines):
-            stripped = line.lstrip(" ")
+            raw_after_spaces = line.lstrip(" ")
+            stripped = raw_after_spaces.lstrip(" \t")
             if not stripped or stripped.startswith("#"):
                 continue
-            indent = len(line) - len(stripped)
+            indent = len(line) - len(raw_after_spaces)
             if job_child_indent is None:
+                if raw_after_spaces.startswith("\t"):
+                    raise AssertionError(
+                        f"unsupported tab indentation in release job: {line!r}"
+                    )
                 job_child_indent = indent
             if indent == job_child_indent:
+                if raw_after_spaces.startswith("\t"):
+                    raise AssertionError(
+                        f"unsupported tab indentation in release job: {line!r}"
+                    )
+                cls._assert_no_unsupported_step_line(stripped, "release job")
                 steps_rest_raw = cls._match_mapping_key(stripped, "steps")
                 if steps_rest_raw is not None:
                     steps_rest = steps_rest_raw.strip()
@@ -1384,36 +1441,67 @@ class TestReleaseModWorkflow(unittest.TestCase):
         item_indent: int | None = None
         raw_steps: list[list[str]] = []
         current: list[str] = []
-        for line in job_lines[steps_start:]:
-            stripped = line.lstrip(" ")
+        steps_end = len(job_lines)
+        for offset, line in enumerate(job_lines[steps_start:]):
+            raw_after_spaces = line.lstrip(" ")
+            stripped = raw_after_spaces.lstrip(" \t")
             if not stripped or stripped.startswith("#"):
                 if current:
                     current.append(line)
                 continue
-            indent = len(line) - len(stripped)
+            indent = len(line) - len(raw_after_spaces)
+            if line.startswith("\t"):
+                raise AssertionError(
+                    f"unsupported tab indentation in release steps: {line!r}"
+                )
             is_seq_item = re.match(r"^-(?:[ \t]|$)", stripped) is not None
             if item_indent is None:
                 if indent < steps_indent:
+                    steps_end = steps_start + offset
                     break
-                cls._assert_no_unsupported_yaml_syntax(stripped, "release steps")
+                if raw_after_spaces.startswith("\t"):
+                    raise AssertionError(
+                        f"unsupported tab indentation in release steps: {line!r}"
+                    )
+                cls._assert_no_unsupported_step_line(stripped, "release steps")
                 if not is_seq_item:
+                    steps_end = steps_start + offset
                     break
                 item_indent = indent
                 current = [line]
                 continue
             if indent < item_indent:
+                steps_end = steps_start + offset
                 break
             if indent == item_indent:
+                if raw_after_spaces.startswith("\t"):
+                    raise AssertionError(
+                        f"unsupported tab indentation in release steps: {line!r}"
+                    )
                 if is_seq_item:
                     if current:
                         raw_steps.append(current)
                     current = [line]
                     continue
+                cls._assert_no_unsupported_step_line(stripped, "release steps")
+                steps_end = steps_start + offset
                 break
             if current:
                 current.append(line)
         if current:
             raw_steps.append(current)
+        for line in job_lines[steps_end:]:
+            raw_after_spaces = line.lstrip(" ")
+            stripped = raw_after_spaces.lstrip(" \t")
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(line) - len(raw_after_spaces)
+            if indent == job_child_indent:
+                if raw_after_spaces.startswith("\t"):
+                    raise AssertionError(
+                        f"unsupported tab indentation in release job: {line!r}"
+                    )
+                cls._assert_no_unsupported_step_line(stripped, "release job")
 
         assert item_indent is not None or not raw_steps
         parsed: list[dict[str, str]] = []
@@ -1425,7 +1513,7 @@ class TestReleaseModWorkflow(unittest.TestCase):
             after_dash = block[0][item_indent + 1 :]
             after_dash_stripped = after_dash.lstrip(" \t")
             if after_dash_stripped and not after_dash_stripped.startswith("#"):
-                cls._assert_no_unsupported_yaml_syntax(
+                cls._assert_no_unsupported_step_line(
                     after_dash_stripped, "release steps"
                 )
                 pad = len(after_dash) - len(after_dash_stripped)
@@ -1521,15 +1609,20 @@ class TestReleaseModWorkflow(unittest.TestCase):
                     continue
 
                 if in_plain_uses:
-                    stripped_u = raw.lstrip(" ")
+                    raw_after_spaces = raw.lstrip(" ")
+                    ln_indent_u = len(raw) - len(raw_after_spaces)
+                    stripped_u = raw_after_spaces.lstrip(" \t")
                     if not stripped_u or stripped_u.startswith("#"):
                         if plain_uses_parts:
                             _flush_plain_uses()
                         i += 1
                         continue
-                    ln_indent_u = len(raw) - len(stripped_u)
                     assert key_indent is not None
                     if ln_indent_u <= key_indent:
+                        if raw_after_spaces.startswith("\t"):
+                            raise AssertionError(
+                                f"unsupported tab indentation in uses: {raw!r}"
+                            )
                         _flush_plain_uses()
                         continue
                     if not plain_uses_parts:
@@ -1554,24 +1647,51 @@ class TestReleaseModWorkflow(unittest.TestCase):
                     i += 1
                     continue
 
-                stripped = raw.lstrip(" ")
+                raw_after_spaces = raw.lstrip(" ")
+                stripped = raw_after_spaces.lstrip(" \t")
                 if not stripped or stripped.startswith("#"):
                     i += 1
                     continue
-                ln_indent = len(raw) - len(stripped)
+                ln_indent = len(raw) - len(raw_after_spaces)
+                if raw.startswith("\t"):
+                    raise AssertionError(
+                        f"unsupported tab indentation in release step: {raw!r}"
+                    )
                 if key_indent is None:
-                    cls._assert_no_unsupported_yaml_syntax(
+                    if raw_after_spaces.startswith("\t"):
+                        raise AssertionError(
+                            f"unsupported tab indentation in release step: {raw!r}"
+                        )
+                    cls._assert_no_unsupported_step_line(
                         stripped, "release steps"
                     )
                     key_indent = ln_indent
                 if in_with:
                     if ln_indent <= with_indent:
+                        if raw_after_spaces.startswith("\t"):
+                            raise AssertionError(
+                                f"unsupported tab indentation in with: {raw!r}"
+                            )
                         in_with = False
                         with_child_indent = None
                     else:
                         if with_child_indent is None:
+                            if raw_after_spaces.startswith("\t"):
+                                raise AssertionError(
+                                    f"unsupported tab indentation in with: {raw!r}"
+                                )
                             with_child_indent = ln_indent
+                        if (
+                            ln_indent <= with_child_indent
+                            and raw_after_spaces.startswith("\t")
+                        ):
+                            raise AssertionError(
+                                f"unsupported tab indentation in with: {raw!r}"
+                            )
                         if ln_indent == with_child_indent:
+                            cls._assert_no_unsupported_step_line(
+                                stripped, "with"
+                            )
                             ver_rest = cls._match_mapping_key(
                                 stripped, "version"
                             )
@@ -1588,7 +1708,14 @@ class TestReleaseModWorkflow(unittest.TestCase):
                         i += 1
                         continue
 
+                if ln_indent <= key_indent and raw_after_spaces.startswith("\t"):
+                    raise AssertionError(
+                        f"unsupported tab indentation in release step: {raw!r}"
+                    )
                 if ln_indent == key_indent:
+                    cls._assert_no_unsupported_step_line(
+                        stripped, "release steps"
+                    )
                     uses_rest = cls._match_mapping_key(stripped, "uses")
                     if uses_rest is not None:
                         uses_raw = uses_rest.strip()
@@ -2387,6 +2514,285 @@ class TestReleaseModWorkflow(unittest.TestCase):
                     self._assert_setup_gcloud_pinned_precedes_auth(
                         self._parse_release_steps(bad_pin_yaml)
                     )
+
+    def test_parser_tab_prefixed_next_line_uses_and_later_key_unsupported_yaml(self):
+        sha_a = "a" * 40
+        sha_b = "b" * 40
+
+        # 1. Next-line quoted `uses:` with space indentation + tab separation parses cleanly,
+        #    while `needs: [...]`, `${{ ... }}`, tab-prefixed comments, and tabbed `run: |` lines work.
+        tab_next_line_ok = "\n".join(
+            [
+                "jobs:",
+                "  release:",
+                "    needs: [verify, build]",
+                "    if: ${{ always() }}",
+                "\t# tab-prefixed comment must not truncate release job",
+                "    steps:",
+                "      - uses:",
+                f'          \t"google-github-actions/setup-gcloud@{sha_a}"  # pinned',
+                "        with:",
+                "          version: '593.0.0'",
+                "      - uses:",
+                f"          \t'google-github-actions/auth@{sha_b}'",
+                "      - name: Tabbed run block",
+                "        run: |-",
+                "          \techo ok",
+            ]
+        )
+        steps_ok = self._parse_release_steps(tab_next_line_ok)
+        self.assertEqual(
+            steps_ok[0]["uses"], f"google-github-actions/setup-gcloud@{sha_a}"
+        )
+        self.assertEqual(
+            steps_ok[1]["uses"], f"google-github-actions/auth@{sha_b}"
+        )
+        self.assertEqual(steps_ok[2]["run"], "\techo ok")
+        self._assert_setup_gcloud_pinned_precedes_auth(steps_ok)
+
+        # Next-line quoted `uses:` with space+tab prefix still preserves `\n` escape (rejected by SHA check).
+        tab_next_line_nl = "\n".join(
+            [
+                "jobs:",
+                "  release:",
+                "    steps:",
+                "      - uses:",
+                f'          \t"google-github-actions/setup-gcloud@{sha_a}\\n"',
+                "        with:",
+                "          version: '593.0.0'",
+                f"      - uses: google-github-actions/auth@{sha_b}",
+            ]
+        )
+        steps_tab_nl = self._parse_release_steps(tab_next_line_nl)
+        self.assertEqual(
+            steps_tab_nl[0]["uses"],
+            f"google-github-actions/setup-gcloud@{sha_a}\n",
+        )
+        with self.assertRaises(AssertionError):
+            self._assert_setup_gcloud_pinned_precedes_auth(steps_tab_nl)
+
+        # Unclosed quote, alias/anchor after space+tab, and illegal tab indentation fail closed.
+        for label, bad_tab_yaml in (
+            (
+                "tab_prefixed_unclosed_quote",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - uses:",
+                        f'          \t"google-github-actions/setup-gcloud@{sha_a}',
+                    ]
+                ),
+            ),
+            (
+                "tab_prefixed_alias_uses",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - uses:",
+                        "          \t*sdk_action",
+                    ]
+                ),
+            ),
+            (
+                "tab_indent_col0_next_line_uses",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - uses:",
+                        f'\t"google-github-actions/setup-gcloud@{sha_a}"',
+                    ]
+                ),
+            ),
+            (
+                "tab_indent_at_key_indent_next_line_uses",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - uses:",
+                        f'        \t"google-github-actions/setup-gcloud@{sha_a}"',
+                    ]
+                ),
+            ),
+            (
+                "tab_indent_step_key_col0",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - name: step1",
+                        f"\tuses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+            ),
+        ):
+            with self.subTest(tab_uses=label):
+                with self.assertRaises(AssertionError):
+                    self._parse_release_steps(bad_tab_yaml)
+
+        # 2. Unsupported YAML syntax (`{`, `[`, `&`, `*`, `!`) and merge keys (`<<:`)
+        #    on later keys of a step, inside `with:`, or on `jobs:` / `release:` fail closed.
+        for label, bad_later_yaml in (
+            (
+                "later_key_anchor_flow_map",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - name: step1",
+                        f"        &dup {{ uses: 'google-github-actions/setup-gcloud@{sha_a}' }}",
+                    ]
+                ),
+            ),
+            (
+                "later_key_merge",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - name: step1",
+                        "        <<: *anchored_step",
+                    ]
+                ),
+            ),
+            (
+                "later_key_quoted_merge",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - name: step1",
+                        "        '<<': *anchored_step",
+                    ]
+                ),
+            ),
+            (
+                "later_key_tag",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - name: step1",
+                        f"        !tag uses: 'google-github-actions/setup-gcloud@{sha_a}'",
+                    ]
+                ),
+            ),
+            (
+                "later_key_alias",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - name: step1",
+                        "        *step_alias",
+                    ]
+                ),
+            ),
+            (
+                "later_key_flow_map",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        "      - name: step1",
+                        f"        {{ uses: 'google-github-actions/setup-gcloud@{sha_a}' }}",
+                    ]
+                ),
+            ),
+            (
+                "with_later_key_merge",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                        "        with:",
+                        "          project_id: demo",
+                        "          <<: *with_anchor",
+                    ]
+                ),
+            ),
+            (
+                "with_later_key_anchor",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                        "        with:",
+                        "          project_id: demo",
+                        "          &bad version: '593.0.0'",
+                    ]
+                ),
+            ),
+            (
+                "release_job_merge_before_steps",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    <<: *release_template",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+            ),
+            (
+                "release_job_merge_after_steps",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                        "    <<: *release_template",
+                    ]
+                ),
+            ),
+            (
+                "jobs_level_merge_before_release",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  <<: *jobs_template",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                    ]
+                ),
+            ),
+            (
+                "jobs_level_merge_after_release",
+                "\n".join(
+                    [
+                        "jobs:",
+                        "  release:",
+                        "    steps:",
+                        f"      - uses: google-github-actions/setup-gcloud@{sha_a}",
+                        "  <<: *jobs_template",
+                    ]
+                ),
+            ),
+        ):
+            with self.subTest(later_key_yaml=label):
+                with self.assertRaises(AssertionError):
+                    self._parse_release_steps(bad_later_yaml)
 
 
 if __name__ == "__main__":
