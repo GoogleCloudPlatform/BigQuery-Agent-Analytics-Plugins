@@ -18504,6 +18504,680 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self.assertLess(dt64, 2.0)
     self.assertLessEqual(dt64 / max(dt16, 1e-2), 8.0)
 
+  def test_wrapped_header_encloser_cookie_tail_diag_idempotency_and_nul_scaling(
+      self,
+  ) -> None:
+    """Verifies `<` opener precision (`<maxRetries`, `\"a\"<s:`, `1.<x:`, `<{`),
+    safe-tail gating for `=>` inside `<...>`, Cookie/Set-Cookie leading
+    `[REDACTED]` unsafe-tail scanning, `after_redacted` preservation before `<`,
+    `<Cookie:`/`<Set-Cookie:` `=>` handling, `auth_scheme_only`/`secret_label_cont`
+    lookahead before secret lines, `redact_diagnostic` idempotency on `<=>` and
+    unmatched closers, and O(N) scaling on 64 KB NUL-delimited `=` lines."""
+    ghp_sample = "ghp" + "_" + ("K" * 36)
+    for label, raw, expect_rt, expect_rd, leaked in (
+        # 1. `=>` inside open `<...>` + tightened `<` opener heuristic + `<{`.
+        (
+            "angle_eq_arrow_inline_secret_redacted",
+            "<Authorization: Bearer\nabc=> SECRET",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "SECRET"),
+        ),
+        (
+            "angle_eq_arrow_newline_secret_redacted",
+            "<Authorization: Bearer\nabc=>\nSECRET",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "SECRET"),
+        ),
+        (
+            "angle_eq_arrow_safe_next_field_preserved",
+            "<Authorization: Bearer\nabc=> next_field",
+            "<Authorization: [REDACTED]> next_field",
+            "<Authorization: [REDACTED]> next_field",
+            ("abc",),
+        ),
+        (
+            "angle_eq_arrow_safe_status_preserved",
+            "<Authorization: Bearer\nabc=> status=401",
+            "<Authorization: [REDACTED]> status=401",
+            "<Authorization: [REDACTED]> status=401",
+            ("abc",),
+        ),
+        (
+            "angle_eq_arrow_newline_status_preserved",
+            "<Authorization: Bearer\nabc=>\nstatus=200",
+            "<Authorization: [REDACTED]>\nstatus=200",
+            "<Authorization: [REDACTED]> status=200",
+            ("abc",),
+        ),
+        (
+            "angle_bare_ident_maxRetries_not_encloser",
+            "if <maxRetries Authorization: Bearer\nabc=> SECRET",
+            "if <maxRetries Authorization: [REDACTED]",
+            "if <maxRetries Authorization: [REDACTED]",
+            ("abc", "SECRET"),
+        ),
+        (
+            "angle_after_closing_dquote_not_encloser",
+            '"a"<s: Authorization: Bearer\nabc=> SECRET',
+            '"a"<s: Authorization: [REDACTED]',
+            '"a"<s: Authorization: [REDACTED]',
+            ("abc", "SECRET"),
+        ),
+        (
+            "angle_after_float_dot_not_encloser",
+            "1.<x: Authorization: Bearer\nabc=> SECRET",
+            "1.<x: Authorization: [REDACTED]",
+            "1.<x: Authorization: [REDACTED]",
+            ("abc", "SECRET"),
+        ),
+        (
+            "angle_open_brace_wrapper_opens_encloser",
+            "<{Authorization: Bearer\nabc=> next_field",
+            "<{Authorization: [REDACTED]> next_field",
+            "<{Authorization: [REDACTED]> next_field",
+            ("abc",),
+        ),
+        # 2. Cookie / Set-Cookie continuation lines starting with `[REDACTED]`.
+        (
+            "cookie_leading_redacted_with_unsafe_otp_tail",
+            "Cookie: sid=secA1;\n[REDACTED]; status=200 otp=987654",
+            "Cookie: sid=[REDACTED];\n[REDACTED]; status=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; status=[REDACTED]",
+            ("secA1", "987654"),
+        ),
+        (
+            "setcookie_leading_redacted_with_unsafe_otp_tail",
+            "Set-Cookie: sid=secA1;\n[REDACTED]; status=200 otp=987654",
+            "Set-Cookie: sid=[REDACTED];\n[REDACTED]; status=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]; status=[REDACTED]",
+            ("secA1", "987654"),
+        ),
+        (
+            "cookie_multi_redacted_custom_tag_unsafe_otp_tail",
+            "Cookie: sid=secA1;\n[REDACTED]; [REDACTED:custom-tag]; status=200 otp=987654",
+            "Cookie: sid=[REDACTED];\n[REDACTED]; [REDACTED:custom-tag]; status=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; [REDACTED:custom-tag]; status=[REDACTED]",
+            ("secA1", "987654"),
+        ),
+        (
+            "cookie_leading_redacted_safe_status_preserved",
+            "Cookie: sid=secA1;\n[REDACTED]; status=200",
+            "Cookie: sid=[REDACTED];\n[REDACTED]; status=200",
+            "Cookie: sid=[REDACTED]; [REDACTED]; status=[REDACTED]",
+            ("secA1",),
+        ),
+        # 3. `<` directly after an earlier redacted span stays closed on Pass 1 & 2.
+        (
+            "angle_after_earlier_ghp_span_not_encloser",
+            f"{ghp_sample}<Authorization: Bearer\nabc=> next_field",
+            "[REDACTED:github-token]<Authorization: [REDACTED]",
+            "[REDACTED:github-token]<Authorization: [REDACTED]",
+            (ghp_sample, "abc"),
+        ),
+        (
+            "angle_after_earlier_quoted_bearer_span_not_encloser",
+            'Bearer "sec123"<Authorization: Bearer\nabc=> next_field',
+            "Bearer [REDACTED]<Authorization: [REDACTED]",
+            "Bearer [REDACTED]<Authorization: [REDACTED]",
+            ("sec123", "abc"),
+        ),
+        (
+            "angle_after_earlier_plus_bearer_span_not_encloser",
+            "Bearer sec123+<Authorization: Bearer\nabc=> next_field",
+            "Bearer [REDACTED]<Authorization: [REDACTED]",
+            "Bearer [REDACTED]<Authorization: [REDACTED]",
+            ("sec123", "abc"),
+        ),
+        # 4. `<Cookie:` / `<Set-Cookie:` with wrapped `=>` stay idempotent
+        #    (`not is_cookie_hdr` on `allow_eq_angle_closer`).
+        (
+            "angle_cookie_semicolon_wrapped_eq_arrow_redacted",
+            "<Cookie: sid=secA1;\nabc=> SECRET",
+            "<Cookie: sid=[REDACTED];\nabc=[REDACTED]",
+            "<Cookie: sid=[REDACTED]; abc=[REDACTED]",
+            ("secA1", "SECRET"),
+        ),
+        (
+            "angle_setcookie_semicolon_wrapped_eq_arrow_redacted",
+            "<Set-Cookie: sid=secA1;\nabc=> SECRET",
+            "<Set-Cookie: sid=[REDACTED];\nabc=[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]; abc=[REDACTED]",
+            ("secA1", "SECRET"),
+        ),
+        (
+            "angle_cookie_token_label_eq_arrow_idemp",
+            "<Cookie: sid=secA1\nTOKEN:\nabc=> next_field",
+            "<Cookie: sid=[REDACTED]",
+            "<Cookie: sid=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_setcookie_token_label_eq_arrow_idemp",
+            "<Set-Cookie: sid=secA1\nTOKEN:\nabc=> next_field",
+            "<Set-Cookie: sid=[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_cookie_semicolon_token_label_eq_arrow_idemp",
+            "<Cookie: sid=secA1;\nTOKEN:\nabc=> next_field",
+            "<Cookie: sid=[REDACTED];\n[REDACTED]",
+            "<Cookie: sid=[REDACTED]; [REDACTED]",
+            ("secA1", "abc"),
+        ),
+        # 5. `auth_scheme_only` and `secret_label_cont` diag-stop lookahead.
+        (
+            "auth_scheme_status_followed_by_secret_gt",
+            "Authorization: Bearer\nstatus=200\ntok1 >",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("tok1",),
+        ),
+        (
+            "secret_label_status_followed_by_secret_gt",
+            "X-Api-Key: sec1 TOKEN:\nstatus=200\ntok1 >",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("sec1", "tok1"),
+        ),
+        (
+            "auth_scheme_list_status_followed_by_secret_gt",
+            "Authorization: Bearer\n+ status=200\ntok1 >",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("tok1",),
+        ),
+        # 6. `redact_diagnostic` Pass-2 idempotency on `<=>` & unmatched closers.
+        (
+            "auth_bi_arrow_semi_status_rd_idemp",
+            "Authorization: Bearer\ntok1\n<=>; status=200",
+            "Authorization: [REDACTED]\n<=>; status=200",
+            "Authorization: [REDACTED]",
+            ("tok1",),
+        ),
+        (
+            "xak_bi_arrow_semi_status_rd_idemp",
+            "X-Api-Key: part1\n<=>; status=200",
+            "X-Api-Key: [REDACTED]\n<=>; status=200",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        (
+            "auth_unmatched_closer_next_field_rd_idemp",
+            "Authorization: Bearer\ntok1\n), next_field",
+            "Authorization: [REDACTED]\n), next_field",
+            "Authorization: [REDACTED]",
+            ("tok1",),
+        ),
+        (
+            "auth_unmatched_gt_next_field_rd_idemp",
+            "Authorization: Bearer\ntok1\n> next_field",
+            "Authorization: [REDACTED]\n> next_field",
+            "Authorization: [REDACTED]",
+            ("tok1",),
+        ),
+        (
+            "cookie_bi_arrow_semi_status_idemp",
+            "Cookie: sid=secA1\nabc<=>; status=200",
+            "Cookie: sid=[REDACTED]; status=[REDACTED]",
+            "Cookie: sid=[REDACTED]; status=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "cookie_open_paren_bi_arrow_closer_rd_idemp",
+            "(Cookie: sid=secA1\nabc<=>; status=200\n), status=200",
+            "(Cookie: sid=[REDACTED]; status=[REDACTED]\n), status=200",
+            "(Cookie: sid=[REDACTED]; status=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "setcookie_open_paren_bi_arrow_closer_rd_idemp",
+            "(Set-Cookie: sid=secA1\nabc<=>; status=200\n); status=200",
+            "(Set-Cookie: sid=[REDACTED]; status=[REDACTED]\n); status=200",
+            "(Set-Cookie: sid=[REDACTED]; status=[REDACTED]; status=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        # 7. Lowercase bare-word secrets after `=>`, `<ident:` conditionals,
+        #    inline `=> status=...` next-line echo lookahead, list-prefixed
+        #    `+ status=200` / `+ secret2`, `<Cookie:` `=> status=200`, multi-word
+        #    `> next_field other_word`, and `=> # SECRET` vs `=> # ok`.
+        (
+            "angle_eq_arrow_lowercase_hex_secret_redacted",
+            "<Authorization: Bearer\nabc=> deadbeefcafebabe",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "deadbeefcafebabe"),
+        ),
+        (
+            "angle_eq_arrow_lowercase_word_secret_redacted",
+            "<Authorization: Bearer\nabc=> letmein",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "letmein"),
+        ),
+        (
+            "angle_brace_eq_arrow_lowercase_hex_secret_redacted",
+            "<{Authorization: Bearer\nabc=> deadbeefcafebabe",
+            "<{Authorization: [REDACTED]",
+            "<{Authorization: [REDACTED]",
+            ("abc", "deadbeefcafebabe"),
+        ),
+        (
+            "angle_brace_eq_arrow_lowercase_word_secret_redacted",
+            "<{Authorization: Bearer\nabc=> letmein",
+            "<{Authorization: [REDACTED]",
+            "<{Authorization: [REDACTED]",
+            ("abc", "letmein"),
+        ),
+        (
+            "conditional_lt_maxRetries_colon_not_encloser",
+            "if <maxRetries: Authorization: Bearer:\ntok1=> status=401\nLEAKED_SECRET",
+            "if <maxRetries: Authorization: [REDACTED]",
+            "if <maxRetries: Authorization: [REDACTED]",
+            ("tok1", "LEAKED_SECRET"),
+        ),
+        (
+            "conditional_lt_short_ident_colon_not_encloser",
+            "if x <b: Authorization: Bearer:\ntok1=> status=401\nLEAKED_SECRET",
+            "if x <b: Authorization: [REDACTED]",
+            "if x <b: Authorization: [REDACTED]",
+            ("tok1", "LEAKED_SECRET"),
+        ),
+        (
+            "conditional_lt_maxRetries_colon_xak_not_encloser",
+            "if <maxRetries: X-Api-Key: sec1 TOKEN:=> next_field\nTOKEN:\nabc=> next_field\nLEAKED_SECRET",
+            "if <maxRetries: X-Api-Key: [REDACTED]",
+            "if <maxRetries: X-Api-Key: [REDACTED]",
+            ("sec1", "abc", "LEAKED_SECRET"),
+        ),
+        (
+            "angle_brace_eq_arrow_status_then_trace_id_echo",
+            "<{Authorization: Bearer:\nabcd12=> status=401\nstatus=200\nTRACE_ID: abcd12",
+            "<{Authorization: [REDACTED]",
+            "<{Authorization: [REDACTED]",
+            ("abcd12",),
+        ),
+        (
+            "angle_eq_arrow_status_then_lowercase_trace_id_echo",
+            "<Authorization: Bearer\nabcd12=> status=200\ntrace_id=abcd12",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abcd12",),
+        ),
+        (
+            "angle_eq_arrow_plus_status_then_plus_secret_redacted",
+            "<Authorization: Bearer\nabc=>\n+ status=200\n+ secret2",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "secret2"),
+        ),
+        (
+            "auth_scheme_plus_status_then_plus_secret_redacted",
+            "Authorization: Bearer\n+ status=200\n+ secret2",
+            "Authorization: [REDACTED]",
+            "Authorization: [REDACTED]",
+            ("secret2",),
+        ),
+        (
+            "angle_cookie_eq_arrow_inline_status_idemp",
+            "<Cookie: sid=secA1\nabc=> status=200",
+            "<Cookie: sid=[REDACTED]",
+            "<Cookie: sid=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_setcookie_eq_arrow_inline_status_idemp",
+            "<Set-Cookie: sid=secA1\nabc=> status=200",
+            "<Set-Cookie: sid=[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_cookie_eq_arrow_newline_status_idemp",
+            "<Cookie: sid=secA1\nabc=>\nstatus=200",
+            "<Cookie: sid=[REDACTED]\nstatus=200",
+            "<Cookie: sid=[REDACTED] status=200",
+            ("secA1", "abc"),
+        ),
+        (
+            "auth_unmatched_gt_multi_word_rd_idemp",
+            "Authorization: Bearer\ntok1\n> next_field other_word",
+            "Authorization: [REDACTED]\n> next_field other_word",
+            "Authorization: [REDACTED]",
+            ("tok1",),
+        ),
+        (
+            "markdown_blockquote_before_header_preserved",
+            "> quoted markdown prose\nAuthorization: Bearer tok1",
+            "> quoted markdown prose\nAuthorization: [REDACTED]",
+            "> quoted markdown prose Authorization: [REDACTED]",
+            ("tok1",),
+        ),
+        (
+            "angle_eq_arrow_hash_comment_secret_redacted",
+            "<Authorization: Bearer\nabc=> # SECRET",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "SECRET"),
+        ),
+        (
+            "angle_eq_arrow_hash_comment_benign_preserved",
+            "<Authorization: Bearer\nabc=> # ok",
+            "<Authorization: [REDACTED]> # ok",
+            "<Authorization: [REDACTED]> # ok",
+            ("abc",),
+        ),
+        # 8. Strict `<ident:` exclusion (no sibling-header fallback), `<Cookie:`
+        #    `abc=> next_field`/`foo=bar` idempotency, `# ok` followed by
+        #    `Bearer sec`/`SECRET` and lowercase `# letmein`/`# deadbeef...`,
+        #    and `X-Api-Key` list-prefixed `+ status=200\n+ secret2`.
+        (
+            "conditional_lt_maxRetries_colon_gt_secret_redacted",
+            "if <maxRetries: Authorization: Bearer\ntok1 > LEAKED_SECRET",
+            "if <maxRetries: Authorization: [REDACTED]",
+            "if <maxRetries: Authorization: [REDACTED]",
+            ("tok1", "LEAKED_SECRET"),
+        ),
+        (
+            "conditional_lt_limit_colon_gt_secret_redacted",
+            "if count <limit: Authorization: Bearer\ntok1 > LEAKED_SECRET",
+            "if count <limit: Authorization: [REDACTED]",
+            "if count <limit: Authorization: [REDACTED]",
+            ("tok1", "LEAKED_SECRET"),
+        ),
+        (
+            "conditional_lt_maxRetries_colon_status_closer_rd_redacted",
+            "if <maxRetries: Authorization: Bearer\ntok1=> status=401\n), next_field\nLEAKED_SECRET",
+            "if <maxRetries: Authorization: [REDACTED] status=401\n), next_field\nLEAKED_SECRET",
+            "if <maxRetries: Authorization: [REDACTED]",
+            ("tok1",),
+        ),
+        (
+            "angle_cookie_eq_arrow_next_field_idemp",
+            "<Cookie: sid=secA1\nabc=> next_field",
+            "<Cookie: sid=[REDACTED]",
+            "<Cookie: sid=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_setcookie_eq_arrow_next_field_idemp",
+            "<Set-Cookie: sid=secA1\nabc=> next_field",
+            "<Set-Cookie: sid=[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_cookie_eq_arrow_foo_bar_idemp",
+            "<Cookie: sid=secA1\nabc=> foo=bar",
+            "<Cookie: sid=[REDACTED]",
+            "<Cookie: sid=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_eq_arrow_hash_ok_followed_by_bearer_sec_redacted",
+            "<Authorization: Bearer\nabc=> # ok\nBearer sec",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "sec"),
+        ),
+        (
+            "angle_eq_arrow_hash_ok_followed_by_secret_redacted",
+            "<Authorization: Bearer\nabc=> # ok\nSECRET",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "SECRET"),
+        ),
+        (
+            "angle_eq_arrow_hash_letmein_redacted",
+            "<Authorization: Bearer\nabc=> # letmein",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "letmein"),
+        ),
+        (
+            "angle_eq_arrow_next_field_hash_letmein_redacted",
+            "<Authorization: Bearer\nabc=> next_field # letmein",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "letmein"),
+        ),
+        (
+            "angle_eq_arrow_hash_deadbeef_redacted",
+            "<Authorization: Bearer\nabc=> # deadbeefcafebabe",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "deadbeefcafebabe"),
+        ),
+        (
+            "xak_token_label_plus_status_then_plus_secret_redacted",
+            "X-Api-Key: part1 TOKEN:\n+ status=200\n+ secret2",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "secret2"),
+        ),
+        (
+            "xak_bare_plus_status_then_plus_secret_rd_idemp",
+            "X-Api-Key: part1\n+ status=200\n+ secret2",
+            "X-Api-Key: [REDACTED]\n+ status=200\n+ secret2",
+            "X-Api-Key: [REDACTED]",
+            ("part1",),
+        ),
+        # 9. `<Cookie:`/`<Set-Cookie:` `abc=>;` / `abc=>,` + `next_field` and
+        #    `abc=>\nBearer sec` idempotency, plus chained `status=200` /
+        #    `code=400` between `=> # ok` and `Bearer sec` / `SECRET` vs prose.
+        (
+            "angle_cookie_eq_arrow_semi_next_field_idemp",
+            "<Cookie: sid=secA1\nabc=>; next_field",
+            "<Cookie: sid=[REDACTED]; [REDACTED]",
+            "<Cookie: sid=[REDACTED]; [REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_setcookie_eq_arrow_semi_next_field_idemp",
+            "<Set-Cookie: sid=secA1\nabc=>; next_field",
+            "<Set-Cookie: sid=[REDACTED]; [REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]; [REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_cookie_eq_arrow_comma_next_field_idemp",
+            "<Cookie: sid=secA1\nabc=>, next_field",
+            "<Cookie: sid=[REDACTED]",
+            "<Cookie: sid=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_setcookie_eq_arrow_comma_next_field_idemp",
+            "<Set-Cookie: sid=secA1\nabc=>, next_field",
+            "<Set-Cookie: sid=[REDACTED], [REDACTED]",
+            "<Set-Cookie: sid=[REDACTED], [REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_setcookie_eq_arrow_semi_attrs_preserved",
+            "<Set-Cookie: sid=secA1\nabc=>; Path=/; HttpOnly",
+            "<Set-Cookie: sid=[REDACTED]; Path=/; HttpOnly",
+            "<Set-Cookie: sid=[REDACTED]; Path=/; HttpOnly",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_cookie_eq_arrow_newline_bearer_sec_rd_idemp",
+            "<Cookie: sid=secA1\nabc=>\nBearer sec",
+            "<Cookie: sid=[REDACTED]\nBearer sec",
+            "<Cookie: sid=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_setcookie_eq_arrow_newline_bearer_sec_rd_idemp",
+            "<Set-Cookie: sid=secA1\nabc=>\nBearer sec",
+            "<Set-Cookie: sid=[REDACTED]\nBearer sec",
+            "<Set-Cookie: sid=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_eq_arrow_hash_ok_status_then_bearer_sec_redacted",
+            "<Authorization: Bearer\nabc=> # ok\nstatus=200\nBearer sec",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "sec"),
+        ),
+        (
+            "angle_eq_arrow_hash_ok_status_then_secret_redacted",
+            "<Authorization: Bearer\nabc=> # ok\nstatus=200\nSECRET",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "SECRET"),
+        ),
+        (
+            "angle_eq_arrow_hash_ok_chained_status_then_secret_redacted",
+            "<Authorization: Bearer\nabc=> # ok\nstatus=200\ncode=400\nSECRET",
+            "<Authorization: [REDACTED]",
+            "<Authorization: [REDACTED]",
+            ("abc", "SECRET"),
+        ),
+        (
+            "angle_eq_arrow_hash_ok_status_then_benign_prose_preserved",
+            "<Authorization: Bearer\nabc=> # ok\nstatus=200\nSome benign prose.",
+            "<Authorization: [REDACTED]> # ok\nstatus=200\nSome benign prose.",
+            "<Authorization: [REDACTED]> # ok status=200 Some benign prose.",
+            ("abc",),
+        ),
+        # 10. `<Cookie:` / `<Set-Cookie:` newline-delimited `abc=>;\n...` and
+        #     `abc=>,\n...` Pass-2 idempotency across all 4 entry points.
+        (
+            "angle_cookie_eq_arrow_semi_nl_next_field_idemp",
+            "<Cookie: sid=secA1\nabc=>;\nnext_field",
+            "<Cookie: sid=[REDACTED];\n[REDACTED]",
+            "<Cookie: sid=[REDACTED]; [REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_setcookie_eq_arrow_semi_nl_next_field_idemp",
+            "<Set-Cookie: sid=secA1\nabc=>;\nnext_field",
+            "<Set-Cookie: sid=[REDACTED];\n[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]; [REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_cookie_eq_arrow_comma_nl_next_field_idemp",
+            "<Cookie: sid=secA1\nabc=>,\nnext_field",
+            "<Cookie: sid=[REDACTED]\nnext_field",
+            "<Cookie: sid=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_setcookie_eq_arrow_comma_nl_next_field_idemp",
+            "<Set-Cookie: sid=secA1\nabc=>,\nnext_field",
+            "<Set-Cookie: sid=[REDACTED],\n[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED], [REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_cookie_eq_arrow_semi_nl_path_httponly_idemp",
+            "<Cookie: sid=secA1\nabc=>;\nPath=/; HttpOnly",
+            "<Cookie: sid=[REDACTED];\nPath=[REDACTED]; [REDACTED]",
+            "<Cookie: sid=[REDACTED]; Path=[REDACTED]; [REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_setcookie_eq_arrow_semi_nl_path_httponly_preserved",
+            "<Set-Cookie: sid=secA1\nabc=>;\nPath=/; HttpOnly",
+            "<Set-Cookie: sid=[REDACTED];\nPath=/; HttpOnly",
+            "<Set-Cookie: sid=[REDACTED]; Path=/; HttpOnly",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_setcookie_eq_arrow_semi_nl_status_idemp",
+            "<Set-Cookie: sid=secA1\nabc=>;\nstatus=200",
+            "<Set-Cookie: sid=[REDACTED];\nstatus=[REDACTED]",
+            "<Set-Cookie: sid=[REDACTED]; status=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_cookie_eq_arrow_comma_nl_status_preserved_idemp",
+            "<Cookie: sid=secA1\nabc=>,\nstatus=200",
+            "<Cookie: sid=[REDACTED]\nstatus=200",
+            "<Cookie: sid=[REDACTED] status=200",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_cookie_eq_arrow_semi_nl_status_idemp",
+            "<Cookie: sid=secA1\nabc=>;\nstatus=200",
+            "<Cookie: sid=[REDACTED];\nstatus=[REDACTED]",
+            "<Cookie: sid=[REDACTED]; status=[REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_setcookie_eq_arrow_semi_nl_bearer_sec_idemp",
+            "<Set-Cookie: sid=secA1\nabc=>;\nBearer sec",
+            "<Set-Cookie: sid=[REDACTED];\nBearer sec",
+            "<Set-Cookie: sid=[REDACTED]; [REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "angle_cookie_eq_arrow_semi_nl_bearer_sec_idemp",
+            "<Cookie: sid=secA1\nabc=>;\nBearer sec",
+            "<Cookie: sid=[REDACTED];\nBearer sec",
+            "<Cookie: sid=[REDACTED]; [REDACTED]",
+            ("secA1", "abc"),
+        ),
+        (
+            "setcookie_numeric_angle_semi_nl_path_httponly_preserved",
+            "Set-Cookie: a=222222222222>;\nPath=/; HttpOnly",
+            "Set-Cookie: a=[REDACTED];\nPath=/; HttpOnly",
+            "Set-Cookie: a=[REDACTED]; Path=/; HttpOnly",
+            ("222222222222",),
+        ),
+        (
+            "xak_eq_arrow_semi_nl_bearer_sec_rd_idemp",
+            "X-Api-Key: part1\nabc=>;\nBearer sec",
+            "X-Api-Key: [REDACTED]\nBearer sec",
+            "X-Api-Key: [REDACTED]",
+            ("part1", "abc"),
+        ),
+    ):
+      with self.subTest(case=label):
+        rt1 = sanitize.redact_text(raw)
+        ss1 = sanitize.sanitize_string(raw)
+        sv1 = sanitize.sanitize_value({"m": raw})["m"]
+        rd1 = sanitize.redact_diagnostic(raw, max_chars=2000)
+        for out in (rt1, ss1, sv1):
+          self.assertEqual(out, expect_rt)
+        self.assertEqual(rd1, expect_rd)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(ss1), ss1)
+        self.assertEqual(sanitize.sanitize_value({"m": sv1})["m"], sv1)
+        self.assertEqual(sanitize.redact_diagnostic(rd1, max_chars=2000), rd1)
+        for sec in leaked:
+          self.assertNotIn(sec, rt1)
+          self.assertNotIn(sec, rd1)
+
+    # O(N) scaling on a 64 KB NUL-delimited line dense with `=` tokens
+    # (precomputed `nul_bounds_set` avoids O(N^2) frozenset rebuilds per `=`).
+    nul_unit = "token=x\x00"
+    n16 = (nul_unit * (16384 // len(nul_unit))) + "Authorization: Bearer tok1"
+    n64 = (nul_unit * (65536 // len(nul_unit))) + "Authorization: Bearer tok1"
+    sanitize.redact_text(nul_unit * 8 + "Authorization: Bearer tok1")
+    nd16 = []
+    nd64 = []
+    no16 = ""
+    no64 = ""
+    for _ in range(3):
+      t0 = time.perf_counter()
+      no16 = sanitize.redact_text(n16)
+      nd16.append(time.perf_counter() - t0)
+      t1 = time.perf_counter()
+      no64 = sanitize.redact_text(n64)
+      nd64.append(time.perf_counter() - t1)
+    m16 = sorted(nd16)[1]
+    m64 = sorted(nd64)[1]
+    self.assertNotIn("tok1", no16)
+    self.assertNotIn("tok1", no64)
+    self.assertLess(m64, 2.0)
+    self.assertLessEqual(m64 / max(m16, 1e-2), 8.0)
+
 
 if __name__ == "__main__":
   unittest.main()
