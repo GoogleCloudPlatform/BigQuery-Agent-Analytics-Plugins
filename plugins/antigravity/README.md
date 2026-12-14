@@ -299,9 +299,9 @@ being written to spool or BigQuery:
   `path=/api/v1/query` stay readable),
   attribute or flag lines that end in a delimiter, carry an out-of-bounds
   value, or run past the bounded scan window fail closed so the wrapped value
-  after them stays redacted, and a following sensitive header line
-  (`Cookie:`, `Set-Cookie:`, `Authorization:`, ...) is redacted with its own
-  rules.
+  after them stays redacted, and a sensitive header after a cookie value on
+  the next line or the same line (`Cookie:`, `Set-Cookie:`, `Authorization:`,
+  ...) is redacted with its own rules.
 - **Redact before truncate**: Redaction runs before field truncation and row
   byte capping (`512 KiB` default), ensuring secrets straddling a size limit
   never leak a prefix.

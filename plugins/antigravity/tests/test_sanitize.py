@@ -21596,8 +21596,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         (
             "setcookie_semicolon_led_spaced_expires_date_kept",
             "Set-Cookie: sid=demo\n; Expires= Wed, 21 Oct 2015 07:28:00 GMT",
-            "Set-Cookie: sid=[REDACTED]\n; Expires= Wed, 21 Oct 2015 07:28:00 GMT",
-            "Set-Cookie: sid=[REDACTED] ; Expires= Wed, 21 Oct 2015 07:28:00 GMT",
+            "Set-Cookie: sid=[REDACTED]; Expires= Wed, 21 Oct 2015 07:28:00 GMT",
+            "Set-Cookie: sid=[REDACTED]; Expires= Wed, 21 Oct 2015 07:28:00 GMT",
         ),
         (
             "cookie_semicolon_led_empty_value_then_status_kept_rt",
@@ -22732,6 +22732,390 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             "SecC333",
         ),
     ))
+
+  def test_wrapped_cookie_sensitive_header_split_and_chained_comma_attr_lines(
+      self,
+  ) -> None:
+    """Locks a sensitive header after a cookie value, on the next line or on
+    the same line (as `redact_diagnostic` joins it), which ends the cookie
+    value so the header keeps its own rules and a second pass reproduces the
+    first, while an inline header after a value of only delimiters stays in
+    that value (also after an earlier cookie value on the line), and a chain
+    of trailing-comma attribute lines after a flag pair, which keeps the line
+    after the chain inside the cookie value."""
+    self._assert_wrapped_cookie_redaction_cases((
+        (
+            "set_cookie_flag_pair_comma_root_path_comma_then_otp",
+            "Set-Cookie: sid=SecA111\nSecure; HttpOnly,\nPath=/,\notp=SecC333",
+            "Set-Cookie: sid=[REDACTED]; HttpOnly,\nPath=[REDACTED],\n"
+            "otp=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; HttpOnly, Path=[REDACTED], "
+            "otp=[REDACTED]",
+            ("SecA111", "SecC333"),
+        ),
+        (
+            "set_cookie_flag_pair_comma_two_root_path_commas_then_otp",
+            "Set-Cookie: sid=SecA111\nSecure; HttpOnly,\nPath=/,\nPath=/,\n"
+            "otp=SecC333",
+            "Set-Cookie: sid=[REDACTED]; HttpOnly,\nPath=[REDACTED],\n"
+            "Path=[REDACTED],\notp=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; HttpOnly, Path=[REDACTED], "
+            "Path=[REDACTED], otp=[REDACTED]",
+            ("SecA111", "SecC333"),
+        ),
+        (
+            "request_cookie_flag_pair_comma_root_path_comma_then_otp",
+            "Cookie: sid=SecA111\nSecure; HttpOnly,\nPath=/,\notp=SecC333",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+            ("SecA111", "SecC333"),
+        ),
+        (
+            "set_cookie_flag_line_then_authorization_line",
+            "Set-Cookie: sid=abc\nSecure; HttpOnly;\nAuthorization: Bearer "
+            "SecTok12345",
+            "Set-Cookie: sid=[REDACTED]\nSecure; HttpOnly;\nAuthorization: "
+            "Bearer [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; HttpOnly; Authorization: Bearer "
+            "[REDACTED]",
+            ("sid=abc", "SecTok12345"),
+        ),
+        (
+            "request_cookie_flag_line_then_set_cookie_line",
+            "Cookie: sid=abc\nSecure; HttpOnly;\nSet-Cookie: sid2=demo2; "
+            "Path=/billing/123456",
+            "Cookie: sid=[REDACTED]\nSecure; HttpOnly;\nSet-Cookie: "
+            "sid2=[REDACTED]; Path=/billing/123456",
+            "Cookie: sid=[REDACTED]; HttpOnly; Set-Cookie: sid2=[REDACTED]; "
+            "Path=/billing/123456",
+            ("sid=abc", "demo2"),
+        ),
+        (
+            "request_cookie_flag_line_then_request_cookie_line",
+            "Cookie: sid=abc\nSecure; HttpOnly;\nCookie: sid2=SecA111; "
+            "Path=/billing/123456",
+            "Cookie: sid=[REDACTED]\nSecure; HttpOnly;\nCookie: "
+            "sid2=[REDACTED]; Path=[REDACTED]",
+            "Cookie: sid=[REDACTED]; HttpOnly; Cookie: sid2=[REDACTED]; "
+            "Path=[REDACTED]",
+            ("sid=abc", "SecA111", "/billing/123456"),
+        ),
+        (
+            "request_cookie_flag_line_then_x_api_key_line",
+            "Cookie: sid=abc\nSecure; HttpOnly;\nX-Api-Key: SecTok12345",
+            "Cookie: sid=[REDACTED]\nSecure; HttpOnly;\nX-Api-Key: [REDACTED]",
+            "Cookie: sid=[REDACTED]; HttpOnly; X-Api-Key: [REDACTED]",
+            ("sid=abc", "SecTok12345"),
+        ),
+        (
+            "request_cookie_inline_authorization",
+            "Cookie: sid=abc; Authorization: Bearer SecTok12345",
+            "Cookie: sid=[REDACTED]; Authorization: Bearer [REDACTED]",
+            "Cookie: sid=[REDACTED]; Authorization: Bearer [REDACTED]",
+            ("sid=abc", "SecTok12345"),
+        ),
+        (
+            "set_cookie_inline_x_api_key_after_flag",
+            "Set-Cookie: sid=abc; HttpOnly; X-Api-Key: SecTok12345",
+            "Set-Cookie: sid=[REDACTED]; HttpOnly; X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; HttpOnly; X-Api-Key: [REDACTED]",
+            ("sid=abc", "SecTok12345"),
+        ),
+        (
+            "request_cookie_inline_repeated_cookie",
+            "Cookie: sid=abc; Cookie: sid2=SecA111",
+            "Cookie: sid=[REDACTED]; Cookie: sid2=[REDACTED]",
+            "Cookie: sid=[REDACTED]; Cookie: sid2=[REDACTED]",
+            ("sid=abc", "SecA111"),
+        ),
+        (
+            "json_request_cookie_inline_authorization",
+            "{\"error\": \"Cookie: sid=abc; Authorization: Bearer "
+            "SecTok12345\"}",
+            "{\"error\": \"Cookie: sid=[REDACTED]; Authorization: Bearer "
+            "[REDACTED]\"}",
+            "{\"error\": \"Cookie: sid=[REDACTED]; Authorization: Bearer "
+            "[REDACTED]\"}",
+            ("sid=abc", "SecTok12345"),
+        ),
+        (
+            "json_cookie_delimiter_only_value_before_inline_cookie",
+            "{\"x\": \"Cookie: a\", \"y\": \"Cookie: ; Cookie: c=SecD444\"}",
+            "{\"x\": \"Cookie: [REDACTED]\", \"y\": \"Cookie: ; [REDACTED]\"}",
+            "{\"x\": \"Cookie: [REDACTED]\", \"y\": \"Cookie: ; [REDACTED]\"}",
+            ("SecD444",),
+        ),
+        (
+            "json_cookie_delimiter_only_value_before_inline_authorization",
+            "{\"x\": \"Cookie: a\", \"y\": \"Cookie: ; Authorization: Bearer "
+            "SecTok12345\"}",
+            "{\"x\": \"Cookie: [REDACTED]\", \"y\": \"Cookie: ; [REDACTED]\"}",
+            "{\"x\": \"Cookie: [REDACTED]\", \"y\": \"Cookie: ; [REDACTED]\"}",
+            ("SecTok12345",),
+        ),
+        (
+            "control_set_cookie_inline_authorization_bearer_kept",
+            "Set-Cookie: sid=abc; HttpOnly; Authorization: Bearer [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; HttpOnly; Authorization: Bearer "
+            "[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; HttpOnly; Authorization: Bearer "
+            "[REDACTED]",
+            ("sid=abc",),
+        ),
+    ))
+
+  def test_cookie_spaced_attr_names_mixed_case_attr_lines_and_nbsp_comma_flags(
+      self,
+  ) -> None:
+    """Locks whitespace around `=` on cookie attribute names, a spaced pair
+    before a non-root `Path` in any letter case, mixed-case request attribute
+    lines (`pAtH=`, `MAX-AGE=`, `VERSION=`), and a no-break space after the
+    trailing comma of a flag line. Their values redact on the first pass,
+    while a root or lowercase diagnostic `path` and Set-Cookie attributes
+    stay readable."""
+    self._assert_wrapped_cookie_redaction_cases((
+        (
+            "request_cookie_semicolon_empty_pair_then_path",
+            "Cookie: sid=demo\n; empty= Path=/billing/123456",
+            "Cookie: sid=[REDACTED]; empty=[REDACTED]",
+            "Cookie: sid=[REDACTED]; empty=[REDACTED]",
+            ("demo", "/billing/123456"),
+        ),
+        (
+            "request_cookie_semicolon_spaced_pair_then_path",
+            "Cookie: sid=demo\n; session= Path=/billing/123456",
+            "Cookie: sid=[REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; session=[REDACTED]",
+            ("demo", "/billing/123456"),
+        ),
+        (
+            "request_cookie_semicolon_empty_pair_then_upper_path",
+            "Cookie: sid=demo\n; empty= PATH=/billing/123456",
+            "Cookie: sid=[REDACTED]; empty=[REDACTED]",
+            "Cookie: sid=[REDACTED]; empty=[REDACTED]",
+            ("demo", "/billing/123456"),
+        ),
+        (
+            "request_cookie_spaced_pair_line_then_path",
+            "Cookie: sid=demo\nsession= Path=/billing/123456",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("demo", "/billing/123456"),
+        ),
+        (
+            "request_cookie_spaced_samesite_line",
+            "Cookie: sid=demo\nSameSite =SecretCanary99",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("demo", "SecretCanary99"),
+        ),
+        (
+            "set_cookie_spaced_samesite_line",
+            "Set-Cookie: sid=demo\nSameSite =SecretCanary99",
+            "Set-Cookie: sid=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]",
+            ("demo", "SecretCanary99"),
+        ),
+        (
+            "request_cookie_spaced_max_age_line",
+            "Cookie: sid=demo\nMax-Age =123456",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("demo", "123456"),
+        ),
+        (
+            "request_cookie_spaced_path_line",
+            "Cookie: sid=demo\nPath = /billing/123456",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("demo", "/billing/123456"),
+        ),
+        (
+            "request_cookie_semicolon_path_spaced_value",
+            "Cookie: sid=demo\n; Path= /billing/123456",
+            "Cookie: sid=[REDACTED]; Path=[REDACTED]",
+            "Cookie: sid=[REDACTED]; Path=[REDACTED]",
+            ("demo", "/billing/123456"),
+        ),
+        (
+            "request_cookie_semicolon_spaced_samesite",
+            "Cookie: sid=demo\n; SameSite = SecretCanary99",
+            "Cookie: sid=[REDACTED]; SameSite =[REDACTED]",
+            "Cookie: sid=[REDACTED]; SameSite =[REDACTED]",
+            ("demo", "SecretCanary99"),
+        ),
+        (
+            "request_cookie_spaced_version_line",
+            "Cookie: sid=demo\nVersion =SecretCanary99",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("demo", "SecretCanary99"),
+        ),
+        (
+            "set_cookie_semicolon_expires_spaced_secret",
+            "Set-Cookie: sid=demo\n; Expires= SecretCanary99",
+            "Set-Cookie: sid=[REDACTED]; Expires=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Expires=[REDACTED]",
+            ("demo", "SecretCanary99"),
+        ),
+        (
+            "request_cookie_semicolon_max_age_spaced_value",
+            "Cookie: sid=demo\n; Max-Age= 123456",
+            "Cookie: sid=[REDACTED]; Max-Age=[REDACTED]",
+            "Cookie: sid=[REDACTED]; Max-Age=[REDACTED]",
+            ("demo", "123456"),
+        ),
+        (
+            "request_cookie_flag_max_age_digit_line_then_mixed_case_path",
+            "cookie: sid=SecA111;\r\nSecure; Max-Age=\u00b2\r\n"
+            "pAtH=/billing/123456\r\nstatus=200 PATH=/",
+            "cookie: sid=[REDACTED];\r\nSecure; Max-Age=[REDACTED]\r\n"
+            "status=200 PATH=/",
+            "cookie: sid=[REDACTED]; Secure; Max-Age=[REDACTED] status=200 "
+            "PATH=/",
+            ("SecA111", "/billing/123456"),
+        ),
+        (
+            "request_cookie_root_path_then_mixed_case_path_status_upper_path",
+            "COOKIE: sid=SecA111; Path=/\r\npAtH=/billing/123456\r\n"
+            "status=200\nPath=/\nPATH=/billing/123456",
+            "COOKIE: sid=[REDACTED]; Path=[REDACTED]",
+            "COOKIE: sid=[REDACTED]; Path=[REDACTED]",
+            ("SecA111", "/billing/123456"),
+        ),
+        (
+            "request_cookie_upper_max_age_line",
+            "Cookie: sid=demo\nMAX-AGE=123456",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("demo", "123456"),
+        ),
+        (
+            "request_cookie_upper_version_line",
+            "Cookie: sid=demo\nVERSION=987654",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("demo", "987654"),
+        ),
+        (
+            "request_cookie_lower_max_age_line",
+            "Cookie: sid=demo\nmax-age=123456",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("demo", "123456"),
+        ),
+        (
+            "request_cookie_upper_samesite_line",
+            "Cookie: sid=demo\nSAMESITE=SecretCanary99",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("demo", "SecretCanary99"),
+        ),
+        (
+            "request_cookie_upper_priority_line",
+            "Cookie: sid=demo\nPRIORITY=SecretCanary99",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("demo", "SecretCanary99"),
+        ),
+        (
+            "request_cookie_upper_expires_line",
+            "Cookie: sid=demo\nEXPIRES=SecretCanary99",
+            "Cookie: sid=[REDACTED]",
+            "Cookie: sid=[REDACTED]",
+            ("demo", "SecretCanary99"),
+        ),
+        (
+            "request_cookie_root_path_semi_then_comma_nbsp_flag_otp",
+            "Cookie: sid=abc; Path=/;\nHttpOnly,\u00a0\notp=123456",
+            "Cookie: sid=[REDACTED]; Path=/;\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; Path=/; [REDACTED]",
+            ("sid=abc", "123456"),
+        ),
+        (
+            "set_cookie_root_path_semi_then_comma_nbsp_flag_otp",
+            "Set-Cookie: sid=abc; Path=/;\nHttpOnly,\u00a0\notp=123456",
+            "Set-Cookie: sid=[REDACTED]; Path=/;\nHttpOnly,[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Path=/; HttpOnly, otp=[REDACTED]",
+            ("sid=abc", "123456"),
+        ),
+        (
+            "request_cookie_crlf_comma_tab_nbsp_flag_otp",
+            "Cookie: sid=abc; Path=/;\r\nHttpOnly,\t\u00a0\r\notp=123456",
+            "Cookie: sid=[REDACTED]; Path=/;\r\n[REDACTED]",
+            "Cookie: sid=[REDACTED]; Path=/; [REDACTED]",
+            ("sid=abc", "123456"),
+        ),
+        (
+            "control_request_cookie_empty_pair_then_root_path",
+            "Cookie: sid=demo\n; empty= Path=/",
+            "Cookie: sid=[REDACTED]\n; empty= Path=/",
+            "Cookie: sid=[REDACTED]; [REDACTED] Path=/",
+            ("demo",),
+        ),
+        (
+            "control_request_cookie_empty_pair_then_lowercase_path",
+            "Cookie: sid=demo\n; empty= path=/api/v1",
+            "Cookie: sid=[REDACTED]\n; empty= path=/api/v1",
+            "Cookie: sid=[REDACTED]; [REDACTED] path=/api/v1",
+            ("demo",),
+        ),
+        (
+            "control_set_cookie_semicolon_spaced_samesite_lax",
+            "Set-Cookie: sid=demo\n; SameSite= Lax",
+            "Set-Cookie: sid=[REDACTED]; SameSite= Lax",
+            "Set-Cookie: sid=[REDACTED]; SameSite= Lax",
+            ("demo",),
+        ),
+    ))
+
+  def test_inline_cookie_headers_with_backslash_values_scale_linearly(
+      self,
+  ) -> None:
+    """Many inline `Cookie:` or `Set-Cookie:` headers on one line, each with a
+    backslash in its value, end every value at the next inline header without
+    rescanning the rest of the line, so each header keeps its own redaction
+    and the work grows linearly with the header count (a ratio-based
+    `time.process_time()` check over `redact_text` and `redact_diagnostic`)."""
+    for label, head, unit, tail, redacted in (
+        ("cookie", "", "Cookie: a=b\\x; ", "", "Cookie: a=[REDACTED]; "),
+        (
+            "set_cookie_then_cookie",
+            "",
+            "Set-Cookie: a=b\\x Cookie: c=d ",
+            "",
+            "Set-Cookie: a=[REDACTED] Cookie: c=[REDACTED] ",
+        ),
+        (
+            "json_cookie",
+            '{"m": "',
+            "Cookie: a=b\\\\x; ",
+            '"}',
+            "Cookie: a=[REDACTED]; ",
+        ),
+    ):
+      with self.subTest(inline_headers=label):
+        best = {}
+        for n in (800, 3200):
+          raw = head + unit * n + tail
+          expect = head + redacted * n + tail
+          times = []
+          for _ in range(3):
+            t0 = time.process_time()
+            rt = sanitize.redact_text(raw)
+            rd = sanitize.redact_diagnostic(raw, max_chars=0)
+            times.append(time.process_time() - t0)
+          self.assertEqual(rt, expect)
+          self.assertEqual(rd, expect.rstrip())
+          best[n] = min(times)
+        dt_s = best[800]
+        dt_l = best[3200]
+        self.assertLessEqual(
+            dt_l,
+            max(dt_s * 8.5, dt_s + 0.05),
+            f"{label} inline headers scaled super-linearly: "
+            f"800={dt_s:.4f}s, 3200={dt_l:.4f}s",
+        )
 
 
 if __name__ == "__main__":
