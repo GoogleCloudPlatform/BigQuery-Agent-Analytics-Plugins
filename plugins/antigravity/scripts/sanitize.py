@@ -1368,7 +1368,9 @@ class _HeaderScanContext:
           break
         self.line_stop = _line_stop(text, p_end)
       trimmed = self.line_stop
-      while trimmed > self.line_start and text[trimmed - 1] in " \t":
+      # Trailing Unicode horizontal whitespace (`\u00a0`) ends a line like a
+      # trailing space, so a wrapped value sees the same line end either way.
+      while trimmed > self.line_start and _is_horiz_ws(text[trimmed - 1]):
         trimmed -= 1
       self.trimmed_line_stop = trimmed
       self.char_cache.clear()
@@ -2980,6 +2982,19 @@ def _spaced_cookie_pair_end(
       end = limit if q_end == -1 else q_end + 1
     while end < limit and not _is_horiz_ws(text[end]) and text[end] != ";":
       end += 1
+
+
+def _line_ends_with_spaced_cookie_value(
+    text: str, line_s: int, line_e: int
+) -> bool:
+  """True when the last `;`-separated pair of `text[line_s:line_e]` is a
+  spaced pair (`session = value`). On a whole cookie line that value runs to
+  the end of the line, a stop field such as `Path=/` included. Runs in
+  O(line_e - line_s) time."""
+  seg = max(line_s, text.rfind(";", line_s, line_e) + 1)
+  while seg < line_e and (text[seg] == "," or _is_horiz_ws(text[seg])):
+    seg += 1
+  return _is_spaced_cookie_pair_at(text, seg, line_e)
 
 
 _BOUNDED_LINE_PREFIX_LOOKAHEAD = 272
@@ -9791,6 +9806,7 @@ def _collect_sensitive_header_spans(
       consumed_scheme_cred = False
       wrapped_mid_token = False
       wrapped_delim_eol = False
+      prev_whole_cookie_line = False
       prev_follow_cred_wrap = bool(
           wrapped_empty_status_before_cred
           or (
@@ -11588,6 +11604,8 @@ def _collect_sensitive_header_spans(
           commented_scheme = list_prefixed_has_comment
         cur_after_follow_cred = prev_follow_cred_wrap
         prev_follow_cred_wrap = False
+        cur_after_whole_cookie_line = prev_whole_cookie_line
+        prev_whole_cookie_line = False
         cur_absorb_next_line_rd = absorb_next_line_rd
         absorb_next_line_rd = False
         if after_colon_secret_label:
@@ -12225,6 +12243,19 @@ def _collect_sensitive_header_spans(
               and prev_trim_end == cur_line_end
               and (
                   text[prev_trim_end - 1] in _WRAPPED_VAL_END_CHARS
+                  # `,` does not end a request cookie pair, so a value that
+                  # ends its line with `,` wraps into a next line that starts
+                  # with `;` or holds a spaced pair (`Priority =value`).
+                  or (
+                      header == "cookie"
+                      and text[prev_trim_end - 1] == ","
+                      and (
+                          text[content_start] == ";"
+                          or _is_spaced_cookie_pair_at(
+                              text, content_start, cur_next_ln_end
+                          )
+                      )
+                  )
                   # An out-of-bounds attribute line stays in the cookie
                   # value whatever character its value ends with (non-ASCII
                   # digits, punctuation), so the next line is judged as
@@ -14452,6 +14483,18 @@ def _collect_sensitive_header_spans(
               if after_diag_is_safe and not (
                   is_follow_cred and (is_cookie_hdr or not strict_row_wrap)
               ):
+                if cur_after_whole_cookie_line:
+                  # Redacting across the line break joins this line onto a
+                  # whole cookie line, and a later pass reads that joined
+                  # line as one value up to `;`, so take the tail now too.
+                  end = next_end
+                  cur_line_start = line_start
+                  cur_line_end = next_end
+                  cur_hdr_stop = next_hdr_stop
+                  wrapped_mid_token = False
+                  wrapped_delim_eol = False
+                  prev_whole_cookie_line = True
+                  continue
                 end = diag_stop_end
                 break
               if is_follow_cred and (
@@ -15104,6 +15147,23 @@ def _collect_sensitive_header_spans(
                       )
                       last_tok_end = scan
                       expires_date_tokens = 0
+                      if not strict_row_wrap and next_end == next_hdr_stop:
+                        sp_e = scan
+                        while sp_e < next_end and _is_horiz_ws(text[sp_e]):
+                          sp_e += 1
+                        if (
+                            sp_e >= next_end
+                            and not _next_line_is_idempotent_rd_diag_kv(
+                                next_hdr_stop, last_tok_end
+                            )
+                        ):
+                          # `redact_diagnostic` joins the next line onto a
+                          # spaced value that ends the line, where a later pass
+                          # reads it as part of that value, so absorb it unless
+                          # it is a safe diagnostic stop line (`status=200`).
+                          last_tok_end = next_end
+                          scan = next_end
+                          saw_rd_next_line_unsafe = True
                       continue
                     flag_end = scan
                     while (
@@ -15707,6 +15767,7 @@ def _collect_sensitive_header_spans(
             and next_end == next_hdr_stop
         )
         wrapped_delim_eol = False
+        prev_whole_cookie_line = strict_row_wrap and is_cookie_hdr
         if is_standalone_arrow_line:
           saw_secret_label_wrap = True
         if (
@@ -15779,6 +15840,19 @@ def _collect_sensitive_header_spans(
                 content_start, next_end
             )
         ):
+          cur_absorb_next_line_rd = True
+        if (
+            not strict_row_wrap
+            and is_cookie_hdr
+            and ends_with_delim
+            and next_end == next_hdr_stop
+            and _line_ends_with_spaced_cookie_value(
+                text, content_start, next_end
+            )
+        ):
+          # A spaced value that ends a line after a delimiter takes in the next
+          # line once `redact_diagnostic` joins the lines, like the same pair
+          # inside a scanned parameter line.
           cur_absorb_next_line_rd = True
         if (
             cur_absorb_next_line_rd

@@ -23117,6 +23117,202 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
             f"800={dt_s:.4f}s, 3200={dt_l:.4f}s",
         )
 
+  def test_cookie_spaced_value_line_end_nbsp_flags_and_request_comma_wraps(
+      self,
+  ) -> None:
+    """Locks a spaced cookie value (`session= Path=/billing/123456`,
+    `session = value`, `session = value Path=/`) that ends its line:
+    `redact_diagnostic` joins the next line onto it, so that line is absorbed
+    unless it is a safe diagnostic stop line (`status=200`), while the row
+    path keeps a later unindented line as its own line. Also locks a
+    no-break space after a trailing `;` or `,` and a request cookie value
+    that ends its line with `,` before a `;`-led or spaced pair line. Every
+    value redacts on the first pass and each entry point returns the same
+    text on a second pass."""
+    self._assert_wrapped_cookie_redaction_cases((
+        (
+            "set_cookie_spaced_value_then_status_stays_readable",
+            "Set-Cookie: sid=demo\nsession= Canary77\nstatus=200",
+            "Set-Cookie: sid=[REDACTED]\nstatus=200",
+            "Set-Cookie: sid=[REDACTED] status=200",
+            ("demo", "Canary77"),
+        ),
+        (
+            "request_cookie_semi_spaced_value_path_then_status",
+            "Cookie: sid=SecA111\n; session= Path=/billing/123456\nstatus=200",
+            "Cookie: sid=[REDACTED]; session=[REDACTED]\nstatus=200",
+            "Cookie: sid=[REDACTED]; session=[REDACTED] status=200",
+            ("SecA111", "/billing/123456"),
+        ),
+        (
+            "set_cookie_trailing_semi_spaced_eq_value_then_status",
+            "Set-Cookie: sid=SecA111;\nsession = SecB222\nstatus=200",
+            "Set-Cookie: sid=[REDACTED];\nsession =[REDACTED]\nstatus=200",
+            "Set-Cookie: sid=[REDACTED]; session =[REDACTED] status=200",
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "request_cookie_trailing_semi_spaced_eq_value_then_status",
+            "Cookie: sid=SecA111;\nsession = SecB222\nstatus=200",
+            "Cookie: sid=[REDACTED];\nsession =[REDACTED]\nstatus=200",
+            "Cookie: sid=[REDACTED]; session =[REDACTED] status=200",
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "set_cookie_trailing_semi_spaced_value_path_field_then_note",
+            "Set-Cookie: sid=SecA111;\nsession = SecB222 Path=/\nnote ok",
+            "Set-Cookie: sid=[REDACTED];\nsession =[REDACTED]\nnote ok",
+            "Set-Cookie: sid=[REDACTED]; session =[REDACTED]",
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "request_cookie_semi_spaced_value_then_content_type",
+            "Cookie: sid=SecA111\n; session= SecB222\n"
+            "Content-Type: application/json",
+            "Cookie: sid=[REDACTED]; session=[REDACTED]\n"
+            "Content-Type: application/json",
+            "Cookie: sid=[REDACTED]; session=[REDACTED]",
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "set_cookie_semi_nbsp_crlf_comma_spaced_pairs_then_status",
+            "set-cookie: sid=SecA111;\u00a0\r\n, session= SecB222\r\n"
+            "session= Path=/billing/123456\r\nstatus=200 PATH=/billing/123456",
+            "set-cookie: sid=[REDACTED];[REDACTED], session=[REDACTED]\r\n"
+            "status=200 PATH=/billing/123456",
+            "set-cookie: sid=[REDACTED]; , session=[REDACTED]",
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "set_cookie_semi_crlf_comma_spaced_pairs_then_status",
+            "set-cookie: sid=SecA111;\r\n, session= SecB222\r\n"
+            "session= Path=/billing/123456\r\nstatus=200 PATH=/billing/123456",
+            "set-cookie: sid=[REDACTED];\r\n, session=[REDACTED]\r\n"
+            "status=200 PATH=/billing/123456",
+            "set-cookie: sid=[REDACTED]; , session=[REDACTED]",
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "set_cookie_comma_spaced_pairs_then_spaced_status",
+            "set-cookie: sid=SecA111;\n, session= SecB222\nsession= status=200",
+            "set-cookie: sid=[REDACTED];\n, session=[REDACTED]",
+            "set-cookie: sid=[REDACTED]; , session=[REDACTED]",
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "request_cookie_semi_pair_then_b64_word_status",
+            "cookie: sid=SecA111;\n; session=SecB222\nabcdefgh== status=200",
+            "cookie: sid=[REDACTED];\n; session=[REDACTED]",
+            "cookie: sid=[REDACTED]; ; session=[REDACTED] status=200",
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "set_cookie_comma_nbsp_flag_then_status_path",
+            "set-cookie: sid=SecA111; Path=/\nHttpOnly,\u00a0\n"
+            "status=200 Path=/billing/123456",
+            "set-cookie: sid=[REDACTED]; Path=/\nHttpOnly,\u00a0\n"
+            "status=200 Path=/billing/123456",
+            "set-cookie: sid=[REDACTED]; Path=[REDACTED], status=[REDACTED]",
+            ("SecA111",),
+        ),
+        (
+            "request_cookie_comma_nbsp_flag_then_api_key_header",
+            "Cookie: sid=SecA111; Path=/\nHttpOnly,\u00a0\n"
+            "X-Api-Key: SecC333Key987654",
+            "Cookie: sid=[REDACTED]; Path=/\nHttpOnly,\u00a0\n"
+            "X-Api-Key: [REDACTED]",
+            "Cookie: sid=[REDACTED]; Path=[REDACTED] X-Api-Key: [REDACTED]",
+            ("SecA111", "SecC333Key987654"),
+        ),
+        (
+            "request_cookie_trailing_comma_then_spaced_priority",
+            "Cookie: sid=SecA111,\nPriority =SecB222\n"
+            "Content-Type: application/json",
+            "Cookie: sid=[REDACTED]\nContent-Type: application/json",
+            "Cookie: sid=[REDACTED]",
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "request_cookie_trailing_comma_then_double_semi_pair",
+            "Cookie: sid=SecA111,\n;; session= SecB222\nstatus=200",
+            "Cookie: sid=[REDACTED];; session=[REDACTED]\nstatus=200",
+            "Cookie: sid=[REDACTED];; session=[REDACTED] status=200",
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "request_cookie_trailing_comma_then_spaced_pair",
+            "Cookie: sid=SecA111,\nsession= SecB222\nstatus=200",
+            "Cookie: sid=[REDACTED]\nstatus=200",
+            "Cookie: sid=[REDACTED] status=200",
+            ("SecA111", "SecB222"),
+        ),
+    ))
+    tail_cases = (
+        (
+            "request_cookie_semi_spaced_value_path_then_secret",
+            "Cookie: sid=SecA111\n; session= Path=/billing/123456\n"
+            "x7=SecC333",
+            "Cookie: sid=[REDACTED]; session=[REDACTED]",
+            ("SecA111", "/billing/123456"),
+            "SecC333",
+        ),
+        (
+            "request_cookie_upper_semi_empty_value_upper_path_then_otp",
+            "COOKIE: sid=SecA111; Path=/\n; empty= PATH=/billing/123456\n"
+            "otp=SecC333",
+            "COOKIE: sid=[REDACTED]; Path=/ ; empty=[REDACTED]",
+            ("SecA111", "/billing/123456"),
+            "SecC333",
+        ),
+        (
+            "set_cookie_upper_semi_spaced_value_path_then_otp",
+            "SET-COOKIE: sid=SecA111\n; session= Path=/billing/123456\n"
+            "otp=SecC333",
+            "SET-COOKIE: sid=[REDACTED]; session=[REDACTED]",
+            ("SecA111", "/billing/123456"),
+            "SecC333",
+        ),
+        (
+            "set_cookie_trailing_semi_spaced_eq_value_then_otp",
+            "Set-Cookie: sid=SecA111;\nsession = SecB222\notp=SecC333",
+            "Set-Cookie: sid=[REDACTED]; session =[REDACTED]",
+            ("SecA111", "SecB222"),
+            "SecC333",
+        ),
+        (
+            "request_cookie_trailing_semi_spaced_eq_value_then_otp",
+            "Cookie: sid=SecA111;\nsession = SecB222\notp=SecC333",
+            "Cookie: sid=[REDACTED]; session =[REDACTED]",
+            ("SecA111", "SecB222"),
+            "SecC333",
+        ),
+        (
+            "set_cookie_trailing_semi_spaced_value_diag_path_then_secret",
+            "Set-Cookie: sid=SecA111;\nsession = SecB222 path=/api/v1\n"
+            "x7=SecC333",
+            "Set-Cookie: sid=[REDACTED]; session =[REDACTED]",
+            ("SecA111", "SecB222"),
+            "SecC333",
+        ),
+        (
+            "request_cookie_comma_double_semi_pair_status_then_secret",
+            "Cookie: sid=SecA111,\n;; session= SecB222\nstatus=200\n"
+            "x7=SecC333",
+            "Cookie: sid=[REDACTED];; session=[REDACTED]",
+            ("SecA111", "SecB222"),
+            "SecC333",
+        ),
+    )
+    self._assert_wrapped_cookie_diagnostic_tail_cases(tail_cases)
+    for label, raw, _, _, _ in tail_cases:
+      with self.subTest(row_path=label):
+        row = schema.make_row(
+            event_type="USER_MESSAGE_RECEIVED", agent="demo", content=raw
+        )
+        self.assertEqual(
+            json.loads(row["content"])["text"], sanitize.redact_text(raw)
+        )
+
 
 if __name__ == "__main__":
   unittest.main()
