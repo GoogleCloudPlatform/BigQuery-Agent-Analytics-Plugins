@@ -3055,6 +3055,24 @@ class RedactDiagnosticTests(unittest.TestCase):
         self.assertNotIn(password_val, truncated)
         self.assertNotIn(token_val, truncated)
 
+    def test_redact_diagnostic_fails_closed_when_sanitize_raises(self) -> None:
+        sanitize_mod = bigquery_rest._import_sibling("sanitize")
+        self.assertIsNotNone(sanitize_mod)
+        raw = "Cookie: sid=CookieCanary123; Path=/billing/123456"
+        with mock.patch.object(
+            sanitize_mod, "redact_diagnostic", side_effect=ValueError("boom")
+        ), mock.patch.object(
+            sanitize_mod, "redact_text", side_effect=ValueError("boom")
+        ):
+            self.assertEqual(bigquery_rest.redact_diagnostic(raw), "[REDACTED]")
+            msg = bigquery_rest.format_api_error(401, raw)
+        self.assertEqual(msg, "HTTP 401: [REDACTED]")
+        self.assertNotIn("CookieCanary123", msg)
+        # Without sanitize.py the linear fallback patterns still run.
+        with mock.patch.object(bigquery_rest, "_import_sibling", return_value=None):
+            fallback = bigquery_rest.redact_diagnostic("err token=abcd1234567890 x")
+        self.assertEqual(fallback, "err token=[REDACTED] x")
+
 
 class SpoolSecurityAndLockTests(unittest.TestCase):
     def setUp(self) -> None:

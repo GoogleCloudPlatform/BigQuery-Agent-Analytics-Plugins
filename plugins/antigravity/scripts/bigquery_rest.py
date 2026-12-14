@@ -200,6 +200,8 @@ _DIAG_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?i)\b(access_token|refresh_token|id_token|client_secret|api_key|apikey|password|passwd|token)\s*[:=]\s*['\"]?[^\s'\",;}]{4,}"
     ),
 )
+# Status prefix kept when sanitize.py is present but fails on an input.
+_HTTP_STATUS_PREFIX_RE = re.compile(r"HTTP [0-9]{3}: ")
 
 
 def _import_sibling(module_name: str) -> Any | None:
@@ -244,15 +246,23 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
                 pass
         if not used_diag:
             text_fn = getattr(sanitize_mod, "redact_text", None)
+            used_text = False
             if callable(text_fn):
                 try:
                     res = text_fn(cleaned)
                     if isinstance(res, tuple):
                         cleaned = str(res[0])
+                        used_text = True
                     elif isinstance(res, str):
                         cleaned = res
+                        used_text = True
                 except Exception:
                     pass
+            if not used_text and (callable(diag_fn) or callable(text_fn)):
+                # sanitize.py is present but failed on this input: fail closed
+                # instead of returning text only the fallback patterns saw.
+                prefix = _HTTP_STATUS_PREFIX_RE.match(cleaned)
+                cleaned = (prefix.group(0) if prefix else "") + "[REDACTED]"
     for idx, pat in enumerate(_DIAG_SECRET_PATTERNS):
         if idx == 0:
             cleaned = pat.sub(r"\1 [REDACTED]", cleaned)
