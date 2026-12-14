@@ -286,9 +286,12 @@ being written to spool or BigQuery:
   the end of the line (or the closing quote of an enclosing string), so
   multi-part values such as Digest, OAuth 1.0, or AWS SigV4 parameters never
   leak. Every `Cookie` / `Set-Cookie` pair value is redacted (including
-  comma-folded `Set-Cookie` entries); cookie names and ordinary `Set-Cookie`
+  comma-folded `Set-Cookie` entries); cookie names, ordinary `Set-Cookie`
   attributes (`Path`, `Domain`, `Expires`, `Max-Age`, `SameSite`, `Priority`,
-  `Version`, `Secure`, `HttpOnly`, `Partitioned`) stay readable.
+  `Version`, `Secure`, `HttpOnly`, `Partitioned`), and tightly bounded
+  canonical `Cookie` attributes (`Path=/`, `Max-Age` `0..86400`, safe
+  `Domain`, `Expires`, `SameSite`, `Priority`, `Version`, and flag
+  attributes) stay readable while unbounded request `Cookie` values redact.
 - **Redact before truncate**: Redaction runs before field truncation and row
   byte capping (`512 KiB` default), ensuring secrets straddling a size limit
   never leak a prefix.
