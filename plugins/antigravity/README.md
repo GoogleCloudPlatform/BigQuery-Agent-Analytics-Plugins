@@ -290,8 +290,9 @@ being written to spool or BigQuery:
   attributes (`Path`, `Domain`, `Expires`, `Max-Age`, `SameSite`, `Priority`,
   `Version`, `Secure`, `HttpOnly`, `Partitioned`), and tightly bounded
   canonical `Cookie` attributes (`Path=/`, `Max-Age` `0..86400`, safe
-  `Domain`, `Expires`, `SameSite`, `Priority`, `Version`, and flag
-  attributes) stay readable while unbounded request `Cookie` values redact.
+  `Domain`, `Expires`, `SameSite`, `Priority`, and flag attributes) stay
+  readable while unbounded request `Cookie` values (including `Version`)
+  redact.
 - **Redact before truncate**: Redaction runs before field truncation and row
   byte capping (`512 KiB` default), ensuring secrets straddling a size limit
   never leak a prefix.
