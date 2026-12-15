@@ -247,12 +247,17 @@ def redact_diagnostic(text: str, max_chars: int = 1000) -> str:
         if not used_diag:
             text_fn = getattr(sanitize_mod, "redact_text", None)
             used_text = False
-            if callable(text_fn):
+            # The row sanitizer is only a stand-in when redact_diagnostic is
+            # missing; when it is present but fails, fail closed below.
+            if callable(text_fn) and not callable(diag_fn):
                 try:
                     res = text_fn(cleaned)
+                    # Only a `(text, ...)` tuple whose text is a string is
+                    # a result; anything else fails closed below.
                     if isinstance(res, tuple):
-                        cleaned = str(res[0])
-                        used_text = True
+                        if res and isinstance(res[0], str):
+                            cleaned = res[0]
+                            used_text = True
                     elif isinstance(res, str):
                         cleaned = res
                         used_text = True
