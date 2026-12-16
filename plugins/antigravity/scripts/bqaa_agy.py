@@ -887,6 +887,7 @@ _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
 )
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_MULTILINE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]+")
 
 
 def _sanitize_terminal_text(text: str) -> str:
@@ -894,6 +895,12 @@ def _sanitize_terminal_text(text: str) -> str:
     cleaned = _ANSI_ESCAPE_RE.sub("", text)
     cleaned = _CONTROL_CHARS_RE.sub(" ", cleaned)
     return " ".join(cleaned.split())
+
+
+def _sanitize_multiline_terminal_text(text: str) -> str:
+    """Strip ANSI escapes and control chars while preserving tabs and newlines."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    return _MULTILINE_CONTROL_CHARS_RE.sub(" ", cleaned)
 
 
 def _split_command_parts_for_display(cmd: Any) -> tuple[list[str], bool]:
@@ -2364,6 +2371,161 @@ def _cmd_drain(args: argparse.Namespace) -> int:
     return 1 if payload.get("outcome") in ("error", "timeout", "locked") else 0
 
 
+def _cmd_init_views(args: argparse.Namespace) -> int:
+    """Create or refresh the 5 canonical Antigravity BigQuery views in dependency order."""
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+    cfg = _get_resolved_config(args, workspace, cfg_path)
+
+    gcp_project = getattr(cfg, "gcp_project", "")
+    raw_dataset = getattr(cfg, "dataset", "")
+    table = getattr(cfg, "table", "")
+
+    views_dataset_arg = getattr(args, "views_dataset", None)
+    if views_dataset_arg is not None and not str(views_dataset_arg).strip():
+        raise ValueError("--views-dataset must not be empty")
+
+    raw_plugin_root = getattr(args, "plugin_root", None)
+    if raw_plugin_root is not None:
+        if not isinstance(raw_plugin_root, str) or not raw_plugin_root.strip():
+            raise ValueError("--plugin-root must not be empty")
+        plugin_root = Path(raw_plugin_root).expanduser()
+    else:
+        plugin_root = _PLUGIN_ROOT
+
+    rendered_views = _bq_rest.render_canonical_views(
+        gcp_project,
+        raw_dataset,
+        table,
+        views_dataset=views_dataset_arg,
+        plugin_root=plugin_root,
+    )
+    effective_views_dataset = (
+        views_dataset_arg if views_dataset_arg is not None else raw_dataset
+    )
+    effective_dry_run = (getattr(args, "dry_run", False) is True) or (
+        getattr(cfg, "dry_run", False) is True
+    )
+    print_sql = getattr(args, "print_sql", False) is True
+
+    view_entries: list[dict[str, Any]] = []
+    first_error = ""
+
+    if effective_dry_run:
+        overall_ok = True
+        for rv in rendered_views:
+            entry: dict[str, Any] = {
+                "name": rv.name,
+                "dataset": rv.dataset,
+                "full_id": rv.full_id,
+                "source_file": rv.source_file,
+                "description": rv.description,
+                "status": "planned",
+                "query_chars": len(rv.query),
+            }
+            if print_sql:
+                entry["query"] = rv.query
+            view_entries.append(entry)
+    else:
+        client = _bq_rest.BigQueryRestClient.from_config(cfg)
+        try:
+            apply_results = client.init_views(rendered_views)
+        except _bq_rest.TransportError as exc:
+            safe_err = _sanitize_terminal_text(
+                _redact_diag(str(exc), max_chars=1000)
+            )
+            first_view = rendered_views[0]
+            apply_results = [
+                _bq_rest.ViewApplyResult(
+                    name=first_view.name,
+                    dataset=first_view.dataset,
+                    full_id=first_view.full_id,
+                    source_file=first_view.source_file,
+                    status="error",
+                    description=first_view.description,
+                    query_chars=len(first_view.query),
+                    error=safe_err,
+                )
+            ]
+
+        query_by_name = {rv.name: rv.query for rv in rendered_views}
+        for res in apply_results:
+            entry = {
+                "name": res.name,
+                "dataset": res.dataset,
+                "full_id": res.full_id,
+                "source_file": res.source_file,
+                "description": res.description,
+                "status": res.status,
+                "query_chars": res.query_chars,
+            }
+            if res.status_code:
+                entry["status_code"] = res.status_code
+            if res.error:
+                sanitized_err = _sanitize_terminal_text(
+                    _redact_diag(res.error, max_chars=1000)
+                )
+                entry["error"] = sanitized_err
+                if not first_error:
+                    first_error = sanitized_err
+            if print_sql and res.name in query_by_name:
+                entry["query"] = query_by_name[res.name]
+            view_entries.append(entry)
+
+        overall_ok = len(apply_results) == len(rendered_views) and all(
+            r.status in ("created", "updated") for r in apply_results
+        )
+        if not overall_ok and not first_error:
+            first_error = "One or more views failed to deploy"
+
+    notes: list[str] = []
+    if overall_ok and effective_views_dataset != raw_dataset:
+        notes.append(
+            f"Separate reporting dataset (Recipe C): authorize the 4 rollup views in "
+            f"{gcp_project}.{effective_views_dataset} on {gcp_project}.{raw_dataset} "
+            f"before granting dashboard viewers roles/bigquery.dataViewer on "
+            f"{effective_views_dataset}."
+        )
+
+    payload: dict[str, Any] = {
+        "action": "init-views",
+        "ok": overall_ok,
+        "dry_run": effective_dry_run,
+        "gcp_project": gcp_project,
+        "raw_dataset": raw_dataset,
+        "views_dataset": effective_views_dataset,
+        "table": table,
+        "views": view_entries,
+    }
+    if notes:
+        payload["notes"] = notes
+    if first_error:
+        payload["error"] = first_error
+
+    mode_label = "dry-run" if effective_dry_run else ("ok" if overall_ok else "failed")
+    lines = [
+        f"Init views ({mode_label}): {len(view_entries)}/{len(rendered_views)} view(s) "
+        f"(raw={gcp_project}.{raw_dataset}.{table}, views={gcp_project}.{effective_views_dataset})"
+    ]
+    for item in view_entries:
+        line = (
+            f"  [{item['status']}] {item['full_id']} "
+            f"({item['source_file']}, {item['query_chars']} chars)"
+        )
+        if item.get("error"):
+            line = f"{line}: {_sanitize_terminal_text(str(item['error']))}"
+        lines.append(line)
+        if print_sql and item.get("query"):
+            lines.append(f"--- SQL: {item['full_id']} ---")
+            lines.append(_sanitize_multiline_terminal_text(str(item["query"])))
+            lines.append(f"--- END SQL: {item['full_id']} ---")
+    for note in notes:
+        lines.append(f"  note: {_sanitize_terminal_text(note)}")
+
+    _emit(payload, as_json=bool(args.json), text_lines=lines)
+    return 0 if overall_ok else 1
+
+
 def _add_shared_flags(parser: argparse.ArgumentParser, *, is_subparser: bool) -> None:
     if is_subparser:
         parser.add_argument(
@@ -2499,6 +2661,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_drain.add_argument("--timeout", type=float, default=60.0)
     p_drain.add_argument("--idle-exit", type=float, default=5.0)
     p_drain.set_defaults(func=_cmd_drain)
+
+    p_init_views = subparsers.add_parser(
+        "init-views",
+        help="Create or refresh the 5 canonical Antigravity BigQuery analytics views.",
+    )
+    _add_shared_flags(p_init_views, is_subparser=True)
+    p_init_views.add_argument(
+        "--views-dataset",
+        default=None,
+        help=(
+            "Target BigQuery dataset for the 4 rollup views (defaults to the configured "
+            "raw dataset; set to a separate reporting dataset for Authorized Views / Recipe C)."
+        ),
+    )
+    p_init_views.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Validate identifiers and render all 5 views without OAuth or network calls.",
+    )
+    p_init_views.add_argument(
+        "--print-sql",
+        action="store_true",
+        default=False,
+        help="Include rendered view SQL queries in the output.",
+    )
+    p_init_views.add_argument(
+        "--plugin-root",
+        default=None,
+        help="Override plugin root directory used to locate sql/views/*.sql.",
+    )
+    p_init_views.set_defaults(func=_cmd_init_views)
 
     return parser
 

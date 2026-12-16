@@ -148,7 +148,14 @@ views into `${DATASET}` second, and `model_pricing.sql` into `${DATASET}` last
 `v_antigravity_daily_usage_by_model` with `antigravity_model_pricing`).
 Re-running this script is safe and non-destructive: `sql/model_pricing.sql`
 uses `CREATE TABLE IF NOT EXISTS` and an insert-only `MERGE`, so customized
-rates in `antigravity_model_pricing` are preserved.
+rates in `antigravity_model_pricing` are preserved. To create or refresh the 5
+canonical views directly via the BigQuery REST API without the `bq` CLI, run
+`python3 -B plugins/antigravity/scripts/bqaa_agy.py init-views` (which reads
+`gcp_project`, `dataset`, and `table` from plugin config; add
+`--views-dataset "${DATASET}"` for Recipe C or `--dry-run` to preview, ensuring
+the target views dataset already exists—re-running after creating it is
+idempotent), then deploy `sql/model_pricing.sql` separately if you use the cost
+view.
 
 ```bash
 set -euo pipefail
