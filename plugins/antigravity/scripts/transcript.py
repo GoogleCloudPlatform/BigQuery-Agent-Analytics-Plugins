@@ -194,7 +194,7 @@ def iter_transcript_steps(
       continue
     try:
       obj = json.loads(stripped.decode("utf-8", errors="replace"))
-    except ValueError:
+    except (ValueError, RecursionError):
       continue
     if isinstance(obj, dict):
       steps.append(obj)

@@ -235,11 +235,24 @@ class CliAndE2ETests(unittest.TestCase):
     def _symlink_or_skip(self, target: Path, link: Path) -> None:
         try:
             os.symlink(target, link, target_is_directory=target.is_dir())
-        except (OSError, NotImplementedError) as exc:
-            # Only Windows may lack symlink support; elsewhere a failure is a bug.
-            if os.name != "nt":
-                raise
+        except NotImplementedError as exc:
             self.skipTest(f"symlinks unavailable: {exc}")
+        except OSError as exc:
+            # Only unprivileged Windows lacks symlink creation; elsewhere a failure is a bug.
+            if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                raise
+            self.skipTest(f"symlink privilege unavailable: {exc}")
+
+    @staticmethod
+    def _remove_symlink(path: Path) -> None:
+        """Removes a file or directory symlink portably across POSIX and Windows."""
+        if os.name == "nt":
+            try:
+                path.rmdir()
+                return
+            except OSError:
+                pass
+        path.unlink()
 
     @staticmethod
     def _snapshot(directory: Path) -> dict[str, tuple[int, bytes]]:
@@ -654,6 +667,16 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertIn(f"missing: {missing_key})", str(ctx.exception))
                 self.assertFalse(partial_spool.exists())
 
+        with self.subTest(dry_run_non_bool="false"):
+            bad_dry_cfg = bqaa_agy._resolve_config(
+                self.workspace, config_path=self.config_path, env=env
+            )
+            bad_dry_cfg.gcp_project = ""
+            bad_dry_cfg.dry_run = "false"  # type: ignore[assignment]
+            with self.assertRaises(ValueError) as ctx_dry:
+                bqaa_agy._require_import_destination(bad_dry_cfg, self.workspace)
+            self.assertIn("missing: gcp_project", str(ctx_dry.exception))
+
         # 4. With a destination the same import enqueues its rows.
         r_en = self._run_cli([
             "enable",
@@ -872,7 +895,7 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertTrue(link.is_symlink())
 
         # 3. A dangling link is refused the same way and its target is not created.
-        link.unlink()
+        self._remove_symlink(link)
         missing = self.root / "outside-missing"
         os.symlink(missing, link)
         r_dangling = self._run_cli([*enable_local, "--json"])
@@ -882,7 +905,7 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertTrue(link.is_symlink())
 
         # 4. So is a symlinked config file inside a real .agents directory.
-        link.unlink()
+        self._remove_symlink(link)
         link.mkdir()
         leaf = link / "bqaa.json"
         os.symlink(victim, leaf)
@@ -907,9 +930,11 @@ class CliAndE2ETests(unittest.TestCase):
         self.assertEqual(self._snapshot(outside), before)
 
     def test_disable_local_refuses_symlinked_config_dirs_and_files(self) -> None:
+        probe_target = self.root / "symlink-probe-target-disable"
+        probe_target.write_text("", encoding="utf-8")
         probe = self.root / "symlink-probe"
-        self._symlink_or_skip(self.root, probe)
-        probe.unlink()
+        self._symlink_or_skip(probe_target, probe)
+        self._remove_symlink(probe)
 
         # (label, link path below the workspace, what the link points at)
         cases = (
@@ -999,9 +1024,11 @@ class CliAndE2ETests(unittest.TestCase):
     ) -> None:
         import bqaa_agy  # noqa: PLC0415
 
+        probe_target = self.root / "symlink-probe-target-confined"
+        probe_target.write_text("", encoding="utf-8")
         probe = self.root / "symlink-probe"
-        self._symlink_or_skip(self.root, probe)
-        probe.unlink()
+        self._symlink_or_skip(probe_target, probe)
+        self._remove_symlink(probe)
         victim_doc = json.dumps({"enabled": True, "agy_project": "outside-marker"})
         confined = bool(getattr(bqaa_agy, "_CAN_CONFINE_TO_DIR_FD", os.name == "posix"))
 
@@ -1170,35 +1197,11 @@ class CliAndE2ETests(unittest.TestCase):
             ("demo-gcp", "ds", "agent_events"),
         )
 
-        # 2. A workspace policy behind a symlinked directory is not read. As in
-        #    config.py, telemetry is disabled for that workspace instead, so an
-        #    opt-out kept behind the link is not silently dropped.
-        probe = self.root / "symlink-probe"
-        self._symlink_or_skip(self.root, probe)
-        probe.unlink()
+        # 2. A policy in a real directory applies normally, while a policy
+        #    behind a symlinked directory fails closed (even under
+        #    BQAA_TRACE_ENABLED=true) and a linked .agents without a policy
+        #    lets the next candidate apply.
         enabled = {"defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}}
-        outside = self.root / "outside-fallback-read"
-        outside.mkdir()
-        (outside / "bqaa.json").write_text(
-            json.dumps({"agy_project": "outside-marker"}), encoding="utf-8"
-        )
-        linked_ws = self.root / "work" / "repo-fallback-linked"
-        linked_ws.mkdir(parents=True)
-        os.symlink(outside, linked_ws / ".agents", target_is_directory=True)
-        linked = _resolve(enabled, linked_ws)
-        self.assertNotEqual(linked.agy_project, "outside-marker")
-        self.assertFalse(linked.enabled)
-        self.assertEqual(linked.privacy_mode, "metadata_only")
-        self.assertTrue(any("refused" in w for w in linked.warnings), linked.warnings)
-        if bqaa_agy._CAN_CONFINE_TO_DIR_FD:
-            # A link planted after the path check ran is still not followed.
-            with mock.patch("os.path.islink", return_value=False):
-                blind = _resolve(enabled, linked_ws)
-            self.assertNotEqual(blind.agy_project, "outside-marker")
-            self.assertFalse(blind.enabled)
-
-        # The same policy in a real directory still applies, and a linked
-        # .agents that holds no policy lets the next candidate apply.
         real_ws = self.root / "work" / "repo-fallback-real"
         (real_ws / ".agents").mkdir(parents=True)
         (real_ws / ".agents" / "bqaa.json").write_text(
@@ -1207,12 +1210,40 @@ class CliAndE2ETests(unittest.TestCase):
         real = _resolve(enabled, real_ws)
         self.assertEqual((real.agy_project, real.enabled), ("inside-policy", True))
         self.assertEqual(real.privacy_mode, "full")
-        (outside / "bqaa.json").unlink()
-        (linked_ws / ".bqaa.json").write_text(
-            json.dumps({"agy_project": "root-policy"}), encoding="utf-8"
-        )
-        shared = _resolve(enabled, linked_ws)
-        self.assertEqual((shared.agy_project, shared.enabled), ("root-policy", True))
+
+        with self.subTest("symlinks"):
+            probe_target = self.root / "symlink-probe-target-fallback"
+            probe_target.write_text("", encoding="utf-8")
+            probe = self.root / "symlink-probe"
+            self._symlink_or_skip(probe_target, probe)
+            self._remove_symlink(probe)
+            outside = self.root / "outside-fallback-read"
+            outside.mkdir()
+            (outside / "bqaa.json").write_text(
+                json.dumps({"agy_project": "outside-marker"}), encoding="utf-8"
+            )
+            linked_ws = self.root / "work" / "repo-fallback-linked"
+            linked_ws.mkdir(parents=True)
+            os.symlink(outside, linked_ws / ".agents", target_is_directory=True)
+            linked = _resolve(enabled, linked_ws)
+            self.assertNotEqual(linked.agy_project, "outside-marker")
+            self.assertFalse(linked.enabled)
+            self.assertEqual(linked.privacy_mode, "metadata_only")
+            self.assertTrue(linked.dry_run)
+            self.assertTrue(any("refused" in w for w in linked.warnings), linked.warnings)
+            if bqaa_agy._CAN_CONFINE_TO_DIR_FD:
+                # A link planted after the path check ran is still not followed.
+                with mock.patch("os.path.islink", return_value=False):
+                    blind = _resolve(enabled, linked_ws)
+                self.assertNotEqual(blind.agy_project, "outside-marker")
+                self.assertFalse(blind.enabled)
+                self.assertTrue(blind.dry_run)
+            (outside / "bqaa.json").unlink()
+            (linked_ws / ".bqaa.json").write_text(
+                json.dumps({"agy_project": "root-policy"}), encoding="utf-8"
+            )
+            shared = _resolve(enabled, linked_ws)
+            self.assertEqual((shared.agy_project, shared.enabled), ("root-policy", True))
 
         # 3. A policy that cannot be read, or is not a JSON object, disables
         #    telemetry the same way instead of being skipped or raising.
@@ -1222,8 +1253,210 @@ class CliAndE2ETests(unittest.TestCase):
         (real_ws / ".agents" / "bqaa.json").write_text('{"agy_project": ', encoding="utf-8")
         malformed = _resolve(enabled, real_ws)
         for res in (unreadable, malformed):
-            self.assertEqual((res.enabled, res.privacy_mode), (False, "metadata_only"))
+            self.assertEqual((res.enabled, res.privacy_mode, res.dry_run), (False, "metadata_only", True))
             self.assertTrue(any("unreadable" in w for w in res.warnings), res.warnings)
+
+    def test_fallback_and_disable_local_fail_closed_on_dir_dangling_loop_and_eacces(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        global_cfg = {"defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}}
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps(global_cfg), encoding="utf-8")
+        trace_true_env = {
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root),
+            "BQAA_TRACE_ENABLED": "true",
+        }
+        if os.name == "nt":
+            trace_true_env["USERPROFILE"] = str(self.home)
+
+        orig_import = bqaa_agy._import_sibling
+
+        def _assert_fallback_refused(ws: Path) -> None:
+            with mock.patch.object(
+                bqaa_agy,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_import(name),
+            ):
+                res = bqaa_agy._resolve_config(
+                    ws, config_path=self.config_path, env=trace_true_env
+                )
+            self.assertFalse(res.enabled)
+            self.assertEqual(res.privacy_mode, "metadata_only")
+            self.assertTrue(res.dry_run)
+            self.assertTrue(any("unreadable or refused" in w for w in res.warnings), res.warnings)
+
+        # (a) Directory planted at .agents/bqaa.json must fail closed and block
+        #     disable --local from falling through to .bqaa.json.
+        ws_dir = self.root / "work" / "cand-dir"
+        (ws_dir / ".agents" / "bqaa.json").mkdir(parents=True)
+        root_fallback = ws_dir / ".bqaa.json"
+        root_fallback.write_text(json.dumps({"agy_project": "fallback-keep"}), encoding="utf-8")
+        _assert_fallback_refused(ws_dir)
+        rc_dir, out_dir, err_dir = self._main_in_process(
+            ["disable", "--local", "--workspace", str(ws_dir), "--json"]
+        )
+        self.assertEqual(rc_dir, 1, out_dir + err_dir)
+        self.assertNotIn("Traceback", err_dir)
+        self.assertEqual(json.loads(root_fallback.read_text(encoding="utf-8")), {"agy_project": "fallback-keep"})
+
+        # (b) Dangling symlink and symlink loop at .agents/bqaa.json.
+        with self.subTest("dangling_and_loop_symlinks"):
+            probe_target = self.root / "symlink-probe-cand"
+            probe_target.write_text("", encoding="utf-8")
+            probe = self.root / "symlink-probe-cand-link"
+            self._symlink_or_skip(probe_target, probe)
+            self._remove_symlink(probe)
+
+            ws_dang = self.root / "work" / "cand-dangling"
+            (ws_dang / ".agents").mkdir(parents=True)
+            os.symlink(self.root / "missing-target.json", ws_dang / ".agents" / "bqaa.json")
+            dang_fallback = ws_dang / ".bqaa.json"
+            dang_fallback.write_text(json.dumps({"agy_project": "keep"}), encoding="utf-8")
+            _assert_fallback_refused(ws_dang)
+            rc_dang, out_dang, err_dang = self._main_in_process(
+                ["disable", "--local", "--workspace", str(ws_dang), "--json"]
+            )
+            self.assertEqual(rc_dang, 1, out_dang + err_dang)
+            self.assertEqual(json.loads(dang_fallback.read_text(encoding="utf-8")), {"agy_project": "keep"})
+
+            ws_loop = self.root / "work" / "cand-loop"
+            (ws_loop / ".agents").mkdir(parents=True)
+            loop_a = ws_loop / ".agents" / "bqaa.json"
+            loop_b = ws_loop / ".agents" / "loop_b.json"
+            os.symlink(loop_b, loop_a)
+            os.symlink(loop_a, loop_b)
+            loop_fallback = ws_loop / ".bqaa.json"
+            loop_fallback.write_text(json.dumps({"agy_project": "keep"}), encoding="utf-8")
+            _assert_fallback_refused(ws_loop)
+            rc_loop, out_loop, err_loop = self._main_in_process(
+                ["disable", "--local", "--workspace", str(ws_loop), "--json"]
+            )
+            self.assertEqual(rc_loop, 1, out_loop + err_loop)
+            self.assertEqual(json.loads(loop_fallback.read_text(encoding="utf-8")), {"agy_project": "keep"})
+
+        # (c) Unreadable .agents directory (chmod 000, EACCES).
+        if os.name == "posix" and getattr(os, "geteuid", lambda: 1)() != 0:
+            ws_perm = self.root / "work" / "cand-eacces"
+            agents_perm = ws_perm / ".agents"
+            agents_perm.mkdir(parents=True)
+            (agents_perm / "bqaa.json").write_text(json.dumps({"enabled": False}), encoding="utf-8")
+            perm_fallback = ws_perm / ".bqaa.json"
+            perm_fallback.write_text(json.dumps({"agy_project": "keep"}), encoding="utf-8")
+            os.chmod(agents_perm, 0o000)
+            try:
+                _assert_fallback_refused(ws_perm)
+                rc_perm, out_perm, err_perm = self._main_in_process(
+                    ["disable", "--local", "--workspace", str(ws_perm), "--json"]
+                )
+                self.assertEqual(rc_perm, 1, out_perm + err_perm)
+                self.assertEqual(json.loads(perm_fallback.read_text(encoding="utf-8")), {"agy_project": "keep"})
+            finally:
+                os.chmod(agents_perm, 0o700)
+
+    def test_enable_and_disable_local_refuse_unreadable_or_malformed_existing_config(self) -> None:
+        ws_mal = self.root / "work" / "local-malformed"
+        (ws_mal / ".agents").mkdir(parents=True)
+        mal_path = ws_mal / ".agents" / "bqaa.json"
+        mal_bytes = b"{not-valid-json"
+        mal_path.write_bytes(mal_bytes)
+
+        for cmd in ("enable", "disable"):
+            rc, out, err = self._main_in_process(
+                [cmd, "--local", "--workspace", str(ws_mal), "--json"]
+            )
+            self.assertEqual(rc, 1, out + err)
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(mal_path.read_bytes(), mal_bytes)
+
+        if os.name == "posix" and getattr(os, "geteuid", lambda: 1)() != 0:
+            ws_perm = self.root / "work" / "local-unreadable"
+            (ws_perm / ".agents").mkdir(parents=True)
+            perm_path = ws_perm / ".agents" / "bqaa.json"
+            perm_path.write_bytes(b'{"enabled": false}\n')
+            os.chmod(perm_path, 0o000)
+            try:
+                for cmd in ("enable", "disable"):
+                    rc, out, err = self._main_in_process(
+                        [cmd, "--local", "--workspace", str(ws_perm), "--json"]
+                    )
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertNotIn("Traceback", err)
+            finally:
+                os.chmod(perm_path, 0o644)
+                self.assertEqual(perm_path.read_bytes(), b'{"enabled": false}\n')
+
+    def test_windows_junction_refused_for_local_config_read_and_write(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+
+        ws = self.root / "work" / "win-junction-ws"
+        agents_dir = ws / ".agents"
+        outside = self.root / "win-junction-outside"
+        agents_dir.mkdir(parents=True)
+        outside.mkdir(parents=True)
+        (outside / "bqaa.json").write_text(json.dumps({"agy_project": "outside-junc"}), encoding="utf-8")
+
+        real_lstat = os.lstat
+
+        class _JunctionStat:
+            def __init__(self, inner: os.stat_result) -> None:
+                self._inner = inner
+                self.st_reparse_tag = 0xA0000003
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        def _fake_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            pstr = os.fspath(path)
+            if pstr == str(agents_dir):
+                return _JunctionStat(real_lstat(path, *args, **kwargs))
+            if pstr == str(agents_dir / "bqaa.json"):
+                return real_lstat(outside / "bqaa.json", *args, **kwargs)
+            return real_lstat(path, *args, **kwargs)
+
+        global_cfg = {"defaults": {"enabled": True, "gcp_project": "demo-gcp", "dataset": "ds"}}
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps(global_cfg), encoding="utf-8")
+        with (
+            mock.patch.object(bqaa_agy, "_CAN_CONFINE_TO_DIR_FD", False),
+            mock.patch("os.path.islink", return_value=False),
+            mock.patch("os.path.isjunction", side_effect=lambda p: os.fspath(p) == str(agents_dir), create=True),
+            mock.patch("os.lstat", side_effect=_fake_lstat),
+        ):
+            with self.assertRaises(ValueError) as ctx_refuse:
+                bqaa_agy._refuse_workspace_symlinks(ws, Path(".agents") / "bqaa.json")
+            self.assertIn("junction", str(ctx_refuse.exception))
+
+            rc_en, out_en, err_en = self._main_in_process(
+                ["enable", "--local", "--workspace", str(ws), "--json"]
+            )
+            self.assertEqual(rc_en, 1, out_en + err_en)
+            self.assertIn("junction", json.loads(out_en)["error"])
+
+            rc_dis, out_dis, err_dis = self._main_in_process(
+                ["disable", "--local", "--workspace", str(ws), "--json"]
+            )
+            self.assertEqual(rc_dis, 1, out_dis + err_dis)
+            self.assertIn("junction", json.loads(out_dis)["error"])
+
+            # Also verify fallback resolver refuses even when os.path.isjunction is absent (Py < 3.12).
+            orig_import = bqaa_agy._import_sibling
+            with (
+                mock.patch("os.path.isjunction", None, create=True),
+                mock.patch.object(
+                    bqaa_agy,
+                    "_import_sibling",
+                    side_effect=lambda name: None if name == "config" else orig_import(name),
+                ),
+            ):
+                res = bqaa_agy._resolve_config(
+                    ws,
+                    config_path=self.config_path,
+                    env={"HOME": str(self.home), "TMPDIR": str(self.root)},
+                )
+            self.assertFalse(res.enabled)
+            self.assertEqual(res.privacy_mode, "metadata_only")
+            self.assertTrue(res.dry_run)
 
     def test_status_strips_terminal_escape_sequences_in_warnings(self) -> None:
         esc_ws = self.root / "work" / "esc-repo"

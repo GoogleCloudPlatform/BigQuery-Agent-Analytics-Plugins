@@ -1256,6 +1256,16 @@ class TestParityAndTranscript(unittest.TestCase):
         self.assertEqual(off, bare.stat().st_size)
         self.assertEqual(_drain(bare, 16), (expected, bare.stat().st_size))
 
+    # A terminated deeply nested JSON line in the main loop is also skipped cleanly.
+    nested_mid = b'{"step_index": 1, "content": ' + b"[" * 100_000
+    nested_file = self.root / "nested_mid.jsonl"
+    nested_file.write_bytes(
+        line0.encode("utf-8") + b"\n" + nested_mid + b"\n" + line2.encode("utf-8") + b"\n"
+    )
+    mid_steps, mid_off, _ = transcript.iter_transcript_steps(nested_file, offset=0)
+    self.assertEqual([s["step_index"] for s in mid_steps], [0, 2])
+    self.assertEqual(mid_off, nested_file.stat().st_size)
+
     # A final line longer than one read but under the single-line cap is returned.
     long_tail = json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "L" * 3000})
     long_file = self.root / "long_tail.jsonl"
