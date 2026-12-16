@@ -320,7 +320,20 @@ def check_dir_security(
 
 
 def _open_regular_nofollow_read(path: Path, *, dir_fd: int | None = None) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | nofollow
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    if dir_fd is None and not nofollow:
+        try:
+            st_pre = os.lstat(path)
+        except OSError as exc:
+            raise SpoolSecurityError(f"Cannot safely open {path}: {exc}") from exc
+        if stat.S_ISLNK(st_pre.st_mode):
+            raise SpoolSecurityError(f"Refusing symlink file: {path}")
     try:
         if dir_fd is not None:
             fd = os.open(path.name, flags, dir_fd=dir_fd)
@@ -377,7 +390,13 @@ def _stage_bytes_temp(target_dir: Path, filename: str, data: bytes) -> Path:
     """Write and fsync ``data`` into a private mode-0600 temp file without publishing."""
     tmp_name = f".{filename}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     tmp_path = target_dir / tmp_name
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_WRONLY
+        | getattr(os, "O_BINARY", 0)
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     fd = os.open(str(tmp_path), flags, 0o600)
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -635,6 +654,8 @@ def enqueue_rows(
                     ).hexdigest()[:16]
                     try:
                         st_entry = entry.stat(follow_symlinks=False)
+                        if st_entry.st_ino == 0 and st_entry.st_dev == 0:
+                            st_entry = os.lstat(entry.path)
                     except OSError:
                         continue
                     if not (stat.S_ISREG(st_entry.st_mode) and not entry.is_symlink()):

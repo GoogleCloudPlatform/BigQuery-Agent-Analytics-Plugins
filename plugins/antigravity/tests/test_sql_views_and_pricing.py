@@ -4667,12 +4667,13 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     self.assertNotIn("| bq ", recipe_a)
     recipe_a_bash = "\n".join(re.findall(r"```bash\n([\s\S]*?)```", recipe_a))
     self.assertIn('if ! bq --project_id="${PROJECT}" show --dataset', recipe_a_bash)
-    subprocess.run(
-        ["bash", "-n", "-"],
-        input=recipe_a_bash,
-        text=True,
-        check=True,
-    )
+    if os.name != "nt":
+      subprocess.run(
+          ["bash", "-n", "-"],
+          input=recipe_a_bash,
+          text=True,
+          check=True,
+      )
     self.assertRegex(
         recipe_a_bash,
         r"if\s+gcloud\s+iam\s+roles\s+describe\s+bqaaEventWriter\s+--project=\"\$\{PROJECT\}\"",
@@ -8429,6 +8430,7 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
               f"[{tc_label}] Ambiguous or by-elimination match must stamp call_index_inferred=True",
           )
 
+  @unittest.skipIf(os.name == "nt", "executes POSIX bash README recipes")
   def test_readme_bash_recipes_execute_cleanly_with_recording_stubs(self) -> None:
     """Executes fenced Bash blocks from examples & Looker READMEs with stub CLIs."""
     repo_root = _PLUGIN_ROOT.parent.parent

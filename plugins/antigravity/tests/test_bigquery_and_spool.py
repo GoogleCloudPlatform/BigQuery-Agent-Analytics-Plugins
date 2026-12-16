@@ -2938,6 +2938,24 @@ class TokenCommandStderrDiagnosticTests(unittest.TestCase):
         diagnostic flags intact across retry and error-log passes."""
         import state as state_mod  # noqa: PLC0415
 
+        cmd_env: dict[str, str] = {}
+        if os.name == "nt":
+            want_upper = {
+                "SYSTEMROOT",
+                "SYSTEMDRIVE",
+                "COMSPEC",
+                "PATHEXT",
+                "WINDIR",
+                "TEMP",
+                "TMP",
+            }
+            seen_upper: set[str] = set()
+            for key, val in os.environ.items():
+                ku = key.upper()
+                if ku in want_upper and ku not in seen_upper:
+                    cmd_env[key] = val
+                    seen_upper.add(ku)
+
         # 1. Real subprocess emitting UTF-16LE BOM, UTF-16BE BOM, and raw invalid UTF-8.
         binary_cases = (
             (
@@ -2963,7 +2981,7 @@ class TokenCommandStderrDiagnosticTests(unittest.TestCase):
                     "-c",
                     f"import sys; sys.stderr.buffer.write({raw_bytes!r}); sys.exit(1)",
                 ]
-                tp = bigquery_rest.TokenProvider(access_token_command=cmd, env={})
+                tp = bigquery_rest.TokenProvider(access_token_command=cmd, env=cmd_env)
                 with self.assertRaises(bigquery_rest.TokenError) as cm:
                     tp.get_token(force_refresh=True)
                 msg = str(cm.exception)
@@ -2977,7 +2995,7 @@ class TokenCommandStderrDiagnosticTests(unittest.TestCase):
             "-c",
             f"import sys; sys.stderr.buffer.write({nul_stderr!r}); sys.exit(1)",
         ]
-        tp_nul = bigquery_rest.TokenProvider(access_token_command=cmd_nul, env={})
+        tp_nul = bigquery_rest.TokenProvider(access_token_command=cmd_nul, env=cmd_env)
         with self.assertRaises(bigquery_rest.TokenError) as cm_nul:
             tp_nul.get_token(force_refresh=True)
         pass1_msg = str(cm_nul.exception)
@@ -3018,7 +3036,7 @@ class TokenCommandStderrDiagnosticTests(unittest.TestCase):
             "-c",
             r"import sys; sys.stdout.buffer.write(b'\xef\xbb\xbfbom_tok_123\n')",
         ]
-        tp_bom = bigquery_rest.TokenProvider(access_token_command=cmd_utf8_bom, env={})
+        tp_bom = bigquery_rest.TokenProvider(access_token_command=cmd_utf8_bom, env=cmd_env)
         self.assertEqual(tp_bom.get_token(force_refresh=True), "bom_tok_123")
 
 
@@ -3153,20 +3171,33 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.lstat(dest).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.lstat(written[0]).st_mode), 0o600)
 
-        # Symlink spool root must be rejected!
-        real_target = Path(self.tmp.name) / "real_target"
-        real_target.mkdir()
-        sym_spool = Path(self.tmp.name) / "sym_spool"
-        os.symlink(real_target, sym_spool)
-        bad_cfg = FakeConfig(spool_dir=str(sym_spool))
-        with self.assertRaises(spool.SpoolSecurityError):
-            spool.enqueue_rows(bad_cfg, [make_sample_row("evt-sym")])
+        # Symlink spool root and envelope file must be rejected!
+        with self.subTest("symlinks"):
+            if not hasattr(os, "symlink"):
+                self.skipTest("symlinks unavailable")
+            real_target = Path(self.tmp.name) / "real_target"
+            real_target.mkdir()
+            sym_spool = Path(self.tmp.name) / "sym_spool"
+            try:
+                os.symlink(real_target, sym_spool)
+            except OSError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                    raise
+                self.skipTest(f"symlink privilege unavailable: {exc}")
+            bad_cfg = FakeConfig(spool_dir=str(sym_spool))
+            with self.assertRaises(spool.SpoolSecurityError):
+                spool.enqueue_rows(bad_cfg, [make_sample_row("evt-sym")])
 
-        # Symlink envelope file must be rejected on read!
-        sym_file = dest / "evil.json"
-        os.symlink(written[0], sym_file)
-        with self.assertRaises(spool.SpoolSecurityError):
-            spool.read_envelope(sym_file)
+            # Symlink envelope file must be rejected on read!
+            sym_file = dest / "evil.json"
+            try:
+                os.symlink(written[0], sym_file)
+            except OSError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                    raise
+                self.skipTest(f"symlink privilege unavailable: {exc}")
+            with self.assertRaises(spool.SpoolSecurityError):
+                spool.read_envelope(sym_file)
 
     def test_dry_run_isolates_spool_and_never_spawns_drainer(self) -> None:
         dry_cfg = FakeConfig(spool_dir=str(self.spool_root), dry_run=True)
@@ -3198,11 +3229,12 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
         self.assertEqual(len(pending), 10)
 
         # Hold exclusive lock and prove a second acquire returns False immediately.
-        with drainer.acquire_dest_lock(dest, wait_s=0.0) as first_ok:
-            self.assertTrue(first_ok)
-            with drainer.acquire_dest_lock(dest, wait_s=0.0) as second_ok:
-                self.assertFalse(second_ok)
-            self.assertFalse(drainer.ensure_drainer(self.cfg))
+        if drainer.fcntl is not None:
+            with drainer.acquire_dest_lock(dest, wait_s=0.0) as first_ok:
+                self.assertTrue(first_ok)
+                with drainer.acquire_dest_lock(dest, wait_s=0.0) as second_ok:
+                    self.assertFalse(second_ok)
+                self.assertFalse(drainer.ensure_drainer(self.cfg))
 
     def test_symlink_dead_letter_and_queue_dirs_rejected_without_touching_outside_files(
         self,
@@ -3330,7 +3362,12 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             # has closed dir_fd must work cleanly instead of raising EBADF.
             st = entry.stat(follow_symlinks=False)
             self.assertTrue(stat.S_ISREG(st.st_mode))
-            self.assertEqual(entry.inode(), st.st_ino)
+            expected_ino = (
+                os.lstat(entry.path).st_ino
+                if os.name == "nt" and not isinstance(entry, spool._ScopedDirEntry)
+                else st.st_ino
+            )
+            self.assertEqual(entry.inode(), expected_ino)
             self.assertTrue(entry.is_file(follow_symlinks=False))
             self.assertFalse(entry.is_symlink())
             self.assertFalse(entry.is_dir(follow_symlinks=False))
@@ -3343,6 +3380,45 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                 self.assertFalse(entry.is_file(follow_symlinks=False))
                 self.assertFalse(entry.is_symlink())
                 self.assertFalse(entry.is_dir(follow_symlinks=False))
+
+    def test_enqueue_rows_refreshes_zero_inode_direntry_via_lstat(self) -> None:
+        import contextlib  # noqa: PLC0415
+
+        rows = [make_sample_row(f"evt-win-ino-{i}") for i in range(3)]
+        cfg_small = FakeConfig(spool_dir=str(self.spool_root), batch_size=1)
+        first_paths = spool.enqueue_rows(cfg_small, rows, batch_id="bid-win-ino")
+        self.assertEqual(len(first_paths), 3)
+
+        real_open_entries = spool.open_dir_entries
+
+        class _ZeroInoDirEntry:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+                self.name = inner.name
+                self.path = inner.path
+
+            def is_symlink(self) -> bool:
+                return self._inner.is_symlink()
+
+            def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                st = self._inner.stat(follow_symlinks=follow_symlinks)
+                vals = list(st)
+                vals[stat.ST_INO] = 0
+                vals[stat.ST_DEV] = 0
+                return os.stat_result(vals)
+
+        @contextlib.contextmanager
+        def _zero_ino_entries(dest_dir: Path):
+            with real_open_entries(dest_dir) as it:
+                yield (_ZeroInoDirEntry(e) for e in it)
+
+        cfg_large = FakeConfig(spool_dir=str(self.spool_root), batch_size=10)
+        with mock.patch.object(spool, "open_dir_entries", side_effect=_zero_ino_entries):
+            second_paths = spool.enqueue_rows(cfg_large, rows, batch_id="bid-win-ino")
+        self.assertEqual(len(second_paths), 1)
+        self.assertTrue(first_paths[0].exists())
+        self.assertFalse(first_paths[1].exists())
+        self.assertFalse(first_paths[2].exists())
 
     def test_deterministic_batch_id_retry_ignores_batch_count_and_cleans_stale_higher_indices(
         self,
@@ -4642,6 +4718,360 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                 self.assertIsNotNone(st_mc)
                 self.assertEqual(st_mc["outcome"], "timeout")
                 self.assertEqual(st_mc["lease_id"], "lease-repair-mc")
+
+
+class _ScriptedDrainerClock:
+    """Stands in for drainer's ``time`` module with a scripted monotonic clock.
+
+    ``sleep`` advances the clock instead of blocking, then runs the callbacks
+    scheduled with ``at`` whose offsets it has reached, so lock-wait races
+    replay deterministically and instantly.
+    """
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.start = start
+        self.now = start
+        self.sleeps: list[float] = []
+        self._events: list[tuple[float, Any]] = []
+
+    def at(self, offset_s: float, callback: Any) -> None:
+        self._events.append((round(self.start + offset_s, 6), callback))
+        self._events.sort(key=lambda event: event[0])
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def time(self) -> float:
+        return time.time()
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        # Rounding keeps repeated 50 ms polls landing exactly on scheduled offsets.
+        self.now = round(self.now + max(0.0, float(seconds)), 6)
+        while self._events and self._events[0][0] <= self.now:
+            _, callback = self._events.pop(0)
+            callback()
+
+    def elapsed(self) -> float:
+        return round(self.now - self.start, 6)
+
+
+class FlushWaitDrainerTests(unittest.TestCase):
+    """Lock waits behind ``flush --wait``: one bounded budget, no spinning."""
+
+    BASE_KEYS = frozenset({
+        "outcome",
+        "dest_dir",
+        "rows_sent",
+        "rows_dead_lettered",
+        "files_drained",
+        "files_retried",
+        "files_dead_lettered",
+        "pending_remaining",
+        "pending_count_complete",
+        "scan_timed_out",
+        "last_error",
+    })
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.spool_root = Path(self.tmp.name) / "spool"
+        self.server = MockBigQueryServer()
+        self.client = bigquery_rest.BigQueryRestClient(
+            token_provider=bigquery_rest.TokenProvider(token_fetcher=lambda: "tok-wait"),
+            api_base=self.server.base_url,
+            http_timeout_s=5.0,
+        )
+        self.clock = _ScriptedDrainerClock()
+
+    def tearDown(self) -> None:
+        self.server.close()
+        self.tmp.cleanup()
+
+    def _require_flock(self) -> None:
+        if drainer.fcntl is None:
+            self.skipTest("holding .drainer.lock needs fcntl.flock")
+
+    def _queue(self, dataset: str, envelopes: int) -> tuple[FakeConfig, Path]:
+        cfg = FakeConfig(
+            spool_dir=str(self.spool_root),
+            dataset=dataset,
+            http_endpoint=self.server.base_url,
+        )
+        for idx in range(envelopes):
+            spool.enqueue_rows(cfg, [make_sample_row(f"evt-{dataset}-{idx}")])
+        return cfg, spool.destination_dir(cfg)
+
+    def _inserted_ids(self) -> list[str]:
+        ids: list[str] = []
+        for req in self.server.requests:
+            if req["method"] == "POST" and req["path"].endswith("/insertAll"):
+                ids.extend(row["insertId"] for row in req["body"]["rows"])
+        return sorted(ids)
+
+    def _wait_drain(
+        self,
+        dest: Path,
+        cfg: Any,
+        budget_s: float,
+        clock: _ScriptedDrainerClock | None = None,
+    ) -> dict[str, Any]:
+        with mock.patch.object(drainer, "time", clock or self.clock):
+            return drainer.drain_destination(
+                dest,
+                cfg,
+                once=True,
+                ignore_backoff=True,
+                deadline_s=budget_s,
+                wait_for_lock=True,
+                client=self.client,
+            )
+
+    def test_validate_wait_timeout_accepts_finite_non_negative_seconds_only(self) -> None:
+        for value, expected in (
+            (0, "0.0"),
+            (0.0, "0.0"),
+            (-0.0, "0.0"),
+            (2, "2.0"),
+            (0.25, "0.25"),
+            (1e6, "1000000.0"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(repr(drainer.validate_wait_timeout_s(value)), expected)
+        for bad in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -1,
+            -0.001,
+            True,
+            False,
+            None,
+            "5",
+            10**400,
+        ):
+            with self.subTest(bad=repr(bad)[:24]):
+                with self.assertRaisesRegex(ValueError, r"finite number of seconds >= 0"):
+                    drainer.validate_wait_timeout_s(bad)
+
+    def test_wait_rejects_invalid_budgets_before_touching_the_lock(self) -> None:
+        cfg, dest = self._queue("ds_invalid", 1)
+        with mock.patch.object(
+            drainer, "acquire_dest_lock", side_effect=AssertionError("lock touched")
+        ):
+            for bad in (float("nan"), float("inf"), -1.0):
+                with self.subTest(budget=bad):
+                    with self.assertRaisesRegex(ValueError, r"finite number of seconds >= 0"):
+                        drainer.drain_destination(
+                            dest,
+                            cfg,
+                            once=True,
+                            deadline_s=bad,
+                            wait_for_lock=True,
+                            client=self.client,
+                        )
+                    with self.assertRaisesRegex(ValueError, r"finite number of seconds >= 0"):
+                        drainer.drain_destinations_with_wait(
+                            [dest], cfg, timeout_s=bad, client=self.client
+                        )
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(len(spool.list_pending_files(dest)), 1)
+
+    def test_default_drain_keeps_its_short_lock_wait_and_result_keys(self) -> None:
+        self._require_flock()
+        cfg, dest = self._queue("ds_default", 2)
+        with drainer.acquire_dest_lock(dest) as holder:
+            self.assertTrue(holder)
+            with mock.patch.object(drainer, "time", self.clock):
+                res = drainer.drain_destination(
+                    dest, cfg, once=True, ignore_backoff=True, deadline_s=30.0, client=self.client
+                )
+        self.assertEqual((res["outcome"], res["last_error"]), ("locked", None))
+        self.assertEqual(res["pending_remaining"], 2)
+        self.assertEqual(set(res), self.BASE_KEYS)
+        self.assertGreaterEqual(self.clock.elapsed(), 2.0)
+        self.assertLess(self.clock.elapsed(), 2.1)
+        self.assertEqual(self.server.requests, [])
+
+        unlocked = drainer.drain_destination(
+            dest, cfg, once=True, ignore_backoff=True, client=self.client
+        )
+        self.assertEqual((unlocked["outcome"], unlocked["rows_sent"]), ("ok", 2))
+        self.assertEqual(set(unlocked), self.BASE_KEYS)
+        missing = drainer.drain_destination(self.spool_root / "dest-missing", cfg, once=True)
+        self.assertEqual(missing["outcome"], "idle")
+        self.assertEqual(set(missing), self.BASE_KEYS)
+
+    def test_wait_reports_idle_when_the_holder_already_drained_everything(self) -> None:
+        self._require_flock()
+        cfg, dest = self._queue("ds_idle", 3)
+        with drainer.acquire_dest_lock(dest) as holder:
+            self.assertTrue(holder)
+
+            def _holder_finishes() -> None:
+                for path in spool.list_pending_files(dest):
+                    path.unlink()
+                holder.release()
+
+            self.clock.at(0.3, _holder_finishes)
+            res = self._wait_drain(dest, cfg, 30.0)
+        self.assertEqual((res["outcome"], res["last_error"]), ("idle", None))
+        self.assertEqual((res["rows_sent"], res["pending_remaining"]), (0, 0))
+        self.assertFalse(res["lock_wait_timed_out"])
+        self.assertGreaterEqual(res["lock_wait_s"], 0.3)
+        self.assertLess(res["lock_wait_s"], 0.4)
+        self.assertEqual(self.server.requests, [])
+
+    def test_wait_drains_rows_still_queued_when_the_lock_frees(self) -> None:
+        self._require_flock()
+        cfg, dest = self._queue("ds_rest", 3)
+        with drainer.acquire_dest_lock(dest) as holder:
+            self.assertTrue(holder)
+            self.clock.at(0.5, holder.release)
+            res = self._wait_drain(dest, cfg, 30.0)
+        self.assertEqual((res["outcome"], res["rows_sent"]), ("ok", 3))
+        self.assertEqual(res["pending_remaining"], 0)
+        self.assertFalse(res["lock_wait_timed_out"])
+        self.assertGreaterEqual(res["lock_wait_s"], 0.5)
+        self.assertLess(res["lock_wait_s"], 0.6)
+        self.assertEqual(self._inserted_ids(), [f"evt-ds_rest-{idx}" for idx in range(3)])
+        self.assertEqual(spool.read_drain_status(dest)["outcome"], "ok")
+
+    def test_wait_gives_up_at_the_deadline_when_the_lock_stays_held(self) -> None:
+        self._require_flock()
+        cfg, dest = self._queue("ds_held", 2)
+        with drainer.acquire_dest_lock(dest) as holder:
+            self.assertTrue(holder)
+            res = self._wait_drain(dest, cfg, 2.0)
+            status = spool.read_drain_status(dest)
+        self.assertEqual((res["outcome"], res["last_error"]), ("locked", "lock_wait_timeout"))
+        self.assertTrue(res["lock_wait_timed_out"])
+        self.assertEqual(res["lock_wait_s"], 2.0)
+        self.assertEqual(res["pending_remaining"], 2)
+        self.assertLess(self.clock.elapsed(), 2.1)
+        self.assertEqual(self.server.requests, [])
+        self.assertIsNotNone(status)
+        self.assertEqual((status["outcome"], status["last_error"]), ("locked", "lock_wait_timeout"))
+
+    def test_all_destinations_share_one_deadline_while_every_lock_stays_held(self) -> None:
+        self._require_flock()
+        cfg, dest_a = self._queue("ds_a", 2)
+        _, dest_b = self._queue("ds_b", 3)
+        with drainer.acquire_dest_lock(dest_a) as hold_a, drainer.acquire_dest_lock(
+            dest_b
+        ) as hold_b:
+            self.assertTrue(hold_a and hold_b)
+            with mock.patch.object(drainer, "time", self.clock):
+                res_a, res_b = drainer.drain_destinations_with_wait(
+                    [dest_a, dest_b], cfg, timeout_s=3.0, client=self.client
+                )
+        self.assertEqual((res_a["outcome"], res_a["last_error"]), ("locked", "lock_wait_timeout"))
+        self.assertEqual(res_a["lock_wait_s"], 3.0)
+        # The budget is spent before dest_b: its queue is reported, not waited on.
+        self.assertEqual((res_b["outcome"], res_b["last_error"]), ("timeout", "drain_timeout"))
+        self.assertEqual(res_b["pending_remaining"], 3)
+        self.assertEqual((res_b["lock_wait_s"], res_b["lock_wait_timed_out"]), (0.0, False))
+        self.assertIsNone(spool.read_drain_status(dest_b))
+        self.assertLess(self.clock.elapsed(), 3.1)
+        self.assertEqual(self.server.requests, [])
+
+    def test_all_destinations_split_the_budget_left_after_an_earlier_wait(self) -> None:
+        self._require_flock()
+        cfg, dest_a = self._queue("ds_c", 2)
+        _, dest_b = self._queue("ds_d", 1)
+        with drainer.acquire_dest_lock(dest_a) as hold_a, drainer.acquire_dest_lock(
+            dest_b
+        ) as hold_b:
+            self.assertTrue(hold_a and hold_b)
+            self.clock.at(1.0, hold_a.release)
+            with mock.patch.object(drainer, "time", self.clock):
+                res_a, res_b = drainer.drain_destinations_with_wait(
+                    [dest_a, dest_b], cfg, timeout_s=3.0, client=self.client
+                )
+        self.assertEqual((res_a["outcome"], res_a["rows_sent"]), ("ok", 2))
+        self.assertEqual(res_a["lock_wait_s"], 1.0)
+        self.assertEqual((res_b["outcome"], res_b["last_error"]), ("locked", "lock_wait_timeout"))
+        self.assertEqual(res_b["lock_wait_s"], 2.0)
+        self.assertEqual(res_b["pending_remaining"], 1)
+        self.assertLess(self.clock.elapsed(), 3.1)
+        self.assertEqual(self._inserted_ids(), ["evt-ds_c-0", "evt-ds_c-1"])
+
+    def test_lock_freed_only_at_the_deadline_reports_the_queue_unsent(self) -> None:
+        self._require_flock()
+        for dataset, queued, outcome, last_error in (
+            ("ds_edge", 2, "timeout", "drain_timeout"),
+            ("ds_edge_empty", 0, "idle", None),
+        ):
+            with self.subTest(queued=queued):
+                cfg, dest = self._queue(dataset, max(queued, 1))
+                if not queued:
+                    for path in spool.list_pending_files(dest):
+                        path.unlink()
+                clock = _ScriptedDrainerClock()
+                with drainer.acquire_dest_lock(dest) as holder:
+                    self.assertTrue(holder)
+                    clock.at(0.99, holder.release)
+                    res = self._wait_drain(dest, cfg, 1.0, clock=clock)
+                self.assertEqual((res["outcome"], res["last_error"]), (outcome, last_error))
+                self.assertEqual(res["pending_remaining"], queued)
+                self.assertTrue(res["pending_count_complete"])
+                self.assertFalse(res["scan_timed_out"])
+                self.assertFalse(res["lock_wait_timed_out"])
+        self.assertEqual(self.server.requests, [])
+
+    def test_zero_budget_reports_queues_without_locking_sleeping_or_sending(self) -> None:
+        cfg, dest = self._queue("ds_zero", 2)
+        missing = self.spool_root / "dest-missing"
+        with mock.patch.object(
+            drainer, "acquire_dest_lock", side_effect=AssertionError("lock touched")
+        ):
+            with mock.patch.object(drainer, "time", self.clock):
+                res, res_missing = drainer.drain_destinations_with_wait(
+                    [dest, missing], cfg, timeout_s=0, client=self.client
+                )
+        self.assertEqual(
+            (res["outcome"], res["last_error"], res["pending_remaining"]),
+            ("timeout", "drain_timeout", 2),
+        )
+        self.assertEqual((res["lock_wait_s"], res["lock_wait_timed_out"]), (0.0, False))
+        self.assertEqual((res_missing["outcome"], res_missing["pending_remaining"]), ("idle", 0))
+        self.assertIsNone(spool.read_drain_status(dest))
+        self.assertEqual(self.clock.sleeps, [])
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(len(spool.list_pending_files(dest)), 2)
+
+    def test_lockless_platforms_drain_without_waiting_or_spinning(self) -> None:
+        cfg, dest = self._queue("ds_lockless", 2)
+        with mock.patch.object(drainer, "fcntl", None):
+            res = self._wait_drain(dest, cfg, 30.0)
+            with mock.patch.object(drainer, "time", self.clock):
+                (again,) = drainer.drain_destinations_with_wait(
+                    [dest], cfg, timeout_s=30.0, client=self.client
+                )
+        self.assertEqual(self.clock.sleeps, [])
+        self.assertEqual(self.clock.elapsed(), 0.0)
+        self.assertEqual((res["outcome"], res["rows_sent"]), ("ok", 2))
+        self.assertEqual((res["lock_wait_s"], res["lock_wait_timed_out"]), (0.0, False))
+        self.assertEqual((again["outcome"], again["pending_remaining"]), ("idle", 0))
+
+    def test_wait_still_refuses_to_send_dry_run_envelopes(self) -> None:
+        self._require_flock()
+        cfg, dest = self._queue("ds_dry", 1)
+        (env_path,) = spool.list_pending_files(dest)
+        envelope = spool.read_envelope(env_path)
+        envelope["dry_run"] = True
+        spool.write_envelope_atomic(dest, envelope, filename=env_path.name)
+        with drainer.acquire_dest_lock(dest) as holder:
+            self.assertTrue(holder)
+            self.clock.at(0.2, holder.release)
+            res = self._wait_drain(dest, cfg, 30.0)
+        self.assertEqual(
+            (res["outcome"], res["last_error"]), ("dry_run", "dry_run_envelope_detected")
+        )
+        self.assertEqual(res["pending_remaining"], 1)
+        self.assertFalse(res["lock_wait_timed_out"])
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(len(spool.list_pending_files(dest)), 1)
 
 
 class SqlArtifactsTests(unittest.TestCase):

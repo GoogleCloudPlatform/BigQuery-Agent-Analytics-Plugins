@@ -50,7 +50,9 @@ drainer resolves Google Cloud bearer tokens in the following order:
 2. **`access_token_command`** (`access_token_command` is an explicit argv array in
    `~/.gemini/config/bqaa.json`, whereas the `BQAA_ACCESS_TOKEN_COMMAND`
    environment variable is a shell-style command string parsed via `shlex.split`
-   — still never executed through a shell) when explicitly configured; defaults
+   — still never executed through a shell; unquoted Windows drive/UNC path
+   tokens preserve backslashes, and quoting restores plain POSIX `shlex.split`
+   rules) when explicitly configured; defaults
    to `[]` (unset) in `config.py`. Setting an explicit command replaces steps 3
    and 4. **Migration note**: Every element of `access_token_command` must be a
    JSON string (e.g., `"3600"` rather than `3600`); non-string elements or a

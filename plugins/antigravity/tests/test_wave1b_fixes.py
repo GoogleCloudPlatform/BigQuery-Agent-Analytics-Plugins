@@ -526,12 +526,19 @@ class TestSpoolPluginBaseDirHardening(unittest.TestCase):
           self.assertEqual(msg, "ok (0700)")
 
   def test_rejects_symlink_plugin_base_dir(self) -> None:
+    if not hasattr(os, "symlink"):
+      self.skipTest("symlinks unavailable")
     real_dir = self.root / "real_dir"
     real_dir.mkdir(mode=0o700)
     uid = spool._euid()
     uid_suffix = uid if uid is not None else 0
     sym_base = self.root / f"bqaa-antigravity-{uid_suffix}"
-    os.symlink(real_dir, sym_base)
+    try:
+      os.symlink(real_dir, sym_base)
+    except OSError as exc:
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+        raise
+      self.skipTest(f"symlink privilege unavailable: {exc}")
 
     with self._patch_temp_root(self.root):
       cfg = _StubConfig(spool_dir=str(sym_base / "spool"))
@@ -808,7 +815,13 @@ class TestSpoolPluginBaseDirHardening(unittest.TestCase):
           self.root / f"bqaa-antigravity-{uid_suffix}" / "spool",
       )
     with mock.patch.dict(
-        os.environ, {"TMPDIR": " ~/bqaa_tmp_test ", "HOME": str(self.root)}, clear=False
+        os.environ,
+        {
+            "TMPDIR": " ~/bqaa_tmp_test ",
+            "HOME": str(self.root),
+            "USERPROFILE": str(self.root),
+        },
+        clear=False,
     ):
       self.assertEqual(
           spool._spool_root(_StubConfig(spool_dir="")),

@@ -891,6 +891,8 @@ def _canonical_root_hash(raw: Any) -> str:
   if not cleaned:
     return ""
   expanded = os.path.expanduser(cleaned)
+  if "\x00" in expanded:
+    return path_hash(expanded)
   try:
     abs_p = os.path.normpath(os.path.abspath(expanded))
     if os.path.islink(abs_p):
@@ -1028,6 +1030,7 @@ def _read_json_nofollow(
 ) -> dict[str, Any] | None:
   flags = (
       os.O_RDONLY
+      | getattr(os, "O_BINARY", 0)
       | getattr(os, "O_NOFOLLOW", 0)
       | getattr(os, "O_CLOEXEC", 0)
       | getattr(os, "O_NONBLOCK", 0)
@@ -1819,6 +1822,7 @@ def _write_raw_bytes_atomic(path: Path, data: bytes) -> bytes:
   tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
   flags = (
       os.O_WRONLY
+      | getattr(os, "O_BINARY", 0)
       | os.O_CREAT
       | os.O_EXCL
       | getattr(os, "O_NOFOLLOW", 0)
@@ -2015,6 +2019,7 @@ def snapshot_raw_state_file(
   state_path = directory / f"conv-{digest}.json"
   flags = (
       os.O_RDONLY
+      | getattr(os, "O_BINARY", 0)
       | getattr(os, "O_NOFOLLOW", 0)
       | getattr(os, "O_CLOEXEC", 0)
   )
@@ -2273,6 +2278,7 @@ def _stage_single_inflight_outbox(
   )
   flags = (
       os.O_RDWR
+      | getattr(os, "O_BINARY", 0)
       | os.O_CREAT
       | os.O_EXCL
       | getattr(os, "O_NOFOLLOW", 0)
@@ -2296,12 +2302,14 @@ def _stage_single_inflight_outbox(
       fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
       locked = True
     finfo = os.fstat(fd)
+    if fcntl is None:
+      # Windows opens files without FILE_SHARE_DELETE, so os.replace fails if
+      # fd remains open across the atomic publish rename.
+      closing_fd, fd = fd, None
+      os.close(closing_fd)
     os.replace(tmp_path, inflight_path)
     published = True
     _fsync_dir(directory)
-    if fcntl is None:
-      os.close(fd)
-      fd = None
     handle = OutboxHandle(
         path=inflight_path,
         pending_path=pending_path,
@@ -2857,6 +2865,7 @@ def _quarantine_outbox_file(
           os.O_CREAT
           | os.O_EXCL
           | os.O_WRONLY
+          | getattr(os, "O_BINARY", 0)
           | getattr(os, "O_NOFOLLOW", 0)
           | getattr(os, "O_CLOEXEC", 0)
       )
@@ -2870,6 +2879,7 @@ def _quarantine_outbox_file(
       try:
         open_src_flags = (
             os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_CLOEXEC", 0)
         )
@@ -3026,6 +3036,7 @@ def drain_pending_outbox(
 
   open_flags = (
       os.O_RDWR
+      | getattr(os, "O_BINARY", 0)
       | getattr(os, "O_NOFOLLOW", 0)
       | getattr(os, "O_CLOEXEC", 0)
       | getattr(os, "O_NONBLOCK", 0)
