@@ -73,6 +73,9 @@ _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
 # Visible US-ASCII VCHARs only (RFC 6750 / RFC 9110 header-value safe):
 # rejects CR, LF, NUL, spaces, tabs, control chars, and non-ASCII chars.
 _BEARER_TOKEN_RE = re.compile(r"^[\x21-\x7e]+\Z", re.ASCII)
+# A table etag echoed back in an If-Match header must be the same kind of
+# visible US-ASCII header value (RFC 9110 entity-tag characters).
+_ETAG_RE = re.compile(r"^[\x21-\x7e]{1,1024}\Z", re.ASCII)
 
 # Reasons BigQuery returns when the caller should retry later rather than
 # quarantining rows into dead-letter storage.
@@ -901,8 +904,9 @@ def _validate_view_mutation_response(
     """Validate a 2xx BigQuery ``tables.insert`` / ``tables.patch`` JSON body.
 
     Returns a descriptive error string when the body is empty, carries an error
-    payload, or lacks valid ``tableReference`` / ``VIEW`` metadata; returns
-    ``None`` when valid.
+    payload, or lacks a ``VIEW`` type and a complete, matching
+    ``tableReference`` (``projectId``, ``datasetId``, ``tableId``); returns
+    ``None`` when valid. A partial 2xx body never counts as success.
     """
     if not parsed or "error" in parsed:
         return f"HTTP {status} with invalid {operation} response body"
@@ -912,48 +916,33 @@ def _validate_view_mutation_response(
             f"HTTP {status} with invalid {operation} response body "
             "(unexpected resource kind)"
         )
-    resp_type = parsed.get("type")
-    if resp_type is not None and (
-        not isinstance(resp_type, str) or resp_type.upper() != "VIEW"
-    ):
-        return (
-            f"HTTP {status} with invalid {operation} response body "
-            "(expected VIEW resource type)"
-        )
     table_ref = parsed.get("tableReference")
     if not isinstance(table_ref, dict):
         return (
             f"HTTP {status} with invalid {operation} response body "
             "(missing tableReference metadata)"
         )
-    ref_table = table_ref.get("tableId")
-    if not isinstance(ref_table, str) or not ref_table.strip():
-        return (
-            f"HTTP {status} with invalid {operation} response body "
-            "(missing tableReference.tableId)"
-        )
-    if ref_table.lower() != expected_view.lower():
-        return (
-            f"HTTP {status} with invalid {operation} response body "
-            "(tableReference.tableId mismatch)"
-        )
-    ref_dataset = table_ref.get("datasetId")
-    if ref_dataset is not None and (
-        not isinstance(ref_dataset, str)
-        or ref_dataset.lower() != expected_dataset.lower()
+    for key, expected in (
+        ("tableId", expected_view),
+        ("datasetId", expected_dataset),
+        ("projectId", expected_project),
     ):
+        value = table_ref.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return (
+                f"HTTP {status} with invalid {operation} response body "
+                f"(missing tableReference.{key})"
+            )
+        if value.lower() != expected.lower():
+            return (
+                f"HTTP {status} with invalid {operation} response body "
+                f"(tableReference.{key} mismatch)"
+            )
+    resp_type = parsed.get("type")
+    if not isinstance(resp_type, str) or resp_type.upper() != "VIEW":
         return (
             f"HTTP {status} with invalid {operation} response body "
-            "(tableReference.datasetId mismatch)"
-        )
-    ref_project = table_ref.get("projectId")
-    if ref_project is not None and (
-        not isinstance(ref_project, str)
-        or ref_project.lower() != expected_project.lower()
-    ):
-        return (
-            f"HTTP {status} with invalid {operation} response body "
-            "(tableReference.projectId mismatch)"
+            "(expected VIEW resource type)"
         )
     return None
 
@@ -1225,12 +1214,14 @@ class BigQueryRestClient:
         *,
         body: bytes | None = None,
         token: str,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> HttpResponse:
         safe_token = _validate_bearer_token(token, exc_cls=TransportError)
-        headers = {
+        headers = dict(extra_headers or {})
+        headers.update({
             "Authorization": f"Bearer {safe_token}",
             "Accept": "application/json",
-        }
+        })
         if body is not None:
             headers["Content-Type"] = "application/json; charset=utf-8"
         return http_request(
@@ -1442,14 +1433,19 @@ class BigQueryRestClient:
         *,
         body: bytes | None = None,
         token: str,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> tuple[HttpResponse, str]:
         """Execute an authenticated request, refreshing the token once on HTTP 401."""
         active_token = token
-        resp = self._authed_request(method, url, body=body, token=active_token)
+        resp = self._authed_request(
+            method, url, body=body, token=active_token, extra_headers=extra_headers
+        )
         if resp.status == 401:
             self.token_provider.invalidate()
             active_token = self.token_provider.get_token(force_refresh=True)
-            resp = self._authed_request(method, url, body=body, token=active_token)
+            resp = self._authed_request(
+                method, url, body=body, token=active_token, extra_headers=extra_headers
+            )
         return resp, active_token
 
     def create_or_update_view(
@@ -1654,10 +1650,40 @@ class BigQueryRestClient:
                 active_token,
             )
 
+        # Make the PATCH conditional on the VIEW version inspected above, so a
+        # concurrent replacement or edit fails with HTTP 412 instead of being
+        # overwritten.
+        etag = existing.get("etag")
+        patch_headers: dict[str, str] = {}
+        if etag is not None and etag != "":
+            if not isinstance(etag, str) or not _ETAG_RE.match(etag):
+                return (
+                    ViewApplyResult(
+                        name=view_name,
+                        dataset=dataset,
+                        full_id=full_id,
+                        source_file=source_file,
+                        status="error",
+                        description=description,
+                        query_chars=len(query),
+                        error=(
+                            f"Refusing to update existing BigQuery view {full_id}: "
+                            "tables.get returned an invalid etag"
+                        ),
+                        status_code=409,
+                    ),
+                    active_token,
+                )
+            patch_headers["If-Match"] = etag
+
         patch_body = build_patch_view_body(query, description=description)
         try:
             patch_resp, active_token = self._authed_request_with_refresh(
-                "PATCH", item_url, body=patch_body, token=active_token
+                "PATCH",
+                item_url,
+                body=patch_body,
+                token=active_token,
+                extra_headers=patch_headers,
             )
         except (TransportError, TokenError) as exc:
             return (
@@ -2320,6 +2346,10 @@ def _read_view_template_file(
         raise FileNotFoundError(f"Missing SQL view template: {candidate}") from exc
     if stat.S_ISLNK(cand_st.st_mode) or _is_reparse_or_junction(candidate, cand_st):
         raise ValueError(f"Refusing symlink SQL view template: {filename}")
+    # Refuse directories and other non-regular entries before os.open(): on
+    # Windows, opening a directory fails with EACCES instead of succeeding.
+    if not stat.S_ISREG(cand_st.st_mode):
+        raise ValueError(f"Refusing non-regular SQL view template: {filename}")
 
     base_flags = (
         os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
@@ -2357,6 +2387,25 @@ def _read_view_template_file(
             raise ValueError(f"Refusing symlink SQL view template: {filename}") from exc
         if exc.errno == errno.EISDIR:
             raise ValueError(f"Refusing non-regular SQL view template: {filename}") from exc
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            # Windows os.open() fails with EACCES on a directory instead of
+            # opening it, so fstat() never runs. Re-check the entry so only a
+            # real permission problem on a regular file surfaces as one.
+            try:
+                denied_st = os.lstat(candidate)
+            except OSError:
+                denied_st = None
+            if denied_st is not None:
+                if stat.S_ISLNK(denied_st.st_mode) or _is_reparse_or_junction(
+                    candidate, denied_st
+                ):
+                    raise ValueError(
+                        f"Refusing symlink SQL view template: {filename}"
+                    ) from exc
+                if not stat.S_ISREG(denied_st.st_mode):
+                    raise ValueError(
+                        f"Refusing non-regular SQL view template: {filename}"
+                    ) from exc
         raise
     finally:
         if fd is not None and fd >= 0:

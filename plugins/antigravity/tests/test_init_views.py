@@ -89,6 +89,41 @@ def _remove_symlink(path: Path) -> None:
     except FileNotFoundError:
         pass
 
+
+def _deny_os_open(target: Path, on_open: Any = None) -> Any:
+    """Patch ``os.open`` to fail with EACCES for ``target``, as Windows does
+    for a directory; other paths open normally.
+
+    The patched ``os.open`` is not in ``os.supports_dir_fd``, so readers take
+    the plain-path branch that Windows uses. ``on_open`` runs just before the
+    error to model an entry swapped after the reader's ``lstat``.
+    """
+    real_open = os.open
+    names = (target, target.resolve())
+
+    def _fake_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(path) in names:
+            if on_open is not None:
+                on_open()
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    return mock.patch.object(os, "open", side_effect=_fake_open)
+
+
+def _lstat_as_symlink_when(target: Path, active: list[bool]) -> Any:
+    """Patch ``os.lstat`` to report ``target`` as a symlink once ``active`` is set."""
+    real_lstat = os.lstat
+    names = (target, target.resolve())
+
+    def _fake_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if active and Path(path) in names:
+            return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_reparse_tag=0)
+        return real_lstat(path, *args, **kwargs)
+
+    return mock.patch.object(os, "lstat", side_effect=_fake_lstat)
+
+
 _EXPECTED_VIEW_ORDER: tuple[str, ...] = (
     "v_antigravity_events_dedup",
     "v_antigravity_daily_usage_by_project",
@@ -241,6 +276,7 @@ class LoopbackViewServer:
             def do_PATCH(self) -> None:  # noqa: N802
                 project, dataset, table_id = self._parse_path()
                 body = self._read_body()
+                if_match = self.headers.get("If-Match")
                 with parent._lock:
                     parent.requests.append({
                         "method": "PATCH",
@@ -250,10 +286,21 @@ class LoopbackViewServer:
                         "dataset": dataset,
                         "table_id": table_id,
                         "body": body,
+                        "if_match": if_match,
                     })
                     override = parent._pop_override("PATCH", dataset, table_id)
+                    current = parent.existing.get((dataset, table_id))
                     if override is not None:
                         status, resp_body = override
+                    elif (
+                        current is not None
+                        and if_match is not None
+                        and if_match != current.get("etag")
+                    ):
+                        status = 412
+                        resp_body = {
+                            "error": {"code": 412, "message": "Precondition check failed."}
+                        }
                     elif (dataset, table_id) in parent.existing:
                         updated = dict(parent.existing[(dataset, table_id)])
                         updated["view"] = body.get("view", updated.get("view", {}))
@@ -624,6 +671,146 @@ class ViewValidationAndParsingTests(unittest.TestCase):
                     bigquery_rest.render_canonical_views(
                         "demo-gcp", "agent_analytics", "agent_events", plugin_root=plugin_fifo
                     )
+
+    def test_denied_template_open_is_reclassified_with_lstat(self) -> None:
+        # Windows os.open() fails with EACCES on a directory instead of opening
+        # it, so fstat() never sees it. Only a real permission problem on a
+        # regular file may surface as PermissionError.
+        name = "v_antigravity_tool_health.sql"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def _plugin_copy(label: str) -> tuple[Path, Path]:
+                plugin = root / label
+                shutil.copytree(_PLUGIN_ROOT / "sql" / "views", plugin / "sql" / "views")
+                return plugin, plugin / "sql" / "views" / name
+
+            def _render(plugin: Path) -> Any:
+                return bigquery_rest.render_canonical_views(
+                    "demo-gcp", "agent_analytics", "agent_events", plugin_root=plugin
+                )
+
+            with self.subTest(case="directory"):
+                plugin, target = _plugin_copy("plugin_dir")
+                target.unlink()
+                target.mkdir()
+                with _deny_os_open(target) as fake_open:
+                    with self.assertRaisesRegex(
+                        ValueError, "Refusing non-regular SQL view template: " + re.escape(name)
+                    ):
+                        _render(plugin)
+                # Refused from lstat() alone, before os.open() is tried.
+                opened = {Path(c.args[0]) for c in fake_open.call_args_list}
+                self.assertFalse(opened & {target, target.resolve()})
+
+            with self.subTest(case="directory_swapped_in"):
+                plugin, target = _plugin_copy("plugin_dir_swap")
+
+                def _swap_to_dir() -> None:
+                    target.unlink()
+                    target.mkdir()
+
+                with _deny_os_open(target, on_open=_swap_to_dir):
+                    with self.assertRaisesRegex(
+                        ValueError, "Refusing non-regular SQL view template: " + re.escape(name)
+                    ):
+                        _render(plugin)
+
+            with self.subTest(case="symlink_swapped_in"):
+                plugin, target = _plugin_copy("plugin_swap")
+                swapped: list[bool] = []
+                with _lstat_as_symlink_when(target, swapped), _deny_os_open(
+                    target, on_open=lambda: swapped.append(True)
+                ):
+                    with self.assertRaisesRegex(
+                        ValueError, "Refusing symlink SQL view template: " + re.escape(name)
+                    ):
+                        _render(plugin)
+
+            with self.subTest(case="regular_file"):
+                plugin, target = _plugin_copy("plugin_denied")
+                with _deny_os_open(target):
+                    with self.assertRaises(PermissionError) as ctx:
+                        _render(plugin)
+                self.assertEqual(ctx.exception.errno, errno.EACCES)
+
+            with self.subTest(case="vanished"):
+                plugin, target = _plugin_copy("plugin_vanished")
+                with _deny_os_open(target, on_open=target.unlink):
+                    with self.assertRaises(PermissionError) as ctx:
+                        _render(plugin)
+                self.assertEqual(ctx.exception.errno, errno.EACCES)
+
+    def test_mutation_response_requires_view_type_and_full_table_reference(self) -> None:
+        # A 2xx insert/patch body only counts as success when it names a VIEW
+        # and the exact project, dataset, and table that were requested.
+        ref = {"projectId": "demo-gcp", "datasetId": "agent_analytics", "tableId": "v_x"}
+
+        def _without(key: str) -> dict[str, Any]:
+            return {k: v for k, v in ref.items() if k != key}
+
+        def _validate(body: dict[str, Any], operation: str) -> str | None:
+            return bigquery_rest._validate_view_mutation_response(
+                body,
+                expected_project="demo-gcp",
+                expected_dataset="agent_analytics",
+                expected_view="v_x",
+                operation=operation,
+                status=200,
+            )
+
+        bad_bodies: tuple[tuple[str, dict[str, Any], str], ...] = (
+            ("missing_type", {"tableReference": ref}, "expected VIEW resource type"),
+            ("null_type", {"type": None, "tableReference": ref}, "expected VIEW resource type"),
+            (
+                "table_id_only",
+                {"tableReference": {"tableId": "v_x"}},
+                "missing tableReference.datasetId",
+            ),
+            (
+                "missing_dataset_id",
+                {"type": "VIEW", "tableReference": _without("datasetId")},
+                "missing tableReference.datasetId",
+            ),
+            (
+                "empty_dataset_id",
+                {"type": "VIEW", "tableReference": {**ref, "datasetId": " "}},
+                "missing tableReference.datasetId",
+            ),
+            (
+                "missing_project_id",
+                {"type": "VIEW", "tableReference": _without("projectId")},
+                "missing tableReference.projectId",
+            ),
+            (
+                "non_string_project_id",
+                {"type": "VIEW", "tableReference": {**ref, "projectId": 7}},
+                "missing tableReference.projectId",
+            ),
+        )
+        for operation in ("tables.insert", "tables.patch"):
+            for label, body, expected in bad_bodies:
+                with self.subTest(operation=operation, case=label):
+                    reason = _validate(body, operation)
+                    self.assertIsNotNone(reason)
+                    self.assertIn(f"invalid {operation} response body", str(reason))
+                    self.assertIn(expected, str(reason))
+            with self.subTest(operation=operation, case="valid"):
+                self.assertIsNone(_validate({"type": "VIEW", "tableReference": ref}, operation))
+                self.assertIsNone(
+                    _validate(
+                        {
+                            "kind": "bigquery#table",
+                            "type": "view",
+                            "tableReference": {
+                                "projectId": "Demo-GCP",
+                                "datasetId": "Agent_Analytics",
+                                "tableId": "V_X",
+                            },
+                        },
+                        operation,
+                    )
+                )
 
     def test_googlesql_hash_comments_triple_quotes_and_trailing_comments(self) -> None:
         # 1. GoogleSQL # line comments, triple-quoted OPTIONS description with interior quotes & ';',
@@ -1475,6 +1662,233 @@ class InitViewsCliAndRestTests(unittest.TestCase):
         self.assertEqual(self.server.requests, [])
         self.assertIn("symlink", json.loads(proc_sym.stdout)["error"].lower())
 
+    def test_explicit_config_denied_open_is_reclassified_with_lstat(self) -> None:
+        # Windows os.open() fails with EACCES on a directory, so an entry
+        # swapped after the validator's lstat must still be classified.
+        def _config(label: str) -> Path:
+            cfg = self.root / f"{label}.json"
+            cfg.write_text('{"version": 1}\n', encoding="utf-8")
+            return cfg
+
+        with self.subTest(case="directory"):
+            static_dir = self.root / "static_dir.json"
+            static_dir.mkdir()
+            for source in ("--config", "BQAA_CONFIG_PATH"):
+                with _deny_os_open(static_dir) as fake_open:
+                    with self.assertRaisesRegex(
+                        ValueError, f"Refusing non-regular {re.escape(source)} file"
+                    ):
+                        bqaa_agy._validate_explicit_config_file(static_dir, label=source)
+                # Refused from lstat() alone, before os.open() is tried.
+                self.assertEqual(fake_open.call_count, 0)
+
+        with self.subTest(case="directory_swapped_in"):
+            dir_cfg = _config("swap_to_dir")
+
+            def _swap_to_dir() -> None:
+                dir_cfg.unlink()
+                dir_cfg.mkdir()
+
+            with _deny_os_open(dir_cfg, on_open=_swap_to_dir):
+                with self.assertRaisesRegex(ValueError, "Refusing non-regular --config file"):
+                    bqaa_agy._validate_explicit_config_file(dir_cfg)
+
+        with self.subTest(case="symlink_swapped_in"):
+            link_cfg = _config("swap_to_link")
+            swapped: list[bool] = []
+            with _lstat_as_symlink_when(link_cfg, swapped), _deny_os_open(
+                link_cfg, on_open=lambda: swapped.append(True)
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "Refusing symlink or junction --config file"
+                ):
+                    bqaa_agy._validate_explicit_config_file(link_cfg)
+
+        with self.subTest(case="regular_file"):
+            denied_cfg = _config("denied")
+            with _deny_os_open(denied_cfg):
+                with self.assertRaisesRegex(
+                    ValueError, "Cannot read explicit --config file"
+                ) as ctx:
+                    bqaa_agy._validate_explicit_config_file(denied_cfg)
+            self.assertIsInstance(ctx.exception.__cause__, PermissionError)
+
+        with self.subTest(case="vanished"):
+            gone_cfg = _config("vanished")
+            with _deny_os_open(gone_cfg, on_open=gone_cfg.unlink):
+                with self.assertRaisesRegex(
+                    ValueError, "Cannot read explicit --config file"
+                ) as ctx:
+                    bqaa_agy._validate_explicit_config_file(gone_cfg)
+            self.assertIsInstance(ctx.exception.__cause__, PermissionError)
+
+    def test_bqaa_config_path_fails_closed_before_auth(self) -> None:
+        # A config file named by BQAA_CONFIG_PATH is as explicit as --config:
+        # it must never fall back to ambient GOOGLE_CLOUD_PROJECT and deploy.
+        ambient_env = {
+            "GOOGLE_CLOUD_PROJECT": "ambient-env-proj",
+            "BQAA_DATASET": "ambient_ds",
+            "BQAA_TABLE": "ambient_events",
+        }
+        missing_cfg = self.root / "env_missing.json"
+        malformed_cfg = self.root / "env_trailing_comma.json"
+        malformed_cfg.write_text(
+            '{"version": 1, "defaults": {"gcp_project": "demo-gcp",},}\n', encoding="utf-8"
+        )
+        array_cfg = self.root / "env_array.json"
+        array_cfg.write_text('["not", "an", "object"]\n', encoding="utf-8")
+        dir_cfg = self.root / "env_cfg_dir"
+        dir_cfg.mkdir()
+        for label, cfg_file, expected_frag in (
+            ("missing", missing_cfg, "not found"),
+            ("malformed", malformed_cfg, "invalid json"),
+            ("non_object", array_cfg, "json object"),
+            ("directory", dir_cfg, "non-regular"),
+        ):
+            for as_json in (True, False):
+                with self.subTest(case=label, json=as_json):
+                    self.server.requests.clear()
+                    proc = self._run_cli(
+                        ["init-views", "--json"] if as_json else ["init-views"],
+                        extra_env={**ambient_env, "BQAA_CONFIG_PATH": str(cfg_file)},
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                    self.assertEqual(self.server.requests, [])
+                    self.assertNotIn("Traceback", proc.stderr)
+                    if as_json:
+                        data = json.loads(proc.stdout)
+                        self.assertFalse(data["ok"])
+                        error = data["error"]
+                    else:
+                        error = proc.stderr
+                    self.assertIn("BQAA_CONFIG_PATH", error)
+                    self.assertIn(expected_frag, error.lower())
+
+        # A valid BQAA_CONFIG_PATH file is used as-is.
+        env_cfg = self.root / "env_valid.json"
+        env_cfg.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "defaults": {
+                        "gcp_project": "env-file-proj",
+                        "dataset": "env_file_ds",
+                        "table": "env_file_events",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.server.requests.clear()
+        proc_ok = self._run_cli(
+            ["init-views", "--json"], extra_env={"BQAA_CONFIG_PATH": str(env_cfg)}
+        )
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + proc_ok.stderr)
+        data_ok = json.loads(proc_ok.stdout)
+        self.assertTrue(data_ok["ok"])
+        self.assertEqual(data_ok["gcp_project"], "env-file-proj")
+        self.assertEqual(data_ok["raw_dataset"], "env_file_ds")
+        self.assertEqual(data_ok["table"], "env_file_events")
+        post_reqs = [r for r in self.server.requests if r["method"] == "POST"]
+        self.assertEqual(len(post_reqs), 5)
+        self.assertTrue(all(r["project"] == "env-file-proj" for r in post_reqs))
+
+        # --config still takes precedence over BQAA_CONFIG_PATH.
+        self.server.requests.clear()
+        proc_prec = self._run_cli(
+            ["init-views", "--config", str(env_cfg), "--dry-run", "--json"],
+            extra_env={"BQAA_CONFIG_PATH": str(missing_cfg)},
+        )
+        self.assertEqual(proc_prec.returncode, 0, proc_prec.stdout + proc_prec.stderr)
+        self.assertEqual(json.loads(proc_prec.stdout)["gcp_project"], "env-file-proj")
+        self.assertEqual(self.server.requests, [])
+
+        # A symlinked BQAA_CONFIG_PATH file is refused before auth/network.
+        # Kept last because unprivileged Windows may skip symlink creation.
+        link_cfg = self.root / "env_link.json"
+        _symlink_or_skip(self, env_cfg, link_cfg, target_is_directory=False)
+        self.addCleanup(_remove_symlink, link_cfg)
+        self.server.requests.clear()
+        proc_sym = self._run_cli(
+            ["init-views", "--json"],
+            extra_env={**ambient_env, "BQAA_CONFIG_PATH": str(link_cfg)},
+        )
+        self.assertEqual(proc_sym.returncode, 1, proc_sym.stdout + proc_sym.stderr)
+        self.assertEqual(self.server.requests, [])
+        self.assertIn("symlink", json.loads(proc_sym.stdout)["error"].lower())
+
+    def test_config_file_is_resolved_from_validated_contents(self) -> None:
+        # The config file is read once: what was validated is what is used,
+        # even if the file is replaced right after validation.
+        def _contents(gcp_project: str, dry_run: bool) -> str:
+            defaults = {
+                "gcp_project": gcp_project,
+                "dataset": "agent_analytics",
+                "table": "agent_events",
+                "dry_run": dry_run,
+            }
+            return json.dumps({"version": 1, "defaults": defaults})
+
+        real_validate = bqaa_agy._validate_explicit_config_file
+        (self.root / "tmp").mkdir(exist_ok=True)
+        for source in ("--config", "BQAA_CONFIG_PATH"):
+            with self.subTest(source=source):
+                cfg_file = self.root / f"validated_{source.strip('-').lower()}.json"
+                cfg_file.write_text(_contents("validated-proj", True), encoding="utf-8")
+                validated: list[Path] = []
+
+                def _validate_then_swap(
+                    path: Path,
+                    *a: Any,
+                    _cfg: Path = cfg_file,
+                    _seen: list[Path] = validated,
+                    **kw: Any,
+                ) -> Any:
+                    result = real_validate(path, *a, **kw)
+                    _seen.append(Path(path))
+                    _cfg.write_text(_contents("swapped-proj", False), encoding="utf-8")
+                    return result
+
+                env = {
+                    "BQAA_ACCESS_TOKEN": "test-loopback-token",
+                    "BQAA_BIGQUERY_API_BASE": self.server.base_url,
+                    "BQAA_SPOOL_DIR": str(self.spool_dir),
+                    "HOME": str(self.home),
+                    "TMPDIR": str(self.root / "tmp"),
+                }
+                if os.name == "nt":
+                    env["USERPROFILE"] = str(self.home)
+                    env["TEMP"] = str(self.root / "tmp")
+                    env["TMP"] = str(self.root / "tmp")
+                if source == "BQAA_CONFIG_PATH":
+                    env["BQAA_CONFIG_PATH"] = str(cfg_file)
+                args = argparse.Namespace(
+                    workspace=str(self.workspace),
+                    config=str(cfg_file) if source == "--config" else None,
+                    plugin_data=None,
+                    views_dataset=None,
+                    plugin_root=str(_PLUGIN_ROOT),
+                    dry_run=False,
+                    print_sql=False,
+                    json=True,
+                )
+                emitted: list[dict[str, Any]] = []
+                self.server.requests.clear()
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                    bqaa_agy, "_validate_explicit_config_file", side_effect=_validate_then_swap
+                ), mock.patch.object(
+                    bqaa_agy,
+                    "_emit",
+                    side_effect=lambda payload, _out=emitted, **_kw: _out.append(payload),
+                ):
+                    rc = bqaa_agy._cmd_init_views(args)
+                self.assertEqual(validated, [cfg_file])
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(emitted), 1)
+                self.assertEqual(emitted[0]["gcp_project"], "validated-proj")
+                self.assertTrue(emitted[0]["dry_run"])
+                self.assertEqual(self.server.requests, [])
+
     def test_empty_or_malformed_json_2xx_post_and_patch_rejected(self) -> None:
         self._write_config()
         valid_ref = {
@@ -1511,6 +1925,23 @@ class InitViewsCliAndRestTests(unittest.TestCase):
                 {"kind": "bigquery#dataset", "tableReference": valid_ref, "type": "VIEW"},
                 "unexpected resource kind",
             ),
+            ("missing_type", {"tableReference": valid_ref}, "expected VIEW"),
+            (
+                "table_id_only",
+                {"tableReference": {"tableId": "v_antigravity_events_dedup"}},
+                "missing tableReference.datasetId",
+            ),
+            (
+                "missing_project_id",
+                {
+                    "tableReference": {
+                        "datasetId": "agent_analytics",
+                        "tableId": "v_antigravity_events_dedup",
+                    },
+                    "type": "VIEW",
+                },
+                "missing tableReference.projectId",
+            ),
         )
         for label, resp_body, expected_err in bad_post_bodies:
             with self.subTest(post_case=label):
@@ -1527,9 +1958,26 @@ class InitViewsCliAndRestTests(unittest.TestCase):
                 self.assertEqual(data["views"][0]["status"], "error")
                 self.assertIn(expected_err, data["error"])
 
-        # Empty {}, non-VIEW, and mismatched projectId 200 responses on PATCH must also fail cleanly.
+        # Empty, partial, non-VIEW, and mismatched 200 responses on PATCH must also fail cleanly.
         for label, resp_body, expected_err in (
             ("patch_empty_dict", {}, "invalid tables.patch response body"),
+            ("patch_missing_type", {"tableReference": valid_ref}, "expected VIEW"),
+            (
+                "patch_table_id_only",
+                {"tableReference": {"tableId": "v_antigravity_events_dedup"}},
+                "missing tableReference.datasetId",
+            ),
+            (
+                "patch_missing_dataset_id",
+                {
+                    "tableReference": {
+                        "projectId": "demo-gcp",
+                        "tableId": "v_antigravity_events_dedup",
+                    },
+                    "type": "VIEW",
+                },
+                "missing tableReference.datasetId",
+            ),
             (
                 "patch_wrong_type",
                 {"tableReference": valid_ref, "type": "TABLE"},
@@ -1558,6 +2006,94 @@ class InitViewsCliAndRestTests(unittest.TestCase):
                 self.assertEqual(len(data["views"]), 1)
                 self.assertEqual(data["views"][0]["status"], "error")
                 self.assertIn(expected_err, data["error"])
+
+    def test_409_update_sends_if_match_with_the_get_etag(self) -> None:
+        self._write_config()
+        dataset, view = "agent_analytics", "v_antigravity_events_dedup"
+        ref = {"projectId": "demo-gcp", "datasetId": dataset, "tableId": view}
+
+        def _patches() -> list[dict[str, Any]]:
+            return [r for r in self.server.requests if r["method"] == "PATCH"]
+
+        # 1. The etag from the 409 GET is sent back as If-Match on the PATCH.
+        self.server.existing[(dataset, view)] = {
+            "type": "VIEW", "tableReference": ref, "etag": "etag-123=="
+        }
+        proc = self._run_cli(["init-views", "--json"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["views"][0]["status"], "updated")
+        self.assertEqual([r["if_match"] for r in _patches()], ["etag-123=="])
+
+        # 2. Without an etag (absent or empty) the PATCH carries no If-Match header.
+        # Clear the views that the previous run created so only one view is patched.
+        for no_etag in ({}, {"etag": ""}):
+            with self.subTest(no_etag=no_etag):
+                self.server.requests.clear()
+                self.server.existing.clear()
+                self.server.existing[(dataset, view)] = {
+                    "type": "VIEW", "tableReference": ref, **no_etag
+                }
+                proc_no_etag = self._run_cli(["init-views", "--json"])
+                self.assertEqual(
+                    proc_no_etag.returncode, 0, proc_no_etag.stdout + proc_no_etag.stderr
+                )
+                self.assertEqual([r["if_match"] for r in _patches()], [None])
+
+        # 3. The view changed after the GET: HTTP 412 is an error, never "updated".
+        self.server.requests.clear()
+        self.server.existing.clear()
+        self.server.existing[(dataset, view)] = {
+            "type": "VIEW", "tableReference": ref, "etag": "etag-new"
+        }
+        self.server.status_overrides[("GET", dataset, view)] = [
+            (200, {"type": "VIEW", "tableReference": ref, "etag": "etag-old"})
+        ]
+        proc_412 = self._run_cli(["init-views", "--json"])
+        self.assertEqual(proc_412.returncode, 1)
+        data_412 = json.loads(proc_412.stdout)
+        self.assertFalse(data_412["ok"])
+        self.assertEqual(len(data_412["views"]), 1)
+        self.assertEqual(data_412["views"][0]["status"], "error")
+        self.assertEqual(data_412["views"][0]["status_code"], 412)
+        self.assertIn("HTTP 412", data_412["error"])
+        self.assertEqual([r["if_match"] for r in _patches()], ["etag-old"])
+
+        # 4. An etag that is not a safe header value fails closed with no PATCH.
+        for bad_etag in ("bad\r\nX-Injected: 1", "has space", "\u00e9tag", 12345, " "):
+            with self.subTest(etag=repr(bad_etag)):
+                self.server.requests.clear()
+                self.server.existing.clear()
+                self.server.existing[(dataset, view)] = {
+                    "type": "VIEW", "tableReference": ref, "etag": bad_etag
+                }
+                proc_bad = self._run_cli(["init-views", "--json"])
+                self.assertEqual(proc_bad.returncode, 1)
+                data_bad = json.loads(proc_bad.stdout)
+                self.assertEqual(data_bad["views"][0]["status"], "error")
+                self.assertIn("invalid etag", data_bad["error"])
+                self.assertNotIn("X-Injected", proc_bad.stdout + proc_bad.stderr)
+                self.assertEqual(_patches(), [])
+
+        # 5. A 401 refresh retries the PATCH with the same If-Match header.
+        self.server.requests.clear()
+        self.server.existing[(dataset, view)] = {
+            "type": "VIEW", "tableReference": ref, "etag": "etag-123=="
+        }
+        self.server.status_overrides[("PATCH", dataset, view)] = [
+            (401, {"error": {"code": 401, "message": "Invalid Credentials"}})
+        ]
+        tokens = ["stale-token-1", "fresh-token-2"]
+        client = bigquery_rest.BigQueryRestClient(
+            token_provider=bigquery_rest.TokenProvider(token_fetcher=lambda: tokens.pop(0)),
+            api_base=self.server.base_url,
+        )
+        res, _ = client.create_or_update_view("demo-gcp", dataset, view, "SELECT 1")
+        self.assertEqual(res.status, "updated", res.error)
+        self.assertEqual([r["if_match"] for r in _patches()], ["etag-123==", "etag-123=="])
+        self.assertEqual(
+            [r["auth"] for r in _patches()],
+            ["Bearer stale-token-1", "Bearer fresh-token-2"],
+        )
 
     def test_unresolvable_plugin_root_preserves_json_output(self) -> None:
         self._write_config()

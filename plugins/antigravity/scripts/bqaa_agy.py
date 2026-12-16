@@ -696,15 +696,21 @@ def _resolve_config(
     *,
     config_path: Path,
     env: Mapping[str, str] | None = None,
+    global_config: Mapping[str, Any] | None = None,
 ) -> Any:
+    """Resolve layered config; ``global_config`` is pre-validated file content."""
     active_env = env if env is not None else os.environ
     config_mod = _import_sibling("config")
     if config_mod is not None and callable(getattr(config_mod, "resolve_config", None)):
+        extra: dict[str, Any] = {}
+        if global_config is not None:
+            extra["global_config"] = global_config
         return config_mod.resolve_config(
             workspace_paths=[str(workspace)],
             cwd=str(workspace),
             env=active_env,
             config_path=str(config_path),
+            **extra,
         )
 
     # Fallback resolver implementing spec precedence when config.py is absent.
@@ -722,7 +728,9 @@ def _resolve_config(
             "env" if has_env_spool else ("plugin_data" if has_plugin_data else "tmpdir")
         ),
     )
-    global_data = _load_global_config(config_path)
+    global_data = (
+        dict(global_config) if global_config is not None else _load_global_config(config_path)
+    )
     defaults = global_data.get("defaults") if isinstance(global_data.get("defaults"), dict) else {}
     projects = global_data.get("projects") if isinstance(global_data.get("projects"), dict) else {}
     allow_ws_dest = bool(global_data.get("allow_workspace_destination_override", False))
@@ -1698,11 +1706,13 @@ def _get_resolved_config(
     args: argparse.Namespace,
     workspace: Path,
     cfg_path: Path,
+    *,
+    global_config: Mapping[str, Any] | None = None,
 ) -> Any:
     cached = getattr(args, "_resolved_cfg", None)
-    if cached is not None:
+    if cached is not None and global_config is None:
         return cached
-    return _resolve_config(workspace, config_path=cfg_path)
+    return _resolve_config(workspace, config_path=cfg_path, global_config=global_config)
 
 
 def _spool_root_is_explicit(cfg: Any) -> bool:
@@ -2854,22 +2864,28 @@ def _safe_expanduser(raw: str, *, label: str) -> Path:
         raise ValueError(f"Invalid {label} path {raw!r}: {exc}") from exc
 
 
-def _validate_explicit_config_file(config_path: Path) -> None:
-    """Fail closed when an explicit ``--config`` path is missing or invalid.
+def _validate_explicit_config_file(
+    config_path: Path, *, label: str = "--config"
+) -> dict[str, Any]:
+    """Fail closed when an explicitly selected config file is missing or invalid.
 
     Rejects missing, unreadable, symlink/junction, non-regular, oversized
     (> 1 MiB), invalid UTF-8, deeply nested, malformed JSON, and non-object
     JSON files before any environment fallback, OAuth lookup, or network call.
+    ``label`` names the source (``--config`` or ``BQAA_CONFIG_PATH``) in errors.
+
+    Returns the parsed JSON object so callers resolve config from exactly the
+    bytes that were validated, without opening the file a second time.
     """
     try:
         st = os.lstat(config_path)
     except FileNotFoundError as exc:
         raise FileNotFoundError(
-            f"Explicit --config file not found: {config_path}"
+            f"Explicit {label} file not found: {config_path}"
         ) from exc
     except OSError as exc:
         raise ValueError(
-            f"Cannot inspect explicit --config file {config_path}: {exc}"
+            f"Cannot inspect explicit {label} file {config_path}: {exc}"
         ) from exc
 
     is_reparse = getattr(_bq_rest, "_is_reparse_or_junction", None)
@@ -2877,13 +2893,13 @@ def _validate_explicit_config_file(config_path: Path) -> None:
         callable(is_reparse) and is_reparse(config_path, st)
     ):
         raise ValueError(
-            f"Refusing symlink or junction --config file: {config_path}"
+            f"Refusing symlink or junction {label} file: {config_path}"
         )
     if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"Refusing non-regular --config file: {config_path}")
+        raise ValueError(f"Refusing non-regular {label} file: {config_path}")
     if st.st_size > _MAX_EXPLICIT_CONFIG_BYTES:
         raise ValueError(
-            f"Explicit --config file exceeds {_MAX_EXPLICIT_CONFIG_BYTES} bytes: {config_path}"
+            f"Explicit {label} file exceeds {_MAX_EXPLICIT_CONFIG_BYTES} bytes: {config_path}"
         )
 
     flags = (
@@ -2898,10 +2914,10 @@ def _validate_explicit_config_file(config_path: Path) -> None:
         fd = os.open(str(config_path), flags)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"Refusing non-regular --config file: {config_path}")
+            raise ValueError(f"Refusing non-regular {label} file: {config_path}")
         if info.st_size > _MAX_EXPLICIT_CONFIG_BYTES:
             raise ValueError(
-                f"Explicit --config file exceeds {_MAX_EXPLICIT_CONFIG_BYTES} bytes: {config_path}"
+                f"Explicit {label} file exceeds {_MAX_EXPLICIT_CONFIG_BYTES} bytes: {config_path}"
             )
         with os.fdopen(fd, "rb") as fh:
             fd = -1
@@ -2909,14 +2925,32 @@ def _validate_explicit_config_file(config_path: Path) -> None:
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.EMLINK):
             raise ValueError(
-                f"Refusing symlink --config file: {config_path}"
+                f"Refusing symlink {label} file: {config_path}"
             ) from exc
         if exc.errno == errno.EISDIR:
             raise ValueError(
-                f"Refusing non-regular --config file: {config_path}"
+                f"Refusing non-regular {label} file: {config_path}"
             ) from exc
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            # Windows os.open() fails with EACCES on a directory, e.g. one
+            # swapped in after the lstat above; re-check the entry.
+            try:
+                denied_st = os.lstat(config_path)
+            except OSError:
+                denied_st = None
+            if denied_st is not None:
+                if stat.S_ISLNK(denied_st.st_mode) or (
+                    callable(is_reparse) and is_reparse(config_path, denied_st)
+                ):
+                    raise ValueError(
+                        f"Refusing symlink or junction {label} file: {config_path}"
+                    ) from exc
+                if not stat.S_ISREG(denied_st.st_mode):
+                    raise ValueError(
+                        f"Refusing non-regular {label} file: {config_path}"
+                    ) from exc
         raise ValueError(
-            f"Cannot read explicit --config file {config_path}: {exc}"
+            f"Cannot read explicit {label} file {config_path}: {exc}"
         ) from exc
     finally:
         if fd is not None and fd >= 0:
@@ -2927,44 +2961,57 @@ def _validate_explicit_config_file(config_path: Path) -> None:
 
     if len(raw) > _MAX_EXPLICIT_CONFIG_BYTES:
         raise ValueError(
-            f"Explicit --config file exceeds {_MAX_EXPLICIT_CONFIG_BYTES} bytes: {config_path}"
+            f"Explicit {label} file exceeds {_MAX_EXPLICIT_CONFIG_BYTES} bytes: {config_path}"
         )
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(
-            f"Explicit --config file is not valid UTF-8 ({config_path}): {exc}"
+            f"Explicit {label} file is not valid UTF-8 ({config_path}): {exc}"
         ) from exc
 
     try:
         parsed = json.loads(text)
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise ValueError(
-            f"Explicit --config file contains invalid JSON ({config_path}): {exc}"
+            f"Explicit {label} file contains invalid JSON ({config_path}): {exc}"
         ) from exc
     if _exceeds_json_depth(parsed, _MAX_EXPLICIT_CONFIG_DEPTH):
         raise ValueError(
-            f"Explicit --config file contains invalid JSON ({config_path}): "
+            f"Explicit {label} file contains invalid JSON ({config_path}): "
             f"nesting depth exceeds {_MAX_EXPLICIT_CONFIG_DEPTH}"
         )
     if not isinstance(parsed, dict):
         raise ValueError(
-            f"Explicit --config file must contain a JSON object: {config_path}"
+            f"Explicit {label} file must contain a JSON object: {config_path}"
         )
+    return parsed
 
 
 def _cmd_init_views(args: argparse.Namespace) -> int:
     """Create or refresh the 5 canonical Antigravity BigQuery views in dependency order."""
     workspace = _normalize_workspace(args.workspace)
     raw_config_arg = getattr(args, "config", None)
+    env_config_path = os.environ.get("BQAA_CONFIG_PATH", "").strip()
+    validated_config: dict[str, Any] | None = None
     if raw_config_arg is not None:
         if not isinstance(raw_config_arg, str) or not raw_config_arg.strip():
             raise ValueError("--config must not be empty")
         cfg_path = _safe_expanduser(raw_config_arg, label="--config")
-        _validate_explicit_config_file(cfg_path)
+        validated_config = _validate_explicit_config_file(cfg_path)
+    elif env_config_path:
+        # A file named by BQAA_CONFIG_PATH is as explicit as --config: fail
+        # closed instead of falling back to ambient environment variables.
+        cfg_path = _safe_expanduser(env_config_path, label="BQAA_CONFIG_PATH")
+        validated_config = _validate_explicit_config_file(
+            cfg_path, label="BQAA_CONFIG_PATH"
+        )
     else:
         cfg_path = _global_config_path(None)
-    cfg = _get_resolved_config(args, workspace, cfg_path)
+    # Resolve from the validated contents so the file is never re-read.
+    cfg = _get_resolved_config(
+        args, workspace, cfg_path, global_config=validated_config
+    )
 
     gcp_project = getattr(cfg, "gcp_project", "")
     raw_dataset = getattr(cfg, "dataset", "")

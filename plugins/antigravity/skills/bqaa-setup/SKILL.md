@@ -41,11 +41,12 @@ Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the i
    Offline, `credentials_detected` passes only for a credential source the drainer will actually use: `BQAA_ACCESS_TOKEN`, an explicit `access_token_command` whose executable resolves, or (with no explicit command, the default) an Application Default Credentials file or `gcloud` on `PATH`. Pass `--live` to fetch a token through that same chain and verify BigQuery dataset/table reachability.
 
 4. **Create or refresh the 5 canonical analytics views in BigQuery**:
+   The raw `agent_events` table must exist before `init-views` runs, because BigQuery rejects a view whose source table is missing. Create it with an initial `flush` (step 5) once at least one event is spooled (with the default `"auto_create_table": true`, the first insert creates the table in an existing dataset), or pre-create it from `sql/agent_events_ddl.sql` in the plugin directory.
    ```bash
-   python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py init-views --workspace "$PWD" --dry-run
+   python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py init-views --workspace "$PWD" --dry-run --print-sql
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py init-views --workspace "$PWD"
    ```
-   Deploys `v_antigravity_events_dedup` into the configured raw dataset first, then creates or updates the 4 rollup views in dependency order (pass `--views-dataset <reporting_dataset>` to place the 4 rollup views in a separate Authorized Views reporting dataset). Refuses to overwrite an existing base `TABLE` on name collision.
+   `--dry-run --print-sql` renders the 5 view queries for review without OAuth or network calls. Deploys `v_antigravity_events_dedup` into the configured raw dataset first, then creates or updates the 4 rollup views in dependency order (pass `--views-dataset <reporting_dataset>` to place the 4 rollup views in a separate Authorized Views reporting dataset). Refuses to overwrite an existing base `TABLE` on name collision.
 
 5. **Flush pending spool files or replay dead-letter files**:
    ```bash
