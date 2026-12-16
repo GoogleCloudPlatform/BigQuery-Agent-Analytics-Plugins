@@ -20,6 +20,7 @@ import errno
 import hashlib
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -31,6 +32,17 @@ schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
 
 _MAX_SINGLE_LINE_BYTES = 4 * 1024 * 1024
 _UTF8_BOM = b"\xef\xbb\xbf"
+_LOWER_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _is_valid_event_id(value: Any) -> bool:
+  return (
+      isinstance(value, str)
+      and len(value) == 32
+      and all(ch in _LOWER_HEX_CHARS for ch in value)
+  )
+
+
 _CMD_EXIT_LINE_RE = re.compile(r"^Command exited with code (\d+)\.\s*$")
 _CMD_TIMESTAMP_HDR_RE = re.compile(r"^(?:Created|Completed)\s+At:\s+")
 _CMD_BODY_MARKERS = frozenset({
@@ -344,6 +356,61 @@ def _safe_int(value: Any, default: int = 0) -> int:
   return int(value)
 
 
+_MAX_INT64 = (1 << 63) - 1
+
+
+def _coerce_latency_int(value: Any) -> int | None:
+  """Coerces a numeric latency value to a bounded INT64 non-negative int."""
+  if isinstance(value, bool):
+    return None
+  if isinstance(value, int):
+    if value > _MAX_INT64:
+      return None
+    return max(0, value)
+  if isinstance(value, float):
+    if not math.isfinite(value) or value > _MAX_INT64:
+      return None
+    rounded = int(round(value))
+    if rounded > _MAX_INT64:
+      return None
+    return max(0, rounded)
+  return None
+
+
+def _extract_step_latency_ms(step: Mapping[str, Any]) -> dict[str, int] | None:
+  """Extracts explicit per-step latency metadata when present on a transcript step."""
+  raw_lat = step.get("latency_ms")
+  if isinstance(raw_lat, Mapping):
+    clean: dict[str, int] = {}
+    for k, v in raw_lat.items():
+      coerced = _coerce_latency_int(v)
+      if coerced is not None:
+        clean[str(k)] = coerced
+    if clean:
+      return clean
+  else:
+    coerced_lat = _coerce_latency_int(raw_lat)
+    if coerced_lat is not None:
+      return {"total_ms": coerced_lat}
+
+  coerced_dur = _coerce_latency_int(step.get("duration_ms"))
+  if coerced_dur is not None:
+    return {"total_ms": coerced_dur}
+
+  completed_raw = step.get("completed_at")
+  start_raw = step.get("started_at") or step.get("created_at")
+  if isinstance(completed_raw, str) and isinstance(start_raw, str):
+    start_dt = schema_mod.parse_iso_timestamp(start_raw)
+    end_dt = schema_mod.parse_iso_timestamp(completed_raw)
+    if start_dt is not None and end_dt is not None:
+      delta_ms = _coerce_latency_int(
+          (end_dt - start_dt).total_seconds() * 1000.0
+      )
+      if delta_ms is not None:
+        return {"total_ms": delta_ms}
+  return None
+
+
 def steps_to_rows(
     steps: list[dict[str, Any]],
     cfg: Any,
@@ -362,6 +429,8 @@ def steps_to_rows(
     pending_planner_tool_names: list[str] | None = None,
     planner_call_indices: list[int | None] | None = None,
     planner_call_inferred: list[bool] | None = None,
+    planner_call_latencies: Mapping[str | int, int | None] | None = None,
+    planner_fallback_event_ids: Mapping[str, str] | None = None,
     emitted_planner_meta: list[dict[str, int | None]] | None = None,
     hook_context: Mapping[str, Any] | None = None,
     writer_mode: str = "hook+transcript",
@@ -401,7 +470,25 @@ def steps_to_rows(
       )
     return cur_trace_id, cur_inv_id, cur_parent_span
 
-  def _convert_step(step: Mapping[str, Any]) -> dict[str, Any] | None:
+  last_unemitted_planner_pos: int | None = None
+  for pos, stp in enumerate(steps):
+    if not isinstance(stp, Mapping):
+      continue
+    if str(stp.get("type") or "").upper() != "PLANNER_RESPONSE":
+      continue
+    s_idx = stp.get("step_index")
+    if (
+        isinstance(s_idx, int)
+        and not isinstance(s_idx, bool)
+        and emitted_steps is not None
+        and s_idx in emitted_steps
+    ):
+      continue
+    last_unemitted_planner_pos = pos
+
+  def _convert_step(
+      step: Mapping[str, Any], step_pos: int = -1
+  ) -> dict[str, Any] | None:
     step_idx = step.get("step_index")
     has_int_idx = isinstance(step_idx, int) and not isinstance(step_idx, bool)
     if has_int_idx and emitted_steps is not None and step_idx in emitted_steps:
@@ -583,6 +670,60 @@ def steps_to_rows(
       if step.get("media"):
         attrs["media"] = step["media"]
 
+      planner_latency_ms: dict[str, int] | None = None
+      explicit_none_tombstone = False
+      if isinstance(planner_call_latencies, Mapping):
+        pos_key = f"pos:{step_pos}"
+        step_key = f"step:{step_idx}" if has_int_idx else ""
+        if pos_key in planner_call_latencies:
+          raw_pos_lat = planner_call_latencies[pos_key]
+          if raw_pos_lat is None:
+            explicit_none_tombstone = True
+          elif (
+              isinstance(raw_pos_lat, int)
+              and not isinstance(raw_pos_lat, bool)
+              and 0 <= raw_pos_lat <= _MAX_INT64
+          ):
+            planner_latency_ms = {"total_ms": raw_pos_lat}
+        elif step_key and step_key in planner_call_latencies:
+          raw_step_lat = planner_call_latencies[step_key]
+          if raw_step_lat is None:
+            explicit_none_tombstone = True
+          elif (
+              isinstance(raw_step_lat, int)
+              and not isinstance(raw_step_lat, bool)
+              and 0 <= raw_step_lat <= _MAX_INT64
+          ):
+            planner_latency_ms = {"total_ms": raw_step_lat}
+        elif call_index_val is not None and not call_index_inferred:
+          raw_call_lat = planner_call_latencies.get(str(call_index_val))
+          if raw_call_lat is None:
+            raw_call_lat = planner_call_latencies.get(call_index_val)
+          if (
+              isinstance(raw_call_lat, int)
+              and not isinstance(raw_call_lat, bool)
+              and 0 <= raw_call_lat <= _MAX_INT64
+          ):
+            planner_latency_ms = {"total_ms": raw_call_lat}
+        elif step_pos == last_unemitted_planner_pos:
+          raw_unidx_lat = planner_call_latencies.get("_")
+          if (
+              isinstance(raw_unidx_lat, int)
+              and not isinstance(raw_unidx_lat, bool)
+              and 0 <= raw_unidx_lat <= _MAX_INT64
+          ):
+            planner_latency_ms = {"total_ms": raw_unidx_lat}
+            if isinstance(planner_call_latencies, dict):
+              planner_call_latencies.pop("_", None)
+      if planner_latency_ms is None and not explicit_none_tombstone:
+        planner_latency_ms = _extract_step_latency_ms(step)
+      if isinstance(planner_fallback_event_ids, Mapping):
+        fb_eid = planner_fallback_event_ids.get(f"pos:{step_pos}")
+        if not fb_eid and has_int_idx:
+          fb_eid = planner_fallback_event_ids.get(f"step:{step_idx}")
+        if _is_valid_event_id(fb_eid):
+          attrs["fallback_event_id"] = fb_eid
+
       row = schema_mod.make_row(
           event_type=event_type,
           session_id=conversation_id,
@@ -592,6 +733,7 @@ def steps_to_rows(
           parent_span_id=p_span,
           content=content_obj,
           attributes=attrs,
+          latency_ms=planner_latency_ms,
           status="ERROR" if is_err else "OK",
           error_message=err_str or None,
           event_id=schema_mod.deterministic_event_id(
@@ -787,11 +929,11 @@ def steps_to_rows(
 
     return None
 
-  for step in steps:
+  for step_pos, step in enumerate(steps):
     if not isinstance(step, Mapping):
       continue
     try:
-      row = _convert_step(step)
+      row = _convert_step(step, step_pos)
       if row is not None:
         rows.append(row)
     except Exception:

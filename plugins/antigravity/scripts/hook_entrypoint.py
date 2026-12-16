@@ -26,6 +26,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
 import time
@@ -1320,6 +1321,215 @@ def _record_emitted_planner_calls(
         s_idx = row_attrs.get("step_index")
         if isinstance(s_idx, int) and not isinstance(s_idx, bool) and s_idx >= 0:
           emitted_planner_step_calls[str(s_idx)] = c_idx
+
+
+_MAX_INT64 = (1 << 63) - 1
+
+
+def _planner_field_is_truncated(raw_trunc: Any, names: tuple[str, ...]) -> bool:
+  if not raw_trunc:
+    return False
+  if isinstance(raw_trunc, (list, tuple, set, frozenset)):
+    return any(
+        isinstance(item, str) and item.strip().lower() in names
+        for item in raw_trunc
+    )
+  if isinstance(raw_trunc, Mapping):
+    return any(
+        isinstance(k, str) and k.strip().lower() in names and bool(v)
+        for k, v in raw_trunc.items()
+    )
+  if isinstance(raw_trunc, str):
+    return raw_trunc.strip().lower() in names
+  return bool(raw_trunc)
+
+
+def _planner_step_text_field(step_obj: Mapping[str, Any]) -> str:
+  for key in ("content", "response", "text"):
+    val = str(step_obj.get(key) or "")
+    if val:
+      return val
+  return ""
+
+
+def _planner_strip_trunc_marker(
+    text: str, *, field_truncated: bool
+) -> tuple[str, bool]:
+  if text.endswith("...[TRUNCATED]"):
+    return text[: -len("...[TRUNCATED]")].rstrip(), True
+  if field_truncated:
+    if text.endswith("..."):
+      return text[:-3].rstrip(), True
+    return text, True
+  return text, False
+
+
+_REDACTED_MARKER_RE = re.compile(r"\[REDACTED(?::[^\]]+)?\]")
+
+
+def _normalize_redacted_text(text: str, sanitize_mod: Any) -> str:
+  red = str(sanitize_mod.redact_text(text))
+  return _REDACTED_MARKER_RE.sub("[REDACTED]", red)
+
+
+def _error_text_matches_output(
+    err_text: str,
+    exp_out: str,
+    *,
+    exp_truncated: bool = False,
+    sanitize_mod: Any = None,
+) -> bool:
+  if not err_text or not exp_out:
+    return False
+  if _planner_text_matches(
+      err_text,
+      exp_out,
+      step_truncated=False,
+      exp_truncated=exp_truncated,
+      sanitize_mod=sanitize_mod,
+  ):
+    return True
+  candidates: list[tuple[str, str]] = [(err_text, exp_out)]
+  if sanitize_mod is not None:
+    red_err = _normalize_redacted_text(err_text, sanitize_mod)
+    red_exp = _normalize_redacted_text(exp_out, sanitize_mod)
+    if red_err and red_exp:
+      candidates.append((red_err, red_exp))
+  for cand_err, cand_exp in candidates:
+    if len(_REDACTED_MARKER_RE.sub("", cand_err).strip()) < 8:
+      continue
+    if len(cand_exp) > len(cand_err) + 64:
+      continue
+    if cand_exp.startswith(cand_err):
+      return True
+    if cand_err in cand_exp and cand_exp.lstrip().lower().startswith(
+        ("error", "failed", "exception", "llm error", "api error", "[error]")
+    ):
+      return True
+  return False
+
+
+def _planner_text_matches(
+    step_text: str,
+    exp_text: str,
+    *,
+    step_truncated: bool,
+    exp_truncated: bool = False,
+    sanitize_mod: Any = None,
+) -> bool:
+  if step_text == exp_text:
+    return True
+  if not step_text or not exp_text:
+    return False
+  candidates: list[tuple[str, str]] = [(step_text, exp_text)]
+  if sanitize_mod is not None:
+    red_step = _normalize_redacted_text(step_text, sanitize_mod)
+    red_exp = _normalize_redacted_text(exp_text, sanitize_mod)
+    if red_step == red_exp:
+      return True
+    candidates.append((red_step, red_exp))
+  for s_cand, e_cand in candidates:
+    step_stem, step_is_trunc = _planner_strip_trunc_marker(
+        s_cand, field_truncated=step_truncated
+    )
+    exp_stem, exp_is_trunc = _planner_strip_trunc_marker(
+        e_cand, field_truncated=exp_truncated
+    )
+    if (
+        step_is_trunc
+        and len(step_stem) >= 16
+        and exp_stem.startswith(step_stem)
+    ):
+      return True
+    if (
+        exp_is_trunc
+        and len(exp_stem) >= 16
+        and step_stem.startswith(exp_stem)
+    ):
+      return True
+  return False
+
+
+def _planner_step_contradicts_post(
+    step_obj: Mapping[str, Any],
+    *,
+    model_output: str = "",
+    model_thinking: str = "",
+    model_name: str = "",
+    output_truncated: bool = False,
+    thinking_truncated: bool = False,
+    sanitize_mod: Any = None,
+) -> bool:
+  """Returns True when a PLANNER_RESPONSE step contradicts a PostInvocation payload."""
+  s_model = str(step_obj.get("model") or "").strip()
+  exp_model = model_name.strip()
+  if s_model and exp_model and s_model != exp_model:
+    return True
+  raw_trunc = step_obj.get("truncated_fields")
+  content_trunc = _planner_field_is_truncated(
+      raw_trunc, ("content", "response", "text")
+  )
+  thinking_trunc = _planner_field_is_truncated(raw_trunc, ("thinking",))
+  s_content = _planner_step_text_field(step_obj)
+  s_thinking = str(step_obj.get("thinking") or "")
+  is_error_step = (
+      str(step_obj.get("status") or "").strip().upper() in ("ERROR", "INVALID")
+      or bool(step_obj.get("error"))
+  )
+  exp_out = model_output.strip()
+  exp_think = model_thinking.strip()
+  if exp_out:
+    err_exempt = False
+    if is_error_step and not s_content.strip():
+      s_err = str(step_obj.get("error") or "").strip()
+      err_exempt = bool(
+          s_err
+          and _error_text_matches_output(
+              s_err,
+              exp_out,
+              exp_truncated=output_truncated,
+              sanitize_mod=sanitize_mod,
+          )
+      )
+    if (
+        not err_exempt
+        and not content_trunc
+        and not _planner_text_matches(
+            s_content.strip(),
+            exp_out,
+            step_truncated=False,
+            exp_truncated=output_truncated,
+            sanitize_mod=sanitize_mod,
+        )
+    ):
+      return True
+    if (
+        not thinking_trunc
+        and exp_think
+        and s_thinking.strip()
+        and not _planner_text_matches(
+            s_thinking.strip(),
+            exp_think,
+            step_truncated=False,
+            exp_truncated=thinking_truncated,
+            sanitize_mod=sanitize_mod,
+        )
+    ):
+      return True
+    return False
+  if exp_think:
+    if s_content.strip():
+      return True
+    if not thinking_trunc and not _planner_text_matches(
+        s_thinking.strip(),
+        exp_think,
+        step_truncated=False,
+        exp_truncated=thinking_truncated,
+        sanitize_mod=sanitize_mod,
+    ):
+      return True
+    return False
+  return False
 
 
 def _planner_call_indices_for_steps(
@@ -3631,6 +3841,20 @@ def handle_hook(
                 if p_idx_s is not None:
                   emitted_steps.add(p_idx_s)
                   emitted_planner_steps.add(p_idx_s)
+                matched_fb_c = matched_rec.get("c")
+                supp_call = (
+                    matched_fb_c
+                    if isinstance(matched_fb_c, int)
+                    and not isinstance(matched_fb_c, bool)
+                    and matched_fb_c >= 0
+                    else step_c
+                )
+                _pop_matching_fallback_latency(
+                    p_step,
+                    cur_inv_id=p_inv,
+                    target_call=supp_call,
+                    pop_on_suppress=True,
+                )
                 continue
         steps_for_rows.append(p_step)
       return steps_for_rows
@@ -3644,6 +3868,7 @@ def handle_hook(
         allow_missing_tx: bool = False,
         emitted_meta_out: list[dict[str, int | None]] | None = None,
         extra_completed_calls: list[dict[str, Any]] | None = None,
+        prior_call_latencies: Mapping[str, int] | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
       if not steps or not prev_stopped:
         return steps, 0
@@ -3716,6 +3941,11 @@ def handle_hook(
           prev_stopped=prev_stopped,
           extra_completed_calls=extra_completed_calls,
       )
+      base_prior_latencies = (
+          prior_call_latencies
+          if prior_call_latencies is not None
+          else llm_call_latencies
+      )
       prior_meta: list[dict[str, int | None]] = []
       prior_inferred: list[bool] = []
       prior_call_indices: list[int] = (
@@ -3730,6 +3960,20 @@ def handle_hook(
           if (not prev_tx and steps_for_rows)
           else []
       )
+      prior_fb_eids: dict[str, str] = {}
+      effective_prior_latencies: dict[str, int | None]
+      if steps_for_rows:
+        effective_prior_latencies, _ = _resolve_planner_step_latencies(
+            steps_for_rows,
+            dict(base_prior_latencies),
+            cur_inv_id=p_inv,
+            assigned_call_indices=prior_call_indices,
+            assigned_call_inferred=prior_inferred,
+            strict_call_assignment=False,
+            fallback_eids_out=prior_fb_eids,
+        )
+      else:
+        effective_prior_latencies = {}
       prior_rows = (
           transcript_mod.steps_to_rows(
               steps_for_rows,
@@ -3746,6 +3990,8 @@ def handle_hook(
               pending_planner_tool_names=pending_planner_tool_names,
               planner_call_indices=prior_call_indices,
               planner_call_inferred=prior_inferred,
+              planner_call_latencies=effective_prior_latencies,
+              planner_fallback_event_ids=prior_fb_eids,
               emitted_planner_meta=prior_meta,
               hook_context=payload,
           )
@@ -3785,6 +4031,10 @@ def handle_hook(
       rows.extend(prior_rows)
       if emitted_meta_out is not None and prior_meta:
         emitted_meta_out.extend(prior_meta)
+      if p_inv:
+        llm_fallback_latencies[:] = [
+            fb for fb in llm_fallback_latencies if fb.get("i") != p_inv
+        ]
       max_step = 0
       for s in prior_steps:
         s_idx = state_mod._sanitize_step_index(s.get("step_index"))
@@ -3807,6 +4057,1345 @@ def handle_hook(
         st.get("llm_call_bounds")
     )
     st["llm_call_bounds"] = llm_call_bounds
+    llm_call_start_ms: dict[str, int] = state_mod._sanitize_llm_call_start_ms(
+        st.get("llm_call_start_ms")
+    )
+    st["llm_call_start_ms"] = llm_call_start_ms
+    llm_call_latencies: dict[str, int] = state_mod._sanitize_llm_call_latencies(
+        st.get("llm_call_latencies")
+    )
+    st["llm_call_latencies"] = llm_call_latencies
+    llm_fallback_latencies: list[dict[str, Any]] = (
+        state_mod._sanitize_llm_fallback_latencies(
+            st.get("llm_fallback_latencies"), privacy_mode=cfg.privacy_mode
+        )
+    )
+    st["llm_fallback_latencies"] = llm_fallback_latencies
+    st["pending_unindexed_empty_calls"] = (
+        state_mod._sanitize_pending_unindexed_empty_calls(
+            st.get("pending_unindexed_empty_calls")
+        )
+    )
+    st["unindexed_post_latched"] = bool(
+        st.get("unindexed_post_latched") is True
+    )
+    st["tool_since_last_post"] = bool(
+        st.get("tool_since_last_post") is True
+    )
+    st["turn_seen_user_input"] = bool(st.get("turn_seen_user_input") is True)
+
+    def _record_llm_call_start(call_num: int | None) -> None:
+      st["unindexed_post_latched"] = False
+      st["tool_since_last_post"] = False
+      if now_ms <= 0 or now_ms > _MAX_INT64:
+        return
+      if call_num is not None:
+        llm_call_start_ms.setdefault(str(call_num), now_ms)
+      else:
+        llm_call_latencies.pop("_", None)
+        llm_call_start_ms.setdefault("_", now_ms)
+
+    def _record_fallback_latency(
+        *,
+        inv_id_val: str,
+        call_idx: int | None,
+        out_text: str,
+        think_text: str,
+        model_val: str,
+        lat_ms: int | None,
+        is_new: bool,
+        is_error_like: bool = False,
+    ) -> dict[str, Any] | None:
+      if (
+          not inv_id_val
+          or (
+              lat_ms is not None
+              and (
+                  isinstance(lat_ms, bool)
+                  or not isinstance(lat_ms, int)
+                  or not (0 <= lat_ms <= _MAX_INT64)
+              )
+          )
+          or not (out_text.strip() or think_text.strip())
+      ):
+        return None
+      f_sig, o_sig = _content_sigs(
+          out_text,
+          think_text,
+          privacy_mode=cfg.privacy_mode,
+          sanitize_mod=state_mod.sanitize_mod,
+      )
+      if not f_sig:
+        return None
+      c_val = call_idx if call_idx is not None else -1
+      rec: dict[str, Any] = {
+          "i": inv_id_val[:128],
+          "c": c_val,
+          "f": f_sig,
+          "lat": lat_ms,
+      }
+      if o_sig:
+        rec["o"] = o_sig
+      m_clean = model_val.strip()[:64]
+      if m_clean:
+        rec["m"] = m_clean
+      if is_error_like:
+        rec["e"] = True
+      if not is_new:
+        for existing in llm_fallback_latencies:
+          if (
+              existing.get("i") == rec["i"]
+              and existing.get("c") == c_val
+              and existing.get("f") == f_sig
+              and existing.get("o") == rec.get("o")
+          ):
+            return existing
+      llm_fallback_latencies.append(rec)
+      if len(llm_fallback_latencies) > state_mod._MAX_LLM_FALLBACK_LATENCIES:
+        del llm_fallback_latencies[: -state_mod._MAX_LLM_FALLBACK_LATENCIES]
+      return rec
+
+    def _extract_valid_fb_lat(fb_obj: Mapping[str, Any]) -> int | None:
+      lat_val = fb_obj.get("lat")
+      if (
+          isinstance(lat_val, int)
+          and not isinstance(lat_val, bool)
+          and 0 <= lat_val <= _MAX_INT64
+      ):
+        return lat_val
+      return None
+
+    def _extract_valid_fb_eid(fb_obj: Mapping[str, Any]) -> str | None:
+      eid_val = fb_obj.get("eid")
+      if state_mod._is_valid_event_id(eid_val):
+        return eid_val
+      return None
+
+    def _fallback_matches_sigs(
+        fb: Mapping[str, Any],
+        *,
+        s_full: str,
+        s_out: str,
+        has_thinking: bool,
+        s_model: str,
+        target_call: int | None,
+        is_prior_bucket: bool,
+        require_prior_turn: bool,
+    ) -> bool:
+      is_meta_only = cfg.privacy_mode == "metadata_only"
+      fb_f = str(fb.get("f") or "")
+      fb_is_bytes = is_meta_only or fb_f.startswith("bytes:")
+      if fb_is_bytes and is_prior_bucket and not require_prior_turn:
+        return False
+      fb_m = str(fb.get("m") or "")
+      if s_model and fb_m and s_model != fb_m:
+        return False
+      fb_c = fb.get("c", -1)
+      if target_call is not None:
+        if fb_is_bytes:
+          if (
+              not isinstance(fb_c, int)
+              or isinstance(fb_c, bool)
+              or fb_c != target_call
+          ):
+            return False
+        elif (
+            isinstance(fb_c, int)
+            and not isinstance(fb_c, bool)
+            and fb_c >= 0
+            and fb_c != target_call
+            and not is_prior_bucket
+        ):
+          return False
+      return bool(
+          (s_full and fb_f == s_full)
+          or (not has_thinking and s_out and fb.get("o") == s_out)
+      )
+
+    def _step_fallback_sig_spec(
+        step: Mapping[str, Any],
+    ) -> tuple[list[tuple[str, str]], bool, str, bool, str]:
+      s_content = _planner_step_text_field(step)
+      s_thinking = str(step.get("thinking") or "")
+      s_model = str(step.get("model") or "").strip()
+      has_thinking = bool(s_thinking.strip())
+      if s_content.strip() or has_thinking:
+        s_full, s_out = _content_sigs(
+            s_content,
+            s_thinking,
+            privacy_mode=cfg.privacy_mode,
+            sanitize_mod=state_mod.sanitize_mod,
+        )
+        sig_key = f"c:{s_full}" if s_full else ""
+        return [(s_full, s_out)], False, sig_key, has_thinking, s_model
+      is_err_s = (
+          str(step.get("status") or "").strip().upper() in ("ERROR", "INVALID")
+          or bool(step.get("error"))
+      )
+      s_err = str(step.get("error") or "").strip() if is_err_s else ""
+      if not s_err:
+        return [], False, "", False, s_model
+      err_cands: list[str] = [s_err, f"Error: {s_err}"]
+      if s_err.lower().startswith("error:") and s_err[6:].strip():
+        err_cands.append(s_err[6:].strip())
+      seen_ep: set[tuple[str, str]] = set()
+      sig_pairs: list[tuple[str, str]] = []
+      for cand_txt in err_cands:
+        ep = _content_sigs(
+            cand_txt,
+            "",
+            privacy_mode=cfg.privacy_mode,
+            sanitize_mod=state_mod.sanitize_mod,
+        )
+        if ep not in seen_ep:
+          seen_ep.add(ep)
+          sig_pairs.append(ep)
+      err_sig_parts = sorted({p[0] for p in sig_pairs if p[0]})
+      sig_key = f"e:{'|'.join(err_sig_parts)}" if err_sig_parts else ""
+      return sig_pairs, True, sig_key, False, s_model
+
+    def _matching_fallback_indices_by_bucket(
+        step: Mapping[str, Any],
+        *,
+        cur_inv_id: str,
+        prefer_prior_turn: bool = False,
+        target_call: int | None = None,
+        require_prior_turn: bool = False,
+    ) -> tuple[list[int], bool]:
+      if not llm_fallback_latencies:
+        return [], False
+      sig_pairs, is_err_step_fb, _, has_thinking, s_model = (
+          _step_fallback_sig_spec(step)
+      )
+      if not sig_pairs:
+        return [], False
+      is_meta_only = cfg.privacy_mode == "metadata_only"
+      all_idxs = list(range(len(llm_fallback_latencies)))
+      prior_idxs = [
+          i for i in all_idxs if llm_fallback_latencies[i].get("i") != cur_inv_id
+      ]
+      same_idxs = [
+          i for i in all_idxs if llm_fallback_latencies[i].get("i") == cur_inv_id
+      ]
+      if require_prior_turn:
+        buckets: list[tuple[list[int], bool]] = [(prior_idxs, True)]
+      elif prefer_prior_turn:
+        buckets = [(prior_idxs, True), (same_idxs, False)]
+      else:
+        buckets = [(same_idxs, False)]
+      for bucket_idxs, is_prior_b in buckets:
+        matched_idxs = [
+            idx
+            for idx in bucket_idxs
+            if (
+                not is_err_step_fb
+                or not (
+                    is_meta_only
+                    or str(llm_fallback_latencies[idx].get("f") or "").startswith(
+                        "bytes:"
+                    )
+                )
+                or llm_fallback_latencies[idx].get("e") is True
+            )
+            and any(
+                _fallback_matches_sigs(
+                    llm_fallback_latencies[idx],
+                    s_full=sf_p,
+                    s_out=so_p,
+                    has_thinking=has_thinking,
+                    s_model=s_model,
+                    target_call=target_call,
+                    is_prior_bucket=is_prior_b,
+                    require_prior_turn=require_prior_turn,
+                )
+                for sf_p, so_p in sig_pairs
+            )
+        ]
+        if matched_idxs:
+          return matched_idxs, is_prior_b
+      return [], False
+
+    def _matching_same_turn_fallback_indices(
+        step: Mapping[str, Any],
+        *,
+        cur_inv_id: str,
+        target_call: int | None = None,
+    ) -> list[int]:
+      matched_idxs, _ = _matching_fallback_indices_by_bucket(
+          step,
+          cur_inv_id=cur_inv_id,
+          prefer_prior_turn=False,
+          target_call=target_call,
+          require_prior_turn=False,
+      )
+      return matched_idxs
+
+    def _pop_matching_fallback_latency(
+        step: Mapping[str, Any],
+        *,
+        cur_inv_id: str,
+        prefer_prior_turn: bool = False,
+        target_call: int | None = None,
+        require_prior_turn: bool = False,
+        expected_matches: int = 1,
+        pop_on_suppress: bool = False,
+        allow_fifo_staggered: bool = False,
+    ) -> tuple[bool, int | None, str | None]:
+      if not llm_fallback_latencies:
+        return False, None, None
+      is_meta_only = cfg.privacy_mode == "metadata_only"
+      matched_idxs, is_prior_b = _matching_fallback_indices_by_bucket(
+          step,
+          cur_inv_id=cur_inv_id,
+          prefer_prior_turn=prefer_prior_turn,
+          target_call=target_call,
+          require_prior_turn=require_prior_turn,
+      )
+      if not matched_idxs:
+        return False, None, None
+      if pop_on_suppress:
+        popped_fb = llm_fallback_latencies.pop(matched_idxs[0])
+        return True, None, _extract_valid_fb_eid(popped_fb)
+      if expected_matches > len(matched_idxs):
+        return True, None, None
+      if len(matched_idxs) == 1:
+        matched_fb = llm_fallback_latencies.pop(matched_idxs[0])
+        return (
+            True,
+            _extract_valid_fb_lat(matched_fb),
+            _extract_valid_fb_eid(matched_fb),
+        )
+      if expected_matches > 1 and len(matched_idxs) == expected_matches:
+        matched_fb = llm_fallback_latencies.pop(matched_idxs[0])
+        return (
+            True,
+            _extract_valid_fb_lat(matched_fb),
+            _extract_valid_fb_eid(matched_fb),
+        )
+      if (
+          allow_fifo_staggered
+          and not is_meta_only
+          and not is_prior_b
+          and target_call is not None
+          and all(
+              _extract_valid_fb_lat(llm_fallback_latencies[i]) is not None
+              for i in matched_idxs
+          )
+      ):
+        matched_fb = llm_fallback_latencies.pop(matched_idxs[0])
+        return (
+            True,
+            _extract_valid_fb_lat(matched_fb),
+            _extract_valid_fb_eid(matched_fb),
+        )
+      return True, None, None
+
+    def _resolve_planner_step_latencies(
+        steps: list[dict[str, Any]],
+        base_latencies: Mapping[str, int] | None,
+        *,
+        cur_inv_id: str,
+        assigned_call_indices: list[int | None] | None = None,
+        assigned_call_inferred: list[bool] | None = None,
+        strict_call_assignment: bool = True,
+        explicit_call_num: int | None = None,
+        is_post_invocation: bool = False,
+        was_new_measurement: bool = False,
+        model_output: str = "",
+        model_thinking: str = "",
+        model_name: str = "",
+        output_truncated: bool = False,
+        thinking_truncated: bool = False,
+        prior_turn_fallback_only_before_user: bool = False,
+        is_pre_inv_before_append: bool = False,
+        diag_out: dict[str, bool] | None = None,
+        fallback_eids_out: dict[str, str] | None = None,
+    ) -> tuple[dict[str, int | None], bool]:
+      effective: dict[str, int | None] = {}
+      is_meta_only = cfg.privacy_mode == "metadata_only"
+      is_cur_turn_inv = bool(
+          cur_inv_id and cur_inv_id == str(st.get("invocation_id") or "")
+      )
+      was_turn_seen_user_input = bool(st.get("turn_seen_user_input", False))
+      turn_uh = str(st.get("turn_user_hash") or "")
+      prior_pending = list(pending_hook_user_hashes)
+      if not is_pre_inv_before_append and turn_uh:
+        for p_idx in range(len(prior_pending) - 1, -1, -1):
+          if prior_pending[p_idx] == turn_uh:
+            prior_pending.pop(p_idx)
+            break
+
+      def _set_fb_eid(pos_key: str, fb_eid: str | None) -> None:
+        if fallback_eids_out is not None and fb_eid:
+          fallback_eids_out[pos_key] = fb_eid
+
+      seen_cur_turn_user = was_turn_seen_user_input
+      cur_turn_user_pos: int | None = None
+      has_cur_turn_user = False
+      unhooked_new_user_pos: int | None = None
+      error_message_positions: list[int] = []
+      for pos, st_obj in enumerate(steps):
+        stype_u = str(st_obj.get("type") or "").upper()
+        if stype_u == "ERROR_MESSAGE":
+          error_message_positions.append(pos)
+          continue
+        if stype_u != "USER_INPUT":
+          continue
+        u_idx = st_obj.get("step_index")
+        if (
+            isinstance(u_idx, int)
+            and not isinstance(u_idx, bool)
+            and u_idx in emitted_steps
+        ):
+          continue
+        u_txt = str(st_obj.get("content") or "")
+        u_norm = transcript_mod.extract_user_request_text(u_txt)
+        u_hash = transcript_mod.user_input_hash(u_norm) if u_norm else ""
+        if u_hash and u_hash in prior_pending:
+          prior_pending.remove(u_hash)
+          continue
+        is_unhooked_u = bool(
+            is_cur_turn_inv
+            and not is_pre_inv_before_append
+            and (
+                seen_cur_turn_user
+                or (
+                    is_post_invocation
+                    and not was_new_measurement
+                    and bool(turn_uh)
+                    and u_hash != turn_uh
+                )
+            )
+        )
+        if is_unhooked_u:
+          if unhooked_new_user_pos is None:
+            unhooked_new_user_pos = pos
+        else:
+          cur_turn_user_pos = pos
+          has_cur_turn_user = True
+          seen_cur_turn_user = True
+      if has_cur_turn_user and is_cur_turn_inv:
+        st["turn_seen_user_input"] = True
+
+      awaiting_cur_turn_user = bool(
+          prior_turn_fallback_only_before_user
+          and cur_inv_id
+          and int(st.get("invocation_num") or 0) > 1
+          and turn_uh
+          and (is_pre_inv_before_append or turn_uh in pending_hook_user_hashes)
+          and cur_turn_user_pos is None
+          and not was_turn_seen_user_input
+      )
+
+      def _has_error_message_before(
+          pos_limit: int,
+          *,
+          is_prior_segment: bool = False,
+          target_call: int | None = None,
+      ) -> bool:
+        seg_floor = (
+            -1
+            if is_prior_segment or cur_turn_user_pos is None
+            else cur_turn_user_pos
+        )
+        for ep in error_message_positions:
+          if not (seg_floor < ep < pos_limit):
+            continue
+          if target_call is not None:
+            em_c = steps[ep].get("call_index")
+            if (
+                isinstance(em_c, int)
+                and not isinstance(em_c, bool)
+                and em_c >= 0
+                and em_c != target_call
+            ):
+              continue
+          return True
+        return False
+
+      def _consume_error_message(ep: int) -> None:
+        if unhooked_new_user_pos is not None and ep > unhooked_new_user_pos:
+          return
+        em_before_user = bool(
+            prior_turn_fallback_only_before_user
+            and cur_turn_user_pos is not None
+            and ep < cur_turn_user_pos
+        )
+        em_is_prior = bool(em_before_user or awaiting_cur_turn_user)
+        em_obj = steps[ep]
+        raw_em_call = em_obj.get("call_index")
+        if (
+            isinstance(raw_em_call, int)
+            and not isinstance(raw_em_call, bool)
+            and raw_em_call >= 0
+        ):
+          if not em_is_prior:
+            if isinstance(base_latencies, dict):
+              base_latencies.pop(str(raw_em_call), None)
+            llm_fallback_latencies[:] = [
+                fb
+                for fb in llm_fallback_latencies
+                if not (
+                    fb.get("i") == cur_inv_id and fb.get("c") == raw_em_call
+                )
+            ]
+          else:
+            llm_fallback_latencies[:] = [
+                fb
+                for fb in llm_fallback_latencies
+                if not (
+                    fb.get("i") != cur_inv_id and fb.get("c") == raw_em_call
+                )
+            ]
+          return
+        em_err_str = str(em_obj.get("error") or em_obj.get("content") or "")
+        em_idxs: list[int] = []
+        if em_err_str.strip():
+          em_idxs, _ = _matching_fallback_indices_by_bucket(
+              {"status": "ERROR", "error": em_err_str, "content": ""},
+              cur_inv_id=cur_inv_id,
+              require_prior_turn=em_is_prior,
+              prefer_prior_turn=False,
+          )
+        if em_idxs:
+          for d_idx in sorted(em_idxs, reverse=True):
+            popped_em_fb = llm_fallback_latencies.pop(d_idx)
+            popped_em_c = popped_em_fb.get("c")
+            if (
+                not em_is_prior
+                and isinstance(base_latencies, dict)
+                and isinstance(popped_em_c, int)
+                and not isinstance(popped_em_c, bool)
+                and popped_em_c >= 0
+            ):
+              base_latencies.pop(str(popped_em_c), None)
+        elif not em_is_prior:
+          llm_fallback_latencies[:] = [
+              fb
+              for fb in llm_fallback_latencies
+              if not (
+                  fb.get("i") == cur_inv_id
+                  and fb.get("c") == -1
+                  and fb.get("e") is True
+              )
+          ]
+        else:
+          llm_fallback_latencies[:] = [
+              fb
+              for fb in llm_fallback_latencies
+              if not (
+                  fb.get("i") != cur_inv_id
+                  and fb.get("c") == -1
+                  and fb.get("e") is True
+              )
+          ]
+
+      unemitted_planners: list[tuple[int, dict[str, Any]]] = []
+      seen_idxs: set[int] = set()
+      for pos, st_obj in enumerate(steps):
+        if str(st_obj.get("type") or "").upper() != "PLANNER_RESPONSE":
+          continue
+        s_idx = st_obj.get("step_index")
+        has_int = isinstance(s_idx, int) and not isinstance(s_idx, bool)
+        if has_int:
+          if s_idx in emitted_steps or s_idx in seen_idxs:
+            continue
+          seen_idxs.add(s_idx)
+        unemitted_planners.append((pos, st_obj))
+      if not unemitted_planners:
+        for ep in error_message_positions:
+          _consume_error_message(ep)
+        if unhooked_new_user_pos is not None:
+          llm_fallback_latencies.clear()
+          if isinstance(base_latencies, dict):
+            base_latencies.clear()
+          if is_cur_turn_inv:
+            st["pending_unindexed_empty_calls"] = 0
+        elif is_cur_turn_inv and cur_turn_user_pos is not None:
+          llm_fallback_latencies[:] = [
+              fb for fb in llm_fallback_latencies if fb.get("i") == cur_inv_id
+          ]
+        return effective, False
+
+      last_unemitted_pos = unemitted_planners[-1][0]
+      call_idx_queue = (
+          list(assigned_call_indices) if assigned_call_indices is not None else None
+      )
+      call_inf_queue = (
+          list(assigned_call_inferred)
+          if assigned_call_inferred is not None
+          else None
+      )
+      planner_entries: list[
+          tuple[int, dict[str, Any], int | None, bool, bool, str, bool, bool]
+      ] = []
+      last_pos_for_call: dict[int, int] = {}
+      last_sig_for_call: dict[int, str] = {}
+      last_contradicts_for_call: dict[int, bool] = {}
+      remaining_count_for_call_sig: dict[tuple[int, str], int] = {}
+      prior_sig_counts: dict[str, int] = {}
+      rem_prior_steps = 0
+      unidx_sig_counts: dict[str, int] = {}
+      all_batch_sig_counts: dict[str, int] = {}
+      last_unidx_sig: str = ""
+      last_unidx_contradicts = False
+      unidx_empty_count_in_batch = 0
+      rem_unassigned_active = 0
+      has_assigned_non_explicit = False
+      has_unassigned_non_explicit = False
+      for step_pos, st_obj in unemitted_planners:
+        raw_sc = st_obj.get("call_index")
+        has_explicit_sc = (
+            isinstance(raw_sc, int) and not isinstance(raw_sc, bool) and raw_sc >= 0
+        )
+        if has_explicit_sc:
+          sc: int | None = int(raw_sc)
+          sc_inferred = False
+        elif call_idx_queue is not None:
+          cand_c = call_idx_queue.pop(0) if call_idx_queue else None
+          cand_inf = bool(call_inf_queue.pop(0)) if call_inf_queue else False
+          sc = (
+              cand_c
+              if isinstance(cand_c, int)
+              and not isinstance(cand_c, bool)
+              and cand_c >= 0
+              else None
+          )
+          sc_inferred = cand_inf if sc is not None else False
+        else:
+          sc = None
+          sc_inferred = False
+        _, is_err_fb_s, sig_key_s, _, _ = _step_fallback_sig_spec(st_obj)
+        applies_s = bool(
+            is_post_invocation
+            and (
+                explicit_call_num is None
+                or sc is None
+                or sc == explicit_call_num
+            )
+        )
+        contradicts_s = bool(
+            applies_s
+            and _planner_step_contradicts_post(
+                st_obj,
+                model_output=model_output,
+                model_thinking=model_thinking,
+                model_name=model_name,
+                output_truncated=output_truncated,
+                thinking_truncated=thinking_truncated,
+                sanitize_mod=state_mod.sanitize_mod,
+            )
+        )
+        planner_entries.append((
+            step_pos,
+            st_obj,
+            sc,
+            sc_inferred,
+            has_explicit_sc,
+            sig_key_s,
+            is_err_fb_s,
+            contradicts_s,
+        ))
+        is_before_u = bool(
+            prior_turn_fallback_only_before_user
+            and cur_turn_user_pos is not None
+            and step_pos < cur_turn_user_pos
+        )
+        is_after_unhooked = bool(
+            unhooked_new_user_pos is not None
+            and step_pos > unhooked_new_user_pos
+        )
+        if is_after_unhooked:
+          continue
+        if is_before_u or awaiting_cur_turn_user:
+          rem_prior_steps += 1
+          if sig_key_s:
+            prior_sig_counts[sig_key_s] = prior_sig_counts.get(sig_key_s, 0) + 1
+          continue
+        if not has_explicit_sc:
+          if sc is not None:
+            has_assigned_non_explicit = True
+          else:
+            has_unassigned_non_explicit = True
+        if sig_key_s:
+          all_batch_sig_counts[sig_key_s] = (
+              all_batch_sig_counts.get(sig_key_s, 0) + 1
+          )
+        if sc is not None:
+          last_pos_for_call[sc] = step_pos
+          last_sig_for_call[sc] = sig_key_s
+          last_contradicts_for_call[sc] = contradicts_s
+          cs_key = (sc, sig_key_s)
+          remaining_count_for_call_sig[cs_key] = (
+              remaining_count_for_call_sig.get(cs_key, 0) + 1
+          )
+        else:
+          rem_unassigned_active += 1
+          if sig_key_s:
+            unidx_sig_counts[sig_key_s] = unidx_sig_counts.get(sig_key_s, 0) + 1
+            if step_pos == last_unemitted_pos:
+              last_unidx_sig = sig_key_s
+              last_unidx_contradicts = contradicts_s
+          else:
+            unidx_empty_count_in_batch += 1
+
+      batch_has_mixed_assignment = bool(
+          not strict_call_assignment
+          and has_assigned_non_explicit
+          and has_unassigned_non_explicit
+      )
+
+      matched_current_post = False
+      saw_unmatched_empty = False
+      ambiguous_prior_sigs: set[str] = set()
+      ambiguous_call_sigs: set[tuple[int, str]] = set()
+      ambiguous_unidx_sigs: set[str] = set()
+      base_unidx = (
+          base_latencies.get("_")
+          if isinstance(base_latencies, Mapping)
+          else None
+      )
+      has_valid_unidx = (
+          isinstance(base_unidx, int)
+          and not isinstance(base_unidx, bool)
+          and 0 <= base_unidx <= _MAX_INT64
+      )
+      rem_unidx_empty = (
+          state_mod._sanitize_pending_unindexed_empty_calls(
+              st.get("pending_unindexed_empty_calls")
+          )
+          if is_cur_turn_inv
+          else 0
+      )
+      has_post_text = bool(model_output.strip() or model_thinking.strip())
+
+      def _count_active_error_claimants(*, exclude_current_post: bool) -> int:
+        same_fbs = [
+            fb for fb in llm_fallback_latencies if fb.get("i") == cur_inv_id
+        ]
+        claimants = len(same_fbs)
+        covered_idx = {
+            fb["c"]
+            for fb in same_fbs
+            if isinstance(fb.get("c"), int)
+            and not isinstance(fb.get("c"), bool)
+            and fb["c"] >= 0
+        }
+        other_idx: set[int] = set()
+        if isinstance(base_latencies, Mapping):
+          for k_raw in base_latencies:
+            if isinstance(k_raw, str) and k_raw.isdigit():
+              k_int = int(k_raw)
+              if k_int not in covered_idx:
+                other_idx.add(k_int)
+        if is_cur_turn_inv:
+          for p_c in pending_llm_call_indices:
+            if p_c not in covered_idx:
+              other_idx.add(p_c)
+          for s_raw in llm_call_start_ms:
+            if isinstance(s_raw, str) and s_raw.isdigit():
+              s_int = int(s_raw)
+              if s_int not in covered_idx:
+                other_idx.add(s_int)
+        if exclude_current_post and explicit_call_num is not None:
+          other_idx.discard(explicit_call_num)
+        claimants += len(other_idx)
+        if is_cur_turn_inv and "_" in llm_call_start_ms:
+          claimants += 1
+        if is_post_invocation:
+          claimants += rem_unidx_empty
+          if (
+              not exclude_current_post
+              and was_new_measurement
+              and has_valid_unidx
+              and not has_post_text
+          ):
+            claimants += 1
+        else:
+          claimants += max(rem_unidx_empty, 1 if has_valid_unidx else 0)
+        return claimants
+
+      em_cursor = 0
+      for (
+          step_pos,
+          st_obj,
+          step_call_idx,
+          step_call_inferred,
+          step_has_explicit_call,
+          sig_key_cur,
+          is_err_fb_cur,
+          contradicts_cur,
+      ) in planner_entries:
+        while (
+            em_cursor < len(error_message_positions)
+            and error_message_positions[em_cursor] < step_pos
+        ):
+          _consume_error_message(error_message_positions[em_cursor])
+          em_cursor += 1
+        pos_key = f"pos:{step_pos}"
+        before_user = bool(
+            prior_turn_fallback_only_before_user
+            and cur_turn_user_pos is not None
+            and step_pos < cur_turn_user_pos
+        )
+        after_unhooked_user = bool(
+            unhooked_new_user_pos is not None
+            and step_pos > unhooked_new_user_pos
+        )
+        applies_to_cur_post = bool(
+            is_post_invocation
+            and (
+                explicit_call_num is None
+                or step_call_idx is None
+                or step_call_idx == explicit_call_num
+            )
+        )
+        step_txt = _planner_step_text_field(st_obj)
+        step_thk = str(st_obj.get("thinking") or "")
+        step_is_empty = not (step_txt.strip() or step_thk.strip())
+
+        if after_unhooked_user:
+          effective[pos_key] = None
+          continue
+
+        if before_user or awaiting_cur_turn_user:
+          cur_rem_prior = rem_prior_steps
+          rem_prior_steps = max(0, rem_prior_steps - 1)
+          if (
+              awaiting_cur_turn_user
+              and step_call_idx is None
+              and step_is_empty
+              and rem_unidx_empty > 0
+          ):
+            rem_unidx_empty -= 1
+          if not sig_key_cur:
+            effective[pos_key] = None
+            continue
+          prior_exp = prior_sig_counts.get(sig_key_cur, 1)
+          prior_sig_counts[sig_key_cur] = max(0, prior_exp - 1)
+          if sig_key_cur in ambiguous_prior_sigs:
+            effective[pos_key] = None
+            continue
+          matched_prior_idxs, _ = _matching_fallback_indices_by_bucket(
+              st_obj, cur_inv_id=cur_inv_id, require_prior_turn=True
+          )
+          prior_err_ambig = bool(
+              is_err_fb_cur
+              and (
+                  sum(
+                      1
+                      for fb in llm_fallback_latencies
+                      if fb.get("i") != cur_inv_id
+                  )
+                  > cur_rem_prior
+                  or _has_error_message_before(step_pos, is_prior_segment=True)
+              )
+          )
+          if matched_prior_idxs and (
+              len(matched_prior_idxs) != prior_exp or prior_err_ambig
+          ):
+            ambiguous_prior_sigs.add(sig_key_cur)
+            for d_idx in sorted(matched_prior_idxs, reverse=True):
+              llm_fallback_latencies.pop(d_idx)
+            effective[pos_key] = None
+            continue
+          if matched_prior_idxs:
+            matched_prior_fb = llm_fallback_latencies.pop(matched_prior_idxs[0])
+            effective[pos_key] = _extract_valid_fb_lat(matched_prior_fb)
+            _set_fb_eid(pos_key, _extract_valid_fb_eid(matched_prior_fb))
+          else:
+            effective[pos_key] = None
+          continue
+
+        if contradicts_cur:
+          if step_call_idx is not None:
+            if step_call_inferred or (
+                batch_has_mixed_assignment and not step_has_explicit_call
+            ):
+              effective[pos_key] = None
+              continue
+            is_error_step_cc = (
+                is_err_fb_cur
+                or str(st_obj.get("status") or "").strip().upper()
+                in ("ERROR", "INVALID")
+                or bool(st_obj.get("error"))
+            )
+            if is_error_step_cc and _has_error_message_before(
+                step_pos, is_prior_segment=False, target_call=step_call_idx
+            ):
+              effective[pos_key] = None
+              if isinstance(base_latencies, dict):
+                base_latencies.pop(str(step_call_idx), None)
+              continue
+            cs_key = (step_call_idx, sig_key_cur)
+            rem_for_sig = remaining_count_for_call_sig.get(cs_key, 1)
+            remaining_count_for_call_sig[cs_key] = max(0, rem_for_sig - 1)
+            if cs_key in ambiguous_call_sigs or not sig_key_cur:
+              effective[pos_key] = None
+              continue
+            c_key = str(step_call_idx)
+            c_lat = (
+                base_latencies.get(c_key)
+                if isinstance(base_latencies, Mapping)
+                else None
+            )
+            has_valid_c_lat = (
+                isinstance(c_lat, int)
+                and not isinstance(c_lat, bool)
+                and 0 <= c_lat <= _MAX_INT64
+            )
+            last_consumes_fresh_post = bool(
+                is_post_invocation
+                and was_new_measurement
+                and applies_to_cur_post
+                and has_valid_c_lat
+            )
+            f_cnt_contr = (
+                1
+                if (
+                    last_consumes_fresh_post
+                    and sig_key_cur == last_sig_for_call.get(step_call_idx, "")
+                    and not last_contradicts_for_call.get(step_call_idx, False)
+                )
+                else 0
+            )
+            exp_fb_c = max(1, rem_for_sig - f_cnt_contr)
+            matched_contr_idxs, _ = _matching_fallback_indices_by_bucket(
+                st_obj,
+                cur_inv_id=cur_inv_id,
+                prefer_prior_turn=False,
+                target_call=step_call_idx,
+            )
+            if matched_contr_idxs and len(matched_contr_idxs) != exp_fb_c:
+              ambiguous_call_sigs.add(cs_key)
+              for d_idx in sorted(matched_contr_idxs, reverse=True):
+                llm_fallback_latencies.pop(d_idx)
+              effective[pos_key] = None
+              continue
+            if matched_contr_idxs:
+              matched_contr_fb = llm_fallback_latencies.pop(
+                  matched_contr_idxs[0]
+              )
+              effective[pos_key] = _extract_valid_fb_lat(matched_contr_fb)
+              _set_fb_eid(pos_key, _extract_valid_fb_eid(matched_contr_fb))
+            else:
+              effective[pos_key] = None
+            continue
+
+          cur_rem_unassigned = rem_unassigned_active
+          rem_unassigned_active = max(0, rem_unassigned_active - 1)
+          if step_is_empty and rem_unidx_empty > 0:
+            rem_unidx_empty -= 1
+          if not sig_key_cur:
+            effective[pos_key] = None
+            continue
+          unidx_exp_c = unidx_sig_counts.get(sig_key_cur, 1)
+          unidx_sig_counts[sig_key_cur] = max(0, unidx_exp_c - 1)
+          if (
+              batch_has_mixed_assignment
+              and all_batch_sig_counts.get(sig_key_cur, 0) > 1
+          ):
+            effective[pos_key] = None
+            continue
+          if sig_key_cur in ambiguous_unidx_sigs:
+            effective[pos_key] = None
+            continue
+          f_cnt_cu = (
+              1
+              if (
+                  step_pos != last_unemitted_pos
+                  and is_post_invocation
+                  and (
+                      (was_new_measurement and has_valid_unidx)
+                      or has_post_text
+                  )
+                  and sig_key_cur == last_unidx_sig
+                  and not last_unidx_contradicts
+              )
+              else 0
+          )
+          exp_fb_cu = max(1, unidx_exp_c - f_cnt_cu)
+          matched_cu_idxs, _ = _matching_fallback_indices_by_bucket(
+              st_obj, cur_inv_id=cur_inv_id, prefer_prior_turn=False
+          )
+          cu_err_ambig = False
+          if is_err_fb_cur:
+            cu_claimants = _count_active_error_claimants(
+                exclude_current_post=True
+            )
+            cu_err_ambig = bool(
+                cu_claimants > cur_rem_unassigned
+                or _has_error_message_before(step_pos, is_prior_segment=False)
+            )
+          if matched_cu_idxs and (
+              len(matched_cu_idxs) != exp_fb_cu or cu_err_ambig
+          ):
+            ambiguous_unidx_sigs.add(sig_key_cur)
+            for d_idx in sorted(matched_cu_idxs, reverse=True):
+              llm_fallback_latencies.pop(d_idx)
+            effective[pos_key] = None
+            continue
+          if matched_cu_idxs:
+            matched_cu_fb = llm_fallback_latencies.pop(matched_cu_idxs[0])
+            effective[pos_key] = _extract_valid_fb_lat(matched_cu_fb)
+            _set_fb_eid(pos_key, _extract_valid_fb_eid(matched_cu_fb))
+          else:
+            effective[pos_key] = None
+          continue
+
+        if step_call_idx is not None:
+          if step_call_inferred or (
+              batch_has_mixed_assignment and not step_has_explicit_call
+          ):
+            effective[pos_key] = None
+            continue
+          is_error_step_c = (
+              is_err_fb_cur
+              or str(st_obj.get("status") or "").strip().upper()
+              in ("ERROR", "INVALID")
+              or bool(st_obj.get("error"))
+          )
+          if is_error_step_c and _has_error_message_before(
+              step_pos, is_prior_segment=False, target_call=step_call_idx
+          ):
+            effective[pos_key] = None
+            if isinstance(base_latencies, dict):
+              base_latencies.pop(str(step_call_idx), None)
+            continue
+          cs_key = (step_call_idx, sig_key_cur)
+          rem_for_sig = remaining_count_for_call_sig.get(cs_key, 1)
+          remaining_count_for_call_sig[cs_key] = max(0, rem_for_sig - 1)
+          if cs_key in ambiguous_call_sigs:
+            effective[pos_key] = None
+            continue
+          c_key = str(step_call_idx)
+          c_lat = (
+              base_latencies.get(c_key)
+              if isinstance(base_latencies, Mapping)
+              else None
+          )
+          has_valid_c_lat = (
+              isinstance(c_lat, int)
+              and not isinstance(c_lat, bool)
+              and 0 <= c_lat <= _MAX_INT64
+          )
+          last_consumes_fresh_post = bool(
+              is_post_invocation
+              and was_new_measurement
+              and applies_to_cur_post
+              and has_valid_c_lat
+          )
+          if step_pos < last_pos_for_call[step_call_idx]:
+            matched_idxs_c = _matching_same_turn_fallback_indices(
+                st_obj, cur_inv_id=cur_inv_id, target_call=step_call_idx
+            )
+            m_cnt = len(matched_idxs_c)
+            f_cnt = (
+                1
+                if (
+                    last_consumes_fresh_post
+                    and sig_key_cur == last_sig_for_call.get(step_call_idx, "")
+                    and not last_contradicts_for_call.get(step_call_idx, False)
+                )
+                else 0
+            )
+            if is_post_invocation:
+              is_unambiguous_c = m_cnt >= 1 and (m_cnt + f_cnt == rem_for_sig)
+            else:
+              is_unambiguous_c = m_cnt >= 1 and (
+                  m_cnt == rem_for_sig
+                  or (m_cnt > rem_for_sig and not is_meta_only)
+              )
+            if is_unambiguous_c:
+              matched_fb_c = llm_fallback_latencies.pop(matched_idxs_c[0])
+              effective[pos_key] = _extract_valid_fb_lat(matched_fb_c)
+              _set_fb_eid(pos_key, _extract_valid_fb_eid(matched_fb_c))
+              if not last_consumes_fresh_post and isinstance(
+                  base_latencies, dict
+              ):
+                base_latencies.pop(c_key, None)
+            else:
+              ambiguous_call_sigs.add(cs_key)
+              effective[pos_key] = None
+              drop_n = min(rem_for_sig, m_cnt)
+              for d_idx in sorted(matched_idxs_c[:drop_n], reverse=True):
+                llm_fallback_latencies.pop(d_idx)
+              if not last_consumes_fresh_post and isinstance(
+                  base_latencies, dict
+              ):
+                base_latencies.pop(c_key, None)
+            continue
+          if (
+              step_is_empty
+              and last_consumes_fresh_post
+              and any(
+                  fb.get("i") == cur_inv_id and fb.get("c") == step_call_idx
+                  for fb in llm_fallback_latencies
+              )
+          ):
+            effective[pos_key] = None
+            continue
+          if (
+              is_post_invocation
+              and not was_new_measurement
+              and applies_to_cur_post
+          ):
+            fb_matched_r, fb_lat_r, fb_eid_r = _pop_matching_fallback_latency(
+                st_obj,
+                cur_inv_id=cur_inv_id,
+                target_call=step_call_idx,
+                expected_matches=1,
+                allow_fifo_staggered=False,
+            )
+            if fb_matched_r:
+              effective[pos_key] = fb_lat_r
+              _set_fb_eid(pos_key, fb_eid_r)
+              if fb_lat_r is not None:
+                matched_current_post = True
+                if isinstance(base_latencies, dict):
+                  base_latencies.pop(c_key, None)
+              continue
+            if has_post_text or not step_is_empty:
+              effective[pos_key] = None
+              continue
+          if (
+              last_consumes_fresh_post
+              or not is_post_invocation
+              or not applies_to_cur_post
+          ):
+            fb_matched, fb_lat, fb_eid = _pop_matching_fallback_latency(
+                st_obj,
+                cur_inv_id=cur_inv_id,
+                target_call=step_call_idx,
+                expected_matches=1,
+                allow_fifo_staggered=True,
+            )
+            if fb_matched:
+              effective[pos_key] = fb_lat
+              _set_fb_eid(pos_key, fb_eid)
+              if not last_consumes_fresh_post and isinstance(
+                  base_latencies, dict
+              ):
+                base_latencies.pop(c_key, None)
+              continue
+          if applies_to_cur_post:
+            matched_current_post = True
+          has_same_turn_call_fb = any(
+              fb.get("i") == cur_inv_id and fb.get("c") == step_call_idx
+              for fb in llm_fallback_latencies
+          )
+          if has_same_turn_call_fb and not last_consumes_fresh_post:
+            effective[pos_key] = None
+            continue
+          if has_valid_c_lat:
+            effective[pos_key] = c_lat
+            if isinstance(base_latencies, dict):
+              base_latencies.pop(c_key, None)
+            if last_consumes_fresh_post:
+              llm_fallback_latencies[:] = [
+                  fb
+                  for fb in llm_fallback_latencies
+                  if not (
+                      fb.get("i") == cur_inv_id
+                      and fb.get("c") == step_call_idx
+                  )
+              ]
+            else:
+              _, _, fb_eid_sup = _pop_matching_fallback_latency(
+                  st_obj,
+                  cur_inv_id=cur_inv_id,
+                  target_call=step_call_idx,
+                  pop_on_suppress=True,
+              )
+              _set_fb_eid(pos_key, fb_eid_sup)
+          else:
+            fb_matched_c, fb_lat_c, fb_eid_c = _pop_matching_fallback_latency(
+                st_obj,
+                cur_inv_id=cur_inv_id,
+                target_call=step_call_idx,
+                allow_fifo_staggered=(not is_post_invocation),
+            )
+            effective[pos_key] = fb_lat_c if fb_matched_c else None
+            if fb_matched_c:
+              _set_fb_eid(pos_key, fb_eid_c)
+          continue
+
+        # Unindexed step (`step_call_idx is None`).
+        cur_rem_unassigned = rem_unassigned_active
+        rem_unassigned_active = max(0, rem_unassigned_active - 1)
+        unidx_exp = 1
+        if sig_key_cur and sig_key_cur in unidx_sig_counts:
+          unidx_exp = unidx_sig_counts[sig_key_cur]
+          unidx_sig_counts[sig_key_cur] = max(0, unidx_exp - 1)
+        if (
+            batch_has_mixed_assignment
+            and sig_key_cur
+            and all_batch_sig_counts.get(sig_key_cur, 0) > 1
+        ):
+          effective[pos_key] = None
+          continue
+        if sig_key_cur and sig_key_cur in ambiguous_unidx_sigs:
+          effective[pos_key] = None
+          continue
+        unidx_exp_fb = (
+            max(1, unidx_exp - 1)
+            if (
+                step_pos != last_unemitted_pos
+                and is_post_invocation
+                and was_new_measurement
+                and has_valid_unidx
+                and sig_key_cur
+                and sig_key_cur == last_unidx_sig
+                and not last_unidx_contradicts
+            )
+            else unidx_exp
+        )
+        if sig_key_cur:
+          matched_idxs_u = _matching_same_turn_fallback_indices(
+              st_obj, cur_inv_id=cur_inv_id
+          )
+          err_ambig_u = bool(
+              is_err_fb_cur
+              and (
+                  _count_active_error_claimants(exclude_current_post=False)
+                  > cur_rem_unassigned
+                  or _has_error_message_before(step_pos, is_prior_segment=False)
+              )
+          )
+          if matched_idxs_u and (
+              len(matched_idxs_u) < unidx_exp_fb
+              or (
+                  len(matched_idxs_u) > 1
+                  and len(matched_idxs_u) != unidx_exp_fb
+              )
+              or err_ambig_u
+          ):
+            ambiguous_unidx_sigs.add(sig_key_cur)
+            for d_idx in sorted(matched_idxs_u, reverse=True):
+              llm_fallback_latencies.pop(d_idx)
+            if not (is_post_invocation and was_new_measurement):
+              if isinstance(base_latencies, dict):
+                base_latencies.pop("_", None)
+              has_valid_unidx = False
+            effective[pos_key] = None
+            continue
+        fb_matched_u, fb_lat_u, fb_eid_u = _pop_matching_fallback_latency(
+            st_obj, cur_inv_id=cur_inv_id, expected_matches=unidx_exp_fb
+        )
+        if fb_matched_u:
+          effective[pos_key] = fb_lat_u
+          _set_fb_eid(pos_key, fb_eid_u)
+          if is_post_invocation:
+            if not was_new_measurement and fb_lat_u is not None:
+              matched_current_post = True
+              if isinstance(base_latencies, dict):
+                base_latencies.pop("_", None)
+              has_valid_unidx = False
+          continue
+
+        has_prior_unidx_text_fb = any(
+            fb.get("c") == -1 and fb.get("i") == cur_inv_id
+            for fb in llm_fallback_latencies
+        )
+        is_error_step_u = (
+            str(st_obj.get("status") or "").strip().upper()
+            in ("ERROR", "INVALID")
+            or bool(st_obj.get("error"))
+        )
+        s_err_u = (
+            str(st_obj.get("error") or "").strip() if is_error_step_u else ""
+        )
+        err_step_matches_post_u = bool(
+            is_error_step_u
+            and step_is_empty
+            and s_err_u
+            and model_output.strip()
+            and _error_text_matches_output(
+                s_err_u,
+                model_output.strip(),
+                exp_truncated=output_truncated,
+                sanitize_mod=state_mod.sanitize_mod,
+            )
+        )
+        if step_pos == last_unemitted_pos and has_valid_unidx:
+          if is_post_invocation:
+            allow_post_unidx = (
+                was_new_measurement
+                and has_post_text
+                and (
+                    not step_is_empty
+                    or (
+                        err_step_matches_post_u
+                        and len(unemitted_planners) == 1
+                        and rem_unidx_empty == 0
+                        and not has_prior_unidx_text_fb
+                    )
+                )
+            ) or (
+                not has_post_text
+                and step_is_empty
+                and len(unemitted_planners) == 1
+                and rem_unidx_empty == 0
+                and not has_prior_unidx_text_fb
+            )
+            if allow_post_unidx:
+              effective[pos_key] = base_unidx
+              if isinstance(base_latencies, dict):
+                base_latencies.pop("_", None)
+              has_valid_unidx = False
+              matched_current_post = True
+            else:
+              effective[pos_key] = None
+              if step_is_empty:
+                if rem_unidx_empty > 0:
+                  rem_unidx_empty -= 1
+                else:
+                  saw_unmatched_empty = True
+          else:
+            if (
+                not has_prior_unidx_text_fb
+                and step_is_empty
+                and rem_unidx_empty == 1
+                and unidx_empty_count_in_batch == 1
+            ):
+              effective[pos_key] = base_unidx
+              if isinstance(base_latencies, dict):
+                base_latencies.pop("_", None)
+              has_valid_unidx = False
+              rem_unidx_empty -= 1
+            else:
+              effective[pos_key] = None
+              if step_is_empty:
+                if rem_unidx_empty > 0:
+                  rem_unidx_empty -= 1
+                else:
+                  saw_unmatched_empty = True
+        else:
+          effective[pos_key] = None
+          if step_is_empty:
+            if rem_unidx_empty > 0:
+              rem_unidx_empty -= 1
+            else:
+              saw_unmatched_empty = True
+
+      while em_cursor < len(error_message_positions):
+        _consume_error_message(error_message_positions[em_cursor])
+        em_cursor += 1
+
+      if unhooked_new_user_pos is not None:
+        llm_fallback_latencies.clear()
+        if isinstance(base_latencies, dict):
+          base_latencies.clear()
+        rem_unidx_empty = 0
+      elif is_cur_turn_inv and cur_turn_user_pos is not None:
+        llm_fallback_latencies[:] = [
+            fb for fb in llm_fallback_latencies if fb.get("i") == cur_inv_id
+        ]
+      if is_cur_turn_inv:
+        st["pending_unindexed_empty_calls"] = rem_unidx_empty
+      if diag_out is not None:
+        diag_out["saw_unmatched_empty"] = saw_unmatched_empty
+      return effective, matched_current_post
     emitted_planner_call_indices: set[int] = {
         int(x)
         for x in st.get("emitted_planner_call_indices", [])
@@ -3912,6 +5501,13 @@ def handle_hook(
         st["current_call_index"] = None
         pending_llm_call_indices.clear()
         llm_call_bounds.clear()
+        llm_call_start_ms.clear()
+        llm_call_latencies.clear()
+        llm_fallback_latencies.clear()
+        st["pending_unindexed_empty_calls"] = 0
+        st["unindexed_post_latched"] = False
+        st["tool_since_last_post"] = False
+        st["turn_seen_user_input"] = False
         emitted_planner_call_indices.clear()
         emitted_planner_step_calls.clear()
         emitted_planner_step_records.clear()
@@ -3947,6 +5543,20 @@ def handle_hook(
           seg_planner_meta: list[dict[str, int | None]] = (
               planner_meta_out if planner_meta_out is not None else []
           )
+          seg_fb_eids: dict[str, str] = {}
+          seg_eff_latencies, _ = (
+              _resolve_planner_step_latencies(
+                  seg_steps,
+                  llm_call_latencies,
+                  cur_inv_id=str(inv_id or ""),
+                  assigned_call_indices=planner_call_indices,
+                  assigned_call_inferred=planner_call_inferred,
+                  strict_call_assignment=False,
+                  fallback_eids_out=seg_fb_eids,
+              )
+              if track_emitted_calls
+              else ({}, False)
+          )
           seg_rows = transcript_mod.steps_to_rows(
               seg_steps,
               cfg,
@@ -3966,6 +5576,12 @@ def handle_hook(
               pending_planner_tool_names=pending_planner_tool_names,
               planner_call_indices=planner_call_indices,
               planner_call_inferred=planner_call_inferred,
+              planner_call_latencies=(
+                  seg_eff_latencies if track_emitted_calls else None
+              ),
+              planner_fallback_event_ids=(
+                  seg_fb_eids if track_emitted_calls else None
+              ),
               emitted_planner_meta=seg_planner_meta,
               hook_context=payload,
           )
@@ -4045,6 +5661,8 @@ def handle_hook(
             st["current_call_index"] = None
             pending_llm_call_indices.clear()
             llm_call_bounds.clear()
+            llm_call_start_ms.clear()
+            llm_call_latencies.clear()
             emitted_planner_call_indices.clear()
             emitted_planner_step_calls.clear()
             emitted_planner_step_records.clear()
@@ -4153,6 +5771,13 @@ def handle_hook(
               st["current_call_index"] = None
               pending_llm_call_indices.clear()
               llm_call_bounds.clear()
+              llm_call_start_ms.clear()
+              llm_call_latencies.clear()
+              llm_fallback_latencies.clear()
+              st["pending_unindexed_empty_calls"] = 0
+              st["unindexed_post_latched"] = False
+              st["tool_since_last_post"] = False
+              st["turn_seen_user_input"] = False
               emitted_planner_call_indices.clear()
               emitted_planner_step_calls.clear()
               emitted_planner_step_records.clear()
@@ -4237,6 +5862,13 @@ def handle_hook(
             st["current_call_index"] = None
             pending_llm_call_indices.clear()
             llm_call_bounds.clear()
+            llm_call_start_ms.clear()
+            llm_call_latencies.clear()
+            llm_fallback_latencies.clear()
+            st["pending_unindexed_empty_calls"] = 0
+            st["unindexed_post_latched"] = False
+            st["tool_since_last_post"] = False
+            st["turn_seen_user_input"] = False
             emitted_planner_call_indices.clear()
             emitted_planner_step_calls.clear()
             emitted_planner_step_records.clear()
@@ -4654,6 +6286,8 @@ def handle_hook(
             )
             pending_llm_call_indices.clear()
             llm_call_bounds.clear()
+            llm_call_start_ms.clear()
+            llm_call_latencies.clear()
             emitted_planner_call_indices.clear()
             emitted_planner_step_calls.clear()
             emitted_planner_step_records.clear()
@@ -4872,6 +6506,11 @@ def handle_hook(
           pending_planner_tool_names.clear()
           st["turn_emitted_tx_count"] = 0
           st["turn_transcript_rotated"] = True
+          llm_fallback_latencies.clear()
+          st["pending_unindexed_empty_calls"] = 0
+          st["unindexed_post_latched"] = False
+          st["tool_since_last_post"] = False
+          st["turn_seen_user_input"] = False
           pre_reconciled_meta = _reconcile_active_cursor_reset_steps(
               new_steps,
               inv_id,
@@ -4884,6 +6523,11 @@ def handle_hook(
           _clear_per_file_step_tracking(inv_id)
           st["pre_inv_step_baseline"] = 0
           st["turn_transcript_rotated"] = True
+          llm_fallback_latencies.clear()
+          st["pending_unindexed_empty_calls"] = 0
+          st["unindexed_post_latched"] = False
+          st["tool_since_last_post"] = False
+          st["turn_seen_user_input"] = False
         _record_prior_transcript_path_hash(
             st, pre_init_path_hash, str(st.get("transcript_path_hash") or "")
         )
@@ -4902,6 +6546,16 @@ def handle_hook(
               emitted_planner_call_indices=emitted_planner_call_indices,
               inferred_out=pre_call_inferred,
           )
+          pre_fb_eids: dict[str, str] = {}
+          pre_eff_latencies, _ = _resolve_planner_step_latencies(
+              new_steps,
+              llm_call_latencies,
+              cur_inv_id=inv_id,
+              assigned_call_indices=pre_call_indices,
+              assigned_call_inferred=pre_call_inferred,
+              strict_call_assignment=False,
+              fallback_eids_out=pre_fb_eids,
+          )
           emitted_pre_rows = transcript_mod.steps_to_rows(
               new_steps,
               cfg,
@@ -4917,6 +6571,8 @@ def handle_hook(
               pending_planner_tool_names=pending_planner_tool_names,
               planner_call_indices=pre_call_indices,
               planner_call_inferred=pre_call_inferred,
+              planner_call_latencies=pre_eff_latencies,
+              planner_fallback_event_ids=pre_fb_eids,
               emitted_planner_meta=pre_planner_meta,
               hook_context=payload,
           )
@@ -4978,14 +6634,27 @@ def handle_hook(
               model_call_num,
               min_step=explicit_initial_num_steps,
           )
+        _record_llm_call_start(model_call_num)
       else:
+        prev_active_inv_id_pre = ""
+        is_same_active_unindexed_turn = False
         if is_adopt_preseeded or is_adopt_backlog_continuation:
           prior_completed_for_backlog: list[dict[str, Any]] = []
+          prior_llm_call_latencies: dict[str, int] = {}
           inv_num = int(st.get("invocation_num") or 1)
           trace_id = str(st["trace_id"])
           inv_id = str(st["invocation_id"])
           inv_span = str(st["invocation_span_id"])
+          if is_adopt_preseeded:
+            st["turn_seen_user_input"] = True
         else:
+          prev_active_inv_id_pre = str(st.get("invocation_id") or "")
+          was_turn_active_pre = bool(st.get("turn_active", False))
+          is_same_active_unindexed_turn = (
+              was_turn_active_pre
+              and model_call_num is None
+              and (not uhash or uhash == preseed_hash)
+          )
           _snapshot_prior_turn_identity()
           if (
               bool(st.get("turn_preseeded", False))
@@ -4999,8 +6668,16 @@ def handle_hook(
           inv_span = uuid.uuid4().hex[:16]
           st["fallback_seq"] = 0
           st["current_call_index"] = None
+          prior_llm_call_latencies = dict(llm_call_latencies)
           pending_llm_call_indices.clear()
           llm_call_bounds.clear()
+          llm_call_start_ms.clear()
+          llm_call_latencies.clear()
+          st["unindexed_post_latched"] = False
+          st["tool_since_last_post"] = False
+          if not is_same_active_unindexed_turn:
+            st["pending_unindexed_empty_calls"] = 0
+            st["turn_seen_user_input"] = False
           emitted_planner_call_indices.clear()
           emitted_planner_step_calls.clear()
           emitted_planner_step_records.clear()
@@ -5088,6 +6765,11 @@ def handle_hook(
         )
         if pre_rotated:
           recent_fallbacks.clear()
+          llm_fallback_latencies.clear()
+          st["pending_unindexed_empty_calls"] = 0
+          st["unindexed_post_latched"] = False
+          st["tool_since_last_post"] = False
+          st["turn_seen_user_input"] = False
           emitted_steps.clear()
           emitted_planner_steps.clear()
           emitted_planner_step_calls.clear()
@@ -5105,8 +6787,34 @@ def handle_hook(
               split_if_no_user=True,
               allow_missing_tx=True,
               extra_completed_calls=prior_completed_for_backlog,
+              prior_call_latencies=prior_llm_call_latencies,
           )
           prior_turn_planner_floor = max(prior_turn_planner_floor, drained_floor)
+        has_new_turn_user_in_pre = False
+        if not pre_rotated and is_same_active_unindexed_turn:
+          for s in new_steps:
+            if not _is_unemitted_user_input(s, emitted_steps):
+              continue
+            s_u_norm = transcript_mod.extract_user_request_text(
+                str(s.get("content") or "")
+            )
+            s_u_hash = (
+                transcript_mod.user_input_hash(s_u_norm) if s_u_norm else ""
+            )
+            if s_u_hash and s_u_hash in pending_hook_user_hashes:
+              continue
+            has_new_turn_user_in_pre = True
+            break
+          if has_new_turn_user_in_pre:
+            st["pending_unindexed_empty_calls"] = 0
+            st["turn_seen_user_input"] = False
+          elif prev_active_inv_id_pre:
+            for fb in llm_fallback_latencies:
+              if (
+                  fb.get("c") == -1
+                  and fb.get("i") == prev_active_inv_id_pre
+              ):
+                fb["i"] = inv_id
         _update_last_assistant_from_steps(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
         )
@@ -5131,6 +6839,20 @@ def handle_hook(
               emitted_planner_call_indices=emitted_planner_call_indices,
               inferred_out=pre_adopt_inferred,
           )
+          pre_adopt_fb_eids: dict[str, str] = {}
+          pre_adopt_eff_latencies, _ = _resolve_planner_step_latencies(
+              new_steps,
+              llm_call_latencies,
+              cur_inv_id=inv_id,
+              assigned_call_indices=pre_adopt_indices,
+              assigned_call_inferred=pre_adopt_inferred,
+              strict_call_assignment=False,
+              prior_turn_fallback_only_before_user=True,
+              is_pre_inv_before_append=not (
+                  is_adopt_preseeded or is_adopt_backlog_continuation
+              ),
+              fallback_eids_out=pre_adopt_fb_eids,
+          )
           emitted_pre_rows = transcript_mod.steps_to_rows(
               new_steps,
               cfg,
@@ -5146,6 +6868,8 @@ def handle_hook(
               pending_planner_tool_names=pending_planner_tool_names,
               planner_call_indices=pre_adopt_indices,
               planner_call_inferred=pre_adopt_inferred,
+              planner_call_latencies=pre_adopt_eff_latencies,
+              planner_fallback_event_ids=pre_adopt_fb_eids,
               emitted_planner_meta=pre_else_planner_meta,
               hook_context=payload,
           )
@@ -5197,12 +6921,20 @@ def handle_hook(
             model_call_num,
             min_step=explicit_initial_num_steps,
         )
+        _record_llm_call_start(model_call_num)
 
         if last_user and not is_adopt_backlog_continuation:
           if uhash in turn_emitted_user_hashes:
             pass
           elif uhash in transcript_emitted_user_hashes:
             transcript_emitted_user_hashes.remove(uhash)
+          elif (
+              not pre_rotated
+              and is_same_active_unindexed_turn
+              and not has_new_turn_user_in_pre
+              and uhash in pending_hook_user_hashes
+          ):
+            pass
           else:
             pending_hook_user_hashes.append(uhash)
             pending_hook_turns.append({
@@ -5354,6 +7086,8 @@ def handle_hook(
               cfg=cfg,
           )
       )
+      st["unindexed_post_latched"] = False
+      st["tool_since_last_post"] = True
 
     elif event_name == "PostToolUse":
       trace_id, inv_id, inv_span = _ensure_active_turn(
@@ -5422,6 +7156,11 @@ def handle_hook(
         st["pre_inv_step_baseline"] = 0
         st["turn_emitted_tx_count"] = 0
         st["turn_transcript_rotated"] = True
+        llm_fallback_latencies.clear()
+        st["pending_unindexed_empty_calls"] = 0
+        st["unindexed_post_latched"] = False
+        st["tool_since_last_post"] = False
+        st["turn_seen_user_input"] = False
         pt_reconciled_meta = _reconcile_active_cursor_reset_steps(
             new_steps, inv_id
         )
@@ -5431,6 +7170,11 @@ def handle_hook(
         _clear_per_file_step_tracking(inv_id)
         st["pre_inv_step_baseline"] = 0
         st["turn_transcript_rotated"] = True
+        llm_fallback_latencies.clear()
+        st["pending_unindexed_empty_calls"] = 0
+        st["unindexed_post_latched"] = False
+        st["tool_since_last_post"] = False
+        st["turn_seen_user_input"] = False
       if has_step_idx:
         meta_entry = step_tool_meta.get(str(step_idx))
         if not isinstance(meta_entry, dict):
@@ -5478,6 +7222,16 @@ def handle_hook(
             strict_ambiguous=True,
             inferred_out=pt_call_inferred,
         )
+        pt_fb_eids: dict[str, str] = {}
+        pt_eff_latencies, _ = _resolve_planner_step_latencies(
+            other_steps,
+            llm_call_latencies,
+            cur_inv_id=inv_id,
+            assigned_call_indices=pt_call_indices,
+            assigned_call_inferred=pt_call_inferred,
+            strict_call_assignment=True,
+            fallback_eids_out=pt_fb_eids,
+        )
         emitted_other_rows = transcript_mod.steps_to_rows(
             other_steps,
             cfg,
@@ -5493,6 +7247,8 @@ def handle_hook(
             pending_planner_tool_names=pending_planner_tool_names,
             planner_call_indices=pt_call_indices,
             planner_call_inferred=pt_call_inferred,
+            planner_call_latencies=pt_eff_latencies,
+            planner_fallback_event_ids=pt_fb_eids,
             emitted_planner_meta=pt_planner_meta,
             hook_context=payload,
         )
@@ -5649,6 +7405,8 @@ def handle_hook(
           emitted_steps.add(step_idx)
           if bool(st.get("turn_awaiting_user_input", False)) and step_idx >= 0:
             awaiting_emitted_steps.add(step_idx)
+      st["unindexed_post_latched"] = False
+      st["tool_since_last_post"] = True
 
     elif event_name == "PostInvocation":
       trace_id, inv_id, inv_span = _ensure_active_turn(
@@ -6683,6 +8441,26 @@ def handle_hook(
                   break
               if late_planner_match:
                 late_meta: list[dict[str, int | None]] = []
+                late_call_inferred: list[bool] = []
+                late_call_indices = _planner_call_indices_for_steps(
+                    st,
+                    pretailed_post_steps,
+                    pending_llm_call_indices,
+                    explicit_call_num=eff_call_idx,
+                    emitted_steps=emitted_steps,
+                    emitted_planner_call_indices=emitted_planner_call_indices,
+                    inferred_out=late_call_inferred,
+                )
+                late_fb_eids: dict[str, str] = {}
+                late_eff_latencies, _ = _resolve_planner_step_latencies(
+                    pretailed_post_steps,
+                    llm_call_latencies,
+                    cur_inv_id=inv_id,
+                    assigned_call_indices=late_call_indices,
+                    assigned_call_inferred=late_call_inferred,
+                    strict_call_assignment=False,
+                    fallback_eids_out=late_fb_eids,
+                )
                 late_rows = transcript_mod.steps_to_rows(
                     pretailed_post_steps,
                     cfg,
@@ -6696,14 +8474,10 @@ def handle_hook(
                     transcript_emitted_user_hashes=transcript_emitted_user_hashes,
                     step_tool_meta=step_tool_meta,
                     pending_planner_tool_names=pending_planner_tool_names,
-                    planner_call_indices=_planner_call_indices_for_steps(
-                        st,
-                        pretailed_post_steps,
-                        pending_llm_call_indices,
-                        explicit_call_num=eff_call_idx,
-                        emitted_steps=emitted_steps,
-                        emitted_planner_call_indices=emitted_planner_call_indices,
-                    ),
+                    planner_call_indices=late_call_indices,
+                    planner_call_inferred=late_call_inferred,
+                    planner_call_latencies=late_eff_latencies,
+                    planner_fallback_event_ids=late_fb_eids,
                     emitted_planner_meta=late_meta,
                     hook_context=payload,
                 )
@@ -7516,6 +9290,20 @@ def handle_hook(
                       if flush_steps_to_emit
                       else []
                   )
+                  late_stop_fb_eids: dict[str, str] = {}
+                  late_stop_eff_latencies, _ = (
+                      _resolve_planner_step_latencies(
+                          flush_steps_to_emit,
+                          llm_call_latencies,
+                          cur_inv_id=p_inv,
+                          assigned_call_indices=late_stop_indices,
+                          assigned_call_inferred=late_stop_inferred,
+                          strict_call_assignment=False,
+                          fallback_eids_out=late_stop_fb_eids,
+                      )
+                      if flush_steps_to_emit
+                      else ({}, False)
+                  )
                   late_stop_rows = (
                       transcript_mod.steps_to_rows(
                           flush_steps_to_emit,
@@ -7532,6 +9320,8 @@ def handle_hook(
                           pending_planner_tool_names=pending_planner_tool_names,
                           planner_call_indices=late_stop_indices,
                           planner_call_inferred=late_stop_inferred,
+                          planner_call_latencies=late_stop_eff_latencies,
+                          planner_fallback_event_ids=late_stop_fb_eids,
                           emitted_planner_meta=late_stop_meta,
                           hook_context=payload,
                       )
@@ -7721,6 +9511,20 @@ def handle_hook(
                   if sc_steps_to_emit
                   else []
               )
+              sc_fb_eids: dict[str, str] = {}
+              sc_eff_latencies, _ = (
+                  _resolve_planner_step_latencies(
+                      sc_steps_to_emit,
+                      llm_call_latencies,
+                      cur_inv_id=p_inv_sc,
+                      assigned_call_indices=sc_indices,
+                      assigned_call_inferred=sc_inferred,
+                      strict_call_assignment=False,
+                      fallback_eids_out=sc_fb_eids,
+                  )
+                  if sc_steps_to_emit
+                  else ({}, False)
+              )
               sc_rows = (
                   transcript_mod.steps_to_rows(
                       sc_steps_to_emit,
@@ -7737,6 +9541,8 @@ def handle_hook(
                       pending_planner_tool_names=pending_planner_tool_names,
                       planner_call_indices=sc_indices,
                       planner_call_inferred=sc_inferred,
+                      planner_call_latencies=sc_eff_latencies,
+                      planner_fallback_event_ids=sc_fb_eids,
                       emitted_planner_meta=sc_meta,
                       hook_context=payload,
                   )
@@ -8330,6 +10136,14 @@ def handle_hook(
             attrs["step_index"] = fb_step_idx
           if eff_call_idx is not None:
             attrs["call_index"] = eff_call_idx
+          prior_lat_val = matched_prior_turn_fb.get("lat")
+          prior_lat_ms = (
+              {"total_ms": prior_lat_val}
+              if isinstance(prior_lat_val, int)
+              and not isinstance(prior_lat_val, bool)
+              and prior_lat_val >= 0
+              else None
+          )
           rows.append(
               schema_mod.make_row(
                   event_type="LLM_RESPONSE",
@@ -8340,6 +10154,7 @@ def handle_hook(
                   parent_span_id=str(matched_prior_turn_fb["s"]),
                   content=content_obj,
                   attributes=attrs,
+                  latency_ms=prior_lat_ms,
                   status="OK",
                   event_id=str(matched_prior_turn_fb["e"]),
                   cfg=cfg,
@@ -8373,6 +10188,20 @@ def handle_hook(
             attrs["step_index"] = fb_step_idx
           if eff_call_idx is not None:
             attrs["call_index"] = eff_call_idx
+          retry_lat_val = matched_same_turn_fb.get("lat")
+          if not (
+              isinstance(retry_lat_val, int)
+              and not isinstance(retry_lat_val, bool)
+              and retry_lat_val >= 0
+          ) and eff_call_idx is not None:
+            retry_lat_val = llm_call_latencies.get(str(eff_call_idx))
+          retry_lat_ms = (
+              {"total_ms": retry_lat_val}
+              if isinstance(retry_lat_val, int)
+              and not isinstance(retry_lat_val, bool)
+              and retry_lat_val >= 0
+              else None
+          )
           rows.append(
               schema_mod.make_row(
                   event_type="LLM_RESPONSE",
@@ -8383,6 +10212,7 @@ def handle_hook(
                   parent_span_id=inv_span,
                   content=content_obj,
                   attributes=attrs,
+                  latency_ms=retry_lat_ms,
                   status="OK",
                   event_id=str(matched_same_turn_fb["e"]),
                   cfg=cfg,
@@ -8420,6 +10250,27 @@ def handle_hook(
               fallback_model=raw_pm_att if isinstance(raw_pm_att, str) else model_name,
           )
           matched_dry_run_fb = bool(lst_mutable.get("dr"))
+          attach_lat_val: int | None = None
+          if matched_same_turn_fb is not None:
+            cand_att_lat = matched_same_turn_fb.get("lat")
+            if (
+                isinstance(cand_att_lat, int)
+                and not isinstance(cand_att_lat, bool)
+                and cand_att_lat >= 0
+            ):
+              attach_lat_val = cand_att_lat
+          if attach_lat_val is None:
+            cand_att_lat = (
+                llm_call_latencies.get(str(eff_call_idx))
+                if eff_call_idx is not None
+                else llm_call_latencies.get("_")
+            )
+            if (
+                isinstance(cand_att_lat, int)
+                and not isinstance(cand_att_lat, bool)
+                and cand_att_lat >= 0
+            ):
+              attach_lat_val = cand_att_lat
           if matched_same_turn_fb is not None:
             attach_event_id = str(matched_same_turn_fb["e"])
             matched_dry_run_fb = bool(
@@ -8468,6 +10319,8 @@ def handle_hook(
             )
             if attach_uh:
               fb_rec["uh"] = attach_uh
+            if attach_lat_val is not None:
+              fb_rec["lat"] = attach_lat_val
             recent_fallbacks.append(fb_rec)
           else:
             unidx_sig, unidx_out_sig = _content_sigs(
@@ -8709,6 +10562,26 @@ def handle_hook(
               attach_comp["uh"] = attach_comp_uh
             last_turn_completed_calls.append(attach_comp)
           if not (matched_dry_run_fb and not cfg.dry_run):
+            if model_output.strip() or model_thinking.strip():
+              att_is_error_like = bool(payload.get("error")) or (
+                  model_output.lstrip().lower().startswith("error:")
+              )
+              att_fb_rec = _record_fallback_latency(
+                  inv_id_val=inv_id,
+                  call_idx=eff_call_idx,
+                  out_text=model_output,
+                  think_text=model_thinking,
+                  model_val=model_name,
+                  lat_ms=attach_lat_val,
+                  is_new=False,
+                  is_error_like=att_is_error_like,
+              )
+              if (
+                  att_fb_rec is not None
+                  and isinstance(attach_event_id, str)
+                  and state_mod._is_valid_event_id(attach_event_id)
+              ):
+                att_fb_rec["eid"] = attach_event_id
             rows.append(
                 schema_mod.make_row(
                     event_type="LLM_RESPONSE",
@@ -8719,6 +10592,11 @@ def handle_hook(
                     parent_span_id=inv_span,
                     content=content_obj,
                     attributes=attrs,
+                    latency_ms=(
+                        {"total_ms": attach_lat_val}
+                        if attach_lat_val is not None
+                        else None
+                    ),
                     status="OK",
                     event_id=attach_event_id,
                     cfg=cfg,
@@ -8803,6 +10681,7 @@ def handle_hook(
           inv_span = str(last_stopped["s"])
           exec_call_key = attach_stopped_exec_key
           prev_stopped_post_backlog = {}
+          prior_llm_call_latencies_post: dict[str, int] = {}
         elif is_post_stop_missing_preinv:
           inv_num = _alloc_invocation_num(st)
           trace_id = uuid.uuid4().hex
@@ -8817,8 +10696,16 @@ def handle_hook(
           st["current_call_index"] = None
           if model_call_num is None:
             eff_call_idx = None
+          prior_llm_call_latencies_post = dict(llm_call_latencies)
           pending_llm_call_indices.clear()
           llm_call_bounds.clear()
+          llm_call_start_ms.clear()
+          llm_call_latencies.clear()
+          if not bool(st.get("turn_active", False)):
+            st["pending_unindexed_empty_calls"] = 0
+          st["unindexed_post_latched"] = False
+          st["tool_since_last_post"] = False
+          st["turn_seen_user_input"] = False
           emitted_planner_call_indices.clear()
           emitted_planner_step_calls.clear()
           emitted_planner_step_records.clear()
@@ -8829,6 +10716,11 @@ def handle_hook(
             emitted_planner_steps.clear()
             step_tool_meta.clear()
             pending_planner_tool_names.clear()
+            llm_fallback_latencies.clear()
+            st["pending_unindexed_empty_calls"] = 0
+            st["unindexed_post_latched"] = False
+            st["tool_since_last_post"] = False
+            st["turn_seen_user_input"] = False
             st["pre_inv_step_baseline"] = 0
             _record_prior_transcript_path_hash(
                 st, pre_tail_path_hash, str(st.get("transcript_path_hash") or "")
@@ -8862,7 +10754,100 @@ def handle_hook(
         else:
           prev_stopped_post_backlog = {}
           prior_completed_post_backlog = []
+          prior_llm_call_latencies_post = {}
           st["turn_had_post_inv"] = True
+        post_call_latency_ms: int | None = None
+        post_was_new_measurement = False
+        was_unidx_post_latched = bool(st.get("unindexed_post_latched", False))
+        was_tool_since_last_post = bool(st.get("tool_since_last_post", False))
+        st["tool_since_last_post"] = False
+        has_post_txt_p = bool(model_output.strip() or model_thinking.strip())
+
+        def _has_same_turn_fallback(target_c_val: int) -> bool:
+          return any(
+              fb.get("i") == inv_id and fb.get("c") == target_c_val
+              for fb in llm_fallback_latencies
+          )
+
+        def _matching_same_turn_fallback_latency(
+            target_c_val: int,
+        ) -> tuple[bool, int | None, str | None]:
+          if not has_post_txt_p:
+            return False, None, None
+          pf_sig, po_sig = _content_sigs(
+              model_output,
+              model_thinking,
+              privacy_mode=cfg.privacy_mode,
+              sanitize_mod=state_mod.sanitize_mod,
+          )
+          for fb in reversed(llm_fallback_latencies):
+            if (
+                fb.get("i") == inv_id
+                and fb.get("c") == target_c_val
+                and _fallback_matches_sigs(
+                    fb,
+                    s_full=pf_sig,
+                    s_out=po_sig,
+                    has_thinking=bool(model_thinking.strip()),
+                    s_model=model_name.strip(),
+                    target_call=target_c_val if target_c_val >= 0 else None,
+                    is_prior_bucket=False,
+                    require_prior_turn=False,
+                )
+            ):
+              return True, _extract_valid_fb_lat(fb), _extract_valid_fb_eid(fb)
+          return False, None, None
+
+        matched_unidx_retry_eid: str | None = None
+        if eff_call_idx is not None:
+          call_lat_key = str(eff_call_idx)
+          call_start_ms = llm_call_start_ms.pop(call_lat_key, None)
+          if (
+              isinstance(call_start_ms, int)
+              and not isinstance(call_start_ms, bool)
+              and call_start_ms > 0
+          ):
+            post_call_latency_ms = min(max(0, now_ms - call_start_ms), _MAX_INT64)
+            llm_call_latencies[call_lat_key] = post_call_latency_ms
+            post_was_new_measurement = True
+          elif was_tool_since_last_post or has_same_turn_other_fb:
+            llm_call_latencies.pop(call_lat_key, None)
+          elif has_post_txt_p:
+            fb_ok_p, fb_lat_p, _ = _matching_same_turn_fallback_latency(eff_call_idx)
+            if fb_ok_p:
+              post_call_latency_ms = fb_lat_p
+            else:
+              llm_call_latencies.pop(call_lat_key, None)
+          else:
+            if _has_same_turn_fallback(eff_call_idx):
+              llm_call_latencies.pop(call_lat_key, None)
+            elif call_lat_key in llm_call_latencies:
+              post_call_latency_ms = llm_call_latencies[call_lat_key]
+        else:
+          st["unindexed_post_latched"] = True
+          call_start_ms = llm_call_start_ms.pop("_", None)
+          if (
+              isinstance(call_start_ms, int)
+              and not isinstance(call_start_ms, bool)
+              and call_start_ms > 0
+          ):
+            post_call_latency_ms = min(max(0, now_ms - call_start_ms), _MAX_INT64)
+            llm_call_latencies["_"] = post_call_latency_ms
+            post_was_new_measurement = True
+          elif not was_unidx_post_latched or was_tool_since_last_post:
+            llm_call_latencies.pop("_", None)
+          elif has_post_txt_p:
+            fb_ok_u, fb_lat_u, fb_eid_u = _matching_same_turn_fallback_latency(-1)
+            if fb_ok_u:
+              post_call_latency_ms = fb_lat_u
+              matched_unidx_retry_eid = fb_eid_u
+            else:
+              llm_call_latencies.pop("_", None)
+          else:
+            if _has_same_turn_fallback(-1):
+              llm_call_latencies.pop("_", None)
+            elif "_" in llm_call_latencies:
+              post_call_latency_ms = llm_call_latencies["_"]
         if model_call_num is not None and not is_post_stop_attach_stopped_exec:
           st["current_call_index"] = model_call_num
         raw_post_init = payload.get("initialNumSteps")
@@ -8935,6 +10920,11 @@ def handle_hook(
               str(st.get("transcript_path_hash") or ""),
           )
           st["turn_transcript_rotated"] = True
+          llm_fallback_latencies.clear()
+          st["pending_unindexed_empty_calls"] = 0
+          st["unindexed_post_latched"] = False
+          st["tool_since_last_post"] = False
+          st["turn_seen_user_input"] = False
         elif (
             is_stopped_state
             and not stop_tx_rotated
@@ -8971,6 +10961,7 @@ def handle_hook(
               split_if_no_user=split_headless,
               allow_missing_tx=True,
               extra_completed_calls=prior_completed_post_backlog,
+              prior_call_latencies=prior_llm_call_latencies_post,
           )
         prior_emitted_floor = (
             (max(emitted_planner_steps) + 1) if emitted_planner_steps else 0
@@ -8991,8 +10982,13 @@ def handle_hook(
         prev_emitted_planner_steps = set(emitted_planner_steps)
         prev_emitted_planner_call_indices = set(emitted_planner_call_indices)
         prev_emitted_planner_step_calls = dict(emitted_planner_step_calls)
+        prev_completed_exec_had_key = bool(
+            exec_call_key and exec_call_key in completed_exec_calls
+        )
         emitted_rows: list[dict[str, Any]] = []
         post_planner_meta: list[dict[str, int | None]] = []
+        matched_current_post_in_tail = False
+        post_lat_diag: dict[str, bool] = {}
         if new_steps:
           prev_emitted_before_post = set(emitted_steps)
           post_call_inferred: list[bool] = []
@@ -9012,6 +11008,28 @@ def handle_hook(
               explicit_call_output_truncated=model_output_truncated,
               explicit_call_thinking_truncated=model_thinking_truncated,
           )
+          post_fb_eids: dict[str, str] = {}
+          post_eff_latencies, matched_current_post_in_tail = (
+              _resolve_planner_step_latencies(
+                  new_steps,
+                  llm_call_latencies,
+                  cur_inv_id=inv_id,
+                  assigned_call_indices=post_call_indices,
+                  assigned_call_inferred=post_call_inferred,
+                  strict_call_assignment=True,
+                  explicit_call_num=eff_call_idx,
+                  is_post_invocation=True,
+                  was_new_measurement=post_was_new_measurement,
+                  model_output=model_output,
+                  model_thinking=model_thinking,
+                  model_name=model_name,
+                  output_truncated=model_output_truncated,
+                  thinking_truncated=model_thinking_truncated,
+                  prior_turn_fallback_only_before_user=True,
+                  diag_out=post_lat_diag,
+                  fallback_eids_out=post_fb_eids,
+              )
+          )
           emitted_rows = transcript_mod.steps_to_rows(
               new_steps,
               cfg,
@@ -9027,6 +11045,8 @@ def handle_hook(
               pending_planner_tool_names=pending_planner_tool_names,
               planner_call_indices=post_call_indices,
               planner_call_inferred=post_call_inferred,
+              planner_call_latencies=post_eff_latencies,
+              planner_fallback_event_ids=post_fb_eids,
               emitted_planner_meta=post_planner_meta,
               hook_context=payload,
           )
@@ -9157,6 +11177,9 @@ def handle_hook(
               saw_current_in_tail = True
               break
 
+        prev_emitted_ge_baseline = any(
+            idx >= baseline for idx in prev_emitted_planner_steps
+        )
         if eff_call_idx is not None:
           saw_planner = saw_current_in_tail or (
               eff_call_idx in prev_emitted_planner_call_indices
@@ -9244,14 +11267,163 @@ def handle_hook(
                 rec_retro_un["c"] = eff_call_idx
               emitted_planner_call_indices.add(eff_call_idx)
         else:
-          saw_planner = saw_current_in_tail or any(
-              idx >= baseline for idx in prev_emitted_planner_steps
-          )
+          saw_planner = saw_current_in_tail or prev_emitted_ge_baseline
 
         if exec_call_key and exec_call_key in completed_exec_calls:
           saw_planner = True
         if saw_planner and exec_call_key and exec_call_key not in completed_exec_calls:
           completed_exec_calls.append(exec_call_key)
+
+        unidx_missed_pre_new_text_call = False
+        if (
+            eff_call_idx is None
+            and not post_was_new_measurement
+            and was_unidx_post_latched
+            and not saw_current_in_tail
+            and prev_emitted_ge_baseline
+            and (model_output.strip() or model_thinking.strip())
+        ):
+          post_f_sig_m, post_o_sig_m = _content_sigs(
+              model_output,
+              model_thinking,
+              privacy_mode=cfg.privacy_mode,
+              sanitize_mod=state_mod.sanitize_mod,
+          )
+          matched_prev_emitted_m = False
+          for comp in last_turn_completed_calls:
+            comp_p = comp.get("p")
+            if (
+                isinstance(comp_p, int)
+                and not isinstance(comp_p, bool)
+                and comp_p >= baseline
+            ):
+              comp_f = str(comp.get("f") or "")
+              comp_o = str(comp.get("o") or "")
+              if (post_f_sig_m and comp_f == post_f_sig_m) or (
+                  not model_thinking.strip()
+                  and post_o_sig_m
+                  and comp_o == post_o_sig_m
+              ):
+                matched_prev_emitted_m = True
+                break
+          if not matched_prev_emitted_m:
+            unidx_missed_pre_new_text_call = True
+
+        prev_emitted_cur_idx = (
+            eff_call_idx is not None
+            and (
+                any(
+                    k.isdigit() and int(k) >= baseline and v == eff_call_idx
+                    for k, v in prev_emitted_planner_step_calls.items()
+                )
+                if post_was_new_measurement
+                else eff_call_idx in prev_emitted_planner_call_indices
+            )
+        )
+        already_emitted_for_call = (
+            matched_current_post_in_tail
+            or prev_completed_exec_had_key
+            or (
+                saw_planner
+                and not saw_current_in_tail
+                and (eff_call_idx is None or prev_emitted_cur_idx)
+            )
+            or prev_emitted_cur_idx
+        )
+        if already_emitted_for_call:
+          llm_call_latencies.pop(
+              str(eff_call_idx) if eff_call_idx is not None else "_", None
+          )
+        if eff_call_idx is None and has_post_txt_p:
+          llm_call_latencies.pop("_", None)
+        if (
+            eff_call_idx is not None
+            and not post_was_new_measurement
+            and saw_current_in_tail
+            and has_post_txt_p
+        ):
+          sw_f_sig, sw_o_sig = _content_sigs(
+              model_output,
+              model_thinking,
+              privacy_mode=cfg.privacy_mode,
+              sanitize_mod=state_mod.sanitize_mod,
+          )
+          kept_fbs_sw: list[dict[str, Any]] = []
+          for fb_sw in llm_fallback_latencies:
+            fb_c_sw = fb_sw.get("c")
+            if (
+                fb_sw.get("i") == inv_id
+                and isinstance(fb_c_sw, int)
+                and not isinstance(fb_c_sw, bool)
+                and fb_c_sw != eff_call_idx
+                and (
+                    (sw_f_sig and str(fb_sw.get("f") or "") == sw_f_sig)
+                    or (
+                        not model_thinking.strip()
+                        and sw_o_sig
+                        and str(fb_sw.get("o") or "") == sw_o_sig
+                    )
+                )
+            ):
+              if fb_c_sw >= 0:
+                llm_call_latencies.pop(str(fb_c_sw), None)
+              continue
+            kept_fbs_sw.append(fb_sw)
+          llm_fallback_latencies[:] = kept_fbs_sw
+        post_is_error_like = bool(payload.get("error")) or (
+            model_output.lstrip().lower().startswith("error:")
+        )
+        recorded_fb_rec: dict[str, Any] | None = None
+        if (
+            post_call_latency_ms is not None
+            and post_was_new_measurement
+            and not already_emitted_for_call
+            and has_post_txt_p
+        ):
+          recorded_fb_rec = _record_fallback_latency(
+              inv_id_val=inv_id,
+              call_idx=eff_call_idx,
+              out_text=model_output,
+              think_text=model_thinking,
+              model_val=model_name,
+              lat_ms=post_call_latency_ms,
+              is_new=True,
+              is_error_like=post_is_error_like,
+          )
+        elif (
+            post_call_latency_ms is None
+            and (
+                (not already_emitted_for_call and not saw_planner)
+                or unidx_missed_pre_new_text_call
+            )
+            and has_post_txt_p
+        ):
+          recorded_fb_rec = _record_fallback_latency(
+              inv_id_val=inv_id,
+              call_idx=eff_call_idx,
+              out_text=model_output,
+              think_text=model_thinking,
+              model_val=model_name,
+              lat_ms=None,
+              is_new=bool(was_tool_since_last_post or has_same_turn_other_fb),
+              is_error_like=post_is_error_like,
+          )
+        elif (
+            eff_call_idx is None
+            and not prev_emitted_ge_baseline
+            and not bool(post_lat_diag.get("saw_unmatched_empty", False))
+            and not matched_current_post_in_tail
+            and not prev_completed_exec_had_key
+            and not (model_output.strip() or model_thinking.strip())
+            and (
+                post_was_new_measurement
+                or (post_call_latency_ms is None and not was_unidx_post_latched)
+            )
+        ):
+          st["pending_unindexed_empty_calls"] = min(
+              int(st.get("pending_unindexed_empty_calls") or 0) + 1,
+              state_mod._MAX_LLM_FALLBACK_LATENCIES,
+          )
 
         if model_output:
           state_mod.remember_reply_text(st, model_output, cfg.privacy_mode)
@@ -9345,14 +11517,35 @@ def handle_hook(
                 fb_rec["o"] = fb_out_sig
               if fb_uh_val:
                 fb_rec["uh"] = fb_uh_val
+              if post_call_latency_ms is not None:
+                fb_rec["lat"] = post_call_latency_ms
               recent_fallbacks.append(fb_rec)
           else:
-            fallback_seq = int(st.get("fallback_seq") or 0) + 1
-            st["fallback_seq"] = fallback_seq
-            fallback_step_key = f"{inv_id}:baseline-{baseline}:seq-{fallback_seq}"
-            fallback_event_id = schema_mod.deterministic_event_id(
-                conversation_id, "LLM_RESPONSE", fallback_step_key, "hook_fallback"
-            )
+            reused_unidx_eid = matched_unidx_retry_eid
+            if not reused_unidx_eid and recorded_fb_rec is not None:
+              reused_unidx_eid = _extract_valid_fb_eid(recorded_fb_rec)
+            if reused_unidx_eid and state_mod._is_valid_event_id(
+                reused_unidx_eid
+            ):
+              fallback_event_id = reused_unidx_eid
+            else:
+              fallback_seq = int(st.get("fallback_seq") or 0) + 1
+              st["fallback_seq"] = fallback_seq
+              fallback_step_key = (
+                  f"{inv_id}:baseline-{baseline}:seq-{fallback_seq}"
+              )
+              fallback_event_id = schema_mod.deterministic_event_id(
+                  conversation_id,
+                  "LLM_RESPONSE",
+                  fallback_step_key,
+                  "hook_fallback",
+              )
+          if (
+              recorded_fb_rec is not None
+              and isinstance(fallback_event_id, str)
+              and state_mod._is_valid_event_id(fallback_event_id)
+          ):
+            recorded_fb_rec["eid"] = fallback_event_id
           if exec_fp:
             fb_full_sig, fb_comp_out_sig = _content_sigs(
                 model_output,
@@ -9386,6 +11579,11 @@ def handle_hook(
                   parent_span_id=inv_span,
                   content=content_obj,
                   attributes=attrs,
+                  latency_ms=(
+                      {"total_ms": post_call_latency_ms}
+                      if post_call_latency_ms is not None
+                      else None
+                  ),
                   status="OK",
                   event_id=fallback_event_id,
                   cfg=cfg,
@@ -9601,6 +11799,11 @@ def handle_hook(
           _clear_per_file_step_tracking(inv_id)
           st["pre_inv_step_baseline"] = 0
           st["turn_transcript_rotated"] = True
+          llm_fallback_latencies.clear()
+          st["pending_unindexed_empty_calls"] = 0
+          st["unindexed_post_latched"] = False
+          st["tool_since_last_post"] = False
+          st["turn_seen_user_input"] = False
         _update_last_assistant_from_steps(
             st, new_steps, state_mod=state_mod, privacy_mode=cfg.privacy_mode
         )
@@ -9615,6 +11818,16 @@ def handle_hook(
               emitted_planner_call_indices=emitted_planner_call_indices,
               strict_ambiguous=True,
               inferred_out=stop_call_inferred,
+          )
+          stop_fb_eids: dict[str, str] = {}
+          stop_eff_latencies, _ = _resolve_planner_step_latencies(
+              new_steps,
+              llm_call_latencies,
+              cur_inv_id=inv_id,
+              assigned_call_indices=stop_call_indices,
+              assigned_call_inferred=stop_call_inferred,
+              strict_call_assignment=True,
+              fallback_eids_out=stop_fb_eids,
           )
           stop_tx_rows = transcript_mod.steps_to_rows(
               new_steps,
@@ -9631,6 +11844,8 @@ def handle_hook(
               pending_planner_tool_names=pending_planner_tool_names,
               planner_call_indices=stop_call_indices,
               planner_call_inferred=stop_call_inferred,
+              planner_call_latencies=stop_eff_latencies,
+              planner_fallback_event_ids=stop_fb_eids,
               emitted_planner_meta=stop_planner_meta,
               hook_context=payload,
           )
@@ -9871,13 +12086,25 @@ def handle_hook(
         st["fallback_seq"] = 0
         st["current_call_index"] = None
         _clear_reply_text(st)
-        # Keep unresolved pending call indices and bounds across Stop ONLY when
-        # pending calls remain; clear all call maps immediately when none remain.
+        # Keep unresolved pending call indices, bounds, and latencies across
+        # Stop ONLY when pending calls remain; clear all call maps immediately
+        # when none remain.
+        llm_call_start_ms.clear()
+        st["pending_unindexed_empty_calls"] = 0
+        st["unindexed_post_latched"] = False
+        st["tool_since_last_post"] = False
+        st["turn_seen_user_input"] = False
         if not pending_llm_call_indices:
           llm_call_bounds.clear()
+          llm_call_latencies.clear()
           emitted_planner_call_indices.clear()
           emitted_planner_step_calls.clear()
           emitted_planner_step_records.clear()
+        else:
+          pending_lat_keys = {str(c) for c in pending_llm_call_indices}
+          for lat_k in list(llm_call_latencies.keys()):
+            if lat_k not in pending_lat_keys:
+              llm_call_latencies.pop(lat_k, None)
         pending_planner_tool_names.clear()
         transcript_emitted_user_hashes.clear()
 
@@ -9905,6 +12132,27 @@ def handle_hook(
     st["pending_planner_tool_names"] = pending_planner_tool_names[-64:]
     st["pending_llm_call_indices"] = pending_llm_call_indices[-64:]
     st["llm_call_bounds"] = llm_call_bounds
+    st["llm_call_start_ms"] = state_mod._sanitize_llm_call_start_ms(
+        llm_call_start_ms
+    )
+    st["llm_call_latencies"] = state_mod._sanitize_llm_call_latencies(
+        llm_call_latencies
+    )
+    st["llm_fallback_latencies"] = state_mod._sanitize_llm_fallback_latencies(
+        llm_fallback_latencies, privacy_mode=cfg.privacy_mode
+    )
+    st["pending_unindexed_empty_calls"] = (
+        state_mod._sanitize_pending_unindexed_empty_calls(
+            st.get("pending_unindexed_empty_calls")
+        )
+    )
+    st["unindexed_post_latched"] = bool(
+        st.get("unindexed_post_latched") is True
+    )
+    st["tool_since_last_post"] = bool(
+        st.get("tool_since_last_post") is True
+    )
+    st["turn_seen_user_input"] = bool(st.get("turn_seen_user_input") is True)
     st["emitted_planner_call_indices"] = sorted(emitted_planner_call_indices)[-64:]
     st["emitted_planner_step_calls"] = state_mod._sanitize_step_call_map(
         emitted_planner_step_calls

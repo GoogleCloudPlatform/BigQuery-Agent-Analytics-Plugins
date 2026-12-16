@@ -45,6 +45,8 @@ _MAX_USER_INPUT_HASHES = 32
 _MAX_OPEN_TOOL_SPANS = 256
 _MAX_COMPLETED_TOOL_SPANS = 256
 _MAX_PENDING_LLM_CALLS = 64
+_MAX_LLM_FALLBACK_LATENCIES = 32
+_MAX_INT64 = (1 << 63) - 1
 _MAX_PLANNER_STEPS = 64
 _MAX_STEP_TOOL_META = 64
 _MAX_PLANNER_TOOL_NAMES = 64
@@ -195,11 +197,22 @@ def path_hash(path_str: str) -> str:
   return hashlib.sha256(path_str.encode("utf-8")).hexdigest()[:24] if path_str else ""
 
 
+_LOWER_HEX_CHARS = frozenset("0123456789abcdef")
+
+
 def _is_hex_hash(value: Any) -> bool:
   return (
       isinstance(value, str)
       and 1 <= len(value) <= 64
       and all(ch in _HEX_CHARS for ch in value)
+  )
+
+
+def _is_valid_event_id(value: Any) -> bool:
+  return (
+      isinstance(value, str)
+      and len(value) == 32
+      and all(ch in _LOWER_HEX_CHARS for ch in value)
   )
 
 
@@ -243,6 +256,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "invocation_start_ms": 0,
       "turn_active": False,
       "turn_awaiting_user_input": False,
+      "turn_seen_user_input": False,
       "turn_preseeded": False,
       "turn_preseed_textless": False,
       "turn_preseed_user_step_index": None,
@@ -258,6 +272,12 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "current_call_index": None,
       "pending_llm_call_indices": [],
       "llm_call_bounds": {},
+      "llm_call_start_ms": {},
+      "llm_call_latencies": {},
+      "llm_fallback_latencies": [],
+      "pending_unindexed_empty_calls": 0,
+      "unindexed_post_latched": False,
+      "tool_since_last_post": False,
       "emitted_planner_call_indices": [],
       "emitted_planner_step_calls": {},
       "emitted_planner_step_records": {},
@@ -674,6 +694,108 @@ def _sanitize_llm_call_bounds(raw: Any) -> dict[str, dict[str, int]]:
   return out
 
 
+def _sanitize_llm_call_int_map(
+    raw: Any, *, min_value: int = 0
+) -> dict[str, int]:
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, int] = {}
+  for k, v in list(raw.items())[-_MAX_PENDING_LLM_CALLS:]:
+    if (
+        not isinstance(v, int)
+        or isinstance(v, bool)
+        or v < min_value
+        or v > _MAX_INT64
+    ):
+      continue
+    if k == "_":
+      out["_"] = v
+      continue
+    if isinstance(k, bool):
+      continue
+    try:
+      call_i = int(k)
+    except (TypeError, ValueError):
+      continue
+    if call_i < 0:
+      continue
+    out[str(call_i)] = v
+  return out
+
+
+def _sanitize_llm_call_start_ms(raw: Any) -> dict[str, int]:
+  return _sanitize_llm_call_int_map(raw, min_value=1)
+
+
+def _sanitize_llm_call_latencies(raw: Any) -> dict[str, int]:
+  return _sanitize_llm_call_int_map(raw, min_value=0)
+
+
+def _sanitize_llm_fallback_latencies(
+    raw: Any, *, privacy_mode: str | None = None
+) -> list[dict[str, Any]]:
+  if not isinstance(raw, list):
+    return []
+  meta_only = privacy_mode == "metadata_only"
+  out: list[dict[str, Any]] = []
+  for item in raw[-_MAX_LLM_FALLBACK_LATENCIES:]:
+    if not isinstance(item, dict):
+      continue
+    inv_id = item.get("i")
+    call_num = item.get("c")
+    full_sig = item.get("f")
+    lat = item.get("lat")
+    if (
+        not isinstance(inv_id, str)
+        or not inv_id
+        or not isinstance(call_num, int)
+        or isinstance(call_num, bool)
+        or call_num < -1
+        or not isinstance(full_sig, str)
+        or not (0 < len(full_sig) <= 48)
+        or (meta_only and not full_sig.startswith("bytes:"))
+        or (
+            lat is not None
+            and (
+                not isinstance(lat, int)
+                or isinstance(lat, bool)
+                or lat < 0
+                or lat > _MAX_INT64
+            )
+        )
+    ):
+      continue
+    clean: dict[str, Any] = {
+        "i": inv_id[:128],
+        "c": call_num,
+        "f": full_sig,
+        "lat": lat,
+    }
+    raw_o = item.get("o")
+    if (
+        isinstance(raw_o, str)
+        and 0 < len(raw_o) <= 48
+        and (not meta_only or raw_o.startswith("bytes:"))
+    ):
+      clean["o"] = raw_o
+    raw_m = item.get("m")
+    if isinstance(raw_m, str) and raw_m.strip():
+      clean["m"] = raw_m.strip()[:64]
+    if item.get("e") is True:
+      clean["e"] = True
+    raw_eid = item.get("eid")
+    if _is_valid_event_id(raw_eid):
+      clean["eid"] = raw_eid
+    out.append(clean)
+  return out
+
+
+def _sanitize_pending_unindexed_empty_calls(raw: Any) -> int:
+  if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+    return min(raw, _MAX_LLM_FALLBACK_LATENCIES)
+  return 0
+
+
 def _sanitize_step_tool_meta(raw: Any) -> dict[str, dict[str, Any]]:
   if not isinstance(raw, dict):
     return {}
@@ -785,9 +907,13 @@ def _sanitize_recent_fallbacks(raw: Any) -> list[dict[str, Any]]:
       raw_m = item.get("m")
       if isinstance(raw_m, str) and raw_m.strip():
         clean_fb["m"] = raw_m.strip()[:64]
-      for tk in ("in", "out", "th", "ca", "tc"):
+      for tk in ("in", "out", "th", "ca", "tc", "lat"):
         tv = item.get(tk)
-        if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
+        if (
+            isinstance(tv, int)
+            and not isinstance(tv, bool)
+            and 0 <= tv <= _MAX_INT64
+        ):
           clean_fb[tk] = tv
       out.append(clean_fb)
   return out
@@ -1234,6 +1360,26 @@ def _read_replay_file(
   merged["llm_call_bounds"] = _sanitize_llm_call_bounds(
       parsed.get("llm_call_bounds")
   )
+  merged["llm_call_start_ms"] = _sanitize_llm_call_start_ms(
+      parsed.get("llm_call_start_ms")
+  )
+  merged["llm_call_latencies"] = _sanitize_llm_call_latencies(
+      parsed.get("llm_call_latencies")
+  )
+  merged["pending_unindexed_empty_calls"] = (
+      _sanitize_pending_unindexed_empty_calls(
+          parsed.get("pending_unindexed_empty_calls")
+      )
+  )
+  merged["unindexed_post_latched"] = bool(
+      parsed.get("unindexed_post_latched") is True
+  )
+  merged["tool_since_last_post"] = bool(
+      parsed.get("tool_since_last_post") is True
+  )
+  merged["turn_seen_user_input"] = bool(
+      parsed.get("turn_seen_user_input") is True
+  )
   merged["emitted_planner_call_indices"] = _sanitize_call_index_list(
       parsed.get("emitted_planner_call_indices")
   )
@@ -1246,6 +1392,27 @@ def _read_replay_file(
       if (privacy_mode == "metadata_only" or replay_pm_early == "metadata_only")
       else (_sanitize_privacy_mode(privacy_mode) or replay_pm_early)
   )
+  raw_fb_lats = parsed.get("llm_fallback_latencies")
+  if isinstance(raw_fb_lats, list):
+    expanded_fb_lats: list[Any] = []
+    for item in raw_fb_lats:
+      if isinstance(item, Mapping) and not item.get("i"):
+        raw_inv_n = item.get("inv_n")
+        if (
+            isinstance(raw_inv_n, int)
+            and not isinstance(raw_inv_n, bool)
+            and raw_inv_n > 0
+        ):
+          item_copy = dict(item)
+          item_copy["i"] = f"{conversation_id}:inv-{raw_inv_n}"
+          expanded_fb_lats.append(item_copy)
+          continue
+      expanded_fb_lats.append(item)
+    merged["llm_fallback_latencies"] = _sanitize_llm_fallback_latencies(
+        expanded_fb_lats, privacy_mode=eff_pm_early
+    )
+  else:
+    merged["llm_fallback_latencies"] = []
   merged["emitted_planner_step_records"] = _sanitize_planner_step_records(
       parsed.get("emitted_planner_step_records"),
       privacy_mode=eff_pm_early,
@@ -1585,6 +1752,26 @@ def _read_state_file(
   merged["llm_call_bounds"] = _sanitize_llm_call_bounds(
       merged.get("llm_call_bounds")
   )
+  merged["llm_call_start_ms"] = _sanitize_llm_call_start_ms(
+      merged.get("llm_call_start_ms")
+  )
+  merged["llm_call_latencies"] = _sanitize_llm_call_latencies(
+      merged.get("llm_call_latencies")
+  )
+  merged["pending_unindexed_empty_calls"] = (
+      _sanitize_pending_unindexed_empty_calls(
+          merged.get("pending_unindexed_empty_calls")
+      )
+  )
+  merged["unindexed_post_latched"] = bool(
+      merged.get("unindexed_post_latched") is True
+  )
+  merged["tool_since_last_post"] = bool(
+      merged.get("tool_since_last_post") is True
+  )
+  merged["turn_seen_user_input"] = bool(
+      merged.get("turn_seen_user_input") is True
+  )
   merged["emitted_planner_call_indices"] = _sanitize_call_index_list(
       merged.get("emitted_planner_call_indices")
   )
@@ -1598,6 +1785,9 @@ def _read_state_file(
           or merged.get("privacy_mode") == "metadata_only"
       )
       else (privacy_mode or merged.get("privacy_mode") or None)
+  )
+  merged["llm_fallback_latencies"] = _sanitize_llm_fallback_latencies(
+      merged.get("llm_fallback_latencies"), privacy_mode=eff_pm_load
   )
   merged["emitted_planner_step_records"] = _sanitize_planner_step_records(
       merged.get("emitted_planner_step_records"),
@@ -1786,6 +1976,11 @@ def _drop_text_for_privacy_mode(
       state["emitted_planner_step_records"] = _sanitize_planner_step_records(
           step_recs_drop, privacy_mode="metadata_only"
       )
+    fb_lats_drop = state.get("llm_fallback_latencies")
+    if isinstance(fb_lats_drop, list):
+      state["llm_fallback_latencies"] = _sanitize_llm_fallback_latencies(
+          fb_lats_drop, privacy_mode="metadata_only"
+      )
     retries = state.get("stop_retry_replies")
     if isinstance(retries, dict):
       for entry in retries.values():
@@ -1902,6 +2097,31 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
     keys = list(call_bounds.keys())[-_MAX_PENDING_LLM_CALLS:]
     state["llm_call_bounds"] = {k: call_bounds[k] for k in keys}
 
+  save_pm_records = _sanitize_privacy_mode(state.get("privacy_mode"))
+  state["llm_call_start_ms"] = _sanitize_llm_call_start_ms(
+      state.get("llm_call_start_ms")
+  )
+  state["llm_call_latencies"] = _sanitize_llm_call_latencies(
+      state.get("llm_call_latencies")
+  )
+  state["llm_fallback_latencies"] = _sanitize_llm_fallback_latencies(
+      state.get("llm_fallback_latencies"), privacy_mode=save_pm_records
+  )
+  state["pending_unindexed_empty_calls"] = (
+      _sanitize_pending_unindexed_empty_calls(
+          state.get("pending_unindexed_empty_calls")
+      )
+  )
+  state["unindexed_post_latched"] = bool(
+      state.get("unindexed_post_latched") is True
+  )
+  state["tool_since_last_post"] = bool(
+      state.get("tool_since_last_post") is True
+  )
+  state["turn_seen_user_input"] = bool(
+      state.get("turn_seen_user_input") is True
+  )
+
   emitted_calls = state.get("emitted_planner_call_indices")
   if isinstance(emitted_calls, list) and len(emitted_calls) > _MAX_PENDING_LLM_CALLS:
     state["emitted_planner_call_indices"] = emitted_calls[-_MAX_PENDING_LLM_CALLS:]
@@ -1912,7 +2132,6 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   else:
     state["emitted_planner_step_calls"] = {}
 
-  save_pm_records = _sanitize_privacy_mode(state.get("privacy_mode"))
   step_recs = state.get("emitted_planner_step_records")
   if isinstance(step_recs, dict):
     state["emitted_planner_step_records"] = _sanitize_planner_step_records(
@@ -3937,6 +4156,25 @@ def _build_replay_checkpoint(
   llm_call_bounds = _sanitize_llm_call_bounds(
       raw_state.get("llm_call_bounds")
   )
+  llm_call_start_ms = _sanitize_llm_call_start_ms(
+      raw_state.get("llm_call_start_ms")
+  )
+  llm_call_latencies = _sanitize_llm_call_latencies(
+      raw_state.get("llm_call_latencies")
+  )
+  llm_fallback_latencies = [
+      _scrub_inv_field_for_checkpoint(fb, key="i")
+      for fb in _sanitize_llm_fallback_latencies(
+          raw_state.get("llm_fallback_latencies"),
+          privacy_mode=effective_privacy_mode,
+      )
+  ]
+  pending_unindexed_empty_calls = _sanitize_pending_unindexed_empty_calls(
+      raw_state.get("pending_unindexed_empty_calls")
+  )
+  unindexed_post_latched = bool(raw_state.get("unindexed_post_latched") is True)
+  tool_since_last_post = bool(raw_state.get("tool_since_last_post") is True)
+  turn_seen_user_input = bool(raw_state.get("turn_seen_user_input") is True)
   emitted_planner_calls = _sanitize_call_index_list(
       raw_state.get("emitted_planner_call_indices")
   )
@@ -4078,6 +4316,13 @@ def _build_replay_checkpoint(
       and current_call_idx is None
       and not pending_llm_calls
       and not llm_call_bounds
+      and not llm_call_start_ms
+      and not llm_call_latencies
+      and not llm_fallback_latencies
+      and pending_unindexed_empty_calls == 0
+      and not unindexed_post_latched
+      and not tool_since_last_post
+      and not turn_seen_user_input
       and not emitted_planner_calls
       and not emitted_planner_step_calls
       and not emitted_planner_step_records
@@ -4117,6 +4362,7 @@ def _build_replay_checkpoint(
       "invocation_span_id": inv_span,
       "turn_active": turn_active,
       "turn_awaiting_user_input": turn_awaiting_user,
+      "turn_seen_user_input": turn_seen_user_input,
       "turn_preseeded": turn_preseeded,
       "turn_preseed_textless": turn_preseed_textless,
       "turn_preseed_user_step_index": turn_preseed_user_step_index,
@@ -4134,6 +4380,12 @@ def _build_replay_checkpoint(
       "current_call_index": current_call_idx,
       "pending_llm_call_indices": pending_llm_calls,
       "llm_call_bounds": llm_call_bounds,
+      "llm_call_start_ms": llm_call_start_ms,
+      "llm_call_latencies": llm_call_latencies,
+      "llm_fallback_latencies": llm_fallback_latencies,
+      "pending_unindexed_empty_calls": pending_unindexed_empty_calls,
+      "unindexed_post_latched": unindexed_post_latched,
+      "tool_since_last_post": tool_since_last_post,
       "emitted_planner_call_indices": emitted_planner_calls,
       "emitted_planner_step_calls": emitted_planner_step_calls,
       "emitted_planner_step_records": emitted_planner_step_records,
