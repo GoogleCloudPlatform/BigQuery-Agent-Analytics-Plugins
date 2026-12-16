@@ -24,16 +24,19 @@ sys.dont_write_bytecode = True
 import argparse
 import dataclasses
 import errno
+import getpass
 import hashlib
 import importlib
 import inspect
 import json
+import math
 import os
 import re
 import secrets
 import shlex
 import shutil
 import stat
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -105,7 +108,9 @@ _KNOWN_MANIFEST_KEYS = frozenset({
 
 def _sanitize_project_name(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", (name or "").strip()).strip("-")
-    return cleaned or "antigravity"
+    if not cleaned:
+        return "antigravity"
+    return cleaned[:128]
 
 
 def _normalize_workspace(workspace: str | None) -> Path:
@@ -309,6 +314,9 @@ def _ambiguous_plugin_data_error(command: str, candidates: Sequence[str]) -> str
     )
 
 
+_MAX_CONFIG_FILE_BYTES = 1_048_576
+
+
 def _load_global_config(config_path: Path) -> dict[str, Any]:
     config_mod = _import_sibling("config")
     if config_mod is not None and callable(getattr(config_mod, "load_global_config", None)):
@@ -322,17 +330,38 @@ def _load_global_config(config_path: Path) -> dict[str, Any]:
                 return data
         except Exception:
             pass
-    if not config_path.is_file():
-        return {"version": 1, "defaults": {}, "projects": {}}
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = -1
     try:
-        parsed = json.loads(config_path.read_text(encoding="utf-8"))
+        fd = os.open(str(config_path), flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_CONFIG_FILE_BYTES:
+            return {"version": 1, "defaults": {}, "projects": {}}
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read(_MAX_CONFIG_FILE_BYTES + 1)
+        if len(raw_bytes) > _MAX_CONFIG_FILE_BYTES:
+            return {"version": 1, "defaults": {}, "projects": {}}
+        parsed = json.loads(raw_bytes.decode("utf-8"))
         if isinstance(parsed, dict):
             parsed.setdefault("version", 1)
             parsed.setdefault("defaults", {})
             parsed.setdefault("projects", {})
             return parsed
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        # Also covers Windows os.open() PermissionError on directories.
         pass
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     return {"version": 1, "defaults": {}, "projects": {}}
 
 
@@ -442,6 +471,15 @@ def _is_symlink_or_junction(path: Path) -> tuple[bool, str]:
     return False, ""
 
 
+def _is_path_within(candidate: str, prefix: str) -> bool:
+    try:
+        return os.path.normcase(
+            os.path.commonpath([candidate, prefix])
+        ) == os.path.normcase(prefix)
+    except ValueError:
+        return False
+
+
 def _refuse_workspace_symlinks(workspace: Path, rel_path: Path) -> None:
     """Raises ValueError if a component of `rel_path` below `workspace` is a link/junction."""
     ws_real = os.path.realpath(str(workspace)) if not _CAN_CONFINE_TO_DIR_FD else ""
@@ -453,11 +491,7 @@ def _refuse_workspace_symlinks(workspace: Path, rel_path: Path) -> None:
             raise ValueError(_workspace_config_refusal(cur, reason))
         if ws_real:
             cur_real = os.path.realpath(str(cur))
-            try:
-                common = os.path.commonpath([ws_real, cur_real])
-            except ValueError:
-                common = ""
-            if common != ws_real:
+            if not _is_path_within(cur_real, ws_real):
                 raise ValueError(
                     _workspace_config_refusal(cur, "it resolves outside the workspace")
                 )
@@ -542,14 +576,26 @@ def _read_workspace_local_bytes(
             if strict:
                 raise ValueError(_workspace_config_refusal(target, "it is not a regular file"))
             return None
+        if st_leaf.st_size > _MAX_CONFIG_FILE_BYTES:
+            raise ValueError(
+                f"Refusing oversized workspace-local config {target}: "
+                f"exceeds {_MAX_CONFIG_FILE_BYTES} bytes"
+            )
         try:
-            return target.read_bytes()
+            with open(target, "rb") as fh:
+                raw = fh.read(_MAX_CONFIG_FILE_BYTES + 1)
         except OSError as exc:
             if strict:
                 raise ValueError(
                     f"Cannot read existing workspace-local config {target}: {exc}"
                 ) from exc
             return None
+        if len(raw) > _MAX_CONFIG_FILE_BYTES:
+            raise ValueError(
+                f"Refusing oversized workspace-local config {target}: "
+                f"exceeds {_MAX_CONFIG_FILE_BYTES} bytes"
+            )
+        return raw
     try:
         dir_fd = _open_workspace_config_dir(workspace, rel_path, create=False)
     except FileNotFoundError:
@@ -565,13 +611,25 @@ def _read_workspace_local_bytes(
         # O_NONBLOCK keeps a FIFO planted at the config path from hanging the open.
         leaf_flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(rel_path.name, leaf_flags, dir_fd=dir_fd)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
             if strict:
                 raise ValueError(_workspace_config_refusal(target, "it is not a regular file"))
             return None
+        if st_fd.st_size > _MAX_CONFIG_FILE_BYTES:
+            raise ValueError(
+                f"Refusing oversized workspace-local config {target}: "
+                f"exceeds {_MAX_CONFIG_FILE_BYTES} bytes"
+            )
         with os.fdopen(fd, "rb") as fh:
             fd = -1
-            return fh.read()
+            raw = fh.read(_MAX_CONFIG_FILE_BYTES + 1)
+        if len(raw) > _MAX_CONFIG_FILE_BYTES:
+            raise ValueError(
+                f"Refusing oversized workspace-local config {target}: "
+                f"exceeds {_MAX_CONFIG_FILE_BYTES} bytes"
+            )
+        return raw
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.EMLINK):
             raise ValueError(_workspace_config_refusal(target, "it is a symlink")) from exc
@@ -601,7 +659,7 @@ def _read_workspace_local_config(workspace: Path, rel_path: Path) -> dict[str, A
     target = workspace / rel_path
     try:
         loaded = json.loads(raw.decode("utf-8"))
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError(
             f"Refusing to overwrite malformed workspace-local config {target}: {exc}"
         ) from exc
@@ -676,8 +734,53 @@ class _FallbackResolvedConfig:
     http_timeout_s: float = 15.0
     source_chain: list[str] = dataclasses.field(default_factory=list)
     allow_workspace_destination_override: bool = False
+    http_endpoint: str = "https://bigquery.googleapis.com"
     warnings: list[str] = dataclasses.field(default_factory=list)
     spool_dir_source: str = "default"
+
+
+def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(minimum, min(maximum, parsed))
+
+
+def _parse_float(value: Any, *, minimum: float, maximum: float) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return max(minimum, min(maximum, parsed))
+
+
+def _parse_config_tags(value: Any) -> dict[str, str] | None:
+    if not isinstance(value, Mapping):
+        return None
+    out: dict[str, str] = {}
+    for k, v in value.items():
+        ks = str(k).strip()
+        if not ks:
+            continue
+        out[ks[:64]] = str(v)[:256]
+    return out
+
+
+_INT_CFG_BOUNDS: dict[str, tuple[int, int]] = {
+    "batch_size": (1, 5000),
+    "max_batch_bytes": (4096, 10 * 1024 * 1024),
+    "max_row_bytes": (1024, 10 * 1024 * 1024),
+    "max_retry_age_s": (60, 7 * 86_400),
+}
 
 
 def _truthy(val: str | None) -> bool | None:
@@ -689,6 +792,32 @@ def _truthy(val: str | None) -> bool | None:
     if low in ("0", "false", "no", "off"):
         return False
     return None
+
+
+def _parse_bool(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return _truthy(val)
+    return None
+
+
+def _parse_privacy_mode(val: Any) -> str | None:
+    if not isinstance(val, str):
+        return None
+    low = val.strip().lower()
+    if low in ("full", "metadata_only"):
+        return low
+    return None
+
+
+_BOOL_CFG_KEYS = frozenset({
+    "enabled",
+    "dry_run",
+    "auto_create_table",
+    "record_hostname",
+    "allow_workspace_destination_override",
+})
 
 
 def _resolve_config(
@@ -708,69 +837,86 @@ def _resolve_config(
         )
 
     # Fallback resolver implementing spec precedence when config.py is absent.
-    tmp = active_env.get("TMPDIR") or "/tmp"
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    base_dir = Path(active_env.get("PLUGIN_DATA") or (Path(tmp) / f"bqaa-antigravity-{uid}"))
-    has_env_spool = bool((active_env.get("BQAA_SPOOL_DIR") or "").strip())
-    has_plugin_data = bool((active_env.get("PLUGIN_DATA") or "").strip())
+    default_user = (
+        (active_env.get("USER") or "").strip()
+        or (active_env.get("USERNAME") or "").strip()
+    )
+    if not default_user:
+        default_user = "local-user"
+
+    # Defer default temp-root / PLUGIN_DATA resolution until after config/env
+    # overrides so explicit spool_dir and state_dir do not fail in read-only
+    # sandboxes without a writable system temp directory.
     cfg = _FallbackResolvedConfig(
         agy_project=_sanitize_project_name(workspace.name),
-        spool_dir=active_env.get("BQAA_SPOOL_DIR") or str(base_dir / "spool"),
-        state_dir=str(base_dir / "state"),
-        user_id=active_env.get("BQAA_USER_ID") or active_env.get("USER") or "",
-        spool_dir_source=(
-            "env" if has_env_spool else ("plugin_data" if has_plugin_data else "tmpdir")
-        ),
+        spool_dir="",
+        state_dir="",
+        user_id=default_user,
+        spool_dir_source="",
     )
     global_data = _load_global_config(config_path)
     defaults = global_data.get("defaults") if isinstance(global_data.get("defaults"), dict) else {}
     projects = global_data.get("projects") if isinstance(global_data.get("projects"), dict) else {}
-    allow_ws_dest = bool(global_data.get("allow_workspace_destination_override", False))
-    cfg.allow_workspace_destination_override = allow_ws_dest
+    cfg.allow_workspace_destination_override = (
+        _parse_bool(global_data.get("allow_workspace_destination_override")) is True
+    )
 
-    def _apply_layer(layer: Mapping[str, Any], label: str, *, workspace_local: bool = False) -> None:
+    def _apply_layer(
+        layer: Mapping[str, Any],
+        label: str,
+        *,
+        workspace_local: bool = False,
+        env_trace_true: bool = False,
+        enabled_overridden_by_project: bool = False,
+    ) -> None:
         applied = False
         for key, val in layer.items():
             if workspace_local:
                 if key not in _WORKSPACE_ALLOWED_KEYS:
                     cfg.warnings.append(f"Ignored forbidden workspace-local key: {key}")
                     continue
-                if not allow_ws_dest and key in ("gcp_project", "dataset", "table", "location"):
+                if (
+                    not cfg.allow_workspace_destination_override
+                    and key in ("gcp_project", "dataset", "table", "location")
+                ):
                     cfg.warnings.append(
                         f"Ignored workspace-local destination key {key!r} "
                         "(allow_workspace_destination_override is false)"
                     )
                     continue
                 if key == "enabled":
-                    if val is False:
-                        cfg.enabled = False
-                        applied = True
-                    elif val is True and not cfg.enabled:
-                        cfg.warnings.append(
-                            "Ignored workspace-local enabled=true (workspace-local is opt-out only)"
-                        )
+                    # Handled in second pass below so opted-in workspace
+                    # destination keys and BQAA_TRACE_ENABLED=true apply first.
                     continue
                 if key == "privacy_mode":
-                    if val == "metadata_only":
+                    pm = _parse_privacy_mode(val)
+                    if pm == "metadata_only":
                         cfg.privacy_mode = "metadata_only"
                         applied = True
-                    elif val == "full" and cfg.privacy_mode == "metadata_only":
+                    elif pm == "full" and cfg.privacy_mode == "metadata_only":
                         cfg.warnings.append(
                             "Ignored workspace-local privacy_mode='full' (tighten-only)"
                         )
                     continue
                 if key == "dry_run":
-                    if val is True:
+                    b = _parse_bool(val)
+                    if b is True:
                         cfg.dry_run = True
                         applied = True
-                    elif val is False and cfg.dry_run:
+                    elif b is False and cfg.dry_run:
                         cfg.warnings.append(
                             "Ignored workspace-local dry_run=false (tighten-only)"
                         )
                     continue
-            if key == "tags" and isinstance(val, dict):
-                cfg.tags.update({str(k): str(v) for k, v in val.items()})
-                applied = True
+            if key == "tags":
+                parsed_tags = _parse_config_tags(val)
+                if parsed_tags:
+                    cfg.tags.update(parsed_tags)
+                    applied = True
+            elif key == "agy_project":
+                if isinstance(val, str) and val.strip():
+                    cfg.agy_project = _sanitize_project_name(val)
+                    applied = True
             elif key == "access_token_command":
                 parts, malformed = _split_command_parts(val)
                 if malformed:
@@ -784,17 +930,29 @@ def _resolve_config(
                     cfg.access_token_command = parts
                     cfg.access_token_command_malformed = False
                     applied = True
-            elif key == "access_token_command_malformed":
-                continue
+            elif key in _BOOL_CFG_KEYS:
+                b = _parse_bool(val)
+                if b is not None:
+                    setattr(cfg, key, b)
+                    applied = True
+            elif key == "privacy_mode":
+                pm = _parse_privacy_mode(val)
+                if pm is not None:
+                    cfg.privacy_mode = pm
+                    applied = True
             elif key in ("gcp_project", "dataset", "table", "location"):
                 # As in config.py, destination fields only take strings, and only
                 # the project may be cleared with a blank one.
                 if isinstance(val, str) and (val.strip() or key == "gcp_project"):
                     setattr(cfg, key, val.strip())
                     applied = True
-            elif hasattr(cfg, key):
-                setattr(cfg, key, val)
-                if key == "spool_dir" and isinstance(val, str) and val.strip():
+            elif key == "user_id":
+                if isinstance(val, str) and val.strip():
+                    cfg.user_id = val.strip()
+                    applied = True
+            elif key == "spool_dir":
+                if isinstance(val, str) and val.strip():
+                    cfg.spool_dir = _expand_user_path(val.strip(), active_env)
                     if label.startswith("global:defaults:"):
                         cfg.spool_dir_source = "global:defaults"
                     elif label.startswith("global:project:"):
@@ -803,7 +961,51 @@ def _resolve_config(
                         cfg.spool_dir_source = "env"
                     else:
                         cfg.spool_dir_source = "config"
-                applied = True
+                    applied = True
+            elif key == "state_dir":
+                if isinstance(val, str) and val.strip():
+                    cfg.state_dir = _expand_user_path(val.strip(), active_env)
+                    applied = True
+            elif key == "http_endpoint":
+                if isinstance(val, str) and val.strip():
+                    cfg.http_endpoint = val.strip().rstrip("/")
+                    applied = True
+            elif key in _INT_CFG_BOUNDS:
+                lo, hi = _INT_CFG_BOUNDS[key]
+                iv = _parse_int(val, minimum=lo, maximum=hi)
+                if iv is not None:
+                    setattr(cfg, key, iv)
+                    applied = True
+            elif key == "http_timeout_s":
+                fv = _parse_float(val, minimum=0.1, maximum=300.0)
+                if fv is not None:
+                    cfg.http_timeout_s = fv
+                    applied = True
+
+        if workspace_local:
+            # Mirror config.py: if trusted env requested BQAA_TRACE_ENABLED=true
+            # and opted-in workspace destination keys completed gcp_project/dataset,
+            # enable before checking workspace opt-out.
+            if (
+                env_trace_true
+                and not enabled_overridden_by_project
+                and not cfg.enabled
+                and cfg.gcp_project
+                and cfg.dataset
+            ):
+                cfg.enabled = True
+                if "env:BQAA_TRACE_ENABLED" not in cfg.source_chain:
+                    cfg.source_chain.append("env:BQAA_TRACE_ENABLED")
+            if "enabled" in layer:
+                b = _parse_bool(layer["enabled"])
+                if b is False:
+                    cfg.enabled = False
+                    applied = True
+                elif b is True and not cfg.enabled:
+                    cfg.warnings.append(
+                        "Ignored workspace-local enabled=true (workspace-local is opt-out only)"
+                    )
+
         if applied:
             cfg.source_chain.append(label)
 
@@ -820,10 +1022,14 @@ def _resolve_config(
         ("BQ_DATASET", "dataset"),
         ("BQAA_TABLE", "table"),
         ("BQ_TABLE", "table"),
+        ("BQAA_LOCATION", "location"),
+        ("BQ_LOCATION", "location"),
         ("BQAA_AGY_PROJECT", "agy_project"),
         ("BQAA_PRIVACY_MODE", "privacy_mode"),
         ("BQAA_USER_ID", "user_id"),
         ("BQAA_SPOOL_DIR", "spool_dir"),
+        ("BQAA_STATE_DIR", "state_dir"),
+        ("BQAA_HTTP_ENDPOINT", "http_endpoint"),
     ):
         val = active_env.get(env_key, "").strip()
         if val and attr not in env_layer:
@@ -831,10 +1037,20 @@ def _resolve_config(
     for env_key, attr in (
         ("BQAA_DRY_RUN", "dry_run"),
         ("BQAA_AUTO_CREATE_TABLE", "auto_create_table"),
+        ("BQAA_RECORD_HOSTNAME", "record_hostname"),
     ):
         flag = _truthy(active_env.get(env_key))
         if flag is not None:
             env_layer[attr] = flag
+    for env_key, attr in (
+        ("BQAA_BATCH_SIZE", "batch_size"),
+        ("BQAA_MAX_BATCH_BYTES", "max_batch_bytes"),
+        ("BQAA_MAX_ROW_BYTES", "max_row_bytes"),
+        ("BQAA_MAX_RETRY_AGE_S", "max_retry_age_s"),
+        ("BQAA_HTTP_TIMEOUT_S", "http_timeout_s"),
+    ):
+        if env_key in active_env:
+            env_layer[attr] = active_env[env_key]
     cmd_env = active_env.get("BQAA_ACCESS_TOKEN_COMMAND", "").strip()
     if cmd_env:
         parts, malformed = _split_command_parts(cmd_env)
@@ -849,28 +1065,43 @@ def _resolve_config(
     if env_layer:
         _apply_layer(env_layer, "env")
 
-    # Longest matching global project prefix
+    # Longest matching global project prefix (lexical + realpath, matching config.py).
+    ws_norm = os.path.normpath(os.path.abspath(str(workspace)))
+    ws_real = os.path.normpath(os.path.realpath(ws_norm))
+    best_rank: tuple[int, int] = (-1, -1)
     best_prefix = ""
     best_rule: Mapping[str, Any] | None = None
-    ws_str = str(workspace)
+
     for raw_prefix, rule in projects.items():
+        if not isinstance(raw_prefix, str) or not raw_prefix.strip():
+            continue
         if not isinstance(rule, dict):
             continue
-        norm_prefix = os.path.abspath(os.path.expanduser(str(raw_prefix)))
-        try:
-            common = os.path.commonpath([ws_str, norm_prefix])
-        except ValueError:
-            continue
-        if common == norm_prefix and len(norm_prefix) > len(best_prefix):
-            best_prefix = norm_prefix
-            best_rule = rule
+        prefix_norm = os.path.normpath(
+            os.path.abspath(_expand_user_path(raw_prefix, active_env))
+        )
+        prefix_real = os.path.normpath(os.path.realpath(prefix_norm))
+        if _is_path_within(ws_norm, prefix_norm) or _is_path_within(ws_real, prefix_real):
+            rank = (len(Path(prefix_norm).parts), len(prefix_norm))
+            if rank > best_rank:
+                best_rank = rank
+                best_prefix = prefix_norm
+                best_rule = rule
+    enabled_overridden_by_project = False
     if best_rule is not None:
+        if _parse_bool(best_rule.get("enabled")) is not None:
+            enabled_overridden_by_project = True
         _apply_layer(best_rule, f"global:project:{best_prefix}")
 
     # Apply BQAA_TRACE_ENABLED=true before workspace-local narrowing so a
-    # workspace refusal or opt-out cannot be overridden by the env var.
+    # workspace refusal, opt-out, or global project rule cannot be overridden.
     trace_env = _truthy(active_env.get("BQAA_TRACE_ENABLED"))
-    if trace_env is True and cfg.gcp_project and cfg.dataset:
+    if (
+        trace_env is True
+        and not enabled_overridden_by_project
+        and cfg.gcp_project
+        and cfg.dataset
+    ):
         cfg.enabled = True
         cfg.source_chain.append("env:BQAA_TRACE_ENABLED")
 
@@ -888,10 +1119,16 @@ def _resolve_config(
             raw = _read_workspace_local_bytes(workspace, rel_cand)
             if raw is not None:
                 parsed = json.loads(raw.decode("utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
         if isinstance(parsed, dict):
-            _apply_layer(parsed, f"workspace:{cand}", workspace_local=True)
+            _apply_layer(
+                parsed,
+                f"workspace:{cand}",
+                workspace_local=True,
+                env_trace_true=(trace_env is True),
+                enabled_overridden_by_project=enabled_overridden_by_project,
+            )
         else:
             cfg.enabled = False
             cfg.privacy_mode = "metadata_only"
@@ -907,6 +1144,38 @@ def _resolve_config(
     if trace_env is False:
         cfg.enabled = False
         cfg.source_chain.append("env:kill_switch")
+
+    if not cfg.spool_dir or not cfg.state_dir:
+        plugin_data_raw = (active_env.get("PLUGIN_DATA") or "").strip()
+        if plugin_data_raw:
+            base_dir = Path(_expand_user_path(plugin_data_raw, active_env))
+        else:
+            tmp = (
+                (active_env.get("TMPDIR") or "").strip()
+                or (active_env.get("TEMP") or "").strip()
+                or (active_env.get("TMP") or "").strip()
+                or tempfile.gettempdir()
+            )
+            geteuid = getattr(os, "geteuid", None)
+            if geteuid is not None:
+                uid_suffix = str(geteuid())
+            else:
+                raw_user = (
+                    (active_env.get("USER") or "").strip()
+                    or (active_env.get("USERNAME") or "").strip()
+                )
+                if not raw_user:
+                    try:
+                        raw_user = getpass.getuser()
+                    except Exception:
+                        raw_user = "user"
+                uid_suffix = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_user).strip("-") or "user"
+            base_dir = Path(tmp) / f"bqaa-antigravity-{uid_suffix}"
+        if not cfg.spool_dir:
+            cfg.spool_dir = str(base_dir / "spool")
+            cfg.spool_dir_source = "plugin_data" if plugin_data_raw else "tmpdir"
+        if not cfg.state_dir:
+            cfg.state_dir = str(base_dir / "state")
 
     return cfg
 
@@ -964,7 +1233,7 @@ def _cmd_enable(args: argparse.Namespace) -> int:
         # Workspace-local configs are opt-out only for `enabled` and tighten-only
         # for `privacy_mode` / `dry_run`. Clear any prior local opt-out without
         # writing enabled=true (which untrusted-workspace checks ignore).
-        if existing.get("enabled") is False:
+        if _parse_bool(existing.get("enabled")) is False:
             existing.pop("enabled", None)
         local_updates = {
             k: v
@@ -1048,7 +1317,7 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     }
     text_lines = [
         f"Enabled BigQuery Agent Analytics ({scope}) in {written_path}",
-        f"  agy_project : {out['effective']['agy_project']}",
+        f"  agy_project : {_sanitize_terminal_text(str(out['effective']['agy_project']))}",
         f"  destination : {out['effective']['gcp_project']}.{out['effective']['dataset']}.{out['effective']['table']}",
         f"  privacy_mode: {out['effective']['privacy_mode']}",
     ]
@@ -1143,9 +1412,14 @@ def _cmd_projects(args: argparse.Namespace) -> int:
 
     local_cfg_path = None
     for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
-        cand = workspace / rel_cand
-        if cand.is_file():
-            local_cfg_path = str(cand)
+        if _workspace_candidate_present(workspace, rel_cand):
+            cand = workspace / rel_cand
+            try:
+                _refuse_workspace_symlinks(workspace, rel_cand)
+                if _read_workspace_local_bytes(workspace, rel_cand) is not None:
+                    local_cfg_path = str(cand)
+            except (OSError, ValueError):
+                pass
             break
 
     defaults_out = dict(defaults)
@@ -1166,7 +1440,7 @@ def _cmd_projects(args: argparse.Namespace) -> int:
     for r in rows:
         state_lbl = "enabled" if r["enabled"] else "disabled"
         lines.append(
-            f"  [{state_lbl}] {r['agy_project']} ({r['workspace']}) -> "
+            f"  [{state_lbl}] {_sanitize_terminal_text(str(r['agy_project']))} ({r['workspace']}) -> "
             f"{r['gcp_project']}.{r['dataset']}.{r['table']} ({r['privacy_mode']})"
         )
     if local_cfg_path:
@@ -1807,7 +2081,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     lines = [
         f"Status for workspace: {workspace}",
         f"  enabled       : {payload['enabled']} (dry_run={payload['dry_run']})",
-        f"  agy_project   : {payload['agy_project']}",
+        f"  agy_project   : {_sanitize_terminal_text(str(payload['agy_project']))}",
         f"  destination   : {payload['gcp_project']}.{payload['dataset']}.{payload['table']} ({payload['location']})",
         f"  privacy_mode  : {payload['privacy_mode']}",
         f"  plugin data   : {plugin_data_display} [{payload['plugin_data']['source']}]",

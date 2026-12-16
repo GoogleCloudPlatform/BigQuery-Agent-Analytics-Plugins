@@ -1709,15 +1709,24 @@ def _load_drainer_config(
                             cfg.access_token_command_malformed = False
                     if isinstance(defaults.get("http_endpoint"), str):
                         cfg.http_endpoint = defaults["http_endpoint"].strip()
-                    if isinstance(defaults.get("http_timeout_s"), (int, float)):
-                        cfg.http_timeout_s = float(defaults["http_timeout_s"])
-                    if isinstance(defaults.get("max_retry_age_s"), int):
-                        cfg.max_retry_age_s = int(defaults["max_retry_age_s"])
-                    if isinstance(defaults.get("batch_size"), int):
-                        cfg.batch_size = int(defaults["batch_size"])
-                    if isinstance(defaults.get("max_batch_bytes"), int):
-                        cfg.max_batch_bytes = int(defaults["max_batch_bytes"])
-            except (OSError, ValueError):
+                    raw_timeout = defaults.get("http_timeout_s")
+                    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
+                        try:
+                            parsed_timeout = float(raw_timeout)
+                        except (TypeError, ValueError, OverflowError):
+                            parsed_timeout = float("nan")
+                        if math.isfinite(parsed_timeout):
+                            cfg.http_timeout_s = max(0.1, min(300.0, parsed_timeout))
+                    raw_retry = defaults.get("max_retry_age_s")
+                    if isinstance(raw_retry, int) and not isinstance(raw_retry, bool):
+                        cfg.max_retry_age_s = max(60, min(7 * 86_400, int(raw_retry)))
+                    raw_batch = defaults.get("batch_size")
+                    if isinstance(raw_batch, int) and not isinstance(raw_batch, bool):
+                        cfg.batch_size = max(1, min(5000, int(raw_batch)))
+                    raw_bytes = defaults.get("max_batch_bytes")
+                    if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool):
+                        cfg.max_batch_bytes = max(4096, min(10 * 1024 * 1024, int(raw_bytes)))
+            except (OSError, ValueError, OverflowError, RecursionError):
                 pass
         cmd_env = os.environ.get("BQAA_ACCESS_TOKEN_COMMAND", "").strip()
         if cmd_env:

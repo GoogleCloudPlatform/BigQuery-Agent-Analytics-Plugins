@@ -21,6 +21,7 @@ import errno
 import getpass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -140,7 +141,10 @@ def _default_uid_suffix(env: Mapping[str, str]) -> str:
   geteuid = getattr(os, "geteuid", None)
   if geteuid is not None:
     return str(geteuid())
-  user = (env.get("USER") or env.get("USERNAME") or "").strip()
+  user = (
+      (env.get("USER") or "").strip()
+      or (env.get("USERNAME") or "").strip()
+  )
   if not user:
     try:
       user = getpass.getuser()
@@ -155,9 +159,9 @@ def _default_base_data_dir(env: Mapping[str, str]) -> Path:
   if plugin_data:
     return _expand_path(plugin_data, env)
   tmpdir = (
-      env.get("TMPDIR")
-      or env.get("TEMP")
-      or env.get("TMP")
+      (env.get("TMPDIR") or "").strip()
+      or (env.get("TEMP") or "").strip()
+      or (env.get("TMP") or "").strip()
       or tempfile.gettempdir()
   )
   return Path(tmpdir) / f"bqaa-antigravity-{_default_uid_suffix(env)}"
@@ -185,9 +189,11 @@ def _parse_bool(value: Any) -> bool | None:
 def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
   if isinstance(value, bool):
     return None
+  if isinstance(value, float) and not math.isfinite(value):
+    return None
   try:
     parsed = int(value)
-  except (TypeError, ValueError):
+  except (TypeError, ValueError, OverflowError):
     return None
   return max(minimum, min(maximum, parsed))
 
@@ -197,9 +203,9 @@ def _parse_float(value: Any, *, minimum: float, maximum: float) -> float | None:
     return None
   try:
     parsed = float(value)
-  except (TypeError, ValueError):
+  except (TypeError, ValueError, OverflowError):
     return None
-  if parsed != parsed:
+  if not math.isfinite(parsed):
     return None
   return max(minimum, min(maximum, parsed))
 
@@ -356,13 +362,38 @@ def default_global_config_path(env: Mapping[str, str] | None = None) -> Path:
   return _home_dir(env_map) / ".gemini" / "config" / "bqaa.json"
 
 
+def _is_symlink_or_junction(path: Path) -> tuple[bool, str]:
+  """Detects POSIX/Windows symlinks and Windows NTFS directory junctions."""
+  if os.path.islink(path):
+    return True, "symlink"
+  isjunction = getattr(os.path, "isjunction", None)
+  if callable(isjunction):
+    try:
+      if isjunction(path):
+        return True, "Windows junction"
+    except OSError:
+      pass
+  try:
+    st = os.lstat(path)
+  except OSError:
+    st = None
+  if st is not None:
+    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    if getattr(st, "st_reparse_tag", 0) == mount_tag:
+      return True, "Windows junction"
+  return False, ""
+
+
 def _open_nofollow_within(
     path: Path,
     *,
     workspace_root: Path | None = None,
     disable_on_error: bool = False,
 ) -> tuple[int | None, str | None]:
-  """Opens `path` read-only, refusing symlink leaf and interior directories."""
+  """Opens `path` read-only, refusing symlink/junction leaf and interior directories."""
+  action_prefix = (
+      "Disabling telemetry due to" if disable_on_error else "Refusing"
+  )
   symlink_prefix = (
       "Disabling telemetry due to symlink"
       if disable_on_error
@@ -402,11 +433,13 @@ def _open_nofollow_within(
     interior_dirs.append(path.parent)
 
   for dpath in interior_dirs:
-    if os.path.islink(dpath):
-      return None, f"{symlink_prefix} config directory: {dpath.name}"
+    is_link, kind = _is_symlink_or_junction(dpath)
+    if is_link:
+      return None, f"{action_prefix} {kind} config directory: {dpath.name}"
 
-  if os.path.islink(path):
-    return None, f"{symlink_prefix} config file: {path.name}"
+  is_leaf_link, leaf_kind = _is_symlink_or_junction(path)
+  if is_leaf_link:
+    return None, f"{action_prefix} {leaf_kind} config file: {path.name}"
 
   supports_dir_fd = (
       os.open in getattr(os, "supports_dir_fd", set())
@@ -473,6 +506,17 @@ def _open_nofollow_within(
           os.close(dir_fd)
         except OSError:
           pass
+
+  if not supports_dir_fd and workspace_root is not None:
+    ws_real = os.path.realpath(str(workspace_root))
+    for check_path in (*interior_dirs, path):
+      if os.path.lexists(check_path):
+        cand_real = os.path.realpath(str(check_path))
+        if not _is_path_within(cand_real, ws_real):
+          return (
+              None,
+              f"{action_prefix} out-of-workspace config path: {check_path.name}",
+          )
 
   try:
     fd = os.open(path, leaf_flags | nofollow)
@@ -575,7 +619,7 @@ def _read_json_dict(
 
   try:
     parsed = json.loads(raw)
-  except ValueError:
+  except (ValueError, RecursionError):
     return None, f"{action_prefix} invalid JSON in config file: {path.name}"
   if not isinstance(parsed, dict):
     return None, f"{action_prefix} non-object JSON in config file: {path.name}"
@@ -664,7 +708,9 @@ def _normalize_path(raw: str, env: Mapping[str, str]) -> str:
 
 def _is_path_within(candidate: str, prefix: str) -> bool:
   try:
-    return os.path.commonpath([candidate, prefix]) == prefix
+    return os.path.normcase(
+        os.path.commonpath([candidate, prefix])
+    ) == os.path.normcase(prefix)
   except ValueError:
     return False
 
@@ -913,7 +959,8 @@ def _workspace_candidate_present(candidate_path: Path, ws_root: Path) -> bool:
     cur = ws_root
     for part in rel.parts[:-1]:
       cur = cur / part
-      if os.path.islink(cur) and not os.path.exists(cur):
+      is_link, _ = _is_symlink_or_junction(cur)
+      if is_link and not os.path.exists(cur):
         return True
   try:
     os.lstat(candidate_path)
@@ -943,8 +990,9 @@ def resolve_config(
     primary_workspace = cwd.strip()
 
   default_user = (
-      env_map.get("USER") or env_map.get("USERNAME") or ""
-  ).strip()
+      (env_map.get("USER") or "").strip()
+      or (env_map.get("USERNAME") or "").strip()
+  )
   if not default_user:
     if env is None:
       try:
@@ -1173,6 +1221,7 @@ def resolve_config(
           # so an opted-out or restricted workspace never reverts to full capture.
           cfg.enabled = False
           cfg.privacy_mode = "metadata_only"
+          cfg.dry_run = True
           cfg.warnings.append(
               "Disabled telemetry for workspace: unreadable or refused workspace"
               f" config {rel_candidate}"
