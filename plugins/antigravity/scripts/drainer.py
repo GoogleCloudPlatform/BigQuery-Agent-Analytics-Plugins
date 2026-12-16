@@ -25,6 +25,7 @@ import argparse
 import contextlib
 import importlib
 import json
+import math
 import os
 import random
 import shlex
@@ -32,7 +33,7 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, NamedTuple
+from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
 
 try:
     import fcntl
@@ -1113,45 +1114,9 @@ def _process_envelope_file(
     return None
 
 
-def drain_destination(
-    dest_dir: Path,
-    cfg: Any = None,
-    *,
-    once: bool = False,
-    deadline_s: float = 30.0,
-    ignore_backoff: bool = False,
-    idle_exit_s: float = DEFAULT_IDLE_EXIT_S,
-    client: Any | None = None,
-    api_base: str | None = None,
-) -> dict[str, Any]:
-    """Drain spooled envelopes for one destination directory.
-
-    Used both by the detached background worker (``once=False``) and by
-    ``bqaa_agy.py flush`` / ``backfill`` (``once=True``).
-    """
-    dest_dir = Path(dest_dir)
-    try:
-        os.lstat(dest_dir)
-    except FileNotFoundError:
-        return {
-            "outcome": "idle",
-            "dest_dir": str(dest_dir),
-            "rows_sent": 0,
-            "rows_dead_lettered": 0,
-            "files_drained": 0,
-            "files_retried": 0,
-            "files_dead_lettered": 0,
-            "pending_remaining": 0,
-            "pending_count_complete": True,
-            "scan_timed_out": False,
-            "last_error": None,
-        }
-
-    _spool.ensure_secure_dir(dest_dir, root_boundary=dest_dir)
-    overall_deadline = time.monotonic() + max(0.01, float(deadline_s))
-    lock_wait = min(2.0, max(0.0, float(deadline_s))) if once else 0.0
-
-    stats: dict[str, Any] = {
+def _new_drain_stats(dest_dir: Path) -> dict[str, Any]:
+    """Return the per-destination result skeleton shared by every drain path."""
+    return {
         "outcome": "idle",
         "dest_dir": str(dest_dir),
         "rows_sent": 0,
@@ -1164,6 +1129,72 @@ def drain_destination(
         "scan_timed_out": False,
         "last_error": None,
     }
+
+
+def validate_wait_timeout_s(value: Any) -> float:
+    """Return ``value`` as a lock-wait budget in seconds, or raise ``ValueError``.
+
+    Accepts only finite, non-negative ints and floats (never ``bool``): an
+    infinite budget would wait forever, and a NaN deadline never expires.
+    """
+    seconds: float | None = None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            seconds = float(value)
+        except OverflowError:
+            seconds = None
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
+        shown = repr(value)
+        if len(shown) > 40:
+            shown = shown[:37] + "..."
+        raise ValueError(f"timeout must be a finite number of seconds >= 0, got {shown}")
+    # abs() folds -0.0 into 0.0.
+    return abs(seconds)
+
+
+def drain_destination(
+    dest_dir: Path,
+    cfg: Any = None,
+    *,
+    once: bool = False,
+    deadline_s: float = 30.0,
+    ignore_backoff: bool = False,
+    idle_exit_s: float = DEFAULT_IDLE_EXIT_S,
+    client: Any | None = None,
+    api_base: str | None = None,
+    wait_for_lock: bool = False,
+) -> dict[str, Any]:
+    """Drain spooled envelopes for one destination directory.
+
+    Used both by the detached background worker (``once=False``) and by
+    ``bqaa_agy.py flush`` / ``backfill`` (``once=True``).
+
+    With ``wait_for_lock=True`` (``flush --wait``), ``deadline_s`` is one budget
+    covering both the wait for a ``.drainer.lock`` that another drainer holds
+    and the drain that follows. It must be a finite number of seconds >= 0
+    (``ValueError`` otherwise). The result then also carries ``lock_wait_s`` and
+    ``lock_wait_timed_out``, and a lock still held at the deadline reports
+    ``outcome="locked"`` with ``last_error="lock_wait_timeout"``.
+    """
+    dest_dir = Path(dest_dir)
+    wait_budget_s = validate_wait_timeout_s(deadline_s) if wait_for_lock else 0.0
+    wait_fields: dict[str, Any] = (
+        {"lock_wait_s": 0.0, "lock_wait_timed_out": False} if wait_for_lock else {}
+    )
+    try:
+        os.lstat(dest_dir)
+    except FileNotFoundError:
+        return {**_new_drain_stats(dest_dir), **wait_fields}
+
+    _spool.ensure_secure_dir(dest_dir, root_boundary=dest_dir)
+    if wait_for_lock:
+        overall_deadline = time.monotonic() + wait_budget_s
+        lock_wait = wait_budget_s
+    else:
+        overall_deadline = time.monotonic() + max(0.01, float(deadline_s))
+        lock_wait = min(2.0, max(0.0, float(deadline_s))) if once else 0.0
+
+    stats: dict[str, Any] = {**_new_drain_stats(dest_dir), **wait_fields}
 
     active_client: Any | None = None
     max_retry_age_s = int(
@@ -1187,12 +1218,23 @@ def drain_destination(
         dry_run_aborted = False
         queue_error = False
         deadline_exceeded = False
+        waiting = wait_for_lock and pass_num == 0
+        wait_started = 0.0
+        if waiting:
+            # Wait for the lock only as long as the shared budget allows.
+            wait_started = time.monotonic()
+            lock_wait = max(0.0, overall_deadline - wait_started)
         with acquire_dest_lock(
             dest_dir, wait_s=lock_wait if pass_num == 0 else 0.0
         ) as acquired:
+            if waiting:
+                stats["lock_wait_s"] = round(max(0.0, time.monotonic() - wait_started), 3)
+                stats["lock_wait_timed_out"] = not acquired
             if not acquired:
                 if pass_num == 0:
                     stats["outcome"] = "locked"
+                    if waiting:
+                        stats["last_error"] = "lock_wait_timeout"
                 try:
                     stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
                 except OSError as exc:
@@ -1214,6 +1256,11 @@ def drain_destination(
             holder_lease_id = getattr(acquired, "holder_lease_id", "")
             initial_pending: list[Path] | None = None
             preflight_attempt = 0
+            if waiting and time.monotonic() >= overall_deadline:
+                # The lock came free just as the budget ran out. Send nothing
+                # and let the accounting below count the queue, instead of a
+                # preflight scan that would time out and leave it uncounted.
+                preflight_done = True
             while not preflight_done:
                 try:
                     scan = _scan_pending_for_dry_run(dest_dir, deadline=overall_deadline)
@@ -1456,6 +1503,73 @@ def drain_destination(
         pass_num += 1
 
     return stats
+
+
+def _deadline_spent_result(dest_dir: Path) -> dict[str, Any]:
+    """Report a destination reached after the shared ``--wait`` budget ran out.
+
+    Counts the queue without taking ``.drainer.lock``, sending, or writing
+    ``.drain_status.json``: nothing was attempted, so the last status stays.
+    """
+    stats = {**_new_drain_stats(dest_dir), "lock_wait_s": 0.0, "lock_wait_timed_out": False}
+    try:
+        stats["pending_remaining"] = len(_spool.list_pending_files(dest_dir))
+    except OSError as exc:
+        stats["outcome"] = "error"
+        stats["pending_count_complete"] = False
+        stats["last_error"] = _bq_rest.redact_diagnostic(
+            f"queue_dir_unreadable: {exc}", 1000
+        )
+        return stats
+    if stats["pending_remaining"] > 0:
+        stats["outcome"] = "timeout"
+        stats["last_error"] = "drain_timeout"
+    return stats
+
+
+def drain_destinations_with_wait(
+    dest_dirs: Iterable[Path],
+    cfg: Any = None,
+    *,
+    timeout_s: float,
+    ignore_backoff: bool = True,
+    client: Any | None = None,
+    api_base: str | None = None,
+) -> list[dict[str, Any]]:
+    """Drain ``dest_dirs`` in order under one shared ``timeout_s`` budget.
+
+    Backs ``bqaa_agy.py flush --wait [--all]``. Each destination waits for a
+    ``.drainer.lock`` held by another drainer, then drains what is left, using
+    whatever remains of the single wall-clock budget. A destination reached
+    after the budget is spent is only counted (``outcome="timeout"`` with
+    ``last_error="drain_timeout"`` when rows are queued): no wait, lock, or send.
+
+    Lock polling has 50 ms granularity, and the deadline is checked between
+    envelopes, so an insert already in flight (and its status write) can end
+    shortly after it. Raises ``ValueError`` before touching any lock unless
+    ``timeout_s`` is a finite number of seconds >= 0.
+    """
+    budget_s = validate_wait_timeout_s(timeout_s)
+    deadline = time.monotonic() + budget_s
+    results: list[dict[str, Any]] = []
+    for dest in dest_dirs:
+        remaining_s = deadline - time.monotonic()
+        if remaining_s <= 0:
+            results.append(_deadline_spent_result(Path(dest)))
+            continue
+        results.append(
+            drain_destination(
+                dest,
+                cfg,
+                once=True,
+                deadline_s=remaining_s,
+                ignore_backoff=ignore_backoff,
+                client=client,
+                api_base=api_base,
+                wait_for_lock=True,
+            )
+        )
+    return results
 
 
 def _load_drainer_config(

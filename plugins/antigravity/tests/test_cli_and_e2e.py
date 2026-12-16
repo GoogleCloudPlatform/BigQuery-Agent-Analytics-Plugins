@@ -1685,6 +1685,268 @@ class CliAndE2ETests(unittest.TestCase):
                 if cmd:
                     self.assertNotIn(" ".join(cmd), proc.stdout)
 
+    def _spool_rows_for_flush_wait(self, *enable_flags: str) -> tuple[Path, int]:
+        """Enables tracing, spools one imported transcript, and returns its queue."""
+        r_en = self._run_cli([
+            "enable",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--gcp-project", "demo-gcp",
+            "--dataset", "agent_analytics",
+            *enable_flags,
+        ])
+        self.assertEqual(r_en.returncode, 0, r_en.stderr)
+        transcript = self.root / "wait-conv" / "transcript_full.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(
+            json.dumps({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-01T08:00:01.000000Z",
+                "content": "Flush while another drainer runs",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        r_imp = self._run_cli([
+            "import", str(transcript),
+            "--conversation-id", "conv-flush-wait",
+            "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ])
+        self.assertEqual(r_imp.returncode, 0, r_imp.stdout + r_imp.stderr)
+        rows = json.loads(r_imp.stdout)["rows_enqueued"]
+        self.assertGreaterEqual(rows, 1)
+        queues = sorted({
+            p.parent for p in self.spool_dir.rglob("*.json") if p.parent.name.startswith("dest-")
+        })
+        self.assertEqual(len(queues), 1, queues)
+        return queues[0], rows
+
+    def test_flush_wait_rejects_timeouts_that_are_not_finite_and_non_negative(self) -> None:
+        base_args = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        for raw in ("nan", "inf", "-inf", "-1"):
+            with self.subTest(timeout=raw):
+                proc = self._run_cli(["flush", "--wait", f"--timeout={raw}", "--json", *base_args])
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                payload = json.loads(proc.stdout)
+                self.assertFalse(payload["ok"])
+                self.assertIn(
+                    "flush --wait needs --timeout to be a finite number of seconds >= 0",
+                    payload["error"],
+                )
+        text = self._run_cli(["flush", "--wait", "--timeout=-1", *base_args])
+        self.assertEqual(text.returncode, 1)
+        self.assertEqual(text.stdout, "")
+        self.assertIn("error: flush --wait needs --timeout", text.stderr)
+        self.assertIn("(got -1.0)", text.stderr)
+
+    def test_flush_without_wait_still_reports_locked_and_wait_times_out_cleanly(self) -> None:
+        import time  # noqa: PLC0415
+
+        import drainer  # noqa: PLC0415
+
+        if drainer.fcntl is None:
+            self.skipTest("holding .drainer.lock needs fcntl.flock")
+        dest, _ = self._spool_rows_for_flush_wait()
+        pending_files = len(spool.list_pending_files(dest))
+        base_args = ["--config", str(self.config_path), "--workspace", str(self.workspace)]
+        with drainer.acquire_dest_lock(dest) as holder:
+            self.assertTrue(holder)
+            plain = self._run_cli(["flush", "--timeout", "0.2", "--json", *base_args])
+            plain_text = self._run_cli(["flush", "--timeout", "0.2", *base_args])
+            started = time.monotonic()
+            waited_text = self._run_cli(["flush", "--wait", "--timeout", "0.5", *base_args])
+            waited_wall_s = time.monotonic() - started
+            waited = self._run_cli(["flush", "--wait", "--timeout", "0.5", "--json", *base_args])
+
+        summary = (
+            "Flush complete: sent=0 dead_lettered=0 retried_files=0 "
+            f"pending_remaining={pending_files}"
+        )
+        # Without --wait: the immediate "locked" result, unchanged.
+        self.assertEqual(plain.returncode, 1, plain.stdout + plain.stderr)
+        plain_payload = json.loads(plain.stdout)
+        self.assertNotIn("wait", plain_payload)
+        (plain_dest,) = plain_payload["destinations"]
+        self.assertEqual((plain_dest["outcome"], plain_dest["last_error"]), ("locked", None))
+        self.assertNotIn("lock_wait_s", plain_dest)
+        self.assertEqual(plain_text.returncode, 1)
+        self.assertEqual(plain_text.stdout.splitlines(), [summary])
+
+        # With --wait: bounded by --timeout, then a clear "still locked" report.
+        self.assertEqual(waited_text.returncode, 1, waited_text.stdout + waited_text.stderr)
+        self.assertGreaterEqual(waited_wall_s, 0.45)
+        lines = waited_text.stdout.splitlines()
+        self.assertEqual(len(lines), 3, lines)
+        self.assertEqual(lines[0], summary)
+        self.assertRegex(lines[1], r"^Lock wait: \d+\.\d\ds of the 0\.5s --timeout budget$")
+        self.assertEqual(
+            lines[2],
+            "Still locked by another drainer after the wait: 1 destination(s); "
+            "retry with a larger --timeout",
+        )
+
+        self.assertEqual(waited.returncode, 1, waited.stdout + waited.stderr)
+        payload = json.loads(waited.stdout)
+        self.assertFalse(payload["ok"])
+        (dest_res,) = payload["destinations"]
+        self.assertEqual(
+            (dest_res["outcome"], dest_res["last_error"]), ("locked", "lock_wait_timeout")
+        )
+        self.assertTrue(dest_res["lock_wait_timed_out"])
+        self.assertGreaterEqual(dest_res["lock_wait_s"], 0.45)
+        self.assertEqual(dest_res["pending_remaining"], pending_files)
+        self.assertEqual(
+            payload["wait"],
+            {
+                "timeout_s": 0.5,
+                "lock_wait_s": dest_res["lock_wait_s"],
+                "locked_destinations": 1,
+            },
+        )
+        self.assertEqual(self.server.inserted_rows, [])
+        self.assertEqual(len(spool.list_pending_files(dest)), pending_files)
+
+    def test_flush_wait_drains_once_another_process_releases_the_lock(self) -> None:
+        import contextlib  # noqa: PLC0415
+        import time  # noqa: PLC0415
+        import types  # noqa: PLC0415
+
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+
+        if drainer.fcntl is None:
+            self.skipTest("holding .drainer.lock needs fcntl.flock")
+        self.assertIs(bqaa_agy._drainer, drainer)
+        dest, rows = self._spool_rows_for_flush_wait()
+        holder_src = "\n".join((
+            "import sys",
+            "sys.dont_write_bytecode = True",
+            "sys.path.insert(0, sys.argv[1])",
+            "from pathlib import Path",
+            "import drainer",
+            "with drainer.acquire_dest_lock(Path(sys.argv[2])) as lease:",
+            "    print('locked' if lease else 'busy', flush=True)",
+            "    sys.stdin.read(1)",
+        ))
+        # The waiter's first poll sleep proves it found the lock held; only then
+        # does the holder process let go.
+        polling = threading.Event()
+        real_sleep = time.sleep
+
+        def _note_poll_then_sleep(seconds: float) -> None:
+            polling.set()
+            real_sleep(seconds)
+
+        waiter_time = types.SimpleNamespace(
+            monotonic=time.monotonic, time=time.time, sleep=_note_poll_then_sleep
+        )
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(self.home),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "BQAA_SPOOL_DIR": str(self.spool_dir),
+            "BQAA_ACCESS_TOKEN": "test-loopback-token",
+            "BQAA_BIGQUERY_API_BASE": self.server.base_url,
+        }
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", holder_src, str(_SCRIPTS_DIR), str(dest)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={"PATH": env["PATH"], "HOME": env["HOME"], "PYTHONDONTWRITEBYTECODE": "1"},
+        ) as holder:
+            self.assertEqual(holder.stdout.readline().strip(), "locked")
+
+            def _release_once_polling() -> None:
+                polling.wait(timeout=60)
+                try:
+                    holder.stdin.write("x")
+                    holder.stdin.flush()
+                except (OSError, ValueError):
+                    pass
+
+            releaser = threading.Thread(target=_release_once_polling, daemon=True)
+            releaser.start()
+            try:
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                    drainer, "time", waiter_time
+                ), contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = bqaa_agy.main([
+                        "flush", "--wait", "--timeout", "60", "--json",
+                        "--config", str(self.config_path),
+                        "--workspace", str(self.workspace),
+                    ])
+            finally:
+                polling.set()
+                releaser.join(timeout=30)
+            holder_rc = holder.wait(timeout=30)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(rc, 0, payload)
+        self.assertEqual(holder_rc, 0)
+        self.assertTrue(payload["ok"])
+        (dest_res,) = payload["destinations"]
+        self.assertEqual((dest_res["outcome"], dest_res["rows_sent"]), ("ok", rows))
+        self.assertFalse(dest_res["lock_wait_timed_out"])
+        self.assertGreaterEqual(dest_res["lock_wait_s"], 0.05)
+        self.assertEqual(payload["wait"]["locked_destinations"], 0)
+        self.assertEqual(len(self.server.inserted_rows), rows)
+        self.assertEqual(spool.list_pending_files(dest), [])
+
+    def test_flush_all_wait_shares_one_timeout_across_destinations(self) -> None:
+        import drainer  # noqa: PLC0415
+
+        if drainer.fcntl is None:
+            self.skipTest("holding .drainer.lock needs fcntl.flock")
+        dest, _ = self._spool_rows_for_flush_wait()
+        second = dest.parent / "dest-ffffffffffffffff"
+        second.mkdir(mode=0o700)
+        spool.write_envelope_atomic(
+            second, spool.read_envelope(spool.list_pending_files(dest)[0])
+        )
+        with drainer.acquire_dest_lock(dest) as hold_a, drainer.acquire_dest_lock(
+            second
+        ) as hold_b:
+            self.assertTrue(hold_a and hold_b)
+            proc = self._run_cli([
+                "flush", "--all", "--wait", "--timeout", "0.6", "--json",
+                "--config", str(self.config_path),
+                "--workspace", str(self.workspace),
+            ])
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        first, later = payload["destinations"]
+        self.assertEqual({first["dest_dir"], later["dest_dir"]}, {str(dest), str(second)})
+        self.assertEqual((first["outcome"], first["last_error"]), ("locked", "lock_wait_timeout"))
+        self.assertGreaterEqual(first["lock_wait_s"], 0.55)
+        # The first wait used up the shared budget, so the later queue is only reported.
+        self.assertEqual((later["outcome"], later["last_error"]), ("timeout", "drain_timeout"))
+        self.assertEqual((later["lock_wait_s"], later["lock_wait_timed_out"]), (0.0, False))
+        self.assertEqual(later["pending_remaining"], 1)
+        self.assertEqual(
+            payload["wait"],
+            {"timeout_s": 0.6, "lock_wait_s": first["lock_wait_s"], "locked_destinations": 1},
+        )
+        self.assertEqual(self.server.inserted_rows, [])
+
+    def test_flush_wait_leaves_dry_run_flush_unchanged(self) -> None:
+        dest, rows = self._spool_rows_for_flush_wait("--dry-run")
+        proc = self._run_cli([
+            "flush", "--wait", "--timeout", "5", "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(set(payload), {"action", "ok", "dry_run", "message", "spool"})
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["spool"]["pending_rows"], rows)
+        self.assertEqual(dest.parent.name, "dry-run")
+        self.assertEqual(len(spool.list_pending_files(dest)), 1)
+        self.assertEqual(self.server.inserted_rows, [])
+
     def test_projects_and_status_never_print_token_command_unredacted(self) -> None:
         secret = "FAKE_CMD_" + "SECRET_31337"
         spaced_secret = "FAKE_CMD_" + "SPACED_42"
