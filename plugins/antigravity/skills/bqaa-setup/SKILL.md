@@ -18,12 +18,45 @@ Use this skill when the user wants to configure, enable, inspect, flush, import,
 
 Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the installed plugin directory, typically `~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py`):
 
-1. **Check current status and resolved config for the active workspace**:
+1. **Guided onboarding wizard (`init`) — recommended for first-time setup**:
+
+   For interactive terminal setup (prompts for GCP project, dataset, table, `agy_project`, `privacy_mode`, and optional `--partition-expiration-days`, then writes a workspace-scoped `projects[<workspace>]` entry inside user-global `~/.gemini/config/bqaa.json` atomically with `0600` permissions — or global `defaults` with `--global` — runs `doctor --live`, and sends a synthetic `AGENT_START` smoke event to verify the streaming `insertAll` acknowledgment):
+   ```bash
+   python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py init --workspace "$PWD"
+   ```
+
+   When driving setup from an Antigravity agent session, ask the user for their GCP project ID, target dataset/table (default `agent_analytics.agent_events`), `agy_project` label, `privacy_mode` (`full` or `metadata_only`), and optional partition retention in days (`1`–`36500`; blank/`none`/`off` for no expiration or to clear an existing setting), then run `init` non-interactively with `--json`:
+   ```bash
+   # Preview configuration and validate inputs/plugin health with zero disk or network writes
+   python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py init \
+     --workspace "$PWD" \
+     --project "<YOUR_GCP_PROJECT>" \
+     --dataset "agent_analytics" \
+     --table "agent_events" \
+     --agy-project "<YOUR_PROJECT_LABEL>" \
+     --privacy-mode "full" \
+     --partition-expiration-days 90 \
+     --non-interactive --dry-run --json
+
+   # Apply config, run live doctor checks, and verify with a synthetic smoke event
+   python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py init \
+     --workspace "$PWD" \
+     --project "<YOUR_GCP_PROJECT>" \
+     --dataset "agent_analytics" \
+     --table "agent_events" \
+     --agy-project "<YOUR_PROJECT_LABEL>" \
+     --privacy-mode "full" \
+     --partition-expiration-days 90 \
+     --non-interactive --json
+   ```
+   Pass `--skip-doctor` or `--skip-smoke` to skip individual verification stages, or `--global` to write to global `defaults` instead of a workspace-specific `projects` entry. `--partition-expiration-days` sets `timePartitioning.expirationMs` only when auto-creating a new `agent_events` table (it does not alter an existing table's expiration; pass `--partition-expiration-days none` or `""` to clear an existing setting, or set `BQAA_PARTITION_EXPIRATION_DAYS` to a positive integer override).
+
+2. **Check current status and resolved config for the active workspace**:
    ```bash
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py status --workspace "$PWD"
    ```
 
-2. **Enable telemetry for a workspace (global registry, longest-prefix routing)**:
+3. **Enable telemetry for a workspace (global registry, longest-prefix routing)**:
    ```bash
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py enable \
      --workspace "$PWD" \
@@ -34,27 +67,27 @@ Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the i
    Add `--privacy-mode metadata_only` to omit prompt text, model responses, tool arguments/results, and absolute paths while keeping token counts, latency, tool names, and status codes.
    `enable --workspace "$PWD" --gcp-project ... --dataset ...` registers and enables tracing in user-global `~/.gemini/config/bqaa.json`. Adding `--local` writes only tighten-only workspace metadata/overrides (such as `agy_project`, `privacy_mode: "metadata_only"`, `dry_run: true`, or `tags`) to `.agents/bqaa.json` and does **not** enable tracing on its own.
 
-3. **Verify plugin health and BigQuery connectivity**:
+4. **Verify plugin health and BigQuery connectivity**:
    ```bash
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py doctor --workspace "$PWD"
    ```
    Offline, `credentials_detected` passes only for a credential source the drainer will actually use: `BQAA_ACCESS_TOKEN`, an explicit `access_token_command` whose executable resolves, or (with no explicit command, the default) an Application Default Credentials file or `gcloud` on `PATH`. Pass `--live` to fetch a token through that same chain and verify BigQuery dataset/table reachability.
 
-4. **Flush pending spool files or replay dead-letter files**:
+5. **Flush pending spool files or replay dead-letter files**:
    ```bash
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py flush --workspace "$PWD"
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py backfill --workspace "$PWD"
    ```
    If a background drainer is already sending rows, `flush` can report that destination as `locked`. Add `--wait --timeout 60` to wait for it (up to 60 seconds in total) and then drain what remains.
 
-5. **Import historical transcripts**:
+6. **Import historical transcripts**:
    ```bash
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py import \
      /path/to/transcript_full.jsonl --workspace "$PWD" --dry-run
    ```
    Remove `--dry-run` to enqueue rows into the local spool with deterministic deduplication IDs, and pass `--flush` to send them to BigQuery immediately (otherwise spooled rows wait until the next `flush` or background drain).
 
-6. **Disable or emergency kill switch**:
+7. **Disable or emergency kill switch**:
    - Disable the current workspace: `bqaa_agy.py disable --workspace "$PWD"`
    - Disable globally: `bqaa_agy.py disable --global`
    - Immediate environment kill switch: `export BQAA_TRACE_ENABLED=false`

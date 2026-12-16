@@ -24,6 +24,7 @@ sys.dont_write_bytecode = True
 import argparse
 import contextlib
 import importlib
+import inspect
 import json
 import math
 import os
@@ -877,6 +878,16 @@ def ensure_drainer(cfg: Any) -> bool:
         else:
             env.setdefault("BQAA_HTTP_ENDPOINT", cleaned_ep)
 
+    cfg_exp = getattr(cfg, "partition_expiration_days", None)
+    if (
+        isinstance(cfg_exp, int)
+        and not isinstance(cfg_exp, bool)
+        and 1 <= cfg_exp <= 36_500
+    ):
+        env["BQAA_PARTITION_EXPIRATION_DAYS"] = str(cfg_exp)
+    else:
+        env.pop("BQAA_PARTITION_EXPIRATION_DAYS", None)
+
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -899,9 +910,42 @@ def ensure_drainer(cfg: Any) -> bool:
     return True
 
 
+def _parse_optional_retention_days(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if 1 <= value <= 36_500 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if s and len(s) <= 10 and s.isascii() and s.isdigit():
+            n = int(s)
+            return n if 1 <= n <= 36_500 else None
+    return None
+
+
+def _client_accepts_partition_expiration(client: Any) -> bool:
+    """Return True if ``client.insert_rows`` accepts ``partition_expiration_days``."""
+    fn = getattr(client, "insert_rows", None)
+    if fn is None:
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError, NameError, AttributeError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "partition_expiration_days" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def _extract_destination(
     envelope: dict[str, Any], cfg: Any
-) -> tuple[str, str, str, bool]:
+) -> tuple[str, str, str, bool, int | None]:
     dest_meta = envelope.get("destination")
     if not isinstance(dest_meta, dict):
         dest_meta = {}
@@ -912,7 +956,15 @@ def _extract_destination(
         auto_create = bool(dest_meta["auto_create_table"])
     else:
         auto_create = bool(getattr(cfg, "auto_create_table", True))
-    return project, dataset, table, auto_create
+    if "partition_expiration_days" in dest_meta:
+        partition_exp = _parse_optional_retention_days(
+            dest_meta.get("partition_expiration_days")
+        )
+    else:
+        partition_exp = _parse_optional_retention_days(
+            getattr(cfg, "partition_expiration_days", None)
+        )
+    return project, dataset, table, auto_create, partition_exp
 
 
 def _unlink_envelope_or_raise(env_path: Path, stats: dict[str, Any]) -> None:
@@ -1071,8 +1123,11 @@ def _process_envelope_file(
             batch_error = "max_retry_age_exceeded"
         rows = []
 
+    partition_exp: int | None = None
     if rows:
-        project, dataset, table, auto_create = _extract_destination(envelope, cfg)
+        project, dataset, table, auto_create, partition_exp = _extract_destination(
+            envelope, cfg
+        )
         if not project or not dataset or not table:
             dest_reason = "missing_destination (project, dataset, or table is empty)"
             try:
@@ -1095,12 +1150,15 @@ def _process_envelope_file(
     )
 
     for batch_idx, sub_rows in enumerate(sub_batches):
+        insert_kwargs: dict[str, Any] = {"auto_create_table": auto_create}
+        if _client_accepts_partition_expiration(client):
+            insert_kwargs["partition_expiration_days"] = partition_exp
         outcome = client.insert_rows(
             project,
             dataset,
             table,
             sub_rows,
-            auto_create_table=auto_create,
+            **insert_kwargs,
         )
 
         if outcome.kind == "ok":
@@ -1692,6 +1750,7 @@ def _load_drainer_config(
         cfg.access_token_command_malformed = False
         cfg.http_endpoint = ""
         cfg.auto_create_table = True
+        cfg.partition_expiration_days = None
         if config_path:
             try:
                 raw = json.loads(Path(config_path).expanduser().read_text(encoding="utf-8"))
@@ -1717,8 +1776,17 @@ def _load_drainer_config(
                         cfg.batch_size = int(defaults["batch_size"])
                     if isinstance(defaults.get("max_batch_bytes"), int):
                         cfg.max_batch_bytes = int(defaults["max_batch_bytes"])
+                    if "partition_expiration_days" in defaults:
+                        cfg.partition_expiration_days = _parse_optional_retention_days(
+                            defaults.get("partition_expiration_days")
+                        )
             except (OSError, ValueError):
                 pass
+        exp_env = os.environ.get("BQAA_PARTITION_EXPIRATION_DAYS", "").strip()
+        if exp_env:
+            parsed_env_exp = _parse_optional_retention_days(exp_env)
+            if parsed_env_exp is not None:
+                cfg.partition_expiration_days = parsed_env_exp
         cmd_env = os.environ.get("BQAA_ACCESS_TOKEN_COMMAND", "").strip()
         if cmd_env:
             norm_cmd, norm_malformed = _normalize_drainer_command(cmd_env)

@@ -188,8 +188,8 @@ precedence (highest priority first):
 4. **Environment variables**: `BQAA_PROJECT_ID` (`GCP_PROJECT_ID`,
    `GOOGLE_CLOUD_PROJECT`), `BQAA_DATASET` (`BQ_DATASET`), `BQAA_TABLE`
    (`BQ_TABLE`), `BQAA_AGY_PROJECT`, `BQAA_PRIVACY_MODE`, `BQAA_DRY_RUN`,
-   `BQAA_AUTO_CREATE_TABLE`, `BQAA_USER_ID`, `BQAA_ACCESS_TOKEN`,
-   `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`.
+   `BQAA_AUTO_CREATE_TABLE`, `BQAA_PARTITION_EXPIRATION_DAYS`, `BQAA_USER_ID`,
+   `BQAA_ACCESS_TOKEN`, `BQAA_ACCESS_TOKEN_COMMAND`, `BQAA_SPOOL_DIR`.
 5. **Global `"defaults"`** in `~/.gemini/config/bqaa.json`.
 6. **Built-in defaults**: `enabled: false`, `dataset: "agent_analytics"`,
    `table: "agent_events"`, `location: "US"`, `privacy_mode: "full"`,
@@ -209,6 +209,7 @@ precedence (highest priority first):
     "location": "US",
     "privacy_mode": "full",
     "auto_create_table": true,
+    "partition_expiration_days": 90,
     "tags": {
       "org": "platform"
     }
@@ -323,6 +324,12 @@ in [`skills/bqaa-setup/SKILL.md`](skills/bqaa-setup/SKILL.md)) to manage
 configuration, inspect spool health, and backfill transcripts:
 
 ```bash
+# Guided onboarding wizard (interactive prompts, or non-interactive with retention + smoke check)
+python3 -B plugins/antigravity/scripts/bqaa_agy.py init --workspace /path/to/workspace
+python3 -B plugins/antigravity/scripts/bqaa_agy.py init \
+  --workspace /path/to/workspace --project my-gcp-project --dataset agent_analytics \
+  --partition-expiration-days 90 --non-interactive --json
+
 # Enable tracing for a workspace or globally in ~/.gemini/config/bqaa.json
 python3 -B plugins/antigravity/scripts/bqaa_agy.py enable \
   --workspace /path/to/workspace --gcp-project my-gcp-project --dataset agent_analytics
