@@ -2938,6 +2938,24 @@ class TokenCommandStderrDiagnosticTests(unittest.TestCase):
         diagnostic flags intact across retry and error-log passes."""
         import state as state_mod  # noqa: PLC0415
 
+        cmd_env: dict[str, str] = {}
+        if os.name == "nt":
+            want_upper = {
+                "SYSTEMROOT",
+                "SYSTEMDRIVE",
+                "COMSPEC",
+                "PATHEXT",
+                "WINDIR",
+                "TEMP",
+                "TMP",
+            }
+            seen_upper: set[str] = set()
+            for key, val in os.environ.items():
+                ku = key.upper()
+                if ku in want_upper and ku not in seen_upper:
+                    cmd_env[key] = val
+                    seen_upper.add(ku)
+
         # 1. Real subprocess emitting UTF-16LE BOM, UTF-16BE BOM, and raw invalid UTF-8.
         binary_cases = (
             (
@@ -2963,7 +2981,7 @@ class TokenCommandStderrDiagnosticTests(unittest.TestCase):
                     "-c",
                     f"import sys; sys.stderr.buffer.write({raw_bytes!r}); sys.exit(1)",
                 ]
-                tp = bigquery_rest.TokenProvider(access_token_command=cmd, env={})
+                tp = bigquery_rest.TokenProvider(access_token_command=cmd, env=cmd_env)
                 with self.assertRaises(bigquery_rest.TokenError) as cm:
                     tp.get_token(force_refresh=True)
                 msg = str(cm.exception)
@@ -2977,7 +2995,7 @@ class TokenCommandStderrDiagnosticTests(unittest.TestCase):
             "-c",
             f"import sys; sys.stderr.buffer.write({nul_stderr!r}); sys.exit(1)",
         ]
-        tp_nul = bigquery_rest.TokenProvider(access_token_command=cmd_nul, env={})
+        tp_nul = bigquery_rest.TokenProvider(access_token_command=cmd_nul, env=cmd_env)
         with self.assertRaises(bigquery_rest.TokenError) as cm_nul:
             tp_nul.get_token(force_refresh=True)
         pass1_msg = str(cm_nul.exception)
@@ -3018,7 +3036,7 @@ class TokenCommandStderrDiagnosticTests(unittest.TestCase):
             "-c",
             r"import sys; sys.stdout.buffer.write(b'\xef\xbb\xbfbom_tok_123\n')",
         ]
-        tp_bom = bigquery_rest.TokenProvider(access_token_command=cmd_utf8_bom, env={})
+        tp_bom = bigquery_rest.TokenProvider(access_token_command=cmd_utf8_bom, env=cmd_env)
         self.assertEqual(tp_bom.get_token(force_refresh=True), "bom_tok_123")
 
 
@@ -3073,20 +3091,33 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.lstat(dest).st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(os.lstat(written[0]).st_mode), 0o600)
 
-        # Symlink spool root must be rejected!
-        real_target = Path(self.tmp.name) / "real_target"
-        real_target.mkdir()
-        sym_spool = Path(self.tmp.name) / "sym_spool"
-        os.symlink(real_target, sym_spool)
-        bad_cfg = FakeConfig(spool_dir=str(sym_spool))
-        with self.assertRaises(spool.SpoolSecurityError):
-            spool.enqueue_rows(bad_cfg, [make_sample_row("evt-sym")])
+        # Symlink spool root and envelope file must be rejected!
+        with self.subTest("symlinks"):
+            if not hasattr(os, "symlink"):
+                self.skipTest("symlinks unavailable")
+            real_target = Path(self.tmp.name) / "real_target"
+            real_target.mkdir()
+            sym_spool = Path(self.tmp.name) / "sym_spool"
+            try:
+                os.symlink(real_target, sym_spool)
+            except OSError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                    raise
+                self.skipTest(f"symlink privilege unavailable: {exc}")
+            bad_cfg = FakeConfig(spool_dir=str(sym_spool))
+            with self.assertRaises(spool.SpoolSecurityError):
+                spool.enqueue_rows(bad_cfg, [make_sample_row("evt-sym")])
 
-        # Symlink envelope file must be rejected on read!
-        sym_file = dest / "evil.json"
-        os.symlink(written[0], sym_file)
-        with self.assertRaises(spool.SpoolSecurityError):
-            spool.read_envelope(sym_file)
+            # Symlink envelope file must be rejected on read!
+            sym_file = dest / "evil.json"
+            try:
+                os.symlink(written[0], sym_file)
+            except OSError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                    raise
+                self.skipTest(f"symlink privilege unavailable: {exc}")
+            with self.assertRaises(spool.SpoolSecurityError):
+                spool.read_envelope(sym_file)
 
     def test_dry_run_isolates_spool_and_never_spawns_drainer(self) -> None:
         dry_cfg = FakeConfig(spool_dir=str(self.spool_root), dry_run=True)
@@ -3118,11 +3149,12 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
         self.assertEqual(len(pending), 10)
 
         # Hold exclusive lock and prove a second acquire returns False immediately.
-        with drainer.acquire_dest_lock(dest, wait_s=0.0) as first_ok:
-            self.assertTrue(first_ok)
-            with drainer.acquire_dest_lock(dest, wait_s=0.0) as second_ok:
-                self.assertFalse(second_ok)
-            self.assertFalse(drainer.ensure_drainer(self.cfg))
+        if drainer.fcntl is not None:
+            with drainer.acquire_dest_lock(dest, wait_s=0.0) as first_ok:
+                self.assertTrue(first_ok)
+                with drainer.acquire_dest_lock(dest, wait_s=0.0) as second_ok:
+                    self.assertFalse(second_ok)
+                self.assertFalse(drainer.ensure_drainer(self.cfg))
 
     def test_symlink_dead_letter_and_queue_dirs_rejected_without_touching_outside_files(
         self,
@@ -3250,7 +3282,12 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             # has closed dir_fd must work cleanly instead of raising EBADF.
             st = entry.stat(follow_symlinks=False)
             self.assertTrue(stat.S_ISREG(st.st_mode))
-            self.assertEqual(entry.inode(), st.st_ino)
+            expected_ino = (
+                os.lstat(entry.path).st_ino
+                if os.name == "nt" and not isinstance(entry, spool._ScopedDirEntry)
+                else st.st_ino
+            )
+            self.assertEqual(entry.inode(), expected_ino)
             self.assertTrue(entry.is_file(follow_symlinks=False))
             self.assertFalse(entry.is_symlink())
             self.assertFalse(entry.is_dir(follow_symlinks=False))
@@ -3263,6 +3300,45 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
                 self.assertFalse(entry.is_file(follow_symlinks=False))
                 self.assertFalse(entry.is_symlink())
                 self.assertFalse(entry.is_dir(follow_symlinks=False))
+
+    def test_enqueue_rows_refreshes_zero_inode_direntry_via_lstat(self) -> None:
+        import contextlib  # noqa: PLC0415
+
+        rows = [make_sample_row(f"evt-win-ino-{i}") for i in range(3)]
+        cfg_small = FakeConfig(spool_dir=str(self.spool_root), batch_size=1)
+        first_paths = spool.enqueue_rows(cfg_small, rows, batch_id="bid-win-ino")
+        self.assertEqual(len(first_paths), 3)
+
+        real_open_entries = spool.open_dir_entries
+
+        class _ZeroInoDirEntry:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+                self.name = inner.name
+                self.path = inner.path
+
+            def is_symlink(self) -> bool:
+                return self._inner.is_symlink()
+
+            def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                st = self._inner.stat(follow_symlinks=follow_symlinks)
+                vals = list(st)
+                vals[stat.ST_INO] = 0
+                vals[stat.ST_DEV] = 0
+                return os.stat_result(vals)
+
+        @contextlib.contextmanager
+        def _zero_ino_entries(dest_dir: Path):
+            with real_open_entries(dest_dir) as it:
+                yield (_ZeroInoDirEntry(e) for e in it)
+
+        cfg_large = FakeConfig(spool_dir=str(self.spool_root), batch_size=10)
+        with mock.patch.object(spool, "open_dir_entries", side_effect=_zero_ino_entries):
+            second_paths = spool.enqueue_rows(cfg_large, rows, batch_id="bid-win-ino")
+        self.assertEqual(len(second_paths), 1)
+        self.assertTrue(first_paths[0].exists())
+        self.assertFalse(first_paths[1].exists())
+        self.assertFalse(first_paths[2].exists())
 
     def test_deterministic_batch_id_retry_ignores_batch_count_and_cleans_stale_higher_indices(
         self,

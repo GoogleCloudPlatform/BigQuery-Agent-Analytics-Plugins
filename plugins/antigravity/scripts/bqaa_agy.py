@@ -116,11 +116,15 @@ def _normalize_workspace(workspace: str | None) -> Path:
 def _global_config_path(explicit: str | None = None, env: Mapping[str, str] | None = None) -> Path:
     active_env = env if env is not None else os.environ
     if explicit:
-        return Path(explicit).expanduser()
+        return Path(_expand_user_path(explicit, active_env))
     env_path = active_env.get("BQAA_CONFIG_PATH", "").strip()
     if env_path:
-        return Path(env_path).expanduser()
-    home = active_env.get("HOME") or str(Path.home())
+        return Path(_expand_user_path(env_path, active_env))
+    home = (
+        active_env.get("HOME")
+        or active_env.get("USERPROFILE")
+        or ""
+    ).strip() or str(Path.home())
     return Path(home) / ".gemini" / "config" / "bqaa.json"
 
 
@@ -148,6 +152,12 @@ def _expand_user_path(raw: str, env: Mapping[str, str]) -> str:
     expand = getattr(config_mod, "_expand_path", None) if config_mod else None
     if callable(expand):
         return str(expand(raw, env))
+    home = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
+    if home:
+        if raw == "~":
+            return home
+        if raw.startswith("~/") or raw.startswith("~\\"):
+            return str(Path(home) / raw[2:].lstrip("/\\"))
     return str(Path(raw).expanduser())
 
 
@@ -354,7 +364,13 @@ def _write_json_atomic(
     payload = (json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode(
         "utf-8"
     )
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_WRONLY
+        | getattr(os, "O_BINARY", 0)
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     fd = os.open(tmp, flags, mode, **at)
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -1172,6 +1188,97 @@ def _sanitize_terminal_text(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+_ASCII_WHITESPACE = " \t\r\n\f\v"
+
+
+def _escape_unquoted_windows_paths(cmd: str) -> str:
+    """Preserves unquoted Windows drive/UNC backslashes before POSIX shlex."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    run_end = -1
+    run_last_quote = -1
+    run_last_bs = -1
+    run_last_dbl_bs = -1
+    while i < n:
+        ch = cmd[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n and cmd[i + 1] in ('"', "\\"):
+                out.append(cmd[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        at_token_boundary = (
+            i == 0 or cmd[i - 1] in _ASCII_WHITESPACE or cmd[i - 1] == "="
+        )
+        is_drive = (
+            at_token_boundary
+            and i + 3 < n
+            and (("A" <= cmd[i] <= "Z") or ("a" <= cmd[i] <= "z"))
+            and cmd[i + 1] == ":"
+            and cmd[i + 2] == "\\"
+            and cmd[i + 3] != "\\"
+            and cmd[i + 3] not in _ASCII_WHITESPACE
+        )
+        is_unc = (
+            at_token_boundary
+            and i + 3 < n
+            and cmd[i : i + 2] == "\\\\"
+            and cmd[i + 2] not in ("\\", "'", '"')
+            and cmd[i + 2] not in _ASCII_WHITESPACE
+        )
+        if is_drive or is_unc:
+            if i >= run_end:
+                run_end = i
+                run_last_quote = -1
+                run_last_bs = -1
+                run_last_dbl_bs = -1
+                while run_end < n and cmd[run_end] not in _ASCII_WHITESPACE:
+                    rc = cmd[run_end]
+                    if rc == "'" or rc == '"':
+                        run_last_quote = run_end
+                    elif rc == "\\":
+                        if run_end > i and cmd[run_end - 1] == "\\":
+                            run_last_dbl_bs = run_end - 1
+                        run_last_bs = run_end
+                    run_end += 1
+            if run_last_quote < i and run_last_bs != run_end - 1:
+                has_single_sep = is_drive or (
+                    run_last_bs >= i + 2 and run_last_dbl_bs < i + 2
+                )
+                if has_single_sep:
+                    out.append(cmd[i:run_end].replace("\\", "\\\\"))
+                    i = run_end
+                    continue
+        if ch == "\\":
+            out.append(ch)
+            if i + 1 < n:
+                out.append(cmd[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _split_command_parts_for_display(cmd: Any) -> tuple[list[str], bool]:
     """Splits an access_token_command for redacted display, retaining valid
     prefix tokens when POSIX shell quoting fails so ``_redacted_command`` can
@@ -1181,7 +1288,7 @@ def _split_command_parts_for_display(cmd: Any) -> tuple[list[str], bool]:
     if isinstance(cmd, str):
         if not cmd.strip():
             return [], False
-        lex = shlex.shlex(cmd, posix=True)
+        lex = shlex.shlex(_escape_unquoted_windows_paths(cmd), posix=True)
         lex.whitespace_split = True
         lex.commenters = ""
         parts: list[str] = []
@@ -2331,7 +2438,7 @@ def _read_all_transcript_steps(transcript_mod: Any, path: Path) -> list[dict[str
         return all_steps
 
     # Fallback regular-file JSONL reader when transcript.py is unavailable.
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(path), flags)
     try:
         st = os.fstat(fd)

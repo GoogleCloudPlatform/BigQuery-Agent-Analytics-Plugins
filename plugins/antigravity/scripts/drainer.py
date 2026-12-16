@@ -685,6 +685,97 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+_ASCII_WHITESPACE = " \t\r\n\f\v"
+
+
+def _escape_unquoted_windows_paths(cmd: str) -> str:
+    """Preserves unquoted Windows drive/UNC backslashes before POSIX shlex."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    run_end = -1
+    run_last_quote = -1
+    run_last_bs = -1
+    run_last_dbl_bs = -1
+    while i < n:
+        ch = cmd[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n and cmd[i + 1] in ('"', "\\"):
+                out.append(cmd[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        at_token_boundary = (
+            i == 0 or cmd[i - 1] in _ASCII_WHITESPACE or cmd[i - 1] == "="
+        )
+        is_drive = (
+            at_token_boundary
+            and i + 3 < n
+            and (("A" <= cmd[i] <= "Z") or ("a" <= cmd[i] <= "z"))
+            and cmd[i + 1] == ":"
+            and cmd[i + 2] == "\\"
+            and cmd[i + 3] != "\\"
+            and cmd[i + 3] not in _ASCII_WHITESPACE
+        )
+        is_unc = (
+            at_token_boundary
+            and i + 3 < n
+            and cmd[i : i + 2] == "\\\\"
+            and cmd[i + 2] not in ("\\", "'", '"')
+            and cmd[i + 2] not in _ASCII_WHITESPACE
+        )
+        if is_drive or is_unc:
+            if i >= run_end:
+                run_end = i
+                run_last_quote = -1
+                run_last_bs = -1
+                run_last_dbl_bs = -1
+                while run_end < n and cmd[run_end] not in _ASCII_WHITESPACE:
+                    rc = cmd[run_end]
+                    if rc == "'" or rc == '"':
+                        run_last_quote = run_end
+                    elif rc == "\\":
+                        if run_end > i and cmd[run_end - 1] == "\\":
+                            run_last_dbl_bs = run_end - 1
+                        run_last_bs = run_end
+                    run_end += 1
+            if run_last_quote < i and run_last_bs != run_end - 1:
+                has_single_sep = is_drive or (
+                    run_last_bs >= i + 2 and run_last_dbl_bs < i + 2
+                )
+                if has_single_sep:
+                    out.append(cmd[i:run_end].replace("\\", "\\\\"))
+                    i = run_end
+                    continue
+        if ch == "\\":
+            out.append(ch)
+            if i + 1 < n:
+                out.append(cmd[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _normalize_drainer_command(value: Any) -> tuple[list[str] | None, bool]:
     """Normalize an access_token_command value identically to config.py."""
     if value is None:
@@ -701,7 +792,7 @@ def _normalize_drainer_command(value: Any) -> tuple[list[str] | None, bool]:
         if not value.strip():
             return None, False
         try:
-            parts = shlex.split(value)
+            parts = shlex.split(_escape_unquoted_windows_paths(value))
         except ValueError:
             return None, True
         if not parts or not parts[0].strip():
