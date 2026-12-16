@@ -354,6 +354,10 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py flush --wait --timeout 60
 python3 -B plugins/antigravity/scripts/bqaa_agy.py import /path/to/transcript_full.jsonl --dry-run
 python3 -B plugins/antigravity/scripts/bqaa_agy.py import ~/.gemini/antigravity/brain --flush
 
+# Preview the latest local session's rows (read-only: no writes, no network)
+python3 -B plugins/antigravity/scripts/bqaa_agy.py inspect --privacy-mode metadata_only
+python3 -B plugins/antigravity/scripts/bqaa_agy.py tail --interval 2
+
 # Disable tracing cleanly
 python3 -B plugins/antigravity/scripts/bqaa_agy.py disable --global
 ```
@@ -405,6 +409,33 @@ collision `-<hex>` suffix so the restored name matches
 `outbox-<digest>-<batch_id>.json`) and run `bqaa_agy.py flush` (or
 `bqaa_agy.py flush --all` when restoring outboxes whose destination differs
 from the current workspace).
+
+`bqaa_agy.py inspect` and `bqaa_agy.py tail` only read: they write no files,
+state, or locks and make no network calls. They pick the most recently active
+local session across the dry-run spool, the hook state, and pending spool rows,
+then show its dry-run rows (unless the session has gone live since: it has newer
+pending rows, or the hook saved a live turn after the last dry-run row), else
+the rows rebuilt from its `transcript_full.jsonl` (found through the hook
+state), else its pending rows. Choose with `--source dry-run|spool|state`,
+`--session <id>`, or `--transcript <file>` (a transcript or one spool envelope
+`.json`). Each event shows its `event_type`, `trace_id`, token and cache counts,
+tool, exit code, latency, and a secret-redacted preview of its payload. Pass
+`--privacy-mode metadata_only` to see what `metadata_only` keeps before you
+enable live inserts; rows already stored as `metadata_only` stay filtered under
+`--privacy-mode full`. `tail` prints the last `--limit` events (default `10`),
+then polls every `--interval` seconds until Ctrl-C (exit code `130`), `--count`
+new events, or `--max-wait` seconds; `--once` prints them and exits. Rows that
+existed when `tail` started are backlog; rows added later, including those of a
+session that starts or resumes while `tail` runs, are new events. With
+`--json`, `inspect` prints one object and `tail` prints one object per line,
+ending with a `summary` line. Escape sequences and control, bidi, and other
+invisible characters are removed from all output, including `--json`. Both
+commands refuse a symlink or junction among the parent directories of a
+transcript or of the spool and state directories, except the home or temp
+directory, a parent of one (such as `/var` on macOS), or, on POSIX when not
+running as root, a link owned by root. The spool and state directories, and
+every directory between them and the home or temp directory that holds them,
+must be real directories owned by you.
 
 ## BigQuery Schema and Sample Queries
 
