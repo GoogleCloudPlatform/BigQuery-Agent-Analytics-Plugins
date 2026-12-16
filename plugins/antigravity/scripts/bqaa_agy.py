@@ -116,11 +116,15 @@ def _normalize_workspace(workspace: str | None) -> Path:
 def _global_config_path(explicit: str | None = None, env: Mapping[str, str] | None = None) -> Path:
     active_env = env if env is not None else os.environ
     if explicit:
-        return Path(explicit).expanduser()
+        return Path(_expand_user_path(explicit, active_env))
     env_path = active_env.get("BQAA_CONFIG_PATH", "").strip()
     if env_path:
-        return Path(env_path).expanduser()
-    home = active_env.get("HOME") or str(Path.home())
+        return Path(_expand_user_path(env_path, active_env))
+    home = (
+        active_env.get("HOME")
+        or active_env.get("USERPROFILE")
+        or ""
+    ).strip() or str(Path.home())
     return Path(home) / ".gemini" / "config" / "bqaa.json"
 
 
@@ -148,6 +152,12 @@ def _expand_user_path(raw: str, env: Mapping[str, str]) -> str:
     expand = getattr(config_mod, "_expand_path", None) if config_mod else None
     if callable(expand):
         return str(expand(raw, env))
+    home = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
+    if home:
+        if raw == "~":
+            return home
+        if raw.startswith("~/") or raw.startswith("~\\"):
+            return str(Path(home) / raw[2:].lstrip("/\\"))
     return str(Path(raw).expanduser())
 
 
@@ -326,14 +336,42 @@ def _load_global_config(config_path: Path) -> dict[str, Any]:
     return {"version": 1, "defaults": {}, "projects": {}}
 
 
-def _write_json_atomic(path: Path, data: Mapping[str, Any], *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+def _write_json_atomic(
+    path: Path,
+    data: Mapping[str, Any],
+    *,
+    mode: int = 0o600,
+    dir_fd: int | None = None,
+) -> None:
+    """Writes JSON to `path` through a temp file in the same directory and a rename.
+
+    With `dir_fd` (an open descriptor for the directory that holds `path`), the
+    temp file, the rename, and cleanup all resolve relative to that descriptor,
+    so swapping a parent directory for a symlink cannot move the write elsewhere.
+    """
+    tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    at: dict[str, int] = {}
+    rename_at: dict[str, int] = {}
+    if dir_fd is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = str(path.parent / tmp_name)
+        final = str(path)
+    else:
+        tmp = tmp_name
+        final = path.name
+        at = {"dir_fd": dir_fd}
+        rename_at = {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd}
     payload = (json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode(
         "utf-8"
     )
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(tmp), flags, mode)
+    flags = (
+        os.O_WRONLY
+        | getattr(os, "O_BINARY", 0)
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(tmp, flags, mode, **at)
     try:
         with os.fdopen(fd, "wb") as fh:
             fd = -1
@@ -343,15 +381,255 @@ def _write_json_atomic(path: Path, data: Mapping[str, Any], *, mode: int = 0o600
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        os.replace(str(tmp), str(path))
+        os.replace(tmp, final, **rename_at)
     except BaseException:
         if fd >= 0:
             os.close(fd)
         try:
-            tmp.unlink()
+            os.unlink(tmp, **at)
         except OSError:
             pass
         raise
+
+
+# `enable --local` and `disable --local` read and rewrite a config file inside a
+# repository the operator may not control. A committed `.agents -> <elsewhere>`
+# link, or a linked config file, must not redirect that read-modify-write out of
+# the workspace, so nothing below the workspace root is followed through a
+# symlink. The root itself and its ancestors are the operator's own choice and
+# may be symlinks (macOS /var, a linked checkout).
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+# Opening each component relative to its parent's descriptor with O_NOFOLLOW
+# also stops a link that is swapped in between the path check and the write.
+# Platforms without those calls (Windows) rely on the path check alone.
+# os.replace uses the same renameat support that is reported for os.rename.
+_CAN_CONFINE_TO_DIR_FD = bool(_O_NOFOLLOW and _O_DIRECTORY) and all(
+    fn in getattr(os, "supports_dir_fd", ())
+    for fn in (os.open, os.mkdir, os.rename, os.unlink)
+)
+
+
+def _workspace_config_refusal(path: Path, problem: str) -> str:
+    return (
+        f"Refusing workspace-local config path {path}: {problem}. Workspace-local "
+        "settings are only read and written inside the workspace, never through a "
+        "symlink. Replace it with a real file or directory, or drop --local to "
+        "manage this workspace from the global config."
+    )
+
+
+def _is_symlink_or_junction(path: Path) -> tuple[bool, str]:
+    """Detects POSIX/Windows symlinks and Windows NTFS directory junctions."""
+    if os.path.islink(path):
+        return True, "it is a symlink"
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            if isjunction(path):
+                return True, "it is a Windows junction"
+        except OSError:
+            pass
+    try:
+        st = os.lstat(path)
+    except OSError:
+        st = None
+    if st is not None:
+        mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        if getattr(st, "st_reparse_tag", 0) == mount_tag:
+            return True, "it is a Windows junction"
+    return False, ""
+
+
+def _refuse_workspace_symlinks(workspace: Path, rel_path: Path) -> None:
+    """Raises ValueError if a component of `rel_path` below `workspace` is a link/junction."""
+    ws_real = os.path.realpath(str(workspace)) if not _CAN_CONFINE_TO_DIR_FD else ""
+    cur = workspace
+    for part in rel_path.parts:
+        cur = cur / part
+        is_link, reason = _is_symlink_or_junction(cur)
+        if is_link:
+            raise ValueError(_workspace_config_refusal(cur, reason))
+        if ws_real:
+            cur_real = os.path.realpath(str(cur))
+            try:
+                common = os.path.commonpath([ws_real, cur_real])
+            except ValueError:
+                common = ""
+            if common != ws_real:
+                raise ValueError(
+                    _workspace_config_refusal(cur, "it resolves outside the workspace")
+                )
+
+
+def _workspace_candidate_present(workspace: Path, rel_cand: Path) -> bool:
+    """True when `workspace / rel_cand` exists, is unreadable, or traverses a dangling link."""
+    cur = workspace
+    for part in rel_cand.parts[:-1]:
+        cur = cur / part
+        is_link, _ = _is_symlink_or_junction(cur)
+        if is_link and not os.path.exists(cur):
+            return True
+    try:
+        os.lstat(workspace / rel_cand)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+def _open_workspace_config_dir(workspace: Path, rel_path: Path, *, create: bool) -> int:
+    """Opens the directory holding `workspace / rel_path` without following symlinks.
+
+    Returns a directory descriptor the caller must close. Raises
+    FileNotFoundError when a directory is missing and `create` is false.
+    """
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC
+    dir_fd = os.open(str(workspace), dir_flags)
+    try:
+        cur = workspace
+        for part in rel_path.parts[:-1]:
+            cur = cur / part
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=dir_fd)
+                except FileExistsError:
+                    pass
+            try:
+                next_fd = os.open(part, dir_flags | _O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError as exc:
+                # Linux reports a symlink opened with O_DIRECTORY | O_NOFOLLOW as ENOTDIR.
+                if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+                    raise ValueError(
+                        _workspace_config_refusal(cur, "it is a symlink or not a directory")
+                    ) from exc
+                raise
+            prev_fd, dir_fd = dir_fd, next_fd
+            os.close(prev_fd)
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
+def _read_workspace_local_bytes(
+    workspace: Path, rel_path: Path, *, strict: bool = False
+) -> bytes | None:
+    """Returns the bytes of `workspace / rel_path`, or None if absent.
+
+    When `strict` is True (used before `--local` read-modify-write), existing
+    non-regular files or unreadable entries raise ValueError instead of
+    returning None so an existing config cannot be silently overwritten.
+    """
+    target = workspace / rel_path
+    if not _CAN_CONFINE_TO_DIR_FD:
+        try:
+            st_leaf = os.lstat(target)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if strict:
+                raise ValueError(
+                    f"Cannot read existing workspace-local config {target}: {exc}"
+                ) from exc
+            return None
+        is_link, reason = _is_symlink_or_junction(target)
+        if is_link or stat.S_ISLNK(st_leaf.st_mode):
+            raise ValueError(_workspace_config_refusal(target, reason or "it is a symlink"))
+        if not stat.S_ISREG(st_leaf.st_mode):
+            if strict:
+                raise ValueError(_workspace_config_refusal(target, "it is not a regular file"))
+            return None
+        try:
+            return target.read_bytes()
+        except OSError as exc:
+            if strict:
+                raise ValueError(
+                    f"Cannot read existing workspace-local config {target}: {exc}"
+                ) from exc
+            return None
+    try:
+        dir_fd = _open_workspace_config_dir(workspace, rel_path, create=False)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if strict:
+            raise ValueError(
+                f"Cannot read existing workspace-local config {target}: {exc}"
+            ) from exc
+        return None
+    fd = -1
+    try:
+        # O_NONBLOCK keeps a FIFO planted at the config path from hanging the open.
+        leaf_flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(rel_path.name, leaf_flags, dir_fd=dir_fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            if strict:
+                raise ValueError(_workspace_config_refusal(target, "it is not a regular file"))
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read()
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise ValueError(_workspace_config_refusal(target, "it is a symlink")) from exc
+        if exc.errno == errno.ENOENT:
+            return None
+        if exc.errno == errno.EISDIR:
+            if strict:
+                raise ValueError(_workspace_config_refusal(target, "it is not a regular file")) from exc
+            return None
+        if strict:
+            raise ValueError(
+                f"Cannot read existing workspace-local config {target}: {exc}"
+            ) from exc
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(dir_fd)
+
+
+def _read_workspace_local_config(workspace: Path, rel_path: Path) -> dict[str, Any]:
+    """Loads an existing workspace-local config, or {} if absent."""
+    _refuse_workspace_symlinks(workspace, rel_path)
+    raw = _read_workspace_local_bytes(workspace, rel_path, strict=True)
+    if raw is None:
+        return {}
+    target = workspace / rel_path
+    try:
+        loaded = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:
+        raise ValueError(
+            f"Refusing to overwrite malformed workspace-local config {target}: {exc}"
+        ) from exc
+    if not isinstance(loaded, dict):
+        raise ValueError(
+            f"Refusing to overwrite malformed workspace-local config {target}: "
+            "expected a JSON object"
+        )
+    return loaded
+
+
+def _write_workspace_local_config(
+    workspace: Path, rel_path: Path, data: Mapping[str, Any]
+) -> None:
+    """Atomically writes `workspace / rel_path` (mode 0o644) without leaving the workspace."""
+    _refuse_workspace_symlinks(workspace, rel_path)
+    target = workspace / rel_path
+    if not _CAN_CONFINE_TO_DIR_FD:
+        _write_json_atomic(target, data, mode=0o644)
+        return
+    workspace.mkdir(parents=True, exist_ok=True)
+    dir_fd = _open_workspace_config_dir(workspace, rel_path, create=True)
+    try:
+        # The rename inside this directory replaces a link planted at the file
+        # name; it never writes through one.
+        _write_json_atomic(target, data, mode=0o644, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _save_global_config(config_path: Path, data: dict[str, Any]) -> None:
@@ -508,6 +786,12 @@ def _resolve_config(
                     applied = True
             elif key == "access_token_command_malformed":
                 continue
+            elif key in ("gcp_project", "dataset", "table", "location"):
+                # As in config.py, destination fields only take strings, and only
+                # the project may be cleared with a blank one.
+                if isinstance(val, str) and (val.strip() or key == "gcp_project"):
+                    setattr(cfg, key, val.strip())
+                    applied = True
             elif hasattr(cfg, key):
                 setattr(cfg, key, val)
                 if key == "spool_dir" and isinstance(val, str) and val.strip():
@@ -583,26 +867,46 @@ def _resolve_config(
     if best_rule is not None:
         _apply_layer(best_rule, f"global:project:{best_prefix}")
 
-    # Workspace-local config
-    for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
-        cand = workspace / rel_cand
-        if cand.is_file() and not cand.is_symlink():
-            try:
-                parsed = json.loads(cand.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict):
-                    _apply_layer(parsed, f"workspace:{cand}", workspace_local=True)
-            except (OSError, ValueError):
-                pass
-            break
-
-    # Trace enable / emergency kill switch
+    # Apply BQAA_TRACE_ENABLED=true before workspace-local narrowing so a
+    # workspace refusal or opt-out cannot be overridden by the env var.
     trace_env = _truthy(active_env.get("BQAA_TRACE_ENABLED"))
+    if trace_env is True and cfg.gcp_project and cfg.dataset:
+        cfg.enabled = True
+        cfg.source_chain.append("env:BQAA_TRACE_ENABLED")
+
+    # Workspace-local config: the first present candidate wins. As in
+    # config.py, one that cannot be read safely as a JSON object (reached through
+    # a symlink/junction below the workspace root, non-regular, unreadable, or
+    # malformed) fails closed (disabled, metadata_only, dry_run=True).
+    for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
+        if not _workspace_candidate_present(workspace, rel_cand):
+            continue
+        cand = workspace / rel_cand
+        parsed: Any = None
+        try:
+            _refuse_workspace_symlinks(workspace, rel_cand)
+            raw = _read_workspace_local_bytes(workspace, rel_cand)
+            if raw is not None:
+                parsed = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError):
+            pass
+        if isinstance(parsed, dict):
+            _apply_layer(parsed, f"workspace:{cand}", workspace_local=True)
+        else:
+            cfg.enabled = False
+            cfg.privacy_mode = "metadata_only"
+            cfg.dry_run = True
+            cfg.warnings.append(
+                "Disabled telemetry for workspace: unreadable or refused workspace config "
+                f"{rel_cand}"
+            )
+            cfg.source_chain.append(f"workspace:{cand}:disabled")
+        break
+
+    # Trace emergency kill switch
     if trace_env is False:
         cfg.enabled = False
         cfg.source_chain.append("env:kill_switch")
-    elif trace_env is True and cfg.gcp_project and cfg.dataset:
-        cfg.enabled = True
-        cfg.source_chain.append("env:BQAA_TRACE_ENABLED")
 
     return cfg
 
@@ -654,15 +958,9 @@ def _cmd_enable(args: argparse.Namespace) -> int:
     notices: list[str] = []
 
     if args.local:
-        target = workspace / ".agents" / "bqaa.json"
-        existing: dict[str, Any] = {}
-        if target.is_file():
-            try:
-                loaded = json.loads(target.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except (OSError, ValueError):
-                pass
+        local_rel = _WORKSPACE_LOCAL_CANDIDATES[0]
+        target = workspace / local_rel
+        existing = _read_workspace_local_config(workspace, local_rel)
         # Workspace-local configs are opt-out only for `enabled` and tighten-only
         # for `privacy_mode` / `dry_run`. Clear any prior local opt-out without
         # writing enabled=true (which untrusted-workspace checks ignore).
@@ -679,7 +977,7 @@ def _cmd_enable(args: argparse.Namespace) -> int:
             merged_tags = dict(existing.get("tags") or {}) if isinstance(existing.get("tags"), dict) else {}
             merged_tags.update(tags)
             existing["tags"] = merged_tags
-        _write_json_atomic(target, existing, mode=0o644)
+        _write_workspace_local_config(workspace, local_rel, existing)
         scope = "local"
         written_path = str(target)
         entry = existing
@@ -769,22 +1067,15 @@ def _cmd_disable(args: argparse.Namespace) -> int:
     cfg_path = _global_config_path(args.config)
 
     if args.local:
-        target = workspace / ".agents" / "bqaa.json"
+        local_rel = _WORKSPACE_LOCAL_CANDIDATES[0]
         for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
-            cand = workspace / rel_cand
-            if cand.is_file():
-                target = cand
+            if _workspace_candidate_present(workspace, rel_cand):
+                local_rel = rel_cand
                 break
-        existing: dict[str, Any] = {}
-        if target.is_file():
-            try:
-                loaded = json.loads(target.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except (OSError, ValueError):
-                pass
+        target = workspace / local_rel
+        existing = _read_workspace_local_config(workspace, local_rel)
         existing["enabled"] = False
-        _write_json_atomic(target, existing, mode=0o644)
+        _write_workspace_local_config(workspace, local_rel, existing)
         scope = "local"
         written_path = str(target)
     else:
@@ -904,6 +1195,97 @@ def _sanitize_multiline_terminal_text(text: str) -> str:
     return _MULTILINE_CONTROL_CHARS_RE.sub(" ", cleaned)
 
 
+_ASCII_WHITESPACE = " \t\r\n\f\v"
+
+
+def _escape_unquoted_windows_paths(cmd: str) -> str:
+    """Preserves unquoted Windows drive/UNC backslashes before POSIX shlex."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    run_end = -1
+    run_last_quote = -1
+    run_last_bs = -1
+    run_last_dbl_bs = -1
+    while i < n:
+        ch = cmd[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n and cmd[i + 1] in ('"', "\\"):
+                out.append(cmd[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        at_token_boundary = (
+            i == 0 or cmd[i - 1] in _ASCII_WHITESPACE or cmd[i - 1] == "="
+        )
+        is_drive = (
+            at_token_boundary
+            and i + 3 < n
+            and (("A" <= cmd[i] <= "Z") or ("a" <= cmd[i] <= "z"))
+            and cmd[i + 1] == ":"
+            and cmd[i + 2] == "\\"
+            and cmd[i + 3] != "\\"
+            and cmd[i + 3] not in _ASCII_WHITESPACE
+        )
+        is_unc = (
+            at_token_boundary
+            and i + 3 < n
+            and cmd[i : i + 2] == "\\\\"
+            and cmd[i + 2] not in ("\\", "'", '"')
+            and cmd[i + 2] not in _ASCII_WHITESPACE
+        )
+        if is_drive or is_unc:
+            if i >= run_end:
+                run_end = i
+                run_last_quote = -1
+                run_last_bs = -1
+                run_last_dbl_bs = -1
+                while run_end < n and cmd[run_end] not in _ASCII_WHITESPACE:
+                    rc = cmd[run_end]
+                    if rc == "'" or rc == '"':
+                        run_last_quote = run_end
+                    elif rc == "\\":
+                        if run_end > i and cmd[run_end - 1] == "\\":
+                            run_last_dbl_bs = run_end - 1
+                        run_last_bs = run_end
+                    run_end += 1
+            if run_last_quote < i and run_last_bs != run_end - 1:
+                has_single_sep = is_drive or (
+                    run_last_bs >= i + 2 and run_last_dbl_bs < i + 2
+                )
+                if has_single_sep:
+                    out.append(cmd[i:run_end].replace("\\", "\\\\"))
+                    i = run_end
+                    continue
+        if ch == "\\":
+            out.append(ch)
+            if i + 1 < n:
+                out.append(cmd[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _split_command_parts_for_display(cmd: Any) -> tuple[list[str], bool]:
     """Splits an access_token_command for redacted display, retaining valid
     prefix tokens when POSIX shell quoting fails so ``_redacted_command`` can
@@ -913,7 +1295,7 @@ def _split_command_parts_for_display(cmd: Any) -> tuple[list[str], bool]:
     if isinstance(cmd, str):
         if not cmd.strip():
             return [], False
-        lex = shlex.shlex(cmd, posix=True)
+        lex = shlex.shlex(_escape_unquoted_windows_paths(cmd), posix=True)
         lex.whitespace_split = True
         lex.commenters = ""
         parts: list[str] = []
@@ -1713,11 +2095,21 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _cmd_flush(args: argparse.Namespace) -> int:
+    wait = bool(getattr(args, "wait", False))
+    wait_timeout_s = 0.0
+    if wait:
+        try:
+            wait_timeout_s = _drainer.validate_wait_timeout_s(args.timeout)
+        except ValueError:
+            raise ValueError(
+                "flush --wait needs --timeout to be a finite number of seconds >= 0 "
+                f"(got {args.timeout!r}); for example: --timeout 60"
+            ) from None
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
 
-    if bool(getattr(cfg, "dry_run", False)):
+    if getattr(cfg, "dry_run", False) is True:
         try:
             stats = _spool.spool_stats(cfg)
         except OSError as exc:
@@ -1787,15 +2179,21 @@ def _cmd_flush(args: argparse.Namespace) -> int:
         targets.append(_spool.destination_dir(cfg))
 
     results: list[dict[str, Any]] = []
-    for dest in targets:
-        res = _drainer.drain_destination(
-            dest,
-            cfg,
-            once=True,
-            ignore_backoff=True,
-            deadline_s=float(args.timeout),
+    if wait:
+        # One budget for every lock wait and drain, across --all destinations.
+        results = _drainer.drain_destinations_with_wait(
+            targets, cfg, timeout_s=wait_timeout_s, ignore_backoff=True
         )
-        results.append(res)
+    else:
+        for dest in targets:
+            res = _drainer.drain_destination(
+                dest,
+                cfg,
+                once=True,
+                ignore_backoff=True,
+                deadline_s=float(args.timeout),
+            )
+            results.append(res)
 
     total_sent = sum(r["rows_sent"] for r in results)
     total_dead = sum(r["rows_dead_lettered"] for r in results)
@@ -1820,6 +2218,12 @@ def _cmd_flush(args: argparse.Namespace) -> int:
         "outbox": outbox_res,
         "destinations": results,
     }
+    if wait:
+        payload["wait"] = {
+            "timeout_s": wait_timeout_s,
+            "lock_wait_s": round(sum(float(r.get("lock_wait_s") or 0.0) for r in results), 3),
+            "locked_destinations": sum(1 for r in results if r.get("lock_wait_timed_out")),
+        }
     if outbox_err:
         payload["error"] = outbox_err
     elif outbox_failed > 0:
@@ -1830,6 +2234,18 @@ def _cmd_flush(args: argparse.Namespace) -> int:
         f"Flush complete: sent={total_sent} dead_lettered={total_dead} "
         f"retried_files={total_retried} pending_remaining={total_remaining}"
     ]
+    if wait:
+        wait_info = payload["wait"]
+        text_lines.append(
+            f"Lock wait: {wait_info['lock_wait_s']:.2f}s of the "
+            f"{wait_timeout_s:g}s --timeout budget"
+        )
+        if wait_info["locked_destinations"]:
+            text_lines.append(
+                "Still locked by another drainer after the wait: "
+                f"{wait_info['locked_destinations']} destination(s); "
+                "retry with a larger --timeout"
+            )
     if payload.get("error"):
         text_lines.append(f"Outbox error: {payload['error']}")
     _emit(
@@ -2006,7 +2422,11 @@ def _read_all_transcript_steps(transcript_mod: Any, path: Path) -> list[dict[str
         getattr(transcript_mod, "iter_transcript_steps", None)
     ):
         fn = transcript_mod.iter_transcript_steps
-        accepts_prev_inode = "prev_inode" in inspect.signature(fn).parameters
+        fn_params = inspect.signature(fn).parameters
+        accepts_prev_inode = "prev_inode" in fn_params
+        # An import reads a finished file, so its last line is a whole step even
+        # without a trailing newline (a live tail leaves such a line pending).
+        accepts_unterminated_eof = "include_unterminated_eof" in fn_params
         all_steps: list[dict[str, Any]] = []
         offset = 0
         prev_inode: int | None = None
@@ -2014,6 +2434,8 @@ def _read_all_transcript_steps(transcript_mod: Any, path: Path) -> list[dict[str
             kwargs: dict[str, Any] = {"offset": offset, "max_bytes": 1024 * 1024}
             if accepts_prev_inode and prev_inode is not None:
                 kwargs["prev_inode"] = prev_inode
+            if accepts_unterminated_eof:
+                kwargs["include_unterminated_eof"] = True
             steps, new_offset, inode = fn(path, **kwargs)
             all_steps.extend(steps)
             if new_offset <= offset:
@@ -2023,7 +2445,7 @@ def _read_all_transcript_steps(transcript_mod: Any, path: Path) -> list[dict[str
         return all_steps
 
     # Fallback regular-file JSONL reader when transcript.py is unavailable.
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(path), flags)
     try:
         st = os.fstat(fd)
@@ -2036,6 +2458,8 @@ def _read_all_transcript_steps(transcript_mod: Any, path: Path) -> list[dict[str
         if fd >= 0:
             os.close(fd)
 
+    # Drop a leading UTF-8 byte-order mark, as some Windows tools write one.
+    raw = raw.removeprefix(b"\xef\xbb\xbf")
     steps_out: list[dict[str, Any]] = []
     for idx, line in enumerate(raw.splitlines()):
         text = line.decode("utf-8", errors="replace").strip()
@@ -2116,10 +2540,40 @@ def _steps_to_rows(
     return rows
 
 
+def _require_import_destination(cfg: Any, workspace: Path) -> None:
+    """Raises ValueError when `import` would enqueue rows that no drain can deliver.
+
+    The project, dataset and table must be non-blank strings before any
+    transcript is read or the spool is touched: the drainer dead-letters a batch
+    whose destination comes out blank, and a value that is not a string names a
+    bogus one. (The table normally keeps its `agent_events` default.) A dry-run
+    config keeps rows in the local dry-run spool and never sends them, so it
+    needs no destination.
+    """
+    if getattr(cfg, "dry_run", False) is True:
+        return
+    missing: list[str] = []
+    for key in ("gcp_project", "dataset", "table"):
+        val = getattr(cfg, key, None)
+        if not (isinstance(val, str) and val.strip()):
+            missing.append(key)
+    if not missing:
+        return
+    raise ValueError(
+        "import cannot enqueue rows: no BigQuery destination is configured for "
+        f"workspace {workspace} (missing: {', '.join(missing)}). Configure one with: "
+        f"bqaa_agy.py enable --workspace {workspace} --gcp-project <project> "
+        "--dataset <dataset> (or set BQAA_PROJECT_ID and BQAA_DATASET), or pass "
+        "--dry-run to preview the rows without enqueuing them."
+    )
+
+
 def _cmd_import(args: argparse.Namespace) -> int:
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
+    if not bool(args.dry_run):
+        _require_import_destination(cfg, workspace)
     target = Path(args.path).expanduser()
     files = _discover_transcript_files(target)
     transcript_mod = _import_sibling("transcript")
@@ -2774,8 +3228,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_flush = subparsers.add_parser("flush", help="Synchronously drain pending spooled rows to BigQuery.")
     _add_shared_flags(p_flush, is_subparser=True)
-    p_flush.add_argument("--timeout", type=float, default=30.0)
+    p_flush.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help=(
+            "Seconds for each destination's drain (default: 30). With --wait, one "
+            "budget shared by all lock waits and drains."
+        ),
+    )
     p_flush.add_argument("--all", action="store_true", default=False, help="Flush all destination spools.")
+    p_flush.add_argument(
+        "--wait",
+        action="store_true",
+        default=False,
+        help=(
+            "Wait (within --timeout) for a drainer that already holds a destination's "
+            "lock instead of reporting it as locked."
+        ),
+    )
     p_flush.set_defaults(func=_cmd_flush)
 
     p_backfill = subparsers.add_parser("backfill", help="Replay quarantined dead-letter envelopes back to BigQuery.")

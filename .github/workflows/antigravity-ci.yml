@@ -13,8 +13,8 @@
 # limitations under the License.
 
 # Offline verification for plugins/antigravity/ across Python 3.9, 3.11, 3.13,
-# and 3.15 on Linux plus macOS (Python 3.13) using only the Python standard
-# library (zero pip installs and zero Google Cloud calls).
+# and 3.15 on Linux plus macOS and Windows (Python 3.13) using only the Python
+# standard library (zero pip installs and zero Google Cloud calls).
 #
 # Run here:
 #   - manifest (plugin.json) and root hooks.json structural sanity checks;
@@ -418,3 +418,135 @@ jobs:
               json.loads(status_proc.stdout)
           print("macOS operator CLI smoke check OK")
           EOF
+
+  test-windows:
+    name: Antigravity plugin tests (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Antigravity plugin unit tests (Windows)
+        # Force UTF-8 stdio/default encoding so subprocess text captures match POSIX.
+        env:
+          PYTHONUTF8: "1"
+        run: python -B -m unittest discover -s plugins/antigravity/tests -p "test_*.py" -v
+
+      - name: PreToolUse fail-open and zero-__pycache__ smoke check (Windows)
+        run: |
+          @'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          plugin_dir = Path("plugins/antigravity").resolve()
+          with tempfile.TemporaryDirectory() as tmp:
+              env = os.environ.copy()
+              env["HOME"] = tmp
+              env["USERPROFILE"] = tmp
+              env["TMPDIR"] = tmp
+              env["TEMP"] = tmp
+              env["TMP"] = tmp
+              env["BQAA_TRACE_ENABLED"] = "false"
+
+              for payload in (
+                  '{"conversationId":"conv-win","toolCall":{"name":"read_file","args":{},"id":"t1"}}',
+                  "not valid json",
+                  "",
+              ):
+                  proc = subprocess.run(
+                      [sys.executable, "./scripts/hook_entrypoint.py", "PreToolUse"],
+                      cwd=plugin_dir,
+                      input=payload,
+                      text=True,
+                      capture_output=True,
+                      env=env,
+                      check=False,
+                  )
+                  if proc.returncode != 0:
+                      sys.exit(f"PreToolUse returned {proc.returncode}: {proc.stderr}")
+                  out = json.loads(proc.stdout)
+                  if out != {"decision": "allow"}:
+                      sys.exit(f"PreToolUse emitted {out!r}, expected {{'decision': 'allow'}}")
+
+              for event in ("SessionStart", "PreInvocation", "PostInvocation", "PostToolUse", "Stop"):
+                  proc = subprocess.run(
+                      [sys.executable, "./scripts/hook_entrypoint.py", event],
+                      cwd=plugin_dir,
+                      input="{}",
+                      text=True,
+                      capture_output=True,
+                      env=env,
+                      check=False,
+                  )
+                  if proc.returncode != 0:
+                      sys.exit(f"{event} returned {proc.returncode}: {proc.stderr}")
+                  out = json.loads(proc.stdout)
+                  if out != {}:
+                      sys.exit(f"{event} emitted {out!r}, expected {{}}")
+
+          pycache = list(plugin_dir.rglob("__pycache__"))
+          if pycache:
+              sys.exit(f"Unexpected __pycache__ directories: {pycache}")
+          print("Windows hook fail-open and zero-__pycache__ smoke check OK")
+          '@ | python -B -
+
+      - name: Operator CLI smoke check (Windows)
+        run: |
+          @'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          cli = Path("plugins/antigravity/scripts/bqaa_agy.py").resolve()
+          with tempfile.TemporaryDirectory() as tmp:
+              env = os.environ.copy()
+              env["HOME"] = tmp
+              env["USERPROFILE"] = tmp
+              env["TMPDIR"] = tmp
+              env["TEMP"] = tmp
+              env["TMP"] = tmp
+
+              help_proc = subprocess.run(
+                  [sys.executable, "-B", str(cli), "--help"],
+                  text=True,
+                  capture_output=True,
+                  env=env,
+                  check=False,
+              )
+              if help_proc.returncode != 0:
+                  sys.exit(f"bqaa_agy.py --help failed: {help_proc.stderr}")
+
+              status_proc = subprocess.run(
+                  [sys.executable, "-B", str(cli), "--json", "status"],
+                  text=True,
+                  capture_output=True,
+                  env=env,
+                  check=False,
+              )
+              if status_proc.returncode != 0:
+                  sys.exit(f"bqaa_agy.py --json status failed: {status_proc.stderr}")
+              status_payload = json.loads(status_proc.stdout)
+              if (
+                  not isinstance(status_payload, dict)
+                  or status_payload.get("ok") is not True
+                  or "spool" not in status_payload
+              ):
+                  sys.exit(f"Unexpected bqaa_agy.py --json status payload: {status_payload!r}")
+          print("Windows operator CLI smoke check OK")
+          '@ | python -B -
