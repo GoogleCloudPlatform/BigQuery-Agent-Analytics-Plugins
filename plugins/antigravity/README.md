@@ -347,6 +347,9 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py doctor --json
 python3 -B plugins/antigravity/scripts/bqaa_agy.py flush
 python3 -B plugins/antigravity/scripts/bqaa_agy.py backfill
 
+# Wait (up to 60 s in total) for a background drainer that holds a spool lock, then drain the rest
+python3 -B plugins/antigravity/scripts/bqaa_agy.py flush --wait --timeout 60
+
 # Import historical transcript_full.jsonl files (dry-run or flush to BigQuery)
 python3 -B plugins/antigravity/scripts/bqaa_agy.py import /path/to/transcript_full.jsonl --dry-run
 python3 -B plugins/antigravity/scripts/bqaa_agy.py import ~/.gemini/antigravity/brain --flush
@@ -366,6 +369,28 @@ failure (`error`, `timeout`, `locked`). In `--json` output, `"ok": true` is
 reported only when the pass finished cleanly with no retries or dead-letters
 (`ok`, `idle`, or `dry_run`), so scripts requiring zero-retry / zero-dead-letter
 guarantees should check `ok` or `outcome`.
+
+`bqaa_agy.py flush` waits at most 2 s (or `--timeout`, if shorter) for a
+destination's `.drainer.lock`. If a background drainer holds it longer, that
+destination reports `outcome: "locked"` and `flush` exits `1`. Pass `--wait` to
+wait for the running drainer instead; `--timeout` (default `30`) then becomes
+one budget shared by every lock wait and drain, across all destinations with
+`--all`:
+
+- Once a lock frees, `flush` drains whatever the other drainer left. If that
+  drainer already sent everything, the destination reports `idle` and `flush`
+  exits `0`.
+- A lock still held at the deadline reports `outcome: "locked"` with
+  `last_error: "lock_wait_timeout"`. A destination reached after the budget is
+  spent is counted but not locked or drained, and reports `outcome: "timeout"`
+  with `last_error: "drain_timeout"` when rows remain. Both cases exit `1`.
+- In `--json` output each destination adds `lock_wait_s` and
+  `lock_wait_timed_out`, and a top-level `wait` object summarizes them
+  (`timeout_s`, `lock_wait_s`, `locked_destinations`).
+- A negative, infinite, or NaN `--timeout` is rejected. Locks are polled every
+  50 ms, and an insert already in flight can finish shortly after the deadline.
+  Where `fcntl.flock` is unavailable (for example, on Windows) there is no lock
+  to wait for, so `--wait` never blocks on one.
 
 `bqaa_agy.py status` also reports `outbox` counts (`pending_files` and
 `quarantined_files`). Outbox files whose stored `spool_dir` permanently fails
