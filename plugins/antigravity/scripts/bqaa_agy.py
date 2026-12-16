@@ -23,6 +23,7 @@ sys.dont_write_bytecode = True
 
 import argparse
 import dataclasses
+import errno
 import hashlib
 import importlib
 import inspect
@@ -2371,10 +2372,144 @@ def _cmd_drain(args: argparse.Namespace) -> int:
     return 1 if payload.get("outcome") in ("error", "timeout", "locked") else 0
 
 
+_MAX_EXPLICIT_CONFIG_BYTES = 1 * 1024 * 1024  # 1 MiB safety cap (matches config.py)
+_MAX_EXPLICIT_CONFIG_DEPTH = 64  # Iterative nesting cap (uniform across Python 3.9..3.15+)
+
+
+def _exceeds_json_depth(value: Any, max_depth: int) -> bool:
+    """Return True when a parsed JSON container tree exceeds ``max_depth`` levels."""
+    if not isinstance(value, (dict, list)):
+        return False
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        children = node.values() if isinstance(node, dict) else node
+        for child in children:
+            if isinstance(child, (dict, list)):
+                if depth >= max_depth:
+                    return True
+                stack.append((child, depth + 1))
+    return False
+
+
+def _safe_expanduser(raw: str, *, label: str) -> Path:
+    """Expand ``~`` safely, converting unresolvable ``~user`` RuntimeError to ValueError."""
+    try:
+        return Path(_expand_user_path(raw, os.environ))
+    except (RuntimeError, OSError) as exc:
+        raise ValueError(f"Invalid {label} path {raw!r}: {exc}") from exc
+
+
+def _validate_explicit_config_file(config_path: Path) -> None:
+    """Fail closed when an explicit ``--config`` path is missing or invalid.
+
+    Rejects missing, unreadable, symlink/junction, non-regular, oversized
+    (> 1 MiB), invalid UTF-8, deeply nested, malformed JSON, and non-object
+    JSON files before any environment fallback, OAuth lookup, or network call.
+    """
+    try:
+        st = os.lstat(config_path)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Explicit --config file not found: {config_path}"
+        ) from exc
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot inspect explicit --config file {config_path}: {exc}"
+        ) from exc
+
+    is_reparse = getattr(_bq_rest, "_is_reparse_or_junction", None)
+    if stat.S_ISLNK(st.st_mode) or (
+        callable(is_reparse) and is_reparse(config_path, st)
+    ):
+        raise ValueError(
+            f"Refusing symlink or junction --config file: {config_path}"
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular --config file: {config_path}")
+    if st.st_size > _MAX_EXPLICIT_CONFIG_BYTES:
+        raise ValueError(
+            f"Explicit --config file exceeds {_MAX_EXPLICIT_CONFIG_BYTES} bytes: {config_path}"
+        )
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd: int | None = None
+    try:
+        fd = os.open(str(config_path), flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Refusing non-regular --config file: {config_path}")
+        if info.st_size > _MAX_EXPLICIT_CONFIG_BYTES:
+            raise ValueError(
+                f"Explicit --config file exceeds {_MAX_EXPLICIT_CONFIG_BYTES} bytes: {config_path}"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_MAX_EXPLICIT_CONFIG_BYTES + 1)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise ValueError(
+                f"Refusing symlink --config file: {config_path}"
+            ) from exc
+        if exc.errno == errno.EISDIR:
+            raise ValueError(
+                f"Refusing non-regular --config file: {config_path}"
+            ) from exc
+        raise ValueError(
+            f"Cannot read explicit --config file {config_path}: {exc}"
+        ) from exc
+    finally:
+        if fd is not None and fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if len(raw) > _MAX_EXPLICIT_CONFIG_BYTES:
+        raise ValueError(
+            f"Explicit --config file exceeds {_MAX_EXPLICIT_CONFIG_BYTES} bytes: {config_path}"
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"Explicit --config file is not valid UTF-8 ({config_path}): {exc}"
+        ) from exc
+
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(
+            f"Explicit --config file contains invalid JSON ({config_path}): {exc}"
+        ) from exc
+    if _exceeds_json_depth(parsed, _MAX_EXPLICIT_CONFIG_DEPTH):
+        raise ValueError(
+            f"Explicit --config file contains invalid JSON ({config_path}): "
+            f"nesting depth exceeds {_MAX_EXPLICIT_CONFIG_DEPTH}"
+        )
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"Explicit --config file must contain a JSON object: {config_path}"
+        )
+
+
 def _cmd_init_views(args: argparse.Namespace) -> int:
     """Create or refresh the 5 canonical Antigravity BigQuery views in dependency order."""
     workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
+    raw_config_arg = getattr(args, "config", None)
+    if raw_config_arg is not None:
+        if not isinstance(raw_config_arg, str) or not raw_config_arg.strip():
+            raise ValueError("--config must not be empty")
+        cfg_path = _safe_expanduser(raw_config_arg, label="--config")
+        _validate_explicit_config_file(cfg_path)
+    else:
+        cfg_path = _global_config_path(None)
     cfg = _get_resolved_config(args, workspace, cfg_path)
 
     gcp_project = getattr(cfg, "gcp_project", "")
@@ -2389,7 +2524,7 @@ def _cmd_init_views(args: argparse.Namespace) -> int:
     if raw_plugin_root is not None:
         if not isinstance(raw_plugin_root, str) or not raw_plugin_root.strip():
             raise ValueError("--plugin-root must not be empty")
-        plugin_root = Path(raw_plugin_root).expanduser()
+        plugin_root = _safe_expanduser(raw_plugin_root, label="--plugin-root")
     else:
         plugin_root = _PLUGIN_ROOT
 
@@ -2480,12 +2615,23 @@ def _cmd_init_views(args: argparse.Namespace) -> int:
 
     notes: list[str] = []
     if overall_ok and effective_views_dataset != raw_dataset:
-        notes.append(
-            f"Separate reporting dataset (Recipe C): authorize the 4 rollup views in "
-            f"{gcp_project}.{effective_views_dataset} on {gcp_project}.{raw_dataset} "
-            f"before granting dashboard viewers roles/bigquery.dataViewer on "
-            f"{effective_views_dataset}."
-        )
+        if effective_views_dataset.lower() == raw_dataset.lower():
+            notes.append(
+                f"Dataset names {raw_dataset!r} and {effective_views_dataset!r} differ only in case: "
+                f"BigQuery dataset IDs are case-sensitive by default (two distinct datasets, "
+                f"requiring Recipe C Authorized Views on {gcp_project}.{raw_dataset}), "
+                f"but if either dataset has is_case_insensitive=TRUE they resolve to the same "
+                f"dataset and granting roles/bigquery.dataViewer on {effective_views_dataset} "
+                f"would also expose raw {gcp_project}.{raw_dataset}.{table}. "
+                f"Use a distinct reporting dataset name for Recipe C isolation."
+            )
+        else:
+            notes.append(
+                f"Separate reporting dataset (Recipe C): authorize the 4 rollup views in "
+                f"{gcp_project}.{effective_views_dataset} on {gcp_project}.{raw_dataset} "
+                f"before granting dashboard viewers roles/bigquery.dataViewer on "
+                f"{effective_views_dataset}."
+            )
 
     payload: dict[str, Any] = {
         "action": "init-views",

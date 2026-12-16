@@ -758,6 +758,17 @@ class InitViewsCliAndRestTests(unittest.TestCase):
             "BQAA_SPOOL_DIR": str(self.spool_dir),
             "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
         }
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+            env["TEMP"] = str(self.root / "tmp")
+            env["TMP"] = str(self.root / "tmp")
+            _want_upper = {"SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR"}
+            _seen_upper = {k.upper() for k in env}
+            for _k, _v in os.environ.items():
+                _ku = _k.upper()
+                if _ku in _want_upper and _ku not in _seen_upper:
+                    env[_k] = _v
+                    _seen_upper.add(_ku)
         if include_token:
             env["BQAA_ACCESS_TOKEN"] = "test-loopback-init-views-token"
         if include_api_base:
@@ -1134,27 +1145,105 @@ class InitViewsCliAndRestTests(unittest.TestCase):
     def test_malformed_token_transport_error_redacted_json_and_text(self) -> None:
         self._write_config()
         secret_tok = "ya29" + ".header_injection_secret_987654321"
-        bad_token = f"x\n{secret_tok}"
-
-        proc_json = self._run_cli(
-            ["init-views", "--json"], extra_env={"BQAA_ACCESS_TOKEN": bad_token}
+        opaque_secret = "opaque_secret_token_987654321"
+        refresh_like = "1//0g_opaque_refresh_secret_xyz"
+        cases = (
+            ("ya29_newline", f"x\n{secret_tok}", (secret_tok,)),
+            (
+                "opaque_crlf_header_inject",
+                f"{opaque_secret}\r\nX-Injected: canary_hdr_val",
+                (opaque_secret, "canary_hdr_val", "X-Injected"),
+            ),
+            (
+                "opaque_refresh_like_lf",
+                f"{refresh_like}\nInjected: 1",
+                (refresh_like, "Injected"),
+            ),
+            (
+                "opaque_esc_control",
+                f"{opaque_secret}\x1b[31mtail_secret",
+                (opaque_secret, "tail_secret"),
+            ),
+            (
+                "opaque_space",
+                f"{opaque_secret} injected_space_tail",
+                (opaque_secret, "injected_space_tail"),
+            ),
+            (
+                "opaque_tab",
+                f"{opaque_secret}\tinjected_tab_tail",
+                (opaque_secret, "injected_tab_tail"),
+            ),
+            (
+                "opaque_non_ascii",
+                f"{opaque_secret}\u00e9nonascii_tail",
+                (opaque_secret, "nonascii_tail"),
+            ),
+            (
+                "opaque_unicode_line_sep",
+                f"{opaque_secret}\u2028linesep_tail",
+                (opaque_secret, "linesep_tail"),
+            ),
         )
-        self.assertEqual(proc_json.returncode, 1)
-        self.assertEqual(self.server.requests, [])
-        combined_json = proc_json.stdout + proc_json.stderr
-        self.assertNotIn(secret_tok, combined_json)
-        data = json.loads(proc_json.stdout)
-        self.assertFalse(data["ok"])
-        self.assertIn("[REDACTED", data["error"])
-
-        proc_txt = self._run_cli(
-            ["init-views"], extra_env={"BQAA_ACCESS_TOKEN": bad_token}
+        expected_msg = (
+            "Invalid OAuth access token (contains disallowed whitespace, "
+            "control, or non-ASCII characters)"
         )
-        self.assertEqual(proc_txt.returncode, 1)
-        self.assertEqual(self.server.requests, [])
-        combined_txt = proc_txt.stdout + proc_txt.stderr
-        self.assertNotIn(secret_tok, combined_txt)
-        self.assertIn("[REDACTED", combined_txt)
+        for label, bad_token, forbidden_substrings in cases:
+            with self.subTest(case=label):
+                self.server.requests.clear()
+                proc_json = self._run_cli(
+                    ["init-views", "--json"], extra_env={"BQAA_ACCESS_TOKEN": bad_token}
+                )
+                self.assertEqual(proc_json.returncode, 1)
+                self.assertEqual(self.server.requests, [])
+                combined_json = proc_json.stdout + proc_json.stderr
+                for needle in forbidden_substrings:
+                    self.assertNotIn(needle, combined_json)
+                data = json.loads(proc_json.stdout)
+                self.assertFalse(data["ok"])
+                self.assertIn(expected_msg, data["error"])
+
+                proc_txt = self._run_cli(
+                    ["init-views"], extra_env={"BQAA_ACCESS_TOKEN": bad_token}
+                )
+                self.assertEqual(proc_txt.returncode, 1)
+                self.assertEqual(self.server.requests, [])
+                combined_txt = proc_txt.stdout + proc_txt.stderr
+                for needle in forbidden_substrings:
+                    self.assertNotIn(needle, combined_txt)
+                self.assertIn(expected_msg, combined_txt)
+
+        # In-process TokenProvider and direct client calls reject CR/LF, NUL,
+        # space/tab, and non-ASCII tokens without echoing any token text.
+        for bad_direct, needle in (
+            (f"{opaque_secret}\r\nX-Injected: canary_direct", "canary_direct"),
+            (f"{opaque_secret}\x00nul_secret_direct", "nul_secret_direct"),
+            (f"{opaque_secret} space_secret_direct", "space_secret_direct"),
+            (f"{opaque_secret}\ttab_secret_direct", "tab_secret_direct"),
+            (f"{opaque_secret}\u00e9nonascii_direct", "nonascii_direct"),
+        ):
+            with self.subTest(direct_case=needle):
+                tp = bigquery_rest.TokenProvider(env={"BQAA_ACCESS_TOKEN": bad_direct})
+                with self.assertRaises(bigquery_rest.TokenError) as cm:
+                    tp.get_token()
+                self.assertIn(expected_msg, str(cm.exception))
+                self.assertNotIn(opaque_secret, str(cm.exception))
+                self.assertNotIn(needle, str(cm.exception))
+
+                client = bigquery_rest.BigQueryRestClient(api_base=self.server.base_url)
+                res, _ = client.create_or_update_view(
+                    "demo-gcp",
+                    "agent_analytics",
+                    "v_antigravity_events_dedup",
+                    "SELECT 1",
+                    token=bad_direct,
+                )
+                self.assertEqual(res.status, "error")
+                self.assertIn(expected_msg, res.error)
+                self.assertNotIn(opaque_secret, res.error)
+                self.assertNotIn(needle, res.error)
+                self.assertEqual(self.server.requests, [])
 
     def test_strict_dry_run_truthiness_and_empty_plugin_root(self) -> None:
         self._write_config()
@@ -1170,7 +1259,9 @@ class InitViewsCliAndRestTests(unittest.TestCase):
                 self.assertIn("--plugin-root must not be empty", data["error"])
                 self.assertEqual(self.server.requests, [])
 
-        # 2. Non-bool truthy cfg.dry_run ("false") must NOT silently activate dry-run
+        # 2. Non-bool truthy cfg.dry_run ("false") must NOT silently activate dry-run.
+        # Clear os.environ hermetically so ambient BQAA_HTTP_ENDPOINT /
+        # BQAA_BIGQUERY_API_BASE in a developer shell can never send real POSTs.
         fake_cfg = SimpleNamespace(
             gcp_project="demo-gcp",
             dataset="agent_analytics",
@@ -1191,9 +1282,16 @@ class InitViewsCliAndRestTests(unittest.TestCase):
             json=True,
         )
         emitted: list[dict[str, Any]] = []
-        with mock.patch.dict(
-            os.environ, {"BQAA_ACCESS_TOKEN": "test-loopback-token"}
-        ), mock.patch.object(
+        hermetic_env = {
+            "BQAA_ACCESS_TOKEN": "test-loopback-token",
+            "HOME": str(self.home),
+            "TMPDIR": str(self.root / "tmp"),
+        }
+        if os.name == "nt":
+            hermetic_env["USERPROFILE"] = str(self.home)
+            hermetic_env["TEMP"] = str(self.root / "tmp")
+            hermetic_env["TMP"] = str(self.root / "tmp")
+        with mock.patch.dict(os.environ, hermetic_env, clear=True), mock.patch.object(
             bqaa_agy, "_get_resolved_config", return_value=fake_cfg
         ), mock.patch.object(
             bqaa_agy,
@@ -1206,6 +1304,340 @@ class InitViewsCliAndRestTests(unittest.TestCase):
         self.assertFalse(emitted[0]["dry_run"])
         self.assertTrue(emitted[0]["ok"])
         self.assertEqual(len([r for r in self.server.requests if r["method"] == "POST"]), 5)
+
+    def test_explicit_config_fails_closed_before_auth_and_env_only_works(self) -> None:
+        ambient_env = {
+            "GOOGLE_CLOUD_PROJECT": "ambient-env-proj",
+            "BQAA_DATASET": "ambient_ds",
+            "BQAA_TABLE": "ambient_events",
+        }
+
+        # (a) Missing explicit --config must fail closed (both JSON and text), zero HTTP.
+        missing_cfg = self.root / "does_not_exist.json"
+        for as_json in (True, False):
+            self.server.requests.clear()
+            cmd = ["init-views", "--config", str(missing_cfg)]
+            if as_json:
+                cmd.append("--json")
+            proc = self._run_cli(cmd, extra_env=ambient_env)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(self.server.requests, [])
+            if as_json:
+                data = json.loads(proc.stdout)
+                self.assertFalse(data["ok"])
+                self.assertIn("not found", data["error"].lower())
+            else:
+                self.assertIn("error:", proc.stderr.lower())
+                self.assertNotIn("Traceback", proc.stderr)
+
+        # (b) Malformed JSON (trailing comma) must fail closed (both JSON and text), zero HTTP.
+        bad_json_cfg = self.root / "trailing_comma.json"
+        bad_json_cfg.write_text(
+            '{"version": 1, "defaults": {"gcp_project": "demo-gcp",},}\n',
+            encoding="utf-8",
+        )
+        for as_json in (True, False):
+            self.server.requests.clear()
+            cmd = ["init-views", "--config", str(bad_json_cfg)]
+            if as_json:
+                cmd.append("--json")
+            proc = self._run_cli(cmd, extra_env=ambient_env)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(self.server.requests, [])
+            if as_json:
+                data = json.loads(proc.stdout)
+                self.assertFalse(data["ok"])
+                self.assertIn("invalid json", data["error"].lower())
+            else:
+                self.assertIn("invalid json", proc.stderr.lower())
+                self.assertNotIn("Traceback", proc.stderr)
+
+        # (c) Non-JSON-object, non-UTF-8, deeply nested (both iterative cap >64
+        #     and 15000-deep), oversized (> 1 MiB), directory, empty/whitespace,
+        #     and unresolvable ~user --config all fail closed.
+        array_cfg = self.root / "array.json"
+        array_cfg.write_text('["not", "an", "object"]\n', encoding="utf-8")
+
+        non_utf8_cfg = self.root / "non_utf8.json"
+        non_utf8_cfg.write_bytes(
+            b'{"version": 1, "defaults": {"gcp_project": "bad\xffproj"}}\n'
+        )
+
+        moderate_deep_cfg = self.root / "depth70.json"
+        moderate_deep_cfg.write_text(
+            '{"a":' * 70 + "1" + "}" * 70, encoding="utf-8"
+        )
+
+        deep_cfg = self.root / "deep.json"
+        deep_cfg.write_text('{"a":' * 15000 + "1" + "}" * 15000, encoding="utf-8")
+
+        huge_cfg = self.root / "huge.json"
+        huge_cfg.write_bytes(b'{"pad":"' + b"x" * (1024 * 1024) + b'"}')
+
+        dir_cfg = self.root / "cfg_dir"
+        dir_cfg.mkdir()
+
+        # Direct boundary checks on _exceeds_json_depth (64 allowed, 65 rejected).
+        depth64 = json.loads('{"a":' * 64 + "1" + "}" * 64)
+        depth65 = json.loads('{"a":' * 65 + "1" + "}" * 65)
+        list65 = json.loads("[" * 65 + "1" + "]" * 65)
+        self.assertFalse(bqaa_agy._exceeds_json_depth(depth64, 64))
+        self.assertTrue(bqaa_agy._exceeds_json_depth(depth65, 64))
+        self.assertTrue(bqaa_agy._exceeds_json_depth(list65, 64))
+
+        bad_cases: list[tuple[str, str, str]] = [
+            ("non_object", str(array_cfg), "json object"),
+            ("non_utf8", str(non_utf8_cfg), "utf-8"),
+            ("depth_cap_70", str(moderate_deep_cfg), "invalid json"),
+            ("deep_nesting", str(deep_cfg), "invalid json"),
+            ("oversized", str(huge_cfg), "exceeds"),
+            ("directory", str(dir_cfg), "non-regular"),
+            ("empty", "", "--config must not be empty"),
+            ("whitespace", "   ", "--config must not be empty"),
+        ]
+        if os.name != "nt":
+            bad_cases.append(
+                (
+                    "unresolvable_tilde",
+                    "~nouser_bqaa_nonexistent/bqaa.json",
+                    "invalid --config",
+                )
+            )
+        for label, bad_arg, expected_frag in bad_cases:
+            with self.subTest(case=label):
+                self.server.requests.clear()
+                proc = self._run_cli(
+                    ["init-views", "--config", bad_arg, "--json"],
+                    extra_env=ambient_env,
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(self.server.requests, [])
+                data = json.loads(proc.stdout)
+                self.assertFalse(data["ok"])
+                self.assertIn(expected_frag, data["error"].lower())
+
+        # (d) Windows junction on explicit --config is refused in-process.
+        real_cfg = self.root / "real_bqaa.json"
+        real_cfg.write_text(
+            json.dumps({"version": 1, "defaults": {"gcp_project": "demo-gcp"}}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(
+            os.path,
+            "isjunction",
+            side_effect=lambda p: Path(p) == real_cfg,
+            create=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "symlink or junction"):
+                bqaa_agy._validate_explicit_config_file(real_cfg)
+
+        # (e) Unreadable explicit --config is refused before auth/network (non-root POSIX).
+        if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0:
+            unreadable_cfg = self.root / "unreadable.json"
+            unreadable_cfg.write_text('{"version": 1}\n', encoding="utf-8")
+            os.chmod(unreadable_cfg, 0o000)
+            try:
+                self.server.requests.clear()
+                proc_perm = self._run_cli(
+                    ["init-views", "--config", str(unreadable_cfg), "--json"],
+                    extra_env=ambient_env,
+                )
+                self.assertEqual(proc_perm.returncode, 1)
+                self.assertEqual(self.server.requests, [])
+                self.assertFalse(json.loads(proc_perm.stdout)["ok"])
+            finally:
+                os.chmod(unreadable_cfg, 0o600)
+
+        # (f) Environment-only use (NO --config passed and no global config file) still works!
+        if self.config_path.exists():
+            self.config_path.unlink()
+        self.server.requests.clear()
+        proc_env_only = self._run_cli(["init-views", "--json"], extra_env=ambient_env)
+        self.assertEqual(proc_env_only.returncode, 0, proc_env_only.stdout + proc_env_only.stderr)
+        data_env = json.loads(proc_env_only.stdout)
+        self.assertTrue(data_env["ok"])
+        self.assertEqual(data_env["gcp_project"], "ambient-env-proj")
+        self.assertEqual(data_env["raw_dataset"], "ambient_ds")
+        self.assertEqual(data_env["table"], "ambient_events")
+        self.assertEqual(len([r for r in self.server.requests if r["method"] == "POST"]), 5)
+
+        # (g) Symlinked explicit --config is refused before auth/network.
+        # Kept last because unprivileged Windows may skip symlink creation.
+        link_cfg = self.root / "link_bqaa.json"
+        _symlink_or_skip(self, real_cfg, link_cfg, target_is_directory=False)
+        self.addCleanup(_remove_symlink, link_cfg)
+        self.server.requests.clear()
+        proc_sym = self._run_cli(
+            ["init-views", "--config", str(link_cfg), "--json"],
+            extra_env=ambient_env,
+        )
+        self.assertEqual(proc_sym.returncode, 1)
+        self.assertEqual(self.server.requests, [])
+        self.assertIn("symlink", json.loads(proc_sym.stdout)["error"].lower())
+
+    def test_empty_or_malformed_json_2xx_post_and_patch_rejected(self) -> None:
+        self._write_config()
+        valid_ref = {
+            "projectId": "demo-gcp",
+            "datasetId": "agent_analytics",
+            "tableId": "v_antigravity_events_dedup",
+        }
+        bad_post_bodies: tuple[tuple[str, dict[str, Any], str], ...] = (
+            ("empty_dict", {}, "invalid tables.insert response body"),
+            ("missing_table_ref", {"status": "ok"}, "missing tableReference"),
+            ("empty_table_ref", {"tableReference": {}}, "missing tableReference.tableId"),
+            (
+                "wrong_table_id",
+                {"tableReference": {**valid_ref, "tableId": "wrong_view"}, "type": "VIEW"},
+                "tableReference.tableId mismatch",
+            ),
+            (
+                "wrong_dataset_id",
+                {"tableReference": {**valid_ref, "datasetId": "other_ds"}, "type": "VIEW"},
+                "tableReference.datasetId mismatch",
+            ),
+            (
+                "wrong_project_id",
+                {"tableReference": {**valid_ref, "projectId": "other-proj"}, "type": "VIEW"},
+                "tableReference.projectId mismatch",
+            ),
+            (
+                "wrong_type_table",
+                {"tableReference": valid_ref, "type": "TABLE"},
+                "expected VIEW",
+            ),
+            (
+                "wrong_kind",
+                {"kind": "bigquery#dataset", "tableReference": valid_ref, "type": "VIEW"},
+                "unexpected resource kind",
+            ),
+        )
+        for label, resp_body, expected_err in bad_post_bodies:
+            with self.subTest(post_case=label):
+                self.server.requests.clear()
+                self.server.existing.clear()
+                self.server.status_overrides[
+                    ("POST", "agent_analytics", "v_antigravity_events_dedup")
+                ] = [(200, resp_body)]
+                proc = self._run_cli(["init-views", "--json"])
+                self.assertEqual(proc.returncode, 1)
+                data = json.loads(proc.stdout)
+                self.assertFalse(data["ok"])
+                self.assertEqual(len(data["views"]), 1)
+                self.assertEqual(data["views"][0]["status"], "error")
+                self.assertIn(expected_err, data["error"])
+
+        # Empty {}, non-VIEW, and mismatched projectId 200 responses on PATCH must also fail cleanly.
+        for label, resp_body, expected_err in (
+            ("patch_empty_dict", {}, "invalid tables.patch response body"),
+            (
+                "patch_wrong_type",
+                {"tableReference": valid_ref, "type": "TABLE"},
+                "expected VIEW",
+            ),
+            (
+                "patch_wrong_project_id",
+                {"tableReference": {**valid_ref, "projectId": "other-proj"}, "type": "VIEW"},
+                "tableReference.projectId mismatch",
+            ),
+        ):
+            with self.subTest(patch_case=label):
+                self.server.requests.clear()
+                self.server.existing.clear()
+                self.server.existing[("agent_analytics", "v_antigravity_events_dedup")] = {
+                    "type": "VIEW",
+                    "tableReference": valid_ref,
+                }
+                self.server.status_overrides[
+                    ("PATCH", "agent_analytics", "v_antigravity_events_dedup")
+                ] = [(200, resp_body)]
+                proc = self._run_cli(["init-views", "--json"])
+                self.assertEqual(proc.returncode, 1)
+                data = json.loads(proc.stdout)
+                self.assertFalse(data["ok"])
+                self.assertEqual(len(data["views"]), 1)
+                self.assertEqual(data["views"][0]["status"], "error")
+                self.assertIn(expected_err, data["error"])
+
+    def test_unresolvable_plugin_root_preserves_json_output(self) -> None:
+        self._write_config()
+        # Platform-independent check: _safe_expanduser converts RuntimeError to ValueError.
+        with mock.patch.object(
+            bqaa_agy,
+            "_expand_user_path",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ):
+            with self.assertRaisesRegex(ValueError, "Invalid --plugin-root path"):
+                bqaa_agy._safe_expanduser("~nouser/x", label="--plugin-root")
+            with self.assertRaisesRegex(ValueError, "Invalid --config path"):
+                bqaa_agy._safe_expanduser("~nouser/bqaa.json", label="--config")
+
+        if os.name == "nt":
+            # On Windows, os.path.expanduser("~nouser/x") does not raise RuntimeError;
+            # verify the CLI still fails closed with valid JSON and zero traceback.
+            bad_root = str(self.root / "missing_plugin_root_win")
+            proc_win = self._run_cli(
+                ["init-views", "--dry-run", "--plugin-root", bad_root, "--json"]
+            )
+            self.assertEqual(proc_win.returncode, 1)
+            self.assertEqual(self.server.requests, [])
+            self.assertNotIn("Traceback", proc_win.stderr)
+            self.assertFalse(json.loads(proc_win.stdout)["ok"])
+            return
+
+        bad_root = "~nouser_bqaa_nonexistent/x"
+
+        proc_json = self._run_cli(
+            ["init-views", "--dry-run", "--plugin-root", bad_root, "--json"]
+        )
+        self.assertEqual(proc_json.returncode, 1)
+        self.assertEqual(self.server.requests, [])
+        self.assertNotIn("Traceback", proc_json.stderr)
+        data = json.loads(proc_json.stdout)
+        self.assertFalse(data["ok"])
+        self.assertIn("--plugin-root", data["error"])
+
+        proc_txt = self._run_cli(
+            ["init-views", "--dry-run", "--plugin-root", bad_root]
+        )
+        self.assertEqual(proc_txt.returncode, 1)
+        self.assertEqual(self.server.requests, [])
+        self.assertNotIn("Traceback", proc_txt.stderr)
+        self.assertIn("--plugin-root", proc_txt.stderr)
+
+    def test_case_only_differing_views_dataset_preserves_case_and_warns(self) -> None:
+        self._write_config(
+            gcp_project="demo-gcp",
+            dataset="analytics",
+            table="agent_events",
+        )
+        proc = self._run_cli(
+            ["init-views", "--views-dataset", "Analytics", "--json"]
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["raw_dataset"], "analytics")
+        self.assertEqual(data["views_dataset"], "Analytics")
+        self.assertEqual(data["views"][0]["dataset"], "analytics")
+        for v in data["views"][1:]:
+            self.assertEqual(v["dataset"], "Analytics")
+        self.assertTrue(data.get("notes"))
+        note = data["notes"][0]
+        self.assertIn("differ only in case", note)
+        self.assertIn("case-sensitive by default", note)
+        self.assertIn("is_case_insensitive=TRUE", note)
+        self.assertIn("Recipe C", note)
+
+        post_reqs = [r for r in self.server.requests if r["method"] == "POST"]
+        self.assertEqual(len(post_reqs), 5)
+        self.assertEqual(post_reqs[0]["dataset"], "analytics")
+        for req in post_reqs[1:]:
+            self.assertEqual(req["dataset"], "Analytics")
+            self.assertIn(
+                "`demo-gcp.analytics.v_antigravity_events_dedup`",
+                req["body"]["view"]["query"],
+            )
 
     def test_domain_scoped_project_and_text_output_with_print_sql(self) -> None:
         self._write_config(

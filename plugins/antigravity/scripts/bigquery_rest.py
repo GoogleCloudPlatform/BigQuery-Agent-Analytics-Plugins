@@ -70,6 +70,9 @@ _BQ_TABLE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,1023}\Z", re.ASCII)
 _SQL_PLACEHOLDER_RE = re.compile(r"\{(PROJECT|RAW_DATASET|DATASET|TABLE)\}")
 _UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
+# Visible US-ASCII VCHARs only (RFC 6750 / RFC 9110 header-value safe):
+# rejects CR, LF, NUL, spaces, tabs, control chars, and non-ASCII chars.
+_BEARER_TOKEN_RE = re.compile(r"^[\x21-\x7e]+\Z", re.ASCII)
 
 # Reasons BigQuery returns when the caller should retry later rather than
 # quarantining rows into dead-letter storage.
@@ -870,6 +873,91 @@ def _decode_process_output(raw: bytes | str | None) -> str:
     return data.decode("utf-8-sig", errors="replace")
 
 
+def _validate_bearer_token(
+    token: Any, *, exc_cls: type[Exception] = TokenError
+) -> str:
+    """Validate a Bearer token before caching or Authorization header construction.
+
+    Never echoes the raw token value in error messages so opaque or malformed
+    credentials containing CR/LF or control characters cannot leak into logs.
+    """
+    if not isinstance(token, str) or not token or not _BEARER_TOKEN_RE.match(token):
+        raise exc_cls(
+            "Invalid OAuth access token (contains disallowed whitespace, "
+            "control, or non-ASCII characters)"
+        )
+    return token
+
+
+def _validate_view_mutation_response(
+    parsed: dict[str, Any] | None,
+    *,
+    expected_project: str,
+    expected_dataset: str,
+    expected_view: str,
+    operation: str,
+    status: int,
+) -> str | None:
+    """Validate a 2xx BigQuery ``tables.insert`` / ``tables.patch`` JSON body.
+
+    Returns a descriptive error string when the body is empty, carries an error
+    payload, or lacks valid ``tableReference`` / ``VIEW`` metadata; returns
+    ``None`` when valid.
+    """
+    if not parsed or "error" in parsed:
+        return f"HTTP {status} with invalid {operation} response body"
+    kind = parsed.get("kind")
+    if kind is not None and kind != "bigquery#table":
+        return (
+            f"HTTP {status} with invalid {operation} response body "
+            "(unexpected resource kind)"
+        )
+    resp_type = parsed.get("type")
+    if resp_type is not None and (
+        not isinstance(resp_type, str) or resp_type.upper() != "VIEW"
+    ):
+        return (
+            f"HTTP {status} with invalid {operation} response body "
+            "(expected VIEW resource type)"
+        )
+    table_ref = parsed.get("tableReference")
+    if not isinstance(table_ref, dict):
+        return (
+            f"HTTP {status} with invalid {operation} response body "
+            "(missing tableReference metadata)"
+        )
+    ref_table = table_ref.get("tableId")
+    if not isinstance(ref_table, str) or not ref_table.strip():
+        return (
+            f"HTTP {status} with invalid {operation} response body "
+            "(missing tableReference.tableId)"
+        )
+    if ref_table.lower() != expected_view.lower():
+        return (
+            f"HTTP {status} with invalid {operation} response body "
+            "(tableReference.tableId mismatch)"
+        )
+    ref_dataset = table_ref.get("datasetId")
+    if ref_dataset is not None and (
+        not isinstance(ref_dataset, str)
+        or ref_dataset.lower() != expected_dataset.lower()
+    ):
+        return (
+            f"HTTP {status} with invalid {operation} response body "
+            "(tableReference.datasetId mismatch)"
+        )
+    ref_project = table_ref.get("projectId")
+    if ref_project is not None and (
+        not isinstance(ref_project, str)
+        or ref_project.lower() != expected_project.lower()
+    ):
+        return (
+            f"HTTP {status} with invalid {operation} response body "
+            "(tableReference.projectId mismatch)"
+        )
+    return None
+
+
 class TokenProvider:
     """In-memory bearer token resolver with a 45-minute cache TTL.
 
@@ -922,7 +1010,7 @@ class TokenProvider:
         with self._lock:
             if not force_refresh and self._cached_token and now < self._expires_at:
                 return self._cached_token
-        token = self._fetch_fresh_token()
+        token = _validate_bearer_token(self._fetch_fresh_token(), exc_cls=TokenError)
         with self._lock:
             self._cached_token = token
             self._expires_at = time.monotonic() + self._token_ttl_s
@@ -1138,8 +1226,9 @@ class BigQueryRestClient:
         body: bytes | None = None,
         token: str,
     ) -> HttpResponse:
+        safe_token = _validate_bearer_token(token, exc_cls=TransportError)
         headers = {
-            "Authorization": f"Bearer {token}",
+            "Authorization": f"Bearer {safe_token}",
             "Accept": "application/json",
         }
         if body is not None:
@@ -1430,7 +1519,15 @@ class BigQueryRestClient:
 
         if 200 <= resp.status < 300:
             parsed = _parse_json_object(resp.text)
-            if parsed is None or "error" in parsed:
+            invalid_reason = _validate_view_mutation_response(
+                parsed,
+                expected_project=gcp_project,
+                expected_dataset=dataset,
+                expected_view=view_name,
+                operation="tables.insert",
+                status=resp.status,
+            )
+            if invalid_reason is not None:
                 return (
                     ViewApplyResult(
                         name=view_name,
@@ -1440,9 +1537,7 @@ class BigQueryRestClient:
                         status="error",
                         description=description,
                         query_chars=len(query),
-                        error=(
-                            f"HTTP {resp.status} with invalid tables.insert response body"
-                        ),
+                        error=invalid_reason,
                         status_code=resp.status,
                     ),
                     active_token,
@@ -1581,7 +1676,15 @@ class BigQueryRestClient:
 
         if 200 <= patch_resp.status < 300:
             parsed_patch = _parse_json_object(patch_resp.text)
-            if parsed_patch is None or "error" in parsed_patch:
+            invalid_patch_reason = _validate_view_mutation_response(
+                parsed_patch,
+                expected_project=gcp_project,
+                expected_dataset=dataset,
+                expected_view=view_name,
+                operation="tables.patch",
+                status=patch_resp.status,
+            )
+            if invalid_patch_reason is not None:
                 return (
                     ViewApplyResult(
                         name=view_name,
@@ -1591,9 +1694,7 @@ class BigQueryRestClient:
                         status="error",
                         description=description,
                         query_chars=len(query),
-                        error=(
-                            f"HTTP {patch_resp.status} with invalid tables.patch response body"
-                        ),
+                        error=invalid_patch_reason,
                         status_code=patch_resp.status,
                     ),
                     active_token,
