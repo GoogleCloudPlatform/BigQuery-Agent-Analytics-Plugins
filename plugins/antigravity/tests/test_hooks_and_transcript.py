@@ -169,9 +169,13 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
       self.base_env["USERPROFILE"] = str(self.home)
       self.base_env["TEMP"] = str(self.root / "tmp")
       self.base_env["TMP"] = str(self.root / "tmp")
-      for _win_var in ("SYSTEMROOT", "SystemRoot", "SystemDrive", "COMSPEC", "ComSpec", "PATHEXT", "WINDIR"):
-        if _win_var in os.environ:
-          self.base_env[_win_var] = os.environ[_win_var]
+      _want_upper = {"SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR"}
+      _seen_upper = {k.upper() for k in self.base_env}
+      for _k, _v in os.environ.items():
+        _ku = _k.upper()
+        if _ku in _want_upper and _ku not in _seen_upper:
+          self.base_env[_k] = _v
+          _seen_upper.add(_ku)
     (self.root / "tmp").mkdir(parents=True)
 
   def tearDown(self) -> None:
@@ -1057,15 +1061,15 @@ class TestParityAndTranscript(unittest.TestCase):
     line2 = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "yo"})
 
     # Partial trailing line without newline must be deferred.
-    tpath.write_text(line1 + "\n" + line2[:15], encoding="utf-8")
+    tpath.write_bytes((line1 + "\n" + line2[:15]).encode("utf-8"))
     steps1, off1, ino1 = transcript.iter_transcript_steps(tpath, offset=0)
     self.assertEqual(len(steps1), 1)
     self.assertEqual(steps1[0]["step_index"], 0)
     self.assertEqual(off1, len((line1 + "\n").encode("utf-8")))
 
     # Completing the trailing line yields step 1 on next tail.
-    with open(tpath, "a", encoding="utf-8") as fh:
-      fh.write(line2[15:] + "\n")
+    with open(tpath, "ab") as fh:
+      fh.write((line2[15:] + "\n").encode("utf-8"))
     steps2, off2, ino2 = transcript.iter_transcript_steps(tpath, offset=off1, prev_inode=ino1)
     self.assertEqual(len(steps2), 1)
     self.assertEqual(steps2[0]["step_index"], 1)
@@ -1074,21 +1078,23 @@ class TestParityAndTranscript(unittest.TestCase):
 
     # File shrink / truncation resets cursor to 0.
     line_new = json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "new"})
-    tpath.write_text(line_new + "\n", encoding="utf-8")
+    tpath.write_bytes((line_new + "\n").encode("utf-8"))
     steps3, off3, _ = transcript.iter_transcript_steps(tpath, offset=off2)
     self.assertEqual(len(steps3), 1)
     self.assertEqual(steps3[0]["content"], "new")
     self.assertEqual(off3, len((line_new + "\n").encode("utf-8")))
 
     # Symlink transcriptPath MUST be rejected (O_NOFOLLOW).
-    if hasattr(os, "symlink"):
+    with self.subTest("symlink_transcript"):
+      if not hasattr(os, "symlink"):
+        self.skipTest("symlinks unavailable")
       link_path = self.root / "symlink_transcript.jsonl"
       try:
         os.symlink(tpath, link_path)
       except OSError as exc:
-        if os.name != "nt":
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
           raise
-        self.skipTest(f"symlink creation blocked: {exc}")
+        self.skipTest(f"symlink privilege unavailable: {exc}")
       with self.assertRaises(PermissionError):
         transcript.iter_transcript_steps(link_path, offset=0)
 
@@ -1359,7 +1365,7 @@ class TestParityAndTranscript(unittest.TestCase):
       transcript._MAX_SINGLE_LINE_BYTES = 1024
       huge_line = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "X" * 3000})
       good_line = json.dumps({"step_index": 1, "type": "USER_INPUT", "status": "DONE", "content": "after huge"})
-      tpath.write_text(huge_line + "\n" + good_line + "\n", encoding="utf-8")
+      tpath.write_bytes((huge_line + "\n" + good_line + "\n").encode("utf-8"))
 
       # First tail skips oversized line and advances offset past its newline.
       steps1, off1, ino1 = transcript.iter_transcript_steps(tpath, offset=0, max_bytes=256)
@@ -1447,9 +1453,13 @@ class TestParityAndTranscript(unittest.TestCase):
           env["USERPROFILE"] = str(self.root / "h_lk")
           env["TEMP"] = str(self.root / "t_lk")
           env["TMP"] = str(self.root / "t_lk")
-          for _win_var in ("SYSTEMROOT", "SystemRoot", "SystemDrive", "COMSPEC", "ComSpec", "PATHEXT", "WINDIR"):
-            if _win_var in os.environ:
-              env[_win_var] = os.environ[_win_var]
+          _want_upper = {"SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR"}
+          _seen_upper = {k.upper() for k in env}
+          for _k, _v in os.environ.items():
+            _ku = _k.upper()
+            if _ku in _want_upper and _ku not in _seen_upper:
+              env[_k] = _v
+              _seen_upper.add(_ku)
         Path(env["HOME"]).mkdir(parents=True)
         Path(env["TMPDIR"]).mkdir(parents=True)
         t0 = time.perf_counter()
@@ -17612,53 +17622,54 @@ class TestParityAndTranscript(unittest.TestCase):
 
     # (c) Symlinked saved workspace root: fails closed to metadata_only on sweep
     #     even when global config is explicitly full + enabled.
-    if not hasattr(os, "symlink"):
-      self.skipTest("symlinks unavailable")
-    real_ws = self.root / "real_target_for_symlink_ws"
-    real_ws.mkdir(parents=True)
-    link_ws = self.root / "symlinked_saved_ws"
-    try:
-      os.symlink(real_ws, link_ws)
-    except OSError as exc:
-      if os.name != "nt":
-        raise
-      self.skipTest(f"symlink creation blocked: {exc}")
-    st_sym = self.root / "st_symlink_ws_sweep"
-    st_sym.mkdir(parents=True, mode=0o700)
-    cfg_sym = self.root / "cfg_symlink_ws_sweep.json"
-    cfg_sym.write_text(
-        json.dumps({
-            "defaults": {
-                "enabled": True,
-                "gcp_project": "demo-p",
-                "privacy_mode": "full",
-            }
-        }),
-        encoding="utf-8",
-    )
-    conv_sym = "conv-symlink-ws-sweep"
-    prefix_sym = state._state_prefix(conv_sym)
-    digest_sym = prefix_sym[len("conv-") :]
-    doc_sym = state._default_state(conv_sym)
-    doc_sym["invocation_num"] = 1
-    doc_sym["max_invocation_num"] = 1
-    doc_sym["turn_active"] = True
-    doc_sym["privacy_mode"] = "full"
-    doc_sym["workspace_root"] = str(link_ws)
-    doc_sym["workspace_root_hash"] = state.path_hash(str(link_ws))
-    doc_sym["config_path"] = str(cfg_sym)
-    doc_sym["last_assistant_text"] = "Secret behind symlinked workspace"
-    doc_sym["last_assistant_text_bytes"] = len("Secret behind symlinked workspace")
-    (st_sym / f"{prefix_sym}.json").write_text(json.dumps(doc_sym), encoding="utf-8")
-    (st_sym / f"{prefix_sym}.lock").write_text("", encoding="utf-8")
-    os.utime(st_sym / f"{prefix_sym}.json", (old_mtime, old_mtime))
-    os.utime(st_sym / f"{prefix_sym}.lock", (old_mtime, old_mtime))
-    state.cleanup_stale_states(st_sym)
-    replay_sym_raw = (st_sym / f"replay-{digest_sym}.json").read_text(encoding="utf-8")
-    self.assertNotIn("Secret behind symlinked workspace", replay_sym_raw)
-    replay_sym_doc = json.loads(replay_sym_raw)
-    self.assertNotIn("last_assistant_text", replay_sym_doc)
-    self.assertEqual(replay_sym_doc.get("privacy_mode"), "metadata_only")
+    with self.subTest("symlinked_ws"):
+      if not hasattr(os, "symlink"):
+        self.skipTest("symlinks unavailable")
+      real_ws = self.root / "real_target_for_symlink_ws"
+      real_ws.mkdir(parents=True)
+      link_ws = self.root / "symlinked_saved_ws"
+      try:
+        os.symlink(real_ws, link_ws)
+      except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+          raise
+        self.skipTest(f"symlink privilege unavailable: {exc}")
+      st_sym = self.root / "st_symlink_ws_sweep"
+      st_sym.mkdir(parents=True, mode=0o700)
+      cfg_sym = self.root / "cfg_symlink_ws_sweep.json"
+      cfg_sym.write_text(
+          json.dumps({
+              "defaults": {
+                  "enabled": True,
+                  "gcp_project": "demo-p",
+                  "privacy_mode": "full",
+              }
+          }),
+          encoding="utf-8",
+      )
+      conv_sym = "conv-symlink-ws-sweep"
+      prefix_sym = state._state_prefix(conv_sym)
+      digest_sym = prefix_sym[len("conv-") :]
+      doc_sym = state._default_state(conv_sym)
+      doc_sym["invocation_num"] = 1
+      doc_sym["max_invocation_num"] = 1
+      doc_sym["turn_active"] = True
+      doc_sym["privacy_mode"] = "full"
+      doc_sym["workspace_root"] = str(link_ws)
+      doc_sym["workspace_root_hash"] = state.path_hash(str(link_ws))
+      doc_sym["config_path"] = str(cfg_sym)
+      doc_sym["last_assistant_text"] = "Secret behind symlinked workspace"
+      doc_sym["last_assistant_text_bytes"] = len("Secret behind symlinked workspace")
+      (st_sym / f"{prefix_sym}.json").write_text(json.dumps(doc_sym), encoding="utf-8")
+      (st_sym / f"{prefix_sym}.lock").write_text("", encoding="utf-8")
+      os.utime(st_sym / f"{prefix_sym}.json", (old_mtime, old_mtime))
+      os.utime(st_sym / f"{prefix_sym}.lock", (old_mtime, old_mtime))
+      state.cleanup_stale_states(st_sym)
+      replay_sym_raw = (st_sym / f"replay-{digest_sym}.json").read_text(encoding="utf-8")
+      self.assertNotIn("Secret behind symlinked workspace", replay_sym_raw)
+      replay_sym_doc = json.loads(replay_sym_raw)
+      self.assertNotIn("last_assistant_text", replay_sym_doc)
+      self.assertEqual(replay_sym_doc.get("privacy_mode"), "metadata_only")
 
   def test_rotated_session_start_with_user_indices_clears_completed_exec_and_turn_calls(
       self,
@@ -20048,9 +20059,9 @@ class TestParityAndTranscript(unittest.TestCase):
     try:
       link_p.symlink_to(real_p)
     except OSError as exc:
-      if os.name != "nt":
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
         raise
-      self.skipTest(f"symlink creation blocked: {exc}")
+      self.skipTest(f"symlink privilege unavailable: {exc}")
     cfg_file = self.root / "sym_proj_cfg.json"
     tf = self.root / "sym_proj.jsonl"
     tf.write_text("", encoding="utf-8")
@@ -25721,60 +25732,61 @@ class TestParityAndTranscript(unittest.TestCase):
         drainer_fn=lambda _c: False,
     )
     # Replace child_b with a symlink before first workspaceless Stop.
-    if not hasattr(os, "symlink"):
-      self.skipTest("symlinks unavailable")
-    shutil.rmtree(child_b)
-    try:
-      os.symlink(str(other_b), str(child_b))
-    except OSError as exc:
-      if os.name != "nt":
-        raise
-      self.skipTest(f"symlink creation blocked: {exc}")
-    rows_b_withheld: list[dict[str, object]] = []
-    hook_entrypoint.handle_hook(
-        "Stop",
-        {
-            "conversationId": cid_b,
-            "executionNum": 1,
-            "terminationReason": "COMPLETED",
-            "fullyIdle": True,
-            "finalModelOutput": "Secret child B reply",
-        },
-        env=env,
-        enqueue_fn=lambda _c, r: rows_b_withheld.extend(r),
-        drainer_fn=lambda _c: False,
-    )
-    self.assertEqual(rows_b_withheld, [])
+    with self.subTest("symlinked_child_b"):
+      if not hasattr(os, "symlink"):
+        self.skipTest("symlinks unavailable")
+      shutil.rmtree(child_b)
+      try:
+        os.symlink(str(other_b), str(child_b))
+      except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+          raise
+        self.skipTest(f"symlink privilege unavailable: {exc}")
+      rows_b_withheld: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": cid_b,
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+              "finalModelOutput": "Secret child B reply",
+          },
+          env=env,
+          enqueue_fn=lambda _c, r: rows_b_withheld.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      self.assertEqual(rows_b_withheld, [])
 
-    # Restore real child_b directory and retry Stop in child_b -> emits to
-    # child_b (tightened to metadata_only because symlink was observed).
-    os.unlink(child_b)
-    (child_b / ".agents").mkdir(parents=True)
-    (child_b / ".agents" / "bqaa.json").write_text(
-        json.dumps(child_b_cfg), encoding="utf-8"
-    )
-    cfgs_b_ok: list[object] = []
-    rows_b_ok: list[dict[str, object]] = []
-    hook_entrypoint.handle_hook(
-        "Stop",
-        {
-            "conversationId": cid_b,
-            "workspacePaths": [str(child_b)],
-            "executionNum": 1,
-            "terminationReason": "COMPLETED",
-            "fullyIdle": True,
-        },
-        env=env,
-        enqueue_fn=lambda c, r: (cfgs_b_ok.append(c), rows_b_ok.extend(r)),
-        drainer_fn=lambda _c: False,
-    )
-    self.assertTrue(cfgs_b_ok)
-    self.assertEqual(cfgs_b_ok[-1].gcp_project, "proj-child-b")
-    self.assertEqual(cfgs_b_ok[-1].privacy_mode, "metadata_only")
-    self.assertEqual(
-        {r["event_type"] for r in rows_b_ok},
-        {"AGENT_RESPONSE", "INVOCATION_COMPLETED"},
-    )
+      # Restore real child_b directory and retry Stop in child_b -> emits to
+      # child_b (tightened to metadata_only because symlink was observed).
+      os.unlink(child_b)
+      (child_b / ".agents").mkdir(parents=True)
+      (child_b / ".agents" / "bqaa.json").write_text(
+          json.dumps(child_b_cfg), encoding="utf-8"
+      )
+      cfgs_b_ok: list[object] = []
+      rows_b_ok: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          "Stop",
+          {
+              "conversationId": cid_b,
+              "workspacePaths": [str(child_b)],
+              "executionNum": 1,
+              "terminationReason": "COMPLETED",
+              "fullyIdle": True,
+          },
+          env=env,
+          enqueue_fn=lambda c, r: (cfgs_b_ok.append(c), rows_b_ok.extend(r)),
+          drainer_fn=lambda _c: False,
+      )
+      self.assertTrue(cfgs_b_ok)
+      self.assertEqual(cfgs_b_ok[-1].gcp_project, "proj-child-b")
+      self.assertEqual(cfgs_b_ok[-1].privacy_mode, "metadata_only")
+      self.assertEqual(
+          {r["event_type"] for r in rows_b_ok},
+          {"AGENT_RESPONSE", "INVOCATION_COMPLETED"},
+      )
 
   def test_rotated_transcript_delayed_retry_with_initial_num_steps_still_suppressed(
       self,
@@ -26125,9 +26137,9 @@ class TestParityAndTranscript(unittest.TestCase):
     try:
       os.symlink(str(redirected_sub), str(sub))
     except OSError as exc:
-      if os.name != "nt":
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
         raise
-      self.skipTest(f"symlink creation blocked: {exc}")
+      self.skipTest(f"symlink privilege unavailable: {exc}")
 
     rows_blocked: list[dict[str, object]] = []
     hook_entrypoint.handle_hook(
@@ -26176,9 +26188,9 @@ class TestParityAndTranscript(unittest.TestCase):
     try:
       os.symlink(str(real_home), str(alias_home))
     except OSError as exc:
-      if os.name != "nt":
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
         raise
-      self.skipTest(f"symlink creation blocked: {exc}")
+      self.skipTest(f"symlink privilege unavailable: {exc}")
     alias_repo = alias_home / "myrepo"
 
     cfg_global_path = config_mod.default_global_config_path(env)
@@ -26348,9 +26360,9 @@ class TestParityAndTranscript(unittest.TestCase):
     try:
       os.symlink(str(redir_sub), str(sub))
     except OSError as exc:
-      if os.name != "nt":
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
         raise
-      self.skipTest(f"symlink creation blocked: {exc}")
+      self.skipTest(f"symlink privilege unavailable: {exc}")
 
     st_dir = Path(env["BQAA_STATE_DIR"])
     st_raw = json.loads(self._state_file(env).read_text(encoding="utf-8"))
@@ -30335,6 +30347,19 @@ class TestParityAndTranscript(unittest.TestCase):
     finally:
       state_mod.discard_inflight_outbox(handle)
 
+    if state_mod.fcntl is not None:
+      posix_handle = state_mod.stage_inflight_outbox(
+          state_dir,
+          "conv-posix-lock-fd",
+          [{"event_id": "evt-posix-lock-fd", "event_type": "TOOL_COMPLETED"}],
+          cfg=cfg,
+      )
+      try:
+        self.assertIsNotNone(posix_handle.lock_fd)
+        self.assertTrue(posix_handle.path.is_file())
+      finally:
+        state_mod.discard_inflight_outbox(posix_handle)
+
   def test_failed_state_write_never_publishes_rows_without_dedup(self) -> None:
     import errno  # noqa: PLC0415
     import spool  # noqa: PLC0415
@@ -30976,30 +31001,31 @@ class TestParityAndTranscript(unittest.TestCase):
 
       # (b) Symlink outbox file fails closed (failed_files == 1) without
       # following, enqueuing, or deleting the outside target.
-      if not hasattr(os, "symlink"):
-        self.skipTest("symlinks unavailable")
-      sym_path = state_dir / f"outbox-{digest}-1700000000002-22222222.json"
-      try:
-        os.symlink(victim, sym_path)
-      except OSError as exc:
-        if os.name != "nt":
-          raise
-        self.skipTest(f"symlink creation blocked: {exc}")
-      enqueued_sym: list[object] = []
-      with fcntl_patch:
-        res_sym = state_mod.drain_pending_outbox(
-            state_dir,
-            cfg,
-            conversation_id=conv_id,
-            enqueue_fn=lambda _c, r: enqueued_sym.extend(r),
-        )
-      self.assertEqual(res_sym["failed_files"], 1, label)
-      self.assertEqual(res_sym["skipped_files"], 0, label)
-      self.assertEqual(res_sym["recovered_files"], 0, label)
-      self.assertEqual(enqueued_sym, [], label)
-      self.assertTrue(victim.exists(), label)
-      self.assertEqual(victim.read_text(encoding="utf-8"), victim_payload, label)
-      self.assertTrue(os.path.islink(sym_path), label)
+      with self.subTest(mode=label, case="symlink_outbox"):
+        if not hasattr(os, "symlink"):
+          self.skipTest("symlinks unavailable")
+        sym_path = state_dir / f"outbox-{digest}-1700000000002-22222222.json"
+        try:
+          os.symlink(victim, sym_path)
+        except OSError as exc:
+          if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+            raise
+          self.skipTest(f"symlink privilege unavailable: {exc}")
+        enqueued_sym: list[object] = []
+        with fcntl_patch:
+          res_sym = state_mod.drain_pending_outbox(
+              state_dir,
+              cfg,
+              conversation_id=conv_id,
+              enqueue_fn=lambda _c, r: enqueued_sym.extend(r),
+          )
+        self.assertEqual(res_sym["failed_files"], 1, label)
+        self.assertEqual(res_sym["skipped_files"], 0, label)
+        self.assertEqual(res_sym["recovered_files"], 0, label)
+        self.assertEqual(enqueued_sym, [], label)
+        self.assertTrue(victim.exists(), label)
+        self.assertEqual(victim.read_text(encoding="utf-8"), victim_payload, label)
+        self.assertTrue(os.path.islink(sym_path), label)
 
   def test_lockless_stale_claim_tmp_recovered_by_drain_and_reaped_by_cleanup(
       self,
@@ -31796,9 +31822,9 @@ class TestParityAndTranscript(unittest.TestCase):
     try:
       os.symlink(real_parent, alias_parent)
     except OSError as exc:
-      if os.name != "nt":
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
         raise
-      self.skipTest(f"symlink creation blocked: {exc}")
+      self.skipTest(f"symlink privilege unavailable: {exc}")
     alias_ws = alias_parent / "ws"
     (real_ws / ".agents").mkdir(parents=True)
     (real_ws / ".agents" / "bqaa.json").write_text(
@@ -32492,51 +32518,52 @@ class TestParityAndTranscript(unittest.TestCase):
     cwd_a.mkdir()
     cwd_b.mkdir()
     real_parent.mkdir()
-    try:
-      os.symlink(target, cwd_a / "leaf")
-      os.symlink(target, cwd_b / "leaf")
-      os.symlink(target, real_parent / "leaf")
-      os.symlink(real_parent, alias_parent)
-    except OSError as exc:
-      if os.name != "nt":
-        raise
-      self.skipTest(f"symlink creation blocked: {exc}")
+    with self.subTest("symlinks"):
+      try:
+        os.symlink(target, cwd_a / "leaf")
+        os.symlink(target, cwd_b / "leaf")
+        os.symlink(target, real_parent / "leaf")
+        os.symlink(real_parent, alias_parent)
+      except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+          raise
+        self.skipTest(f"symlink privilege unavailable: {exc}")
 
-    # 1. Relative leaf symlink resolved from two cwds must hash differently.
-    old_cwd = os.getcwd()
-    try:
-      os.chdir(cwd_a)
-      h_rel_a = state._canonical_root_hash("leaf")
-      os.chdir(cwd_b)
-      h_rel_b = state._canonical_root_hash("leaf")
-    finally:
-      os.chdir(old_cwd)
-    self.assertTrue(h_rel_a and h_rel_b)
-    self.assertNotEqual(h_rel_a, h_rel_b)
+      # 1. Relative leaf symlink resolved from two cwds must hash differently.
+      old_cwd = os.getcwd()
+      try:
+        os.chdir(cwd_a)
+        h_rel_a = state._canonical_root_hash("leaf")
+        os.chdir(cwd_b)
+        h_rel_b = state._canonical_root_hash("leaf")
+      finally:
+        os.chdir(old_cwd)
+      self.assertTrue(h_rel_a and h_rel_b)
+      self.assertNotEqual(h_rel_a, h_rel_b)
 
-    # 2. Trailing slash normalizes identically on leaf symlinks.
-    self.assertEqual(
-        state._canonical_root_hash(f"{real_parent / 'leaf'}/"),
-        state._canonical_root_hash(str(real_parent / "leaf")),
-    )
-
-    # 3. ~/leaf and /abs/path/leaf hash identically under HOME/USERPROFILE override.
-    with mock.patch.dict(
-        os.environ,
-        {"HOME": str(real_parent), "USERPROFILE": str(real_parent)},
-    ):
+      # 2. Trailing slash normalizes identically on leaf symlinks.
       self.assertEqual(
-          state._canonical_root_hash("~/leaf"),
+          state._canonical_root_hash(f"{real_parent / 'leaf'}/"),
           state._canonical_root_hash(str(real_parent / "leaf")),
       )
 
-    # 4. Symlinked ancestor alias (/alias_parent/leaf) matches /real_parent/leaf
-    #    while staying distinct from the leaf symlink's target (/canon_target).
-    h_alias = state._canonical_root_hash(str(alias_parent / "leaf"))
-    h_real = state._canonical_root_hash(str(real_parent / "leaf"))
-    h_target = state._canonical_root_hash(str(target))
-    self.assertEqual(h_alias, h_real)
-    self.assertNotEqual(h_alias, h_target)
+      # 3. ~/leaf and /abs/path/leaf hash identically under HOME/USERPROFILE override.
+      with mock.patch.dict(
+          os.environ,
+          {"HOME": str(real_parent), "USERPROFILE": str(real_parent)},
+      ):
+        self.assertEqual(
+            state._canonical_root_hash("~/leaf"),
+            state._canonical_root_hash(str(real_parent / "leaf")),
+        )
+
+      # 4. Symlinked ancestor alias (/alias_parent/leaf) matches /real_parent/leaf
+      #    while staying distinct from the leaf symlink's target (/canon_target).
+      h_alias = state._canonical_root_hash(str(alias_parent / "leaf"))
+      h_real = state._canonical_root_hash(str(real_parent / "leaf"))
+      h_target = state._canonical_root_hash(str(target))
+      self.assertEqual(h_alias, h_real)
+      self.assertNotEqual(h_alias, h_target)
 
     # Embedded NUL byte fails closed without raising ValueError.
     h_nul = state._canonical_root_hash("/tmp/bad\x00root")
@@ -35385,7 +35412,7 @@ class TestParityAndTranscript(unittest.TestCase):
     tx_win = self.root / "prior_dig_win.jsonl"
     win_l0 = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "a"}) + "\n"
     win_l1 = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "b"}) + "\n"
-    tx_win.write_text(win_l0 + win_l1, encoding="utf-8")
+    tx_win.write_bytes((win_l0 + win_l1).encode("utf-8"))
     off_win = len(win_l0.encode("utf-8"))
     dig_win = hook_entrypoint._compute_transcript_prefix_digest(tx_win, off_win)
     self.assertTrue(dig_win.startswith("v2:"))
@@ -35412,7 +35439,7 @@ class TestParityAndTranscript(unittest.TestCase):
     # Rewrite line 0 with identical byte length -> digest check fails with inode=0.
     win_l0_alt = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "z"}) + "\n"
     self.assertEqual(len(win_l0_alt.encode("utf-8")), off_win)
-    tx_win.write_text(win_l0_alt + win_l1, encoding="utf-8")
+    tx_win.write_bytes((win_l0_alt + win_l1).encode("utf-8"))
     self.assertIsNone(
         hook_entrypoint._validate_saved_transcript_offset(
             tx_win, off_win, saved_inode=0, saved_digest=dig_win
@@ -35598,7 +35625,7 @@ class TestParityAndTranscript(unittest.TestCase):
             encoding="utf-8",
         )
         res = state_mod.drain_pending_outbox(
-            state_dir, cfg, match_all_destinations=True
+            state_dir, cfg, match_all_destinations=True, inflight_stale_s=0.0
         )
         self.assertEqual(res["quarantined_files"], 1)
         self.assertFalse(bad_ob.exists())
@@ -36088,7 +36115,7 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertGreater(len(head_line), 256)
     self.assertGreater(len(tail_line), 256)
 
-    tx.write_text(head_line + mid_line_v1 + tail_line, encoding="utf-8")
+    tx.write_bytes((head_line + mid_line_v1 + tail_line).encode("utf-8"))
     off1 = tx.stat().st_size
     ino1 = int(tx.stat().st_ino)
     dig1 = hook_entrypoint._compute_transcript_prefix_digest(
@@ -37036,7 +37063,7 @@ class TestParityAndTranscript(unittest.TestCase):
     env_ss = self._hook_env("active_rw_ss", BQAA_PRIVACY_MODE="full")
     cid_ss = "conv-active-rw-ss"
     tx_ss = self.root / "active_rw_ss.jsonl"
-    tx_ss.write_text(head_l + mid_l1 + tail_l, encoding="utf-8")
+    tx_ss.write_bytes((head_l + mid_l1 + tail_l).encode("utf-8"))
 
     def fire_ss(ev: str, **extra: object) -> list[dict[str, object]]:
       out: list[dict[str, object]] = []
@@ -37072,7 +37099,7 @@ class TestParityAndTranscript(unittest.TestCase):
     env_ct = self._hook_env("active_rw_cont", BQAA_PRIVACY_MODE="full")
     cid_ct = "conv-active-rw-cont"
     tx_ct = self.root / "active_rw_cont.jsonl"
-    tx_ct.write_text(head_l + mid_l1 + tail_l, encoding="utf-8")
+    tx_ct.write_bytes((head_l + mid_l1 + tail_l).encode("utf-8"))
 
     def fire_ct(ev: str, **extra: object) -> list[dict[str, object]]:
       out: list[dict[str, object]] = []
@@ -37893,7 +37920,7 @@ class TestParityAndTranscript(unittest.TestCase):
         env = self._hook_env(f"inc_rot_{label}", BQAA_PRIVACY_MODE="full")
         cid = f"conv-inc-rot-{label}"
         tx = self.root / f"inc_rot_{label}.jsonl"
-        tx.write_text(head_l + mid_l1 + tail_l, encoding="utf-8")
+        tx.write_bytes((head_l + mid_l1 + tail_l).encode("utf-8"))
 
         def fire(
             ev: str,
@@ -38334,7 +38361,7 @@ class TestParityAndTranscript(unittest.TestCase):
       m_l1 = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": mid_v1}) + "\n"
       m_l2 = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": mid_v2}) + "\n"
       t_l = json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": pad_b}) + "\n"
-      tx.write_text(h_l + m_l1 + t_l, encoding="utf-8")
+      tx.write_bytes((h_l + m_l1 + t_l).encode("utf-8"))
 
       def fire_p(ev: str, **extra: object) -> list[dict[str, object]]:
         out: list[dict[str, object]] = []

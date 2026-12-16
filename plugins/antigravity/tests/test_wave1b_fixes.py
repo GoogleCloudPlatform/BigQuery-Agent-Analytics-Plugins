@@ -536,9 +536,9 @@ class TestSpoolPluginBaseDirHardening(unittest.TestCase):
     try:
       os.symlink(real_dir, sym_base)
     except OSError as exc:
-      if os.name != "nt":
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
         raise
-      self.skipTest(f"symlink creation blocked: {exc}")
+      self.skipTest(f"symlink privilege unavailable: {exc}")
 
     with self._patch_temp_root(self.root):
       cfg = _StubConfig(spool_dir=str(sym_base / "spool"))

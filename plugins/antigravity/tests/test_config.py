@@ -334,9 +334,9 @@ class TestConfigResolution(unittest.TestCase):
     try:
       os.symlink(outside, ws / ".agents" / "bqaa.json")
     except OSError as exc:
-      if os.name != "nt":
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
         raise
-      self.skipTest(f"symlink creation blocked: {exc}")
+      self.skipTest(f"symlink privilege unavailable: {exc}")
     cfg = config.resolve_config(workspace_paths=[str(ws)], env=self.base_env)
     self.assertFalse(cfg.enabled)
     self.assertNotEqual(cfg.agy_project, "from-symlink")
@@ -562,9 +562,9 @@ class TestConfigResolution(unittest.TestCase):
         try:
           os.symlink(outside_dir, ws / rel_dir)
         except OSError as exc:
-          if os.name != "nt":
+          if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
             raise
-          self.skipTest(f"symlink creation blocked: {exc}")
+          self.skipTest(f"symlink privilege unavailable: {exc}")
         cfg = config.resolve_config(
             workspace_paths=[str(ws)], env=self.base_env
         )
@@ -585,9 +585,9 @@ class TestConfigResolution(unittest.TestCase):
     try:
       os.symlink(outside_dir, ws_direct / ".agents")
     except OSError as exc:
-      if os.name != "nt":
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
         raise
-      self.skipTest(f"symlink creation blocked: {exc}")
+      self.skipTest(f"symlink privilege unavailable: {exc}")
     data, warn = config._read_json_dict(
         ws_direct / ".agents" / "bqaa.json", reject_symlink=True
     )
@@ -607,9 +607,9 @@ class TestConfigResolution(unittest.TestCase):
     try:
       os.symlink(real_ws, link_ws)
     except OSError as exc:
-      if os.name != "nt":
+      if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
         raise
-      self.skipTest(f"symlink creation blocked: {exc}")
+      self.skipTest(f"symlink privilege unavailable: {exc}")
     cfg_link_ws = config.resolve_config(
         workspace_paths=[str(link_ws)], env=self.base_env
     )
@@ -752,70 +752,70 @@ class TestConfigResolution(unittest.TestCase):
       try:
         os.symlink(src, dst)
       except OSError as exc:
-        if os.name != "nt":
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
           raise
-        self.skipTest(f"symlink creation blocked: {exc}")
+        self.skipTest(f"symlink privilege unavailable: {exc}")
 
-    # 1. Shared symlinked .agents/_agents containing an opt-out bqaa.json MUST
-    #    fail closed instead of falling back to global full capture.
-    shared_agents = self.root / "shared_agents_optout"
-    shared_agents.mkdir(parents=True)
-    (shared_agents / "bqaa.json").write_text(
-        json.dumps({"enabled": False, "privacy_mode": "metadata_only"}),
-        encoding="utf-8",
-    )
-    for rel_dir in (".agents", "_agents"):
-      with self.subTest(shared_dir=rel_dir):
-        ws = ws_enabled_parent / f"team-{rel_dir.strip('.')}"
-        ws.mkdir(parents=True)
-        _require_symlink(shared_agents, ws / rel_dir)
-        cfg = config.resolve_config(
-            workspace_paths=[str(ws)], env=env_enabled, config_path=str(cfg_path)
-        )
-        self.assertFalse(cfg.enabled)
-        self.assertEqual(cfg.privacy_mode, "metadata_only")
-        self.assertTrue(
-            any(
-                f"Disabling telemetry due to symlink config directory: {rel_dir}" in w
-                for w in cfg.warnings
-            ),
-            cfg.warnings,
-        )
+    with self.subTest("symlinked_policies"):
+      # 1. Shared symlinked .agents/_agents containing an opt-out bqaa.json MUST
+      #    fail closed instead of falling back to global full capture.
+      shared_agents = self.root / "shared_agents_optout"
+      shared_agents.mkdir(parents=True)
+      (shared_agents / "bqaa.json").write_text(
+          json.dumps({"enabled": False, "privacy_mode": "metadata_only"}),
+          encoding="utf-8",
+      )
+      for rel_dir in (".agents", "_agents"):
+        with self.subTest(shared_dir=rel_dir):
+          ws = ws_enabled_parent / f"team-{rel_dir.strip('.')}"
+          ws.mkdir(parents=True)
+          _require_symlink(shared_agents, ws / rel_dir)
+          cfg = config.resolve_config(
+              workspace_paths=[str(ws)], env=env_enabled, config_path=str(cfg_path)
+          )
+          self.assertFalse(cfg.enabled)
+          self.assertEqual(cfg.privacy_mode, "metadata_only")
+          self.assertTrue(
+              any(
+                  f"Disabling telemetry due to symlink config directory: {rel_dir}" in w
+                  for w in cfg.warnings
+              ),
+              cfg.warnings,
+          )
 
-    # 2. Shared symlinked .agents WITHOUT any bqaa.json MUST NOT disable global capture.
-    shared_skills_only = self.root / "shared_skills_only"
-    shared_skills_only.mkdir(parents=True)
-    (shared_skills_only / "skills.txt").write_text("ok\n", encoding="utf-8")
-    ws_skills = ws_enabled_parent / "team-skills-only"
-    ws_skills.mkdir(parents=True)
-    _require_symlink(shared_skills_only, ws_skills / ".agents")
-    cfg_skills = config.resolve_config(
-        workspace_paths=[str(ws_skills)], env=env_enabled, config_path=str(cfg_path)
-    )
-    self.assertTrue(cfg_skills.enabled)
-    self.assertEqual(cfg_skills.privacy_mode, "full")
+      # 2. Shared symlinked .agents WITHOUT any bqaa.json MUST NOT disable global capture.
+      shared_skills_only = self.root / "shared_skills_only"
+      shared_skills_only.mkdir(parents=True)
+      (shared_skills_only / "skills.txt").write_text("ok\n", encoding="utf-8")
+      ws_skills = ws_enabled_parent / "team-skills-only"
+      ws_skills.mkdir(parents=True)
+      _require_symlink(shared_skills_only, ws_skills / ".agents")
+      cfg_skills = config.resolve_config(
+          workspace_paths=[str(ws_skills)], env=env_enabled, config_path=str(cfg_path)
+      )
+      self.assertTrue(cfg_skills.enabled)
+      self.assertEqual(cfg_skills.privacy_mode, "full")
 
-    # 3. Dangling symlink .agents, symlinked leaf bqaa.json, corrupt JSON, and
-    #    non-regular workspace policy files MUST all fail closed.
-    ws_dangling = ws_enabled_parent / "dangling-agents"
-    ws_dangling.mkdir(parents=True)
-    _require_symlink(self.root / "missing-shared-agents", ws_dangling / ".agents")
-    cfg_dangling = config.resolve_config(
-        workspace_paths=[str(ws_dangling)], env=env_enabled, config_path=str(cfg_path)
-    )
-    self.assertFalse(cfg_dangling.enabled)
-    self.assertEqual(cfg_dangling.privacy_mode, "metadata_only")
+      # 3. Dangling symlink .agents and symlinked leaf bqaa.json MUST fail closed.
+      ws_dangling = ws_enabled_parent / "dangling-agents"
+      ws_dangling.mkdir(parents=True)
+      _require_symlink(self.root / "missing-shared-agents", ws_dangling / ".agents")
+      cfg_dangling = config.resolve_config(
+          workspace_paths=[str(ws_dangling)], env=env_enabled, config_path=str(cfg_path)
+      )
+      self.assertFalse(cfg_dangling.enabled)
+      self.assertEqual(cfg_dangling.privacy_mode, "metadata_only")
 
-    outside_optout = self.root / "outside_optout.json"
-    outside_optout.write_text(json.dumps({"enabled": False}), encoding="utf-8")
-    ws_leaf_sym = ws_enabled_parent / "leaf-sym"
-    (ws_leaf_sym / ".agents").mkdir(parents=True)
-    _require_symlink(outside_optout, ws_leaf_sym / ".agents" / "bqaa.json")
-    cfg_leaf = config.resolve_config(
-        workspace_paths=[str(ws_leaf_sym)], env=env_enabled, config_path=str(cfg_path)
-    )
-    self.assertFalse(cfg_leaf.enabled)
-    self.assertEqual(cfg_leaf.privacy_mode, "metadata_only")
+      outside_optout = self.root / "outside_optout.json"
+      outside_optout.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+      ws_leaf_sym = ws_enabled_parent / "leaf-sym"
+      (ws_leaf_sym / ".agents").mkdir(parents=True)
+      _require_symlink(outside_optout, ws_leaf_sym / ".agents" / "bqaa.json")
+      cfg_leaf = config.resolve_config(
+          workspace_paths=[str(ws_leaf_sym)], env=env_enabled, config_path=str(cfg_path)
+      )
+      self.assertFalse(cfg_leaf.enabled)
+      self.assertEqual(cfg_leaf.privacy_mode, "metadata_only")
 
     ws_corrupt = ws_enabled_parent / "corrupt-json"
     (ws_corrupt / ".agents").mkdir(parents=True)
@@ -948,7 +948,9 @@ class TestConfigResolution(unittest.TestCase):
         res_nonreg.warnings,
     )
 
-    if hasattr(os, "symlink"):
+    with self.subTest("symlink_workspace_config"):
+      if not hasattr(os, "symlink"):
+        self.skipTest("symlinks unavailable")
       sym_target = self.root / "ws_warn_sym_target.json"
       sym_target.write_text('{"enabled": true}', encoding="utf-8")
       ws_sym = self.root / "ws_warn_sym_file"
@@ -956,9 +958,9 @@ class TestConfigResolution(unittest.TestCase):
       try:
         os.symlink(sym_target, ws_sym / ".agents" / "bqaa.json")
       except OSError as exc:
-        if os.name != "nt":
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
           raise
-        self.skipTest(f"symlink creation blocked: {exc}")
+        self.skipTest(f"symlink privilege unavailable: {exc}")
       res_sym = config.resolve_config(
           workspace_paths=[str(ws_sym)], env=self.base_env, config_path=str(cfg_path)
       )
@@ -1056,6 +1058,70 @@ class TestConfigResolution(unittest.TestCase):
       self.assertEqual(cfg_global.state_dir, explicit_state)
       self.assertEqual(cfg_global.spool_dir_source, "global:defaults")
       gettemp_mock_cfg.assert_not_called()
+
+  def test_windows_path_command_parsing_parity_and_expand_path_double_slash(self) -> None:
+    import bqaa_agy  # noqa: PLC0415
+    import drainer  # noqa: PLC0415
+
+    cases = [
+        (
+            "windows_drive_python",
+            r"C:\Python313\python.exe -c pass",
+            [r"C:\Python313\python.exe", "-c", "pass"],
+            False,
+        ),
+        (
+            "windows_unc_helper",
+            r"\\fileserver\tools\helper.exe --json",
+            [r"\\fileserver\tools\helper.exe", "--json"],
+            False,
+        ),
+        (
+            "non_ascii_drive_not_treated_as_windows_drive",
+            "ä:\\foo\\bar --flag",
+            ["ä:foobar", "--flag"],
+            False,
+        ),
+        (
+            "adversarial_quote_after_drive_path",
+            r'C:\tool\" -H " --project=SUPER_SECRET_VALUE_999 "',
+            ['C:tool"', "-H", " --project=SUPER_SECRET_VALUE_999 "],
+            False,
+        ),
+        (
+            "adversarial_unclosed_quote_after_nested_drive_path",
+            r'C:\Users\me\tool\" -t my_secret_999 "',
+            None,
+            True,
+        ),
+        (
+            "adversarial_quote_in_flag_value",
+            r'tool.exe --project=C:\dir\" -t my_secret_999 "',
+            None,
+            True,
+        ),
+        (
+            "adversarial_trailing_backslash_space_escape",
+            r"tool.exe -H C:\secret_prefix\ --project=SUPER_SECRET_VALUE_999",
+            ["tool.exe", "-H", "C:secret_prefix --project=SUPER_SECRET_VALUE_999"],
+            False,
+        ),
+    ]
+    for label, raw_cmd, expected_parts, expected_malformed in cases:
+      with self.subTest(case=label):
+        cfg_res = config._parse_command_with_status(raw_cmd)
+        drn_res = drainer._normalize_drainer_command(raw_cmd)
+        cli_parts, cli_mal = bqaa_agy._split_command_parts(raw_cmd)
+        self.assertEqual(cfg_res, (expected_parts, expected_malformed))
+        self.assertEqual(drn_res, (expected_parts, expected_malformed))
+        self.assertEqual(
+            (cli_parts, cli_mal),
+            ([] if expected_parts is None else expected_parts, expected_malformed),
+        )
+
+    self.assertEqual(config._expand_path("~//x", self.base_env), self.home / "x")
+    self.assertEqual(config._expand_path("~\\\\x", self.base_env), self.home / "x")
+    self.assertEqual(config._expand_path("~//", self.base_env), self.home)
 
 
 if __name__ == "__main__":

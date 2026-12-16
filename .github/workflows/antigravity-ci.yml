@@ -421,10 +421,8 @@ jobs:
 
   test-windows:
     name: Antigravity plugin tests (Windows)
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 20
-    env:
-      PYTHONUTF8: "1"
     defaults:
       run:
         shell: pwsh
@@ -438,6 +436,9 @@ jobs:
           python-version: "3.13"
 
       - name: Antigravity plugin unit tests (Windows)
+        # Force UTF-8 stdio/default encoding so subprocess text captures match POSIX.
+        env:
+          PYTHONUTF8: "1"
         run: python -B -m unittest discover -s plugins/antigravity/tests -p "test_*.py" -v
 
       - name: PreToolUse fail-open and zero-__pycache__ smoke check (Windows)
@@ -540,6 +541,12 @@ jobs:
               )
               if status_proc.returncode != 0:
                   sys.exit(f"bqaa_agy.py --json status failed: {status_proc.stderr}")
-              json.loads(status_proc.stdout)
+              status_payload = json.loads(status_proc.stdout)
+              if (
+                  not isinstance(status_payload, dict)
+                  or status_payload.get("ok") is not True
+                  or "spool" not in status_payload
+              ):
+                  sys.exit(f"Unexpected bqaa_agy.py --json status payload: {status_payload!r}")
           print("Windows operator CLI smoke check OK")
           '@ | python -B -

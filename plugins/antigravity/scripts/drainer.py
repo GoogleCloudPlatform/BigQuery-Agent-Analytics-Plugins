@@ -684,6 +684,90 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+_ASCII_WHITESPACE = " \t\r\n\f\v"
+
+
+def _escape_unquoted_windows_paths(cmd: str) -> str:
+    """Preserves unquoted Windows drive/UNC backslashes before POSIX shlex."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n and cmd[i + 1] in ('"', "\\"):
+                out.append(cmd[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        at_token_boundary = (
+            i == 0 or cmd[i - 1] in _ASCII_WHITESPACE or cmd[i - 1] == "="
+        )
+        is_drive = (
+            at_token_boundary
+            and i + 3 < n
+            and (("A" <= cmd[i] <= "Z") or ("a" <= cmd[i] <= "z"))
+            and cmd[i + 1] == ":"
+            and cmd[i + 2] == "\\"
+            and cmd[i + 3] != "\\"
+            and cmd[i + 3] not in _ASCII_WHITESPACE
+        )
+        is_unc = (
+            at_token_boundary
+            and i + 3 < n
+            and cmd[i : i + 2] == "\\\\"
+            and cmd[i + 2] not in ("\\", "'", '"')
+            and cmd[i + 2] not in _ASCII_WHITESPACE
+        )
+        if is_drive or is_unc:
+            end = i
+            while end < n and cmd[end] not in _ASCII_WHITESPACE:
+                end += 1
+            span = cmd[i:end]
+            if "'" not in span and '"' not in span and not span.endswith("\\"):
+                has_single_sep = is_drive
+                if is_unc:
+                    j = i + 2
+                    while j < end:
+                        if cmd[j] == "\\":
+                            if j + 1 < end and cmd[j + 1] == "\\":
+                                has_single_sep = False
+                                break
+                            has_single_sep = True
+                        j += 1
+                if has_single_sep:
+                    out.append(span.replace("\\", "\\\\"))
+                    i = end
+                    continue
+        if ch == "\\":
+            out.append(ch)
+            if i + 1 < n:
+                out.append(cmd[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _normalize_drainer_command(value: Any) -> tuple[list[str] | None, bool]:
     """Normalize an access_token_command value identically to config.py."""
     if value is None:
@@ -700,7 +784,7 @@ def _normalize_drainer_command(value: Any) -> tuple[list[str] | None, bool]:
         if not value.strip():
             return None, False
         try:
-            parts = shlex.split(value)
+            parts = shlex.split(_escape_unquoted_windows_paths(value))
         except ValueError:
             return None, True
         if not parts or not parts[0].strip():

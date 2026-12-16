@@ -88,9 +88,13 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             env["USERPROFILE"] = str(self.home)
             env["TEMP"] = str(self.root / "tmp")
             env["TMP"] = str(self.root / "tmp")
-            for _win_var in ("SYSTEMROOT", "SystemRoot", "SystemDrive", "COMSPEC", "ComSpec", "PATHEXT", "WINDIR"):
-                if _win_var in os.environ:
-                    env[_win_var] = os.environ[_win_var]
+            _want_upper = {"SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR"}
+            _seen_upper = {k.upper() for k in env}
+            for _k, _v in os.environ.items():
+                _ku = _k.upper()
+                if _ku in _want_upper and _ku not in _seen_upper:
+                    env[_k] = _v
+                    _seen_upper.add(_ku)
         if self.server is not None:
             env["BQAA_BIGQUERY_API_BASE"] = self.server.base_url
         if extra_env:
@@ -407,9 +411,9 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             # Symlink alias of the real app dir (would duplicate the candidate).
             (self.home / ".gemini" / "current").symlink_to(self.home / ".gemini" / "app-real")
         except OSError as exc:
-            if os.name != "nt":
+            if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
                 raise
-            self.skipTest(f"symlink creation blocked: {exc}")
+            self.skipTest(f"symlink privilege unavailable: {exc}")
 
         out = self._status()
         self.assertEqual(out["plugin_data"]["source"], "discovered")
@@ -452,27 +456,16 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         elsewhere.mkdir(parents=True)
         for p in dest.glob("*.json"):
             (elsewhere / p.name).write_bytes(p.read_bytes())
-        alias = self.root / "alias"
-        if not hasattr(os, "symlink"):
-            self.skipTest("symlinks unavailable")
-        try:
-            alias.symlink_to(dest.parent)
-        except OSError as exc:
-            if os.name != "nt":
-                raise
-            self.skipTest(f"symlink creation blocked: {exc}")
-
         cases = [
             ("absolute", str(dest), self.workspace),
             ("relative from dry-run/", dest.name, dest.parent),
             ("dot from dest", ".", dest),
             ("dot-dot", str(dest / ".." / dest.name), self.workspace),
-            ("symlinked parent", str(alias / dest.name), self.workspace),
             ("copy elsewhere", str(elsewhere), self.workspace),
         ]
         import spool  # noqa: PLC0415
 
-        for label, dest_arg, cwd in cases:
+        def _check_case(label: str, dest_arg: str, cwd: Path) -> None:
             proc = self._cli("drain", "--once", "--dest-dir", dest_arg, "--json",
                              extra_env=live_env, cwd=cwd)
             self.assertEqual(proc.returncode, 0, f"{label}: {proc.stdout}{proc.stderr}")
@@ -491,6 +484,21 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 self.assertIsNotNone(st)
                 self.assertEqual(st["outcome"], "dry_run")
                 self.assertEqual(st["last_error"], "dry_run_envelope_detected")
+
+        for label, dest_arg, cwd in cases:
+            _check_case(label, dest_arg, cwd)
+
+        with self.subTest(case="symlinked parent"):
+            if not hasattr(os, "symlink"):
+                self.skipTest("symlinks unavailable")
+            alias = self.root / "alias"
+            try:
+                alias.symlink_to(dest.parent)
+            except OSError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                    raise
+                self.skipTest(f"symlink privilege unavailable: {exc}")
+            _check_case("symlinked parent", str(alias / dest.name), self.workspace)
         self.assertEqual(self.server.inserted_rows, [])
         self.assertEqual(sorted(p.name for p in dest.glob("*.json")), before)
 
@@ -536,20 +544,24 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             p.write_text(json.dumps(envelope), encoding="utf-8")
         before = sorted(p.name for p in dest.glob("*.json"))
         self.assertTrue(before)
-        alias = self.root / "alias"
-        if not hasattr(os, "symlink"):
-            self.skipTest("symlinks unavailable")
-        try:
-            alias.symlink_to(dest.parent)
-        except OSError as exc:
-            if os.name != "nt":
-                raise
-            self.skipTest(f"symlink creation blocked: {exc}")
-        cases = [("direct", str(dest)), ("symlinked parent", str(alias / dest.name))]
-        for label, dest_arg in cases:
-            proc = self._cli("drain", "--once", "--dest-dir", dest_arg, "--json", extra_env=live_env)
-            self.assertEqual(proc.returncode, 0, f"{label}: {proc.stdout}{proc.stderr}")
-            self.assertTrue(json.loads(proc.stdout)["dry_run"], label)
+        proc_direct = self._cli("drain", "--once", "--dest-dir", str(dest), "--json", extra_env=live_env)
+        self.assertEqual(proc_direct.returncode, 0, f"direct: {proc_direct.stdout}{proc_direct.stderr}")
+        self.assertTrue(json.loads(proc_direct.stdout)["dry_run"], "direct")
+        with self.subTest(case="symlinked parent"):
+            if not hasattr(os, "symlink"):
+                self.skipTest("symlinks unavailable")
+            alias = self.root / "alias"
+            try:
+                alias.symlink_to(dest.parent)
+            except OSError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                    raise
+                self.skipTest(f"symlink privilege unavailable: {exc}")
+            proc_sym = self._cli(
+                "drain", "--once", "--dest-dir", str(alias / dest.name), "--json", extra_env=live_env
+            )
+            self.assertEqual(proc_sym.returncode, 0, f"symlinked parent: {proc_sym.stdout}{proc_sym.stderr}")
+            self.assertTrue(json.loads(proc_sym.stdout)["dry_run"], "symlinked parent")
         self.assertEqual(self.server.inserted_rows, [])
         self.assertEqual(sorted(p.name for p in dest.glob("*.json")), before)
 
@@ -786,12 +798,31 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertIn("temp-dir fallback", proc.stdout)
 
     def test_ambiguity_error_sanitizes_candidate_paths_in_text_mode(self) -> None:
-        self._host_dir("app-a")
-        self._host_dir("app\x1b[31mevil")
-        proc = self._cli("flush")
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn("will not guess", proc.stderr)
-        self.assertNotIn("\x1b", proc.stderr)
+        if os.name == "posix":
+            self._host_dir("app-a")
+            self._host_dir("app\x1b[31mevil")
+            proc = self._cli("flush")
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("will not guess", proc.stderr)
+            self.assertNotIn("\x1b", proc.stderr)
+            return
+
+        # Windows forbids raw ESC control characters in directory names; test
+        # the exact error formatter + main() path via _discover_plugin_data_dirs.
+        import bqaa_agy  # noqa: PLC0415
+
+        cand_a = self._host_dir("app-a")
+        cand_evil = self.home / ".gemini" / "app\x1b[31mevil" / "plugin_data" / _PLUGIN_NAME
+        err_buf = io.StringIO()
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            with mock.patch.object(
+                bqaa_agy, "_discover_plugin_data_dirs", return_value=[cand_a, cand_evil]
+            ):
+                with contextlib.redirect_stderr(err_buf):
+                    rc = bqaa_agy.main(["--workspace", str(self.workspace), "flush"])
+        self.assertEqual(rc, 1)
+        self.assertIn("will not guess", err_buf.getvalue())
+        self.assertNotIn("\x1b", err_buf.getvalue())
 
     def test_symlinked_gemini_root_is_not_scanned(self) -> None:
         if not hasattr(os, "symlink"):
@@ -802,9 +833,9 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         try:
             (self.home / ".gemini").symlink_to(real_root)
         except OSError as exc:
-            if os.name != "nt":
+            if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
                 raise
-            self.skipTest(f"symlink creation blocked: {exc}")
+            self.skipTest(f"symlink privilege unavailable: {exc}")
         out = self._status()
         self.assertEqual(out["plugin_data"]["source"], "unset")
 
@@ -908,6 +939,8 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             read_calls.append(path)
             return real_read(path)
 
+        if drainer.fcntl is None:
+            self.skipTest("requires POSIX fcntl file locking")
         with drainer.acquire_dest_lock(dest, wait_s=0.0) as locked:
             self.assertTrue(locked)
             with mock.patch.dict(os.environ, self._env(), clear=True):
@@ -953,14 +986,16 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         # never counted in pending_remaining on timeout.
         for i in range(4):
             (dest / f"z-dir-{i}.json").mkdir(mode=0o700)
+        with self.subTest("symlink_decoys"):
             if not hasattr(os, "symlink"):
                 self.skipTest("symlinks unavailable")
-            try:
-                (dest / f"z-sym-{i}.json").symlink_to(dest / "env-0000.json")
-            except OSError as exc:
-                if os.name != "nt":
-                    raise
-                self.skipTest(f"symlink creation blocked: {exc}")
+            for i in range(4):
+                try:
+                    (dest / f"z-sym-{i}.json").symlink_to(dest / "env-0000.json")
+                except OSError as exc:
+                    if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                        raise
+                    self.skipTest(f"symlink privilege unavailable: {exc}")
 
         real_read = spool.read_envelope
         real_scandir = spool.os.scandir
@@ -2521,9 +2556,9 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         try:
             (shell_dir / "active").symlink_to(live_current)
         except OSError as exc:
-            if os.name != "nt":
+            if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
                 raise
-            self.skipTest(f"symlink creation blocked: {exc}")
+            self.skipTest(f"symlink privilege unavailable: {exc}")
 
         # POSIX traversal: shell/active -> live/current, so shell/active/../queue
         # refers to live/queue (NOT lexical shell/queue).

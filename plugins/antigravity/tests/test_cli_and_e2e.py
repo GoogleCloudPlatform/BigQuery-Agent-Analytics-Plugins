@@ -147,9 +147,13 @@ class CliAndE2ETests(unittest.TestCase):
             env["USERPROFILE"] = str(self.home)
             env["TEMP"] = str(self.root / "tmp")
             env["TMP"] = str(self.root / "tmp")
-            for _win_var in ("SYSTEMROOT", "SystemRoot", "SystemDrive", "COMSPEC", "ComSpec", "PATHEXT", "WINDIR"):
-                if _win_var in os.environ:
-                    env[_win_var] = os.environ[_win_var]
+            _want_upper = {"SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR"}
+            _seen_upper = {k.upper() for k in env}
+            for _k, _v in os.environ.items():
+                _ku = _k.upper()
+                if _ku in _want_upper and _ku not in _seen_upper:
+                    env[_k] = _v
+                    _seen_upper.add(_ku)
         (self.root / "tmp").mkdir(exist_ok=True)
         if extra_env:
             env.update(extra_env)
@@ -1446,6 +1450,24 @@ class CliAndE2ETests(unittest.TestCase):
                 ["C:\\Users\\me\\tool.exe", "--dir", "[REDACTED]", "--project", "my-proj"],
                 ("dir\\",),
             ),
+            (
+                "windows_unquoted_drive_path_with_unclosed_quote",
+                r'C:\hostedtoolcache\windows\Python\3.13.17\x64\python.exe -t "unclosed_secret_99',
+                [r"C:\hostedtoolcache\windows\Python\3.13.17\x64\python.exe", "-t", "[REDACTED]"],
+                ("unclosed_secret_99",),
+            ),
+            (
+                "windows_double_quoted_program_files_path",
+                r'"C:\Program Files\My App\tool.exe" -t my_secret_val',
+                [r"C:\Program Files\My App\tool.exe", "-t", "[REDACTED]"],
+                ("my_secret_val",),
+            ),
+            (
+                "windows_unc_path_exe",
+                r"\\fileserver\tools\helper.exe -t unc_secret_val",
+                [r"\\fileserver\tools\helper.exe", "-t", "[REDACTED]"],
+                ("unc_secret_val",),
+            ),
         ]
         for label, raw_cmd, expected_cmd, forbidden_tokens in string_and_list_cases:
             with self.subTest(command_case=label):
@@ -1503,6 +1525,8 @@ class CliAndE2ETests(unittest.TestCase):
         )}
         clean_env["PATH"] = str(self.root / "empty_bin_for_malformed_cmd")
         clean_env["HOME"] = str(self.root / "empty_home_for_malformed_cmd")
+        if os.name == "nt":
+            clean_env["USERPROFILE"] = clean_env["HOME"]
         clean_env.pop("CLOUDSDK_CONFIG", None)
         clean_env.pop("XDG_CONFIG_HOME", None)
         with mock.patch.dict(os.environ, clean_env, clear=True):
@@ -1625,9 +1649,13 @@ class CliAndE2ETests(unittest.TestCase):
             env["USERPROFILE"] = str(self.home)
             env["TEMP"] = str(self.root / "tmp")
             env["TMP"] = str(self.root / "tmp")
-            for _win_var in ("SYSTEMROOT", "SystemRoot", "SystemDrive", "COMSPEC", "ComSpec", "PATHEXT", "WINDIR"):
-                if _win_var in os.environ:
-                    env[_win_var] = os.environ[_win_var]
+            _want_upper = {"SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "WINDIR"}
+            _seen_upper = {k.upper() for k in env}
+            for _k, _v in os.environ.items():
+                _ku = _k.upper()
+                if _ku in _want_upper and _ku not in _seen_upper:
+                    env[_k] = _v
+                    _seen_upper.add(_ku)
         (self.root / "tmp").mkdir(exist_ok=True)
         proc = subprocess.run(
             [sys.executable, str(isolated_cli), "status", "--json", "--config", str(self.config_path)],
@@ -2070,6 +2098,159 @@ class CliAndE2ETests(unittest.TestCase):
                     side_effect=AssertionError("must not call OAuth for non-string ADC fields"),
                 ):
                     self.assertIsNone(provider._refresh_authorized_user_adc(adc_path))
+
+    def test_windows_path_command_tokenization_parity_and_no_secret_leakage(self) -> None:
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+
+        cases = [
+            (
+                "clean_windows_drive_python",
+                r"C:\Python313\python.exe -c pass",
+                [r"C:\Python313\python.exe", "-c", "pass"],
+                False,
+                [r"C:\Python313\python.exe", "-c", "[REDACTED]"],
+                (),
+            ),
+            (
+                "clean_windows_unc_helper",
+                r"\\fileserver\tools\helper.exe --project my-proj",
+                [r"\\fileserver\tools\helper.exe", "--project", "my-proj"],
+                False,
+                [r"\\fileserver\tools\helper.exe", "--project", "my-proj"],
+                (),
+            ),
+            (
+                "adversarial_escaped_quote_after_drive_path_h_flag",
+                r'C:\tool\" -H " --project=SUPER_SECRET_VALUE_999 "',
+                ['C:tool"', "-H", " --project=SUPER_SECRET_VALUE_999 "],
+                False,
+                ['C:tool"', "-H", "[REDACTED]"],
+                ("SUPER_SECRET_VALUE_999",),
+            ),
+            (
+                "adversarial_escaped_quote_after_nested_drive_path_t_flag",
+                r'C:\Users\me\tool\" -t my_secret_999 "',
+                None,
+                True,
+                ['C:Usersmetool"', "-t", "[REDACTED]", "[REDACTED]"],
+                ("my_secret_999",),
+            ),
+            (
+                "adversarial_escaped_quote_in_project_flag_value",
+                r'tool.exe --project=C:\dir\" -t my_secret_999 "',
+                None,
+                True,
+                ["tool.exe", '--project=C:dir"', "-t", "[REDACTED]", "[REDACTED]"],
+                ("my_secret_999",),
+            ),
+            (
+                "adversarial_trailing_backslash_space_escape",
+                r"tool.exe -H C:\secret_prefix\ --project=SUPER_SECRET_VALUE_999",
+                ["tool.exe", "-H", "C:secret_prefix --project=SUPER_SECRET_VALUE_999"],
+                False,
+                ["tool.exe", "-H", "[REDACTED]"],
+                ("SUPER_SECRET_VALUE_999",),
+            ),
+        ]
+        for (
+            label,
+            raw_cmd,
+            expected_tokens,
+            expected_malformed,
+            expected_redacted,
+            forbidden,
+        ) in cases:
+            with self.subTest(case=label):
+                cfg_parts, cfg_mal = config._parse_command_with_status(raw_cmd)
+                drn_parts, drn_mal = drainer._normalize_drainer_command(raw_cmd)
+                cli_parts, cli_mal = bqaa_agy._split_command_parts(raw_cmd)
+                self.assertEqual((cfg_parts, cfg_mal), (expected_tokens, expected_malformed))
+                self.assertEqual((drn_parts, drn_mal), (expected_tokens, expected_malformed))
+                self.assertEqual(
+                    (cli_parts, cli_mal),
+                    ([] if expected_tokens is None else expected_tokens, expected_malformed),
+                )
+                redacted = bqaa_agy._redacted_command(raw_cmd)
+                self.assertEqual(redacted, expected_redacted)
+                joined = " ".join(redacted)
+                for secret in forbidden:
+                    self.assertNotIn(secret, joined)
+
+        # End-to-end projects --json and status --json parity on both clean
+        # Windows drive commands and adversarial escaped-quote commands.
+        r_en = self._run_cli([
+            "enable",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--gcp-project", "demo-gcp",
+            "--dataset", "agent_analytics",
+        ])
+        self.assertEqual(r_en.returncode, 0, r_en.stderr)
+        for label, raw_cmd, expected_proj, expected_status, forbidden in (
+            (
+                "cli_windows_drive_parity",
+                r"C:\Python313\python.exe -c pass",
+                [r"C:\Python313\python.exe", "-c", "[REDACTED]"],
+                [r"C:\Python313\python.exe", "-c", "[REDACTED]"],
+                (),
+            ),
+            (
+                "cli_adversarial_secret_redaction_parity",
+                r'C:\tool\" -H " --project=SUPER_SECRET_VALUE_999 "',
+                ['C:tool"', "-H", "[REDACTED]"],
+                ["[REDACTED]", "[REDACTED]", "[REDACTED]"],
+                ("SUPER_SECRET_VALUE_999",),
+            ),
+            (
+                "cli_adversarial_trailing_backslash_parity",
+                r"tool.exe -H C:\secret_prefix\ --project=SUPER_SECRET_VALUE_999",
+                ["tool.exe", "-H", "[REDACTED]"],
+                ["tool.exe", "-H", "[REDACTED]"],
+                ("SUPER_SECRET_VALUE_999",),
+            ),
+        ):
+            with self.subTest(e2e_case=label):
+                cfg_data = json.loads(self.config_path.read_text(encoding="utf-8"))
+                cfg_data.setdefault("defaults", {})["access_token_command"] = raw_cmd
+                self.config_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+                proc_proj = self._run_cli([
+                    "projects", "--json",
+                    "--config", str(self.config_path),
+                    "--workspace", str(self.workspace),
+                ])
+                self.assertEqual(proc_proj.returncode, 0, proc_proj.stderr)
+                proc_status = self._run_cli([
+                    "status", "--json",
+                    "--config", str(self.config_path),
+                    "--workspace", str(self.workspace),
+                ])
+                self.assertEqual(proc_status.returncode, 0, proc_status.stderr)
+
+                for secret in forbidden:
+                    self.assertNotIn(secret, proc_proj.stdout)
+                    self.assertNotIn(secret, proc_status.stdout)
+                proj_cmd = json.loads(proc_proj.stdout)["defaults"]["access_token_command"]
+                status_cmd = json.loads(proc_status.stdout)["access_token_command"]
+                self.assertEqual(proj_cmd, expected_proj)
+                self.assertEqual(status_cmd, expected_status)
+
+        # ~//x and ~\\x must resolve under $HOME, never root /x, both normally
+        # and in the standalone fallback path without config.py.
+        home_env = {"HOME": str(self.home)}
+        expected_x = str(self.home / "x")
+        self.assertEqual(bqaa_agy._expand_user_path("~//x", home_env), expected_x)
+        self.assertEqual(bqaa_agy._expand_user_path("~\\\\x", home_env), expected_x)
+        orig_import = bqaa_agy._import_sibling
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            self.assertEqual(bqaa_agy._expand_user_path("~//x", home_env), expected_x)
+            self.assertEqual(bqaa_agy._expand_user_path("~\\\\x", home_env), expected_x)
 
 
 if __name__ == "__main__":
