@@ -27,8 +27,9 @@ directories is refused unless it is the home or temp directory, a parent of
 one, or (on POSIX, when not running as root) owned by root. The spool and state
 directories, and every directory between them and the home or temp directory
 that holds them, must be real directories owned by the user. Every printed
-string is stripped of escape sequences and of control, bidi, and other
-invisible formatting characters.
+string is stripped of escape sequences, control characters, and the
+zero-width, bidi, and other format characters in _DELETED_RE; surrogates
+become U+FFFD.
 """
 
 from __future__ import annotations
@@ -83,11 +84,18 @@ _MAX_STATE_BYTES = 16 * 1024 * 1024
 # Same per-line cap as the transcript reader: longer lines are skipped.
 _MAX_LINE_BYTES = 4 * 1024 * 1024
 _READ_CHUNK_BYTES = 1024 * 1024
+# Before reading more of a transcript, tail checks that it still starts with the
+# bytes already read: all of them up to this size, sampled windows beyond it (the
+# same check the hook makes before it trusts a saved transcript offset).
+_MAX_FULL_DIGEST_BYTES = 8 * 1024 * 1024
+_DIGEST_WINDOW_BYTES = 256
 _MAX_PREVIEW_CHARS = 160
 _MAX_ERROR_CHARS = 240
 _MAX_NAME_CHARS = 120
 _MAX_ID_CHARS = 200
 _MAX_MESSAGE_CHARS = 1000
+# Same cap as `status` puts on each config warning.
+_MAX_WARNING_CHARS = 500
 # Previews drop escape sequences and invisible characters chunk by chunk until
 # this many visible characters past the display limit are kept, so padding can
 # never push a secret out of the text that is redacted. A cut text is longer than
@@ -499,6 +507,51 @@ def _signature(st: Any) -> tuple[int, int, int]:
     return (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
 
 
+def _prefix_digest(
+    source: bytes | int, length: int, *, full_limit: int = _MAX_FULL_DIGEST_BYTES
+) -> str | None:
+    """SHA-256 of the first `length` bytes of `source` (bytes, or an open file).
+
+    Every byte is hashed up to `full_limit`; above it, only the length and three
+    windows at the start, middle, and end are, so the cost stays bounded. Returns
+    None when `source` is shorter than `length`.
+    """
+    if isinstance(source, int):
+        fd = source
+
+        def read(start: int, size: int) -> Any:
+            return _read_span(fd, start, size)
+
+    else:
+        if len(source) < length:
+            return None
+        view = memoryview(source)
+
+        def read(start: int, size: int) -> Any:
+            return view[start:start + size]
+
+    digest = hashlib.sha256()
+    if length <= full_limit:
+        pos = 0
+        while pos < length:
+            chunk = read(pos, min(_READ_CHUNK_BYTES, length - pos))
+            if not chunk:
+                return None
+            digest.update(chunk)
+            pos += len(chunk)
+        return digest.hexdigest()
+    digest.update(b"%d:" % length)
+    middle = max(0, length // 2 - _DIGEST_WINDOW_BYTES // 2)
+    for start in (0, middle, max(0, length - _DIGEST_WINDOW_BYTES)):
+        size = min(_DIGEST_WINDOW_BYTES, length - start)
+        window = read(start, size)
+        if len(window) != size:
+            return None
+        digest.update(window)
+        digest.update(b"\x00")
+    return "sampled:" + digest.hexdigest()
+
+
 def _check_explicit_file(path: Path) -> None:
     problem = _path_link_problem(path)
     if problem is not None:
@@ -610,10 +663,20 @@ class _PrivacyOverride:
         return getattr(self._cfg, name)
 
 
-def _steps_to_rows(
-    steps: list[dict[str, Any]], cfg: Any, conversation_id: str
-) -> list[dict[str, Any]]:
-    fn = _require("transcript").steps_to_rows
+# steps_to_rows() keyword arguments needed to carry a turn from one call to the next.
+_TURN_PARAMS = ("trace_id", "invocation_id", "parent_span_id", "pending_planner_tool_names")
+# Step types that become rows (so does every tool step).
+_ROW_STEP_TYPES = ("USER_INPUT", "PLANNER_RESPONSE", "ERROR_MESSAGE")
+
+
+def _converter() -> tuple[Any, dict[str, Any], Any]:
+    """Returns steps_to_rows, its import-mode kwargs, and step_is_tool_step or None.
+
+    The last item is None when steps_to_rows cannot carry a turn from one call to
+    the next, so that rows can only be built from all the steps at once.
+    """
+    module = _require("transcript")
+    fn = module.steps_to_rows
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
@@ -623,34 +686,181 @@ def _steps_to_rows(
         kwargs["writer_mode"] = "import"
     elif "mode" in params:
         kwargs["mode"] = "import"
+    is_tool = getattr(module, "step_is_tool_step", None)
+    if not callable(is_tool) or not all(name in params for name in _TURN_PARAMS):
+        is_tool = None
+    return fn, kwargs, is_tool
+
+
+def _steps_to_rows(
+    steps: list[dict[str, Any]], cfg: Any, conversation_id: str
+) -> list[dict[str, Any]]:
+    fn, kwargs, _ = _converter()
     return [row for row in fn(list(steps), cfg, conversation_id, **kwargs) if isinstance(row, dict)]
 
 
-class _TranscriptCursor:
-    """Incrementally reads one transcript and caches the rows built from it.
+def _turn_ids(conversation_id: str, turn: int) -> dict[str, str]:
+    """The ids steps_to_rows() gives the rows of turn `turn` (from 1) of an import."""
+    schema_mod = _require("schema")
+    return {
+        "trace_id": schema_mod.deterministic_span(f"agy:trace:{conversation_id}:{turn}", chars=32),
+        "invocation_id": f"{conversation_id}:inv-{turn}",
+        "parent_span_id": schema_mod.deterministic_span(
+            f"agy:invspan:{conversation_id}:{turn}", chars=16
+        ),
+    }
 
-    `baseline` is the (inode, size) the transcript had when `tail` started, or
-    (None, 0) when it did not exist yet: steps read from those first bytes were
-    already there, the rest are new.
+
+class _RowBuilder:
+    """Builds the rows of a growing list of steps, converting each step once.
+
+    The rows always equal _steps_to_rows() of all the steps so far. New steps
+    are converted a turn at a time, passing the ids of that turn and the queue of
+    tool names announced by the last planner step: the state that steps_to_rows()
+    carries from one step to the next. When a step fails to convert (and
+    steps_to_rows() skips it, maybe after changing that state), or when
+    steps_to_rows() cannot take that state, every later call converts all the
+    steps again instead.
     """
 
-    def __init__(self, path: Path, baseline: tuple[int | None, int] | None = None) -> None:
+    def __init__(self, cfg: Any, conversation_id: str) -> None:
+        self.cfg = cfg
+        self.conversation_id = conversation_id
+        self.rows: list[dict[str, Any]] = []
+        self.done = 0
+        self._turn = 0
+        self._queue: list[str] = []
+        self._fn, self._kwargs, self._is_tool = _converter()
+        self._incremental = self._is_tool is not None
+
+    def extend(self, steps: list[dict[str, Any]], end: int) -> list[dict[str, Any]]:
+        """Returns the rows of steps[:end].
+
+        `steps` must start with the steps of earlier calls, and `end` never goes down.
+        """
+        end = min(end, len(steps))
+        if end <= self.done:
+            return self.rows
+        if self._incremental:
+            added = self._convert(steps[self.done:end])
+            if added is not None:
+                self.rows = self.rows + added
+                self.done = end
+                return self.rows
+            self._incremental = False
+        self.rows = [
+            row
+            for row in self._fn(list(steps[:end]), self.cfg, self.conversation_id, **self._kwargs)
+            if isinstance(row, dict)
+        ]
+        self.done = end
+        return self.rows
+
+    def _convert(self, steps: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        """Rows of the next steps, or None when all the steps must be converted again."""
+        turn = self._turn
+        groups: list[tuple[int, list[Mapping[str, Any]]]] = []
+        added: list[dict[str, Any]] = []
+        try:
+            for step in steps:
+                if not isinstance(step, Mapping):
+                    continue
+                kind = str(step.get("type") or "").upper()
+                if kind not in _ROW_STEP_TYPES and not self._is_tool(step):
+                    continue  # Never a row, and leaves the turn and the queue alone.
+                if kind == "USER_INPUT" or turn == 0:
+                    # A user step starts the next turn, and the first row step
+                    # opens turn 1 whatever its type.
+                    turn += 1
+                    groups.append((turn, []))
+                elif not groups:
+                    groups.append((turn, []))
+                groups[-1][1].append(step)
+            for number, group in groups:
+                rows = self._fn(
+                    group,
+                    self.cfg,
+                    self.conversation_id,
+                    pending_planner_tool_names=self._queue,
+                    **_turn_ids(self.conversation_id, number),
+                    **self._kwargs,
+                )
+                rows = [row for row in rows if isinstance(row, dict)]
+                if len(rows) != len(group):
+                    return None  # A step failed to convert.
+                added.extend(rows)
+        except Exception:  # steps_to_rows() skips a step that raises; so does the rebuild.
+            return None
+        self._turn = turn
+        return added
+
+
+class _TranscriptCursor:
+    """Incrementally reads one transcript and builds rows from the new steps only.
+
+    `baseline` is the (inode, size, sampled digest) the transcript had when
+    `tail` started, or (None, 0, None) when it did not exist yet: steps read from
+    those first bytes were already there, the rest are new. `epoch` counts the
+    times the file was found replaced, truncated, or rewritten (also since the
+    baseline). Its steps are then numbered from 0 again, so the rows of a later
+    epoch are new even when their ids repeat those of an earlier one.
+    """
+
+    def __init__(
+        self, path: Path, baseline: tuple[int | None, int, str | None] | None = None
+    ) -> None:
         self.path = path
         self.offset = 0
         self.inode: int | None = None
         self.steps: list[dict[str, Any]] = []
-        self.generation = 0
-        self._rows: tuple[str, int, list[dict[str, Any]]] | None = None
+        self.epoch = 0
+        # Whether a step was ever read: the file is then a transcript even while
+        # it is empty.
+        self.confirmed = False
+        # The row builder, and the keys of the rows of the baseline steps (if known).
+        self._built: tuple[_RowBuilder, frozenset[str] | None] | None = None
         self._baseline = baseline
+        # How many of the steps were there at the baseline, if known.
         self._baseline_steps: int | None = None
-        self._baseline_keys: tuple[str, frozenset[str]] | None = None
+        # SHA-256 of the bytes read so far, and their sampled digest once there
+        # are too many of them to hash in full at every poll.
+        self._hash = hashlib.sha256()
+        self._sampled: str | None = None
+        # Set by release(): the steps were dropped and must be read again.
+        self._released = False
 
-    def seed(self, data: bytes, st: os.stat_result) -> None:
-        self.inode = int(st.st_ino)
+    def _restart(self) -> None:
+        """Forgets the steps read so far and every row built from them."""
         self.offset = 0
         self.steps = []
+        self._built = None
+        self._hash = hashlib.sha256()
+        self._sampled = None
+
+    def release(self) -> None:
+        """Drops the steps and rows to save memory; the next poll reads them again."""
+        self.steps = []
+        self._built = None
+        self._released = True
+
+    def seed(self, data: bytes, st: os.stat_result) -> None:
+        self._restart()
+        self.inode = int(st.st_ino)
+        self._baseline = None
+        self._baseline_steps = None
         self._consume(data)
-        self.generation += 1
+        if self.offset > _MAX_FULL_DIGEST_BYTES:
+            self._sampled = _prefix_digest(data, self.offset)
+
+    def _intact(self, fd: int) -> bool:
+        """Whether the open file still starts with the bytes read so far."""
+        if self.offset == 0:
+            return True
+        if self.offset <= _MAX_FULL_DIGEST_BYTES:
+            expected: str | None = self._hash.hexdigest()
+        else:
+            expected = self._sampled
+        return expected is not None and _prefix_digest(fd, self.offset) == expected
 
     def poll(self) -> None:
         fd, st = _open_regular(self.path, check_owner=False, check_ancestors=True)
@@ -660,55 +870,77 @@ class _TranscriptCursor:
                 raise ValueError(
                     f"Transcript {_disp(self.path)} is larger than {_MAX_TRANSCRIPT_BYTES} bytes"
                 )
-            if self.inode != int(st.st_ino) or size < self.offset:
-                # First read, rotation, or truncation: start over.
-                self.inode = int(st.st_ino)
-                self.offset = 0
-                self.steps = []
-                self.generation += 1
-            data = _read_span(fd, self.offset, size - self.offset) if size > self.offset else b""
+            inode = int(st.st_ino)
+            # Rotated, truncated, or rewritten in place: the file no longer starts
+            # with the bytes read so far. Some file systems report 0 for every
+            # inode, so the bytes are checked as well.
+            changed = self.inode is not None and (
+                inode != self.inode or size < self.offset or not self._intact(fd)
+            )
+            reread = changed or self._released
+            start = 0 if reread else self.offset
+            data = _read_span(fd, start, size - start) if size > start else b""
+            if reread:
+                self._restart()
+            if changed:
+                # None of its steps was there at the baseline.
+                self.epoch += 1
+                self._baseline_steps = 0
+            self._released = False
+            self.inode = inode
+            self._take(data)
+            self._sampled = None
+            if self.offset > _MAX_FULL_DIGEST_BYTES:
+                self._sampled = _prefix_digest(fd, self.offset)
         finally:
             os.close(fd)
-        before = len(self.steps)
+
+    def _take(self, data: bytes) -> None:
+        """Consumes bytes read at the offset; the first poll splits off the baseline."""
         baseline, self._baseline = self._baseline, None
         if baseline is not None:
-            inode, old_size = baseline
-            if self.offset == 0 and inode in (None, self.inode) and old_size <= len(data):
+            inode, old_size, digest = baseline
+            if (
+                self.offset == 0
+                and inode in (None, self.inode)
+                and old_size <= len(data)
+                and (old_size == 0 or _prefix_digest(data, old_size, full_limit=0) == digest)
+            ):
                 self._consume(data[:old_size])
                 data = data[self.offset:]
                 self._baseline_steps = len(self.steps)
             else:
-                # Replaced or truncated since tail started: every step is new.
+                # Replaced, truncated, or rewritten since tail started: every step
+                # is new, even one numbered like a step that was there then.
+                self.epoch += 1
                 self._baseline_steps = 0
         if data:
             self._consume(data)
-        if len(self.steps) != before:
-            self.generation += 1
 
     def _consume(self, data: bytes) -> None:
         steps, consumed = _parse_jsonl_chunk(data, self.offset)
+        if steps:
+            self.confirmed = True
         self.steps.extend(steps)
+        self._hash.update(memoryview(data)[:consumed])
         self.offset += consumed
 
-    def rows_for(self, conversation_id: str, build: Any) -> list[dict[str, Any]]:
-        cached = self._rows
-        if cached is not None and cached[0] == conversation_id and cached[1] == self.generation:
-            return cached[2]
-        rows = build(self.steps, conversation_id)
-        self._rows = (conversation_id, self.generation, rows)
-        return rows
+    def rows_for(self, conversation_id: str, cfg: Any) -> list[dict[str, Any]]:
+        """Rows of the steps read so far, converting only steps added since the last call."""
+        built = self._built
+        if built is None or built[0].cfg is not cfg or built[0].conversation_id != conversation_id:
+            builder = _RowBuilder(cfg, conversation_id)
+            keys: frozenset[str] | None = None
+            if self._baseline_steps is not None:
+                old = builder.extend(self.steps, self._baseline_steps)
+                keys = frozenset(_row_key(row) for row in old)
+            built = self._built = (builder, keys)
+        return built[0].extend(self.steps, len(self.steps))
 
-    def baseline_keys(self, conversation_id: str, build: Any) -> frozenset[str] | None:
+    def baseline_keys(self, conversation_id: str, cfg: Any) -> frozenset[str] | None:
         """Keys of the rows built from the steps there at the baseline, if known."""
-        count = self._baseline_steps
-        if count is None:
-            return None
-        cached = self._baseline_keys
-        if cached is None or cached[0] != conversation_id:
-            rows = build(self.steps[:count], conversation_id) if count else []
-            cached = (conversation_id, frozenset(_row_key(row) for row in rows))
-            self._baseline_keys = cached
-        return cached[1]
+        self.rows_for(conversation_id, cfg)
+        return self._built[1] if self._built is not None else None
 
 
 # --- source discovery ---------------------------------------------------------------
@@ -759,6 +991,7 @@ class _Selection:
         *,
         known: frozenset[str] = frozenset(),
         baseline: frozenset[str] | None = None,
+        epoch: int = 0,
     ) -> None:
         self.session_id = session_id
         self.kind = kind
@@ -769,13 +1002,13 @@ class _Selection:
         self.known_sessions = known
         # Keys of this session's rows that existed when tail started, if known.
         self.baseline = baseline
+        # How often the transcript the rows were built from started over (0 for
+        # spool rows): rows of a later epoch are new even when their ids repeat.
+        self.epoch = epoch
 
 
 class _EnvelopeSnapshot:
-    def __init__(
-        self, signature: tuple[int, int, int], rows: list[dict[str, Any]], fallback: float
-    ) -> None:
-        self.signature = signature
+    def __init__(self, rows: list[dict[str, Any]], fallback: float) -> None:
         self.rows = rows
         self.fallback = fallback
 
@@ -966,17 +1199,26 @@ def _dir_is_safe(path: Path, label: str, warnings: list[str], *, chain: bool = T
     return True
 
 
-def _baseline_size(path: Path) -> tuple[int | None, int] | None:
-    """(inode, size) of a transcript now, (None, 0) if missing, None if unknown."""
+def _baseline_size(path: Path) -> tuple[int | None, int, str | None] | None:
+    """(inode, size, digest) of a transcript now, (None, 0, None) if missing, None if unknown.
+
+    The digest only covers sampled windows, so recording the transcript of every
+    session when tail starts stays cheap however long they are.
+    """
     try:
-        st = os.lstat(path)
+        fd, st = _open_regular(path, check_owner=False, check_ancestors=True)
     except (FileNotFoundError, NotADirectoryError):
-        return (None, 0)
+        return (None, 0, None)
     except (OSError, ValueError):
         return None
-    if not stat.S_ISREG(st.st_mode):
+    try:
+        size = int(st.st_size)
+        digest = _prefix_digest(fd, size, full_limit=0)
+    except OSError:
         return None
-    return (int(st.st_ino), int(st.st_size))
+    finally:
+        os.close(fd)
+    return None if digest is None else (int(st.st_ino), size, digest)
 
 
 class _SourceReader:
@@ -990,15 +1232,29 @@ class _SourceReader:
     def __init__(self, cfg: Any, opts: _ViewOptions, *, track_baseline: bool = False) -> None:
         self.cfg = cfg
         self.opts = opts
+        # One config for every row built, so that cursors can keep their rows.
+        self._view_cfg = _PrivacyOverride(cfg, opts.mode)
         self._envelopes: dict[str, tuple[tuple[int, int, int], Any]] = {}
         self._states: dict[str, tuple[tuple[int, int, int], Any]] = {}
         self._cursors: dict[str, _TranscriptCursor] = {}
+        # The one cursor that keeps its steps. The others stay, without steps, for
+        # the whole run: each remembers how often its transcript started over
+        # while tail followed other sessions.
+        self._active: _TranscriptCursor | None = None
         self._explicit: Any = None
+        # Signature of the --transcript file when it was last read whole.
+        self._explicit_sig: tuple[int, int, int] | None = None
         self._explicit_conv: str | None = None
         self._track = track_baseline
         self._first = True
         self._baseline_keys: dict[str, frozenset[str]] = {}
-        self._baseline_sizes: dict[str, tuple[int | None, int] | None] = {}
+        self._baseline_sizes: dict[str, tuple[int | None, int, str | None] | None] = {}
+
+    def _activate(self, cursor: _TranscriptCursor | None) -> None:
+        """Makes `cursor` the only one whose steps stay in memory."""
+        if self._active is not None and self._active is not cursor:
+            self._active.release()
+        self._active = cursor
 
     def collect(self, preferred: str | None = None) -> _Selection:
         if self.opts.transcript is not None:
@@ -1041,14 +1297,9 @@ class _SourceReader:
             baseline=baseline,
         )
 
-    def _build_rows(
-        self, steps: list[dict[str, Any]], conversation_id: str
-    ) -> list[dict[str, Any]]:
-        return _steps_to_rows(steps, _PrivacyOverride(self.cfg, self.opts.mode), conversation_id)
-
     # -- --transcript FILE -----------------------------------------------------
 
-    def _load_explicit(self, path: Path) -> None:
+    def _load_explicit(self, path: Path, warnings: list[str]) -> None:
         _check_explicit_file(path)
         data, st = _read_whole(
             path,
@@ -1057,27 +1308,49 @@ class _SourceReader:
             label="Transcript",
             check_ancestors=True,
         )
+        self._explicit_sig = _signature(st)
         envelope = _envelope_or_none(data)
-        if envelope is None:
+        if envelope is not None:
+            rows = [row for row in envelope["rows"] if isinstance(row, dict)]
+            self._explicit = _EnvelopeSnapshot(rows, _envelope_fallback_epoch(envelope, st))
+        elif isinstance(self._explicit, _EnvelopeSnapshot):
+            # Most likely read while it was being rewritten: keep the last
+            # complete copy, and read the file again once it changes.
+            warnings.append(
+                f"Spool envelope {_disp(path)} is incomplete or invalid right now; "
+                "showing the last complete copy."
+            )
+        else:
             cursor = _TranscriptCursor(path)
             cursor.seed(data, st)
             self._explicit = cursor
-        else:
-            rows = [row for row in envelope["rows"] if isinstance(row, dict)]
-            fallback = _envelope_fallback_epoch(envelope, st)
-            self._explicit = _EnvelopeSnapshot(_signature(st), rows, fallback)
+
+    def _explicit_changed(self, path: Path, warnings: list[str]) -> bool:
+        """Whether the --transcript file changed since it was last read whole."""
+        try:
+            return _signature(os.lstat(path)) != self._explicit_sig
+        except OSError as exc:
+            warnings.append(
+                f"Could not check {_disp(path)} for changes: {_disp(exc)}; "
+                "showing what was read before."
+            )
+            return False
 
     def _collect_explicit(self, preferred: str | None) -> _Selection:
         path = self.opts.transcript
         assert path is not None
-        if self._explicit is None:
-            self._load_explicit(path)
-        elif isinstance(self._explicit, _TranscriptCursor):
-            self._explicit.poll()
-        elif _signature(os.lstat(path)) != self._explicit.signature:
-            self._load_explicit(path)
-        source = self._explicit
         warnings: list[str] = []
+        if self._explicit is None:
+            self._load_explicit(path, warnings)
+        elif isinstance(self._explicit, _TranscriptCursor) and self._explicit.confirmed:
+            # Also while it is empty, so that a file emptied and written again
+            # keeps its epoch.
+            self._explicit.poll()
+        elif self._explicit_changed(path, warnings):
+            # An envelope, or a file without a complete step yet (maybe an
+            # envelope that was still being written): read it whole again.
+            self._load_explicit(path, warnings)
+        source = self._explicit
         if isinstance(source, _EnvelopeSnapshot):
             groups: dict[str, _Group] = {}
             _group_rows(groups, source.rows, source.fallback, "", str(path))
@@ -1093,6 +1366,10 @@ class _SourceReader:
             if group is None:
                 return _Selection(session, "envelope", [str(path)], [], warnings, known=known)
             return self._spool_selection(session, "envelope", group, warnings, known)
+        if self._track and not source.confirmed:
+            # No step yet, maybe an envelope still being written: wait for it
+            # rather than take a session from where the file is.
+            return _Selection(None, "none", [str(path)], [], warnings)
         if self._explicit_conv is None:
             self._explicit_conv = infer_conversation_id(path)
         conv = self._explicit_conv
@@ -1105,8 +1382,10 @@ class _SourceReader:
             return _Selection(
                 self.opts.session, "transcript", [str(path)], [], warnings, known=known
             )
-        rows = source.rows_for(conv, self._build_rows)
-        return _Selection(conv, "transcript", [str(path)], rows, warnings, known=known)
+        rows = source.rows_for(conv, self._view_cfg)
+        return _Selection(
+            conv, "transcript", [str(path)], rows, warnings, known=known, epoch=source.epoch
+        )
 
     # -- discovered sources ------------------------------------------------------
 
@@ -1150,7 +1429,7 @@ class _SourceReader:
         session = self.opts.session
         if session is None:
             if not activity:
-                self._cursors = {}
+                self._activate(None)
                 return _Selection(None, "none", [], [], warnings, known=known)
             session = max(activity, key=lambda sid: (activity[sid], sid == preferred, sid))
 
@@ -1172,29 +1451,50 @@ class _SourceReader:
             )
         )
         if dry_group is not None and not dry_stale:
-            self._cursors = {}
+            self._activate(None)
             return self._spool_selection(session, "dry_run_spool", dry_group, warnings, known)
         rows: list[dict[str, Any]] = []
         baseline: frozenset[str] | None = None
+        epoch = 0
         if info is not None and info.transcript is not None:
             try:
-                rows, baseline = self._state_rows(info)
+                rows, baseline, epoch = self._state_rows(info)
             except (OSError, ValueError) as exc:
                 warnings.append(
                     f"Could not read the transcript for session {_disp(session)}: {_disp(exc)}"
                 )
                 rows, baseline = [], None
             if rows:
+                if live_group is not None or info.dry_run is False:
+                    warnings.append(
+                        f"Rows for session {_disp(session)} were rebuilt from its transcript; "
+                        "their trace, span, and invocation ids can differ from the rows the "
+                        "plugin sends to BigQuery."
+                    )
                 paths = [str(info.transcript), str(info.state_file)]
                 return _Selection(
-                    session, "state", paths, rows, warnings, known=known, baseline=baseline
+                    session,
+                    "state",
+                    paths,
+                    rows,
+                    warnings,
+                    known=known,
+                    baseline=baseline,
+                    epoch=epoch,
                 )
         else:
-            self._cursors = {}
+            self._activate(None)
         if live_group is not None and live_newer:
             return self._spool_selection(session, "spool", live_group, warnings, known)
         if dry_group is not None:
-            return self._spool_selection(session, "dry_run_spool", dry_group, warnings, known)
+            # These rows are stale (fresh ones were returned above) and no live
+            # rows are newer, so the hook state saved a live turn after them:
+            # fall back to that state.
+            warnings.append(
+                f"Not showing the older dry-run rows of session {_disp(session)}: the session "
+                "switched to live inserts after they were written (--source dry-run shows "
+                "them)."
+            )
         if info is not None:
             if info.transcript is None:
                 warnings.append(
@@ -1206,13 +1506,21 @@ class _SourceReader:
             else:
                 paths = [str(info.transcript), str(info.state_file)]
             return _Selection(
-                session, "state", paths, rows, warnings, known=known, baseline=baseline
+                session,
+                "state",
+                paths,
+                rows,
+                warnings,
+                known=known,
+                baseline=baseline,
+                epoch=epoch,
             )
         return _Selection(session, "none", [], [], warnings, known=known)
 
     def _state_rows(
         self, info: _StateInfo
-    ) -> tuple[list[dict[str, Any]], frozenset[str] | None]:
+    ) -> tuple[list[dict[str, Any]], frozenset[str] | None, int]:
+        """Rows of the session's transcript, the keys of its baseline rows, its epoch."""
         assert info.transcript is not None
         key = str(info.transcript)
         cursor = self._cursors.get(key)
@@ -1220,11 +1528,11 @@ class _SourceReader:
             # A transcript first read after tail started splits its steps at the
             # size recorded then.
             baseline = self._baseline_sizes.get(key) if self._track and not self._first else None
-            cursor = _TranscriptCursor(info.transcript, baseline=baseline)
-        self._cursors = {key: cursor}
+            cursor = self._cursors[key] = _TranscriptCursor(info.transcript, baseline=baseline)
+        self._activate(cursor)
         cursor.poll()
-        rows = cursor.rows_for(info.session_id, self._build_rows)
-        return rows, cursor.baseline_keys(info.session_id, self._build_rows)
+        rows = cursor.rows_for(info.session_id, self._view_cfg)
+        return rows, cursor.baseline_keys(info.session_id, self._view_cfg), cursor.epoch
 
     def _scan_spool_dir(
         self, base: Path, warnings: list[str], visited: set[str]
@@ -1412,6 +1720,23 @@ def _preview_source(content: Any) -> str:
     return str(content)
 
 
+def _scrub_keys(value: Any, is_sensitive: Any, mask: str, depth: int = 0) -> Any:
+    """Copy of a JSON-like value with the values of credential-like keys masked."""
+    if depth > _MAX_TREE_DEPTH:
+        return None
+    if isinstance(value, Mapping):
+        scrubbed = {}
+        for key, item in value.items():
+            if is_sensitive(str(key)):
+                scrubbed[key] = mask
+            else:
+                scrubbed[key] = _scrub_keys(item, is_sensitive, mask, depth + 1)
+        return scrubbed
+    if isinstance(value, (list, tuple)):
+        return [_scrub_keys(item, is_sensitive, mask, depth + 1) for item in value]
+    return value
+
+
 def _stored_metadata_only(attrs: Mapping[str, Any], error: str | None) -> bool:
     """Whether a row was written with privacy_mode=metadata_only.
 
@@ -1453,6 +1778,10 @@ def _event_view(row: Mapping[str, Any], requested: str) -> tuple[dict[str, Any],
         )
         if kept_error is not None:
             error = kept_error
+    # The plugin masks these values when it writes a row, but an envelope from
+    # elsewhere may not have: mask them before any preview is built.
+    sanitize_mod = _require("sanitize")
+    content = _scrub_keys(content, sanitize_mod.is_sensitive_key, sanitize_mod.REDACTED)
     tool = _name(attrs.get("tool_name"))
     if tool is None and isinstance(content, dict):
         tool = _name(content.get("tool"))
@@ -1514,6 +1843,19 @@ def _mode_warnings(opts: _ViewOptions, has_stored_meta: bool) -> list[str]:
     if opts.mode == "full" and has_stored_meta:
         warnings.append(_STORED_META_WARNING)
     return warnings
+
+
+def _config_warnings(cfg: Any) -> list[str]:
+    """Problems found while loading the config, redacted and capped as `status` shows them."""
+    raw = getattr(cfg, "warnings", None)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    found: list[str] = []
+    for item in raw:
+        text = _redacted_display(str(item), _MAX_WARNING_CHARS)
+        if text and text not in found:
+            found.append(text)
+    return found
 
 
 def _event_lines(event: Mapping[str, Any], requested: str) -> list[str]:
@@ -1597,6 +1939,11 @@ def _silence_stdout() -> None:
         os.close(devnull)
 
 
+def _json_source(kind: str, paths: list[str]) -> dict[str, Any]:
+    """The JSON `source` object; unlike sanitize_tree(), keeps the spaces in paths."""
+    return {"kind": sanitize_terminal(kind), "paths": [_strip_unsafe(path) for path in paths]}
+
+
 def _paths_suffix(paths: list[str]) -> str:
     if not paths:
         return ""
@@ -1644,12 +1991,13 @@ def run_inspect(args: Any, cfg: Any) -> int:
             view, stored_meta = _event_view(row, opts.mode)
             has_stored_meta = has_stored_meta or stored_meta
             events.append({"index": first + offset + 1, **view})
-        warnings = selection.warnings + _mode_warnings(opts, has_stored_meta)
+        warnings = (
+            _config_warnings(cfg) + selection.warnings + _mode_warnings(opts, has_stored_meta)
+        )
         if bool(getattr(args, "json", False)):
             payload = {
                 "action": "inspect",
                 "ok": True,
-                "source": {"kind": selection.kind, "paths": list(selection.paths)},
                 "session_id": selection.session_id,
                 "privacy_mode": opts.mode,
                 "config_privacy_mode": opts.config_mode,
@@ -1660,9 +2008,9 @@ def run_inspect(args: Any, cfg: Any) -> int:
                 "events": events,
                 "warnings": warnings,
             }
-            _write_line(
-                json.dumps(sanitize_tree(payload), indent=2, sort_keys=True, ensure_ascii=False)
-            )
+            payload = sanitize_tree(payload)
+            payload["source"] = _json_source(selection.kind, selection.paths)
+            _write_line(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
         else:
             for line in _inspect_lines(selection, opts, events, len(matched), warnings):
                 _write_line(_strip_unsafe(line))
@@ -1707,14 +2055,22 @@ def _tail_bounds(args: Any) -> tuple[bool, float, float | None, int | None]:
 class _TailRun:
     """Output and counters for one `tail` run."""
 
-    def __init__(self, opts: _ViewOptions, *, as_json: bool, once: bool) -> None:
+    def __init__(
+        self,
+        opts: _ViewOptions,
+        *,
+        as_json: bool,
+        once: bool,
+        config_warnings: list[str] | None = None,
+    ) -> None:
         self.opts = opts
         self.as_json = as_json
         self.once = once
+        self.config_warnings = list(config_warnings or [])
         self.session_id: str | None = None
         self.source: dict[str, Any] = {"kind": "none", "paths": []}
         self.seen_sessions: set[str] = set()
-        self.seen_keys: set[tuple[str, str]] = set()
+        self.seen_keys: set[tuple[str, int, str]] = set()
         self.backlog_events = 0
         self.new_events = 0
         self.polls = 0
@@ -1764,7 +2120,7 @@ class _TailRun:
             self._started = True
             self._known_at_start = selection.known_sessions
             self._header(selection)
-            for warning in _mode_warnings(self.opts, False):
+            for warning in self.config_warnings + _mode_warnings(self.opts, False):
                 self.warn(warning)
         elif sid is not None and sid != self.session_id:
             self._announce(selection)
@@ -1775,7 +2131,9 @@ class _TailRun:
         self.source = {"kind": selection.kind, "paths": list(selection.paths)}
         self.session_id = sid
         matched = _matched_rows(selection.rows, self.opts.event_types)
-        keys = [(sid, _row_key(row)) for row in matched]
+        # The epoch tells the rows of a transcript that started over from those
+        # of its earlier copy, whose ids they repeat.
+        keys = [(sid, selection.epoch, _row_key(row)) for row in matched]
         if sid not in self.seen_sessions:
             self.seen_sessions.add(sid)
             # Rows that existed when tail started are context: show the last
@@ -1788,12 +2146,16 @@ class _TailRun:
                 old = selection.baseline  # None when unknown: treat all as context.
             else:
                 old = frozenset()
-            context = [i for i, key in enumerate(keys) if old is None or key[1] in old]
+            context = [i for i, key in enumerate(keys) if old is None or key[2] in old]
             self.seen_keys.update(keys[i] for i in context)
             limit = self.opts.limit
             if limit > 0:
                 for i in context[-limit:]:
                     self._emit(matched[i], i + 1, backlog=True)
+        elif selection.baseline:
+            # Rows that were there when tail started are never new, even when they
+            # only show up later (older dry-run rows once live rows drain).
+            self.seen_keys.update(key for key in keys if key[2] in selection.baseline)
         for idx, (row, key) in enumerate(zip(matched, keys), 1):
             if count is not None and self.new_events >= count:
                 break
@@ -1833,7 +2195,6 @@ class _TailRun:
                 "action": "tail",
                 "ok": True,
                 "session_id": self.session_id,
-                "source": self.source,
                 "privacy_mode": self.opts.mode,
                 "backlog_events": self.backlog_events,
                 "new_events": self.new_events,
@@ -1842,13 +2203,10 @@ class _TailRun:
                 "stop_reason": self.stop_reason,
                 "warnings": self.warnings,
             }
+            summary = sanitize_tree(summary)
+            summary["source"] = _json_source(self.source["kind"], self.source["paths"])
             _write_line(
-                json.dumps(
-                    sanitize_tree(summary),
-                    sort_keys=True,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
+                json.dumps(summary, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
             )
             sys.stdout.flush()
         else:
@@ -1869,7 +2227,12 @@ def run_tail(args: Any, cfg: Any) -> int:
     opts = _view_options(args, cfg, _DEFAULT_TAIL_LIMIT)
     once, interval, max_wait, count = _tail_bounds(args)
     reader = _SourceReader(cfg, opts, track_baseline=not once)
-    run = _TailRun(opts, as_json=bool(getattr(args, "json", False)), once=once)
+    run = _TailRun(
+        opts,
+        as_json=bool(getattr(args, "json", False)),
+        once=once,
+        config_warnings=_config_warnings(cfg),
+    )
     rc = 0
     try:
         try:

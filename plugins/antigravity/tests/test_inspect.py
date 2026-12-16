@@ -21,6 +21,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import contextlib
+import functools
 import http.client
 import importlib
 import io
@@ -53,6 +54,7 @@ import sanitize  # noqa: E402
 import schema  # noqa: E402
 import spool  # noqa: E402
 import state  # noqa: E402
+import transcript  # noqa: E402
 
 _TRACE = "0123456789abcdef0123456789abcdef"
 _OLD_TRACE = "fedcba9876543210fedcba9876543210"
@@ -263,6 +265,71 @@ def _raw_row(event_id: str, second: int, **fields: Any) -> dict[str, Any]:
     return row
 
 
+def _step(index: int, kind: str | None, **fields: Any) -> dict[str, Any]:
+    """One transcript step; its created_at follows from the index."""
+    step: dict[str, Any] = {
+        "step_index": index,
+        "created_at": f"2026-12-02T10:{index // 60 % 60:02d}:{index % 60:02d}.000000Z",
+    }
+    if kind is not None:
+        step["type"] = kind
+    step.update(fields)
+    return step
+
+
+def _jsonl(steps: list[dict[str, Any]]) -> bytes:
+    return b"".join(json.dumps(step).encode("utf-8") + b"\n" for step in steps)
+
+
+def _col(row: dict[str, Any], name: str) -> Any:
+    """A row's JSON column (content, attributes, ...) as an object."""
+    value = row.get(name)
+    return json.loads(value) if isinstance(value, str) else value
+
+
+def _random_steps(rng: random.Random, count: int, *, broken: bool) -> list[dict[str, Any]]:
+    """Transcript steps of every kind; with `broken`, some of them fail to convert."""
+    kinds = (
+        "USER_INPUT",
+        "user_input",
+        "PLANNER_RESPONSE",
+        "planner_response",
+        "ERROR_MESSAGE",
+        "RUN_COMMAND",
+        "GENERIC",
+        "generic",
+        "VIEW_FILE",
+        "SYSTEM_MESSAGE",
+        "CHECKPOINT",
+        "EPHEMERAL_MESSAGE",
+        "",
+        None,
+    )
+    names = ("run_command", "view_file", "grep_search")
+    steps: list[dict[str, Any]] = []
+    for index in range(count):
+        kind = rng.choice(kinds)
+        upper = str(kind or "").upper()
+        step = _step(index, kind, content=f"step {index}")
+        if upper == "PLANNER_RESPONSE":
+            step["input_tokens"] = rng.randint(0, 50)
+            if rng.random() < 0.7:
+                step["tool_calls"] = [{"name": rng.choice(names)} for _ in range(rng.randint(1, 3))]
+        elif upper in ("RUN_COMMAND", "ERROR_MESSAGE", "VIEW_FILE") and rng.random() < 0.5:
+            # An explicit tool name; it also turns an error step into a denied tool call.
+            step["tool_calls"] = [{"name": rng.choice(names)}]
+        if rng.random() < 0.2:
+            del step["step_index"]  # Keyed by a hash of the step instead.
+        if broken and rng.random() < 0.25:
+            if upper == "PLANNER_RESPONSE":
+                step["input_tokens"] = "abc"  # Fails after the step opened its turn.
+            else:
+                step.pop("step_index", None)
+                step["blob"] = object()  # Cannot be keyed: fails before opening a turn.
+        steps.append(step)
+    return steps
+
+
 class InspectAndTailTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -412,14 +479,20 @@ class InspectAndTailTests(unittest.TestCase):
         self, argv: list[str], on_first_sleep: Callable[[], None]
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Runs `tail --json`, calling `on_first_sleep` once before the second poll."""
+        return self._follow_all(argv, [on_first_sleep])
+
+    def _follow_all(
+        self, argv: list[str], actions: list[Callable[[], None]]
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Runs `tail --json`, calling actions[i] before poll i + 2; more polls fail."""
         ti = _trace_inspector()
         calls: list[float] = []
 
         def fake_sleep(seconds: float) -> None:
             calls.append(seconds)
-            if len(calls) > 1:
+            if len(calls) > len(actions):
                 raise AssertionError("tail kept polling after the expected events")
-            on_first_sleep()
+            actions[len(calls) - 1]()
 
         with mock.patch.object(ti, "_sleep", side_effect=fake_sleep):
             rc, out, err = self._main(["tail", "--json", "--interval", "0.01", *argv])
@@ -427,6 +500,57 @@ class InspectAndTailTests(unittest.TestCase):
         lines = self._tail_lines(out)
         self.assertEqual(lines[-1]["kind"], "summary")
         return [line for line in lines if line["kind"] == "event"], lines[-1]
+
+    def _follow_clock(
+        self, actions: list[Callable[[], None]], max_wait: int
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Runs `tail --json --max-wait` on a fake clock; actions[i] runs at sleep i + 1."""
+        ti = _trace_inspector()
+        now = [100.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            if len(sleeps) <= len(actions):
+                actions[len(sleeps) - 1]()
+            now[0] += seconds
+
+        with mock.patch.object(ti, "_sleep", side_effect=fake_sleep), mock.patch.object(
+            ti, "_monotonic", side_effect=lambda: now[0]
+        ):
+            rc, out, err = self._main(
+                ["tail", "--json", "--interval", "1", "--max-wait", str(max_wait)]
+            )
+        self.assertEqual(rc, 0, err)
+        lines = self._tail_lines(out)
+        self.assertEqual((lines[-1]["kind"], lines[-1]["stop_reason"]), ("summary", "max_wait"))
+        self.assertEqual(len(sleeps), max_wait)
+        return [line for line in lines if line["kind"] == "event"], lines[-1]
+
+    def _live_rows(self, session_id: str) -> list[dict[str, Any]]:
+        """_session_rows() two days later, with event ids of their own."""
+        rows = _session_rows(session_id, day="2026-12-03")
+        for number, row in enumerate(rows, 1):
+            row["event_id"] = f"{session_id}-live{number}"
+        return rows
+
+    def _went_live_without_transcript(self, session_id: str) -> list[Path]:
+        """Dry-run rows, newer live rows, and a live metadata_only hook state.
+
+        Returns the live spool files. metadata_only state keeps only a hash of
+        the transcript path, so the transcript cannot be found from it.
+        """
+        self._enqueue(_session_rows(session_id))
+        live = self._enqueue(self._live_rows(session_id), dry_run=False)
+        self._write_state(
+            session_id,
+            "",
+            updated_at=_epoch("2026-12-03T09:00:00Z"),
+            dry_run=False,
+            privacy_mode="metadata_only",
+            transcript_path_hash="ab" * 32,
+        )
+        return live
 
     # -- inspect: spool sources -------------------------------------------
 
@@ -782,6 +906,114 @@ class InspectAndTailTests(unittest.TestCase):
         self.assertTrue(
             all(e["timestamp"].startswith("2026-12-03") for e in flop["events"]), flop["events"]
         )
+
+    def test_inspect_hides_stale_dry_run_rows_after_switch_to_live(self) -> None:
+        # Dry-run first, then live inserts in metadata_only mode, whose hook state
+        # keeps no transcript path; then the live rows are flushed.
+        for path in self._went_live_without_transcript("sess-golive"):
+            path.unlink()
+        env = {"BQAA_PRIVACY_MODE": "metadata_only"}
+        payload = self._main_json(["inspect"], **env)
+        self.assertEqual(
+            (payload["session_id"], payload["source"]["kind"]), ("sess-golive", "state")
+        )
+        self.assertEqual(payload["events"], [])
+        warnings = payload["warnings"]
+        self.assertTrue(any("dry-run rows" in w and "live" in w for w in warnings), warnings)
+        self.assertTrue(any("--transcript" in w for w in warnings), warnings)
+        rc, out, err = self._main(["inspect"], **env)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("USER_MESSAGE_RECEIVED", out)
+        self.assertIn("dry-run rows", out)
+        dry = self._main_json(["inspect", "--source", "dry-run"], **env)
+        self.assertEqual((dry["source"]["kind"], len(dry["events"])), ("dry_run_spool", 3))
+
+    def test_rows_rebuilt_for_a_live_session_warn_that_ids_can_differ(self) -> None:
+        path = self._write_transcript("conv-ids", _transcript_steps())
+        updated = _epoch("2026-12-02T10:00:00Z")
+        self._write_state("sess-ids", str(path), updated_at=updated, dry_run=False)
+        live = self._main_json(["inspect"])
+        self.assertEqual((live["source"]["kind"], len(live["events"])), ("state", 3))
+        self.assertTrue(
+            any("rebuilt from its transcript" in w and "trace" in w for w in live["warnings"]),
+            live["warnings"],
+        )
+        self._write_state("sess-ids", str(path), updated_at=updated, dry_run=True)
+        dry = self._main_json(["inspect"])
+        self.assertEqual((dry["source"]["kind"], len(dry["events"])), ("state", 3))
+        self.assertFalse(any("rebuilt" in w for w in dry["warnings"]), dry["warnings"])
+        # The hook state does not say, but rows are queued for BigQuery: it is live.
+        self._write_state("sess-ids", str(path), updated_at=updated)
+        self._enqueue(_session_rows("sess-ids"), dry_run=False)
+        queued = self._main_json(["inspect"])
+        self.assertEqual((queued["source"]["kind"], len(queued["events"])), ("state", 3))
+        self.assertTrue(
+            any("rebuilt from its transcript" in w for w in queued["warnings"]),
+            queued["warnings"],
+        )
+
+    def test_previews_mask_values_of_credential_keys(self) -> None:
+        # Values that no secret pattern matches: only their key names give them away.
+        secrets = ("pw-1111", "key-2222", "client-3333", "tok-4444", "pw-5555")
+        first = {
+            "password": secrets[0],
+            "api_key": secrets[1],
+            "details": {"client_secret": secrets[2], "items": [{"token": secrets[3]}]},
+        }
+        second = {"result": {"password": secrets[4]}}
+        rows = [
+            _raw_row("keys-1", 1, session_id="sess-keys", content=json.dumps(first)),
+            _raw_row("keys-2", 2, session_id="sess-keys", content=json.dumps(second)),
+        ]
+        folder = self.root / "handmade"
+        folder.mkdir()
+        path = folder / "envelope.json"
+        path.write_text(json.dumps({"version": 1, "rows": rows}), encoding="utf-8")
+        for extra in ([], ["--privacy-mode", "metadata_only"]):
+            argv = ["inspect", "--transcript", str(path), *extra]
+            with self.subTest(argv=argv):
+                payload = self._main_json(argv)
+                self.assertEqual(len(payload["events"]), 2)
+                self.assertIn("[REDACTED]", payload["events"][0]["preview"])
+                rc, out, err = self._main(argv)
+                self.assertEqual(rc, 0, err)
+                dumped = json.dumps(payload, ensure_ascii=False)
+                for secret in secrets:
+                    self.assertNotIn(secret, dumped)
+                    self.assertNotIn(secret, out)
+
+    def test_json_source_paths_keep_their_spacing(self) -> None:
+        folder = self.root / "my  logs"
+        folder.mkdir()
+        path = folder / "transcript_full.jsonl"
+        path.write_bytes(_jsonl(_transcript_steps()))
+        payload = self._main_json(["inspect", "--transcript", str(path)])
+        self.assertEqual(payload["source"]["paths"], [str(path)])
+        rc, out, err = self._main(["tail", "--once", "--json", "--transcript", str(path)])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self._tail_lines(out)[-1]["source"]["paths"], [str(path)])
+
+    def test_inspect_and_tail_show_config_warnings(self) -> None:
+        self.config_path.write_text("{broken", encoding="utf-8")
+        self._enqueue(_session_rows("sess-beta"))
+        payload = self._main_json(["inspect"])
+        self.assertEqual(len(payload["events"]), 3)
+        self.assertTrue(
+            any("invalid JSON in config file" in w for w in payload["warnings"]),
+            payload["warnings"],
+        )
+        rc, out, err = self._main(["inspect"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("warning: Ignoring invalid JSON in config file", out)
+        rc, out, err = self._main(["tail", "--once", "--json"])
+        self.assertEqual(rc, 0, err)
+        summary = self._tail_lines(out)[-1]
+        self.assertTrue(
+            any("invalid JSON in config file" in w for w in summary["warnings"]), summary
+        )
+        rc, out, err = self._main(["tail", "--once"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("warning: Ignoring invalid JSON in config file", err)
 
     def test_empty_inspect_reports_no_events(self) -> None:
         rc, out, err = self._main(["inspect"])
@@ -1365,6 +1597,78 @@ class InspectAndTailTests(unittest.TestCase):
         self.assertIn("symlink or junction", err)
         self.assertNotIn("USER_MESSAGE_RECEIVED", out)
 
+    def test_refuses_parent_dir_swapped_for_link_while_opening(self) -> None:
+        # The parent directories are walked again once the file is open, so one
+        # swapped for a link or junction while the file was opened is refused.
+        path = self._write_transcript("conv-parent-swap", _transcript_steps())
+        target = os.path.normcase(os.path.abspath(str(path)))
+        parent = os.path.normcase(os.path.abspath(str(self.root / "brain")))
+        real_open, real_lstat = os.open, os.lstat
+        opened: list[bool] = []
+
+        class _JunctionStat:
+            def __init__(self, real: os.stat_result) -> None:
+                self._real = real
+                self.st_reparse_tag = 0xA0000003
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._real, name)
+
+        def spy_open(p: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if os.path.normcase(os.path.abspath(os.fspath(p))) == target:
+                opened.append(True)
+            return real_open(p, flags, *args, **kwargs)
+
+        def late_lstat(p: Any, *args: Any, **kwargs: Any) -> Any:
+            result = real_lstat(p, *args, **kwargs)
+            if opened and os.path.normcase(os.path.abspath(os.fspath(p))) == parent:
+                return _JunctionStat(result)
+            return result
+
+        with mock.patch("os.open", side_effect=spy_open), mock.patch(
+            "os.lstat", side_effect=late_lstat
+        ):
+            rc, out, err = self._main(["inspect", "--transcript", str(path)])
+        self.assertEqual(opened, [True])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("symlink or junction in path", err)
+        self.assertNotIn("USER_MESSAGE_RECEIVED", out)
+
+    def test_refuses_transcript_replaced_by_another_file_while_opening(self) -> None:
+        path = self._write_transcript("conv-replaced", _transcript_steps())
+        target = os.path.normcase(os.path.abspath(str(path)))
+        real_open, real_lstat = os.open, os.lstat
+        opened: list[bool] = []
+
+        class _OtherFile:
+            def __init__(self, real: os.stat_result) -> None:
+                self._real = real
+                self.st_ino = real.st_ino + 1
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._real, name)
+
+        def spy_open(p: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if os.path.normcase(os.path.abspath(os.fspath(p))) == target:
+                opened.append(True)
+            return real_open(p, flags, *args, **kwargs)
+
+        def late_lstat(p: Any, *args: Any, **kwargs: Any) -> Any:
+            result = real_lstat(p, *args, **kwargs)
+            if opened and os.path.normcase(os.path.abspath(os.fspath(p))) == target:
+                return _OtherFile(result)
+            return result
+
+        with mock.patch("os.open", side_effect=spy_open), mock.patch(
+            "os.lstat", side_effect=late_lstat
+        ):
+            rc, out, err = self._main(["inspect", "--transcript", str(path)])
+        self.assertEqual(opened, [True])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("replaced while opening:", err)
+        self.assertNotIn("now a symlink", err)
+        self.assertNotIn("USER_MESSAGE_RECEIVED", out)
+
     def test_warns_on_simulated_junction_dest_dir(self) -> None:
         # Windows reports a junction as neither a symlink nor a directory entry.
         ti = _trace_inspector()
@@ -1601,6 +1905,437 @@ class InspectAndTailTests(unittest.TestCase):
         self.assertEqual((summary["backlog_events"], summary["new_events"]), (2, 1))
         self.assertEqual((summary["session_id"], summary["source"]["kind"]), ("sess-y", "state"))
 
+    def test_tail_transcript_rotated_to_a_longer_file_starts_over(self) -> None:
+        path = self._write_transcript("conv-rotate", _transcript_steps())
+        old_size = path.stat().st_size
+
+        def rotate() -> None:
+            staged = path.with_name("rotated.jsonl")
+            staged.write_bytes(
+                _jsonl([
+                    _step(0, "USER_INPUT", content="Start over."),
+                    _step(1, "PLANNER_RESPONSE", content="Rotated reply one."),
+                    _step(2, "RUN_COMMAND", content="output line\n" * 40),
+                    _step(3, "PLANNER_RESPONSE", content="Rotated reply two."),
+                    _step(4, "RUN_COMMAND", content="ok"),
+                ])
+            )
+            # Longer than before, so its size does not show that it was replaced.
+            self.assertGreater(staged.stat().st_size, old_size)
+            os.replace(staged, path)
+
+        events, summary = self._follow(["--transcript", str(path), "--count", "5"], rotate)
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (3, 5))
+        self.assertEqual(
+            [e["event_type"] for e in events[3:]],
+            [
+                "USER_MESSAGE_RECEIVED",
+                "LLM_RESPONSE",
+                "TOOL_COMPLETED",
+                "LLM_RESPONSE",
+                "TOOL_COMPLETED",
+            ],
+        )
+        self.assertEqual(events[4]["preview"], "Rotated reply one.")
+        # Its steps are numbered from 0 again, so its first rows reuse the old ids.
+        self.assertEqual(
+            [e["event_id"] for e in events[3:6]], [e["event_id"] for e in events[:3]]
+        )
+
+    def test_tail_transcript_truncated_in_place_starts_over(self) -> None:
+        path = self._write_transcript("conv-truncate", _transcript_steps())
+        old = path.stat()
+
+        def truncate() -> None:
+            with open(path, "r+b") as fh:
+                fh.truncate(0)
+                fh.write(_jsonl([_step(0, "USER_INPUT", content="After truncation.")]))
+            now = path.stat()
+            self.assertEqual(now.st_ino, old.st_ino)
+            self.assertLess(now.st_size, old.st_size)
+
+        events, summary = self._follow(["--transcript", str(path), "--count", "1"], truncate)
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (3, 1))
+        self.assertEqual(
+            (events[-1]["event_type"], events[-1]["preview"]),
+            ("USER_MESSAGE_RECEIVED", "After truncation."),
+        )
+        self.assertEqual(events[-1]["event_id"], events[0]["event_id"])
+
+    def test_tail_reports_rows_of_a_rotated_state_transcript_as_new(self) -> None:
+        x_path = self._write_transcript("conv-x", _transcript_steps())
+        y_path = self._write_transcript("conv-y", _transcript_steps())
+        self._write_state("sess-x", str(x_path), updated_at=_epoch("2026-12-02T10:00:00Z"))
+        self._write_state("sess-y", str(y_path), updated_at=_epoch("2026-12-02T09:00:00Z"))
+
+        def resume_y() -> None:
+            self._write_state(
+                "sess-y", str(y_path), updated_at=_epoch("2026-12-02T11:00:00Z"), note="resumed"
+            )
+
+        def rotate_y() -> None:
+            staged = y_path.with_name("rotated.jsonl")
+            staged.write_bytes(
+                _jsonl([
+                    _step(0, "USER_INPUT", content="Start over."),
+                    _step(1, "PLANNER_RESPONSE", content="Started over."),
+                    _step(2, "RUN_COMMAND", content="ok"),
+                ])
+            )
+            os.replace(staged, y_path)
+
+        events, summary = self._follow_all(
+            ["--limit", "1", "--count", "3"], [resume_y, rotate_y]
+        )
+        self.assertEqual(
+            [(e["session_id"], e["event_type"]) for e in events],
+            [
+                ("sess-x", "TOOL_COMPLETED"),
+                ("sess-y", "TOOL_COMPLETED"),
+                ("sess-y", "USER_MESSAGE_RECEIVED"),
+                ("sess-y", "LLM_RESPONSE"),
+                ("sess-y", "TOOL_COMPLETED"),
+            ],
+        )
+        self.assertEqual(events[3]["preview"], "Started over.")
+        self.assertEqual(events[4]["event_id"], events[1]["event_id"])
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (2, 3))
+
+    def test_tail_keeps_restart_epochs_across_session_switches(self) -> None:
+        # Every rotation numbers the steps from 0 again. Following another session
+        # in between must not make tail forget that x has already started over once.
+        x_path = self._write_transcript("conv-x", _transcript_steps())
+        y_path = self._write_transcript("conv-y", _transcript_steps())
+        self._write_state("sess-x", str(x_path), updated_at=_epoch("2026-12-02T10:00:00Z"))
+        self._write_state("sess-y", str(y_path), updated_at=_epoch("2026-12-02T09:00:00Z"))
+
+        def rotate_x(name: str, at: str) -> Callable[[], None]:
+            def action() -> None:
+                staged = x_path.with_name("rotated.jsonl")
+                staged.write_bytes(
+                    _jsonl([
+                        _step(0, "USER_INPUT", content=f"{name} request."),
+                        _step(1, "PLANNER_RESPONSE", content=f"{name} reply."),
+                        _step(2, "RUN_COMMAND", content="ok"),
+                    ])
+                )
+                os.replace(staged, x_path)
+                self._write_state("sess-x", str(x_path), updated_at=_epoch(at), note=name)
+
+            return action
+
+        def resume_y() -> None:
+            self._write_state(
+                "sess-y", str(y_path), updated_at=_epoch("2026-12-02T12:00:00Z"), note="resumed"
+            )
+
+        actions = [
+            rotate_x("First", "2026-12-02T11:00:00Z"),
+            resume_y,
+            rotate_x("Second", "2026-12-02T13:00:00Z"),
+        ]
+        events, summary = self._follow_all(["--limit", "1", "--count", "6"], actions)
+        restarted = [
+            ("sess-x", "USER_MESSAGE_RECEIVED"),
+            ("sess-x", "LLM_RESPONSE"),
+            ("sess-x", "TOOL_COMPLETED"),
+        ]
+        self.assertEqual(
+            [(e["session_id"], e["event_type"]) for e in events],
+            [("sess-x", "TOOL_COMPLETED"), *restarted, ("sess-y", "TOOL_COMPLETED"), *restarted],
+        )
+        self.assertEqual(
+            [events[2]["preview"], events[6]["preview"]], ["First reply.", "Second reply."]
+        )
+        self.assertEqual(
+            [e["event_id"] for e in events[5:]], [e["event_id"] for e in events[1:4]]
+        )
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (2, 6))
+
+    def test_tail_returning_to_a_followed_transcript_reports_only_new_steps(self) -> None:
+        x_path = self._write_transcript("conv-x", _transcript_steps())
+        y_path = self._write_transcript("conv-y", _transcript_steps())
+        self._write_state("sess-x", str(x_path), updated_at=_epoch("2026-12-02T10:00:00Z"))
+        self._write_state("sess-y", str(y_path), updated_at=_epoch("2026-12-02T09:00:00Z"))
+
+        def resume_y() -> None:
+            self._write_state(
+                "sess-y", str(y_path), updated_at=_epoch("2026-12-02T11:00:00Z"), note="resumed"
+            )
+
+        def resume_x() -> None:
+            with open(x_path, "ab") as fh:
+                fh.write(
+                    _jsonl([
+                        _step(3, "USER_INPUT", content="Back on x."),
+                        _step(4, "PLANNER_RESPONSE", content="Picked x up again."),
+                    ])
+                )
+            self._write_state(
+                "sess-x", str(x_path), updated_at=_epoch("2026-12-02T12:00:00Z"), note="resumed"
+            )
+
+        events, summary = self._follow_all(
+            ["--limit", "1", "--count", "2"], [resume_y, resume_x]
+        )
+        self.assertEqual(
+            [(e["session_id"], e["event_type"]) for e in events],
+            [
+                ("sess-x", "TOOL_COMPLETED"),
+                ("sess-y", "TOOL_COMPLETED"),
+                ("sess-x", "USER_MESSAGE_RECEIVED"),
+                ("sess-x", "LLM_RESPONSE"),
+            ],
+        )
+        self.assertEqual(events[-1]["preview"], "Picked x up again.")
+        # Built on the steps read before the switch, so they open the second turn.
+        self.assertEqual([e["invocation_id"] for e in events[2:]], ["sess-x:inv-2"] * 2)
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (2, 2))
+
+    def test_tail_transcript_rewritten_in_place_starts_over(self) -> None:
+        # Truncated and written again between two polls: the same inode and never
+        # shorter than before, so only its bytes show that it changed.
+        same = _transcript_steps()
+        same[1]["content"] = "Rewrote the test suite."
+        self.assertEqual(len(_jsonl(same)), len(_jsonl(_transcript_steps())))
+        longer = [*same, _step(3, "PLANNER_RESPONSE", content="Rewrote the plan.")]
+        for name, steps in (("same-length", same), ("longer", longer)):
+            with self.subTest(change=name):
+                path = self._write_transcript(f"conv-rewrite-{name}", _transcript_steps())
+                old = path.stat()
+
+                def rewrite() -> None:
+                    path.write_bytes(_jsonl(steps))
+                    now = path.stat()
+                    self.assertEqual(now.st_ino, old.st_ino)
+                    self.assertGreaterEqual(now.st_size, old.st_size)
+
+                argv = ["--transcript", str(path), "--count", str(len(steps))]
+                events, summary = self._follow(argv, rewrite)
+                self.assertEqual(
+                    (summary["backlog_events"], summary["new_events"]), (3, len(steps))
+                )
+                self.assertEqual(events[4]["preview"], "Rewrote the test suite.")
+                self.assertEqual(
+                    [e["event_id"] for e in events[3:6]], [e["event_id"] for e in events[:3]]
+                )
+
+    def test_tail_transcript_replaced_on_a_file_system_without_inodes(self) -> None:
+        # Some Windows file systems report 0 for every st_ino, so a rotated file
+        # keeps the same "inode": only its bytes show that it was replaced.
+        path = self._write_transcript("conv-no-inode", _transcript_steps())
+        first = path.stat()
+        inode_less = {(first.st_dev, first.st_ino)}
+        hidden: list[int] = []
+        real_fstat, real_lstat = os.fstat, os.lstat
+
+        class _NoInode:
+            def __init__(self, real: os.stat_result) -> None:
+                self._real = real
+                self.st_ino = 0
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._real, name)
+
+        def hide(result: os.stat_result) -> Any:
+            if (result.st_dev, result.st_ino) in inode_less:
+                hidden.append(result.st_ino)
+                return _NoInode(result)
+            return result
+
+        def rotate() -> None:
+            staged = path.with_name("rotated.jsonl")
+            staged.write_bytes(
+                _jsonl([
+                    _step(0, "USER_INPUT", content="Start over."),
+                    _step(1, "PLANNER_RESPONSE", content="Rotated reply."),
+                    _step(2, "RUN_COMMAND", content="output line\n" * 40),
+                ])
+            )
+            info = staged.stat()
+            self.assertGreater(info.st_size, first.st_size)
+            inode_less.add((info.st_dev, info.st_ino))
+            os.replace(staged, path)
+
+        with mock.patch("os.fstat", side_effect=lambda fd: hide(real_fstat(fd))), mock.patch(
+            "os.lstat", side_effect=lambda p, *a, **k: hide(real_lstat(p, *a, **k))
+        ):
+            events, summary = self._follow(["--transcript", str(path), "--count", "3"], rotate)
+        self.assertTrue(hidden)
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (3, 3))
+        self.assertEqual(events[4]["preview"], "Rotated reply.")
+        self.assertEqual([e["event_id"] for e in events[3:]], [e["event_id"] for e in events[:3]])
+
+    def test_tail_transcript_emptied_then_rewritten_keeps_reading(self) -> None:
+        # Emptied, then written again with its old size and modification time:
+        # tail keeps reading a file it has already read steps from.
+        path = self._write_transcript("conv-emptied", _transcript_steps())
+        old = path.stat()
+        steps = _transcript_steps()
+        steps[1]["content"] = "Rewrote the test suite."
+        data = _jsonl(steps)
+        self.assertEqual(len(data), old.st_size)
+
+        def empty() -> None:
+            path.write_bytes(b"")
+
+        def rewrite() -> None:
+            path.write_bytes(data)
+            os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+            now = path.stat()
+            self.assertEqual(
+                (now.st_ino, now.st_size, now.st_mtime_ns),
+                (old.st_ino, old.st_size, old.st_mtime_ns),
+            )
+
+        events, summary = self._follow_all(
+            ["--transcript", str(path), "--count", "3"], [empty, rewrite]
+        )
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (3, 3))
+        self.assertEqual(events[4]["preview"], "Rewrote the test suite.")
+        self.assertEqual([e["event_id"] for e in events[3:]], [e["event_id"] for e in events[:3]])
+
+    def test_tail_reports_a_transcript_rewritten_before_tail_switches_to_it(self) -> None:
+        # Rewritten in place after tail started but before tail first read it: none
+        # of its rows were there at the start, so all of them are new.
+        x_path = self._write_transcript("conv-x", _transcript_steps())
+        y_path = self._write_transcript("conv-y", _transcript_steps())
+        self._write_state("sess-x", str(x_path), updated_at=_epoch("2026-12-02T10:00:00Z"))
+        self._write_state("sess-y", str(y_path), updated_at=_epoch("2026-12-02T09:00:00Z"))
+        steps = _transcript_steps()
+        steps[0]["content"] = steps[0]["content"].replace("Fix", "Fit")
+        steps[1]["content"] = "Rewrote the test suite."
+        old = y_path.stat()
+        self.assertEqual(len(_jsonl(steps)), old.st_size)
+
+        def rewrite_y() -> None:
+            y_path.write_bytes(_jsonl(steps))
+            self.assertEqual(y_path.stat().st_ino, old.st_ino)
+            self._write_state(
+                "sess-y", str(y_path), updated_at=_epoch("2026-12-02T11:00:00Z"), note="resumed"
+            )
+
+        events, summary = self._follow(["--limit", "1", "--count", "3"], rewrite_y)
+        self.assertEqual(
+            [(e["session_id"], e["event_type"]) for e in events],
+            [
+                ("sess-x", "TOOL_COMPLETED"),
+                ("sess-y", "USER_MESSAGE_RECEIVED"),
+                ("sess-y", "LLM_RESPONSE"),
+                ("sess-y", "TOOL_COMPLETED"),
+            ],
+        )
+        self.assertEqual(events[2]["preview"], "Rewrote the test suite.")
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (1, 3))
+
+    def test_tail_does_not_report_stale_dry_run_rows_after_live_rows_flush(self) -> None:
+        live = self._went_live_without_transcript("sess-golive")
+
+        def flush() -> None:
+            for path in live:
+                path.unlink()
+
+        events, summary = self._follow_clock([flush], 3)
+        self.assertEqual(
+            [e["event_id"] for e in events], [f"sess-golive-live{n}" for n in (1, 2, 3)]
+        )
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (3, 0))
+        self.assertEqual(summary["source"]["kind"], "state")
+        self.assertTrue(
+            any("dry-run rows" in w for w in summary["warnings"]), summary["warnings"]
+        )
+
+    def test_tail_never_reports_rows_from_before_start_as_new(self) -> None:
+        # Without hook state the older dry-run rows are shown again once the live
+        # rows are flushed, but they were there when tail started.
+        self._enqueue(_session_rows("sess-flop"))
+        live = self._enqueue(self._live_rows("sess-flop"), dry_run=False)
+
+        def flush() -> None:
+            for path in live:
+                path.unlink()
+
+        events, summary = self._follow_clock([flush], 3)
+        self.assertEqual(
+            [e["event_id"] for e in events], [f"sess-flop-live{n}" for n in (1, 2, 3)]
+        )
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (3, 0))
+        self.assertEqual(summary["source"]["kind"], "dry_run_spool")
+
+    def test_tail_keeps_the_last_complete_envelope_while_it_is_rewritten(self) -> None:
+        folder = self.root / "handmade"
+        folder.mkdir()
+        path = folder / "envelope.json"
+        first = _raw_row("env-1", 1, session_id="sess-env")
+        second = _raw_row("env-2", 2, session_id="sess-env")
+        path.write_text(json.dumps({"version": 1, "rows": [first]}), encoding="utf-8")
+
+        def start_rewrite() -> None:
+            path.write_text('{"version": 1, "rows": [', encoding="utf-8")
+
+        def finish_rewrite() -> None:
+            doc = {"version": 1, "rows": [first, second]}
+            path.write_text(json.dumps(doc), encoding="utf-8")
+
+        events, summary = self._follow_all(
+            ["--transcript", str(path), "--count", "1"], [start_rewrite, finish_rewrite]
+        )
+        self.assertEqual([e["event_id"] for e in events], ["env-1", "env-2"])
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (1, 1))
+        self.assertEqual(
+            (summary["session_id"], summary["source"]["kind"]), ("sess-env", "envelope")
+        )
+        self.assertTrue(any("incomplete" in w for w in summary["warnings"]), summary["warnings"])
+
+    def test_tail_reads_an_envelope_that_was_incomplete_at_start(self) -> None:
+        # Until the file holds a step or a complete envelope, tail does not know
+        # its session: it neither takes one from the folder name nor warns that
+        # the file belongs to another session than --session.
+        ti = _trace_inspector()
+        rows = [_raw_row(f"env-{n}", n, session_id="sess-env") for n in (1, 2)]
+        doc = json.dumps({"version": 1, "rows": rows}, indent=2)
+        runs = 0
+        for start in ("", '{"version": 1, "rows": ['):
+            for session in ([], ["--session", "sess-env"]):
+                with self.subTest(start=start, session=session):
+                    runs += 1
+                    path = self.root / f"handmade-{runs}" / "envelope.json"
+                    path.parent.mkdir()
+                    path.write_text(start, encoding="utf-8")
+                    argv = ["--transcript", str(path), "--count", "2", *session]
+                    events, summary = self._follow(
+                        argv, lambda: path.write_text(doc, encoding="utf-8")
+                    )
+                    self.assertEqual([e["event_id"] for e in events], ["env-1", "env-2"])
+                    self.assertEqual(
+                        (summary["backlog_events"], summary["new_events"]), (0, 2)
+                    )
+                    self.assertEqual(
+                        (summary["session_id"], summary["source"]["kind"]),
+                        ("sess-env", "envelope"),
+                    )
+                    self.assertFalse(
+                        [w for w in summary["warnings"] if "belongs to session" in w]
+                    )
+                    path.write_text(start, encoding="utf-8")
+                    sleeps: list[float] = []
+
+                    def finish_once(seconds: float) -> None:
+                        sleeps.append(seconds)
+                        if len(sleeps) > 1:
+                            raise AssertionError("tail kept polling after --count was reached")
+                        path.write_text(doc, encoding="utf-8")
+
+                    with mock.patch.object(ti, "_sleep", side_effect=finish_once):
+                        rc, _, err = self._main(["tail", "--interval", "0.01", *argv])
+                    self.assertEqual(rc, 0, err)
+                    self.assertIn("No local trace events found yet", err)
+                    self.assertIn("Following session sess-env (source: envelope,", err)
+                    self.assertNotIn("Switched to session", err)
+                    self.assertNotIn("session handmade", err)
+                    self.assertNotIn("belongs to session", err)
+                    self.assertIn("(0 backlog, 2 new)", err)
+
     def test_tail_text_announces_session_found_after_empty_start(self) -> None:
         ti = _trace_inspector()
         calls: list[float] = []
@@ -1697,6 +2432,312 @@ class InspectAndTailTests(unittest.TestCase):
                     self.assertIn("error:", err)
             rc, _, _ = self._main(["tail", "--once", "--follow"])
         self.assertEqual(rc, 2)
+
+    # -- incremental rows ----------------------------------------------------------
+
+    def test_row_builder_matches_a_full_rebuild(self) -> None:
+        ti = _trace_inspector()
+        cfg = ti._PrivacyOverride(_FixtureCfg(self.spool_dir, dry_run=True), "full")
+        rng = random.Random(71)
+        for trial in range(24):
+            broken = trial % 3 == 2
+            steps = _random_steps(rng, rng.randint(1, 40), broken=broken)
+            conv = f"conv-random-{trial}"
+            builder = ti._RowBuilder(cfg, conv)
+            end = 0
+            with self.subTest(trial=trial, broken=broken):
+                while end < len(steps):
+                    end = min(len(steps), end + rng.randint(1, 8))
+                    expected = ti._steps_to_rows(steps[:end], cfg, conv)
+                    self.assertEqual(builder.extend(steps, end), expected)
+                if not broken:
+                    self.assertTrue(builder._incremental)
+
+    def test_row_builder_carries_turns_and_planner_tool_names_across_calls(self) -> None:
+        ti = _trace_inspector()
+        cfg = ti._PrivacyOverride(_FixtureCfg(self.spool_dir, dry_run=True), "full")
+        steps = [
+            _step(0, "SYSTEM_MESSAGE", content="Setup."),
+            _step(1, "PLANNER_RESPONSE", content="Looking first."),
+            _step(2, "RUN_COMMAND", content="ok"),
+            _step(3, "USER_INPUT", content="Now fix it."),
+            _step(
+                4,
+                "PLANNER_RESPONSE",
+                content="Two tools.",
+                tool_calls=[{"name": "view_file"}, {"name": "grep_search"}],
+            ),
+            _step(5, "GENERIC", content="file body"),
+            _step(6, "GENERIC", content="matches"),
+            _step(7, "USER_INPUT", content="Thanks."),
+            _step(8, "GENERIC", content="other"),
+        ]
+        builder = ti._RowBuilder(cfg, "conv-turns")
+        rows: list[dict[str, Any]] = []
+        for end in (2, 6, 9):
+            rows = builder.extend(steps, end)
+            self.assertEqual(rows, ti._steps_to_rows(steps[:end], cfg, "conv-turns"))
+        self.assertTrue(builder._incremental)
+        self.assertEqual(
+            [
+                (
+                    _col(row, "attributes")["step_index"],
+                    row["invocation_id"],
+                    _col(row, "attributes").get("tool_name"),
+                )
+                for row in rows
+            ],
+            [
+                (1, "conv-turns:inv-1", None),
+                (2, "conv-turns:inv-1", "run_command"),
+                (3, "conv-turns:inv-2", None),
+                (4, "conv-turns:inv-2", None),
+                (5, "conv-turns:inv-2", "view_file"),
+                (6, "conv-turns:inv-2", "grep_search"),
+                (7, "conv-turns:inv-3", None),
+                (8, "conv-turns:inv-3", "generic"),
+            ],
+        )
+
+    def test_row_builder_rebuilds_after_a_step_fails_to_convert(self) -> None:
+        ti = _trace_inspector()
+        cfg = ti._PrivacyOverride(_FixtureCfg(self.spool_dir, dry_run=True), "full")
+        unkeyable = _step(2, "USER_INPUT", content="Lost.", blob=object())
+        del unkeyable["step_index"]  # Keyed by a hash of the step, which fails.
+        steps = [
+            _step(0, "USER_INPUT", content="Hi."),
+            _step(1, "PLANNER_RESPONSE", content="Hello."),
+            unkeyable,
+            _step(3, "PLANNER_RESPONSE", content="Still turn one."),
+            _step(4, "PLANNER_RESPONSE", content="Bad count.", input_tokens="abc"),
+            _step(5, "USER_INPUT", content="Next."),
+        ]
+        builder = ti._RowBuilder(cfg, "conv-broken")
+        rows: list[dict[str, Any]] = []
+        for end in (2, 4, 6):
+            rows = builder.extend(steps, end)
+            self.assertEqual(rows, ti._steps_to_rows(steps[:end], cfg, "conv-broken"))
+        self.assertFalse(builder._incremental)
+        self.assertEqual(
+            [row["invocation_id"] for row in rows],
+            ["conv-broken:inv-1"] * 3 + ["conv-broken:inv-2"],
+        )
+
+    def test_row_builder_rebuilds_with_a_converter_that_cannot_carry_turns(self) -> None:
+        ti = _trace_inspector()
+        cfg = ti._PrivacyOverride(_FixtureCfg(self.spool_dir, dry_run=True), "full")
+        steps = [
+            *_transcript_steps(),
+            _step(3, "USER_INPUT", content="Again."),
+            _step(4, "PLANNER_RESPONSE", content="Sure."),
+        ]
+        real = transcript.steps_to_rows
+        expected = [ti._steps_to_rows(steps[:end], cfg, "conv-legacy") for end in (2, 5)]
+
+        def without_turn_ids(
+            batch: list[dict[str, Any]], cfg: Any, conversation_id: str, writer_mode: str = ""
+        ) -> list[dict[str, Any]]:
+            return real(batch, cfg, conversation_id, writer_mode=writer_mode)
+
+        def ignoring_turn_ids(
+            batch: list[dict[str, Any]], cfg: Any, conversation_id: str, **kwargs: Any
+        ) -> list[dict[str, Any]]:
+            # Takes any keyword but uses none, so every call starts again at turn 1.
+            return real(batch, cfg, conversation_id, writer_mode="import")
+
+        def failing_on_turn_ids(
+            batch: list[dict[str, Any]],
+            cfg: Any,
+            conversation_id: str,
+            *,
+            trace_id: str | None = None,
+            invocation_id: str | None = None,
+            parent_span_id: str | None = None,
+            pending_planner_tool_names: list[str] | None = None,
+            writer_mode: str = "",
+        ) -> list[dict[str, Any]]:
+            if trace_id is not None:
+                raise RuntimeError("cannot carry a turn")
+            return real(batch, cfg, conversation_id, writer_mode=writer_mode)
+
+        for converter in (without_turn_ids, ignoring_turn_ids, failing_on_turn_ids):
+            with self.subTest(converter=converter.__name__):
+                with mock.patch.object(transcript, "steps_to_rows", converter):
+                    builder = ti._RowBuilder(cfg, "conv-legacy")
+                    got = [builder.extend(steps, end) for end in (2, 5)]
+                self.assertFalse(builder._incremental)
+                self.assertEqual(got, expected)
+
+    def test_tail_converts_each_transcript_step_once(self) -> None:
+        steps: list[dict[str, Any]] = []
+        for turn in range(10):
+            first = 4 * turn
+            steps += [
+                _step(first, "USER_INPUT", content=f"Request {turn}."),
+                _step(
+                    first + 1,
+                    "PLANNER_RESPONSE",
+                    content="Running it.",
+                    tool_calls=[{"name": "run_command"}],
+                ),
+                _step(first + 2, "RUN_COMMAND", content="ok"),
+                _step(first + 3, "PLANNER_RESPONSE", content=f"Done {turn}."),
+            ]
+        path = self._write_transcript("conv-once", steps)
+        real = transcript.steps_to_rows
+        converted: list[int] = []
+        mark: list[int] = []
+
+        @functools.wraps(real)
+        def counting(batch: list[dict[str, Any]], *args: Any, **kwargs: Any) -> Any:
+            converted.append(len(batch))
+            return real(batch, *args, **kwargs)
+
+        def append_step() -> None:
+            mark.append(len(converted))
+            with open(path, "ab") as fh:
+                fh.write(_jsonl([_step(40, "PLANNER_RESPONSE", content="One more reply.")]))
+
+        with mock.patch.object(transcript, "steps_to_rows", counting):
+            events, summary = self._follow(
+                ["--transcript", str(path), "--count", "1"], append_step
+            )
+        self.assertEqual((summary["backlog_events"], summary["new_events"]), (10, 1))
+        self.assertEqual(events[-1]["preview"], "One more reply.")
+        self.assertEqual(sum(converted[: mark[0]]), 40)
+        self.assertEqual(sum(converted[mark[0]:]), 1)
+
+    def test_reader_resets_the_baseline_when_a_transcript_is_replaced(self) -> None:
+        ti = _trace_inspector()
+        cfg = _FixtureCfg(self.spool_dir, dry_run=False)
+        cfg.state_dir = str(self.state_dir)
+        args = types.SimpleNamespace(source="state")
+        for change, day in (("rotate", "2026-12-02"), ("truncate", "2026-12-04")):
+            with self.subTest(change=change), mock.patch.dict(os.environ, self._env(), clear=True):
+                x, y = f"sess-{change}-x", f"sess-{change}-y"
+                x_path = self._write_transcript(f"conv-{change}-x", _transcript_steps())
+                y_path = self._write_transcript(f"conv-{change}-y", _transcript_steps())
+                self._write_state(x, str(x_path), updated_at=_epoch(f"{day}T10:00:00Z"))
+                self._write_state(y, str(y_path), updated_at=_epoch(f"{day}T09:00:00Z"))
+                opts = ti._view_options(args, cfg, 10)
+                reader = ti._SourceReader(cfg, opts, track_baseline=True)
+                self.assertEqual(reader.collect().session_id, x)
+                self._write_state(y, str(y_path), updated_at=_epoch(f"{day}T11:00:00Z"))
+                switched = reader.collect(preferred=x)
+                self.assertEqual(switched.session_id, y)
+                self.assertEqual(
+                    switched.baseline, frozenset(row["event_id"] for row in switched.rows)
+                )
+                self.assertEqual(switched.epoch, 0)
+                # Only the cursor of the session shown keeps its steps in memory.
+                kept = sorted(len(cursor.steps) for cursor in reader._cursors.values())
+                self.assertEqual(kept, [0, 3])
+                new = _jsonl([_step(0, "USER_INPUT", content="Fresh start.")])
+                if change == "rotate":
+                    staged = y_path.with_name("rotated.jsonl")
+                    staged.write_bytes(new)
+                    os.replace(staged, y_path)
+                else:
+                    self.assertLess(len(new), y_path.stat().st_size)
+                    y_path.write_bytes(new)  # The same file, now shorter.
+                changed = reader.collect(preferred=y)
+                self.assertEqual((changed.session_id, len(changed.rows)), (y, 1))
+                self.assertEqual((changed.baseline, changed.epoch), (frozenset(), 1))
+                # Numbered from 0 again: only the epoch tells this row from the old one.
+                self.assertIn(changed.rows[0]["event_id"], switched.baseline)
+                # Read again from its new start, so the next poll finds it unchanged.
+                again = reader.collect(preferred=y)
+                self.assertEqual((len(again.rows), again.epoch), (1, 1))
+
+    def test_reader_counts_a_change_before_the_first_read_as_a_restart(self) -> None:
+        # Changed after tail started but before tail first read it: none of its
+        # rows is known to have been there, so they start a new epoch.
+        ti = _trace_inspector()
+        cfg = _FixtureCfg(self.spool_dir, dry_run=False)
+        cfg.state_dir = str(self.state_dir)
+        args = types.SimpleNamespace(source="state")
+        rewritten = _transcript_steps()
+        rewritten[0]["content"] = rewritten[0]["content"].replace("Fix", "Fit")
+        for change, day in (("rotate", "2026-12-06"), ("rewrite", "2026-12-08")):
+            with self.subTest(change=change), mock.patch.dict(os.environ, self._env(), clear=True):
+                x, y = f"sess-early-{change}-x", f"sess-early-{change}-y"
+                x_path = self._write_transcript(f"conv-early-{change}-x", _transcript_steps())
+                y_path = self._write_transcript(f"conv-early-{change}-y", _transcript_steps())
+                self._write_state(x, str(x_path), updated_at=_epoch(f"{day}T10:00:00Z"))
+                self._write_state(y, str(y_path), updated_at=_epoch(f"{day}T09:00:00Z"))
+                opts = ti._view_options(args, cfg, 10)
+                reader = ti._SourceReader(cfg, opts, track_baseline=True)
+                self.assertEqual(reader.collect().session_id, x)
+                if change == "rotate":
+                    staged = y_path.with_name("rotated.jsonl")
+                    staged.write_bytes(_jsonl([_step(0, "USER_INPUT", content="Fresh start.")]))
+                    os.replace(staged, y_path)
+                else:
+                    data = _jsonl(rewritten)
+                    self.assertEqual(len(data), y_path.stat().st_size)
+                    y_path.write_bytes(data)  # The same file and size, other bytes.
+                self._write_state(
+                    y, str(y_path), updated_at=_epoch(f"{day}T11:00:00Z"), note="resumed"
+                )
+                switched = reader.collect(preferred=x)
+                self.assertEqual(switched.session_id, y)
+                self.assertEqual(len(switched.rows), 1 if change == "rotate" else 3)
+                self.assertEqual((switched.baseline, switched.epoch), (frozenset(), 1))
+
+    def test_cursor_checks_large_transcripts_by_sampled_windows(self) -> None:
+        ti = _trace_inspector()
+        filler = "x" * (1024 * 1024)
+        steps = [_step(i, "SYSTEM_MESSAGE", content=f"{i}:{filler}") for i in range(9)]
+        path = self._write_transcript("conv-large", steps)
+        self.assertGreater(path.stat().st_size, ti._MAX_FULL_DIGEST_BYTES)
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            cursor = ti._TranscriptCursor(path)
+            cursor.poll()
+            self.assertEqual((len(cursor.steps), cursor.epoch), (9, 0))
+            with open(path, "ab") as fh:
+                fh.write(_jsonl([_step(9, "SYSTEM_MESSAGE", content="small")]))
+            for _ in range(2):  # Grown, then unchanged: the same file both times.
+                cursor.poll()
+                self.assertEqual((len(cursor.steps), cursor.epoch), (10, 0))
+            # A --transcript file is read whole once, then polled.
+            seeded = ti._TranscriptCursor(path)
+            seeded.seed(path.read_bytes(), os.stat(path))
+            seeded.poll()
+            self.assertEqual((len(seeded.steps), seeded.epoch), (10, 0))
+            data = bytearray(path.read_bytes())
+            # Same size and inode; one byte changed near the start, then one in the middle.
+            for epoch, pos in enumerate((200, len(data) // 2), 1):
+                self.assertEqual(data[pos:pos + 1], b"x")
+                data[pos:pos + 1] = b"y"
+                path.write_bytes(bytes(data))
+                for polled in (cursor, seeded):
+                    polled.poll()
+                    self.assertEqual((len(polled.steps), polled.epoch), (10, epoch))
+
+    def test_reader_keeps_the_envelope_when_it_cannot_be_checked(self) -> None:
+        ti = _trace_inspector()
+        folder = self.root / "handmade"
+        folder.mkdir()
+        path = folder / "envelope.json"
+        row = _raw_row("env-1", 1, session_id="sess-env")
+        path.write_text(json.dumps({"version": 1, "rows": [row]}), encoding="utf-8")
+        cfg = types.SimpleNamespace(privacy_mode="full")
+        args = types.SimpleNamespace(transcript=str(path))
+        target = os.path.normcase(os.path.abspath(str(path)))
+        real_lstat = os.lstat
+
+        def vanished(p: Any, *args: Any, **kwargs: Any) -> Any:
+            if os.path.normcase(os.path.abspath(os.fspath(p))) == target:
+                raise FileNotFoundError(2, "No such file or directory", str(p))
+            return real_lstat(p, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            reader = ti._SourceReader(cfg, ti._view_options(args, cfg, 10), track_baseline=True)
+            first = reader.collect()
+            with mock.patch("os.lstat", side_effect=vanished):
+                again = reader.collect(preferred=first.session_id)
+        self.assertEqual([r["event_id"] for r in again.rows], ["env-1"])
+        self.assertTrue(any("Could not check" in w for w in again.warnings), again.warnings)
 
     # -- read-only guarantee and CLI wiring ---------------------------------------
 
