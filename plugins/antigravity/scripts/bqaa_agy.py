@@ -37,7 +37,7 @@ import shlex
 import shutil
 import stat
 import tempfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Mapping, Sequence
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -802,6 +802,24 @@ def _parse_bool(val: Any) -> bool | None:
     return None
 
 
+def _parse_dry_run(val: Any) -> tuple[bool | None, bool]:
+    """Parses dry_run, returning (parsed, malformed); non-empty unknown values fail closed."""
+    if val is None:
+        return None, False
+    if isinstance(val, str) and not val.strip():
+        return None, False
+    parsed = _parse_bool(val)
+    if parsed is not None:
+        return parsed, False
+    return True, True
+
+
+def _path_parts_count(path_str: str) -> int:
+    if os.path.sep == "\\":
+        return len(PureWindowsPath(path_str).parts)
+    return len(Path(path_str).parts)
+
+
 def _parse_privacy_mode(val: Any) -> str | None:
     if not isinstance(val, str):
         return None
@@ -809,6 +827,39 @@ def _parse_privacy_mode(val: Any) -> str | None:
     if low in ("full", "metadata_only"):
         return low
     return None
+
+
+def _rule_restrictiveness(entry: Mapping[str, Any]) -> tuple[int, int, int]:
+    """Returns fail-closed restrictiveness rank for disjoint-space rule conflicts."""
+    en = _parse_bool(entry.get("enabled"))
+    dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
+    pm = _parse_privacy_mode(entry.get("privacy_mode"))
+    return (
+        1 if en is False else 0,
+        1 if (dr_mal or dr_val is True) else 0,
+        1 if pm == "metadata_only" else 0,
+    )
+
+
+def _select_project_rule(
+    best_real: tuple[str, str, dict[str, Any], bool, bool] | None,
+    best_lex: tuple[str, str, dict[str, Any], bool, bool] | None,
+) -> tuple[str, str, dict[str, Any]] | None:
+    """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
+    if best_real is None and best_lex is None:
+        return None
+    if best_real is None:
+        assert best_lex is not None
+        return best_lex[0], best_lex[1], best_lex[2]
+    if best_lex is None or best_real[0] == best_lex[0]:
+        return best_real[0], best_real[1], best_real[2]
+    if best_lex[4]:
+        return best_real[0], best_real[1], best_real[2]
+    if best_real[3]:
+        return best_lex[0], best_lex[1], best_lex[2]
+    if _rule_restrictiveness(best_lex[2]) > _rule_restrictiveness(best_real[2]):
+        return best_lex[0], best_lex[1], best_lex[2]
+    return best_real[0], best_real[1], best_real[2]
 
 
 _BOOL_CFG_KEYS = frozenset({
@@ -899,8 +950,14 @@ def _resolve_config(
                         )
                     continue
                 if key == "dry_run":
-                    b = _parse_bool(val)
-                    if b is True:
+                    b, malformed = _parse_dry_run(val)
+                    if malformed:
+                        cfg.dry_run = True
+                        cfg.warnings.append(
+                            "Invalid workspace-local dry_run value: failing closed with dry_run=true"
+                        )
+                        applied = True
+                    elif b is True:
                         cfg.dry_run = True
                         applied = True
                     elif b is False and cfg.dry_run:
@@ -929,6 +986,31 @@ def _resolve_config(
                 elif parts:
                     cfg.access_token_command = parts
                     cfg.access_token_command_malformed = False
+                    applied = True
+            elif key == "dry_run":
+                b, malformed = _parse_dry_run(val)
+                if malformed:
+                    cfg.dry_run = True
+                    if label == "env":
+                        cfg.warnings.append(
+                            "Invalid BQAA_DRY_RUN value: failing closed with dry_run=true"
+                        )
+                    else:
+                        layer_label = (
+                            "global:defaults"
+                            if label.startswith("global:defaults:")
+                            else (
+                                "global:project"
+                                if label.startswith("global:project:")
+                                else label
+                            )
+                        )
+                        cfg.warnings.append(
+                            f"Invalid dry_run value in {layer_label}: failing closed with dry_run=true"
+                        )
+                    applied = True
+                elif b is not None:
+                    cfg.dry_run = b
                     applied = True
             elif key in _BOOL_CFG_KEYS:
                 b = _parse_bool(val)
@@ -967,9 +1049,11 @@ def _resolve_config(
                     cfg.state_dir = _expand_user_path(val.strip(), active_env)
                     applied = True
             elif key == "http_endpoint":
-                if isinstance(val, str) and val.strip():
-                    cfg.http_endpoint = val.strip().rstrip("/")
-                    applied = True
+                if isinstance(val, str):
+                    cleaned_ep = val.strip().rstrip("/")
+                    if cleaned_ep:
+                        cfg.http_endpoint = cleaned_ep
+                        applied = True
             elif key in _INT_CFG_BOUNDS:
                 lo, hi = _INT_CFG_BOUNDS[key]
                 iv = _parse_int(val, minimum=lo, maximum=hi)
@@ -1034,8 +1118,13 @@ def _resolve_config(
         val = active_env.get(env_key, "").strip()
         if val and attr not in env_layer:
             env_layer[attr] = val
+    if "BQAA_DRY_RUN" in active_env:
+        dr_val, dr_malformed = _parse_dry_run(active_env["BQAA_DRY_RUN"])
+        if dr_malformed:
+            env_layer["dry_run"] = active_env["BQAA_DRY_RUN"]
+        elif dr_val is not None:
+            env_layer["dry_run"] = dr_val
     for env_key, attr in (
-        ("BQAA_DRY_RUN", "dry_run"),
         ("BQAA_AUTO_CREATE_TABLE", "auto_create_table"),
         ("BQAA_RECORD_HOSTNAME", "record_hostname"),
     ):
@@ -1065,12 +1154,14 @@ def _resolve_config(
     if env_layer:
         _apply_layer(env_layer, "env")
 
-    # Longest matching global project prefix (lexical + realpath, matching config.py).
+    # Longest matching global project prefix (same-space canonical/lexical specificity +
+    # fail-closed disjoint-space tiebreak, matching config.py).
     ws_norm = os.path.normpath(os.path.abspath(str(workspace)))
     ws_real = os.path.normpath(os.path.realpath(ws_norm))
-    best_rank: tuple[int, int] = (-1, -1)
-    best_prefix = ""
-    best_rule: Mapping[str, Any] | None = None
+    best_real: tuple[str, str, dict[str, Any], bool, bool] | None = None
+    best_real_rank: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -1)
+    best_lex: tuple[str, str, dict[str, Any], bool, bool] | None = None
+    best_lex_rank: tuple[int, int, int] = (-1, -1, -1)
 
     for raw_prefix, rule in projects.items():
         if not isinstance(raw_prefix, str) or not raw_prefix.strip():
@@ -1081,12 +1172,36 @@ def _resolve_config(
             os.path.abspath(_expand_user_path(raw_prefix, active_env))
         )
         prefix_real = os.path.normpath(os.path.realpath(prefix_norm))
-        if _is_path_within(ws_norm, prefix_norm) or _is_path_within(ws_real, prefix_real):
-            rank = (len(Path(prefix_norm).parts), len(prefix_norm))
-            if rank > best_rank:
-                best_rank = rank
-                best_prefix = prefix_norm
-                best_rule = rule
+        matched_direct = _is_path_within(ws_norm, prefix_norm)
+        matched_real = _is_path_within(ws_real, prefix_real)
+        if not (matched_direct or matched_real):
+            continue
+        norm_case = os.path.normcase(prefix_norm)
+        if matched_real:
+            real_case = os.path.normcase(prefix_real)
+            real_rank = (
+                _path_parts_count(real_case),
+                len(real_case),
+                int(matched_direct),
+                _path_parts_count(norm_case),
+                len(norm_case),
+            )
+            if real_rank > best_real_rank:
+                best_real_rank = real_rank
+                best_real = (raw_prefix, prefix_norm, rule, matched_direct, matched_real)
+        if matched_direct:
+            lex_rank = (
+                _path_parts_count(norm_case),
+                len(norm_case),
+                int(matched_real),
+            )
+            if lex_rank > best_lex_rank:
+                best_lex_rank = lex_rank
+                best_lex = (raw_prefix, prefix_norm, rule, matched_direct, matched_real)
+
+    winner = _select_project_rule(best_real, best_lex)
+    best_prefix = winner[1] if winner is not None else ""
+    best_rule: Mapping[str, Any] | None = winner[2] if winner is not None else None
     enabled_overridden_by_project = False
     if best_rule is not None:
         if _parse_bool(best_rule.get("enabled")) is not None:
@@ -1411,15 +1526,25 @@ def _cmd_projects(args: argparse.Namespace) -> int:
         })
 
     local_cfg_path = None
+    warnings: list[str] = []
     for rel_cand in _WORKSPACE_LOCAL_CANDIDATES:
         if _workspace_candidate_present(workspace, rel_cand):
             cand = workspace / rel_cand
+            parsed_local: Any = None
             try:
                 _refuse_workspace_symlinks(workspace, rel_cand)
-                if _read_workspace_local_bytes(workspace, rel_cand) is not None:
-                    local_cfg_path = str(cand)
-            except (OSError, ValueError):
+                raw_local = _read_workspace_local_bytes(workspace, rel_cand)
+                if raw_local is not None:
+                    parsed_local = json.loads(raw_local.decode("utf-8"))
+            except (OSError, ValueError, RecursionError):
                 pass
+            if isinstance(parsed_local, dict):
+                local_cfg_path = str(cand)
+            else:
+                warnings.append(
+                    "Disabled telemetry for workspace: unreadable or refused workspace config "
+                    f"{rel_cand}"
+                )
             break
 
     defaults_out = dict(defaults)
@@ -1433,6 +1558,7 @@ def _cmd_projects(args: argparse.Namespace) -> int:
         "projects": rows,
         "active_workspace": str(workspace),
         "active_workspace_local_config": local_cfg_path,
+        "warnings": warnings,
     }
     lines = [f"Global config: {cfg_path}"]
     if not rows:
@@ -1445,6 +1571,8 @@ def _cmd_projects(args: argparse.Namespace) -> int:
         )
     if local_cfg_path:
         lines.append(f"Active workspace local config: {local_cfg_path}")
+    for w in warnings:
+        lines.append(f"  warning     : {_sanitize_terminal_text(w)}")
     _emit(payload, as_json=bool(args.json), text_lines=lines)
     return 0
 

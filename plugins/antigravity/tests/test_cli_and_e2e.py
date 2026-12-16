@@ -2635,7 +2635,12 @@ class CliAndE2ETests(unittest.TestCase):
                 ["projects", "--workspace", str(ws_junc), "--config", str(self.config_path), "--json"]
             )
         self.assertEqual(rc_j, 0, out_j + err_j)
-        self.assertIsNone(json.loads(out_j)["active_workspace_local_config"])
+        payload_j = json.loads(out_j)
+        self.assertIsNone(payload_j["active_workspace_local_config"])
+        self.assertTrue(
+            any("unreadable or refused workspace config" in w for w in payload_j.get("warnings", [])),
+            payload_j,
+        )
 
         # (b) Real symlinked .agents directory across both dir_fd and non-dir_fd branches.
         ws = self.root / "work" / "repo-projects-sym"
@@ -2656,6 +2661,71 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertEqual(rc, 0, out + err)
                 payload = json.loads(out)
                 self.assertIsNone(payload["active_workspace_local_config"])
+                self.assertTrue(
+                    any("unreadable or refused workspace config" in w for w in payload.get("warnings", [])),
+                    payload,
+                )
+
+    def test_projects_command_surfaces_refusal_warnings_for_non_regular_oversized_and_malformed_configs(
+        self,
+    ) -> None:
+        # (a) Malformed JSON, non-object JSON, deeply nested JSON, directory, and >1 MiB
+        #     workspace configs MUST NOT be reported as active and MUST surface refusal warnings
+        #     in both --json and text output (without falling through to .bqaa.json).
+        cases: list[tuple[str, Any]] = [
+            ("malformed_json", "{not valid json"),
+            ("non_object_json", json.dumps(["not", "an", "object"])),
+            ("deeply_nested_json", ("[" * 200_000) + ("]" * 200_000)),
+            ("oversized_json", json.dumps({"agy_project": "big"}) + (" " * (1_048_576 + 64))),
+            ("directory_instead_of_file", None),
+        ]
+        for label, content in cases:
+            with self.subTest(case=label):
+                ws = self.root / "work" / f"repo-projects-refuse-{label}"
+                (ws / ".agents").mkdir(parents=True)
+                (ws / ".bqaa.json").write_text(
+                    json.dumps({"agy_project": "shadowed-fallback"}), encoding="utf-8"
+                )
+                target = ws / ".agents" / "bqaa.json"
+                if content is None:
+                    target.mkdir()
+                else:
+                    target.write_text(content, encoding="utf-8")
+
+                rc_j, out_j, err_j = self._main_in_process(
+                    ["projects", "--workspace", str(ws), "--config", str(self.config_path), "--json"]
+                )
+                self.assertEqual(rc_j, 0, out_j + err_j)
+                payload = json.loads(out_j)
+                self.assertIsNone(payload["active_workspace_local_config"])
+                self.assertTrue(
+                    any(
+                        "unreadable or refused workspace config .agents/bqaa.json" in w
+                        for w in payload.get("warnings", [])
+                    ),
+                    payload,
+                )
+
+                rc_t, out_t, err_t = self._main_in_process(
+                    ["projects", "--workspace", str(ws), "--config", str(self.config_path)]
+                )
+                self.assertEqual(rc_t, 0, out_t + err_t)
+                self.assertNotIn("Active workspace local config:", out_t)
+                self.assertIn("warning", out_t)
+                self.assertIn("unreadable or refused workspace config .agents/bqaa.json", out_t)
+
+        # (b) Positive control: valid regular workspace JSON reports path with no warnings.
+        ws_ok = self.root / "work" / "repo-projects-valid-local"
+        (ws_ok / ".agents").mkdir(parents=True)
+        ok_path = ws_ok / ".agents" / "bqaa.json"
+        ok_path.write_text(json.dumps({"agy_project": "valid-local"}), encoding="utf-8")
+        rc_ok, out_ok, err_ok = self._main_in_process(
+            ["projects", "--workspace", str(ws_ok), "--config", str(self.config_path), "--json"]
+        )
+        self.assertEqual(rc_ok, 0, out_ok + err_ok)
+        payload_ok = json.loads(out_ok)
+        self.assertEqual(payload_ok["active_workspace_local_config"], str(ok_path))
+        self.assertEqual(payload_ok["warnings"], [])
 
     def test_status_strips_terminal_escape_sequences_in_warnings(self) -> None:
         esc_ws = self.root / "work" / "esc-repo"

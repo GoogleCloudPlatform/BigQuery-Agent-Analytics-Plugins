@@ -1036,15 +1036,15 @@ def resolve_api_base(
     env: Mapping[str, str] | None = None,
 ) -> str:
     """Resolve the BigQuery REST v2 base URL."""
-    if api_base and api_base.strip():
+    if api_base and api_base.strip().rstrip("/"):
         return _normalize_api_base(api_base)
     active_env = env if env is not None else os.environ
     for env_key in ("BQAA_BIGQUERY_API_BASE", "BQAA_HTTP_ENDPOINT"):
-        env_ep = active_env.get(env_key, "").strip()
+        env_ep = active_env.get(env_key, "").strip().rstrip("/")
         if env_ep:
             return _normalize_api_base(env_ep)
     cfg_ep = getattr(cfg, "http_endpoint", None) if cfg is not None else None
-    if isinstance(cfg_ep, str) and cfg_ep.strip():
+    if isinstance(cfg_ep, str) and cfg_ep.strip().rstrip("/"):
         return _normalize_api_base(cfg_ep)
     return DEFAULT_API_BASE
 

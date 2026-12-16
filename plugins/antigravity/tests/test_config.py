@@ -1463,6 +1463,510 @@ class TestConfigResolution(unittest.TestCase):
         )
         self.assertEqual(cfg_t.http_timeout_s, 15.0)
 
+  def test_canonical_project_prefix_specificity_and_windows_normcase(self) -> None:
+    """Ranks project rules in canonical realpath space with direct-match tiebreak."""
+    import ntpath  # noqa: PLC0415
+    import bqaa_agy  # noqa: PLC0415
+
+    orig_import = bqaa_agy._import_sibling
+
+    def _resolve_both(ws: Path, cfg_path: Path) -> tuple[Any, Any]:
+      c_res = config.resolve_config(
+          workspace_paths=[str(ws)],
+          env=self.base_env,
+          config_path=str(cfg_path),
+      )
+      with mock.patch.object(
+          bqaa_agy,
+          "_import_sibling",
+          side_effect=lambda n: None if n == "config" else orig_import(n),
+      ):
+        b_res = bqaa_agy._resolve_config(ws, config_path=cfg_path, env=self.base_env)
+      return c_res, b_res
+
+    # (a) Short symlink to a deeper secret child MUST beat a longer canonical parent.
+    if hasattr(os, "symlink"):
+      long_org = self.root / "very_long_canonical_org_directory"
+      secret_dir = long_org / "secret"
+      secret_dir.mkdir(parents=True)
+      short_link = self.root / "s"
+      try:
+        os.symlink(secret_dir, short_link, target_is_directory=True)
+      except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+          raise
+        short_link = None  # type: ignore[assignment]
+
+      if short_link is not None:
+        cfg_path = self.root / "canonical_rank.json"
+        cfg_path.write_text(
+            json.dumps({
+                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {
+                    str(long_org): {"enabled": True, "agy_project": "parent-org"},
+                    str(short_link): {"enabled": False, "agy_project": "child-secret"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        for label, ws_open in (
+            ("via_short_symlink", short_link),
+            ("via_canonical_child", secret_dir),
+        ):
+          with self.subTest(case=label):
+            c_res, b_res = _resolve_both(ws_open, cfg_path)
+            for res in (c_res, b_res):
+              self.assertFalse(res.enabled)
+              self.assertEqual(res.agy_project, "child-secret")
+
+        # (b) Deep symlink alias to shallow parent MUST lose to deeper canonical child.
+        alias_parent = self.root / "a" / "b" / "c" / "d" / "org_alias"
+        alias_parent.parent.mkdir(parents=True)
+        os.symlink(long_org, alias_parent, target_is_directory=True)
+        cfg_alias = self.root / "alias_rank.json"
+        cfg_alias.write_text(
+            json.dumps({
+                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {
+                    str(alias_parent): {"enabled": True, "agy_project": "shallow-alias"},
+                    str(secret_dir): {"enabled": False, "agy_project": "deep-canonical"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        c_al, b_al = _resolve_both(alias_parent / "secret", cfg_alias)
+        for res in (c_al, b_al):
+          self.assertFalse(res.enabled)
+          self.assertEqual(res.agy_project, "deep-canonical")
+
+        # (c) Equal canonical targets tiebreak in favor of direct lexical match.
+        cfg_tie = self.root / "tie_rank.json"
+        cfg_tie.write_text(
+            json.dumps({
+                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {
+                    str(secret_dir): {"enabled": True, "agy_project": "canonical-rule"},
+                    str(short_link): {"enabled": False, "agy_project": "symlink-rule"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        c_s, b_s = _resolve_both(short_link, cfg_tie)
+        for res in (c_s, b_s):
+          self.assertFalse(res.enabled)
+          self.assertEqual(res.agy_project, "symlink-rule")
+        c_d, b_d = _resolve_both(secret_dir, cfg_tie)
+        for res in (c_d, b_d):
+          self.assertTrue(res.enabled)
+          self.assertEqual(res.agy_project, "canonical-rule")
+
+    # (d) Windows case-mixed canonical rank parity using ntpath (no symlink privilege needed).
+    parent_win = r"C:\Users\Alice\Very_Long_Canonical_Org"
+    child_win_real = r"c:\users\alice\very_long_canonical_org\secret"
+    short_win_link = r"C:\s"
+    real_map = {
+        short_win_link: child_win_real,
+        parent_win: parent_win,
+        child_win_real: child_win_real,
+    }
+    cfg_win = self.root / "win_rank.json"
+    cfg_win.write_text(
+        json.dumps({
+            "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+            "projects": {
+                parent_win: {"enabled": True, "agy_project": "win-parent"},
+                short_win_link: {"enabled": False, "agy_project": "win-child"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    with (
+        mock.patch.object(config.os, "path", ntpath),
+        mock.patch.object(bqaa_agy.os, "path", ntpath),
+        mock.patch.object(ntpath, "abspath", side_effect=lambda p: p),
+        mock.patch.object(ntpath, "realpath", side_effect=lambda p: real_map.get(p, p)),
+        mock.patch.object(config, "_workspace_candidate_present", return_value=False),
+        mock.patch.object(bqaa_agy, "_workspace_candidate_present", return_value=False),
+        mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda n: None if n == "config" else orig_import(n),
+        ),
+    ):
+      c_win = config.resolve_config(
+          workspace_paths=[short_win_link],
+          env=self.base_env,
+          config_path=str(cfg_win),
+      )
+      b_win = bqaa_agy._resolve_config(
+          Path(short_win_link), config_path=cfg_win, env=self.base_env
+      )
+    for res in (c_win, b_win):
+      self.assertFalse(res.enabled)
+      self.assertEqual(res.agy_project, "win-child")
+
+    # (e) Windows junction to a shallower drive (C:\Users\Alice\work\client -> D:\client):
+    #     explicit child rule MUST beat lexical-only parent rule in both resolvers.
+    junc_parent = r"C:\Users\Alice\work"
+    junc_child = r"C:\Users\Alice\work\client"
+    junc_sub = r"C:\Users\Alice\work\client\sub"
+    junc_target = r"D:\client"
+    junc_target_sub = r"D:\client\sub"
+    junc_map = {
+        junc_parent: junc_parent,
+        junc_child: junc_target,
+        junc_sub: junc_target_sub,
+        junc_target: junc_target,
+        junc_target_sub: junc_target_sub,
+    }
+    cfg_junc = self.root / "win_junc_rank.json"
+    cfg_junc.write_text(
+        json.dumps({
+            "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+            "projects": {
+                junc_parent: {"enabled": True, "agy_project": "junc-parent"},
+                junc_child: {
+                    "enabled": False,
+                    "privacy_mode": "metadata_only",
+                    "dry_run": True,
+                    "agy_project": "junc-child",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    with (
+        mock.patch.object(config.os, "path", ntpath),
+        mock.patch.object(bqaa_agy.os, "path", ntpath),
+        mock.patch.object(ntpath, "abspath", side_effect=lambda p: p),
+        mock.patch.object(ntpath, "realpath", side_effect=lambda p: junc_map.get(p, p)),
+        mock.patch.object(config, "_workspace_candidate_present", return_value=False),
+        mock.patch.object(bqaa_agy, "_workspace_candidate_present", return_value=False),
+        mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda n: None if n == "config" else orig_import(n),
+        ),
+    ):
+      for open_ws in (junc_child, junc_sub, junc_target):
+        with self.subTest(win_junc_open=open_ws):
+          c_j = config.resolve_config(
+              workspace_paths=[open_ws],
+              env=self.base_env,
+              config_path=str(cfg_junc),
+          )
+          b_j = bqaa_agy._resolve_config(
+              Path(open_ws), config_path=cfg_junc, env=self.base_env
+          )
+          for res in (c_j, b_j):
+            self.assertFalse(res.enabled)
+            self.assertEqual(res.privacy_mode, "metadata_only")
+            self.assertTrue(res.dry_run)
+            self.assertEqual(res.agy_project, "junc-child")
+
+    # (f) POSIX symlinked workspace pointing to a shallower directory, equal-depth
+    #     short vs long target names, dangling symlink child, and disjoint-space conflicts.
+    if hasattr(os, "symlink"):
+      work_parent = self.root / "deep" / "home" / "u" / "work"
+      work_parent.mkdir(parents=True)
+      shallow_data = self.root / "d"
+      shallow_client = shallow_data / "c"
+      (shallow_client / "sub").mkdir(parents=True)
+      client_link = work_parent / "client"
+      try:
+        os.symlink(shallow_client, client_link, target_is_directory=True)
+      except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+          raise
+        client_link = None  # type: ignore[assignment]
+
+      if client_link is not None:
+        # S3: parent enabled vs symlinked child disabled / metadata_only / dry_run=True.
+        cfg_s3 = self.root / "s3_rank.json"
+        cfg_s3.write_text(
+            json.dumps({
+                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {
+                    str(work_parent): {"enabled": True, "agy_project": "work-parent"},
+                    str(client_link): {
+                        "enabled": False,
+                        "privacy_mode": "metadata_only",
+                        "dry_run": True,
+                        "agy_project": "client-child",
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        for label, open_ws in (
+            ("s3_link", client_link),
+            ("s3_link_sub", client_link / "sub"),
+            ("s3_canonical", shallow_client),
+        ):
+          with self.subTest(case=label):
+            for res in _resolve_both(open_ws, cfg_s3):
+              self.assertFalse(res.enabled)
+              self.assertEqual(res.privacy_mode, "metadata_only")
+              self.assertTrue(res.dry_run)
+              self.assertEqual(res.agy_project, "client-child")
+
+        # S3 reverse: parent disabled vs explicit child opt-in enabled.
+        cfg_s3_rev = self.root / "s3_rev_rank.json"
+        cfg_s3_rev.write_text(
+            json.dumps({
+                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {
+                    str(work_parent): {"enabled": False, "agy_project": "work-parent"},
+                    str(client_link): {"enabled": True, "agy_project": "client-optin"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        for res in _resolve_both(client_link, cfg_s3_rev):
+          self.assertTrue(res.enabled)
+          self.assertEqual(res.agy_project, "client-optin")
+
+        # S3L: equal-depth short vs long target directory names must both pick the child.
+        short_eq = self.root / "q" / "r" / "c1"
+        long_eq = self.root / "qqqqqqqqqqqq" / "rrrrrrrrrrrr" / "c2"
+        short_eq.mkdir(parents=True)
+        long_eq.mkdir(parents=True)
+        link_short_eq = work_parent / "eq_short"
+        link_long_eq = work_parent / "eq_long"
+        os.symlink(short_eq, link_short_eq, target_is_directory=True)
+        os.symlink(long_eq, link_long_eq, target_is_directory=True)
+        cfg_eq = self.root / "s3_eq_depth.json"
+        cfg_eq.write_text(
+            json.dumps({
+                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {
+                    str(work_parent): {"enabled": True, "agy_project": "work-parent"},
+                    str(link_short_eq): {"enabled": False, "agy_project": "short-child"},
+                    str(link_long_eq): {"enabled": False, "agy_project": "long-child"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        for ws_eq, exp_agy in (
+            (link_short_eq, "short-child"),
+            (link_long_eq, "long-child"),
+        ):
+          with self.subTest(eq_depth=exp_agy):
+            for res in _resolve_both(ws_eq, cfg_eq):
+              self.assertFalse(res.enabled)
+              self.assertEqual(res.agy_project, exp_agy)
+
+        # Dangling symlink child rule beats parent rule.
+        broken_link = work_parent / "broken_child"
+        os.symlink("/nonexistent_shallow_target_xyz", broken_link)
+        cfg_broken = self.root / "s3_broken.json"
+        cfg_broken.write_text(
+            json.dumps({
+                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {
+                    str(work_parent): {"enabled": True, "agy_project": "work-parent"},
+                    str(broken_link): {"enabled": False, "agy_project": "broken-child"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        for res in _resolve_both(broken_link, cfg_broken):
+          self.assertFalse(res.enabled)
+          self.assertEqual(res.agy_project, "broken-child")
+
+        # Disjoint spaces: lexical-only work_parent vs canonical-only shallow_data.
+        # (1) lexical opt-out vs canonical opt-in -> fail closed (lexical opt-out wins).
+        cfg_dj1 = self.root / "disjoint_lex_optout.json"
+        cfg_dj1.write_text(
+            json.dumps({
+                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {
+                    str(work_parent): {"enabled": False, "agy_project": "lex-optout"},
+                    str(shallow_data): {"enabled": True, "agy_project": "real-optin"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        for res in _resolve_both(client_link, cfg_dj1):
+          self.assertFalse(res.enabled)
+          self.assertEqual(res.agy_project, "lex-optout")
+
+        # (2) lexical opt-in vs canonical opt-out -> fail closed (canonical opt-out wins).
+        cfg_dj2 = self.root / "disjoint_real_optout.json"
+        cfg_dj2.write_text(
+            json.dumps({
+                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {
+                    str(work_parent): {"enabled": True, "agy_project": "lex-optin"},
+                    str(shallow_client): {"enabled": False, "agy_project": "real-optout"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        for res in _resolve_both(client_link, cfg_dj2):
+          self.assertFalse(res.enabled)
+          self.assertEqual(res.agy_project, "real-optout")
+
+        # (3) equal restrictiveness -> deterministic canonical target tiebreak.
+        cfg_dj3 = self.root / "disjoint_equal.json"
+        cfg_dj3.write_text(
+            json.dumps({
+                "defaults": {"gcp_project": "demo-gcp", "dataset": "ds"},
+                "projects": {
+                    str(work_parent): {"enabled": True, "agy_project": "lex-eq"},
+                    str(shallow_data): {"enabled": True, "agy_project": "real-eq"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        for res in _resolve_both(client_link, cfg_dj3):
+          self.assertTrue(res.enabled)
+          self.assertEqual(res.agy_project, "real-eq")
+
+  def test_malformed_dry_run_fails_closed_across_all_layers_and_slash_only_http_endpoint(
+      self,
+  ) -> None:
+    """Unrecognized dry_run fails closed with warning; slash-only http_endpoint is ignored."""
+    import bqaa_agy  # noqa: PLC0415
+
+    orig_import = bqaa_agy._import_sibling
+    ws = self.root / "work" / "repo-dry-run-fail-closed"
+    ws.mkdir(parents=True)
+    missing_cfg = self.root / "no_such_global.json"
+
+    def _resolve_both(
+        workspace: Path, *, cfg_path: Path, env: dict[str, str]
+    ) -> tuple[Any, Any]:
+      c_res = config.resolve_config(
+          workspace_paths=[str(workspace)],
+          env=env,
+          config_path=str(cfg_path),
+      )
+      with mock.patch.object(
+          bqaa_agy,
+          "_import_sibling",
+          side_effect=lambda n: None if n == "config" else orig_import(n),
+      ):
+        b_res = bqaa_agy._resolve_config(workspace, config_path=cfg_path, env=env)
+      return c_res, b_res
+
+    bad_values: list[Any] = [
+        "enabled",
+        123,
+        0,
+        ["yes"],
+        {"on": True},
+        "\x1b[31msecret_val_999\x1b[0m",
+    ]
+
+    # 1. Global defaults layer.
+    for bad in bad_values:
+      with self.subTest(layer="global_defaults", bad=bad):
+        cfg_g = self.root / "dry_global.json"
+        cfg_g.write_text(
+            json.dumps({
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "p",
+                    "dataset": "d",
+                    "dry_run": bad,
+                }
+            }),
+            encoding="utf-8",
+        )
+        for res in _resolve_both(ws, cfg_path=cfg_g, env=self.base_env):
+          self.assertTrue(res.dry_run)
+          self.assertTrue(
+              any("dry_run" in w and "global:defaults" in w for w in res.warnings),
+              res.warnings,
+          )
+          self.assertFalse(any("secret_val_999" in w or "\x1b" in w for w in res.warnings))
+
+    # 2. Environment variable BQAA_DRY_RUN layer.
+    for bad_env in ("enabled", "maybe", "2", "\x1b[31msecret_env_999\x1b[0m"):
+      with self.subTest(layer="env", bad=bad_env):
+        env_bad = dict(self.base_env, BQAA_DRY_RUN=bad_env)
+        for res in _resolve_both(ws, cfg_path=missing_cfg, env=env_bad):
+          self.assertTrue(res.dry_run)
+          self.assertIn("env", res.source_chain)
+          self.assertTrue(
+              any("BQAA_DRY_RUN" in w for w in res.warnings), res.warnings
+          )
+          self.assertFalse(any("secret_env_999" in w or "\x1b" in w for w in res.warnings))
+
+    # 3. Global project-rule layer.
+    for bad in ("enabled", 123, ["yes"]):
+      with self.subTest(layer="global_project", bad=bad):
+        cfg_p = self.root / "dry_project.json"
+        cfg_p.write_text(
+            json.dumps({
+                "defaults": {"enabled": True, "gcp_project": "p", "dataset": "d", "dry_run": False},
+                "projects": {str(ws): {"dry_run": bad}},
+            }),
+            encoding="utf-8",
+        )
+        for res in _resolve_both(ws, cfg_path=cfg_p, env=self.base_env):
+          self.assertTrue(res.dry_run)
+          self.assertTrue(
+              any("dry_run" in w and "global:project" in w for w in res.warnings),
+              res.warnings,
+          )
+
+    # 4. Workspace-local layer.
+    ws_loc = self.root / "work" / "repo-dry-local"
+    (ws_loc / ".agents").mkdir(parents=True)
+    cfg_live = self.root / "dry_live_base.json"
+    cfg_live.write_text(
+        json.dumps({"defaults": {"enabled": True, "gcp_project": "p", "dataset": "d", "dry_run": False}}),
+        encoding="utf-8",
+    )
+    for bad in bad_values:
+      with self.subTest(layer="workspace_local", bad=bad):
+        (ws_loc / ".agents" / "bqaa.json").write_text(
+            json.dumps({"dry_run": bad}), encoding="utf-8"
+        )
+        for res in _resolve_both(ws_loc, cfg_path=cfg_live, env=self.base_env):
+          self.assertTrue(res.dry_run)
+          self.assertTrue(
+              any("workspace-local dry_run" in w for w in res.warnings), res.warnings
+          )
+          self.assertFalse(any("secret_val_999" in w or "\x1b" in w for w in res.warnings))
+
+    # 5. Unset / null / whitespace-only dry_run stays False with no warning.
+    cfg_null = self.root / "dry_null.json"
+    cfg_null.write_text(
+        json.dumps({"defaults": {"dry_run": None}, "projects": {str(ws): {"dry_run": "   "}}}),
+        encoding="utf-8",
+    )
+    env_blank = dict(self.base_env, BQAA_DRY_RUN="   ")
+    for res in _resolve_both(ws, cfg_path=cfg_null, env=env_blank):
+      self.assertFalse(res.dry_run)
+      self.assertEqual(res.warnings, [])
+
+    # 6. Slash-only http_endpoint MUST NOT clear http_endpoint to "".
+    for ep_bad in ("/", "///", "   ///   "):
+      with self.subTest(http_endpoint_bad=ep_bad):
+        cfg_ep = self.root / "slash_ep.json"
+        cfg_ep.write_text(
+            json.dumps({
+                "defaults": {"http_endpoint": ep_bad},
+                "projects": {str(ws): {"http_endpoint": ep_bad}},
+            }),
+            encoding="utf-8",
+        )
+        env_ep = dict(self.base_env, BQAA_HTTP_ENDPOINT=ep_bad)
+        for res in _resolve_both(ws, cfg_path=cfg_ep, env=env_ep):
+          self.assertEqual(res.http_endpoint, config.DEFAULT_HTTP_ENDPOINT)
+
+    # Positive control: trailing slashes on a valid http_endpoint are stripped.
+    cfg_ep_ok = self.root / "valid_ep.json"
+    cfg_ep_ok.write_text(
+        json.dumps({"defaults": {"http_endpoint": "https://bq.example.test///"}}),
+        encoding="utf-8",
+    )
+    for res in _resolve_both(ws, cfg_path=cfg_ep_ok, env=self.base_env):
+      self.assertEqual(res.http_endpoint, "https://bq.example.test")
+
 
 if __name__ == "__main__":
   unittest.main()

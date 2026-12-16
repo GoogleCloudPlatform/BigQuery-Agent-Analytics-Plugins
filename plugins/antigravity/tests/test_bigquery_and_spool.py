@@ -948,6 +948,150 @@ class BigQueryRestAndDrainerTests(unittest.TestCase):
                         client.token_provider.get_token()
                     self.assertIn("malformed", str(ctx_raw.exception).lower())
 
+    def test_load_drainer_config_fallback_clamps_and_http_endpoint(self) -> None:
+        """Pins all drainer._load_drainer_config fallback defaults, clamps, and endpoint parsing."""
+        root = Path(self.tmp.name)
+        orig_import = drainer._import_sibling
+
+        def _without_config(name: str) -> Any:
+            return None if name == "config" else orig_import(name)
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("BQAA_ACCESS_TOKEN_COMMAND", "BQAA_HTTP_ENDPOINT", "BQAA_BIGQUERY_API_BASE")
+        }
+
+        def _load(defaults_obj: dict[str, Any], *, extra_env: dict[str, str] | None = None) -> Any:
+            cfg_p = root / "drainer_clamp_cfg.json"
+            cfg_p.write_text(json.dumps({"defaults": defaults_obj}), encoding="utf-8")
+            env_map = dict(clean_env)
+            if extra_env:
+                env_map.update(extra_env)
+            with (
+                mock.patch.object(drainer, "_import_sibling", side_effect=_without_config),
+                mock.patch.dict(os.environ, env_map, clear=True),
+            ):
+                return drainer._load_drainer_config(
+                    config_path=str(cfg_p),
+                    http_timeout=None,
+                    max_retry_age=None,
+                    batch_size=None,
+                    max_batch_bytes=None,
+                )
+
+        # 1. Defaults when omitted.
+        d_def = _load({})
+        self.assertEqual(d_def.http_timeout_s, 15.0)
+        self.assertEqual(d_def.max_retry_age_s, 86_400)
+        self.assertEqual(d_def.batch_size, 200)
+        self.assertEqual(d_def.max_batch_bytes, 3 * 1024 * 1024)
+        self.assertEqual(d_def.http_endpoint, "")
+
+        # 2. Lower clamps.
+        d_lo = _load({
+            "http_timeout_s": 0.001,
+            "max_retry_age_s": 1,
+            "batch_size": 0,
+            "max_batch_bytes": 128,
+        })
+        self.assertEqual(d_lo.http_timeout_s, 0.1)
+        self.assertEqual(d_lo.max_retry_age_s, 60)
+        self.assertEqual(d_lo.batch_size, 1)
+        self.assertEqual(d_lo.max_batch_bytes, 4096)
+
+        # 3. Upper clamps.
+        d_hi = _load({
+            "http_timeout_s": 9999.0,
+            "max_retry_age_s": 99_999_999,
+            "batch_size": 99_999,
+            "max_batch_bytes": 999_999_999,
+        })
+        self.assertEqual(d_hi.http_timeout_s, 300.0)
+        self.assertEqual(d_hi.max_retry_age_s, 7 * 86_400)
+        self.assertEqual(d_hi.batch_size, 5000)
+        self.assertEqual(d_hi.max_batch_bytes, 10 * 1024 * 1024)
+
+        # 4. In-range pass-through.
+        d_mid = _load({
+            "http_timeout_s": 42.5,
+            "max_retry_age_s": 3600,
+            "batch_size": 250,
+            "max_batch_bytes": 2 * 1024 * 1024,
+            "http_endpoint": "https://bq.example.test///",
+        })
+        self.assertEqual(d_mid.http_timeout_s, 42.5)
+        self.assertEqual(d_mid.max_retry_age_s, 3600)
+        self.assertEqual(d_mid.batch_size, 250)
+        self.assertEqual(d_mid.max_batch_bytes, 2 * 1024 * 1024)
+        self.assertEqual(d_mid.http_endpoint, "https://bq.example.test")
+
+        # 5. Booleans, strings, non-finite floats, and slash-only endpoints are ignored.
+        d_bad = _load(
+            {
+                "http_timeout_s": True,
+                "max_retry_age_s": False,
+                "batch_size": True,
+                "max_batch_bytes": True,
+                "http_endpoint": "///",
+            },
+            extra_env={"BQAA_HTTP_ENDPOINT": "   ///   "},
+        )
+        self.assertEqual(d_bad.http_timeout_s, 15.0)
+        self.assertEqual(d_bad.max_retry_age_s, 86_400)
+        self.assertEqual(d_bad.batch_size, 200)
+        self.assertEqual(d_bad.max_batch_bytes, 3 * 1024 * 1024)
+        self.assertEqual(d_bad.http_endpoint, "")
+
+        # String timeout and float max_retry_age_s are ignored (type-checked).
+        d_types = _load(
+            {
+                "http_timeout_s": "12.5",
+                "max_retry_age_s": 120.5,
+            },
+            extra_env={"BQAA_BIGQUERY_API_BASE": "https://bq-base.example.test///"},
+        )
+        self.assertEqual(d_types.http_timeout_s, 15.0)
+        self.assertEqual(d_types.max_retry_age_s, 86_400)
+        self.assertEqual(d_types.http_endpoint, "https://bq-base.example.test")
+
+        # bigquery_rest.resolve_api_base ignores slash-only env vars and falls through to cfg.
+        cfg_ep_obj = types.SimpleNamespace(http_endpoint="https://cfg.example.test///")
+        self.assertEqual(
+            bigquery_rest.resolve_api_base(
+                cfg_ep_obj, env={"BQAA_HTTP_ENDPOINT": "///"}
+            ),
+            "https://cfg.example.test/bigquery/v2",
+        )
+        self.assertEqual(
+            bigquery_rest.resolve_api_base(
+                cfg_ep_obj, env={"BQAA_BIGQUERY_API_BASE": "   ///   "}
+            ),
+            "https://cfg.example.test/bigquery/v2",
+        )
+        self.assertEqual(
+            bigquery_rest.resolve_api_base(
+                cfg_ep_obj, api_base="///", env={}
+            ),
+            "https://cfg.example.test/bigquery/v2",
+        )
+
+        # Non-finite timeout strings/floats keep default 15.0.
+        cfg_nan = root / "drainer_nan_cfg.json"
+        cfg_nan.write_text('{"defaults": {"http_timeout_s": NaN}}', encoding="utf-8")
+        with (
+            mock.patch.object(drainer, "_import_sibling", side_effect=_without_config),
+            mock.patch.dict(os.environ, clean_env, clear=True),
+        ):
+            d_nan = drainer._load_drainer_config(
+                config_path=str(cfg_nan),
+                http_timeout=None,
+                max_retry_age=None,
+                batch_size=None,
+                max_batch_bytes=None,
+            )
+        self.assertEqual(d_nan.http_timeout_s, 15.0)
+
     def test_ensure_drainer_fails_closed_on_malformed_access_token_command(
         self,
     ) -> None:

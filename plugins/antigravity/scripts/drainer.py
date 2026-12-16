@@ -1671,6 +1671,8 @@ def _load_drainer_config(
     batch_size: int | None,
     max_batch_bytes: int | None,
 ) -> Any:
+    # Detached drainer resolves global/env defaults without a workspace path;
+    # workspace-local policies are enforced at hook and CLI enqueue time.
     cfg: Any = None
     config_mod = _import_sibling("config")
     if config_mod is not None and callable(getattr(config_mod, "resolve_config", None)):
@@ -1708,7 +1710,9 @@ def _load_drainer_config(
                             cfg.access_token_command = norm_cmd
                             cfg.access_token_command_malformed = False
                     if isinstance(defaults.get("http_endpoint"), str):
-                        cfg.http_endpoint = defaults["http_endpoint"].strip()
+                        cleaned_ep = defaults["http_endpoint"].strip().rstrip("/")
+                        if cleaned_ep:
+                            cfg.http_endpoint = cleaned_ep
                     raw_timeout = defaults.get("http_timeout_s")
                     if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
                         try:
@@ -1738,8 +1742,8 @@ def _load_drainer_config(
                 cfg.access_token_command = norm_cmd
                 cfg.access_token_command_malformed = False
         ep_env = (
-            os.environ.get("BQAA_HTTP_ENDPOINT", "").strip()
-            or os.environ.get("BQAA_BIGQUERY_API_BASE", "").strip()
+            os.environ.get("BQAA_HTTP_ENDPOINT", "").strip().rstrip("/")
+            or os.environ.get("BQAA_BIGQUERY_API_BASE", "").strip().rstrip("/")
         )
         if ep_env:
             cfg.http_endpoint = ep_env

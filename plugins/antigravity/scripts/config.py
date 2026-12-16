@@ -23,7 +23,7 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import stat
@@ -184,6 +184,18 @@ def _parse_bool(value: Any) -> bool | None:
     if low in _FALSY:
       return False
   return None
+
+
+def _parse_dry_run(value: Any) -> tuple[bool | None, bool]:
+  """Parses dry_run, returning (parsed, malformed); non-empty unknown values fail closed."""
+  if value is None:
+    return None, False
+  if isinstance(value, str) and not value.strip():
+    return None, False
+  parsed = _parse_bool(value)
+  if parsed is not None:
+    return parsed, False
+  return True, True
 
 
 def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
@@ -715,6 +727,49 @@ def _is_path_within(candidate: str, prefix: str) -> bool:
     return False
 
 
+def _path_parts_count(path_str: str) -> int:
+  if os.path.sep == "\\":
+    return len(PureWindowsPath(path_str).parts)
+  return len(Path(path_str).parts)
+
+
+def _rule_restrictiveness(entry: Mapping[str, Any]) -> tuple[int, int, int]:
+  """Returns fail-closed restrictiveness rank for disjoint-space rule conflicts."""
+  en = _parse_bool(entry.get("enabled"))
+  dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
+  pm = _parse_privacy_mode(entry.get("privacy_mode"))
+  return (
+      1 if en is False else 0,
+      1 if (dr_mal or dr_val is True) else 0,
+      1 if pm == "metadata_only" else 0,
+  )
+
+
+def _select_project_rule(
+    best_real: tuple[str, str, dict[str, Any], bool, bool] | None,
+    best_lex: tuple[str, str, dict[str, Any], bool, bool] | None,
+) -> tuple[str, str, dict[str, Any]] | None:
+  """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
+  if best_real is None and best_lex is None:
+    return None
+  if best_real is None:
+    assert best_lex is not None
+    return best_lex[0], best_lex[1], best_lex[2]
+  if best_lex is None or best_real[0] == best_lex[0]:
+    return best_real[0], best_real[1], best_real[2]
+  # If both rules matched in canonical space, canonical specificity decides.
+  if best_lex[4]:
+    return best_real[0], best_real[1], best_real[2]
+  # If both rules matched in lexical space, lexical specificity decides.
+  if best_real[3]:
+    return best_lex[0], best_lex[1], best_lex[2]
+  # Truly disjoint spaces (best_real matched only canonically, best_lex only lexically):
+  # prefer the more restrictive / fail-closed policy, breaking equal ties to canonical target.
+  if _rule_restrictiveness(best_lex[2]) > _rule_restrictiveness(best_real[2]):
+    return best_lex[0], best_lex[1], best_lex[2]
+  return best_real[0], best_real[1], best_real[2]
+
+
 def _match_project_rule(
     projects: Mapping[str, Any],
     primary_workspace: str,
@@ -725,9 +780,10 @@ def _match_project_rule(
   ws_norm = _normalize_path(primary_workspace, env)
   ws_real = os.path.normpath(os.path.realpath(ws_norm))
 
-  best_key: str | None = None
-  best_val: dict[str, Any] | None = None
-  best_rank: tuple[int, int] = (-1, -1)
+  best_real: tuple[str, str, dict[str, Any], bool, bool] | None = None
+  best_real_rank: tuple[int, int, int, int, int] = (-1, -1, -1, -1, -1)
+  best_lex: tuple[str, str, dict[str, Any], bool, bool] | None = None
+  best_lex_rank: tuple[int, int, int] = (-1, -1, -1)
 
   for raw_prefix, entry in projects.items():
     if not isinstance(raw_prefix, str) or not raw_prefix.strip():
@@ -736,18 +792,36 @@ def _match_project_rule(
       continue
     prefix_norm = _normalize_path(raw_prefix, env)
     prefix_real = os.path.normpath(os.path.realpath(prefix_norm))
-    if _is_path_within(ws_norm, prefix_norm) or _is_path_within(
-        ws_real, prefix_real
-    ):
-      parts_count = len(Path(prefix_norm).parts)
-      rank = (parts_count, len(prefix_norm))
-      if rank > best_rank:
-        best_rank = rank
-        best_key = raw_prefix
-        best_val = entry
+    matched_direct = _is_path_within(ws_norm, prefix_norm)
+    matched_real = _is_path_within(ws_real, prefix_real)
+    if not (matched_direct or matched_real):
+      continue
+    norm_case = os.path.normcase(prefix_norm)
+    if matched_real:
+      real_case = os.path.normcase(prefix_real)
+      real_rank = (
+          _path_parts_count(real_case),
+          len(real_case),
+          int(matched_direct),
+          _path_parts_count(norm_case),
+          len(norm_case),
+      )
+      if real_rank > best_real_rank:
+        best_real_rank = real_rank
+        best_real = (raw_prefix, prefix_norm, entry, matched_direct, matched_real)
+    if matched_direct:
+      lex_rank = (
+          _path_parts_count(norm_case),
+          len(norm_case),
+          int(matched_real),
+      )
+      if lex_rank > best_lex_rank:
+        best_lex_rank = lex_rank
+        best_lex = (raw_prefix, prefix_norm, entry, matched_direct, matched_real)
 
-  if best_key is not None and best_val is not None:
-    return best_key, best_val
+  winner = _select_project_rule(best_real, best_lex)
+  if winner is not None:
+    return winner[0], winner[2]
   return None
 
 
@@ -772,8 +846,13 @@ def _apply_trusted_layer(
       enabled_set = True
 
   if "dry_run" in layer:
-    b = _parse_bool(layer["dry_run"])
-    if b is not None:
+    b, malformed = _parse_dry_run(layer["dry_run"])
+    if malformed:
+      cfg.dry_run = True
+      cfg.warnings.append(
+          f"Invalid dry_run value in {layer_label}: failing closed with dry_run=true"
+      )
+    elif b is not None:
       cfg.dry_run = b
 
   if isinstance(layer.get("agy_project"), str) and layer["agy_project"].strip():
@@ -833,8 +912,10 @@ def _apply_trusted_layer(
   if isinstance(layer.get("state_dir"), str) and layer["state_dir"].strip():
     cfg.state_dir = str(_expand_path(layer["state_dir"].strip(), env))
 
-  if isinstance(layer.get("http_endpoint"), str) and layer["http_endpoint"].strip():
-    cfg.http_endpoint = layer["http_endpoint"].strip().rstrip("/")
+  if isinstance(layer.get("http_endpoint"), str):
+    cleaned_ep = layer["http_endpoint"].strip().rstrip("/")
+    if cleaned_ep:
+      cfg.http_endpoint = cleaned_ep
 
   val = _parse_int(layer.get("batch_size"), minimum=1, maximum=5000)
   if val is not None:
@@ -889,8 +970,13 @@ def _apply_workspace_layer(
     if key == "enabled":
       continue
     if key == "dry_run":
-      b = _parse_bool(value)
-      if b is True:
+      b, malformed = _parse_dry_run(value)
+      if malformed:
+        cfg.dry_run = True
+        cfg.warnings.append(
+            "Invalid workspace-local dry_run value: failing closed with dry_run=true"
+        )
+      elif b is True:
         cfg.dry_run = True
       elif b is False and cfg.dry_run:
         cfg.warnings.append(
@@ -1103,8 +1189,14 @@ def resolve_config(
     env_applied = True
 
   if "BQAA_DRY_RUN" in env_map:
-    b = _parse_bool(env_map["BQAA_DRY_RUN"])
-    if b is not None:
+    b, malformed = _parse_dry_run(env_map["BQAA_DRY_RUN"])
+    if malformed:
+      cfg.dry_run = True
+      cfg.warnings.append(
+          "Invalid BQAA_DRY_RUN value: failing closed with dry_run=true"
+      )
+      env_applied = True
+    elif b is not None:
       cfg.dry_run = b
       env_applied = True
 
@@ -1149,8 +1241,9 @@ def resolve_config(
     cfg.state_dir = str(_expand_path(env_map["BQAA_STATE_DIR"].strip(), env_map))
     env_applied = True
 
-  if (env_map.get("BQAA_HTTP_ENDPOINT") or "").strip():
-    cfg.http_endpoint = env_map["BQAA_HTTP_ENDPOINT"].strip().rstrip("/")
+  cleaned_ep = (env_map.get("BQAA_HTTP_ENDPOINT") or "").strip().rstrip("/")
+  if cleaned_ep:
+    cfg.http_endpoint = cleaned_ep
     env_applied = True
 
   for env_key, attr, lo, hi in (
