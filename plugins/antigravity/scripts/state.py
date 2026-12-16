@@ -2296,12 +2296,14 @@ def _stage_single_inflight_outbox(
       fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
       locked = True
     finfo = os.fstat(fd)
+    if fcntl is None:
+      # Windows opens files without FILE_SHARE_DELETE, so os.replace fails if
+      # fd remains open across the atomic publish rename.
+      closing_fd, fd = fd, None
+      os.close(closing_fd)
     os.replace(tmp_path, inflight_path)
     published = True
     _fsync_dir(directory)
-    if fcntl is None:
-      os.close(fd)
-      fd = None
     handle = OutboxHandle(
         path=inflight_path,
         pending_path=pending_path,

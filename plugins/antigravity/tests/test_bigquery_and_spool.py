@@ -2938,6 +2938,22 @@ class TokenCommandStderrDiagnosticTests(unittest.TestCase):
         diagnostic flags intact across retry and error-log passes."""
         import state as state_mod  # noqa: PLC0415
 
+        cmd_env: dict[str, str] = {}
+        if os.name == "nt":
+            for key in (
+                "SYSTEMROOT",
+                "SystemRoot",
+                "SystemDrive",
+                "COMSPEC",
+                "ComSpec",
+                "PATHEXT",
+                "WINDIR",
+                "TEMP",
+                "TMP",
+            ):
+                if key in os.environ:
+                    cmd_env[key] = os.environ[key]
+
         # 1. Real subprocess emitting UTF-16LE BOM, UTF-16BE BOM, and raw invalid UTF-8.
         binary_cases = (
             (
@@ -2963,7 +2979,7 @@ class TokenCommandStderrDiagnosticTests(unittest.TestCase):
                     "-c",
                     f"import sys; sys.stderr.buffer.write({raw_bytes!r}); sys.exit(1)",
                 ]
-                tp = bigquery_rest.TokenProvider(access_token_command=cmd, env={})
+                tp = bigquery_rest.TokenProvider(access_token_command=cmd, env=cmd_env)
                 with self.assertRaises(bigquery_rest.TokenError) as cm:
                     tp.get_token(force_refresh=True)
                 msg = str(cm.exception)
@@ -2977,7 +2993,7 @@ class TokenCommandStderrDiagnosticTests(unittest.TestCase):
             "-c",
             f"import sys; sys.stderr.buffer.write({nul_stderr!r}); sys.exit(1)",
         ]
-        tp_nul = bigquery_rest.TokenProvider(access_token_command=cmd_nul, env={})
+        tp_nul = bigquery_rest.TokenProvider(access_token_command=cmd_nul, env=cmd_env)
         with self.assertRaises(bigquery_rest.TokenError) as cm_nul:
             tp_nul.get_token(force_refresh=True)
         pass1_msg = str(cm_nul.exception)
@@ -3018,7 +3034,7 @@ class TokenCommandStderrDiagnosticTests(unittest.TestCase):
             "-c",
             r"import sys; sys.stdout.buffer.write(b'\xef\xbb\xbfbom_tok_123\n')",
         ]
-        tp_bom = bigquery_rest.TokenProvider(access_token_command=cmd_utf8_bom, env={})
+        tp_bom = bigquery_rest.TokenProvider(access_token_command=cmd_utf8_bom, env=cmd_env)
         self.assertEqual(tp_bom.get_token(force_refresh=True), "bom_tok_123")
 
 
@@ -3074,17 +3090,29 @@ class SpoolSecurityAndLockTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.lstat(written[0]).st_mode), 0o600)
 
         # Symlink spool root must be rejected!
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unavailable")
         real_target = Path(self.tmp.name) / "real_target"
         real_target.mkdir()
         sym_spool = Path(self.tmp.name) / "sym_spool"
-        os.symlink(real_target, sym_spool)
+        try:
+            os.symlink(real_target, sym_spool)
+        except OSError as exc:
+            if os.name != "nt":
+                raise
+            self.skipTest(f"symlink creation blocked: {exc}")
         bad_cfg = FakeConfig(spool_dir=str(sym_spool))
         with self.assertRaises(spool.SpoolSecurityError):
             spool.enqueue_rows(bad_cfg, [make_sample_row("evt-sym")])
 
         # Symlink envelope file must be rejected on read!
         sym_file = dest / "evil.json"
-        os.symlink(written[0], sym_file)
+        try:
+            os.symlink(written[0], sym_file)
+        except OSError as exc:
+            if os.name != "nt":
+                raise
+            self.skipTest(f"symlink creation blocked: {exc}")
         with self.assertRaises(spool.SpoolSecurityError):
             spool.read_envelope(sym_file)
 

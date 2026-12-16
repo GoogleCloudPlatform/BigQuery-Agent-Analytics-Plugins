@@ -322,6 +322,8 @@ class TestConfigResolution(unittest.TestCase):
     self.assertEqual(cfg.tags, {"repo": "locked"})
 
   def test_symlink_workspace_config_is_rejected(self) -> None:
+    if not hasattr(os, "symlink"):
+      self.skipTest("symlinks unavailable")
     ws = self.root / "work" / "symlink-ws"
     (ws / ".agents").mkdir(parents=True)
     outside = self.root / "outside.json"
@@ -329,7 +331,12 @@ class TestConfigResolution(unittest.TestCase):
         json.dumps({"enabled": True, "agy_project": "from-symlink"}),
         encoding="utf-8",
     )
-    os.symlink(outside, ws / ".agents" / "bqaa.json")
+    try:
+      os.symlink(outside, ws / ".agents" / "bqaa.json")
+    except OSError as exc:
+      if os.name != "nt":
+        raise
+      self.skipTest(f"symlink creation blocked: {exc}")
     cfg = config.resolve_config(workspace_paths=[str(ws)], env=self.base_env)
     self.assertFalse(cfg.enabled)
     self.assertNotEqual(cfg.agy_project, "from-symlink")
@@ -552,7 +559,12 @@ class TestConfigResolution(unittest.TestCase):
       with self.subTest(parent_dir=rel_dir):
         ws = self.root / "work" / f"symdir-{idx}"
         ws.mkdir(parents=True)
-        os.symlink(outside_dir, ws / rel_dir)
+        try:
+          os.symlink(outside_dir, ws / rel_dir)
+        except OSError as exc:
+          if os.name != "nt":
+            raise
+          self.skipTest(f"symlink creation blocked: {exc}")
         cfg = config.resolve_config(
             workspace_paths=[str(ws)], env=self.base_env
         )
@@ -570,7 +582,12 @@ class TestConfigResolution(unittest.TestCase):
     # also refuses a symlink parent directory.
     ws_direct = self.root / "work" / "symdir-direct"
     ws_direct.mkdir(parents=True)
-    os.symlink(outside_dir, ws_direct / ".agents")
+    try:
+      os.symlink(outside_dir, ws_direct / ".agents")
+    except OSError as exc:
+      if os.name != "nt":
+        raise
+      self.skipTest(f"symlink creation blocked: {exc}")
     data, warn = config._read_json_dict(
         ws_direct / ".agents" / "bqaa.json", reject_symlink=True
     )
@@ -587,7 +604,12 @@ class TestConfigResolution(unittest.TestCase):
         encoding="utf-8",
     )
     link_ws = self.root / "work" / "link-ws-root"
-    os.symlink(real_ws, link_ws)
+    try:
+      os.symlink(real_ws, link_ws)
+    except OSError as exc:
+      if os.name != "nt":
+        raise
+      self.skipTest(f"symlink creation blocked: {exc}")
     cfg_link_ws = config.resolve_config(
         workspace_paths=[str(link_ws)], env=self.base_env
     )
@@ -724,6 +746,16 @@ class TestConfigResolution(unittest.TestCase):
     cfg_path = config.save_global_config(global_cfg, env=self.base_env)
     env_enabled = {**self.base_env, "BQAA_TRACE_ENABLED": "true"}
 
+    def _require_symlink(src: Path, dst: Path) -> None:
+      if not hasattr(os, "symlink"):
+        self.skipTest("symlinks unavailable")
+      try:
+        os.symlink(src, dst)
+      except OSError as exc:
+        if os.name != "nt":
+          raise
+        self.skipTest(f"symlink creation blocked: {exc}")
+
     # 1. Shared symlinked .agents/_agents containing an opt-out bqaa.json MUST
     #    fail closed instead of falling back to global full capture.
     shared_agents = self.root / "shared_agents_optout"
@@ -736,7 +768,7 @@ class TestConfigResolution(unittest.TestCase):
       with self.subTest(shared_dir=rel_dir):
         ws = ws_enabled_parent / f"team-{rel_dir.strip('.')}"
         ws.mkdir(parents=True)
-        os.symlink(shared_agents, ws / rel_dir)
+        _require_symlink(shared_agents, ws / rel_dir)
         cfg = config.resolve_config(
             workspace_paths=[str(ws)], env=env_enabled, config_path=str(cfg_path)
         )
@@ -756,7 +788,7 @@ class TestConfigResolution(unittest.TestCase):
     (shared_skills_only / "skills.txt").write_text("ok\n", encoding="utf-8")
     ws_skills = ws_enabled_parent / "team-skills-only"
     ws_skills.mkdir(parents=True)
-    os.symlink(shared_skills_only, ws_skills / ".agents")
+    _require_symlink(shared_skills_only, ws_skills / ".agents")
     cfg_skills = config.resolve_config(
         workspace_paths=[str(ws_skills)], env=env_enabled, config_path=str(cfg_path)
     )
@@ -767,7 +799,7 @@ class TestConfigResolution(unittest.TestCase):
     #    non-regular workspace policy files MUST all fail closed.
     ws_dangling = ws_enabled_parent / "dangling-agents"
     ws_dangling.mkdir(parents=True)
-    os.symlink(self.root / "missing-shared-agents", ws_dangling / ".agents")
+    _require_symlink(self.root / "missing-shared-agents", ws_dangling / ".agents")
     cfg_dangling = config.resolve_config(
         workspace_paths=[str(ws_dangling)], env=env_enabled, config_path=str(cfg_path)
     )
@@ -778,7 +810,7 @@ class TestConfigResolution(unittest.TestCase):
     outside_optout.write_text(json.dumps({"enabled": False}), encoding="utf-8")
     ws_leaf_sym = ws_enabled_parent / "leaf-sym"
     (ws_leaf_sym / ".agents").mkdir(parents=True)
-    os.symlink(outside_optout, ws_leaf_sym / ".agents" / "bqaa.json")
+    _require_symlink(outside_optout, ws_leaf_sym / ".agents" / "bqaa.json")
     cfg_leaf = config.resolve_config(
         workspace_paths=[str(ws_leaf_sym)], env=env_enabled, config_path=str(cfg_path)
     )
@@ -921,7 +953,12 @@ class TestConfigResolution(unittest.TestCase):
       sym_target.write_text('{"enabled": true}', encoding="utf-8")
       ws_sym = self.root / "ws_warn_sym_file"
       (ws_sym / ".agents").mkdir(parents=True)
-      os.symlink(sym_target, ws_sym / ".agents" / "bqaa.json")
+      try:
+        os.symlink(sym_target, ws_sym / ".agents" / "bqaa.json")
+      except OSError as exc:
+        if os.name != "nt":
+          raise
+        self.skipTest(f"symlink creation blocked: {exc}")
       res_sym = config.resolve_config(
           workspace_paths=[str(ws_sym)], env=self.base_env, config_path=str(cfg_path)
       )

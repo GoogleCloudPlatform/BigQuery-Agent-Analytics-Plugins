@@ -84,6 +84,13 @@ class PluginDataDiscoveryTest(unittest.TestCase):
             "PYTHONDONTWRITEBYTECODE": "1",
             "BQAA_ACCESS_TOKEN": "test-loopback-token",
         }
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+            env["TEMP"] = str(self.root / "tmp")
+            env["TMP"] = str(self.root / "tmp")
+            for _win_var in ("SYSTEMROOT", "SystemRoot", "SystemDrive", "COMSPEC", "ComSpec", "PATHEXT", "WINDIR"):
+                if _win_var in os.environ:
+                    env[_win_var] = os.environ[_win_var]
         if self.server is not None:
             env["BQAA_BIGQUERY_API_BASE"] = self.server.base_url
         if extra_env:
@@ -279,6 +286,10 @@ class PluginDataDiscoveryTest(unittest.TestCase):
 
         explicit = self.root / "inproc"
         env = {"HOME": str(self.home), "TMPDIR": str(self.root / "tmp")}
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+            env["TEMP"] = str(self.root / "tmp")
+            env["TMP"] = str(self.root / "tmp")
         with mock.patch.dict(os.environ, env, clear=True):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 rc = bqaa_agy.main([
@@ -381,17 +392,24 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertEqual(out["plugin_data"].get("candidates", []), [])
 
     def test_symlinked_components_are_not_followed(self) -> None:
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unavailable")
         real = self._host_dir("app-real")
         outside = self.root / "outside" / "plugin_data" / _PLUGIN_NAME
         (outside / "spool").mkdir(parents=True)
-        # Symlinked candidate directory.
         (self.home / ".gemini" / "app-link" / "plugin_data").mkdir(parents=True)
-        (self.home / ".gemini" / "app-link" / "plugin_data" / _PLUGIN_NAME).symlink_to(outside)
-        # Symlinked plugin_data directory.
         (self.home / ".gemini" / "app-pd-link").mkdir(parents=True)
-        (self.home / ".gemini" / "app-pd-link" / "plugin_data").symlink_to(outside.parent)
-        # Symlink alias of the real app dir (would duplicate the candidate).
-        (self.home / ".gemini" / "current").symlink_to(self.home / ".gemini" / "app-real")
+        try:
+            # Symlinked candidate directory.
+            (self.home / ".gemini" / "app-link" / "plugin_data" / _PLUGIN_NAME).symlink_to(outside)
+            # Symlinked plugin_data directory.
+            (self.home / ".gemini" / "app-pd-link" / "plugin_data").symlink_to(outside.parent)
+            # Symlink alias of the real app dir (would duplicate the candidate).
+            (self.home / ".gemini" / "current").symlink_to(self.home / ".gemini" / "app-real")
+        except OSError as exc:
+            if os.name != "nt":
+                raise
+            self.skipTest(f"symlink creation blocked: {exc}")
 
         out = self._status()
         self.assertEqual(out["plugin_data"]["source"], "discovered")
@@ -435,7 +453,14 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         for p in dest.glob("*.json"):
             (elsewhere / p.name).write_bytes(p.read_bytes())
         alias = self.root / "alias"
-        alias.symlink_to(dest.parent)
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unavailable")
+        try:
+            alias.symlink_to(dest.parent)
+        except OSError as exc:
+            if os.name != "nt":
+                raise
+            self.skipTest(f"symlink creation blocked: {exc}")
 
         cases = [
             ("absolute", str(dest), self.workspace),
@@ -512,8 +537,16 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         before = sorted(p.name for p in dest.glob("*.json"))
         self.assertTrue(before)
         alias = self.root / "alias"
-        alias.symlink_to(dest.parent)
-        for label, dest_arg in (("direct", str(dest)), ("symlinked parent", str(alias / dest.name))):
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unavailable")
+        try:
+            alias.symlink_to(dest.parent)
+        except OSError as exc:
+            if os.name != "nt":
+                raise
+            self.skipTest(f"symlink creation blocked: {exc}")
+        cases = [("direct", str(dest)), ("symlinked parent", str(alias / dest.name))]
+        for label, dest_arg in cases:
             proc = self._cli("drain", "--once", "--dest-dir", dest_arg, "--json", extra_env=live_env)
             self.assertEqual(proc.returncode, 0, f"{label}: {proc.stdout}{proc.stderr}")
             self.assertTrue(json.loads(proc.stdout)["dry_run"], label)
@@ -761,10 +794,17 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         self.assertNotIn("\x1b", proc.stderr)
 
     def test_symlinked_gemini_root_is_not_scanned(self) -> None:
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unavailable")
         real_root = self.root / "real-gemini"
         candidate = real_root / "app" / "plugin_data" / _PLUGIN_NAME
         (candidate / "spool").mkdir(parents=True)
-        (self.home / ".gemini").symlink_to(real_root)
+        try:
+            (self.home / ".gemini").symlink_to(real_root)
+        except OSError as exc:
+            if os.name != "nt":
+                raise
+            self.skipTest(f"symlink creation blocked: {exc}")
         out = self._status()
         self.assertEqual(out["plugin_data"]["source"], "unset")
 
@@ -773,6 +813,10 @@ class PluginDataDiscoveryTest(unittest.TestCase):
 
         original = str(self.root / "original")
         env = {"HOME": str(self.home), "TMPDIR": str(self.root / "tmp"), "PLUGIN_DATA": original}
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+            env["TEMP"] = str(self.root / "tmp")
+            env["TMP"] = str(self.root / "tmp")
         with mock.patch.dict(os.environ, env, clear=True):
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = bqaa_agy.main([
@@ -909,7 +953,14 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         # never counted in pending_remaining on timeout.
         for i in range(4):
             (dest / f"z-dir-{i}.json").mkdir(mode=0o700)
-            (dest / f"z-sym-{i}.json").symlink_to(dest / "env-0000.json")
+            if not hasattr(os, "symlink"):
+                self.skipTest("symlinks unavailable")
+            try:
+                (dest / f"z-sym-{i}.json").symlink_to(dest / "env-0000.json")
+            except OSError as exc:
+                if os.name != "nt":
+                    raise
+                self.skipTest(f"symlink creation blocked: {exc}")
 
         real_read = spool.read_envelope
         real_scandir = spool.os.scandir
@@ -2437,6 +2488,8 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         )
 
     def test_drain_dest_dir_preserves_expanded_symlink_dotdot_io_path(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX symlink .. traversal semantics")
         self.server = LoopbackBQServer()
         self._enable()
         host = self._host_dir("app-data")
@@ -2453,6 +2506,8 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         live_env_doc = json.loads(live_bytes.decode("utf-8"))
         live_row_count = len(live_env_doc["rows"])
 
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unavailable")
         live_current = self.root / "live" / "current"
         live_queue = self.root / "live" / "queue"
         shell_dir = self.root / "shell"
@@ -2463,7 +2518,12 @@ class PluginDataDiscoveryTest(unittest.TestCase):
         decoy_doc = dict(live_env_doc)
         decoy_doc["rows"] = [dict(r, event_id="decoy-shell-queue") for r in live_env_doc["rows"]]
         (shell_queue / "decoy-row.json").write_text(json.dumps(decoy_doc), encoding="utf-8")
-        (shell_dir / "active").symlink_to(live_current)
+        try:
+            (shell_dir / "active").symlink_to(live_current)
+        except OSError as exc:
+            if os.name != "nt":
+                raise
+            self.skipTest(f"symlink creation blocked: {exc}")
 
         # POSIX traversal: shell/active -> live/current, so shell/active/../queue
         # refers to live/queue (NOT lexical shell/queue).

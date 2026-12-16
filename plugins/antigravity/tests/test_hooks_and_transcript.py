@@ -165,6 +165,13 @@ class TestHookSubprocessFailOpen(unittest.TestCase):
         "BQAA_SPOOL_DIR": str(self.spool),
         "BQAA_STATE_DIR": str(self.state),
     }
+    if os.name == "nt":
+      self.base_env["USERPROFILE"] = str(self.home)
+      self.base_env["TEMP"] = str(self.root / "tmp")
+      self.base_env["TMP"] = str(self.root / "tmp")
+      for _win_var in ("SYSTEMROOT", "SystemRoot", "SystemDrive", "COMSPEC", "ComSpec", "PATHEXT", "WINDIR"):
+        if _win_var in os.environ:
+          self.base_env[_win_var] = os.environ[_win_var]
     (self.root / "tmp").mkdir(parents=True)
 
   def tearDown(self) -> None:
@@ -1074,10 +1081,16 @@ class TestParityAndTranscript(unittest.TestCase):
     self.assertEqual(off3, len((line_new + "\n").encode("utf-8")))
 
     # Symlink transcriptPath MUST be rejected (O_NOFOLLOW).
-    link_path = self.root / "symlink_transcript.jsonl"
-    os.symlink(tpath, link_path)
-    with self.assertRaises(PermissionError):
-      transcript.iter_transcript_steps(link_path, offset=0)
+    if hasattr(os, "symlink"):
+      link_path = self.root / "symlink_transcript.jsonl"
+      try:
+        os.symlink(tpath, link_path)
+      except OSError as exc:
+        if os.name != "nt":
+          raise
+        self.skipTest(f"symlink creation blocked: {exc}")
+      with self.assertRaises(PermissionError):
+        transcript.iter_transcript_steps(link_path, offset=0)
 
   def test_error_message_denied_tool_vs_llm_error_and_drainer_skip(self) -> None:
     cfg = config.ResolvedConfig(
@@ -1430,6 +1443,13 @@ class TestParityAndTranscript(unittest.TestCase):
             "BQAA_SPOOL_DIR": str(self.root / "sp_lk"),
             "BQAA_NO_SPAWN_DRAINER": "1",
         }
+        if os.name == "nt":
+          env["USERPROFILE"] = str(self.root / "h_lk")
+          env["TEMP"] = str(self.root / "t_lk")
+          env["TMP"] = str(self.root / "t_lk")
+          for _win_var in ("SYSTEMROOT", "SystemRoot", "SystemDrive", "COMSPEC", "ComSpec", "PATHEXT", "WINDIR"):
+            if _win_var in os.environ:
+              env[_win_var] = os.environ[_win_var]
         Path(env["HOME"]).mkdir(parents=True)
         Path(env["TMPDIR"]).mkdir(parents=True)
         t0 = time.perf_counter()
@@ -17592,10 +17612,17 @@ class TestParityAndTranscript(unittest.TestCase):
 
     # (c) Symlinked saved workspace root: fails closed to metadata_only on sweep
     #     even when global config is explicitly full + enabled.
+    if not hasattr(os, "symlink"):
+      self.skipTest("symlinks unavailable")
     real_ws = self.root / "real_target_for_symlink_ws"
     real_ws.mkdir(parents=True)
     link_ws = self.root / "symlinked_saved_ws"
-    os.symlink(real_ws, link_ws)
+    try:
+      os.symlink(real_ws, link_ws)
+    except OSError as exc:
+      if os.name != "nt":
+        raise
+      self.skipTest(f"symlink creation blocked: {exc}")
     st_sym = self.root / "st_symlink_ws_sweep"
     st_sym.mkdir(parents=True, mode=0o700)
     cfg_sym = self.root / "cfg_symlink_ws_sweep.json"
@@ -20011,12 +20038,19 @@ class TestParityAndTranscript(unittest.TestCase):
   ) -> None:
     import config as config_mod  # noqa: PLC0415
 
+    if not hasattr(os, "symlink"):
+      self.skipTest("symlinks unavailable")
     pd_dir = self.root / "sym_proj_pd"
     pd_dir.mkdir(parents=True)
     real_p = self.root / "sym_real_p"
     real_p.mkdir(parents=True)
     link_p = self.root / "sym_link_p"
-    link_p.symlink_to(real_p)
+    try:
+      link_p.symlink_to(real_p)
+    except OSError as exc:
+      if os.name != "nt":
+        raise
+      self.skipTest(f"symlink creation blocked: {exc}")
     cfg_file = self.root / "sym_proj_cfg.json"
     tf = self.root / "sym_proj.jsonl"
     tf.write_text("", encoding="utf-8")
@@ -25687,8 +25721,15 @@ class TestParityAndTranscript(unittest.TestCase):
         drainer_fn=lambda _c: False,
     )
     # Replace child_b with a symlink before first workspaceless Stop.
+    if not hasattr(os, "symlink"):
+      self.skipTest("symlinks unavailable")
     shutil.rmtree(child_b)
-    os.symlink(str(other_b), str(child_b))
+    try:
+      os.symlink(str(other_b), str(child_b))
+    except OSError as exc:
+      if os.name != "nt":
+        raise
+      self.skipTest(f"symlink creation blocked: {exc}")
     rows_b_withheld: list[dict[str, object]] = []
     hook_entrypoint.handle_hook(
         "Stop",
@@ -26078,8 +26119,15 @@ class TestParityAndTranscript(unittest.TestCase):
     # Replace intermediate ancestor `sub` with a symlink to `redirected_sub` so
     # `child` itself is a real directory (`os.path.islink(child)` is False), but
     # `realpath(child) != abspath(child)`.
+    if not hasattr(os, "symlink"):
+      self.skipTest("symlinks unavailable")
     shutil.rmtree(sub)
-    os.symlink(str(redirected_sub), str(sub))
+    try:
+      os.symlink(str(redirected_sub), str(sub))
+    except OSError as exc:
+      if os.name != "nt":
+        raise
+      self.skipTest(f"symlink creation blocked: {exc}")
 
     rows_blocked: list[dict[str, object]] = []
     hook_entrypoint.handle_hook(
@@ -26119,11 +26167,18 @@ class TestParityAndTranscript(unittest.TestCase):
     ):
       env.pop(k, None)
 
+    if not hasattr(os, "symlink"):
+      self.skipTest("symlinks unavailable")
     real_home = self.root / "real_home"
     real_repo = real_home / "myrepo"
     real_repo.mkdir(parents=True)
     alias_home = self.root / "alias_home"
-    os.symlink(str(real_home), str(alias_home))
+    try:
+      os.symlink(str(real_home), str(alias_home))
+    except OSError as exc:
+      if os.name != "nt":
+        raise
+      self.skipTest(f"symlink creation blocked: {exc}")
     alias_repo = alias_home / "myrepo"
 
     cfg_global_path = config_mod.default_global_config_path(env)
@@ -26290,7 +26345,12 @@ class TestParityAndTranscript(unittest.TestCase):
     )
 
     shutil.rmtree(sub)
-    os.symlink(str(redir_sub), str(sub))
+    try:
+      os.symlink(str(redir_sub), str(sub))
+    except OSError as exc:
+      if os.name != "nt":
+        raise
+      self.skipTest(f"symlink creation blocked: {exc}")
 
     st_dir = Path(env["BQAA_STATE_DIR"])
     st_raw = json.loads(self._state_file(env).read_text(encoding="utf-8"))
@@ -30223,6 +30283,58 @@ class TestParityAndTranscript(unittest.TestCase):
       self.test_pretool_and_posttool_overlapping_stop_preserve_latency_and_close_span()
       self.test_overlapping_stop_and_next_turn_preinvocation_serialize_cleanly()
 
+  def test_stage_inflight_outbox_closes_fd_before_replace_when_lockless(
+      self,
+  ) -> None:
+    import state as state_mod  # noqa: PLC0415
+
+    env = self._hook_env("stage_lockless_close")
+    cfg = config.resolve_config(
+        workspace_paths=[str(self.ws)], cwd=str(self.ws), env=env
+    )
+    state_dir = state_mod.ensure_private_dir(env["BQAA_STATE_DIR"])
+    open_fds: dict[int, str] = {}
+    real_open = state_mod.os.open
+    real_close = state_mod.os.close
+    real_replace = state_mod.os.replace
+
+    def _spy_open(path, flags, mode=0o777, *args, **kwargs):
+      fd = real_open(path, flags, mode, *args, **kwargs)
+      open_fds[fd] = os.fspath(path)
+      return fd
+
+    def _spy_close(fd):
+      open_fds.pop(fd, None)
+      return real_close(fd)
+
+    def _spy_replace(src, dst):
+      src_str = os.fspath(src)
+      if src_str in open_fds.values():
+        raise PermissionError(
+            13,
+            "The process cannot access the file because it is being used by another process",
+            src_str,
+        )
+      return real_replace(src, dst)
+
+    with (
+        mock.patch.object(state_mod, "fcntl", None),
+        mock.patch.object(state_mod.os, "open", side_effect=_spy_open),
+        mock.patch.object(state_mod.os, "close", side_effect=_spy_close),
+        mock.patch.object(state_mod.os, "replace", side_effect=_spy_replace),
+    ):
+      handle = state_mod.stage_inflight_outbox(
+          state_dir,
+          "conv-lockless-replace",
+          [{"event_id": "evt-lockless-replace", "event_type": "TOOL_COMPLETED"}],
+          cfg=cfg,
+      )
+    try:
+      self.assertIsNone(handle.lock_fd)
+      self.assertTrue(handle.path.is_file())
+    finally:
+      state_mod.discard_inflight_outbox(handle)
+
   def test_failed_state_write_never_publishes_rows_without_dedup(self) -> None:
     import errno  # noqa: PLC0415
     import spool  # noqa: PLC0415
@@ -30864,8 +30976,15 @@ class TestParityAndTranscript(unittest.TestCase):
 
       # (b) Symlink outbox file fails closed (failed_files == 1) without
       # following, enqueuing, or deleting the outside target.
+      if not hasattr(os, "symlink"):
+        self.skipTest("symlinks unavailable")
       sym_path = state_dir / f"outbox-{digest}-1700000000002-22222222.json"
-      os.symlink(victim, sym_path)
+      try:
+        os.symlink(victim, sym_path)
+      except OSError as exc:
+        if os.name != "nt":
+          raise
+        self.skipTest(f"symlink creation blocked: {exc}")
       enqueued_sym: list[object] = []
       with fcntl_patch:
         res_sym = state_mod.drain_pending_outbox(
@@ -31677,6 +31796,8 @@ class TestParityAndTranscript(unittest.TestCase):
     try:
       os.symlink(real_parent, alias_parent)
     except OSError as exc:
+      if os.name != "nt":
+        raise
       self.skipTest(f"symlink creation blocked: {exc}")
     alias_ws = alias_parent / "ws"
     (real_ws / ".agents").mkdir(parents=True)
@@ -32377,6 +32498,8 @@ class TestParityAndTranscript(unittest.TestCase):
       os.symlink(target, real_parent / "leaf")
       os.symlink(real_parent, alias_parent)
     except OSError as exc:
+      if os.name != "nt":
+        raise
       self.skipTest(f"symlink creation blocked: {exc}")
 
     # 1. Relative leaf symlink resolved from two cwds must hash differently.
@@ -32397,8 +32520,11 @@ class TestParityAndTranscript(unittest.TestCase):
         state._canonical_root_hash(str(real_parent / "leaf")),
     )
 
-    # 3. ~/leaf and /abs/path/leaf hash identically under HOME override.
-    with mock.patch.dict(os.environ, {"HOME": str(real_parent)}):
+    # 3. ~/leaf and /abs/path/leaf hash identically under HOME/USERPROFILE override.
+    with mock.patch.dict(
+        os.environ,
+        {"HOME": str(real_parent), "USERPROFILE": str(real_parent)},
+    ):
       self.assertEqual(
           state._canonical_root_hash("~/leaf"),
           state._canonical_root_hash(str(real_parent / "leaf")),

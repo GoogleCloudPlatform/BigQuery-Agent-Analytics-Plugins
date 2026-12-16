@@ -143,6 +143,13 @@ class CliAndE2ETests(unittest.TestCase):
             "BQAA_ACCESS_TOKEN": "test-loopback-token",
             "BQAA_BIGQUERY_API_BASE": self.server.base_url,
         }
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+            env["TEMP"] = str(self.root / "tmp")
+            env["TMP"] = str(self.root / "tmp")
+            for _win_var in ("SYSTEMROOT", "SystemRoot", "SystemDrive", "COMSPEC", "ComSpec", "PATHEXT", "WINDIR"):
+                if _win_var in os.environ:
+                    env[_win_var] = os.environ[_win_var]
         (self.root / "tmp").mkdir(exist_ok=True)
         if extra_env:
             env.update(extra_env)
@@ -589,6 +596,10 @@ class CliAndE2ETests(unittest.TestCase):
 
         def _exe(directory: Path, name: str) -> Path:
             directory.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                path = directory / f"{name}.cmd"
+                path.write_text("@echo off\r\necho tok\r\n", encoding="utf-8")
+                return path
             path = directory / name
             path.write_text("#!/bin/sh\necho tok\n", encoding="utf-8")
             path.chmod(0o755)
@@ -1610,6 +1621,13 @@ class CliAndE2ETests(unittest.TestCase):
             "TMPDIR": str(self.root / "tmp"),
             "BQAA_SPOOL_DIR": str(self.spool_dir),
         }
+        if os.name == "nt":
+            env["USERPROFILE"] = str(self.home)
+            env["TEMP"] = str(self.root / "tmp")
+            env["TMP"] = str(self.root / "tmp")
+            for _win_var in ("SYSTEMROOT", "SystemRoot", "SystemDrive", "COMSPEC", "ComSpec", "PATHEXT", "WINDIR"):
+                if _win_var in os.environ:
+                    env[_win_var] = os.environ[_win_var]
         (self.root / "tmp").mkdir(exist_ok=True)
         proc = subprocess.run(
             [sys.executable, str(isolated_cli), "status", "--json", "--config", str(self.config_path)],
