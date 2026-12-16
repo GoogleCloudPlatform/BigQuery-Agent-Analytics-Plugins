@@ -226,6 +226,10 @@ def _escape_unquoted_windows_paths(cmd: str) -> str:
   in_double = False
   i = 0
   n = len(cmd)
+  run_end = -1
+  run_last_quote = -1
+  run_last_bs = -1
+  run_last_dbl_bs = -1
   while i < n:
     ch = cmd[i]
     if in_single:
@@ -264,24 +268,27 @@ def _escape_unquoted_windows_paths(cmd: str) -> str:
         and cmd[i + 2] not in _ASCII_WHITESPACE
     )
     if is_drive or is_unc:
-      end = i
-      while end < n and cmd[end] not in _ASCII_WHITESPACE:
-        end += 1
-      span = cmd[i:end]
-      if "'" not in span and '"' not in span and not span.endswith("\\"):
-        has_single_sep = is_drive
-        if is_unc:
-          j = i + 2
-          while j < end:
-            if cmd[j] == "\\":
-              if j + 1 < end and cmd[j + 1] == "\\":
-                has_single_sep = False
-                break
-              has_single_sep = True
-            j += 1
+      if i >= run_end:
+        run_end = i
+        run_last_quote = -1
+        run_last_bs = -1
+        run_last_dbl_bs = -1
+        while run_end < n and cmd[run_end] not in _ASCII_WHITESPACE:
+          rc = cmd[run_end]
+          if rc == "'" or rc == '"':
+            run_last_quote = run_end
+          elif rc == "\\":
+            if run_end > i and cmd[run_end - 1] == "\\":
+              run_last_dbl_bs = run_end - 1
+            run_last_bs = run_end
+          run_end += 1
+      if run_last_quote < i and run_last_bs != run_end - 1:
+        has_single_sep = is_drive or (
+            run_last_bs >= i + 2 and run_last_dbl_bs < i + 2
+        )
         if has_single_sep:
-          out.append(span.replace("\\", "\\\\"))
-          i = end
+          out.append(cmd[i:run_end].replace("\\", "\\\\"))
+          i = run_end
           continue
     if ch == "\\":
       out.append(ch)

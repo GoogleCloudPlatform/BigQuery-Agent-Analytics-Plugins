@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -1122,6 +1124,47 @@ class TestConfigResolution(unittest.TestCase):
     self.assertEqual(config._expand_path("~//x", self.base_env), self.home / "x")
     self.assertEqual(config._expand_path("~\\\\x", self.base_env), self.home / "x")
     self.assertEqual(config._expand_path("~//", self.base_env), self.home)
+
+  def test_escape_unquoted_windows_paths_ast_parity_and_linear_time(self) -> None:
+    import bqaa_agy  # noqa: PLC0415
+    import drainer  # noqa: PLC0415
+
+    # All three standalone modules must keep AST-identical helper definitions.
+    scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+    ast_dumps: dict[str, str] = {}
+    for mod_name in ("config.py", "drainer.py", "bqaa_agy.py"):
+      tree = ast.parse((scripts_dir / mod_name).read_text(encoding="utf-8"))
+      fn_nodes = [
+          node
+          for node in tree.body
+          if isinstance(node, ast.FunctionDef)
+          and node.name == "_escape_unquoted_windows_paths"
+      ]
+      self.assertEqual(len(fn_nodes), 1, mod_name)
+      ast_dumps[mod_name] = ast.dump(fn_nodes[0], include_attributes=False)
+    self.assertEqual(ast_dumps["config.py"], ast_dumps["drainer.py"])
+    self.assertEqual(ast_dumps["config.py"], ast_dumps["bqaa_agy.py"])
+
+    # Pathological 32KB inputs with repeated '=' drive/UNC prefixes must run in
+    # linear O(n) time without quadratic re-scanning across whitespace runs.
+    pathological_cases = [
+        ("drive_repeated_eq_quote", r"C:\a=" * 6500 + '"'),
+        ("flag_drive_repeated_eq_quote", "tool --opt=" + r"C:\a=" * 6500 + '"x"'),
+        ("unc_repeated_double_bs", r"=\\a\\b" * 6000),
+    ]
+    for label, payload in pathological_cases:
+      with self.subTest(case=label):
+        t0 = time.monotonic()
+        res_cfg = config._escape_unquoted_windows_paths(payload)
+        elapsed = time.monotonic() - t0
+        self.assertLess(
+            elapsed,
+            0.5,
+            f"_escape_unquoted_windows_paths took {elapsed:.3f}s on {label}",
+        )
+        self.assertEqual(res_cfg, payload)
+        self.assertEqual(drainer._escape_unquoted_windows_paths(payload), res_cfg)
+        self.assertEqual(bqaa_agy._escape_unquoted_windows_paths(payload), res_cfg)
 
 
 if __name__ == "__main__":

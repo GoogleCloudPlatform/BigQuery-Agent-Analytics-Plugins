@@ -24,6 +24,7 @@ import http.server
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -1502,7 +1503,7 @@ class CliAndE2ETests(unittest.TestCase):
         # Malformed unclosed-quote command strings must never parse as runnable
         # argv in _command_parts or make doctor report cmd=True, while
         # _redacted_command still masks them safely.
-        malformed_cmd = f'{sys.executable} -t "unclosed_secret_99'
+        malformed_cmd = f'{shlex.quote(sys.executable)} -t "unclosed_secret_99'
         self.assertEqual(bqaa_agy._command_parts(malformed_cmd), [])
         self.assertEqual(
             bqaa_agy._redacted_command(malformed_cmd),

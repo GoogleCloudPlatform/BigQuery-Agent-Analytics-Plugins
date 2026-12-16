@@ -102,7 +102,10 @@ BigQuery <gcp_project>.<dataset>.<table|agent_events>
 
    For service-account impersonation or another token source, set
    `access_token_command` (an argv list, run without a shell) in
-   `~/.gemini/config/bqaa.json` or `BQAA_ACCESS_TOKEN_COMMAND`. An explicit
+   `~/.gemini/config/bqaa.json` or `BQAA_ACCESS_TOKEN_COMMAND` (a shell-style
+   command string parsed via `shlex.split` without a shell; unquoted Windows
+   drive/UNC path tokens preserve backslashes, and quoting restores plain POSIX
+   `shlex.split` rules). An explicit
    command replaces steps 2-4; only `BQAA_ACCESS_TOKEN` still takes
    precedence. `bqaa_agy.py doctor` reports `credentials_detected` only when
    the source the drainer would use is actually available.

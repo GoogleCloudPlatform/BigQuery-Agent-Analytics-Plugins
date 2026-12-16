@@ -10748,12 +10748,18 @@ class TestParityAndTranscript(unittest.TestCase):
         else:
           tf_po_tmp = self.root / f"pretool_only_{rot_mode}_tmp.jsonl"
           tf_po_tmp.write_text(turn2_lines, encoding="utf-8")
-          # Keep old inode referenced briefly so the replacement gets a distinct inode.
-          old_fd = os.open(tf_po1, os.O_RDONLY)
-          try:
+          if os.name == "nt":
+            # tf_po_tmp was created while tf_po1 still existed, so it already
+            # has a distinct NTFS File ID; keeping tf_po1 open blocks
+            # os.replace with WinError 5.
             os.replace(tf_po_tmp, tf_po1)
-          finally:
-            os.close(old_fd)
+          else:
+            # Keep old inode referenced briefly so the replacement gets a distinct inode.
+            old_fd = os.open(tf_po1, os.O_RDONLY)
+            try:
+              os.replace(tf_po_tmp, tf_po1)
+            finally:
+              os.close(old_fd)
           tf_po2 = tf_po1
 
         fire_po("SessionStart", tf_po2, lastUserInput="Second")
