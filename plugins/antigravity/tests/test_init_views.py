@@ -2193,6 +2193,64 @@ class InitViewsCliAndRestTests(unittest.TestCase):
             "/bigquery/v2/projects/example.com%3Acorp-proj/datasets/agent_analytics/tables",
         )
 
+    def test_init_views_unresolvable_tilde_fails_closed(self) -> None:
+        """init-views rejects unresolvable tilde paths across flags/env before auth or HTTP."""
+        import contextlib  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        valid_cfg = self._write_config(
+            gcp_project="demo-gcp",
+            dataset="agent_analytics",
+            table="agent_events",
+        )
+        valid_ws = self.root / "tilde_valid_ws"
+        valid_ws.mkdir(parents=True, exist_ok=True)
+        planted_cwd = self.root / "tilde_init_views_cwd"
+        planted_cwd.mkdir(parents=True, exist_ok=True)
+        cases = (
+            (["init-views", "--workspace", "~/ws", "--config", str(valid_cfg), "--dry-run"], {}),
+            (["init-views", "--workspace", str(valid_ws), "--config", "~/bqaa.json", "--dry-run"], {}),
+            (["init-views", "--workspace", str(valid_ws), "--dry-run"], {"BQAA_CONFIG_PATH": "~/bqaa.json"}),
+            (["init-views", "--workspace", str(valid_ws), "--config", str(valid_cfg), "--plugin-root", "~/plug", "--dry-run"], {}),
+            (["init-views", "--workspace", str(valid_ws), "--config", str(valid_cfg), "--plugin-data", "~/pd", "--dry-run"], {}),
+            (["init-views", "--workspace", str(valid_ws), "--config", str(valid_cfg), "--dry-run"], {"PLUGIN_DATA": "~/pd"}),
+        )
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(planted_cwd)
+            with mock.patch.object(
+                Path,
+                "home",
+                side_effect=RuntimeError("Could not determine home directory."),
+            ):
+                for base_args, extra_env in cases:
+                    env_row = {
+                        "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                        "TMPDIR": str(self.root),
+                        **extra_env,
+                    }
+                    for as_json in (True, False):
+                        argv = [*base_args, "--json"] if as_json else list(base_args)
+                        with self.subTest(argv=argv, extra_env=extra_env):
+                            self.server.requests.clear()
+                            out_buf = io.StringIO()
+                            err_buf = io.StringIO()
+                            with mock.patch.dict(os.environ, env_row, clear=True):
+                                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                                    rc = bqaa_agy.main(argv)
+                            self.assertEqual(rc, 1)
+                            self.assertEqual(self.server.requests, [])
+                            if as_json:
+                                data = json.loads(out_buf.getvalue())
+                                self.assertFalse(data["ok"])
+                                self.assertTrue(data.get("error"))
+                            else:
+                                self.assertTrue(err_buf.getvalue().strip())
+                                self.assertNotIn("Traceback", err_buf.getvalue())
+                            self.assertFalse((planted_cwd / "~").exists())
+        finally:
+            os.chdir(orig_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,6 +20,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import contextlib
 import copy
 import gc
 import http.server
@@ -4340,6 +4341,187 @@ class TestInitWizard(unittest.TestCase):
                 text = doc.read_text(encoding="utf-8")
                 self.assertIn("saves the config before", text)
                 self.assertIn("check again with `doctor --live`", text)
+
+    def test_home_expansion_and_tilde_fail_closed_hardening(self) -> None:
+        base_root = Path(os.path.realpath(self.root))
+        cwd_dir = base_root / "tilde_hardening_cwd"
+        cwd_dir.mkdir(parents=True)
+        real_home = base_root / "tilde_real_home"
+        real_home.mkdir(parents=True)
+        real_ws = base_root / "tilde_real_ws"
+        real_ws.mkdir(parents=True)
+
+        # 1. _expand_user_path (both delegated to config.expand_home_path and fallback).
+        # Compare Path objects, not strings: the delegated branch returns
+        # str(Path(...)), which uses "\" separators on Windows. "~//D:evil.json"
+        # must stay under HOME as a child named "D:evil.json"; joining HOME with a
+        # bare "D:evil.json" would switch to drive D: on Windows, so the expected
+        # path is built with "./D:evil.json".
+        for fallback_only in (False, True):
+            patch_ctx = (
+                mock.patch.object(init_wizard, "_import_sibling", return_value=None)
+                if fallback_only
+                else contextlib.nullcontext()
+            )
+            with self.subTest(fallback_only=fallback_only), patch_ctx:
+                with mock.patch.object(
+                    Path, "home", side_effect=RuntimeError("no home")
+                ):
+                    for raw, env, want in (
+                        ("~/cfg.json", {"HOME": "rel_home"}, "~/cfg.json"),
+                        ("~/cfg.json", {"USERPROFILE": "rel_prof"}, "~/cfg.json"),
+                        ("  ~/cfg.json  ", {}, "~/cfg.json"),
+                        (
+                            "~nonexistent_user_xyz_999/cfg.json",
+                            {},
+                            "~nonexistent_user_xyz_999/cfg.json",
+                        ),
+                    ):
+                        with self.subTest(raw=raw, env=env):
+                            got = init_wizard._expand_user_path(raw, env=env)
+                            self.assertTrue(init_wizard._has_unexpanded_tilde(got), got)
+                            self.assertEqual(Path(got), Path(want))
+                expanded_drive = Path(
+                    init_wizard._expand_user_path(
+                        "  ~//D:evil.json  ",
+                        env={"HOME": str(real_home)},
+                    )
+                )
+                self.assertEqual(expanded_drive, real_home / "./D:evil.json")
+                self.assertEqual(
+                    (expanded_drive.parent, expanded_drive.name),
+                    (real_home, "D:evil.json"),
+                )
+
+        # 2. _normalize_safe_config_path rejects unexpanded tilde before abspath
+        with mock.patch.object(Path, "home", side_effect=RuntimeError("no home")):
+            for bad_env in ({}, {"HOME": "rel_home"}):
+                with self.subTest(bad_env=bad_env):
+                    with self.assertRaisesRegex(ValueError, "Cannot resolve home directory"):
+                        init_wizard._normalize_safe_config_path(
+                            Path("~/bqaa.json"), env=bad_env
+                        )
+
+        # 3. run_init_wizard and write_init_config reject unresolvable tilde workspace upfront
+        untouched_cfg = base_root / "untouched_parent" / "bqaa.json"
+        with mock.patch.object(Path, "home", side_effect=RuntimeError("no home")):
+            for bad_env in ({}, {"HOME": "rel_home"}):
+                with self.subTest(wizard_bad_env=bad_env):
+                    with self.assertRaisesRegex(ValueError, "Cannot resolve home directory for workspace"):
+                        init_wizard.run_init_wizard(
+                            workspace=Path("~/ws"),
+                            config_path=untouched_cfg,
+                            plugin_root=_PLUGIN_ROOT,
+                            gcp_project="demo-gcp-proj",
+                            dataset="agent_analytics",
+                            is_global=False,
+                            non_interactive=True,
+                            skip_doctor=True,
+                            skip_smoke=True,
+                            dry_run=True,
+                            env=bad_env,
+                        )
+                    with self.assertRaisesRegex(ValueError, "Cannot resolve home directory for workspace"):
+                        init_wizard.write_init_config(
+                            config_path=untouched_cfg,
+                            workspace=Path("~/ws"),
+                            is_global=False,
+                            gcp_project="demo-gcp-proj",
+                            dataset="agent_analytics",
+                            table="agent_events",
+                            agy_project="demo",
+                            privacy_mode=None,
+                            partition_expiration_days=None,
+                            env=bad_env,
+                        )
+        self.assertFalse(untouched_cfg.parent.exists())
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(cwd_dir)
+            # 4. _trusted_system_ancestors ignores relative and tilde HOME values
+            for bad_home in ("rel_home/sub", "attacker_sym/sub", "~/sub"):
+                with self.subTest(bad_home=bad_home):
+                    trusted = init_wizard._trusted_system_ancestors({"HOME": bad_home})
+                    self.assertNotIn(cwd_dir, trusted)
+                    self.assertNotIn(cwd_dir / "rel_home", trusted)
+                    self.assertNotIn(cwd_dir / "attacker_sym", trusted)
+                    self.assertNotIn(cwd_dir / "~", trusted)
+
+            # 5. _root_owned_temp_symlinks skips tempfile.gettempdir and lstat on tilde TMPDIR
+            if os.name != "nt":
+                lstat_calls: list[str] = []
+                real_lstat = os.lstat
+
+                def _spy_lstat(path: Any, *a: Any, **kw: Any) -> Any:
+                    lstat_calls.append(os.fspath(path))
+                    return real_lstat(path, *a, **kw)
+
+                with mock.patch.object(
+                    Path, "home", side_effect=RuntimeError("no home")
+                ), mock.patch.object(
+                    init_wizard.tempfile,
+                    "gettempdir",
+                    side_effect=AssertionError("gettempdir must not be called for tilde TMPDIR"),
+                ), mock.patch.object(os, "lstat", side_effect=_spy_lstat):
+                    with mock.patch.dict(os.environ, {}, clear=True):
+                        found = init_wizard._root_owned_temp_symlinks({"TMPDIR": "~"})
+                    self.assertEqual(found, set())
+                    self.assertFalse(any("~" in p for p in lstat_calls), lstat_calls)
+
+            # 6. _same_workspace_path never matches a planted <cwd>/~other_user/ws path or symlink
+            planted_user_ws = cwd_dir / "~other_user_xyz_999" / "ws"
+            planted_user_ws.parent.mkdir(parents=True)
+            target_ws = real_ws
+            try:
+                os.symlink(str(real_ws), str(planted_user_ws))
+            except (OSError, NotImplementedError):
+                planted_user_ws.mkdir(parents=True)
+                target_ws = planted_user_ws
+            for fallback_only in (False, True):
+                patch_ctx = (
+                    mock.patch.object(init_wizard, "_import_sibling", return_value=None)
+                    if fallback_only
+                    else contextlib.nullcontext()
+                )
+                with self.subTest(same_ws_fallback=fallback_only), patch_ctx:
+                    self.assertFalse(
+                        init_wizard._same_workspace_path(
+                            "~other_user_xyz_999/ws", target_ws, env={}
+                        )
+                    )
+
+            # 7. _run_doctor_checks fails state_permissions closed on relative HOME + ~/state
+            rel_state = cwd_dir / "rel_home" / "state"
+            rel_state.mkdir(parents=True)
+            os.chmod(rel_state, 0o700)
+            spool_dir = base_root / "tilde_doctor_spool"
+            spool_dir.mkdir(parents=True)
+            os.chmod(spool_dir, 0o700)
+            cfg_stub = config.ResolvedConfig(
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                spool_dir=str(spool_dir),
+                state_dir="~/state",
+            )
+            with mock.patch.object(
+                Path, "home", side_effect=RuntimeError("no home")
+            ), mock.patch.dict(os.environ, {"HOME": "rel_home"}, clear=True):
+                doc_res = init_wizard._run_doctor_checks(
+                    cfg=cfg_stub,
+                    plugin_root=_PLUGIN_ROOT,
+                    gcp_project="demo-gcp-proj",
+                    dataset="agent_analytics",
+                    table="agent_events",
+                    live=False,
+                    env={"HOME": "rel_home"},
+                )
+            st_checks = [c for c in doc_res["checks"] if c["name"] == "state_permissions"]
+            self.assertEqual(len(st_checks), 1)
+            self.assertFalse(st_checks[0]["ok"])
+            self.assertIn("cannot resolve home directory", st_checks[0]["detail"])
+        finally:
+            os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

@@ -123,19 +123,123 @@ def _get_env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
   return os.environ if env is None else env
 
 
-def _home_dir(env: Mapping[str, str]) -> Path:
+def _home_dir(env: Mapping[str, str]) -> Path | None:
   home = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
+  if not home and os.name == "nt":
+    homedrive = (env.get("HOMEDRIVE") or "").strip()
+    homepath = (env.get("HOMEPATH") or "").strip()
+    if homedrive and homepath and homepath[:1] in ("/", "\\"):
+      home = homedrive + homepath
   if home:
-    return Path(home)
-  return Path.home()
+    home_path = Path(home)
+    return home_path if home_path.is_absolute() else None
+  try:
+    home_path = Path.home()
+  except (RuntimeError, KeyError, OSError, AttributeError):
+    return None
+  return home_path if home_path.is_absolute() else None
+
+
+def has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
+  """Returns True when ``path`` still begins with an unexpanded ``~`` prefix."""
+  return os.fspath(path).lstrip().startswith("~")
+
+
+def _expand_tilde_user(cleaned: str, env_map: Mapping[str, str]) -> Path:
+  """Expands ``~user`` safely without guessing nonexistent Windows profiles."""
+  sep_idx = -1
+  for idx, ch in enumerate(cleaned):
+    if ch in ("/", "\\"):
+      sep_idx = idx
+      break
+  if sep_idx == -1:
+    user_prefix = cleaned
+    rest = ""
+  else:
+    user_prefix = cleaned[:sep_idx]
+    rest = cleaned[sep_idx + 1 :]
+
+  target_user = user_prefix[1:]
+  if (
+      not target_user
+      or target_user != target_user.strip()
+      or not target_user.strip(" .")
+      or target_user.endswith(".")
+      or ":" in target_user
+  ):
+    return Path(cleaned)
+
+  user_dir: Path | None = None
+  if os.name == "nt":
+    userprofile = (env_map.get("USERPROFILE") or "").strip()
+    if not userprofile:
+      homedrive = (env_map.get("HOMEDRIVE") or "").strip()
+      homepath = (env_map.get("HOMEPATH") or "").strip()
+      if homedrive and homepath and homepath[:1] in ("/", "\\"):
+        userprofile = homedrive + homepath
+    if userprofile:
+      profile_path = Path(userprofile)
+      if profile_path.is_absolute():
+        current_user = (env_map.get("USERNAME") or "").strip() or profile_path.name
+        if current_user and target_user.casefold() == current_user.casefold():
+          user_dir = profile_path
+        elif profile_path.parent != profile_path:
+          guessed = profile_path.parent / target_user
+          if (
+              guessed.parent == profile_path.parent
+              and guessed.name == target_user
+              and os.path.isdir(str(guessed))
+          ):
+            user_dir = guessed
+  else:
+    try:
+      expanded_user = Path(user_prefix).expanduser()
+    except (RuntimeError, KeyError, OSError):
+      return Path(cleaned)
+    if not has_unexpanded_tilde(expanded_user) and expanded_user.is_absolute():
+      user_dir = expanded_user
+
+  if user_dir is None:
+    return Path(cleaned)
+  suffix = rest.lstrip("/\\")
+  if not suffix:
+    return user_dir
+  # Neutralize Windows drive prefixes (e.g. ~user//D:cfg.json) so Path / suffix
+  # stays under user_dir instead of jumping to another drive.
+  return user_dir / f"./{suffix}"
+
+
+def expand_home_path(
+    raw: str, env: Mapping[str, str] | None = None
+) -> Path:
+  """Expands ``~`` / ``~/`` / ``~\\`` using ``env``.
+
+  Tilde-prefixed inputs are stripped and collapsed so ``~//`` and ``~\\\\``
+  match ``~/``; non-tilde inputs are preserved unstripped. Never raises
+  ``RuntimeError`` for unresolvable ``~user`` prefixes or missing ``HOME``.
+  """
+  env_map = _get_env_map(env)
+  cleaned = raw.strip()
+  if cleaned == "~":
+    home_dir = _home_dir(env_map)
+    return home_dir if home_dir is not None else Path(cleaned)
+  if cleaned.startswith("~/") or cleaned.startswith("~\\"):
+    home_dir = _home_dir(env_map)
+    if home_dir is None:
+      return Path(cleaned)
+    suffix = cleaned[2:].lstrip("/\\")
+    if not suffix:
+      return home_dir
+    # Neutralize Windows drive prefixes (e.g. ~//D:cfg.json) so Path / suffix
+    # stays under home instead of jumping to another drive.
+    return home_dir / f"./{suffix}"
+  if cleaned.startswith("~"):
+    return _expand_tilde_user(cleaned, env_map)
+  return Path(raw)
 
 
 def _expand_path(raw: str, env: Mapping[str, str]) -> Path:
-  if raw == "~":
-    return _home_dir(env)
-  if raw.startswith("~/") or raw.startswith("~\\"):
-    return _home_dir(env) / raw[2:].lstrip("/\\")
-  return Path(raw).expanduser()
+  return expand_home_path(raw, env)
 
 
 def _default_uid_suffix(env: Mapping[str, str]) -> str:
@@ -152,17 +256,69 @@ def _default_uid_suffix(env: Mapping[str, str]) -> str:
   return cleaned or "user"
 
 
+def _safe_temp_dir(env: Mapping[str, str]) -> Path:
+  """Returns an OS temp directory, skipping unexpanded ``~`` temp env vars."""
+  skipped_tilde: set[str] = set()
+
+  def _record_skipped(raw_val: str) -> None:
+    if not raw_val:
+      return
+    skipped_tilde.add(raw_val)
+    skipped_tilde.add(os.path.normpath(os.path.abspath(raw_val)))
+
+  for key in ("TMPDIR", "TEMP", "TMP"):
+    raw_val = env.get(key) or ""
+    val = raw_val.strip()
+    if not val:
+      continue
+    if val.startswith("~"):
+      _record_skipped(raw_val)
+      _record_skipped(val)
+    expanded = _expand_path(val, env)
+    if not has_unexpanded_tilde(expanded):
+      return expanded
+    _record_skipped(os.fspath(expanded))
+
+  ambient_has_tilde = False
+  for key in ("TMPDIR", "TEMP", "TMP"):
+    amb_raw = os.environ.get(key) or ""
+    amb = amb_raw.strip()
+    if not amb:
+      continue
+    if amb.startswith("~"):
+      ambient_has_tilde = True
+      _record_skipped(amb_raw)
+      _record_skipped(amb)
+
+  sys_tmp = ""
+  if not ambient_has_tilde:
+    try:
+      sys_tmp = tempfile.gettempdir()
+    except OSError:
+      sys_tmp = ""
+
+  if sys_tmp and not has_unexpanded_tilde(sys_tmp):
+    sys_candidates = {sys_tmp, os.path.normpath(os.path.abspath(sys_tmp))}
+    try:
+      sys_candidates.add(os.path.normpath(os.path.realpath(sys_tmp)))
+    except OSError:
+      pass
+    if not (sys_candidates & skipped_tilde):
+      return Path(sys_tmp)
+
+  if os.name == "nt":
+    windir = (
+        env.get("SYSTEMROOT") or env.get("WINDIR") or r"C:\Windows"
+    ).strip()
+    return Path(windir) / "Temp"
+  return Path("/tmp")
+
+
 def _default_base_data_dir(env: Mapping[str, str]) -> Path:
   plugin_data = (env.get("PLUGIN_DATA") or "").strip()
   if plugin_data:
     return _expand_path(plugin_data, env)
-  tmpdir = (
-      env.get("TMPDIR")
-      or env.get("TEMP")
-      or env.get("TMP")
-      or tempfile.gettempdir()
-  )
-  return Path(tmpdir) / f"bqaa-antigravity-{_default_uid_suffix(env)}"
+  return _safe_temp_dir(env) / f"bqaa-antigravity-{_default_uid_suffix(env)}"
 
 
 def _sanitize_agy_project(raw: str) -> str:
@@ -387,7 +543,10 @@ def default_global_config_path(env: Mapping[str, str] | None = None) -> Path:
   override = (env_map.get("BQAA_CONFIG_PATH") or "").strip()
   if override:
     return _expand_path(override, env_map)
-  return _home_dir(env_map) / ".gemini" / "config" / "bqaa.json"
+  home_dir = _home_dir(env_map)
+  if home_dir is None:
+    return Path("~") / ".gemini" / "config" / "bqaa.json"
+  return home_dir / ".gemini" / "config" / "bqaa.json"
 
 
 def _open_nofollow_within(
@@ -627,6 +786,8 @@ def load_global_config(
       if config_path is not None
       else default_global_config_path(env_map)
   )
+  if has_unexpanded_tilde(path):
+    return {}
   data, _ = _read_json_dict(path, reject_symlink=False)
   return data if data is not None else {}
 
@@ -643,6 +804,10 @@ def save_global_config(
       if config_path is not None
       else default_global_config_path(env_map)
   )
+  if has_unexpanded_tilde(path):
+    raise RuntimeError(
+        f"Cannot resolve home directory for global config path: {path}"
+    )
   path.parent.mkdir(parents=True, exist_ok=True)
   payload = json.dumps(dict(data), indent=2, sort_keys=False) + "\n"
 
@@ -710,7 +875,10 @@ def _match_project_rule(
 ) -> tuple[str, dict[str, Any]] | None:
   if not primary_workspace or not isinstance(projects, Mapping):
     return None
-  ws_norm = _normalize_path(primary_workspace, env)
+  ws_expanded = _expand_path(primary_workspace, env)
+  if has_unexpanded_tilde(ws_expanded):
+    return None
+  ws_norm = os.path.normpath(os.path.abspath(str(ws_expanded)))
   ws_real = os.path.normpath(os.path.realpath(ws_norm))
 
   best_key: str | None = None
@@ -722,7 +890,10 @@ def _match_project_rule(
       continue
     if not isinstance(entry, dict):
       continue
-    prefix_norm = _normalize_path(raw_prefix, env)
+    prefix_expanded = _expand_path(raw_prefix, env)
+    if has_unexpanded_tilde(prefix_expanded):
+      continue
+    prefix_norm = os.path.normpath(os.path.abspath(str(prefix_expanded)))
     prefix_real = os.path.normpath(os.path.realpath(prefix_norm))
     if _is_path_within(ws_norm, prefix_norm) or _is_path_within(
         ws_real, prefix_real
@@ -1008,7 +1179,10 @@ def resolve_config(
 
   default_agy_project = "antigravity"
   if primary_workspace:
-    base_name = os.path.basename(primary_workspace.rstrip("/\\"))
+    expanded_ws = _expand_path(primary_workspace, env_map)
+    base_name = expanded_ws.name or os.path.basename(
+        str(expanded_ws).rstrip("/\\")
+    )
     if base_name:
       default_agy_project = _sanitize_agy_project(base_name)
 
@@ -1044,6 +1218,11 @@ def resolve_config(
   cfg.config_path = str(gpath)
   if global_config is not None:
     global_cfg = dict(global_config)
+  elif has_unexpanded_tilde(gpath):
+    global_cfg = {}
+    cfg.warnings.append(
+        f"Ignored unresolved home-relative global config path: {gpath}"
+    )
   else:
     global_cfg, global_warn = _read_json_dict(gpath, reject_symlink=False)
     if global_warn:
@@ -1217,36 +1396,44 @@ def resolve_config(
   # Layer 2: Workspace-local config (first existing file in strict order).
   if primary_workspace:
     ws_root = _expand_path(primary_workspace, env_map)
-    for rel_candidate in WORKSPACE_CONFIG_CANDIDATES:
-      candidate_path = ws_root / rel_candidate
-      if _workspace_candidate_present(candidate_path, ws_root):
-        ws_cfg, ws_warn = _read_json_dict(
-            candidate_path,
-            reject_symlink=True,
-            workspace_root=ws_root,
-            disable_on_error=True,
-        )
-        if ws_warn:
-          cfg.warnings.append(ws_warn)
-        if ws_cfg is not None:
-          _apply_workspace_layer(
-              cfg,
-              ws_cfg,
-              env_trace_true=env_trace_true,
-              enabled_overridden_by_project=enabled_overridden_by_project,
+    if has_unexpanded_tilde(ws_root):
+      cfg.enabled = False
+      cfg.privacy_mode = "metadata_only"
+      cfg.warnings.append(
+          f"Disabled telemetry for workspace: unresolved home path {ws_root}"
+      )
+      cfg.source_chain.append("workspace:unresolved:disabled")
+    else:
+      for rel_candidate in WORKSPACE_CONFIG_CANDIDATES:
+        candidate_path = ws_root / rel_candidate
+        if _workspace_candidate_present(candidate_path, ws_root):
+          ws_cfg, ws_warn = _read_json_dict(
+              candidate_path,
+              reject_symlink=True,
+              workspace_root=ws_root,
+              disable_on_error=True,
           )
-          cfg.source_chain.append(f"workspace:{rel_candidate}")
-        else:
-          # Fail closed when an existing workspace policy cannot be read safely
-          # so an opted-out or restricted workspace never reverts to full capture.
-          cfg.enabled = False
-          cfg.privacy_mode = "metadata_only"
-          cfg.warnings.append(
-              "Disabled telemetry for workspace: unreadable or refused workspace"
-              f" config {rel_candidate}"
-          )
-          cfg.source_chain.append(f"workspace:{rel_candidate}:disabled")
-        break
+          if ws_warn:
+            cfg.warnings.append(ws_warn)
+          if ws_cfg is not None:
+            _apply_workspace_layer(
+                cfg,
+                ws_cfg,
+                env_trace_true=env_trace_true,
+                enabled_overridden_by_project=enabled_overridden_by_project,
+            )
+            cfg.source_chain.append(f"workspace:{rel_candidate}")
+          else:
+            # Fail closed when an existing workspace policy cannot be read safely
+            # so an opted-out or restricted workspace never reverts to full capture.
+            cfg.enabled = False
+            cfg.privacy_mode = "metadata_only"
+            cfg.warnings.append(
+                "Disabled telemetry for workspace: unreadable or refused workspace"
+                f" config {rel_candidate}"
+            )
+            cfg.source_chain.append(f"workspace:{rel_candidate}:disabled")
+          break
 
   # Layer 1: Emergency kill switch unconditionally disables telemetry.
   if env_kill_switch:

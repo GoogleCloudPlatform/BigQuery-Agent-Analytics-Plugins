@@ -22,7 +22,7 @@ import errno
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import stat
@@ -42921,6 +42921,2109 @@ class TestParityAndTranscript(unittest.TestCase):
       fire_c4("PreInvocation", tx_c4_2, executionId="exec-2", invocationNum=0, lastUserInput="u3")
       st_c4_t3 = json.loads(self._state_file(env_c4).read_text(encoding="utf-8"))
       self.assertEqual(st_c4_t3.get("emitted_planner_step_records"), {})
+
+  def test_doubled_home_prefix_cwd_only_two_event_turn_saves_owner_and_routes_consistently(
+      self,
+  ) -> None:
+    home_dir = self.root / "home_issue237"
+    work_dir = home_dir / "work"
+    work_dir.mkdir(parents=True)
+    real_work = os.path.normpath(os.path.realpath(str(work_dir)))
+
+    def _run_turn(
+        *,
+        tag: str,
+        projects_map: dict[str, dict[str, object]],
+        defaults_map: dict[str, object],
+    ) -> tuple[dict[str, object], dict[str, list[dict[str, object]]]]:
+      cfg_file = self.root / f"cfg_{tag}.json"
+      state_dir = self.root / f"st_{tag}"
+      spool_dir = self.root / f"sp_{tag}"
+      tmp_dir = self.root / f"tmp_{tag}"
+      tmp_dir.mkdir(parents=True)
+      cfg_file.write_text(
+          json.dumps({"defaults": defaults_map, "projects": projects_map}),
+          encoding="utf-8",
+      )
+      env = {
+          "HOME": str(home_dir),
+          "USERPROFILE": str(home_dir),
+          "TMPDIR": str(tmp_dir),
+          "TEMP": str(tmp_dir),
+          "TMP": str(tmp_dir),
+          "USER": "dev",
+          "BQAA_CONFIG_PATH": str(cfg_file),
+          "BQAA_STATE_DIR": str(state_dir),
+          "BQAA_SPOOL_DIR": str(spool_dir),
+          "BQAA_NO_SPAWN_DRAINER": "1",
+      }
+      cid = f"conv-{tag}"
+
+      def fire(ev: str, **extra: object) -> None:
+        hook_entrypoint.handle_hook(
+            ev,
+            {
+                "conversationId": cid,
+                "cwd": str(work_dir),
+                "hookEventName": ev,
+                **extra,
+            },
+            env=env,
+            drainer_fn=lambda _c: False,
+        )
+
+      fire("PreInvocation", invocationNum=0, lastUserInput="Start turn")
+      fire("PostInvocation", invocationNum=0, stepIdx=1, modelOutput="Done turn")
+      fire("Stop", executionNum=1, terminationReason="COMPLETED", fullyIdle=True)
+
+      st = json.loads(self._state_file(env).read_text(encoding="utf-8"))
+      by_dest: dict[str, list[dict[str, object]]] = {}
+      if spool_dir.exists():
+        for dest_sub in sorted(spool_dir.iterdir()):
+          if not dest_sub.is_dir() or not dest_sub.name.startswith("dest-"):
+            continue
+          envs: list[dict[str, object]] = []
+          for p in sorted(dest_sub.glob("*.json")):
+            if p.name.startswith("."):
+              continue
+            envs.append(json.loads(p.read_text(encoding="utf-8")))
+          if envs:
+            by_dest[dest_sub.name] = envs
+      return st, by_dest
+
+    double_rule = {
+        "enabled": True,
+        "gcp_project": "proj-double",
+        "dataset": "ds_double",
+        "table": "tbl_double",
+        "agy_project": "agy-double",
+    }
+    slash_work_rule = {
+        "enabled": True,
+        "gcp_project": "proj-slash-work",
+        "dataset": "ds_slash",
+        "table": "tbl_slash",
+        "agy_project": "agy-slash-work",
+    }
+    expected_dest_key = config.destination_key(
+        config.ResolvedConfig(
+            gcp_project="proj-double",
+            dataset="ds_double",
+            table="tbl_double",
+        )
+    )
+    slash_dest_key = config.destination_key(
+        config.ResolvedConfig(
+            gcp_project="proj-slash-work",
+            dataset="ds_slash",
+            table="tbl_slash",
+        )
+    )
+
+    def _assert_turn_envelopes(
+        envelopes: list[dict[str, object]], expected_proj: str, expected_agy: str
+    ) -> None:
+      event_types: list[str] = []
+      for env_obj in envelopes:
+        self.assertEqual(env_obj["destination"]["project"], expected_proj)
+        for row in env_obj["rows"]:
+          event_types.append(str(row["event_type"]))
+          self.assertEqual(row["agent"], expected_agy)
+          attrs = (
+              json.loads(row["attributes"])
+              if isinstance(row["attributes"], str)
+              else row["attributes"]
+          )
+          self.assertEqual(attrs.get("agy_project"), expected_agy)
+      self.assertIn("USER_MESSAGE_RECEIVED", event_types)
+      self.assertIn("LLM_RESPONSE", event_types)
+      self.assertGreaterEqual(len(envelopes), 2)
+
+    for label, prefix in (
+        ("single_slash", "~/work"),
+        ("double_slash", "~//work"),
+        ("double_backslash", "~\\\\work"),
+    ):
+      with self.subTest(case=f"single_rule_{label}"):
+        st, by_dest = _run_turn(
+            tag=f"single_{label}",
+            projects_map={prefix: dict(double_rule)},
+            defaults_map={"enabled": False},
+        )
+        self.assertEqual(st.get("workspace_root"), real_work)
+        self.assertEqual(
+            st.get("workspace_root_hash"), state.path_hash(real_work)
+        )
+        self.assertEqual(st.get("owner_destination_key"), expected_dest_key)
+        self.assertEqual(list(by_dest.keys()), [expected_dest_key])
+        _assert_turn_envelopes(
+            by_dest[expected_dest_key], "proj-double", "agy-double"
+        )
+
+    for label, prefix in (
+        ("double_slash", "~//work"),
+        ("double_backslash", "~\\\\work"),
+    ):
+      with self.subTest(case=f"two_rule_misroute_{label}"):
+        st, by_dest = _run_turn(
+            tag=f"two_{label}",
+            projects_map={
+                "/work": dict(slash_work_rule),
+                prefix: dict(double_rule),
+            },
+            defaults_map={"enabled": False},
+        )
+        self.assertEqual(st.get("workspace_root"), real_work)
+        self.assertEqual(st.get("owner_destination_key"), expected_dest_key)
+        self.assertNotIn(slash_dest_key, by_dest)
+        self.assertEqual(list(by_dest.keys()), [expected_dest_key])
+        _assert_turn_envelopes(
+            by_dest[expected_dest_key], "proj-double", "agy-double"
+        )
+
+    # Direct parity checks between hook_entrypoint._canonical_workspace_path
+    # and config.expand_home_path (both normally and when config import fails).
+    probe_env = {"HOME": str(home_dir), "USERPROFILE": str(home_dir)}
+    for raw_probe in ("~", "~/", "~//", "~\\\\", "~/work", "~//work", "~\\\\work", "~//D:cfg.json"):
+      expected = os.path.normpath(
+          os.path.realpath(
+              os.path.abspath(str(config.expand_home_path(raw_probe, probe_env)))
+          )
+      )
+      self.assertEqual(
+          hook_entrypoint._canonical_workspace_path(raw_probe, env=probe_env),
+          expected,
+      )
+    orig_import_module = hook_entrypoint.importlib.import_module
+    with mock.patch.object(
+        hook_entrypoint.importlib,
+        "import_module",
+        side_effect=lambda name, *a, **kw: (
+            (_ for _ in ()).throw(ImportError("no config"))
+            if name == "config" or name.endswith(".config")
+            else orig_import_module(name, *a, **kw)
+        ),
+    ):
+      for raw_probe in ("~", "~//", "~/work", "~//work", "~\\\\work", "~//D:cfg.json"):
+        expected = os.path.normpath(
+            os.path.realpath(
+                os.path.abspath(str(config.expand_home_path(raw_probe, probe_env)))
+            )
+        )
+        self.assertEqual(
+            hook_entrypoint._canonical_workspace_path(raw_probe, env=probe_env),
+            expected,
+        )
+
+    # Fallback ./ drive-letter neutralization under Windows PureWindowsPath semantics.
+    win_home = r"C:\Users\u"
+    win_env = {"HOME": win_home, "USERPROFILE": win_home}
+    with mock.patch.object(
+        hook_entrypoint.importlib,
+        "import_module",
+        side_effect=lambda name, *a, **kw: (
+            (_ for _ in ()).throw(ImportError("no config"))
+            if name == "config" or name.endswith(".config")
+            else orig_import_module(name, *a, **kw)
+        ),
+    ), mock.patch.object(hook_entrypoint, "Path", PureWindowsPath), mock.patch.object(
+        hook_entrypoint.os.path, "abspath", side_effect=lambda p: p
+    ), mock.patch.object(
+        hook_entrypoint.os.path, "realpath", side_effect=lambda p: p
+    ), mock.patch.object(
+        hook_entrypoint.os.path, "normpath", side_effect=lambda p: p
+    ):
+      for raw_win in ("~/D:cfg.json", "~//D:cfg.json", "~\\\\D:cfg.json", "~//C:\\bar"):
+        got = hook_entrypoint._canonical_workspace_path(raw_win, env=win_env)
+        p_got = PureWindowsPath(got)
+        self.assertEqual(p_got.drive, "C:")
+        self.assertEqual(p_got.parts[:3], ("C:\\", "Users", "u"))
+
+    # Unknown ~user and unset HOME with Path.home() RuntimeError fail closed to ""
+    # instead of binding to CWD-relative ./~/... paths.
+    self.assertEqual(
+        hook_entrypoint._canonical_workspace_path(
+            "~nonexistent_user_xyz_999/repo", env=probe_env
+        ),
+        "",
+    )
+    with mock.patch.object(
+        Path,
+        "home",
+        side_effect=RuntimeError("Could not determine home directory."),
+    ):
+      self.assertEqual(hook_entrypoint._canonical_workspace_path("~//x", env={}), "")
+      with mock.patch.object(
+          hook_entrypoint.importlib,
+          "import_module",
+          side_effect=lambda name, *a, **kw: (
+              (_ for _ in ()).throw(ImportError("no config"))
+              if name == "config" or name.endswith(".config")
+              else orig_import_module(name, *a, **kw)
+          ),
+      ):
+        self.assertEqual(
+            hook_entrypoint._expand_workspace_home("~//x", env={}), "~//x"
+        )
+        self.assertEqual(
+            hook_entrypoint._canonical_workspace_path("~//x", env={}), ""
+        )
+
+  def test_state_home_expansion_and_unresolvable_tilde_safety(self) -> None:
+    import spool  # noqa: PLC0415
+
+    home_dir = self.root / "state_home_r2"
+    work_dir = home_dir / "work"
+    (work_dir / ".agents").mkdir(parents=True)
+    (work_dir / ".agents" / "bqaa.json").write_text(
+        json.dumps({"privacy_mode": "metadata_only"}), encoding="utf-8"
+    )
+    env = {"HOME": str(home_dir), "USERPROFILE": str(home_dir)}
+
+    # 1. Direct state._expand_home_path tests (normal + fallback + Windows drive safety).
+    with mock.patch.dict(os.environ, env):
+      self.assertEqual(state._expand_home_path("~//x"), home_dir / "x")
+      self.assertEqual(state._expand_home_path("~\\\\x"), home_dir / "x")
+      self.assertEqual(state._expand_home_path("~//"), home_dir)
+
+    orig_state_import = state.importlib.import_module
+    with mock.patch.object(
+        state.importlib,
+        "import_module",
+        side_effect=lambda name, *a, **kw: (
+            (_ for _ in ()).throw(ImportError("no config"))
+            if name == "config" or name.endswith(".config")
+            else orig_state_import(name, *a, **kw)
+        ),
+    ):
+      with mock.patch.dict(os.environ, env):
+        self.assertEqual(state._expand_home_path("~//x"), home_dir / "x")
+        self.assertEqual(state._expand_home_path("~\\\\x"), home_dir / "x")
+      win_env = {"HOME": r"C:\Users\u", "USERPROFILE": r"C:\Users\u"}
+      with mock.patch.object(state, "Path", PureWindowsPath), mock.patch.dict(
+          os.environ, win_env
+      ):
+        for raw_win in ("~/D:cfg.json", "~//D:cfg.json", "~\\\\D:cfg.json"):
+          res = state._expand_home_path(raw_win)
+          self.assertIsInstance(res, PureWindowsPath)
+          self.assertEqual(res.drive, "C:")
+          self.assertEqual(res.parts[:3], ("C:\\", "Users", "u"))
+
+    # 2. _canonical_root_hash accepts ~// + env and forwards env from _sweep_stale_entry.
+    real_work = os.path.normpath(os.path.realpath(str(work_dir)))
+    self.assertEqual(
+        state._canonical_root_hash("~//work", env=env),
+        state.path_hash(real_work),
+    )
+    self.assertEqual(
+        state._canonical_root_hash("~\\\\work", env=env),
+        state.path_hash(real_work),
+    )
+
+    # 3. _resolve_state_current_policy expands ~// workspace_root using clean_env HOME.
+    live_pm, live_dry = state._resolve_state_current_policy(
+        {"workspace_root": "~//work", "privacy_mode": "full"},
+        env=env,
+    )
+    self.assertEqual(live_pm, "metadata_only")
+    self.assertFalse(live_dry)
+    cp = state._build_replay_checkpoint(
+        {
+            "workspace_root": "~//work",
+            "invocation_id": "inv-r2",
+            "turn_active": True,
+            "privacy_mode": "full",
+        },
+        env=env,
+    )
+    self.assertIsNotNone(cp)
+    self.assertEqual(cp["workspace_root_hash"], state.path_hash(real_work))
+    self.assertEqual(cp["privacy_mode"], "metadata_only")
+
+    # 4. Unknown ~user in outbox spool_dir never crashes drain_pending_outbox
+    #    (both match_all_destinations=False via _outbox_matches_cfg_destination
+    #    and match_all_destinations=True via _resolve_validated_outbox_spool_dir).
+    st_dir = self.root / "state_bad_tilde_outbox"
+    sp_dir = self.root / "spool_bad_tilde_outbox"
+    st_dir.mkdir(parents=True)
+    sp_dir.mkdir(parents=True)
+    cfg = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="p-valid",
+        dataset="ds_valid",
+        table="t_valid",
+        spool_dir=str(sp_dir),
+        state_dir=str(st_dir),
+    )
+    bad_digest = state._conv_digest("conv-bad")
+    good_digest = state._conv_digest("conv-good")
+    bad_outbox = st_dir / f"outbox-{bad_digest}-0000000000001-0000aaaa.json"
+    bad_outbox.write_text(
+        json.dumps({
+            "version": 1,
+            "batch_id": "0000000000001-0000aaaa",
+            "conversation_id": "conv-bad",
+            "created_at": 1.0,
+            "privacy_mode": "metadata_only",
+            "dry_run": False,
+            "spool_dir": "~nonexistent_user_xyz_999/spool",
+            "destination": {"project": "p-valid", "dataset": "ds_valid", "table": "t_valid"},
+            "rows": [{"event_id": "e-bad", "event_type": "USER_MESSAGE_RECEIVED"}],
+        }),
+        encoding="utf-8",
+    )
+    good_outbox = st_dir / f"outbox-{good_digest}-0000000000002-0000bbbb.json"
+    good_outbox.write_text(
+        json.dumps({
+            "version": 1,
+            "batch_id": "0000000000002-0000bbbb",
+            "conversation_id": "conv-good",
+            "created_at": 2.0,
+            "privacy_mode": "metadata_only",
+            "dry_run": False,
+            "spool_dir": str(sp_dir),
+            "destination": {"project": "p-valid", "dataset": "ds_valid", "table": "t_valid"},
+            "rows": [{"event_id": "e-good", "event_type": "USER_MESSAGE_RECEIVED"}],
+        }),
+        encoding="utf-8",
+    )
+    res_filtered = state.drain_pending_outbox(st_dir, cfg, match_all_destinations=False)
+    self.assertEqual(res_filtered["recovered_files"], 1)
+    self.assertEqual(res_filtered["failed_files"], 0)
+    self.assertTrue(bad_outbox.exists())
+    self.assertFalse(good_outbox.exists())
+    self.assertFalse(
+        state._outbox_matches_cfg_destination(
+            cfg,
+            {
+                "spool_dir": "~nonexistent_user_xyz_999/spool",
+                "destination": {"project": "p-valid", "dataset": "ds_valid", "table": "t_valid"},
+                "dry_run": False,
+            },
+        )
+    )
+    res_all = state.drain_pending_outbox(st_dir, cfg, match_all_destinations=True)
+    self.assertEqual(res_all["recovered_files"], 0)
+    self.assertEqual(res_all["failed_files"], 1)
+    self.assertEqual(res_all["quarantined_files"], 0)
+    self.assertTrue(bad_outbox.exists())
+
+    # 5. _canonical_root_hash & unset-HOME Path.home() RuntimeError never crash.
+    self.assertTrue(
+        state._canonical_root_hash("~nonexistent_user_xyz_999/repo", env=env)
+    )
+    with mock.patch.object(
+        Path,
+        "home",
+        side_effect=RuntimeError("Could not determine home directory."),
+    ):
+      self.assertEqual(state._expand_home_path("~", env={}), Path("~"))
+      self.assertEqual(state._expand_home_path("~//x", env={}), Path("~//x"))
+      with mock.patch.object(
+          state.importlib,
+          "import_module",
+          side_effect=lambda name, *a, **kw: (
+              (_ for _ in ()).throw(ImportError("no config"))
+              if name == "config" or name.endswith(".config")
+              else orig_state_import(name, *a, **kw)
+          ),
+      ):
+        self.assertEqual(state._expand_home_path("~//x", env={}), Path("~//x"))
+
+  def test_hook_saved_root_symlink_whitespace_and_state_fail_closed(self) -> None:
+    """Covers hook_entrypoint leaf-symlink & whitespace-padded saved roots,
+    non-realpath fallback expansion, replay env forwarding, Windows ~user
+    isolation, and fail-closed unresolvable-home state handling."""
+    home_dir = self.root / "saved_root_home"
+    real_ws = home_dir / "real_ws"
+    other_ws = home_dir / "other_ws"
+    (real_ws / ".agents").mkdir(parents=True)
+    other_ws.mkdir(parents=True)
+    (real_ws / ".agents" / "bqaa.json").write_text(
+        json.dumps({"privacy_mode": "metadata_only"}), encoding="utf-8"
+    )
+    real_ws_canon = os.path.normpath(os.path.realpath(str(real_ws)))
+    other_ws_canon = os.path.normpath(os.path.realpath(str(other_ws)))
+
+    cfg_path = self.root / "saved_root_global.json"
+    cfg_path.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-saved-root",
+                "dataset": "ds_saved_root",
+                "table": "tbl_saved_root",
+                "privacy_mode": "full",
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    def _run_with_seeded_state(
+        tag: str, seeded: dict[str, object], *, cur_ws: str = other_ws_canon
+    ) -> dict[str, object]:
+      state_dir = self.root / f"saved_root_state_{tag}"
+      spool_dir = self.root / f"saved_root_spool_{tag}"
+      state_dir.mkdir(parents=True, exist_ok=True)
+      spool_dir.mkdir(parents=True, exist_ok=True)
+      cid = f"conv-saved-root-{tag}"
+      st_file = state_dir / f"conv-{state._conv_digest(cid)}.json"
+      base_st = state._default_state(cid)
+      base_st.update(seeded)
+      st_file.write_text(json.dumps(base_st), encoding="utf-8")
+      env = {
+          "HOME": str(home_dir),
+          "USERPROFILE": str(home_dir),
+          "BQAA_CONFIG_PATH": str(cfg_path),
+          "BQAA_STATE_DIR": str(state_dir),
+          "BQAA_SPOOL_DIR": str(spool_dir),
+          "TMPDIR": str(self.root),
+      }
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": cid,
+              "cwd": cur_ws,
+              "hookEventName": "PreInvocation",
+              "invocationNum": 0,
+              "lastUserInput": "Hello world",
+          },
+          env=env,
+          drainer_fn=lambda _c: False,
+      )
+      return json.loads(st_file.read_text(encoding="utf-8"))
+
+    # 1. Whitespace-padded tilde saved root ("  ~//real_ws  ") must expand and
+    #    enforce real_ws's metadata_only policy.
+    st_ws = _run_with_seeded_state(
+        "whitespace",
+        {
+            "workspace_root": "  ~//real_ws  ",
+            "workspace_root_hash": state.path_hash(real_ws_canon),
+            "privacy_mode": "full",
+            "config_path": str(cfg_path),
+        },
+    )
+    self.assertEqual(st_ws.get("privacy_mode"), "metadata_only")
+
+    # 2. Leaf symlink saved root ("~//link_ws" -> target_ws with privacy_mode="full"):
+    #    even with workspace_root_hash="" AND cur_ws == real_target (so matching
+    #    through the symlink would otherwise inherit full), match_root_hash MUST
+    #    refuse the symlink and _apply_saved_roots_policy MUST tighten to metadata_only.
+    if hasattr(os, "symlink"):
+      full_target = home_dir / "full_target"
+      full_target.mkdir(parents=True)
+      link_ws = home_dir / "link_ws"
+      try:
+        os.symlink(full_target, link_ws)
+      except OSError as exc:
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+          raise
+        link_ws = None
+      if link_ws is not None:
+        full_target_canon = os.path.normpath(os.path.realpath(str(full_target)))
+        st_link = _run_with_seeded_state(
+            "leaf_symlink",
+            {
+                "workspace_root": "~//link_ws",
+                "workspace_root_hash": "",
+                "privacy_mode": "full",
+                "config_path": str(cfg_path),
+            },
+            cur_ws=full_target_canon,
+        )
+        self.assertEqual(st_link.get("privacy_mode"), "metadata_only")
+
+        # Also test whitespace-padded leaf symlink ("  ~//link_ws  ").
+        st_link_ws = _run_with_seeded_state(
+            "leaf_symlink_ws",
+            {
+                "workspace_root": "  ~//link_ws  ",
+                "workspace_root_hash": "",
+                "privacy_mode": "full",
+                "config_path": str(cfg_path),
+            },
+            cur_ws=full_target_canon,
+        )
+        self.assertEqual(st_link_ws.get("privacy_mode"), "metadata_only")
+
+        # Standalone non-realpath fallback: _expand_workspace_home must NOT call
+        # realpath even when config module cannot be imported.
+        orig_hook_import = hook_entrypoint.importlib.import_module
+        with mock.patch.object(
+            hook_entrypoint.importlib,
+            "import_module",
+            side_effect=lambda name, *a, **kw: (
+                (_ for _ in ()).throw(ImportError("no config"))
+                if name == "config" or name.endswith(".config")
+                else orig_hook_import(name, *a, **kw)
+            ),
+        ):
+          expanded_link = hook_entrypoint._expand_workspace_home(
+              "~//link_ws", env={"HOME": str(home_dir)}
+          )
+          self.assertTrue(os.path.islink(expanded_link), expanded_link)
+          self.assertEqual(
+              os.path.normpath(os.path.abspath(expanded_link)),
+              os.path.normpath(os.path.abspath(str(link_ws))),
+          )
+
+    # 3. Replay file env forwarding: _read_replay_file & locked_conversation_state
+    #    forward explicit env to _canonical_root_hash for workspace_root and
+    #    effective_workspace_root (without using ambient os.environ HOME).
+    replay_state_dir = self.root / "replay_env_state"
+    replay_state_dir.mkdir(parents=True)
+    replay_home = self.root / "replay_env_home"
+    replay_work = replay_home / "work"
+    replay_sub = replay_work / "sub"
+    replay_sub.mkdir(parents=True)
+    cid_rep = "conv-replay-env"
+    rep_file = replay_state_dir / f"replay-{state._conv_digest(cid_rep)}.json"
+    rep_file.write_text(
+        json.dumps({
+            "version": 1,
+            "workspace_root": "~//work",
+            "effective_workspace_root": "~//work/sub",
+            "privacy_mode": "full",
+        }),
+        encoding="utf-8",
+    )
+    wrong_home = self.root / "wrong_ambient_home"
+    wrong_home.mkdir(parents=True)
+    with mock.patch.dict(
+        os.environ, {"HOME": str(wrong_home), "USERPROFILE": str(wrong_home)}, clear=False
+    ):
+      with state.locked_conversation_state(
+          replay_state_dir,
+          cid_rep,
+          write_back=False,
+          env={"HOME": str(replay_home), "USERPROFILE": str(replay_home)},
+      ) as loaded:
+        self.assertEqual(
+            loaded["workspace_root_hash"],
+            state.path_hash(os.path.normpath(os.path.realpath(str(replay_work)))),
+        )
+        self.assertEqual(
+            loaded["effective_workspace_root_hash"],
+            state.path_hash(os.path.normpath(os.path.realpath(str(replay_sub)))),
+        )
+
+    # 4. Planted CWD ./~/... fail-closed across state.py when home is unresolvable.
+    planted_cwd = self.root / "planted_cwd_state"
+    planted_global = planted_cwd / "~" / ".gemini" / "config" / "bqaa.json"
+    planted_global.parent.mkdir(parents=True)
+    planted_global.write_text(
+        json.dumps({"defaults": {"enabled": True, "privacy_mode": "full"}}),
+        encoding="utf-8",
+    )
+    planted_st_dir = planted_cwd / "~" / "st"
+    planted_st_dir.mkdir(parents=True)
+    planted_ob = planted_st_dir / f"outbox-{state._conv_digest('c1')}-0000000000001-0000aaaa.json"
+    planted_ob.write_text("{}", encoding="utf-8")
+    planted_user_dir = planted_cwd / "~nonexistent_user_xyz_999" / "repo"
+    planted_user_dir.mkdir(parents=True)
+
+    orig_cwd = os.getcwd()
+    try:
+      os.chdir(planted_cwd)
+      with mock.patch.object(
+          Path,
+          "home",
+          side_effect=RuntimeError("Could not determine home directory."),
+      ):
+        with mock.patch.dict(os.environ, {}, clear=True):
+          with self.assertRaises(PermissionError):
+            state.ensure_private_dir("~/new_st")
+          self.assertFalse((planted_cwd / "~" / "new_st").exists())
+          self.assertEqual(
+              state.outbox_status("~/st"),
+              {"pending_files": 0, "quarantined_files": 0},
+          )
+          self.assertEqual(
+              state.drain_pending_outbox("~/st", config.ResolvedConfig()),
+              {
+                  "recovered_files": 0,
+                  "recovered_rows": 0,
+                  "failed_files": 0,
+                  "skipped_files": 0,
+                  "quarantined_files": 0,
+              },
+          )
+          self.assertEqual(state.cleanup_stale_states("~/st"), 0)
+        pm_unres, dry_unres = state._resolve_state_current_policy(
+            {"workspace_root": "~/ws", "privacy_mode": "full", "dry_run": False},
+            env={},
+        )
+        self.assertEqual((pm_unres, dry_unres), ("metadata_only", False))
+
+      # Unresolvable ~user project key must NOT match planted CWD dir.
+      planted_user_hash = state.path_hash(
+          os.path.normpath(os.path.realpath(str(planted_user_dir)))
+      )
+      matched_roots, matched_sym = state._matching_global_project_roots(
+          {planted_user_hash},
+          global_cfg={"projects": {"~nonexistent_user_xyz_999/repo": {"enabled": True}}},
+          env={},
+          config_mod=config,
+      )
+      self.assertEqual((matched_roots, matched_sym), ([], False))
+    finally:
+      os.chdir(orig_cwd)
+
+    # 5. Windows ntpath.expanduser safety parity in hook_entrypoint & state fallbacks.
+    win_env = {"USERPROFILE": r"C:\Users\runneradmin", "USERNAME": "runneradmin"}
+    orig_hook_import = hook_entrypoint.importlib.import_module
+    orig_state_import = state.importlib.import_module
+    with mock.patch.object(os, "name", "nt"), mock.patch.object(
+        os.path, "isdir", return_value=False
+    ):
+      with mock.patch.object(
+          hook_entrypoint.importlib,
+          "import_module",
+          side_effect=lambda name, *a, **kw: (
+              (_ for _ in ()).throw(ImportError("no config"))
+              if name == "config" or name.endswith(".config")
+              else orig_hook_import(name, *a, **kw)
+          ),
+      ), mock.patch.object(hook_entrypoint, "Path", PureWindowsPath):
+        self.assertEqual(
+            hook_entrypoint._expand_workspace_home(
+                "~nonexistent_user_xyz_999/repo", env=win_env
+            ),
+            "~nonexistent_user_xyz_999/repo",
+        )
+        self.assertEqual(
+            hook_entrypoint._canonical_workspace_path(
+                "~nonexistent_user_xyz_999/repo", env=win_env
+            ),
+            "",
+        )
+      with mock.patch.object(
+          state.importlib,
+          "import_module",
+          side_effect=lambda name, *a, **kw: (
+              (_ for _ in ()).throw(ImportError("no config"))
+              if name == "config" or name.endswith(".config")
+              else orig_state_import(name, *a, **kw)
+          ),
+      ), mock.patch.object(state, "Path", PureWindowsPath):
+        self.assertEqual(
+            state._expand_home_path("~nonexistent_user_xyz_999/repo", env=win_env),
+            PureWindowsPath("~nonexistent_user_xyz_999/repo"),
+        )
+
+  def test_state_dir_explicit_env_forwarding_and_saved_roots_sort_order(self) -> None:
+    """Verifies state_dir honors explicit env= (not ambient HOME), PostToolUse
+    peek forwards env=env_map, _SWEEP_PATH_ENV_KEYS retains HOMEDRIVE/HOMEPATH,
+    and _apply_saved_roots_policy sorts expanded canonical roots so tilde child
+    roots never sort ahead of absolute owner ancestors."""
+    # 1. state_dir explicit env forwarding across locked_conversation_state,
+    #    snapshot_raw_state_file, and cleanup_stale_states.
+    ambient_home = self.root / "env_fwd_ambient_home"
+    sandbox_home = self.root / "env_fwd_sandbox_home"
+    ambient_home.mkdir(parents=True)
+    sandbox_home.mkdir(parents=True)
+    sandbox_env = {"HOME": str(sandbox_home), "USERPROFILE": str(sandbox_home)}
+
+    self.assertIn("HOMEDRIVE", state._SWEEP_PATH_ENV_KEYS)
+    self.assertIn("HOMEPATH", state._SWEEP_PATH_ENV_KEYS)
+
+    with mock.patch.dict(
+        os.environ,
+        {"HOME": str(ambient_home), "USERPROFILE": str(ambient_home)},
+        clear=False,
+    ):
+      with state.locked_conversation_state(
+          "~/state_sub",
+          "conv-env-fwd",
+          write_back=True,
+          env=sandbox_env,
+      ) as st:
+        st["privacy_mode"] = "full"
+
+      sandbox_st_dir = sandbox_home / "state_sub"
+      ambient_st_dir = ambient_home / "state_sub"
+      digest = state._conv_digest("conv-env-fwd")
+      self.assertTrue((sandbox_st_dir / f"conv-{digest}.json").is_file())
+      self.assertFalse(ambient_st_dir.exists())
+
+      snap = state.snapshot_raw_state_file(
+          "~/state_sub", "conv-env-fwd", env=sandbox_env
+      )
+      self.assertIsNotNone(snap)
+
+      # Seed an equally stale file in ambient_home/state_sub to prove
+      # cleanup_stale_states(env=sandbox_env) sweeps ONLY sandbox_home.
+      ambient_st_dir.mkdir(parents=True)
+      os.chmod(ambient_st_dir, 0o700)
+      ambient_conv = ambient_st_dir / f"conv-{digest}.json"
+      ambient_conv.write_text(json.dumps(state._default_state("conv-env-fwd")), encoding="utf-8")
+      old_ts = time.time() - 3600
+      os.utime(sandbox_st_dir / f"conv-{digest}.json", (old_ts, old_ts))
+      os.utime(sandbox_st_dir / f"conv-{digest}.lock", (old_ts, old_ts))
+      os.utime(ambient_conv, (old_ts, old_ts))
+
+      removed = state.cleanup_stale_states(
+          "~/state_sub", ttl_s=60, env=sandbox_env
+      )
+      self.assertGreaterEqual(removed, 1)
+      self.assertFalse((sandbox_st_dir / f"conv-{digest}.json").exists())
+      self.assertTrue(ambient_conv.is_file())
+
+    # 2. PostToolUse open-span peek forwards env=env_map to locked_conversation_state.
+    peek_home = self.root / "peek_env_home"
+    peek_ws = peek_home / "ws"
+    peek_ws.mkdir(parents=True)
+    peek_cfg = self.root / "peek_env_global.json"
+    peek_cfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-peek",
+                "dataset": "ds_peek",
+                "table": "tbl_peek",
+            }
+        }),
+        encoding="utf-8",
+    )
+    peek_env = {
+        "HOME": str(peek_home),
+        "USERPROFILE": str(peek_home),
+        "BQAA_CONFIG_PATH": str(peek_cfg),
+        "BQAA_STATE_DIR": str(self.root / "peek_env_state"),
+        "BQAA_SPOOL_DIR": str(self.root / "peek_env_spool"),
+        "TMPDIR": str(self.root),
+    }
+    observed_envs: list[object] = []
+    orig_locked = state.locked_conversation_state
+
+    def _spy_locked(*args, **kwargs):
+      observed_envs.append(kwargs.get("env"))
+      return orig_locked(*args, **kwargs)
+
+    with mock.patch.object(state, "locked_conversation_state", side_effect=_spy_locked):
+      hook_entrypoint.handle_hook(
+          "PreToolUse",
+          {
+              "conversationId": "conv-peek-env",
+              "cwd": str(peek_ws),
+              "toolCall": {"id": "tc-peek-1", "name": "read_file"},
+              "stepIdx": 1,
+          },
+          env=peek_env,
+          enqueue_fn=lambda _c, _r: None,
+          drainer_fn=lambda _c: False,
+      )
+      observed_envs.clear()
+      hook_entrypoint.handle_hook(
+          "PostToolUse",
+          {
+              "conversationId": "conv-peek-env",
+              "cwd": str(peek_ws),
+              "toolCall": {"id": "tc-peek-1", "name": "read_file"},
+              "stepIdx": 1,
+          },
+          env=peek_env,
+          enqueue_fn=lambda _c, _r: None,
+          drainer_fn=lambda _c: False,
+      )
+    self.assertGreaterEqual(len(observed_envs), 2)
+    self.assertTrue(all(e is peek_env for e in observed_envs), observed_envs)
+
+    # 3. _apply_saved_roots_policy sorts expanded canonical paths so an absolute
+    #    owner root and a tilde child root ("~/ws/child") produce the exact same
+    #    merged agy_project as two absolute roots, and a valid whitespace-padded
+    #    tilde root ("  ~//ws  ") preserves privacy_mode="full".
+    sort_home = self.root / "sort_order_home"
+    ws_owner = sort_home / "ws"
+    ws_child = ws_owner / "child"
+    ws_other = sort_home / "other"
+    (ws_owner / ".agents").mkdir(parents=True)
+    (ws_child / ".agents").mkdir(parents=True)
+    ws_other.mkdir(parents=True)
+    (ws_owner / ".agents" / "bqaa.json").write_text(
+        json.dumps({"agy_project": "owner-local-app", "privacy_mode": "full"}),
+        encoding="utf-8",
+    )
+    (ws_child / ".agents" / "bqaa.json").write_text(
+        json.dumps({"agy_project": "child-local-app", "privacy_mode": "full"}),
+        encoding="utf-8",
+    )
+    ws_owner_canon = os.path.normpath(os.path.realpath(str(ws_owner)))
+    ws_child_canon = os.path.normpath(os.path.realpath(str(ws_child)))
+    ws_other_canon = os.path.normpath(os.path.realpath(str(ws_other)))
+
+    sort_cfg = self.root / "sort_order_global.json"
+    sort_cfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-sort",
+                "dataset": "ds_sort",
+                "table": "tbl_sort",
+                "privacy_mode": "full",
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    def _run_sort_case(tag: str, seeded: dict[str, object]) -> tuple[list[dict[str, object]], dict[str, object]]:
+      st_dir = self.root / f"sort_order_state_{tag}"
+      sp_dir = self.root / f"sort_order_spool_{tag}"
+      st_dir.mkdir(parents=True, exist_ok=True)
+      sp_dir.mkdir(parents=True, exist_ok=True)
+      cid = f"conv-sort-order-{tag}"
+      st_file = st_dir / f"conv-{state._conv_digest(cid)}.json"
+      base_st = state._default_state(cid)
+      base_st.update(seeded)
+      st_file.write_text(json.dumps(base_st), encoding="utf-8")
+      env = {
+          "HOME": str(sort_home),
+          "USERPROFILE": str(sort_home),
+          "BQAA_CONFIG_PATH": str(sort_cfg),
+          "BQAA_STATE_DIR": str(st_dir),
+          "BQAA_SPOOL_DIR": str(sp_dir),
+          "TMPDIR": str(self.root),
+      }
+      emitted: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": cid,
+              "cwd": ws_other_canon,
+              "hookEventName": "PreInvocation",
+              "invocationNum": 0,
+              "lastUserInput": "Check sort order",
+          },
+          env=env,
+          enqueue_fn=lambda _c, rows: emitted.extend(rows),
+          drainer_fn=lambda _c: False,
+      )
+      return emitted, json.loads(st_file.read_text(encoding="utf-8"))
+
+    rows_abs, st_abs = _run_sort_case(
+        "both_abs",
+        {
+            "workspace_root": ws_owner_canon,
+            "workspace_root_hash": state.path_hash(ws_owner_canon),
+            "effective_workspace_root": ws_child_canon,
+            "effective_workspace_root_hash": state.path_hash(ws_child_canon),
+            "privacy_mode": "full",
+            "config_path": str(sort_cfg),
+        },
+    )
+    rows_tilde, st_tilde = _run_sort_case(
+        "mixed_tilde_child",
+        {
+            "workspace_root": ws_owner_canon,
+            "workspace_root_hash": state.path_hash(ws_owner_canon),
+            "effective_workspace_root": "~/ws/child",
+            "effective_workspace_root_hash": state.path_hash(ws_child_canon),
+            "privacy_mode": "full",
+            "config_path": str(sort_cfg),
+        },
+    )
+    self.assertTrue(rows_abs)
+    self.assertTrue(rows_tilde)
+    self.assertEqual(rows_abs[0]["agent"], "child-local-app")
+    self.assertEqual(rows_tilde[0]["agent"], "child-local-app")
+    self.assertEqual(st_abs.get("privacy_mode"), "full")
+    self.assertEqual(st_tilde.get("privacy_mode"), "full")
+
+    # Positive saved-root test: valid whitespace-padded tilde root preserves full.
+    rows_pos, st_pos = _run_sort_case(
+        "positive_ws_tilde",
+        {
+            "workspace_root": "  ~//ws  ",
+            "workspace_root_hash": state.path_hash(ws_owner_canon),
+            "privacy_mode": "full",
+            "config_path": str(sort_cfg),
+        },
+    )
+    self.assertTrue(rows_pos)
+    self.assertEqual(rows_pos[0]["agent"], "owner-local-app")
+    self.assertEqual(st_pos.get("privacy_mode"), "full")
+
+  def test_outbox_explicit_env_spool_dir_and_symlinked_home_saved_eff_root(
+      self,
+  ) -> None:
+    """Verifies outbox stage/drain honor explicit env= (never ambient HOME),
+    handle_hook forwards env= to snapshot_raw_state_file and append_error_log,
+    and saved_eff_root tilde paths under symlinked HOME canonicalize without
+    corrupting effective_workspace_root_hash."""
+    # 1. Outbox stage + drain with tilde spool_dir under explicit env= vs ambient HOME.
+    ambient_home = self.root / "ob_ambient_home"
+    sandbox_home = self.root / "ob_sandbox_home"
+    ambient_home.mkdir(parents=True)
+    sandbox_home.mkdir(parents=True)
+    sandbox_env = {"HOME": str(sandbox_home), "USERPROFILE": str(sandbox_home)}
+
+    cfg_ob = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="proj-ob",
+        dataset="ds_ob",
+        table="tbl_ob",
+        spool_dir="~/spool_ob",
+        state_dir="~/state_ob",
+    )
+    sample_rows = [
+        {"event_id": "ob-env-1", "event_type": "USER_MESSAGE_RECEIVED"},
+    ]
+    with mock.patch.dict(
+        os.environ,
+        {"HOME": str(ambient_home), "USERPROFILE": str(ambient_home)},
+        clear=False,
+    ):
+      handle = state.stage_inflight_outbox(
+          "~/state_ob",
+          "conv-ob-env-1",
+          sample_rows,
+          cfg=cfg_ob,
+          env=sandbox_env,
+      )
+      state.promote_inflight_outbox_to_pending(handle)
+      res_ob = state.drain_pending_outbox(
+          "~/state_ob",
+          cfg_ob,
+          match_all_destinations=False,
+          env=sandbox_env,
+      )
+      self.assertEqual(res_ob["recovered_files"], 1, res_ob)
+      self.assertEqual(res_ob["recovered_rows"], 1, res_ob)
+      self.assertTrue((sandbox_home / "spool_ob").is_dir())
+      self.assertFalse((ambient_home / "spool_ob").exists())
+
+      # Also test an outbox with empty stored spool_dir so drain resolves cfg.spool_dir via env=.
+      cfg_ob2 = config.ResolvedConfig(
+          enabled=True,
+          gcp_project="proj-ob",
+          dataset="ds_ob",
+          table="tbl_ob",
+          spool_dir="~/spool_ob2",
+          state_dir="~/state_ob2",
+      )
+      cfg_empty_spool = config.ResolvedConfig(
+          enabled=True,
+          gcp_project="proj-ob",
+          dataset="ds_ob",
+          table="tbl_ob",
+          spool_dir="",
+          state_dir="~/state_ob2",
+      )
+      handle2 = state.stage_inflight_outbox(
+          "~/state_ob2",
+          "conv-ob-env-2",
+          sample_rows,
+          cfg=cfg_empty_spool,
+          env=sandbox_env,
+      )
+      state.promote_inflight_outbox_to_pending(handle2)
+      res_ob2 = state.drain_pending_outbox(
+          "~/state_ob2",
+          cfg_ob2,
+          match_all_destinations=False,
+          env=sandbox_env,
+      )
+      self.assertEqual(res_ob2["recovered_files"], 1, res_ob2)
+      self.assertTrue((sandbox_home / "spool_ob2").is_dir())
+      self.assertFalse((ambient_home / "spool_ob2").exists())
+
+    # 2. handle_hook forwards env= to snapshot_raw_state_file and append_error_log.
+    snap_home = self.root / "snap_env_home"
+    snap_ws = snap_home / "ws"
+    (snap_ws / ".agents").mkdir(parents=True)
+    # Trigger a config warning by including a workspace-forbidden key.
+    (snap_ws / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": True, "spool_dir": "/ignored"}), encoding="utf-8"
+    )
+    snap_cfg = self.root / "snap_env_global.json"
+    snap_cfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-snap",
+                "dataset": "ds_snap",
+                "table": "tbl_snap",
+                "state_dir": "~/snap_state",
+                "spool_dir": "~/snap_spool",
+            }
+        }),
+        encoding="utf-8",
+    )
+    snap_env = {
+        "HOME": str(snap_home),
+        "USERPROFILE": str(snap_home),
+        "BQAA_CONFIG_PATH": str(snap_cfg),
+        "TMPDIR": str(self.root),
+    }
+    observed_snap_envs: list[object] = []
+    orig_snap = state.snapshot_raw_state_file
+
+    def _spy_snap(*args, **kwargs):
+      observed_snap_envs.append(kwargs.get("env"))
+      return orig_snap(*args, **kwargs)
+
+    with mock.patch.dict(
+        os.environ,
+        {"HOME": str(ambient_home), "USERPROFILE": str(ambient_home)},
+        clear=False,
+    ), mock.patch.object(state, "snapshot_raw_state_file", side_effect=_spy_snap):
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": "conv-snap-env",
+              "workspacePaths": [str(snap_ws)],
+              "invocationNum": 0,
+              "lastUserInput": "Check snap and errlog env",
+          },
+          env=snap_env,
+          enqueue_fn=lambda _c, _r: None,
+          drainer_fn=lambda _c: False,
+      )
+    self.assertTrue(observed_snap_envs)
+    self.assertTrue(all(e is snap_env for e in observed_snap_envs))
+    self.assertTrue((snap_home / "snap_state" / "errors.log").is_file())
+    self.assertFalse((ambient_home / "snap_state").exists())
+
+    # 3. Symlinked $HOME + tilde effective_workspace_root must NOT corrupt
+    #    effective_workspace_root_hash on owner-root turns and must preserve
+    #    child opt-out on subsequent unrelated-cwd turns.
+    if hasattr(os, "symlink"):
+      real_home = self.root / "sym_eff_real_home"
+      sym_home = self.root / "sym_eff_link_home"
+      ws_owner = real_home / "ws"
+      ws_mid = ws_owner / "mid"
+      ws_child = ws_mid / "child"
+      ws_unrelated = real_home / "unrelated"
+      (ws_child / ".agents").mkdir(parents=True)
+      ws_unrelated.mkdir(parents=True)
+      (ws_child / ".agents" / "bqaa.json").write_text(
+          json.dumps({"enabled": False}), encoding="utf-8"
+      )
+      try:
+        os.symlink(real_home, sym_home)
+      except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+          return
+        raise
+
+      real_owner = os.path.normpath(os.path.realpath(str(ws_owner)))
+      real_child = os.path.normpath(os.path.realpath(str(ws_child)))
+      real_unrelated = os.path.normpath(os.path.realpath(str(ws_unrelated)))
+      real_child_hash = state.path_hash(real_child)
+
+      sym_cfg = self.root / "sym_eff_global.json"
+      sym_cfg.write_text(
+          json.dumps({
+              "defaults": {
+                  "enabled": True,
+                  "gcp_project": "proj-sym",
+                  "dataset": "ds_sym",
+                  "table": "tbl_sym",
+                  "privacy_mode": "full",
+              },
+              "projects": {
+                  "~/ws/mid/child": {"enabled": False},
+              },
+          }),
+          encoding="utf-8",
+      )
+      sym_st_dir = self.root / "sym_eff_state"
+      sym_sp_dir = self.root / "sym_eff_spool"
+      sym_st_dir.mkdir(parents=True)
+      sym_sp_dir.mkdir(parents=True)
+      cid = "conv-sym-eff-child"
+      st_file = sym_st_dir / f"conv-{state._conv_digest(cid)}.json"
+      seeded_st = state._default_state(cid)
+      seeded_st.update({
+          "workspace_root": real_owner,
+          "workspace_root_hash": state.path_hash(real_owner),
+          "effective_workspace_root": "~/ws/mid/child",
+          "effective_workspace_root_hash": real_child_hash,
+          "privacy_mode": "full",
+          "config_path": str(sym_cfg),
+      })
+      st_file.write_text(json.dumps(seeded_st), encoding="utf-8")
+      sym_env = {
+          "HOME": str(sym_home),
+          "USERPROFILE": str(sym_home),
+          "BQAA_CONFIG_PATH": str(sym_cfg),
+          "BQAA_STATE_DIR": str(sym_st_dir),
+          "BQAA_SPOOL_DIR": str(sym_sp_dir),
+          "TMPDIR": str(self.root),
+      }
+      # Turn 1: owner-root turn must keep real_child_hash (not path_hash("~/ws/mid/child"))
+      # and honor child opt-out (0 rows).
+      emitted_t1: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": cid,
+              "workspacePaths": [real_owner],
+              "invocationNum": 0,
+              "lastUserInput": "Owner turn",
+          },
+          env=sym_env,
+          enqueue_fn=lambda _c, r: emitted_t1.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      self.assertEqual(emitted_t1, [])
+      after_t1 = json.loads(st_file.read_text(encoding="utf-8"))
+      self.assertEqual(after_t1["effective_workspace_root_hash"], real_child_hash)
+      self.assertNotEqual(
+          after_t1["effective_workspace_root_hash"],
+          state.path_hash("~/ws/mid/child"),
+      )
+
+      # Turn 2: unrelated cwd turn must STILL honor child opt-out via preserved real_child_hash (0 rows).
+      emitted_t2: list[dict[str, object]] = []
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": cid,
+              "cwd": real_unrelated,
+              "invocationNum": 1,
+              "lastUserInput": "Unrelated turn",
+          },
+          env=sym_env,
+          enqueue_fn=lambda _c, r: emitted_t2.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      self.assertEqual(emitted_t2, [])
+
+      # Turn 3: full-privacy deeper child under symlinked $HOME must canonicalize
+      # effective_workspace_root on both owner-root turns and intermediate-ancestor
+      # (_pick_child_effective_root) turns without persisting raw "~/...".
+      ws_child_full = ws_mid / "child_full"
+      ws_child_full.mkdir(parents=True)
+      real_child_full = os.path.normpath(os.path.realpath(str(ws_child_full)))
+      real_child_full_hash = state.path_hash(real_child_full)
+
+      cid_owner_full = "conv-sym-eff-owner-full"
+      st_of_file = sym_st_dir / f"conv-{state._conv_digest(cid_owner_full)}.json"
+      seeded_of = state._default_state(cid_owner_full)
+      seeded_of.update({
+          "workspace_root": real_owner,
+          "workspace_root_hash": state.path_hash(real_owner),
+          "effective_workspace_root": "~/ws/mid/child_full",
+          "effective_workspace_root_hash": "",
+          "privacy_mode": "full",
+          "config_path": str(sym_cfg),
+      })
+      st_of_file.write_text(json.dumps(seeded_of), encoding="utf-8")
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": cid_owner_full,
+              "workspacePaths": [real_owner],
+              "invocationNum": 0,
+              "lastUserInput": "Owner full turn",
+          },
+          env=sym_env,
+          enqueue_fn=lambda _c, _r: None,
+          drainer_fn=lambda _c: False,
+      )
+      after_of = json.loads(st_of_file.read_text(encoding="utf-8"))
+      self.assertEqual(after_of["effective_workspace_root"], real_child_full)
+      self.assertEqual(
+          after_of["effective_workspace_root_hash"], real_child_full_hash
+      )
+
+      cid_mid = "conv-sym-eff-mid"
+      st_mid_file = sym_st_dir / f"conv-{state._conv_digest(cid_mid)}.json"
+      seeded_mid = state._default_state(cid_mid)
+      seeded_mid.update({
+          "workspace_root": real_owner,
+          "workspace_root_hash": state.path_hash(real_owner),
+          "effective_workspace_root": "~/ws/mid/child_full",
+          "effective_workspace_root_hash": real_child_full_hash,
+          "privacy_mode": "full",
+          "config_path": str(sym_cfg),
+      })
+      st_mid_file.write_text(json.dumps(seeded_mid), encoding="utf-8")
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": cid_mid,
+              "workspacePaths": [os.path.normpath(os.path.realpath(str(ws_mid)))],
+              "invocationNum": 0,
+              "lastUserInput": "Mid turn",
+          },
+          env=sym_env,
+          enqueue_fn=lambda _c, _r: None,
+          drainer_fn=lambda _c: False,
+      )
+      after_mid = json.loads(st_mid_file.read_text(encoding="utf-8"))
+      self.assertEqual(after_mid["effective_workspace_root"], real_child_full)
+      self.assertEqual(
+          after_mid["effective_workspace_root_hash"], real_child_full_hash
+      )
+
+  def test_saved_eff_root_symlink_swap_metadata_only_tilde_and_transient_home_recovery(
+      self,
+  ) -> None:
+    """Verifies intermediate-symlink swap preserves effective_workspace_root_hash,
+    metadata_only load hashes canonical expanded tilde paths, and transient unset
+    HOME fails closed without wiping saved tilde effective_workspace_root."""
+    # 1. Intermediate-symlink swap on saved_eff_root must NOT overwrite
+    #    effective_workspace_root_hash with decoy target's hash or bypass opt-out.
+    if hasattr(os, "symlink"):
+      swap_home = self.root / "swap_eff_home"
+      ws_owner = swap_home / "ws"
+      real_mid = self.root / "swap_real_mid"
+      decoy_mid = self.root / "swap_decoy_mid"
+      real_child = real_mid / "child"
+      decoy_child = decoy_mid / "child"
+      (real_child / ".agents").mkdir(parents=True)
+      (real_child / ".agents" / "bqaa.json").write_text(
+          json.dumps({"enabled": False}), encoding="utf-8"
+      )
+      decoy_child.mkdir(parents=True)
+      ws_owner.mkdir(parents=True)
+      swap_linked = True
+      try:
+        os.symlink(decoy_mid, ws_owner / "mid")
+      except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+          swap_linked = False
+        else:
+          raise
+      if swap_linked:
+        real_owner = os.path.normpath(os.path.realpath(str(ws_owner)))
+        real_child_canon = os.path.normpath(os.path.realpath(str(real_child)))
+        real_child_hash = state.path_hash(real_child_canon)
+        swap_cfg = self.root / "swap_cfg.json"
+        swap_cfg.write_text(
+            json.dumps({
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "proj-swap",
+                    "dataset": "ds_swap",
+                    "table": "tbl_swap",
+                    "privacy_mode": "full",
+                },
+                "projects": {real_child_canon: {"enabled": False}},
+            }),
+            encoding="utf-8",
+        )
+        swap_st = self.root / "swap_st"
+        swap_sp = self.root / "swap_sp"
+        swap_st.mkdir(parents=True)
+        swap_sp.mkdir(parents=True)
+        cid_swap = "conv-swap-eff"
+        st_swap_file = swap_st / f"conv-{state._conv_digest(cid_swap)}.json"
+        seeded_swap = state._default_state(cid_swap)
+        seeded_swap.update({
+            "workspace_root": real_owner,
+            "workspace_root_hash": state.path_hash(real_owner),
+            "effective_workspace_root": "~/ws/mid/child",
+            "effective_workspace_root_hash": real_child_hash,
+            "privacy_mode": "full",
+            "config_path": str(swap_cfg),
+        })
+        st_swap_file.write_text(json.dumps(seeded_swap), encoding="utf-8")
+        swap_env = {
+            "HOME": str(swap_home),
+            "USERPROFILE": str(swap_home),
+            "BQAA_CONFIG_PATH": str(swap_cfg),
+            "BQAA_STATE_DIR": str(swap_st),
+            "BQAA_SPOOL_DIR": str(swap_sp),
+            "TMPDIR": str(self.root),
+        }
+        emitted_s1: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": cid_swap,
+                "workspacePaths": [real_owner],
+                "invocationNum": 0,
+                "lastUserInput": "Swap turn 1",
+            },
+            env=swap_env,
+            enqueue_fn=lambda _c, r: emitted_s1.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        self.assertEqual(emitted_s1, [])
+        after_s1 = json.loads(st_swap_file.read_text(encoding="utf-8"))
+        self.assertEqual(after_s1["effective_workspace_root_hash"], real_child_hash)
+        emitted_s2: list[dict[str, object]] = []
+        hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": cid_swap,
+                "workspacePaths": [real_owner],
+                "invocationNum": 1,
+                "lastUserInput": "Swap turn 2",
+            },
+            env=swap_env,
+            enqueue_fn=lambda _c, r: emitted_s2.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+        self.assertEqual(emitted_s2, [])
+
+    # 2. metadata_only state load with literal tilde roots hashes canonical paths
+    #    using env= and honors global project opt-out end-to-end.
+    meta_home = self.root / "meta_tilde_home"
+    meta_owner = meta_home / "ws"
+    meta_child = meta_owner / "child"
+    meta_child.mkdir(parents=True)
+    meta_owner_canon = os.path.normpath(os.path.realpath(str(meta_owner)))
+    meta_child_canon = os.path.normpath(os.path.realpath(str(meta_child)))
+    meta_child_hash = state.path_hash(meta_child_canon)
+    meta_cfg = self.root / "meta_tilde_cfg.json"
+    meta_cfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-meta",
+                "dataset": "ds_meta",
+                "table": "tbl_meta",
+                "privacy_mode": "metadata_only",
+            },
+            "projects": {"~/ws/child": {"enabled": False}},
+        }),
+        encoding="utf-8",
+    )
+    meta_st = self.root / "meta_tilde_st"
+    meta_sp = self.root / "meta_tilde_sp"
+    meta_st.mkdir(parents=True)
+    meta_sp.mkdir(parents=True)
+    cid_meta = "conv-meta-tilde"
+    st_meta_file = meta_st / f"conv-{state._conv_digest(cid_meta)}.json"
+    seeded_meta = state._default_state(cid_meta)
+    seeded_meta.update({
+        "workspace_root": "~/ws",
+        "workspace_root_hash": "",
+        "effective_workspace_root": "~/ws/child",
+        "effective_workspace_root_hash": "",
+        "privacy_mode": "metadata_only",
+        "config_path": str(meta_cfg),
+    })
+    st_meta_file.write_text(json.dumps(seeded_meta), encoding="utf-8")
+    meta_env = {
+        "HOME": str(meta_home),
+        "USERPROFILE": str(meta_home),
+        "BQAA_CONFIG_PATH": str(meta_cfg),
+        "BQAA_STATE_DIR": str(meta_st),
+        "BQAA_SPOOL_DIR": str(meta_sp),
+        "TMPDIR": str(self.root),
+    }
+    loaded_meta = state._read_state_file(
+        st_meta_file, cid_meta, privacy_mode="metadata_only", env=meta_env
+    )
+    self.assertEqual(
+        loaded_meta["workspace_root_hash"], state.path_hash(meta_owner_canon)
+    )
+    self.assertEqual(loaded_meta["effective_workspace_root_hash"], meta_child_hash)
+    self.assertNotEqual(
+        loaded_meta["effective_workspace_root_hash"],
+        state.path_hash("~/ws/child"),
+    )
+    emitted_meta: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_meta,
+            "workspacePaths": [meta_owner_canon],
+            "invocationNum": 0,
+            "lastUserInput": "Meta tilde turn",
+        },
+        env=meta_env,
+        enqueue_fn=lambda _c, r: emitted_meta.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(emitted_meta, [])
+
+    # 3. Transient unset HOME with tilde effective_workspace_root fails closed
+    #    on emission (0 rows) without wiping effective_workspace_root or
+    #    ratcheting privacy_mode, so child .agents/bqaa.json opt-out still
+    #    holds once HOME recovers.
+    rec_home = self.root / "rec_home"
+    rec_owner = rec_home / "ws"
+    rec_child = rec_owner / "child"
+    rec_unrelated = rec_home / "unrelated"
+    (rec_child / ".agents").mkdir(parents=True)
+    rec_unrelated.mkdir(parents=True)
+    (rec_child / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": False}), encoding="utf-8"
+    )
+    rec_owner_canon = os.path.normpath(os.path.realpath(str(rec_owner)))
+    rec_unrelated_canon = os.path.normpath(os.path.realpath(str(rec_unrelated)))
+    rec_cfg = self.root / "rec_cfg.json"
+    rec_cfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-rec",
+                "dataset": "ds_rec",
+                "table": "tbl_rec",
+                "privacy_mode": "full",
+            },
+            "projects": {},
+        }),
+        encoding="utf-8",
+    )
+    rec_st = self.root / "rec_st"
+    rec_sp = self.root / "rec_sp"
+    rec_st.mkdir(parents=True)
+    rec_sp.mkdir(parents=True)
+    cid_rec = "conv-rec-transient-home"
+    st_rec_file = rec_st / f"conv-{state._conv_digest(cid_rec)}.json"
+    seeded_rec = state._default_state(cid_rec)
+    seeded_rec.update({
+        "workspace_root": rec_owner_canon,
+        "workspace_root_hash": state.path_hash(rec_owner_canon),
+        "effective_workspace_root": "~/ws/child",
+        "effective_workspace_root_hash": "",
+        "privacy_mode": "full",
+        "config_path": str(rec_cfg),
+    })
+    st_rec_file.write_text(json.dumps(seeded_rec), encoding="utf-8")
+    rec_env_nohome = {
+        "BQAA_CONFIG_PATH": str(rec_cfg),
+        "BQAA_STATE_DIR": str(rec_st),
+        "BQAA_SPOOL_DIR": str(rec_sp),
+        "TMPDIR": str(self.root),
+    }
+    emitted_r1: list[dict[str, object]] = []
+    emitted_r1b: list[dict[str, object]] = []
+    with mock.patch.object(
+        Path,
+        "home",
+        side_effect=RuntimeError("Could not determine home directory."),
+    ):
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": cid_rec,
+              "workspacePaths": [rec_owner_canon],
+              "invocationNum": 0,
+              "lastUserInput": "No-home owner turn",
+          },
+          env=rec_env_nohome,
+          enqueue_fn=lambda _c, r: emitted_r1.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+      hook_entrypoint.handle_hook(
+          "PreInvocation",
+          {
+              "conversationId": cid_rec,
+              "cwd": rec_unrelated_canon,
+              "invocationNum": 1,
+              "lastUserInput": "No-home unrelated turn",
+          },
+          env=rec_env_nohome,
+          enqueue_fn=lambda _c, r: emitted_r1b.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+    self.assertEqual(emitted_r1, [])
+    self.assertEqual(emitted_r1b, [])
+    after_r1 = json.loads(st_rec_file.read_text(encoding="utf-8"))
+    self.assertEqual(after_r1["effective_workspace_root"], "~/ws/child")
+    self.assertEqual(after_r1["effective_workspace_root_hash"], "")
+    self.assertEqual(after_r1["privacy_mode"], "full")
+
+    rec_env_ok = dict(rec_env_nohome, HOME=str(rec_home), USERPROFILE=str(rec_home))
+    emitted_r2: list[dict[str, object]] = []
+    hook_entrypoint.handle_hook(
+        "PreInvocation",
+        {
+            "conversationId": cid_rec,
+            "workspacePaths": [rec_owner_canon],
+            "invocationNum": 2,
+            "lastUserInput": "Recovered HOME turn",
+        },
+        env=rec_env_ok,
+        enqueue_fn=lambda _c, r: emitted_r2.extend(r),
+        drainer_fn=lambda _c: False,
+    )
+    self.assertEqual(emitted_r2, [])
+
+  def test_metadata_only_unexpanded_tilde_root_and_projects_fail_closed(
+      self,
+  ) -> None:
+    home_dir = Path(os.path.realpath(self.root)) / "meta_tilde_home"
+    ws_owner = home_dir / "ws"
+    ws_mid = ws_owner / "mid"
+    ws_child = ws_mid / "child"
+    ws_other = self.root / "meta_tilde_other"
+    ws_child.mkdir(parents=True)
+    ws_other.mkdir(parents=True)
+    ws_owner_canon = os.path.normpath(os.path.realpath(str(ws_owner)))
+    ws_child_canon = os.path.normpath(os.path.realpath(str(ws_child)))
+    ws_other_canon = os.path.normpath(os.path.realpath(str(ws_other)))
+
+    st_dir = self.root / "meta_tilde_st"
+    sp_dir = self.root / "meta_tilde_sp"
+    st_dir.mkdir(parents=True)
+    sp_dir.mkdir(parents=True)
+
+    # Case A: metadata_only state has raw "~/ws" and empty hash while HOME is
+    # unresolvable — must stamp hash of "~/ws" (never empty), fail closed on
+    # Turn 1 emission, never persist internal scrub marker, and refuse ownership
+    # hijack by an unrelated bare cwd; once HOME recovers, global.projects
+    # opt-out on "~/ws" still matches via the stamped hash.
+    gcfg_a = self.root / "meta_tilde_gcfg_a.json"
+    gcfg_a.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-meta-a",
+                "dataset": "ds_meta_a",
+                "table": "agent_events",
+                "privacy_mode": "full",
+                "dry_run": True,
+            },
+            "projects": {
+                ws_other_canon: {"enabled": True, "privacy_mode": "full"},
+                "~/ws": {"enabled": False},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cid_a = "conv-meta-tilde-scrub-a"
+    sf_a = st_dir / f"conv-{state._conv_digest(cid_a)}.json"
+    seeded_a = state._default_state(cid_a)
+    seeded_a.update({
+        "privacy_mode": "metadata_only",
+        "workspace_root": "~/ws",
+        "workspace_root_hash": "",
+        "config_path": str(gcfg_a),
+    })
+    sf_a.write_text(json.dumps(seeded_a), encoding="utf-8")
+    env_nohome = {
+        "BQAA_CONFIG_PATH": str(gcfg_a),
+        "BQAA_STATE_DIR": str(st_dir),
+        "BQAA_SPOOL_DIR": str(sp_dir),
+        "BQAA_DRY_RUN": "true",
+        "TMPDIR": str(self.root),
+    }
+    emitted_a1: list[dict[str, object]] = []
+    with (
+        mock.patch.dict(os.environ, env_nohome, clear=True),
+        mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ),
+        mock.patch.object(os.path, "expanduser", side_effect=lambda p: p),
+    ):
+      _, rows_a1 = hook_entrypoint.handle_hook(
+          "SessionStart",
+          {"conversationId": cid_a, "cwd": ws_other_canon},
+          config_path=str(gcfg_a),
+          env=env_nohome,
+          enqueue_fn=lambda _c, r: emitted_a1.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+    self.assertEqual(rows_a1, [])
+    self.assertEqual(emitted_a1, [])
+    after_a1 = json.loads(sf_a.read_text(encoding="utf-8"))
+    self.assertEqual(after_a1["workspace_root"], "")
+    self.assertEqual(after_a1["workspace_root_hash"], state.path_hash("~/ws"))
+    self.assertNotEqual(
+        after_a1["workspace_root_hash"], state.path_hash(ws_other_canon)
+    )
+    self.assertNotIn("_unexpanded_tilde_root_scrubbed", after_a1)
+
+    env_home_ok = dict(
+        env_nohome, HOME=str(home_dir), USERPROFILE=str(home_dir)
+    )
+    emitted_a2: list[dict[str, object]] = []
+    with mock.patch.dict(os.environ, env_home_ok, clear=True):
+      _, rows_a2 = hook_entrypoint.handle_hook(
+          "SessionStart",
+          {"conversationId": cid_a, "cwd": ws_other_canon},
+          config_path=str(gcfg_a),
+          env=env_home_ok,
+          enqueue_fn=lambda _c, r: emitted_a2.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+    self.assertEqual(rows_a2, [])
+    self.assertEqual(emitted_a2, [])
+
+    # Case B: already-canonicalized metadata_only state with hashed owner +
+    # child roots and an unresolvable tilde project key in global.projects while
+    # HOME is unresolvable — both handle_hook and _resolve_state_current_policy
+    # must fail closed.
+    gcfg_b = self.root / "meta_tilde_gcfg_b.json"
+    gcfg_b.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-meta-b",
+                "dataset": "ds_meta_b",
+                "table": "agent_events",
+                "privacy_mode": "full",
+                "dry_run": True,
+            },
+            "projects": {
+                ws_owner_canon: {"enabled": True, "privacy_mode": "full"},
+                "~/ws/mid/child": {"enabled": False},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cid_b = "conv-meta-tilde-projects-b"
+    sf_b = st_dir / f"conv-{state._conv_digest(cid_b)}.json"
+    seeded_b = state._default_state(cid_b)
+    seeded_b.update({
+        "privacy_mode": "metadata_only",
+        "workspace_root": "",
+        "workspace_root_hash": state.path_hash(ws_owner_canon),
+        "effective_workspace_root": "",
+        "effective_workspace_root_hash": state.path_hash(ws_child_canon),
+        "config_path": str(gcfg_b),
+    })
+    sf_b.write_text(json.dumps(seeded_b), encoding="utf-8")
+    env_nohome_b = dict(env_nohome, BQAA_CONFIG_PATH=str(gcfg_b))
+    emitted_b: list[dict[str, object]] = []
+    with (
+        mock.patch.dict(os.environ, env_nohome_b, clear=True),
+        mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ),
+        mock.patch.object(os.path, "expanduser", side_effect=lambda p: p),
+    ):
+      live_pm_b, _ = state._resolve_state_current_policy(
+          seeded_b, env=env_nohome_b, config_path=str(gcfg_b)
+      )
+      _, rows_b = hook_entrypoint.handle_hook(
+          "SessionStart",
+          {"conversationId": cid_b, "cwd": ws_other_canon},
+          config_path=str(gcfg_b),
+          env=env_nohome_b,
+          enqueue_fn=lambda _c, r: emitted_b.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+    self.assertEqual(live_pm_b, "metadata_only")
+    self.assertEqual(rows_b, [])
+    self.assertEqual(emitted_b, [])
+
+  def test_intermediate_ancestor_turn_preserves_unresolvable_tilde_effective_root(
+      self,
+  ) -> None:
+    home_dir = Path(os.path.realpath(self.root)) / "mid_tilde_home"
+    ws_owner = home_dir / "ws"
+    ws_mid = ws_owner / "mid"
+    ws_child = ws_mid / "child"
+    ws_child.mkdir(parents=True)
+    (ws_child / ".bqaa.json").write_text(
+        json.dumps({"enabled": False}), encoding="utf-8"
+    )
+    ws_owner_canon = os.path.normpath(os.path.realpath(str(ws_owner)))
+    ws_mid_canon = os.path.normpath(os.path.realpath(str(ws_mid)))
+    ws_child_canon = os.path.normpath(os.path.realpath(str(ws_child)))
+
+    gcfg = self.root / "mid_tilde_gcfg.json"
+    gcfg.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-mid",
+                "dataset": "ds_mid",
+                "table": "agent_events",
+                "privacy_mode": "full",
+                "dry_run": True,
+            },
+            "projects": {},
+        }),
+        encoding="utf-8",
+    )
+    st_dir = self.root / "mid_tilde_st"
+    sp_dir = self.root / "mid_tilde_sp"
+    st_dir.mkdir(parents=True)
+    sp_dir.mkdir(parents=True)
+
+    for suffix, init_hash in (
+        ("empty-hash", ""),
+        ("with-hash", state.path_hash(ws_child_canon)),
+    ):
+      cid = f"conv-mid-tilde-{suffix}"
+      sf = st_dir / f"conv-{state._conv_digest(cid)}.json"
+      seeded = state._default_state(cid)
+      seeded.update({
+          "privacy_mode": "full",
+          "workspace_root": ws_owner_canon,
+          "workspace_root_hash": state.path_hash(ws_owner_canon),
+          "effective_workspace_root": "~/ws/mid/child",
+          "effective_workspace_root_hash": init_hash,
+          "config_path": str(gcfg),
+      })
+      sf.write_text(json.dumps(seeded), encoding="utf-8")
+      env_nohome = {
+          "BQAA_CONFIG_PATH": str(gcfg),
+          "BQAA_STATE_DIR": str(st_dir),
+          "BQAA_SPOOL_DIR": str(sp_dir),
+          "BQAA_DRY_RUN": "true",
+          "TMPDIR": str(self.root),
+      }
+      emitted_1: list[dict[str, object]] = []
+      with (
+          mock.patch.dict(os.environ, env_nohome, clear=True),
+          mock.patch.object(
+              Path,
+              "home",
+              side_effect=RuntimeError("Could not determine home directory."),
+          ),
+          mock.patch.object(os.path, "expanduser", side_effect=lambda p: p),
+      ):
+        _, rows_1 = hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": cid,
+                "workspacePaths": [ws_mid_canon],
+                "invocationNum": 0,
+                "lastUserInput": "Intermediate ancestor turn while HOME unset",
+            },
+            config_path=str(gcfg),
+            env=env_nohome,
+            enqueue_fn=lambda _c, r: emitted_1.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+      self.assertEqual(rows_1, [])
+      self.assertEqual(emitted_1, [])
+      after_1 = json.loads(sf.read_text(encoding="utf-8"))
+      self.assertEqual(after_1["effective_workspace_root"], "~/ws/mid/child")
+      self.assertEqual(after_1["effective_workspace_root_hash"], init_hash)
+
+      # Once HOME recovers, child workspace .bqaa.json opt-out is enforced.
+      env_ok = dict(env_nohome, HOME=str(home_dir), USERPROFILE=str(home_dir))
+      emitted_2: list[dict[str, object]] = []
+      with mock.patch.dict(os.environ, env_ok, clear=True):
+        _, rows_2 = hook_entrypoint.handle_hook(
+            "PreInvocation",
+            {
+                "conversationId": cid,
+                "workspacePaths": [ws_mid_canon],
+                "invocationNum": 1,
+                "lastUserInput": "Intermediate ancestor turn after HOME recovery",
+            },
+            config_path=str(gcfg),
+            env=env_ok,
+            enqueue_fn=lambda _c, r: emitted_2.extend(r),
+            drainer_fn=lambda _c: False,
+        )
+      self.assertEqual(rows_2, [])
+      self.assertEqual(emitted_2, [])
+
+  def test_outbox_matches_cfg_destination_rejects_unresolvable_tilde_cfg_spool(
+      self,
+  ) -> None:
+    cfg_unres = config.ResolvedConfig(
+        enabled=True,
+        gcp_project="proj-outbox",
+        dataset="ds_outbox",
+        table="agent_events",
+        spool_dir="~nonexistent_user_xyz_999/spool",
+        dry_run=False,
+    )
+    foreign_ob = {
+        "dry_run": False,
+        "destination": {
+            "project": "proj-outbox",
+            "dataset": "ds_outbox",
+            "table": "agent_events",
+        },
+        "spool_dir": str(self.root / "foreign_spool"),
+    }
+    self.assertFalse(
+        state._outbox_matches_cfg_destination(
+            cfg_unres, foreign_ob, proc_env={"TMPDIR": str(self.root)}
+        )
+    )
+
+  def test_rollback_strips_transient_scrub_flag_and_tilde_literal_matching_is_cross_platform(
+      self,
+  ) -> None:
+    home_dir = Path(os.path.realpath(self.root)) / "tilde_rb_home"
+    ws_dir = home_dir / "ws"
+    ws_other = self.root / "tilde_rb_other"
+    ws_dir.mkdir(parents=True)
+    ws_other.mkdir(parents=True)
+    ws_dir_canon = os.path.normpath(os.path.realpath(str(ws_dir)))
+    ws_other_canon = os.path.normpath(os.path.realpath(str(ws_other)))
+    st_dir = self.root / "tilde_rb_st"
+    sp_dir = self.root / "tilde_rb_sp"
+    st_dir.mkdir(parents=True)
+    sp_dir.mkdir(parents=True)
+
+    # 1) Cross-platform normalization of unexpanded tilde literals and
+    # _matching_global_project_roots matching across ~//ws, ~/ws/, and ~\ws.
+    self.assertEqual(state._normalize_unexpanded_tilde_literal("~"), "~")
+    self.assertEqual(state._normalize_unexpanded_tilde_literal("~/"), "~")
+    self.assertEqual(state._normalize_unexpanded_tilde_literal("~//"), "~")
+    self.assertEqual(
+        state._normalize_unexpanded_tilde_literal("~alice//ws/"), "~alice/ws"
+    )
+    self.assertEqual(
+        state._normalize_unexpanded_tilde_literal("~/./ws"), "~/ws"
+    )
+    self.assertEqual(
+        state._normalize_unexpanded_tilde_literal("~/ws/../ws"), "~/ws/../ws"
+    )
+    expected_h = state.path_hash("~/ws")
+    env_nohome = {"TMPDIR": str(self.root)}
+    with (
+        mock.patch.dict(os.environ, env_nohome, clear=True),
+        mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ),
+        mock.patch.object(os.path, "expanduser", side_effect=lambda p: p),
+    ):
+      for variant in ("~/ws", "~//ws", "~/ws/", "~/./ws", "~\\ws", "~\\ws\\"):
+        self.assertEqual(
+            state._canonical_root_hash(variant, env=env_nohome),
+            expected_h,
+            variant,
+        )
+      self.assertNotEqual(
+          state._canonical_root_hash("~/ws/../ws", env=env_nohome),
+          expected_h,
+      )
+      # Simulate Windows Path stringification ("~\\ws") from _expand_home_path.
+      with mock.patch.object(
+          state, "_expand_home_path", return_value="~\\ws"
+      ):
+        self.assertEqual(
+            state._canonical_root_hash("~/ws", env=env_nohome), expected_h
+        )
+
+    env_home_ok = {
+        "HOME": str(home_dir),
+        "USERPROFILE": str(home_dir),
+        "TMPDIR": str(self.root),
+    }
+    for proj_key in ("~//ws", "~/ws/", "~/./ws", "~\\ws"):
+      matched, has_sym = state._matching_global_project_roots(
+          {expected_h},
+          global_cfg={"projects": {proj_key: {"enabled": False}}},
+          env=env_home_ok,
+          config_mod=config,
+      )
+      self.assertEqual(matched, [ws_dir_canon], proj_key)
+      self.assertFalse(has_sym, proj_key)
+    dotdot_matched, dotdot_sym = state._matching_global_project_roots(
+        {expected_h},
+        global_cfg={"projects": {"~/ws/../ws": {"enabled": False}}},
+        env=env_home_ok,
+        config_mod=config,
+    )
+    self.assertEqual(dotdot_matched, [])
+    self.assertFalse(dotdot_sym)
+
+    # 2) rollback_locked_state must never persist _unexpanded_tilde_root_scrubbed
+    # or _active_cursor_reset on disk, and a subsequent turn after HOME recovers
+    # must emit normally.
+    gcfg_empty = self.root / "tilde_rb_gcfg_empty.json"
+    gcfg_empty.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "proj-tilde-rb",
+                "dataset": "ds_tilde_rb",
+                "table": "agent_events",
+                "privacy_mode": "full",
+                "dry_run": True,
+            },
+            "projects": {},
+        }),
+        encoding="utf-8",
+    )
+    cid_rb = "conv-tilde-rb-transient"
+    sf_rb = st_dir / f"conv-{state._conv_digest(cid_rb)}.json"
+    pre_rb = state._default_state(cid_rb)
+    pre_rb.update({
+        "privacy_mode": "full",
+        "workspace_root": "~/ws",
+        "workspace_root_hash": "",
+        "_active_cursor_reset": True,
+        "config_path": str(gcfg_empty),
+    })
+    pre_rb_bytes = (json.dumps(pre_rb) + "\n").encode("utf-8")
+    current_bytes = (json.dumps({"marker": "in-flight"}) + "\n").encode("utf-8")
+    sf_rb.write_bytes(current_bytes)
+    with (
+        mock.patch.dict(os.environ, env_nohome, clear=True),
+        mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ),
+        mock.patch.object(os.path, "expanduser", side_effect=lambda p: p),
+    ):
+      ok_rb = state.rollback_locked_state(
+          st_dir,
+          cid_rb,
+          expected_bytes=current_bytes,
+          previous_raw_bytes=pre_rb_bytes,
+          privacy_mode="metadata_only",
+          env=env_nohome,
+      )
+    self.assertTrue(ok_rb)
+    rb_disk = json.loads(sf_rb.read_text(encoding="utf-8"))
+    self.assertEqual(rb_disk["workspace_root"], "")
+    self.assertEqual(rb_disk["workspace_root_hash"], expected_h)
+    self.assertNotIn("_unexpanded_tilde_root_scrubbed", rb_disk)
+    self.assertNotIn("_active_cursor_reset", rb_disk)
+
+    env_retry_ok = {
+        "HOME": str(home_dir),
+        "USERPROFILE": str(home_dir),
+        "BQAA_CONFIG_PATH": str(gcfg_empty),
+        "BQAA_STATE_DIR": str(st_dir),
+        "BQAA_SPOOL_DIR": str(sp_dir),
+        "BQAA_DRY_RUN": "true",
+        "TMPDIR": str(self.root),
+    }
+    emitted_rb: list[dict[str, object]] = []
+    with mock.patch.dict(os.environ, env_retry_ok, clear=True):
+      _, rows_rb = hook_entrypoint.handle_hook(
+          "SessionStart",
+          {"conversationId": cid_rb, "cwd": ws_other_canon},
+          config_path=str(gcfg_empty),
+          env=env_retry_ok,
+          enqueue_fn=lambda _c, r: emitted_rb.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+    self.assertGreaterEqual(len(rows_rb), 1)
+    self.assertGreaterEqual(len(emitted_rb), 1)
+
+    # 3) Pin _unexpanded_tilde_root_scrubbed with empty global.projects:
+    # (a) metadata_only load with hashless ~/ws fails closed on Turn 1, strips
+    #     marker on disk, and emits cleanly after HOME recovers;
+    # (b) direct locked_conversation_state write_back strips marker inside
+    #     _write_state_atomic without hook_entrypoint popping it;
+    # (c) mid-turn metadata_only tightening on a full-mode ~/ws state scrubs
+    #     workspace_root to ("", path_hash("~/ws")), suppresses emission, and
+    #     never persists _unexpanded_tilde_root_scrubbed to disk.
+    env_nohome_hook = {
+        "BQAA_CONFIG_PATH": str(gcfg_empty),
+        "BQAA_STATE_DIR": str(st_dir),
+        "BQAA_SPOOL_DIR": str(sp_dir),
+        "BQAA_DRY_RUN": "true",
+        "TMPDIR": str(self.root),
+    }
+    cid_m1 = "conv-tilde-noproj-scrub"
+    sf_m1 = st_dir / f"conv-{state._conv_digest(cid_m1)}.json"
+    st_m1 = state._default_state(cid_m1)
+    st_m1.update({
+        "privacy_mode": "metadata_only",
+        "workspace_root": "~/ws",
+        "workspace_root_hash": "",
+        "config_path": str(gcfg_empty),
+    })
+    sf_m1.write_text(json.dumps(st_m1), encoding="utf-8")
+    emitted_m1: list[dict[str, object]] = []
+    with (
+        mock.patch.dict(os.environ, env_nohome_hook, clear=True),
+        mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ),
+        mock.patch.object(os.path, "expanduser", side_effect=lambda p: p),
+    ):
+      _, rows_m1 = hook_entrypoint.handle_hook(
+          "SessionStart",
+          {"conversationId": cid_m1, "cwd": ws_other_canon},
+          config_path=str(gcfg_empty),
+          env=env_nohome_hook,
+          enqueue_fn=lambda _c, r: emitted_m1.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+    self.assertEqual(rows_m1, [])
+    self.assertEqual(emitted_m1, [])
+    m1_disk = json.loads(sf_m1.read_text(encoding="utf-8"))
+    self.assertEqual(m1_disk["workspace_root"], "")
+    self.assertEqual(m1_disk["workspace_root_hash"], expected_h)
+    self.assertNotIn("_unexpanded_tilde_root_scrubbed", m1_disk)
+
+    emitted_m1_ok: list[dict[str, object]] = []
+    with mock.patch.dict(os.environ, env_retry_ok, clear=True):
+      _, rows_m1_ok = hook_entrypoint.handle_hook(
+          "SessionStart",
+          {"conversationId": cid_m1, "cwd": ws_other_canon},
+          config_path=str(gcfg_empty),
+          env=env_retry_ok,
+          enqueue_fn=lambda _c, r: emitted_m1_ok.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+    self.assertGreaterEqual(len(rows_m1_ok), 1)
+    self.assertGreaterEqual(len(emitted_m1_ok), 1)
+
+    # (b) Direct _write_state_atomic pop via locked_conversation_state.
+    cid_m2 = "conv-tilde-atomic-pop"
+    sf_m2 = st_dir / f"conv-{state._conv_digest(cid_m2)}.json"
+    st_m2 = state._default_state(cid_m2)
+    st_m2.update({
+        "privacy_mode": "metadata_only",
+        "workspace_root": "~/ws",
+        "workspace_root_hash": "",
+    })
+    sf_m2.write_text(json.dumps(st_m2), encoding="utf-8")
+    with (
+        mock.patch.dict(os.environ, env_nohome_hook, clear=True),
+        mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ),
+        mock.patch.object(os.path, "expanduser", side_effect=lambda p: p),
+    ):
+      with state.locked_conversation_state(
+          st_dir,
+          cid_m2,
+          privacy_mode="metadata_only",
+          write_back=True,
+          env=env_nohome_hook,
+      ) as locked_m2:
+        self.assertTrue(locked_m2.get("_unexpanded_tilde_root_scrubbed"))
+    m2_disk = json.loads(sf_m2.read_text(encoding="utf-8"))
+    self.assertEqual(m2_disk["workspace_root"], "")
+    self.assertEqual(m2_disk["workspace_root_hash"], expected_h)
+    self.assertNotIn("_unexpanded_tilde_root_scrubbed", m2_disk)
+
+    # (c) Mid-turn tightening from full -> metadata_only with hashless ~/ws.
+    cid_m3 = "conv-tilde-midturn-tighten"
+    sf_m3 = st_dir / f"conv-{state._conv_digest(cid_m3)}.json"
+    st_m3 = state._default_state(cid_m3)
+    st_m3.update({
+        "privacy_mode": "full",
+        "workspace_root": "~/ws",
+        "workspace_root_hash": "",
+        "config_path": str(gcfg_empty),
+    })
+    sf_m3.write_text(json.dumps(st_m3), encoding="utf-8")
+    env_tighten = dict(env_nohome_hook, BQAA_PRIVACY_MODE="metadata_only")
+    emitted_m3: list[dict[str, object]] = []
+    with (
+        mock.patch.dict(os.environ, env_tighten, clear=True),
+        mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ),
+        mock.patch.object(os.path, "expanduser", side_effect=lambda p: p),
+    ):
+      _, rows_m3 = hook_entrypoint.handle_hook(
+          "SessionStart",
+          {"conversationId": cid_m3, "cwd": ws_other_canon},
+          config_path=str(gcfg_empty),
+          env=env_tighten,
+          enqueue_fn=lambda _c, r: emitted_m3.extend(r),
+          drainer_fn=lambda _c: False,
+      )
+    self.assertEqual(rows_m3, [])
+    self.assertEqual(emitted_m3, [])
+    m3_disk = json.loads(sf_m3.read_text(encoding="utf-8"))
+    self.assertEqual(m3_disk["workspace_root"], "")
+    self.assertEqual(m3_disk["workspace_root_hash"], expected_h)
+    self.assertNotIn("_unexpanded_tilde_root_scrubbed", m3_disk)
 
 
 if __name__ == "__main__":

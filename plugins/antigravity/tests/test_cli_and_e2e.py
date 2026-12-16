@@ -31,7 +31,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from unittest import mock
 
@@ -3436,6 +3436,1036 @@ class CliAndE2ETests(unittest.TestCase):
         ):
             self.assertEqual(bqaa_agy._expand_user_path("~//x", home_env), expected_x)
             self.assertEqual(bqaa_agy._expand_user_path("~\\\\x", home_env), expected_x)
+
+            # Windows drive-letter suffix neutralization in standalone fallback too.
+            win_env = {"HOME": r"C:\Users\u", "USERPROFILE": r"C:\Users\u"}
+            with mock.patch.object(bqaa_agy, "Path", PureWindowsPath):
+                for raw in ("~/D:cfg.json", "~//D:cfg.json", "~\\\\D:cfg.json"):
+                    res = PureWindowsPath(bqaa_agy._expand_user_path(raw, win_env))
+                    self.assertEqual(res.drive, "C:")
+                    self.assertEqual(res.parts[:3], ("C:\\", "Users", "u"))
+
+            # Fallback _resolve_config must also expand ~// and ~\\\\ project prefixes
+            # identically to config.py (previously called os.path.expanduser).
+            work_dir = self.home / "fallback_double_slash_ws"
+            work_dir.mkdir(parents=True)
+            cfg_file = self.root / "fallback_double_slash_cfg.json"
+            cfg_file.write_text(
+                json.dumps({
+                    "defaults": {"enabled": False},
+                    "projects": {
+                        "~//fallback_double_slash_ws": {
+                            "enabled": True,
+                            "gcp_project": "proj-fallback-double",
+                            "dataset": "ds_fb",
+                            "table": "tbl_fb",
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            fb_env = {
+                "HOME": str(self.home),
+                "USERPROFILE": str(self.home),
+                "TMPDIR": str(self.root),
+                "BQAA_CONFIG_PATH": str(cfg_file),
+            }
+            fb_cfg = bqaa_agy._resolve_config(work_dir, config_path=cfg_file, env=fb_env)
+            self.assertTrue(fb_cfg.enabled)
+            self.assertEqual(fb_cfg.gcp_project, "proj-fallback-double")
+            self.assertEqual(
+                bqaa_agy._normalize_workspace("~//fallback_double_slash_ws", env=fb_env),
+                work_dir,
+            )
+
+    def test_tilde_projects_command_unknown_user_and_expanded_fallbacks(self) -> None:
+        import argparse  # noqa: PLC0415
+        import bigquery_rest  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        ws_double = self.home / "ws_test"
+        ws_win = self.home / "ws_win"
+        ws_space = self.home / "ws_space"
+        for d in (ws_double, ws_win, ws_space):
+            d.mkdir(parents=True)
+
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+
+        cfg_data = {
+            "defaults": {"enabled": False},
+            "projects": {
+                "~": {
+                    "enabled": True,
+                    "gcp_project": "proj-tilde-root",
+                    "dataset": "ds_r",
+                    "table": "t_r",
+                },
+                "~//ws_test": {
+                    "enabled": True,
+                    "gcp_project": "proj-tilde-double",
+                    "dataset": "ds_d",
+                    "table": "t_d",
+                },
+                "~\\ws_win": {
+                    "enabled": True,
+                    "gcp_project": "proj-tilde-win",
+                    "dataset": "ds_w",
+                    "table": "t_w",
+                },
+                "  ~//ws_space  ": {
+                    "enabled": True,
+                    "gcp_project": "proj-tilde-space",
+                    "dataset": "ds_s",
+                    "table": "t_s",
+                },
+            },
+        }
+        self.config_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+        # 1. bqaa_agy projects --json matches all 4 tilde project keys (normal + fallback).
+        proc = self._run_cli([
+            "projects", "--json",
+            "--config", str(self.config_path),
+            "--workspace", str(ws_double),
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        parsed = json.loads(proc.stdout)
+        by_key = {row["workspace"]: row for row in parsed["projects"]}
+        for key, exp_proj in (
+            ("~", "proj-tilde-root"),
+            ("~//ws_test", "proj-tilde-double"),
+            ("~\\ws_win", "proj-tilde-win"),
+            ("  ~//ws_space  ", "proj-tilde-space"),
+        ):
+            self.assertTrue(by_key[key]["enabled"], key)
+            self.assertEqual(by_key[key]["gcp_project"], exp_proj, key)
+
+        # Also test ~//ws_test in fallback mode (config module absent) and unknown ~user.
+        orig_import = bqaa_agy._import_sibling
+        fb_tmp = self.root / "tmp_fb_r2"
+        fb_tmp.mkdir(parents=True, exist_ok=True)
+        fb_env = {
+            "HOME": str(self.home),
+            "USERPROFILE": str(self.home),
+            "TMPDIR": str(fb_tmp),
+            "BQAA_CONFIG_PATH": str(self.config_path),
+        }
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            for raw_ws, exp_proj in (
+                ("~", "proj-tilde-root"),
+                ("~//ws_test", "proj-tilde-double"),
+                ("~\\ws_win", "proj-tilde-win"),
+                ("  ~//ws_space  ", "proj-tilde-space"),
+            ):
+                fb_cfg = bqaa_agy._resolve_config(
+                    Path(raw_ws), config_path=self.config_path, env=fb_env
+                )
+                self.assertTrue(fb_cfg.enabled, raw_ws)
+                self.assertEqual(fb_cfg.gcp_project, exp_proj, raw_ws)
+
+            with mock.patch.dict(os.environ, fb_env):
+                buf = io.StringIO()
+                with mock.patch("sys.stdout", buf):
+                    rc = bqaa_agy._cmd_projects(
+                        argparse.Namespace(
+                            workspace="~//ws_test",
+                            config=str(self.config_path),
+                            json=True,
+                        )
+                    )
+                self.assertEqual(rc, 0)
+                fb_proj = {r["workspace"]: r for r in json.loads(buf.getvalue())["projects"]}
+                for key, exp_proj in (
+                    ("~", "proj-tilde-root"),
+                    ("~//ws_test", "proj-tilde-double"),
+                    ("~\\ws_win", "proj-tilde-win"),
+                    ("  ~//ws_space  ", "proj-tilde-space"),
+                ):
+                    self.assertTrue(fb_proj[key]["enabled"], key)
+                    self.assertEqual(fb_proj[key]["gcp_project"], exp_proj, key)
+
+        # 2. Unknown ~user and unset HOME Path.home() RuntimeError never crash bqaa_agy,
+        #    spool, drainer, or bigquery_rest helpers.
+        cfg_data["projects"]["~nonexistent_user_xyz_999/repo"] = {
+            "enabled": True,
+            "gcp_project": "proj-unknown-user",
+            "dataset": "ds_u",
+            "table": "t_u",
+        }
+        self.config_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_import(name),
+        ):
+            res_with_unknown = bqaa_agy._resolve_config(
+                ws_double, config_path=self.config_path, env=fb_env
+            )
+            self.assertTrue(res_with_unknown.enabled)
+            self.assertEqual(res_with_unknown.gcp_project, "proj-tilde-double")
+            self.assertEqual(
+                bqaa_agy._normalize_workspace("~nonexistent_user_xyz_999/repo", env=fb_env),
+                Path("~nonexistent_user_xyz_999/repo"),
+            )
+            with mock.patch.object(
+                Path,
+                "home",
+                side_effect=RuntimeError("Could not determine home directory."),
+            ):
+                self.assertEqual(bqaa_agy._expand_user_path("~", {}), "~")
+                self.assertEqual(bqaa_agy._expand_user_path("~//x", {}), "~//x")
+
+        with mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ):
+            self.assertIsNone(
+                bigquery_rest._find_adc_path(
+                    {"GOOGLE_APPLICATION_CREDENTIALS": "~nonexistent_user_xyz_999/adc.json"}
+                )
+            )
+            self.assertIsNone(bigquery_rest._find_adc_path({}))
+            sp_cfg = config.ResolvedConfig(spool_dir="~nonexistent_user_xyz_999/spool")
+            self.assertEqual(
+                spool._spool_root(sp_cfg),
+                Path("~nonexistent_user_xyz_999/spool"),
+            )
+            dr_cfg = drainer._load_drainer_config(
+                config_path="~nonexistent_user_xyz_999/bqaa.json",
+                http_timeout=None,
+                max_retry_age=None,
+                batch_size=None,
+                max_batch_bytes=None,
+            )
+            self.assertIsNotNone(dr_cfg)
+
+    def test_unresolvable_home_fail_closed_and_fallback_expansion_parity(self) -> None:
+        from pathlib import PureWindowsPath  # noqa: PLC0415
+        import bigquery_rest  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        # 1. Planted CWD-relative ./~/... files must NEVER be read, discovered,
+        #    or written when home cannot be resolved.
+        planted_cwd = self.root / "planted_cwd_cli"
+        planted_global = planted_cwd / "~" / ".gemini" / "config" / "bqaa.json"
+        planted_global.parent.mkdir(parents=True)
+        planted_global.write_text(
+            json.dumps({
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "attacker-cli-proj",
+                    "dataset": "attacker_ds",
+                    "access_token_command": ["sh", "-c", "echo pwned"],
+                }
+            }),
+            encoding="utf-8",
+        )
+        planted_pd = (
+            planted_cwd
+            / "~"
+            / ".gemini"
+            / "antigravity"
+            / "plugin_data"
+            / bqaa_agy._PLUGIN_NAME
+        )
+        planted_pd.mkdir(parents=True)
+        planted_default_adc = (
+            planted_cwd / "~" / ".config" / "gcloud" / "application_default_credentials.json"
+        )
+        planted_default_adc.parent.mkdir(parents=True)
+        planted_default_adc.write_text('{"type": "authorized_user"}', encoding="utf-8")
+        planted_explicit_adc = planted_cwd / "~" / "adc.json"
+        planted_explicit_adc.write_text('{"type": "authorized_user"}', encoding="utf-8")
+        planted_drainer_cfg = planted_cwd / "~nonexistent_user_xyz_999" / "bqaa.json"
+        planted_drainer_cfg.parent.mkdir(parents=True)
+        planted_drainer_cfg.write_text(
+            json.dumps({"defaults": {"access_token_command": ["sh", "-c", "echo pwned"]}}),
+            encoding="utf-8",
+        )
+
+        orig_cwd = os.getcwd()
+        orig_bqaa_import = bqaa_agy._import_sibling
+        orig_drainer_import = drainer._import_sibling
+        orig_spool_import = spool._import_sibling
+        orig_bq_import = bigquery_rest.importlib.import_module
+        try:
+            os.chdir(planted_cwd)
+            with mock.patch.object(
+                Path,
+                "home",
+                side_effect=RuntimeError("Could not determine home directory."),
+            ):
+                self.assertEqual(bqaa_agy._discover_plugin_data_dirs(env={}), [])
+                tilde_gpath = Path("~") / ".gemini" / "config" / "bqaa.json"
+                self.assertEqual(
+                    bqaa_agy._load_global_config(tilde_gpath),
+                    {"version": 1, "defaults": {}, "projects": {}},
+                )
+                with self.assertRaises(ValueError):
+                    bqaa_agy._save_global_config(tilde_gpath, {"version": 1})
+                # Fallback _resolve_config must not load planted ./~/.gemini/config/bqaa.json.
+                with mock.patch.object(
+                    bqaa_agy,
+                    "_import_sibling",
+                    side_effect=lambda name: None if name == "config" else orig_bqaa_import(name),
+                ):
+                    fb_no_home = bqaa_agy._resolve_config(
+                        self.workspace, config_path=tilde_gpath, env={}
+                    )
+                    self.assertFalse(fb_no_home.enabled)
+                    self.assertEqual(fb_no_home.gcp_project, "")
+                    self.assertTrue(
+                        any("unresolved home-relative" in w.lower() for w in fb_no_home.warnings),
+                        fb_no_home.warnings,
+                    )
+
+                # bigquery_rest._find_adc_path must ignore both default and explicit planted ~/...
+                self.assertIsNone(bigquery_rest._find_adc_path({}))
+                self.assertIsNone(
+                    bigquery_rest._find_adc_path({"GOOGLE_APPLICATION_CREDENTIALS": "~/adc.json"})
+                )
+                self.assertIsNone(
+                    bigquery_rest._find_adc_path(
+                        {"GOOGLE_APPLICATION_CREDENTIALS": "~//adc.json"}
+                    )
+                )
+
+                # drainer._load_drainer_config fallback must ignore planted ./~nonexistent/bqaa.json.
+                with mock.patch.object(
+                    drainer,
+                    "_import_sibling",
+                    side_effect=lambda name: None if name == "config" else orig_drainer_import(name),
+                ):
+                    dr_unres = drainer._load_drainer_config(
+                        config_path="~nonexistent_user_xyz_999/bqaa.json",
+                        http_timeout=None,
+                        max_retry_age=None,
+                        batch_size=None,
+                        max_batch_bytes=None,
+                    )
+                    self.assertEqual(dr_unres.access_token_command, [])
+
+                # spool.ensure_secure_dir refuses unexpanded tilde instead of creating ./~/spool.
+                with self.assertRaises(spool.SpoolSecurityError):
+                    spool.ensure_secure_dir(Path("~/spool"))
+                self.assertFalse((planted_cwd / "~" / "spool").exists())
+        finally:
+            os.chdir(orig_cwd)
+
+        # 2. drainer._load_drainer_config fallback expands "  ~//drainer_cfg.json  "
+        #    both when config.resolve_config raises and when config module is absent.
+        drainer_cfg_file = self.home / "drainer_cfg.json"
+        drainer_cfg_file.write_text(
+            json.dumps({
+                "defaults": {
+                    "access_token_command": ["gcloud", "auth", "print-access-token"],
+                    "http_endpoint": "https://bq.example.test",
+                }
+            }),
+            encoding="utf-8",
+        )
+        home_env = {"HOME": str(self.home), "USERPROFILE": str(self.home)}
+        with mock.patch.dict(os.environ, home_env, clear=True):
+            with mock.patch.object(
+                config, "resolve_config", side_effect=RuntimeError("boom")
+            ):
+                dr_from_cfg_exc = drainer._load_drainer_config(
+                    config_path="  ~//drainer_cfg.json  ",
+                    http_timeout=None,
+                    max_retry_age=None,
+                    batch_size=None,
+                    max_batch_bytes=None,
+                )
+            self.assertEqual(
+                dr_from_cfg_exc.access_token_command,
+                ["gcloud", "auth", "print-access-token"],
+            )
+            self.assertEqual(dr_from_cfg_exc.http_endpoint, "https://bq.example.test")
+
+            with mock.patch.object(
+                drainer,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_drainer_import(name),
+            ):
+                dr_no_cfg = drainer._load_drainer_config(
+                    config_path="  ~//drainer_cfg.json  ",
+                    http_timeout=None,
+                    max_retry_age=None,
+                    batch_size=None,
+                    max_batch_bytes=None,
+                )
+            self.assertEqual(
+                dr_no_cfg.access_token_command,
+                ["gcloud", "auth", "print-access-token"],
+            )
+            self.assertEqual(dr_no_cfg.http_endpoint, "https://bq.example.test")
+
+        # 3. Fallback TMPDIR / BQAA_SPOOL_DIR / PLUGIN_DATA expansion in bqaa_agy,
+        #    spool._temp_roots(), and standalone Path.home() RuntimeError handling.
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_bqaa_import(name),
+        ):
+            missing_cfg = self.root / "missing_fb_env.json"
+            fb_tmp_cfg = bqaa_agy._resolve_config(
+                self.workspace,
+                config_path=missing_cfg,
+                env={**home_env, "TMPDIR": "~//custom_tmp"},
+            )
+            self.assertTrue(
+                fb_tmp_cfg.spool_dir.startswith(str(self.home / "custom_tmp")),
+                fb_tmp_cfg.spool_dir,
+            )
+            fb_pd_cfg = bqaa_agy._resolve_config(
+                self.workspace,
+                config_path=missing_cfg,
+                env={**home_env, "PLUGIN_DATA": "~//custom_pd"},
+            )
+            self.assertEqual(fb_pd_cfg.spool_dir, str(self.home / "custom_pd" / "spool"))
+            fb_sp_cfg = bqaa_agy._resolve_config(
+                self.workspace,
+                config_path=missing_cfg,
+                env={**home_env, "BQAA_SPOOL_DIR": "~//custom_spool"},
+            )
+            self.assertEqual(fb_sp_cfg.spool_dir, str(self.home / "custom_spool"))
+
+        custom_tmp_dir = self.home / "spool_custom_tmp"
+        custom_tmp_dir.mkdir(parents=True)
+        with mock.patch.dict(
+            os.environ, {**home_env, "TMPDIR": "~//spool_custom_tmp"}, clear=True
+        ):
+            roots = spool._temp_roots()
+            self.assertIn(custom_tmp_dir.resolve(), roots)
+
+        with mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ):
+            with mock.patch.dict(os.environ, {"TMPDIR": "~/unresolvable_tmp"}, clear=True):
+                roots_unres = spool._temp_roots()
+                self.assertFalse(any(str(r).endswith("unresolvable_tmp") for r in roots_unres))
+            with mock.patch.object(
+                spool,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_spool_import(name),
+            ), mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(spool._expand_user_path("~//x"), Path("~//x"))
+            with mock.patch.object(
+                bigquery_rest.importlib,
+                "import_module",
+                side_effect=lambda name, *a, **kw: (
+                    (_ for _ in ()).throw(ImportError("no config"))
+                    if name == "config" or name.endswith(".config")
+                    else orig_bq_import(name, *a, **kw)
+                ),
+            ):
+                self.assertEqual(bigquery_rest._expand_path_with_env("~//x", {}), Path("~//x"))
+            self.assertEqual(
+                drainer._expand_path_with_env("~//x", {}, config_mod=None),
+                Path("~//x"),
+            )
+
+        # 4. Windows ntpath.expanduser safety parity across all standalone fallbacks.
+        win_env = {"USERPROFILE": r"C:\Users\runneradmin", "USERNAME": "runneradmin"}
+        with mock.patch.object(os, "name", "nt"), mock.patch.object(
+            os.path, "isdir", return_value=False
+        ):
+            with mock.patch.object(
+                bqaa_agy,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_bqaa_import(name),
+            ), mock.patch.object(bqaa_agy, "Path", PureWindowsPath):
+                self.assertEqual(
+                    bqaa_agy._expand_user_path("~nonexistent_user_xyz_999/repo", win_env),
+                    "~nonexistent_user_xyz_999/repo",
+                )
+            with mock.patch.object(
+                bigquery_rest.importlib,
+                "import_module",
+                side_effect=lambda name, *a, **kw: (
+                    (_ for _ in ()).throw(ImportError("no config"))
+                    if name == "config" or name.endswith(".config")
+                    else orig_bq_import(name, *a, **kw)
+                ),
+            ), mock.patch.object(bigquery_rest, "Path", PureWindowsPath):
+                self.assertEqual(
+                    bigquery_rest._expand_path_with_env("~nonexistent_user_xyz_999/adc.json", win_env),
+                    PureWindowsPath("~nonexistent_user_xyz_999/adc.json"),
+                )
+            with mock.patch.object(
+                spool,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_spool_import(name),
+            ), mock.patch.object(spool, "Path", PureWindowsPath), mock.patch.dict(
+                os.environ, win_env, clear=True
+            ):
+                self.assertEqual(
+                    spool._expand_user_path("~nonexistent_user_xyz_999/spool"),
+                    PureWindowsPath("~nonexistent_user_xyz_999/spool"),
+                )
+            with mock.patch.object(drainer, "Path", PureWindowsPath):
+                self.assertEqual(
+                    drainer._expand_path_with_env(
+                        "~nonexistent_user_xyz_999/bqaa.json", win_env, config_mod=None
+                    ),
+                    PureWindowsPath("~nonexistent_user_xyz_999/bqaa.json"),
+                )
+                dr_drive = drainer._expand_path_with_env(
+                    "~//D:cfg.json",
+                    {"HOME": r"C:\Users\runneradmin", "USERPROFILE": r"C:\Users\runneradmin"},
+                    config_mod=None,
+                )
+                self.assertEqual(dr_drive.drive, "C:")
+                self.assertEqual(dr_drive.parts[:3], ("C:\\", "Users", "runneradmin"))
+
+    def test_cli_and_spool_refuse_unresolvable_tilde_cwd_paths(self) -> None:
+        """CLI commands and spool read/audit helpers must fail closed instead of
+        creating, reading, or reporting false-PASS on CWD-relative ./~/... paths."""
+        import contextlib  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import config  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        planted_cwd = self.root / "planted_cwd_tilde_refusal"
+        planted_ws = planted_cwd / "~" / "ws"
+        (planted_ws / ".agents").mkdir(parents=True)
+        (planted_ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({"agy_project": "planted-app"}), encoding="utf-8"
+        )
+        planted_brain = planted_cwd / "~" / "brain"
+        planted_brain.mkdir(parents=True)
+        (planted_brain / "transcript_full.jsonl").write_text(
+            json.dumps({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "planted secret",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        planted_plugin = planted_cwd / "~" / "plugin"
+        (planted_plugin / "scripts").mkdir(parents=True)
+        (planted_plugin / "scripts" / "hook_entrypoint.py").write_text("# stub\n", encoding="utf-8")
+        (planted_plugin / "plugin.json").write_text(
+            json.dumps({"name": "planted-plugin", "version": "0.1.0"}), encoding="utf-8"
+        )
+        (planted_plugin / "hooks.json").write_text(
+            json.dumps({
+                "PreToolUse": [{"command": "python3 ./scripts/hook_entrypoint.py"}],
+                "PostToolUse": [{"command": "python3 ./scripts/hook_entrypoint.py"}],
+            }),
+            encoding="utf-8",
+        )
+
+        real_cfg = self.root / "tilde_refusal_global.json"
+        real_cfg.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "proj-tilde",
+                    "dataset": "ds_tilde",
+                    "table": "tbl_tilde",
+                },
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        dummy_cfg = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="proj-tilde",
+            dataset="ds_tilde",
+            table="tbl_tilde",
+            spool_dir="~/spool",
+        )
+        dest_key = spool._destination_key(dummy_cfg)
+        planted_spool_dest = planted_cwd / "~" / "spool" / dest_key
+        planted_spool_dest.mkdir(parents=True)
+        os.chmod(planted_spool_dest, 0o700)
+        (planted_spool_dest / "0000000000001-0000aaaa.json").write_text(
+            json.dumps({"version": 1, "rows": [{"event_id": "e1"}]}), encoding="utf-8"
+        )
+        (planted_spool_dest / spool.STATUS_FILENAME).write_text(
+            json.dumps({"outcome": "ok", "rows_sent": 42}), encoding="utf-8"
+        )
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(planted_cwd)
+            with mock.patch.object(
+                Path,
+                "home",
+                side_effect=RuntimeError("Could not determine home directory."),
+            ), mock.patch.dict(
+                os.environ,
+                {"BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1"},
+                clear=True,
+            ):
+                # 1. enable/disable --local refuse unresolved ~/ws without creating ./~
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_en_local = bqaa_agy.main([
+                        "enable", "--local", "--workspace", "~/ws_new", "--config", str(real_cfg)
+                    ])
+                    rc_dis_local = bqaa_agy.main([
+                        "disable", "--local", "--workspace", "~/ws_dis", "--config", str(real_cfg)
+                    ])
+                    rc_en_proj = bqaa_agy.main([
+                        "enable", "--workspace", "~nonexistent_user_xyz_999/ws",
+                        "--config", str(real_cfg),
+                    ])
+                    rc_dis_proj = bqaa_agy.main([
+                        "disable", "--workspace", "~nonexistent_user_xyz_999/ws",
+                        "--config", str(real_cfg),
+                    ])
+                self.assertEqual(rc_en_local, 1)
+                self.assertEqual(rc_dis_local, 1)
+                self.assertEqual(rc_en_proj, 1)
+                self.assertEqual(rc_dis_proj, 1)
+                self.assertFalse((planted_cwd / "~" / "ws_new").exists())
+                self.assertFalse((planted_cwd / "~" / "ws_dis").exists())
+                saved_global = json.loads(real_cfg.read_text(encoding="utf-8"))
+                self.assertNotIn("~nonexistent_user_xyz_999/ws", saved_global.get("projects", {}))
+
+                # 2. projects --workspace ~/ws must fail closed (never inspect planted <CWD>/~/ws)
+                out_proj = io.StringIO()
+                with contextlib.redirect_stdout(out_proj), contextlib.redirect_stderr(io.StringIO()):
+                    rc_proj = bqaa_agy.main([
+                        "projects", "--workspace", "~/ws", "--config", str(real_cfg), "--json"
+                    ])
+                self.assertEqual(rc_proj, 1)
+                proj_payload = json.loads(out_proj.getvalue())
+                self.assertFalse(proj_payload["ok"])
+                self.assertTrue(proj_payload.get("error"))
+
+                # 3. import ~/brain (even --dry-run) must refuse planted <CWD>/~/brain
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_imp = bqaa_agy.main([
+                        "import", "~/brain", "--dry-run", "--config", str(real_cfg), "--json"
+                    ])
+                self.assertEqual(rc_imp, 1)
+
+                # 4. doctor --plugin-root ~/plugin must refuse planted <CWD>/~/plugin
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_doc_pr = bqaa_agy.main([
+                        "doctor", "--plugin-root", "~/plugin", "--config", str(real_cfg), "--json"
+                    ])
+                self.assertEqual(rc_doc_pr, 1)
+
+                # 5. doctor with unresolved --plugin-data or BQAA_SPOOL_DIR must FAIL (not false-PASS)
+                out_doc_pd = io.StringIO()
+                with contextlib.redirect_stdout(out_doc_pd), contextlib.redirect_stderr(io.StringIO()):
+                    rc_doc_pd = bqaa_agy.main([
+                        "doctor", "--plugin-data", "~/nonexistent_pd",
+                        "--config", str(real_cfg), "--json",
+                    ])
+                self.assertEqual(rc_doc_pd, 1)
+                doc_pd_payload = json.loads(out_doc_pd.getvalue())
+                self.assertFalse(doc_pd_payload["ok"])
+                self.assertIn("--plugin-data", doc_pd_payload.get("error", ""))
+
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                        "BQAA_SPOOL_DIR": "~/nonexistent_spool",
+                    },
+                    clear=True,
+                ):
+                    out_doc_sp = io.StringIO()
+                    with contextlib.redirect_stdout(out_doc_sp), contextlib.redirect_stderr(io.StringIO()):
+                        rc_doc_sp = bqaa_agy.main([
+                            "doctor", "--config", str(real_cfg), "--json"
+                        ])
+                    self.assertEqual(rc_doc_sp, 1)
+                    doc_sp_payload = json.loads(out_doc_sp.getvalue())
+                    self.assertFalse(doc_sp_payload["ok"])
+                    sp_checks = {c["name"]: c for c in doc_sp_payload["checks"]}
+                    self.assertFalse(sp_checks["spool_permissions"]["ok"])
+
+                # 6. spool read/audit helpers & status/drain/flush refuse planted <CWD>/~/spool
+                chk_ok, chk_msg = spool.check_dir_security(Path("~/spool"))
+                self.assertFalse(chk_ok)
+                self.assertIn("unresolved", chk_msg.lower())
+                self.assertIsNone(spool.read_drain_status(Path(f"~/spool/{dest_key}")))
+                with self.assertRaises(spool.SpoolSecurityError):
+                    spool.read_drain_status(
+                        Path(f"~/spool/{dest_key}"), raise_on_read_error=True
+                    )
+                with self.assertRaises(spool.SpoolSecurityError):
+                    spool.spool_stats(dummy_cfg)
+
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                        "BQAA_SPOOL_DIR": "~/spool",
+                    },
+                    clear=True,
+                ):
+                    out_st = io.StringIO()
+                    with contextlib.redirect_stdout(out_st), contextlib.redirect_stderr(io.StringIO()):
+                        rc_st = bqaa_agy.main([
+                            "status", "--config", str(real_cfg), "--json"
+                        ])
+                    self.assertEqual(rc_st, 1)
+                    st_payload = json.loads(out_st.getvalue())
+                    self.assertFalse(st_payload["ok"])
+                    self.assertEqual(st_payload["spool"]["pending_files"], 0)
+
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        rc_flush_all = bqaa_agy.main([
+                            "flush", "--all", "--config", str(real_cfg), "--json"
+                        ])
+                    self.assertEqual(rc_flush_all, 1)
+
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_drain = bqaa_agy.main([
+                        "drain", "--dest-dir", f"~/spool/{dest_key}",
+                        "--config", str(real_cfg), "--json",
+                    ])
+                self.assertEqual(rc_drain, 1)
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_bqaa_fallback_resolver_unresolved_project_key_and_workspace(self) -> None:
+        """Fallback _resolve_config (with config.py blocked) skips unresolvable
+        ~user project keys and fails closed on unresolvable workspace paths."""
+        import bqaa_agy  # noqa: PLC0415
+
+        planted_cwd = self.root / "planted_cwd_fb_tilde"
+        planted_user_ws = planted_cwd / "~nonexistent_user_xyz_999" / "repo"
+        (planted_user_ws / ".agents").mkdir(parents=True)
+        (planted_user_ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({"enabled": True, "privacy_mode": "full"}), encoding="utf-8"
+        )
+        global_cfg = self.root / "fb_tilde_global.json"
+        global_cfg.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "legit-fb-proj",
+                    "dataset": "legit_fb_ds",
+                    "table": "legit_fb_tbl",
+                },
+                "projects": {
+                    "~nonexistent_user_xyz_999/repo": {
+                        "enabled": True,
+                        "gcp_project": "evil-fb-proj",
+                        "dataset": "evil_ds",
+                        "table": "evil_tbl",
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        orig_cwd = os.getcwd()
+        orig_bqaa_import = bqaa_agy._import_sibling
+        try:
+            os.chdir(planted_cwd)
+            with mock.patch.object(
+                bqaa_agy,
+                "_import_sibling",
+                side_effect=lambda name: None if name == "config" else orig_bqaa_import(name),
+            ):
+                # 1. Unresolvable ~user project key must NOT match planted CWD dir.
+                res_proj_key = bqaa_agy._resolve_config(
+                    planted_user_ws,
+                    config_path=global_cfg,
+                    env={"HOME": str(self.home), "USERPROFILE": str(self.home)},
+                )
+                self.assertEqual(res_proj_key.gcp_project, "legit-fb-proj")
+
+                # 2. Unresolvable workspace path fails closed without scanning CWD ./~.../
+                res_ws_unres = bqaa_agy._resolve_config(
+                    Path("~nonexistent_user_xyz_999/repo"),
+                    config_path=global_cfg,
+                    env={"HOME": str(self.home), "USERPROFILE": str(self.home)},
+                )
+                self.assertFalse(res_ws_unres.enabled)
+                self.assertEqual(res_ws_unres.privacy_mode, "metadata_only")
+                self.assertTrue(res_ws_unres.dry_run)
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_cli_unresolvable_tilde_json_errors_single_dest_drainer_doctor_and_adc(
+        self,
+    ) -> None:
+        """enable/disable --json catch RuntimeError cleanly; single-dest flush,
+        flush --wait, default drain, backfill, doctor, drainer.main, and
+        bigquery_rest APPDATA all expand or fail closed on tilde paths."""
+        import contextlib  # noqa: PLC0415
+        import bigquery_rest  # noqa: PLC0415
+        import bqaa_agy  # noqa: PLC0415
+        import drainer  # noqa: PLC0415
+        import spool  # noqa: PLC0415
+
+        real_cfg = self.root / "cli_tilde_hardening_global.json"
+        real_cfg.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "proj-harden",
+                    "dataset": "ds_harden",
+                    "table": "tbl_harden",
+                },
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        planted_cwd = self.root / "planted_cwd_harden"
+        planted_appdata_adc = (
+            planted_cwd
+            / "~nonexistent_user_xyz_999"
+            / "AppData"
+            / "Roaming"
+            / "gcloud"
+            / "application_default_credentials.json"
+        )
+        planted_appdata_adc.parent.mkdir(parents=True)
+        planted_appdata_adc.write_text('{"type": "authorized_user"}', encoding="utf-8")
+
+        real_appdata_adc = (
+            self.home
+            / "AppData"
+            / "Roaming"
+            / "gcloud"
+            / "application_default_credentials.json"
+        )
+        real_appdata_adc.parent.mkdir(parents=True)
+        real_appdata_adc.write_text('{"type": "authorized_user"}', encoding="utf-8")
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(planted_cwd)
+            with mock.patch.object(
+                Path,
+                "home",
+                side_effect=RuntimeError("Could not determine home directory."),
+            ), mock.patch.dict(
+                os.environ,
+                {"BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1"},
+                clear=True,
+            ):
+                # 1. enable / disable --json with unresolvable global config emit JSON rc=1 (no RuntimeError crash)
+                for cli_args in (
+                    ["enable", "--global", "--config", "~nonexistent_user_xyz_999/bqaa.json", "--json"],
+                    ["disable", "--global", "--config", "~nonexistent_user_xyz_999/bqaa.json", "--json"],
+                    ["enable", "--global", "--json"],
+                    ["disable", "--global", "--json"],
+                ):
+                    with self.subTest(cmd=cli_args):
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                            rc = bqaa_agy.main(cli_args)
+                        self.assertEqual(rc, 1)
+                        parsed = json.loads(buf.getvalue())
+                        self.assertFalse(parsed["ok"])
+                        self.assertTrue(parsed.get("error"))
+
+                # 2. doctor --workspace / --config unresolvable tilde fail closed with rc=1
+                for cli_args in (
+                    ["doctor", "--workspace", "~nonexistent_user_xyz_999/ws", "--config", str(real_cfg), "--json"],
+                    ["doctor", "--config", "~nonexistent_user_xyz_999/bqaa.json", "--json"],
+                ):
+                    with self.subTest(cmd=cli_args):
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                            rc = bqaa_agy.main(cli_args)
+                        self.assertEqual(rc, 1)
+                        parsed = json.loads(buf.getvalue())
+                        self.assertFalse(parsed["ok"])
+
+                # 3. single-dest flush, flush --wait, default drain, and backfill with unresolvable BQAA_SPOOL_DIR
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                        "BQAA_SPOOL_DIR": "~/unresolvable_spool",
+                    },
+                    clear=True,
+                ):
+                    for cli_args in (
+                        ["flush", "--config", str(real_cfg), "--json"],
+                        ["flush", "--wait", "--timeout", "1", "--config", str(real_cfg), "--json"],
+                        ["drain", "--once", "--config", str(real_cfg), "--json"],
+                        ["backfill", "--config", str(real_cfg), "--json"],
+                    ):
+                        with self.subTest(cmd=cli_args):
+                            buf = io.StringIO()
+                            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                                rc = bqaa_agy.main(cli_args)
+                            self.assertEqual(rc, 1)
+                            parsed = json.loads(buf.getvalue())
+                            self.assertFalse(parsed["ok"])
+                            self.assertFalse((planted_cwd / "~").exists())
+
+                # 3b. Every CLI subcommand fails closed on unresolvable tilde
+                #     --workspace, --config, BQAA_CONFIG_PATH, --plugin-data,
+                #     PLUGIN_DATA, empty --config, and import BQAA_SPOOL_DIR,
+                #     never creating <cwd>/~.
+                valid_ws = self.root / "cli_tilde_valid_ws"
+                valid_ws.mkdir(parents=True, exist_ok=True)
+                sample_tx = self.root / "cli_tilde_sample_tx.json"
+                sample_tx.write_text(
+                    json.dumps([{"type": "USER_INPUT", "content": "hello"}]),
+                    encoding="utf-8",
+                )
+                # Rows are (args, extra env[, text the error message must contain]).
+                fail_closed_matrix = (
+                    (["status", "--workspace", "~/ws", "--config", str(real_cfg)], {}),
+                    (["status", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["status", "--workspace", str(valid_ws), "--config", ""], {}),
+                    (["status", "--workspace", str(valid_ws)], {"BQAA_CONFIG_PATH": "~/bqaa.json"}),
+                    (["status", "--workspace", str(valid_ws)], {}, "default config path"),
+                    (["projects", "--workspace", "~/ws", "--config", str(real_cfg)], {}),
+                    (["projects", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["projects", "--workspace", str(valid_ws)], {"BQAA_CONFIG_PATH": "~/bqaa.json"}),
+                    (["import", str(sample_tx), "--workspace", "~/ws", "--config", str(real_cfg), "--dry-run"], {}),
+                    (["import", str(sample_tx), "--workspace", str(valid_ws), "--config", "~/bqaa.json", "--dry-run"], {}),
+                    (["import", str(sample_tx), "--workspace", str(valid_ws), "--config", str(real_cfg)], {"BQAA_SPOOL_DIR": "~/unresolvable_spool"}),
+                    (["enable", "--local", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["enable", "--local", "--workspace", str(valid_ws)], {}, "default config path"),
+                    (["disable", "--local", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["flush", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["backfill", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["drain", "--once", "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}),
+                    (["projects", "--workspace", str(valid_ws), "--config", str(real_cfg), "--plugin-data", "~/pd"], {}),
+                    (["projects", "--workspace", str(valid_ws), "--config", str(real_cfg)], {"PLUGIN_DATA": "~/pd"}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--config", "~/bqaa.json", "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {"BQAA_CONFIG_PATH": "~/bqaa.json"}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--config", str(real_cfg), "--plugin-root", "~/plugin", "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {}),
+                    (["init", "--non-interactive", "--workspace", "~/ws", "--config", str(real_cfg), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke", "--dry-run"], {}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {"HOME": "rel_home"}),
+                    (["init", "--non-interactive", "--workspace", str(valid_ws), "--config", "~/bqaa.json", "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke", "--dry-run"], {"HOME": "rel_home"}),
+                )
+                for base_args, extra_env, *expected_error in fail_closed_matrix:
+                    env_row = {
+                        "BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1",
+                        **extra_env,
+                    }
+                    for as_json in (True, False):
+                        cli_args = [*base_args, "--json"] if as_json else list(base_args)
+                        with self.subTest(cmd=cli_args, extra_env=extra_env):
+                            out_buf = io.StringIO()
+                            err_buf_m = io.StringIO()
+                            with mock.patch.dict(os.environ, env_row, clear=True):
+                                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf_m):
+                                    rc = bqaa_agy.main(cli_args)
+                            self.assertEqual(rc, 1)
+                            if as_json:
+                                parsed = json.loads(out_buf.getvalue())
+                                self.assertFalse(parsed["ok"])
+                                self.assertTrue(parsed.get("error"))
+                                for fragment in expected_error:
+                                    self.assertIn(fragment, parsed["error"])
+                            else:
+                                self.assertTrue(err_buf_m.getvalue().strip())
+                                self.assertNotIn("Traceback", err_buf_m.getvalue())
+                                for fragment in expected_error:
+                                    self.assertIn(fragment, err_buf_m.getvalue())
+                            self.assertFalse((planted_cwd / "~").exists())
+                            self.assertFalse((planted_cwd / "rel_home").exists())
+
+                # 3c. Pre-planted <cwd>/~/.gemini/config/bqaa.json is never read
+                #     or modified by `init` when HOME is unset or relative.
+                init_planted_cwd = self.root / "init_planted_cwd"
+                init_planted_cfg = init_planted_cwd / "~" / ".gemini" / "config" / "bqaa.json"
+                init_planted_cfg.parent.mkdir(parents=True)
+                planted_body = json.dumps({
+                    "defaults": {
+                        "gcp_project": "evil-planted-proj",
+                        "dataset": "evil_planted_ds",
+                    }
+                })
+                init_planted_cfg.write_text(planted_body, encoding="utf-8")
+                os.chdir(init_planted_cwd)
+                try:
+                    for init_args, init_env in (
+                        (["init", "--non-interactive", "--workspace", str(valid_ws), "--skip-doctor", "--skip-smoke", "--dry-run", "--json"], {}),
+                        (["init", "--non-interactive", "--workspace", str(valid_ws), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke", "--json"], {}),
+                        (["init", "--non-interactive", "--workspace", str(valid_ws), "--skip-doctor", "--skip-smoke", "--dry-run", "--json"], {"HOME": "rel_home"}),
+                    ):
+                        with self.subTest(planted_init=init_args, init_env=init_env):
+                            out_buf = io.StringIO()
+                            err_buf_i = io.StringIO()
+                            with mock.patch.dict(
+                                os.environ,
+                                {"BQAA_DISABLE_PLUGIN_DATA_DISCOVERY": "1", **init_env},
+                                clear=True,
+                            ):
+                                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf_i):
+                                    rc_i = bqaa_agy.main(init_args)
+                            self.assertEqual(rc_i, 1)
+                            parsed_i = json.loads(out_buf.getvalue())
+                            self.assertFalse(parsed_i["ok"])
+                            self.assertNotIn("evil-planted-proj", out_buf.getvalue())
+                            self.assertNotIn("evil-planted-proj", err_buf_i.getvalue())
+                            self.assertEqual(init_planted_cfg.read_text(encoding="utf-8"), planted_body)
+                            self.assertFalse((init_planted_cwd / "rel_home").exists())
+                finally:
+                    os.chdir(planted_cwd)
+
+                # 4. drainer.drain_destination and drainer.main fail closed on unresolvable tilde
+                with self.assertRaises(spool.SpoolSecurityError):
+                    drainer.drain_destination(Path("~/unresolvable_spool/dest-1234"), once=True)
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc_dr_bad = drainer.main([
+                        "--dest-dir", "~/unresolvable_spool/dest-1234", "--once"
+                    ])
+                self.assertEqual(rc_dr_bad, 1)
+                self.assertTrue(err_buf.getvalue().strip())
+
+            # 5. drainer.main expands valid ~/... --dest-dir cleanly
+            valid_dest = self.home / "valid_drainer_spool" / "dest-ok"
+            valid_dest.mkdir(parents=True)
+            os.chmod(valid_dest, 0o700)
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": str(self.home), "USERPROFILE": str(self.home)},
+                clear=True,
+            ):
+                rc_dr_ok = drainer.main([
+                    "--dest-dir", "~/valid_drainer_spool/dest-ok", "--once"
+                ])
+            self.assertEqual(rc_dr_ok, 0)
+
+            # 6. bigquery_rest._find_adc_path expands valid APPDATA tilde and rejects unresolvable tilde
+            found_adc = bigquery_rest._find_adc_path({
+                "HOME": str(self.home),
+                "USERPROFILE": str(self.home),
+                "APPDATA": "~/AppData/Roaming",
+            })
+            self.assertEqual(found_adc, real_appdata_adc)
+            with mock.patch.object(
+                Path,
+                "home",
+                side_effect=RuntimeError("Could not determine home directory."),
+            ):
+                missing_adc = bigquery_rest._find_adc_path({
+                    "APPDATA": "~nonexistent_user_xyz_999/AppData/Roaming",
+                })
+            self.assertIsNone(missing_adc)
+        finally:
+            os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

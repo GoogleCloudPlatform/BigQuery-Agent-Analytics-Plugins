@@ -877,17 +877,131 @@ def classify_insert_response(response: HttpResponse, row_count: int) -> InsertOu
     return InsertOutcome(kind="retry", message=message, status_code=status)
 
 
+def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
+    return os.fspath(path).lstrip().startswith("~")
+
+
+def _expand_tilde_user_fallback(cleaned: str, env: Mapping[str, str]) -> Path:
+    sep_idx = -1
+    for idx, ch in enumerate(cleaned):
+        if ch in ("/", "\\"):
+            sep_idx = idx
+            break
+    if sep_idx == -1:
+        user_prefix = cleaned
+        rest = ""
+    else:
+        user_prefix = cleaned[:sep_idx]
+        rest = cleaned[sep_idx + 1 :]
+    target_user = user_prefix[1:]
+    if (
+        not target_user
+        or target_user != target_user.strip()
+        or not target_user.strip(" .")
+        or target_user.endswith(".")
+        or ":" in target_user
+    ):
+        return Path(cleaned)
+
+    user_dir: Path | None = None
+    if os.name == "nt":
+        userprofile = (env.get("USERPROFILE") or "").strip()
+        if not userprofile:
+            homedrive = (env.get("HOMEDRIVE") or "").strip()
+            homepath = (env.get("HOMEPATH") or "").strip()
+            if homedrive and homepath and homepath[:1] in ("/", "\\"):
+                userprofile = homedrive + homepath
+        if userprofile:
+            profile_path = Path(userprofile)
+            if profile_path.is_absolute():
+                current_user = (env.get("USERNAME") or "").strip() or profile_path.name
+                if current_user and target_user.casefold() == current_user.casefold():
+                    user_dir = profile_path
+                elif profile_path.parent != profile_path:
+                    guessed = profile_path.parent / target_user
+                    if (
+                        guessed.parent == profile_path.parent
+                        and guessed.name == target_user
+                        and os.path.isdir(str(guessed))
+                    ):
+                        user_dir = guessed
+    else:
+        try:
+            expanded_user = Path(user_prefix).expanduser()
+        except (RuntimeError, KeyError, OSError):
+            return Path(cleaned)
+        if not _has_unexpanded_tilde(expanded_user) and expanded_user.is_absolute():
+            user_dir = expanded_user
+
+    if user_dir is None:
+        return Path(cleaned)
+    suffix = rest.lstrip("/\\")
+    return user_dir / f"./{suffix}" if suffix else user_dir
+
+
+def _expand_path_with_env(raw: str, env: Mapping[str, str]) -> Path:
+    pkg = __package__
+    config_mod = None
+    try:
+        config_mod = importlib.import_module(f"{pkg}.config" if pkg else "config")
+    except Exception:
+        config_mod = None
+    expand_fn = (
+        (
+            getattr(config_mod, "expand_home_path", None)
+            or getattr(config_mod, "_expand_path", None)
+        )
+        if config_mod is not None
+        else None
+    )
+    if callable(expand_fn):
+        return Path(expand_fn(raw, env))
+    cleaned = raw.strip()
+    home = (env.get("HOME") or env.get("USERPROFILE") or "").strip()
+    if not home and os.name == "nt":
+        homedrive = (env.get("HOMEDRIVE") or "").strip()
+        homepath = (env.get("HOMEPATH") or "").strip()
+        if homedrive and homepath and homepath[:1] in ("/", "\\"):
+            home = homedrive + homepath
+    if home:
+        cand_home = Path(home)
+        home_path: Path | None = cand_home if cand_home.is_absolute() else None
+    else:
+        try:
+            cand_home = Path.home()
+            home_path = cand_home if cand_home.is_absolute() else None
+        except (RuntimeError, KeyError, OSError, AttributeError):
+            home_path = None
+    if cleaned == "~":
+        return home_path if home_path is not None else Path(cleaned)
+    if cleaned.startswith("~/") or cleaned.startswith("~\\"):
+        if home_path is None:
+            return Path(cleaned)
+        suffix = cleaned[2:].lstrip("/\\")
+        return home_path / f"./{suffix}" if suffix else home_path
+    if cleaned.startswith("~"):
+        return _expand_tilde_user_fallback(cleaned, env)
+    return Path(raw)
+
+
 def _find_adc_path(env: Mapping[str, str]) -> Path | None:
     explicit = env.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
     if explicit:
-        p = Path(explicit).expanduser()
+        p = _expand_path_with_env(explicit, env)
+        if _has_unexpanded_tilde(p):
+            return None
         return p if p.is_file() else None
     appdata = env.get("APPDATA", "").strip()
     candidates: list[Path] = []
     if appdata:
-        candidates.append(Path(appdata) / "gcloud" / "application_default_credentials.json")
-    home = env.get("HOME") or str(Path.home())
-    candidates.append(Path(home) / ".config" / "gcloud" / "application_default_credentials.json")
+        appdata_path = _expand_path_with_env(appdata, env)
+        if not _has_unexpanded_tilde(appdata_path):
+            candidates.append(
+                appdata_path / "gcloud" / "application_default_credentials.json"
+            )
+    home_dir = _expand_path_with_env("~", env)
+    if not _has_unexpanded_tilde(home_dir):
+        candidates.append(home_dir / ".config" / "gcloud" / "application_default_credentials.json")
     for cand in candidates:
         if cand.is_file():
             return cand

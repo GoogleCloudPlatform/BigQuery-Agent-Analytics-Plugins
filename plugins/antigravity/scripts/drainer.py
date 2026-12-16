@@ -1419,6 +1419,10 @@ def drain_destination(
     ``outcome="locked"`` with ``last_error="lock_wait_timeout"``.
     """
     dest_dir = Path(dest_dir)
+    if _has_unexpanded_tilde(dest_dir):
+        raise _spool.SpoolSecurityError(
+            f"Refusing spool directory {dest_dir}: unable to resolve home directory"
+        )
     wait_budget_s = validate_wait_timeout_s(deadline_s) if wait_for_lock else 0.0
     wait_fields: dict[str, Any] = (
         {"lock_wait_s": 0.0, "lock_wait_timed_out": False} if wait_for_lock else {}
@@ -1814,6 +1818,117 @@ def drain_destinations_with_wait(
     return results
 
 
+def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
+    return os.fspath(path).lstrip().startswith("~")
+
+
+def _expand_tilde_user_fallback(cleaned: str, env: Mapping[str, str]) -> Path:
+    sep_idx = -1
+    for idx, ch in enumerate(cleaned):
+        if ch in ("/", "\\"):
+            sep_idx = idx
+            break
+    if sep_idx == -1:
+        user_prefix = cleaned
+        rest = ""
+    else:
+        user_prefix = cleaned[:sep_idx]
+        rest = cleaned[sep_idx + 1 :]
+    target_user = user_prefix[1:]
+    if (
+        not target_user
+        or target_user != target_user.strip()
+        or not target_user.strip(" .")
+        or target_user.endswith(".")
+        or ":" in target_user
+    ):
+        return Path(cleaned)
+
+    user_dir: Path | None = None
+    if os.name == "nt":
+        userprofile = (env.get("USERPROFILE") or "").strip()
+        if not userprofile:
+            homedrive = (env.get("HOMEDRIVE") or "").strip()
+            homepath = (env.get("HOMEPATH") or "").strip()
+            if homedrive and homepath and homepath[:1] in ("/", "\\"):
+                userprofile = homedrive + homepath
+        if userprofile:
+            profile_path = Path(userprofile)
+            if profile_path.is_absolute():
+                current_user = (env.get("USERNAME") or "").strip() or profile_path.name
+                if current_user and target_user.casefold() == current_user.casefold():
+                    user_dir = profile_path
+                elif profile_path.parent != profile_path:
+                    guessed = profile_path.parent / target_user
+                    if (
+                        guessed.parent == profile_path.parent
+                        and guessed.name == target_user
+                        and os.path.isdir(str(guessed))
+                    ):
+                        user_dir = guessed
+    else:
+        try:
+            expanded_user = Path(user_prefix).expanduser()
+        except (RuntimeError, KeyError, OSError):
+            return Path(cleaned)
+        if not _has_unexpanded_tilde(expanded_user) and expanded_user.is_absolute():
+            user_dir = expanded_user
+
+    if user_dir is None:
+        return Path(cleaned)
+    suffix = rest.lstrip("/\\")
+    if not suffix:
+        return user_dir
+    return user_dir / f"./{suffix}"
+
+
+def _expand_path_with_env(
+    raw: str,
+    env: Mapping[str, str] | None = None,
+    *,
+    config_mod: Any = None,
+) -> Path:
+    env_map = os.environ if env is None else env
+    expand_fn = (
+        (
+            getattr(config_mod, "expand_home_path", None)
+            or getattr(config_mod, "_expand_path", None)
+        )
+        if config_mod is not None
+        else None
+    )
+    if callable(expand_fn):
+        return Path(expand_fn(raw, env_map))
+    cleaned = raw.strip()
+    if cleaned == "~" or cleaned.startswith("~/") or cleaned.startswith("~\\"):
+        home_raw = (env_map.get("HOME") or env_map.get("USERPROFILE") or "").strip()
+        if not home_raw and os.name == "nt":
+            homedrive = (env_map.get("HOMEDRIVE") or "").strip()
+            homepath = (env_map.get("HOMEPATH") or "").strip()
+            if homedrive and homepath and homepath[:1] in ("/", "\\"):
+                home_raw = homedrive + homepath
+        if home_raw:
+            cand_home = Path(home_raw)
+            home_dir: Path | None = cand_home if cand_home.is_absolute() else None
+        else:
+            try:
+                cand_home = Path.home()
+                home_dir = cand_home if cand_home.is_absolute() else None
+            except (RuntimeError, KeyError, OSError, AttributeError):
+                home_dir = None
+        if home_dir is None:
+            return Path(cleaned)
+        if cleaned == "~":
+            return home_dir
+        suffix = cleaned[2:].lstrip("/\\")
+        if not suffix:
+            return home_dir
+        return home_dir / f"./{suffix}"
+    if cleaned.startswith("~"):
+        return _expand_tilde_user_fallback(cleaned, env_map)
+    return Path(raw)
+
+
 _RETENTION_NOT_FORWARDED: Any = object()
 
 
@@ -1858,7 +1973,14 @@ def _load_drainer_config(
         cfg.partition_expiration_days = None
         if config_path:
             try:
-                raw = json.loads(Path(config_path).expanduser().read_text(encoding="utf-8"))
+                cfg_file = _expand_path_with_env(
+                    config_path, os.environ, config_mod=config_mod
+                )
+                raw = (
+                    None
+                    if _has_unexpanded_tilde(cfg_file)
+                    else json.loads(cfg_file.read_text(encoding="utf-8"))
+                )
                 defaults = raw.get("defaults") if isinstance(raw, dict) else None
                 if isinstance(defaults, dict):
                     if "access_token_command" in defaults:
@@ -1960,14 +2082,27 @@ def main(argv: list[str] | None = None) -> int:
         max_batch_bytes=args.max_batch_bytes,
         partition_expiration_days=args.partition_expiration_days,
     )
-    res = drain_destination(
-        Path(args.dest_dir),
-        cfg,
-        once=args.once,
-        deadline_s=args.deadline,
-        ignore_backoff=args.ignore_backoff,
-        idle_exit_s=args.idle_exit,
+    config_mod = _import_sibling("config")
+    dest_dir = _expand_path_with_env(
+        args.dest_dir, os.environ, config_mod=config_mod
     )
+    try:
+        res = drain_destination(
+            dest_dir,
+            cfg,
+            once=args.once,
+            deadline_s=args.deadline,
+            ignore_backoff=args.ignore_backoff,
+            idle_exit_s=args.idle_exit,
+        )
+    except OSError as exc:
+        err = (
+            _bq_rest.redact_diagnostic(str(exc), 1000)
+            if _bq_rest is not None
+            else str(exc)
+        )
+        print(f"error: {err}", file=sys.stderr)
+        return 1
     return 1 if res.get("outcome") in ("error", "timeout", "locked") else 0
 
 

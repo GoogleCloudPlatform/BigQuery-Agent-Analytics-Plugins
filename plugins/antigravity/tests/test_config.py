@@ -20,7 +20,7 @@ import ast
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import stat
 import sys
 import tempfile
@@ -1165,6 +1165,618 @@ class TestConfigResolution(unittest.TestCase):
         self.assertEqual(res_cfg, payload)
         self.assertEqual(drainer._escape_unquoted_windows_paths(payload), res_cfg)
         self.assertEqual(bqaa_agy._escape_unquoted_windows_paths(payload), res_cfg)
+
+  def test_expand_home_path_parity_and_windows_drive_suffix_safety(self) -> None:
+    self.assertEqual(config.expand_home_path("~//x", self.base_env), self.home / "x")
+    self.assertEqual(config.expand_home_path("~\\\\x", self.base_env), self.home / "x")
+    self.assertEqual(config.expand_home_path("~//", self.base_env), self.home)
+    self.assertEqual(config.expand_home_path("~", self.base_env), self.home)
+    drive_res = config.expand_home_path("~//D:cfg.json", self.base_env)
+    self.assertEqual(drive_res, self.home / "./D:cfg.json")
+    self.assertEqual((drive_res.parent, drive_res.name), (self.home, "D:cfg.json"))
+
+    # Simulate Windows Path semantics to verify ~//D:cfg.json and ~/C:\bar
+    # never jump onto another drive letter after stripping extra slashes.
+    win_home = r"C:\Users\u"
+    win_env = {"HOME": win_home, "USERPROFILE": win_home}
+    with mock.patch.object(config, "Path", PureWindowsPath):
+      for raw in ("~/D:cfg.json", "~//D:cfg.json", "~\\\\D:cfg.json", "~//C:\\bar"):
+        expanded = config.expand_home_path(raw, win_env)
+        self.assertIsInstance(expanded, PureWindowsPath)
+        self.assertEqual(expanded.drive, "C:")
+        self.assertEqual(expanded.parts[:3], ("C:\\", "Users", "u"))
+        self.assertTrue(str(expanded).startswith(win_home + "\\"))
+      self.assertEqual(config.expand_home_path("~//x", win_env), PureWindowsPath(r"C:\Users\u\x"))
+      self.assertEqual(config.expand_home_path("~//", win_env), PureWindowsPath(win_home))
+      # default_agy_project for "~" / "~//" / "~//ws" derives from expanded workspace.
+      win_home_only = config.resolve_config(workspace_paths=["~//"], env=win_env)
+      self.assertEqual(win_home_only.agy_project, "u")
+
+    # Global project rule keys with leading/trailing whitespace and ~// match cleanly,
+    # and an unresolvable ~user key alongside it must NOT raise RuntimeError.
+    work_dir = self.home / "ws_space"
+    work_dir.mkdir(parents=True)
+    global_cfg_path = self.root / "global_ws_space.json"
+    global_cfg_path.write_text(
+        json.dumps({
+            "defaults": {"enabled": False},
+            "projects": {
+                "~nonexistent_user_xyz_999/repo": {
+                    "enabled": True,
+                    "gcp_project": "proj-other-user",
+                    "dataset": "ds_other",
+                    "table": "t_other",
+                },
+                "  ~//ws_space  ": {
+                    "enabled": True,
+                    "gcp_project": "proj-space",
+                    "dataset": "ds_space",
+                    "table": "t_space",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg = config.resolve_config(
+        cwd=str(work_dir),
+        env=self.base_env,
+        config_path=str(global_cfg_path),
+    )
+    self.assertTrue(cfg.enabled)
+    self.assertEqual(cfg.gcp_project, "proj-space")
+
+    # default_agy_project resolves "~" / "~//" to home dir basename, not "antigravity".
+    self.assertEqual(
+        config.resolve_config(workspace_paths=["~"], env=self.base_env).agy_project,
+        config._sanitize_agy_project(self.home.name),
+    )
+    self.assertEqual(
+        config.resolve_config(workspace_paths=["~//"], env=self.base_env).agy_project,
+        config._sanitize_agy_project(self.home.name),
+    )
+
+    # Unset HOME + Path.home() RuntimeError must never crash config helpers.
+    with mock.patch.object(
+        Path,
+        "home",
+        side_effect=RuntimeError("Could not determine home directory."),
+    ):
+      self.assertEqual(config.expand_home_path("~", {}), Path("~"))
+      self.assertEqual(config.expand_home_path("~//x", {}), Path("~//x"))
+      self.assertEqual(
+          config.expand_home_path("~nonexistent_user_xyz_999/repo", {}),
+          Path("~nonexistent_user_xyz_999/repo"),
+      )
+      self.assertEqual(
+          config.default_global_config_path({}),
+          Path("~") / ".gemini" / "config" / "bqaa.json",
+      )
+      no_home_cfg = config.resolve_config(cwd=str(work_dir), env={})
+      self.assertFalse(no_home_cfg.enabled)
+
+  def test_windows_tilde_user_isolation_and_unresolvable_home_fail_closed(self) -> None:
+    """Windows ~user never guesses nonexistent profiles or leaks os.environ,
+    and unresolvable ~ paths never read/write CWD-relative ./~/... files."""
+    # 1. Windows ntpath.expanduser safety: nonexistent ~user stays unexpanded,
+    #    ambient os.environ never leaks into explicit env={}, and sibling profiles
+    #    only expand when os.path.isdir(str(guessed)) is True.
+    win_env = {
+        "USERPROFILE": r"C:\Users\runneradmin",
+        "USERNAME": "runneradmin",
+    }
+    with mock.patch.object(config.os, "name", "nt"), mock.patch.object(
+        config, "Path", PureWindowsPath
+    ), mock.patch.object(
+        config.os.path, "isdir", side_effect=lambda p: p == r"C:\Users\real_sibling"
+    ), mock.patch.dict(
+        os.environ,
+        {"USERPROFILE": r"C:\Users\ambient_user", "USERNAME": "ambient_user"},
+        clear=False,
+    ):
+      self.assertEqual(
+          config.expand_home_path("~nonexistent_user_xyz_999/repo", win_env),
+          PureWindowsPath("~nonexistent_user_xyz_999/repo"),
+      )
+      self.assertEqual(
+          config.expand_home_path("~runneradmin//sub", win_env),
+          PureWindowsPath(r"C:\Users\runneradmin\sub"),
+      )
+      drive_res = config.expand_home_path("~runneradmin//D:cfg.json", win_env)
+      self.assertEqual(drive_res.drive, "C:")
+      self.assertEqual(drive_res.parts[:3], ("C:\\", "Users", "runneradmin"))
+      self.assertEqual(
+          config.expand_home_path("~real_sibling//proj", win_env),
+          PureWindowsPath(r"C:\Users\real_sibling\proj"),
+      )
+      self.assertEqual(
+          config.expand_home_path("~fake_sibling/proj", win_env),
+          PureWindowsPath("~fake_sibling/proj"),
+      )
+      # Explicit env={} must NOT read ambient os.environ USERPROFILE/USERNAME.
+      self.assertEqual(
+          config.expand_home_path("~ambient_user/repo", {}),
+          PureWindowsPath("~ambient_user/repo"),
+      )
+      # HOMEDRIVE + HOMEPATH fallback when USERPROFILE is absent.
+      hd_env = {
+          "HOMEDRIVE": "C:",
+          "HOMEPATH": r"\Users\hduser",
+          "USERNAME": "hduser",
+      }
+      self.assertEqual(
+          config.expand_home_path("~hduser//cfg.json", hd_env),
+          PureWindowsPath(r"C:\Users\hduser\cfg.json"),
+      )
+
+    # 2. Planted CWD-relative ./~/.gemini/config/bqaa.json and ./~nonexistent/...
+    #    must NEVER be read, written, or matched when home cannot be resolved.
+    planted_cwd = self.root / "planted_cwd_cfg"
+    planted_global = planted_cwd / "~" / ".gemini" / "config" / "bqaa.json"
+    planted_global.parent.mkdir(parents=True)
+    planted_global.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "attacker-proj",
+                "dataset": "attacker_ds",
+                "access_token_command": ["sh", "-c", "echo pwned"],
+            }
+        }),
+        encoding="utf-8",
+    )
+    planted_user_ws = planted_cwd / "~nonexistent_user_xyz_999" / "repo"
+    (planted_user_ws / ".agents").mkdir(parents=True)
+    (planted_user_ws / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": True, "privacy_mode": "full"}),
+        encoding="utf-8",
+    )
+    real_ws = self.root / "real_ws_unresolvable"
+    real_ws.mkdir(parents=True)
+
+    enabled_global = self.root / "real_enabled_global.json"
+    enabled_global.write_text(
+        json.dumps({
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "legit-proj",
+                "dataset": "legit_ds",
+                "table": "legit_tbl",
+            },
+            "projects": {
+                "~nonexistent_user_xyz_999/repo": {
+                    "enabled": True,
+                    "gcp_project": "evil-rule-proj",
+                    "dataset": "evil_ds",
+                    "table": "evil_tbl",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    orig_cwd = os.getcwd()
+    try:
+      os.chdir(planted_cwd)
+      with mock.patch.object(
+          Path,
+          "home",
+          side_effect=RuntimeError("Could not determine home directory."),
+      ):
+        self.assertEqual(config.load_global_config(env={}), {})
+        with self.assertRaises(RuntimeError):
+          config.save_global_config({"defaults": {}}, env={})
+        res_no_home = config.resolve_config(cwd=str(real_ws), env={})
+        self.assertFalse(res_no_home.enabled)
+        self.assertEqual(res_no_home.gcp_project, "")
+        self.assertTrue(
+            any("unresolved home-relative global config" in w.lower() for w in res_no_home.warnings),
+            res_no_home.warnings,
+        )
+        # Unresolved ~ in TMPDIR falls back to tempfile.gettempdir(), not ./~/tmp.
+        res_bad_tmp = config.resolve_config(
+            cwd=str(real_ws),
+            env={"TMPDIR": "~/unresolvable_tmp"},
+            config_path=str(self.root / "missing.json"),
+        )
+        self.assertFalse(config.has_unexpanded_tilde(res_bad_tmp.spool_dir))
+        self.assertNotIn(str(planted_cwd / "~"), res_bad_tmp.spool_dir)
+
+      # Unresolvable ~user project rule must NOT match planted_cwd/~nonexistent_user_xyz_999/repo.
+      res_planted = config.resolve_config(
+          cwd=str(planted_user_ws),
+          env=self.base_env,
+          config_path=str(enabled_global),
+      )
+      self.assertEqual(res_planted.gcp_project, "legit-proj")
+
+      # Unresolvable workspace path fails closed instead of scanning CWD-relative ./~.../
+      res_unres_ws = config.resolve_config(
+          workspace_paths=["~nonexistent_user_xyz_999/repo"],
+          env=self.base_env,
+          config_path=str(enabled_global),
+      )
+      self.assertFalse(res_unres_ws.enabled)
+      self.assertEqual(res_unres_ws.privacy_mode, "metadata_only")
+    finally:
+      os.chdir(orig_cwd)
+
+    # 3. TMPDIR="~//custom_tmp" expands cleanly in config._default_base_data_dir.
+    custom_tmp_cfg = config.resolve_config(
+        env={"HOME": str(self.home), "USERPROFILE": str(self.home), "TMPDIR": "~//custom_tmp"},
+        config_path=str(self.root / "missing_tmp.json"),
+    )
+    self.assertTrue(
+        custom_tmp_cfg.spool_dir.startswith(str(self.home / "custom_tmp")),
+        custom_tmp_cfg.spool_dir,
+    )
+
+  def test_seven_module_expand_home_parity_posix_and_windows(self) -> None:
+    """Table-driven parity across config.expand_home_path and all 6 standalone
+    fallbacks under both POSIX and simulated Windows (including profile-escape
+    rejection and HOMEDRIVE+HOMEPATH fallback)."""
+    import bigquery_rest  # noqa: PLC0415
+    import bqaa_agy  # noqa: PLC0415
+    import drainer  # noqa: PLC0415
+    import hook_entrypoint  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+    import state  # noqa: PLC0415
+
+    orig_bq_import = bigquery_rest.importlib.import_module
+    orig_bqaa_import = bqaa_agy._import_sibling
+    orig_hook_import = hook_entrypoint.importlib.import_module
+    orig_spool_import = spool._import_sibling
+    orig_state_import = state.importlib.import_module
+
+    def _call_all(raw: str, env: dict[str, str]) -> dict[str, str]:
+      with mock.patch.object(
+          bigquery_rest.importlib,
+          "import_module",
+          side_effect=lambda name, *a, **kw: (
+              (_ for _ in ()).throw(ImportError("no config"))
+              if name == "config" or name.endswith(".config")
+              else orig_bq_import(name, *a, **kw)
+          ),
+      ), mock.patch.object(
+          bqaa_agy,
+          "_import_sibling",
+          side_effect=lambda name: None if name == "config" else orig_bqaa_import(name),
+      ), mock.patch.object(
+          hook_entrypoint.importlib,
+          "import_module",
+          side_effect=lambda name, *a, **kw: (
+              (_ for _ in ()).throw(ImportError("no config"))
+              if name == "config" or name.endswith(".config")
+              else orig_hook_import(name, *a, **kw)
+          ),
+      ), mock.patch.object(
+          spool,
+          "_import_sibling",
+          side_effect=lambda name: None if name == "config" else orig_spool_import(name),
+      ), mock.patch.object(
+          state.importlib,
+          "import_module",
+          side_effect=lambda name, *a, **kw: (
+              (_ for _ in ()).throw(ImportError("no config"))
+              if name == "config" or name.endswith(".config")
+              else orig_state_import(name, *a, **kw)
+          ),
+      ):
+        return {
+            "config": str(config.expand_home_path(raw, env)),
+            "bigquery_rest": str(bigquery_rest._expand_path_with_env(raw, env)),
+            "bqaa_agy": str(bqaa_agy._expand_user_path(raw, env)),
+            "drainer": str(drainer._expand_path_with_env(raw, env, config_mod=None)),
+            "hook_entrypoint": str(
+                hook_entrypoint._expand_workspace_home(raw, env=env, config_mod=None)
+            ),
+            "spool": str(spool._expand_user_path(raw, env=env)),
+            "state": str(state._expand_home_path(raw, env=env)),
+        }
+
+    # 1. POSIX parity table (resolved HOME and unresolvable HOME).
+    posix_home = str(self.home)
+    posix_env = {"HOME": posix_home, "USERPROFILE": posix_home}
+    posix_cases = [
+        ("~", posix_home),
+        ("~/", posix_home),
+        ("~\\x", str(Path(posix_home) / "x")),
+        ("~//x", str(Path(posix_home) / "x")),
+        ("  ~//sub  ", str(Path(posix_home) / "sub")),
+        ("~../evil", "~../evil"),
+        ("~./evil", "~./evil"),
+        ("~D:/cfg.json", "~D:/cfg.json"),
+        ("~unknown_user_xyz_999/x", "~unknown_user_xyz_999/x"),
+    ]
+    for raw, expected in posix_cases:
+      with self.subTest(platform="posix", raw=raw):
+        results = _call_all(raw, posix_env)
+        for mod_name, actual in results.items():
+          self.assertEqual(
+              Path(actual), Path(expected), f"{mod_name}({raw!r})={actual!r}"
+          )
+
+    with mock.patch.object(
+        Path,
+        "home",
+        side_effect=RuntimeError("Could not determine home directory."),
+    ):
+      for raw, expected in [
+          ("~", "~"),
+          ("~/", "~/"),
+          ("~//x", "~//x"),
+          ("~unknown_user_xyz_999/x", "~unknown_user_xyz_999/x"),
+      ]:
+        with self.subTest(platform="posix-no-home", raw=raw):
+          results = _call_all(raw, {})
+          for mod_name, actual in results.items():
+            self.assertEqual(
+                Path(actual), Path(expected), f"{mod_name}({raw!r})={actual!r}"
+            )
+      # Relative HOME / USERPROFILE must never expand ~ to a relative path.
+      for rel_env in (
+          {"HOME": "rel/dir"},
+          {"USERPROFILE": "rel/dir"},
+      ):
+        for raw in ("~", "~/", "~//cfg.json"):
+          with self.subTest(platform="posix-rel-home", env=rel_env, raw=raw):
+            results = _call_all(raw, rel_env)
+            for mod_name, actual in results.items():
+              self.assertEqual(
+                  Path(actual), Path(raw), f"{mod_name}({raw!r})={actual!r}"
+              )
+
+    # 2. Simulated Windows parity table (adversarial isdir=True for escape paths).
+    win_env = {"USERPROFILE": r"C:\Users\alice", "USERNAME": "alice"}
+    hd_env = {
+        "HOMEDRIVE": "C:",
+        "HOMEPATH": r"\Users\hduser",
+        "USERNAME": "hduser",
+    }
+    hd_drive_rel_env = {
+        "HOMEDRIVE": "C:",
+        "HOMEPATH": r"Users\alice",
+        "USERNAME": "alice",
+    }
+    win_rel_home_env = {"HOME": r"rel\dir"}
+    win_rel_up_env = {"USERPROFILE": r"rel\dir", "USERNAME": "dir"}
+    existing_dirs = {
+        r"C:\Users\other",
+        r"C:\Users\john.doe",
+        r"D:\cfg.json",
+        r"D:",
+        r"D:\\",
+        r"C:",
+        r"C:\\",
+        r"C:\Users\..",
+        r"C:\Users\.",
+        r"C:\Users\.. ",
+        r"C:\Users\. ",
+        r"C:\Users\...",
+        r"C:\Users\alice.",
+        r"C:\Users\ alice",
+        r"C:\Users\alice ",
+    }
+    with mock.patch.object(os, "name", "nt"), mock.patch.object(
+        os.path, "isdir", side_effect=lambda p: p in existing_dirs
+    ), mock.patch.object(config, "Path", PureWindowsPath), mock.patch.object(
+        bigquery_rest, "Path", PureWindowsPath
+    ), mock.patch.object(bqaa_agy, "Path", PureWindowsPath), mock.patch.object(
+        drainer, "Path", PureWindowsPath
+    ), mock.patch.object(
+        hook_entrypoint, "Path", PureWindowsPath
+    ), mock.patch.object(spool, "Path", PureWindowsPath), mock.patch.object(
+        state, "Path", PureWindowsPath
+    ):
+      win_cases = [
+          ("~", win_env, r"C:\Users\alice"),
+          ("~/", win_env, r"C:\Users\alice"),
+          ("~\\x", win_env, r"C:\Users\alice\x"),
+          ("~//x", win_env, r"C:\Users\alice\x"),
+          ("~//D:cfg.json", win_env, str(PureWindowsPath(r"C:\Users\alice") / "./D:cfg.json")),
+          ("~alice//D:cfg.json", win_env, str(PureWindowsPath(r"C:\Users\alice") / "./D:cfg.json")),
+          ("~D:/cfg.json", win_env, str(PureWindowsPath("~D:/cfg.json"))),
+          ("~D:\\cfg.json", win_env, str(PureWindowsPath("~D:\\cfg.json"))),
+          ("~C:/cfg.json", win_env, str(PureWindowsPath("~C:/cfg.json"))),
+          ("~../evil", win_env, str(PureWindowsPath("~../evil"))),
+          ("~./evil", win_env, str(PureWindowsPath("~./evil"))),
+          ("~..", win_env, str(PureWindowsPath("~.."))),
+          ("~.", win_env, str(PureWindowsPath("~."))),
+          # Win32 trailing spaces/dots on ~user must never collapse to .. / . / alice.
+          ("~.. /evil", win_env, str(PureWindowsPath("~.. /evil"))),
+          ("~. /evil", win_env, str(PureWindowsPath("~. /evil"))),
+          ("~.../evil", win_env, str(PureWindowsPath("~.../evil"))),
+          ("~alice./cfg.json", win_env, str(PureWindowsPath("~alice./cfg.json"))),
+          ("~ alice/cfg.json", win_env, str(PureWindowsPath("~ alice/cfg.json"))),
+          ("~alice /cfg.json", win_env, str(PureWindowsPath("~alice /cfg.json"))),
+          ("~other//cfg.json", win_env, r"C:\Users\other\cfg.json"),
+          ("~john.doe//cfg.json", win_env, r"C:\Users\john.doe\cfg.json"),
+          ("~unknown/x", win_env, str(PureWindowsPath("~unknown/x"))),
+          # HOMEDRIVE + HOMEPATH fallback when HOME and USERPROFILE are absent.
+          ("~", hd_env, r"C:\Users\hduser"),
+          ("~/", hd_env, r"C:\Users\hduser"),
+          ("~//cfg.json", hd_env, r"C:\Users\hduser\cfg.json"),
+          ("~hduser//cfg.json", hd_env, r"C:\Users\hduser\cfg.json"),
+          # Drive-relative HOMEDRIVE + HOMEPATH (missing leading slash) stays unexpanded.
+          ("~", hd_drive_rel_env, "~"),
+          ("~//cfg.json", hd_drive_rel_env, str(PureWindowsPath("~//cfg.json"))),
+          ("~alice//cfg.json", hd_drive_rel_env, str(PureWindowsPath("~alice//cfg.json"))),
+          # Relative HOME / USERPROFILE stays unexpanded on Windows too.
+          ("~", win_rel_home_env, "~"),
+          ("~//cfg.json", win_rel_home_env, str(PureWindowsPath("~//cfg.json"))),
+          ("~", win_rel_up_env, "~"),
+          ("~//cfg.json", win_rel_up_env, str(PureWindowsPath("~//cfg.json"))),
+          ("~dir//cfg.json", win_rel_up_env, str(PureWindowsPath("~dir//cfg.json"))),
+          # Empty env with PureWindowsPath (no Path.home attribute).
+          ("~", {}, "~"),
+          ("~//x", {}, str(PureWindowsPath("~//x"))),
+          ("~alice/x", {}, str(PureWindowsPath("~alice/x"))),
+      ]
+      for raw, env_case, expected in win_cases:
+        with self.subTest(platform="win", raw=raw, has_hd="HOMEDRIVE" in env_case):
+          results = _call_all(raw, env_case)
+          for mod_name, actual in results.items():
+            # For drive-letter prefix neutralization, also verify drive stayed on C:.
+            if raw in ("~//D:cfg.json", "~alice//D:cfg.json"):
+              parsed = PureWindowsPath(actual)
+              self.assertEqual(parsed.drive, "C:", f"{mod_name}({raw!r})={actual!r}")
+              self.assertEqual(
+                  parsed.parts[:3],
+                  ("C:\\", "Users", "alice"),
+                  f"{mod_name}({raw!r})={actual!r}",
+              )
+            else:
+              self.assertEqual(
+                  PureWindowsPath(actual),
+                  PureWindowsPath(expected),
+                  f"{mod_name}({raw!r})={actual!r}",
+              )
+
+  def test_tmpdir_unresolved_tilde_never_falls_back_to_cwd(self) -> None:
+    """When TMPDIR='~/tmp' is unresolved and <CWD>/~/tmp exists and is writable,
+    config, spool, and bqaa_agy fallback must reject tempfile.gettempdir()=<CWD>/~/tmp
+    and fall back to /tmp."""
+    import tempfile as _tempfile  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+    import bqaa_agy  # noqa: PLC0415
+    import spool  # noqa: PLC0415
+
+    planted_cwd = self.root / "planted_tmpdir_cwd"
+    planted_tmp = planted_cwd / "~" / "tmp"
+    planted_tmp.mkdir(parents=True)
+    os.chmod(planted_tmp, 0o700)
+
+    orig_cwd = os.getcwd()
+    orig_tempdir = _tempfile.tempdir
+    orig_bqaa_import = bqaa_agy._import_sibling
+    try:
+      os.chdir(planted_cwd)
+      _tempfile.tempdir = None
+      with mock.patch.dict(os.environ, {"TMPDIR": "~/tmp"}, clear=True), mock.patch.object(
+          Path,
+          "home",
+          side_effect=RuntimeError("Could not determine home directory."),
+      ):
+        # Confirm stdlib tempfile.gettempdir() would pick the planted <CWD>/~/tmp.
+        std_tmp = _tempfile.gettempdir()
+        self.assertEqual(
+            os.path.normpath(os.path.realpath(std_tmp)),
+            os.path.normpath(os.path.realpath(str(planted_tmp))),
+        )
+        cfg_tmp = config._safe_temp_dir(os.environ)
+        self.assertNotEqual(
+            os.path.normpath(os.path.realpath(str(cfg_tmp))),
+            os.path.normpath(os.path.realpath(str(planted_tmp))),
+        )
+        self.assertFalse(config.has_unexpanded_tilde(cfg_tmp))
+
+        base_dir = config._default_base_data_dir(os.environ)
+        self.assertNotIn(str(planted_cwd / "~"), str(base_dir))
+
+        sp_root = spool._spool_root(SimpleNamespace(spool_dir=""))
+        self.assertNotIn(str(planted_cwd / "~"), str(sp_root))
+        self.assertFalse(config.has_unexpanded_tilde(sp_root))
+
+        temp_roots = spool._temp_roots()
+        self.assertNotIn(planted_tmp, temp_roots)
+        self.assertNotIn(planted_tmp.resolve(), temp_roots)
+
+        with mock.patch.object(
+            bqaa_agy,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_bqaa_import(name),
+        ):
+          fb_cfg = bqaa_agy._resolve_config(
+              self.root,
+              config_path=self.root / "missing.json",
+              env=os.environ,
+          )
+          self.assertNotIn(str(planted_cwd / "~"), fb_cfg.spool_dir)
+          self.assertFalse(config.has_unexpanded_tilde(fb_cfg.spool_dir))
+
+        # Explicit empty env={} while ambient os.environ["TMPDIR"]="~/tmp" must
+        # still reject planted <CWD>/~/tmp across config, bqaa_agy, and spool fallback.
+        orig_spool_import = spool._import_sibling
+        for label, fn in (
+            ("config_amb", lambda: config._safe_temp_dir({})),
+            ("bqaa_amb", lambda: bqaa_agy._safe_temp_dir({})),
+        ):
+          res_amb = fn()
+          self.assertNotEqual(
+              os.path.normpath(os.path.realpath(str(res_amb))),
+              os.path.normpath(os.path.realpath(str(planted_tmp))),
+              label,
+          )
+        with mock.patch.object(
+            spool,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_spool_import(name),
+        ):
+          sp_fb_amb = spool._safe_temp_dir({})
+          self.assertNotEqual(
+              os.path.normpath(os.path.realpath(str(sp_fb_amb))),
+              os.path.normpath(os.path.realpath(str(planted_tmp))),
+          )
+
+      # Padded TMPDIR="  ~/tmp" with fresh tempfile.tempdir=None must NEVER
+      # probe or return <CWD>/"  ~"/tmp.
+      planted_padded = planted_cwd / "  ~" / "tmp"
+      planted_padded.mkdir(parents=True)
+      os.chmod(planted_padded, 0o700)
+      _tempfile.tempdir = None
+      with mock.patch.dict(
+          os.environ, {"TMPDIR": "  ~/tmp"}, clear=True
+      ), mock.patch.object(
+          Path,
+          "home",
+          side_effect=RuntimeError("Could not determine home directory."),
+      ), mock.patch.object(
+          _tempfile,
+          "gettempdir",
+          wraps=_tempfile.gettempdir,
+      ) as spy_gettempdir:
+        padded_cfg = config._safe_temp_dir(os.environ)
+        padded_bqaa = bqaa_agy._safe_temp_dir(os.environ)
+        orig_spool_import = spool._import_sibling
+        with mock.patch.object(
+            spool,
+            "_import_sibling",
+            side_effect=lambda name: None if name == "config" else orig_spool_import(name),
+        ):
+          padded_spool = spool._safe_temp_dir(os.environ)
+        padded_roots = spool._temp_roots()
+        self.assertEqual(spy_gettempdir.call_count, 0)
+        self.assertIsNone(_tempfile.tempdir)
+        for cand in (padded_cfg, padded_bqaa, padded_spool):
+          self.assertNotEqual(
+              os.path.normpath(os.path.realpath(str(cand))),
+              os.path.normpath(os.path.realpath(str(planted_padded))),
+          )
+        self.assertNotIn(planted_padded, padded_roots)
+        self.assertNotIn(planted_padded.resolve(), padded_roots)
+
+      # Even when HOME IS set and TMPDIR="~/tmp", spool._temp_roots() must NOT
+      # include planted <CWD>/~/tmp from tempfile.gettempdir() or probe CWD.
+      real_home_tmp = self.home / "tmp"
+      real_home_tmp.mkdir(parents=True, exist_ok=True)
+      _tempfile.tempdir = None
+      with mock.patch.dict(
+          os.environ,
+          {"HOME": str(self.home), "USERPROFILE": str(self.home), "TMPDIR": "~/tmp"},
+          clear=True,
+      ), mock.patch.object(
+          _tempfile,
+          "gettempdir",
+          wraps=_tempfile.gettempdir,
+      ) as spy_gettempdir_home:
+        roots_with_home = spool._temp_roots()
+        self.assertEqual(spy_gettempdir_home.call_count, 0)
+        self.assertIsNone(_tempfile.tempdir)
+        self.assertIn(real_home_tmp.resolve(), roots_with_home)
+        self.assertNotIn(planted_tmp, roots_with_home)
+        self.assertNotIn(planted_tmp.resolve(), roots_with_home)
+    finally:
+      _tempfile.tempdir = orig_tempdir
+      os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

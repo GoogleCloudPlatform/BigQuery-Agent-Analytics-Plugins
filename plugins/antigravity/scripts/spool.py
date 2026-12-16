@@ -91,14 +91,183 @@ def _euid() -> int | None:
     return None
 
 
+def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
+    return os.fspath(path).lstrip().startswith("~")
+
+
+def _expand_tilde_user_fallback(
+    cleaned: str, env: Mapping[str, str] | None = None
+) -> Path:
+    active_env = os.environ if env is None else env
+    sep_idx = -1
+    for idx, ch in enumerate(cleaned):
+        if ch in ("/", "\\"):
+            sep_idx = idx
+            break
+    if sep_idx == -1:
+        user_prefix = cleaned
+        rest = ""
+    else:
+        user_prefix = cleaned[:sep_idx]
+        rest = cleaned[sep_idx + 1 :]
+    target_user = user_prefix[1:]
+    if (
+        not target_user
+        or target_user != target_user.strip()
+        or not target_user.strip(" .")
+        or target_user.endswith(".")
+        or ":" in target_user
+    ):
+        return Path(cleaned)
+
+    user_dir: Path | None = None
+    if os.name == "nt":
+        userprofile = (active_env.get("USERPROFILE") or "").strip()
+        if not userprofile:
+            homedrive = (active_env.get("HOMEDRIVE") or "").strip()
+            homepath = (active_env.get("HOMEPATH") or "").strip()
+            if homedrive and homepath and homepath[:1] in ("/", "\\"):
+                userprofile = homedrive + homepath
+        if userprofile:
+            profile_path = Path(userprofile)
+            if profile_path.is_absolute():
+                current_user = (active_env.get("USERNAME") or "").strip() or profile_path.name
+                if current_user and target_user.casefold() == current_user.casefold():
+                    user_dir = profile_path
+                elif profile_path.parent != profile_path:
+                    guessed = profile_path.parent / target_user
+                    if (
+                        guessed.parent == profile_path.parent
+                        and guessed.name == target_user
+                        and os.path.isdir(str(guessed))
+                    ):
+                        user_dir = guessed
+    else:
+        try:
+            expanded_user = Path(user_prefix).expanduser()
+        except (RuntimeError, KeyError, OSError):
+            return Path(cleaned)
+        if not _has_unexpanded_tilde(expanded_user) and expanded_user.is_absolute():
+            user_dir = expanded_user
+
+    if user_dir is None:
+        return Path(cleaned)
+    suffix = rest.lstrip("/\\")
+    return user_dir / f"./{suffix}" if suffix else user_dir
+
+
+def _expand_user_path(raw: str, env: Mapping[str, str] | None = None) -> Path:
+    active_env = os.environ if env is None else env
+    config_mod = _import_sibling("config")
+    expand_fn = (
+        (
+            getattr(config_mod, "expand_home_path", None)
+            or getattr(config_mod, "_expand_path", None)
+        )
+        if config_mod is not None
+        else None
+    )
+    if callable(expand_fn):
+        return Path(expand_fn(raw, active_env))
+    cleaned = raw.strip()
+    home = (active_env.get("HOME") or active_env.get("USERPROFILE") or "").strip()
+    if not home and os.name == "nt":
+        homedrive = (active_env.get("HOMEDRIVE") or "").strip()
+        homepath = (active_env.get("HOMEPATH") or "").strip()
+        if homedrive and homepath and homepath[:1] in ("/", "\\"):
+            home = homedrive + homepath
+    if home:
+        cand_home = Path(home)
+        home_path: Path | None = cand_home if cand_home.is_absolute() else None
+    else:
+        try:
+            cand_home = Path.home()
+            home_path = cand_home if cand_home.is_absolute() else None
+        except (RuntimeError, KeyError, OSError, AttributeError):
+            home_path = None
+    if cleaned == "~":
+        return home_path if home_path is not None else Path(cleaned)
+    if cleaned.startswith("~/") or cleaned.startswith("~\\"):
+        if home_path is None:
+            return Path(cleaned)
+        suffix = cleaned[2:].lstrip("/\\")
+        return home_path / f"./{suffix}" if suffix else home_path
+    if cleaned.startswith("~"):
+        return _expand_tilde_user_fallback(cleaned, active_env)
+    return Path(raw)
+
+
+def _safe_temp_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Return an OS temp directory, skipping unexpanded ``~`` temp env vars."""
+    active_env = os.environ if env is None else env
+    config_mod = _import_sibling("config")
+    helper = getattr(config_mod, "_safe_temp_dir", None) if config_mod is not None else None
+    if callable(helper):
+        return Path(helper(active_env))
+
+    skipped_tilde: set[str] = set()
+
+    def _record_skipped(raw_val: str) -> None:
+        if not raw_val:
+            return
+        skipped_tilde.add(raw_val)
+        skipped_tilde.add(os.path.normpath(os.path.abspath(raw_val)))
+
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        raw_val = active_env.get(key) or ""
+        val = raw_val.strip()
+        if not val:
+            continue
+        if val.startswith("~"):
+            _record_skipped(raw_val)
+            _record_skipped(val)
+        expanded = _expand_user_path(val, active_env)
+        if not _has_unexpanded_tilde(expanded):
+            return expanded
+        _record_skipped(os.fspath(expanded))
+
+    ambient_has_tilde = False
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        amb_raw = os.environ.get(key) or ""
+        amb = amb_raw.strip()
+        if not amb:
+            continue
+        if amb.startswith("~"):
+            ambient_has_tilde = True
+            _record_skipped(amb_raw)
+            _record_skipped(amb)
+
+    sys_tmp = ""
+    if not ambient_has_tilde:
+        try:
+            sys_tmp = tempfile.gettempdir()
+        except OSError:
+            sys_tmp = ""
+
+    if sys_tmp and not _has_unexpanded_tilde(sys_tmp):
+        sys_candidates = {sys_tmp, os.path.normpath(os.path.abspath(sys_tmp))}
+        try:
+            sys_candidates.add(os.path.normpath(os.path.realpath(sys_tmp)))
+        except OSError:
+            pass
+        if not (sys_candidates & skipped_tilde):
+            return Path(sys_tmp)
+
+    if os.name == "nt":
+        windir = (
+            active_env.get("SYSTEMROOT") or active_env.get("WINDIR") or r"C:\Windows"
+        ).strip()
+        return Path(windir) / "Temp"
+    return Path("/tmp")
+
+
 def _spool_root(cfg: Any) -> Path:
     raw = str(getattr(cfg, "spool_dir", "") or "").strip()
     if raw:
-        return Path(raw).expanduser()
-    tmp = (os.environ.get("TMPDIR") or "").strip() or tempfile.gettempdir()
+        return _expand_user_path(raw)
     uid = _euid()
     uid_suffix = uid if uid is not None else 0
-    return Path(tmp).expanduser() / f"bqaa-antigravity-{uid_suffix}" / "spool"
+    return _safe_temp_dir(os.environ) / f"bqaa-antigravity-{uid_suffix}" / "spool"
 
 
 def destination_dir(cfg: Any) -> Path:
@@ -129,14 +298,27 @@ def status_lock_file(dest_dir: Path) -> Path:
 def _temp_roots() -> set[Path]:
     """Return raw and resolved OS temp roots (handling macOS /var -> /private/var)."""
     raw_roots: list[Path] = []
+    ambient_has_tilde = False
     for env_key in ("TMPDIR", "TEMP", "TMP"):
-        val = (os.environ.get(env_key) or "").strip()
-        if val:
-            raw_roots.append(Path(val).expanduser())
-    try:
-        raw_roots.append(Path(tempfile.gettempdir()))
-    except OSError:
-        pass
+        raw_val = os.environ.get(env_key) or ""
+        val = raw_val.strip()
+        if not val:
+            continue
+        if val.startswith("~"):
+            ambient_has_tilde = True
+        exp = _expand_user_path(val)
+        if not _has_unexpanded_tilde(exp):
+            raw_roots.append(exp)
+    sys_tmp = ""
+    if not ambient_has_tilde:
+        try:
+            sys_tmp = tempfile.gettempdir()
+        except OSError:
+            sys_tmp = ""
+    if sys_tmp and not _has_unexpanded_tilde(sys_tmp):
+        raw_roots.append(Path(sys_tmp))
+    if not raw_roots:
+        raw_roots.append(_safe_temp_dir(os.environ))
     roots: set[Path] = set()
     for root in raw_roots:
         roots.add(root)
@@ -174,6 +356,10 @@ def _find_plugin_base_dir(path: Path) -> Path | None:
 
 def _validate_dir_no_symlink(path: Path) -> os.stat_result:
     """Verify ``path`` is a real directory owned by the current user, not a symlink."""
+    if _has_unexpanded_tilde(path):
+        raise SpoolSecurityError(
+            f"Refusing spool directory {path}: unable to resolve home directory"
+        )
     if os.path.islink(path):
         raise SpoolSecurityError(f"Refusing symlink directory: {path}")
     st = os.lstat(path)
@@ -213,6 +399,10 @@ def ensure_secure_dir(path: Path, *, root_boundary: Path | None = None) -> Path:
     default umasks (such as 0755 or 0775) are self-healed to 0700 and re-verified
     via ``lstat``.
     """
+    if _has_unexpanded_tilde(path):
+        raise SpoolSecurityError(
+            f"Refusing spool directory {path}: unable to resolve home directory"
+        )
     boundary = root_boundary if root_boundary is not None else path.parent
     plugin_base = _find_plugin_base_dir(path)
     if plugin_base is not None and (
@@ -275,6 +465,8 @@ def check_dir_security(
     path: Path, *, root_boundary: Path | None = None
 ) -> tuple[bool, str]:
     """Non-mutating security audit of a spool/state directory (used by doctor)."""
+    if _has_unexpanded_tilde(path):
+        return False, "unresolved home directory (unexpanded '~' path)"
     boundary: Path | None = None
     if root_boundary is not None and (
         root_boundary == path or root_boundary in path.parents
@@ -1351,6 +1543,12 @@ def write_drain_status(dest_dir: Path, status: Mapping[str, Any]) -> None:
 def read_drain_status(
     dest_dir: Path, *, raise_on_read_error: bool = False
 ) -> dict[str, Any] | None:
+    if _has_unexpanded_tilde(dest_dir):
+        if raise_on_read_error:
+            raise SpoolSecurityError(
+                f"Refusing spool directory {dest_dir}: unable to resolve home directory"
+            )
+        return None
     path = status_file(dest_dir)
     try:
         st_info = os.lstat(path)
@@ -1409,6 +1607,10 @@ def _count_files_rows_bytes(files: Sequence[Path]) -> tuple[int, int, int]:
 def spool_stats(cfg: Any) -> dict[str, Any]:
     """Return spool backlog, dead-letter totals, and last drain status for ``cfg``."""
     dest = destination_dir(cfg)
+    if _has_unexpanded_tilde(dest):
+        raise SpoolSecurityError(
+            f"Refusing spool directory {dest}: unable to resolve home directory"
+        )
     pending = list_pending_files(dest)
     dead = list_dead_letter_files(dest)
     p_files, p_rows, p_bytes = _count_files_rows_bytes(pending)
