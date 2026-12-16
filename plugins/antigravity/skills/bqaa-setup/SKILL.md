@@ -45,6 +45,7 @@ Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the i
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py flush --workspace "$PWD"
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py backfill --workspace "$PWD"
    ```
+   If a background drainer is already sending rows, `flush` can report that destination as `locked`. Add `--wait --timeout 60` to wait for it (up to 60 seconds in total) and then drain what remains.
 
 5. **Import historical transcripts**:
    ```bash

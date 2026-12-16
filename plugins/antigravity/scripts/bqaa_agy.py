@@ -1705,6 +1705,16 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _cmd_flush(args: argparse.Namespace) -> int:
+    wait = bool(getattr(args, "wait", False))
+    wait_timeout_s = 0.0
+    if wait:
+        try:
+            wait_timeout_s = _drainer.validate_wait_timeout_s(args.timeout)
+        except ValueError:
+            raise ValueError(
+                "flush --wait needs --timeout to be a finite number of seconds >= 0 "
+                f"(got {args.timeout!r}); for example: --timeout 60"
+            ) from None
     workspace = _normalize_workspace(args.workspace)
     cfg_path = _global_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
@@ -1779,15 +1789,21 @@ def _cmd_flush(args: argparse.Namespace) -> int:
         targets.append(_spool.destination_dir(cfg))
 
     results: list[dict[str, Any]] = []
-    for dest in targets:
-        res = _drainer.drain_destination(
-            dest,
-            cfg,
-            once=True,
-            ignore_backoff=True,
-            deadline_s=float(args.timeout),
+    if wait:
+        # One budget for every lock wait and drain, across --all destinations.
+        results = _drainer.drain_destinations_with_wait(
+            targets, cfg, timeout_s=wait_timeout_s, ignore_backoff=True
         )
-        results.append(res)
+    else:
+        for dest in targets:
+            res = _drainer.drain_destination(
+                dest,
+                cfg,
+                once=True,
+                ignore_backoff=True,
+                deadline_s=float(args.timeout),
+            )
+            results.append(res)
 
     total_sent = sum(r["rows_sent"] for r in results)
     total_dead = sum(r["rows_dead_lettered"] for r in results)
@@ -1812,6 +1828,12 @@ def _cmd_flush(args: argparse.Namespace) -> int:
         "outbox": outbox_res,
         "destinations": results,
     }
+    if wait:
+        payload["wait"] = {
+            "timeout_s": wait_timeout_s,
+            "lock_wait_s": round(sum(float(r.get("lock_wait_s") or 0.0) for r in results), 3),
+            "locked_destinations": sum(1 for r in results if r.get("lock_wait_timed_out")),
+        }
     if outbox_err:
         payload["error"] = outbox_err
     elif outbox_failed > 0:
@@ -1822,6 +1844,18 @@ def _cmd_flush(args: argparse.Namespace) -> int:
         f"Flush complete: sent={total_sent} dead_lettered={total_dead} "
         f"retried_files={total_retried} pending_remaining={total_remaining}"
     ]
+    if wait:
+        wait_info = payload["wait"]
+        text_lines.append(
+            f"Lock wait: {wait_info['lock_wait_s']:.2f}s of the "
+            f"{wait_timeout_s:g}s --timeout budget"
+        )
+        if wait_info["locked_destinations"]:
+            text_lines.append(
+                "Still locked by another drainer after the wait: "
+                f"{wait_info['locked_destinations']} destination(s); "
+                "retry with a larger --timeout"
+            )
     if payload.get("error"):
         text_lines.append(f"Outbox error: {payload['error']}")
     _emit(
@@ -2466,8 +2500,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_flush = subparsers.add_parser("flush", help="Synchronously drain pending spooled rows to BigQuery.")
     _add_shared_flags(p_flush, is_subparser=True)
-    p_flush.add_argument("--timeout", type=float, default=30.0)
+    p_flush.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help=(
+            "Seconds for each destination's drain (default: 30). With --wait, one "
+            "budget shared by all lock waits and drains."
+        ),
+    )
     p_flush.add_argument("--all", action="store_true", default=False, help="Flush all destination spools.")
+    p_flush.add_argument(
+        "--wait",
+        action="store_true",
+        default=False,
+        help=(
+            "Wait (within --timeout) for a drainer that already holds a destination's "
+            "lock instead of reporting it as locked."
+        ),
+    )
     p_flush.set_defaults(func=_cmd_flush)
 
     p_backfill = subparsers.add_parser("backfill", help="Replay quarantined dead-letter envelopes back to BigQuery.")
