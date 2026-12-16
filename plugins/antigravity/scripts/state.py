@@ -2782,11 +2782,33 @@ def _build_outbox_target_cfg(
     target_kwargs["partition_expiration_days"] = _parse_optional_retention_days(
         dest_map.get("partition_expiration_days")
     )
-  elif hasattr(cfg, "partition_expiration_days"):
+  elif hasattr(cfg, "partition_expiration_days") and _outbox_target_is_cfg_destination(
+      target_kwargs, cfg
+  ):
+    # A record written before retention was recorded inherits the caller's
+    # retention only for the caller's own destination. For any other table the
+    # attribute stays unset, so the spool envelope carries no retention either.
     target_kwargs["partition_expiration_days"] = _parse_optional_retention_days(
         getattr(cfg, "partition_expiration_days", None)
     )
   return types.SimpleNamespace(**target_kwargs)
+
+
+def _outbox_target_is_cfg_destination(
+    target_kwargs: Mapping[str, Any], cfg: Any
+) -> bool:
+  """Returns True if the replay target is ``cfg``'s own (project, dataset, table)."""
+
+  def _norm(value: Any, default: str = "") -> str:
+    return str(value or "").strip() or default
+
+  return (
+      _norm(target_kwargs.get("gcp_project"))
+      == _norm(getattr(cfg, "gcp_project", ""))
+      and _norm(target_kwargs.get("dataset")) == _norm(getattr(cfg, "dataset", ""))
+      and _norm(target_kwargs.get("table"), "agent_events")
+      == _norm(getattr(cfg, "table", ""), "agent_events")
+  )
 
 
 def _outbox_matches_cfg_destination(cfg: Any, env: Mapping[str, Any]) -> bool:

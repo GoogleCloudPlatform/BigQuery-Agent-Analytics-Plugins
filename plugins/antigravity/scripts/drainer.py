@@ -879,14 +879,40 @@ def ensure_drainer(cfg: Any) -> bool:
             env.setdefault("BQAA_HTTP_ENDPOINT", cleaned_ep)
 
     cfg_exp = getattr(cfg, "partition_expiration_days", None)
+    valid_exp: int | None = None
     if (
         isinstance(cfg_exp, int)
         and not isinstance(cfg_exp, bool)
         and 1 <= cfg_exp <= 36_500
     ):
+        valid_exp = cfg_exp
         env["BQAA_PARTITION_EXPIRATION_DAYS"] = str(cfg_exp)
     else:
         env.pop("BQAA_PARTITION_EXPIRATION_DAYS", None)
+
+    # The detached drainer resolves config without a workspace, so ``projects``
+    # rules cannot apply there. Forward this caller's effective destination,
+    # auto-create setting, and retention explicitly. Envelopes that record their
+    # own destination metadata still take precedence over these values.
+    for env_key, attr in (
+        ("BQAA_PROJECT_ID", "gcp_project"),
+        ("BQAA_DATASET", "dataset"),
+        ("BQAA_TABLE", "table"),
+    ):
+        value = str(getattr(cfg, attr, "") or "").strip()
+        if value:
+            env[env_key] = value
+    if hasattr(cfg, "auto_create_table"):
+        env["BQAA_AUTO_CREATE_TABLE"] = (
+            "true" if bool(getattr(cfg, "auto_create_table")) else "false"
+        )
+    if hasattr(cfg, "partition_expiration_days"):
+        cmd.extend(
+            [
+                "--partition-expiration-days",
+                str(valid_exp) if valid_exp is not None else "none",
+            ]
+        )
 
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
@@ -923,29 +949,75 @@ def _parse_optional_retention_days(value: Any) -> int | None:
     return None
 
 
+def _parse_retention_flag(value: str) -> int | None:
+    """``argparse`` type for ``--partition-expiration-days``; ``none``/``off`` clear it."""
+    stripped = str(value).strip()
+    if stripped.lower() in ("", "none", "off"):
+        return None
+    parsed = _parse_optional_retention_days(stripped)
+    if parsed is None:
+        raise argparse.ArgumentTypeError(
+            "expected an integer in 1..36500, or 'none' to clear"
+        )
+    return parsed
+
+
+def _code_names_parameter(fn: Any, name: str) -> bool:
+    """Return True if ``fn``'s code object declares ``name`` as a named parameter."""
+    try:
+        target = inspect.unwrap(getattr(fn, "__func__", fn))
+        code = getattr(target, "__code__", None)
+        if code is None:
+            return False
+        start = int(getattr(code, "co_posonlyargcount", 0))
+        stop = int(code.co_argcount) + int(code.co_kwonlyargcount)
+        return name in tuple(code.co_varnames[start:stop])
+    except Exception:
+        return False
+
+
 def _client_accepts_partition_expiration(client: Any) -> bool:
-    """Return True if ``client.insert_rows`` accepts ``partition_expiration_days``."""
+    """Return True if ``client.insert_rows`` names a ``partition_expiration_days`` parameter.
+
+    Only a named (positional-or-keyword or keyword-only) parameter counts. A bare
+    ``**kwargs`` does not: a pass-through wrapper around an older client would
+    forward the keyword and fail with ``TypeError``. When the signature cannot be
+    built (for example, an annotation that cannot be evaluated), fall back to the
+    function's code object.
+    """
     fn = getattr(client, "insert_rows", None)
     if fn is None:
         return False
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError, NameError, AttributeError):
-        return True
-    for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD:
-            return True
-        if param.name == "partition_expiration_days" and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            return True
-    return False
+        return _code_names_parameter(fn, "partition_expiration_days")
+    param = sig.parameters.get("partition_expiration_days")
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _cfg_destination(cfg: Any) -> tuple[str, str, str]:
+    """Return ``cfg``'s ``(project, dataset, table)``, defaulting the table name."""
+    return (
+        str(getattr(cfg, "gcp_project", "") or "").strip(),
+        str(getattr(cfg, "dataset", "") or "").strip(),
+        str(getattr(cfg, "table", "") or "").strip() or "agent_events",
+    )
 
 
 def _extract_destination(
     envelope: dict[str, Any], cfg: Any
 ) -> tuple[str, str, str, bool, int | None]:
+    """Return ``(project, dataset, table, auto_create, partition_expiration_days)``.
+
+    Envelope destination metadata wins. An envelope written before retention was
+    recorded has no ``partition_expiration_days`` key: it inherits the drainer's
+    retention only when it targets the drainer's own destination, so a
+    ``flush --all`` never applies one destination's retention to another table.
+    """
     dest_meta = envelope.get("destination")
     if not isinstance(dest_meta, dict):
         dest_meta = {}
@@ -960,10 +1032,12 @@ def _extract_destination(
         partition_exp = _parse_optional_retention_days(
             dest_meta.get("partition_expiration_days")
         )
-    else:
+    elif (project, dataset, table or "agent_events") == _cfg_destination(cfg):
         partition_exp = _parse_optional_retention_days(
             getattr(cfg, "partition_expiration_days", None)
         )
+    else:
+        partition_exp = None
     return project, dataset, table, auto_create, partition_exp
 
 
@@ -1721,6 +1795,9 @@ def drain_destinations_with_wait(
     return results
 
 
+_RETENTION_NOT_FORWARDED: Any = object()
+
+
 def _load_drainer_config(
     *,
     config_path: str | None,
@@ -1728,7 +1805,16 @@ def _load_drainer_config(
     max_retry_age: int | None,
     batch_size: int | None,
     max_batch_bytes: int | None,
+    partition_expiration_days: Any = _RETENTION_NOT_FORWARDED,
 ) -> Any:
+    """Resolve the drainer's config, then apply explicitly forwarded flags.
+
+    The drainer has no workspace, so ``projects`` rules in ``config_path`` do not
+    apply here. ``ensure_drainer`` forwards the caller's effective destination
+    (as environment variables) and retention (``partition_expiration_days``:
+    an int, or None to clear). Envelope destination metadata still wins over
+    both; see ``_extract_destination``.
+    """
     cfg: Any = None
     config_mod = _import_sibling("config")
     if config_mod is not None and callable(getattr(config_mod, "resolve_config", None)):
@@ -1815,6 +1901,10 @@ def _load_drainer_config(
         cfg.batch_size = int(batch_size)
     if max_batch_bytes is not None:
         cfg.max_batch_bytes = int(max_batch_bytes)
+    if partition_expiration_days is not _RETENTION_NOT_FORWARDED:
+        cfg.partition_expiration_days = _parse_optional_retention_days(
+            partition_expiration_days
+        )
     return cfg
 
 
@@ -1832,6 +1922,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-retry-age", type=int, default=None, help="Max envelope age before dead-letter (s)")
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--max-batch-bytes", type=int, default=None)
+    parser.add_argument(
+        "--partition-expiration-days",
+        type=_parse_retention_flag,
+        default=_RETENTION_NOT_FORWARDED,
+        help=(
+            "Retention for tables auto-created from queued rows that do not record"
+            " their own (1..36500, or 'none'). Envelope metadata takes precedence."
+        ),
+    )
     args = parser.parse_args(argv)
 
     cfg = _load_drainer_config(
@@ -1840,6 +1939,7 @@ def main(argv: list[str] | None = None) -> int:
         max_retry_age=args.max_retry_age,
         batch_size=args.batch_size,
         max_batch_bytes=args.max_batch_bytes,
+        partition_expiration_days=args.partition_expiration_days,
     )
     res = drain_destination(
         Path(args.dest_dir),

@@ -2903,6 +2903,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         skip_smoke=bool(args.skip_smoke),
         dry_run=bool(args.dry_run),
         as_json=bool(args.json),
+        plugin_data_info=dict(_PLUGIN_DATA_INFO),
     )
     _emit(payload, as_json=bool(args.json), text_lines=lines)
     return int(rc)
@@ -2925,7 +2926,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--dataset", default=None)
     p_init.add_argument("--table", default=None)
     p_init.add_argument("--agy-project", default=None)
-    p_init.add_argument("--privacy-mode", default=None)
+    p_init.add_argument(
+        "--privacy-mode", default=None, choices=("full", "metadata_only")
+    )
     p_init.add_argument(
         "--partition-expiration-days",
         dest="partition_expiration_days",

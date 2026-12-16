@@ -368,6 +368,42 @@ python3 -B plugins/antigravity/scripts/bqaa_agy.py disable --global
 Shared flags (`--json`, `--config`, `--workspace`) work both before and after
 the subcommand.
 
+Notes on `bqaa_agy.py init`:
+
+- `init` saves the config before it runs the live doctor and the smoke event,
+  so a failed check leaves the new settings in place. Fix the cause (for
+  example credentials, IAM, or a missing dataset) and re-run the same `init`
+  command, which updates the same entry; check again with `doctor --live`; or
+  turn tracing off with `disable`.
+- Each value comes from its flag, then (interactive runs) the answer to its
+  prompt, then the value already saved for that scope, then a built-in
+  default. Environment overrides such as `GOOGLE_CLOUD_PROJECT` or
+  `BQAA_PRIVACY_MODE` are never saved: a non-interactive run needs `--project`
+  when no project is saved yet, and `privacy_mode` is written only when
+  `--privacy-mode` is passed or a value is typed.
+- Before any write or BigQuery call, `init` resolves the config the hooks will
+  use, environment included, and fails closed if it is invalid: for example
+  `BQAA_PARTITION_EXPIRATION_DAYS=30d`, or (with `--global`) a `BQAA_DATASET`
+  with an invalid name that would override the saved dataset.
+- An existing entry for the workspace, including one keyed by another spelling
+  of the same path such as `~/work/my-service`, is updated in place. A new
+  entry under a broader parent rule starts as a copy of that rule, so settings
+  such as `access_token_command` and `auto_create_table` keep applying; `init`
+  names the copied keys in a warning. An entry that another rule would shadow
+  is refused.
+- `--json` output reports only the public fields of the saved entry; credential
+  commands and other private settings are never echoed.
+
+Queued rows keep the retention (`partition_expiration_days`) recorded with
+them. Rows queued before retention was recorded inherit the drainer's
+retention only when they target the drainer's own project, dataset, and table.
+The background drainer resolves config without a workspace, so `projects`
+rules do not apply to it; the hooks therefore start it with the session's
+effective destination, `auto_create_table`, and retention. When you run
+`scripts/drainer.py --config <file>` by hand, pass `--partition-expiration-days`
+(or set `BQAA_PROJECT_ID`, `BQAA_DATASET`, `BQAA_TABLE`, and
+`BQAA_PARTITION_EXPIRATION_DAYS`) to apply a workspace's settings.
+
 For `bqaa_agy.py drain`, exit code `0` indicates the drainer completed a pass
 (including `partial`, `retry`, and `rejected` outcomes where retryable batches
 remain queued for backoff and permanently rejected rows were moved to

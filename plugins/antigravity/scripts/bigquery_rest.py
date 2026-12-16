@@ -313,6 +313,9 @@ class InsertOutcome:
     rejected_rows: dict[int, str] = dataclasses.field(default_factory=dict)
     retry_rows: set[int] = dataclasses.field(default_factory=set)
     status_code: int = 0
+    # True only when this call created the table (``tables.insert`` returned
+    # 2xx). An HTTP 409 "already exists" response is ``kind="ok"`` but False.
+    table_created: bool = False
 
 
 def _remaining_or_raise(deadline: float, triggered: bool) -> float:
@@ -1201,7 +1204,14 @@ class BigQueryRestClient:
                     ),
                     active_token,
                 )
-            if 200 <= resp.status < 300 or resp.status == 409:
+            if 200 <= resp.status < 300:
+                return (
+                    InsertOutcome(
+                        kind="ok", status_code=resp.status, table_created=True
+                    ),
+                    active_token,
+                )
+            if resp.status == 409:
                 return InsertOutcome(kind="ok", status_code=resp.status), active_token
             if resp.status == 401 and auth_attempt == 0:
                 self.token_provider.invalidate()
@@ -1277,7 +1287,17 @@ class BigQueryRestClient:
         table_schema: Mapping[str, Any] | None = None,
         partition_expiration_days: Any = _UNSET,
     ) -> InsertOutcome:
-        """Stream rows via ``tabledata.insertAll`` with 401 refresh and 404 auto-create."""
+        """Stream rows via ``tabledata.insertAll`` with 401 refresh and 404 auto-create.
+
+        An explicit ``partition_expiration_days`` is validated up front (even for
+        an empty batch) so a bad value fails fast instead of only when a table
+        happens to be auto-created. The returned outcome has
+        ``table_created=True`` when this call created the table.
+        """
+        if partition_expiration_days is not _UNSET:
+            partition_expiration_days = _validate_partition_expiration_days(
+                partition_expiration_days
+            )
         if not rows:
             return InsertOutcome(kind="ok", status_code=200)
         try:
@@ -1290,49 +1310,63 @@ class BigQueryRestClient:
 
         refreshed_auth = False
         created_table = False
+        table_created = False
+
+        def _finish(result: InsertOutcome) -> InsertOutcome:
+            if table_created and not result.table_created:
+                return dataclasses.replace(result, table_created=True)
+            return result
 
         while True:
             try:
                 resp = self._authed_request("POST", url, body=body, token=token)
             except TransportError as exc:
-                return InsertOutcome(
-                    kind="retry", message=redact_diagnostic(str(exc), 1000)
+                return _finish(
+                    InsertOutcome(kind="retry", message=redact_diagnostic(str(exc), 1000))
                 )
 
             outcome = classify_insert_response(resp, row_count=len(rows))
 
             if outcome.kind == "auth":
                 if refreshed_auth:
-                    return InsertOutcome(
-                        kind="retry", message=outcome.message, status_code=401
+                    return _finish(
+                        InsertOutcome(
+                            kind="retry", message=outcome.message, status_code=401
+                        )
                     )
                 refreshed_auth = True
                 self.token_provider.invalidate()
                 try:
                     token = self.token_provider.get_token(force_refresh=True)
                 except TokenError as exc:
-                    return InsertOutcome(
-                        kind="retry",
-                        message=redact_diagnostic(str(exc), 1000),
-                        status_code=401,
+                    return _finish(
+                        InsertOutcome(
+                            kind="retry",
+                            message=redact_diagnostic(str(exc), 1000),
+                            status_code=401,
+                        )
                     )
                 continue
 
             if outcome.kind == "not_found":
                 if outcome.dataset_missing or not auto_create_table:
-                    return InsertOutcome(
-                        kind="rejected",
-                        message=outcome.message,
-                        dataset_missing=outcome.dataset_missing,
-                        status_code=404,
+                    return _finish(
+                        InsertOutcome(
+                            kind="rejected",
+                            message=outcome.message,
+                            dataset_missing=outcome.dataset_missing,
+                            status_code=404,
+                        )
                     )
                 if created_table:
                     # Newly created tables can lag briefly in BigQuery streaming
                     # metadata; keep rows in spool for backoff retry.
-                    return InsertOutcome(
-                        kind="retry",
-                        message=outcome.message,
-                        status_code=404,
+                    return _finish(
+                        InsertOutcome(
+                            kind="retry",
+                            message=outcome.message,
+                            status_code=404,
+                        )
                     )
                 created_table = True
                 create_outcome, token = self._create_table(
@@ -1344,10 +1378,11 @@ class BigQueryRestClient:
                     partition_expiration_days=partition_expiration_days,
                 )
                 if create_outcome.kind == "ok":
+                    table_created = bool(create_outcome.table_created)
                     continue
                 return create_outcome
 
-            return outcome
+            return _finish(outcome)
 
     def check_access(
         self, gcp_project: str, dataset: str, table: str

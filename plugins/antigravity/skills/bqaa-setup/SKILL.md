@@ -51,6 +51,13 @@ Run commands using the plugin's operator CLI (`scripts/bqaa_agy.py` inside the i
    ```
    Pass `--skip-doctor` or `--skip-smoke` to skip individual verification stages, or `--global` to write to global `defaults` instead of a workspace-specific `projects` entry. `--partition-expiration-days` sets `timePartitioning.expirationMs` only when auto-creating a new `agent_events` table (it does not alter an existing table's expiration; pass `--partition-expiration-days none` or `""` to clear an existing setting, or set `BQAA_PARTITION_EXPIRATION_DAYS` to a positive integer override).
 
+   What `init` saves, and when:
+   - `init` saves the config before it runs the live doctor and the smoke event, so a failed check leaves the new settings in place. Fix the cause (for example credentials, IAM, or a missing dataset) and re-run the same `init` command, which updates the same entry; check again with `doctor --live`; or turn tracing off with `disable`.
+   - Each value comes from its flag, then (interactive runs) the answer to its prompt, then the value already saved for that scope, then a built-in default. Environment overrides such as `GOOGLE_CLOUD_PROJECT` or `BQAA_PRIVACY_MODE` are never saved: a non-interactive run needs `--project` when no project is saved yet, and `privacy_mode` is written only when `--privacy-mode` is passed or a value is typed.
+   - Before writing anything or calling BigQuery, `init` resolves the config the hooks will use, environment included, and fails closed if it is invalid: for example `BQAA_PARTITION_EXPIRATION_DAYS=30d`, or (with `--global`) a `BQAA_DATASET` with an invalid name that would override the saved dataset.
+   - An existing entry for the workspace, including one keyed by another spelling of the same path such as `~/work/my-service`, is updated in place. A new entry under a broader parent rule starts as a copy of that rule, so settings such as `access_token_command` and `auto_create_table` keep applying; `init` names the copied keys in a warning, and later edits to the parent rule do not reach the new entry. `init` refuses to write an entry that another rule would shadow.
+   - `--json` output reports only the public fields of the saved entry (`enabled`, `dry_run`, `gcp_project`, `dataset`, `table`, `location`, `agy_project`, `privacy_mode`, `auto_create_table`, `partition_expiration_days`). Credential commands and other private settings are never echoed.
+
 2. **Check current status and resolved config for the active workspace**:
    ```bash
    python3 ~/.gemini/config/plugins/bigquery-agent-analytics-antigravity/scripts/bqaa_agy.py status --workspace "$PWD"

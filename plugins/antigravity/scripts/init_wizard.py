@@ -266,8 +266,14 @@ def _is_symlink_or_junction(path: Path, st: os.stat_result | None = None) -> boo
 
 
 def _trusted_system_ancestors(env: Mapping[str, str] | None = None) -> set[Path]:
-    """Return OS-level prefix ancestors (e.g., ``/var`` on macOS, ``/home`` above HOME)
-    that may legitimately be OS symlinks without indicating config path traversal."""
+    """Return OS-level path components that may legitimately be symlinks.
+
+    These are the strict ancestors of HOME/USERPROFILE (for example ``/home``
+    when it is a link), the macOS ``/var``, ``/tmp``, and ``/etc`` links, and
+    root-owned symlinks on the way to the temp directory. A directory is never
+    trusted just because TMPDIR, TEMP, or TMP points at or below it, so a
+    user-created symlink stays refused wherever those variables point.
+    """
     trusted: set[Path] = set()
     active_env = env if env is not None else os.environ
     for var in ("HOME", "USERPROFILE"):
@@ -279,36 +285,64 @@ def _trusted_system_ancestors(env: Mapping[str, str] | None = None) -> set[Path]
                     trusted.add(anc)
             except OSError:
                 pass
-    tmp_candidates: list[str] = []
-    for var in ("TMPDIR", "TEMP", "TMP"):
-        raw = (active_env.get(var) or "").strip()
-        if raw:
-            tmp_candidates.append(raw)
-    try:
-        tmp_candidates.append(tempfile.gettempdir())
-    except OSError:
-        pass
-    for raw in tmp_candidates:
-        try:
-            p = Path(os.path.abspath(_expand_user_path(raw, active_env)))
-            # On macOS, /tmp and /var are OS symlinks; skip ancestors strictly above
-            # the temp root (plus the root itself only when it is /tmp).
-            for anc in p.parents:
-                trusted.add(anc)
-            if p == Path("/tmp"):
-                trusted.add(p)
-        except OSError:
-            pass
+    trusted.update(_root_owned_temp_symlinks(active_env))
     if sys.platform == "darwin":
         for sys_dir in ("/var", "/tmp", "/etc"):
             trusted.add(Path(sys_dir))
     return trusted
 
 
+def _root_owned_temp_symlinks(env: Mapping[str, str]) -> set[Path]:
+    """Return root-owned symlinks on the path to the temp directory (POSIX only).
+
+    These are OS-managed links such as a ``/tmp`` mount alias. Nothing is
+    returned on Windows, or when running as root, where ownership cannot tell
+    an OS link apart from one the current user created.
+    """
+    found: set[Path] = set()
+    geteuid = getattr(os, "geteuid", None)
+    if os.name == "nt" or not callable(geteuid):
+        return found
+    try:
+        if geteuid() == 0:
+            return found
+    except OSError:
+        return found
+    candidates: list[str] = []
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        raw = (env.get(var) or "").strip()
+        if raw:
+            candidates.append(raw)
+    try:
+        candidates.append(tempfile.gettempdir())
+    except OSError:
+        pass
+    for raw in candidates:
+        try:
+            p = Path(os.path.abspath(_expand_user_path(raw, env)))
+        except (OSError, ValueError):
+            continue
+        for comp in (p, *p.parents):
+            if comp.parent == comp:
+                continue
+            try:
+                st = os.lstat(comp)
+            except (OSError, ValueError):
+                continue
+            if stat.S_ISLNK(st.st_mode) and st.st_uid == 0:
+                found.add(comp)
+    return found
+
+
 def _has_parent_traversal_segment(raw_path: str) -> bool:
+    """Return True for a NUL byte or any ``..`` segment, including ``C:..``."""
     if "\x00" in raw_path:
         return True
-    return any(part == ".." for part in re.split(r"[\\/]", raw_path))
+    for part in re.split(r"[\\/]", raw_path):
+        # A drive-relative segment such as ``C:..`` climbs like a bare ``..``.
+        if part == ".." or re.sub(r"^[A-Za-z]:", "", part, count=1) == "..":
+            return True
+    return False
 
 
 def _expand_user_path(raw: str, env: Mapping[str, str] | None = None) -> str:
@@ -551,6 +585,259 @@ def _read_existing_config_safe(
     return _parse_existing_config_bytes(raw, abs_path), True
 
 
+def _serialize_config_payload(data: Mapping[str, Any], path: Path) -> bytes:
+    """Serialize config exactly as written, refusing output above the 1 MiB cap.
+
+    The same cap applies when reading, so a write must never produce a file
+    that the next read would refuse.
+    """
+    payload = (
+        json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+    if len(payload) > _MAX_CONFIG_BYTES:
+        raise ValueError(
+            f"Refusing to write config larger than 1 MiB ({len(payload)} bytes): {path}"
+        )
+    return payload
+
+
+# Entry fields that ``init`` reports back. Everything else in an entry (for
+# example ``access_token_command``, ``http_endpoint``, ``tags``) may hold
+# credentials or private values, so it is never echoed.
+_PUBLIC_ENTRY_FIELDS = (
+    "enabled",
+    "dry_run",
+    "gcp_project",
+    "dataset",
+    "table",
+    "location",
+    "agy_project",
+    "privacy_mode",
+    "auto_create_table",
+    "partition_expiration_days",
+)
+
+# Entry fields that ``init`` itself sets or clears.
+_INIT_MANAGED_FIELDS = frozenset({
+    "enabled",
+    "dry_run",
+    "gcp_project",
+    "dataset",
+    "table",
+    "agy_project",
+    "privacy_mode",
+    "partition_expiration_days",
+})
+
+
+_PUBLIC_CONTAINER_MAX_ITEMS = 32
+
+
+def _public_scalar(value: Any) -> tuple[bool, Any]:
+    """Return ``(True, sanitized)`` for a JSON scalar, else ``(False, None)``."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return True, value
+    if isinstance(value, str):
+        return True, _sanitize_text(_redact(value, max_chars=8192))
+    return False, None
+
+
+def _public_entry_value(value: Any) -> Any:
+    ok, scalar = _public_scalar(value)
+    if ok:
+        return scalar
+    # A small flat list or object (for example a hand-edited ``[30]``) is
+    # echoed as JSON with every string sanitized; anything else is a bounded repr.
+    if isinstance(value, list) and len(value) <= _PUBLIC_CONTAINER_MAX_ITEMS:
+        items = [_public_scalar(item) for item in value]
+        if all(item_ok for item_ok, _ in items):
+            return [item for _, item in items]
+    if isinstance(value, dict) and len(value) <= _PUBLIC_CONTAINER_MAX_ITEMS:
+        pairs = [(_public_scalar(k), _public_scalar(v)) for k, v in value.items()]
+        if all(
+            key_ok and isinstance(key, str) and val_ok
+            for (key_ok, key), (val_ok, _) in pairs
+        ):
+            return {key: val for (_, key), (_, val) in pairs}
+    return _safe_repr(value, max_chars=256)
+
+
+def _public_entry_view(entry: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return only the allowlisted, sanitized fields of a config entry."""
+    if not isinstance(entry, Mapping):
+        return {}
+    return {
+        name: _public_entry_value(entry[name])
+        for name in _PUBLIC_ENTRY_FIELDS
+        if name in entry
+    }
+
+
+def _sorted_project_rules(projects: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ``projects`` in the key order the saved file will have.
+
+    Config is written with sorted keys, and project rules of equal precedence
+    are decided by key order, so matching must use the order of the saved file.
+    """
+    return dict(sorted(projects.items(), key=lambda item: str(item[0])))
+
+
+def _same_workspace_path(
+    key: str, workspace: Path, env: Mapping[str, str]
+) -> bool:
+    """Return True if project rule ``key`` names ``workspace`` itself."""
+    config_mod = _import_sibling("config")
+    normalize = (
+        getattr(config_mod, "_normalize_path", None) if config_mod is not None else None
+    )
+    try:
+        if callable(normalize):
+            key_norm = str(normalize(key, env))
+            ws_norm = str(normalize(str(workspace), env))
+        else:
+            key_norm = os.path.normpath(os.path.abspath(_expand_user_path(key, env)))
+            ws_norm = os.path.normpath(os.path.abspath(str(workspace)))
+        if os.path.normcase(key_norm) == os.path.normcase(ws_norm):
+            return True
+        return os.path.normcase(os.path.realpath(key_norm)) == os.path.normcase(
+            os.path.realpath(ws_norm)
+        )
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _resolve_project_target(
+    projects: Mapping[str, Any],
+    workspace: Path,
+    env: Mapping[str, str],
+) -> tuple[str, str, str | None, dict[str, Any] | None]:
+    """Find the project rule that ``init`` should update for ``workspace``.
+
+    Returns ``(write_key, relation, matched_key, matched_entry)``. ``relation``
+    is ``"exact"`` (a rule keyed by this path), ``"alias"`` (a rule naming the
+    same directory differently, e.g. ``~/work/svc``; it is updated in place),
+    ``"parent"`` (a broader prefix rule; a new entry is added), or ``"new"``.
+    """
+    ws_key = str(workspace)
+    config_mod = _import_sibling("config")
+    matcher = (
+        getattr(config_mod, "_match_project_rule", None)
+        if config_mod is not None
+        else None
+    )
+    if not callable(matcher):
+        entry = projects.get(ws_key)
+        if isinstance(entry, dict):
+            return ws_key, "exact", ws_key, entry
+        return ws_key, "new", None, None
+    matched = matcher(_sorted_project_rules(projects), ws_key, env)
+    if matched is None:
+        return ws_key, "new", None, None
+    matched_key, matched_entry = matched
+    if matched_key == ws_key:
+        return ws_key, "exact", matched_key, matched_entry
+    if _same_workspace_path(matched_key, workspace, env):
+        return matched_key, "alias", matched_key, matched_entry
+    return ws_key, "parent", matched_key, matched_entry
+
+
+def _assert_project_entry_effective(
+    projects: Mapping[str, Any],
+    write_key: str,
+    workspace: Path,
+    env: Mapping[str, str],
+) -> None:
+    """Refuse a project entry that another rule would shadow once saved."""
+    config_mod = _import_sibling("config")
+    matcher = (
+        getattr(config_mod, "_match_project_rule", None)
+        if config_mod is not None
+        else None
+    )
+    if not callable(matcher):
+        return
+    matched = matcher(_sorted_project_rules(projects), str(workspace), env)
+    if matched is not None and matched[0] == write_key:
+        return
+    shadow = matched[0] if matched is not None else "<none>"
+    raise ValueError(
+        f"Refusing to write project entry for {_safe_repr(str(workspace), 512)}: it would "
+        f"be shadowed by project rule {_safe_repr(str(shadow), 512)} "
+        "(edit the config file or use --global)"
+    )
+
+
+def _stored_init_defaults(
+    existing_data: Mapping[str, Any],
+    *,
+    is_global: bool,
+    matched_entry: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    """Return the values already saved for this scope, ignoring the environment.
+
+    Global scope reads ``defaults``. Project scope reads ``defaults`` overlaid
+    by the project rule that currently applies to the workspace.
+    """
+    layers: list[Mapping[str, Any]] = []
+    defaults = existing_data.get("defaults")
+    if isinstance(defaults, Mapping):
+        layers.append(defaults)
+    if not is_global and isinstance(matched_entry, Mapping):
+        layers.append(matched_entry)
+    stored: dict[str, str] = {}
+    for layer in layers:
+        for name in ("gcp_project", "dataset", "table", "agy_project"):
+            raw = layer.get(name)
+            if isinstance(raw, str) and raw.strip():
+                stored[name] = raw.strip()
+        raw_privacy = layer.get("privacy_mode")
+        if isinstance(raw_privacy, str):
+            try:
+                stored["privacy_mode"] = validate_privacy_mode(raw_privacy)
+            except ValueError:
+                pass
+    return stored
+
+
+_RETENTION_ENV_WARNING_PREFIX = "Ignored BQAA_PARTITION_EXPIRATION_DAYS"
+
+
+def _validate_effective_config(cfg: Any, *, destination: bool = True) -> None:
+    """Fail closed when the effective config cannot be used as resolved.
+
+    Raises ``ValueError`` for an invalid ``BQAA_PARTITION_EXPIRATION_DAYS``
+    (which the hooks would silently ignore) and, when ``destination`` is set,
+    for an invalid effective project, dataset, or table, for example from an
+    environment variable that overrides a valid saved value.
+    """
+    for warning in list(getattr(cfg, "warnings", ()) or ()):
+        text = str(warning)
+        if text.startswith(_RETENTION_ENV_WARNING_PREFIX):
+            raise ValueError(
+                f"{_sanitize_text(_redact(text, max_chars=300))}; unset "
+                "BQAA_PARTITION_EXPIRATION_DAYS or set a valid value before running init"
+            )
+    if not destination:
+        return
+    checks = (
+        ("gcp_project", getattr(cfg, "gcp_project", ""), validate_gcp_project),
+        ("dataset", getattr(cfg, "dataset", ""), validate_dataset_id),
+        (
+            "table",
+            str(getattr(cfg, "table", "") or "").strip() or "agent_events",
+            validate_table_id,
+        ),
+    )
+    for name, value, validator in checks:
+        try:
+            validator(value if isinstance(value, str) else str(value or ""))
+        except ValueError as exc:
+            raise ValueError(
+                f"Effective {name} (from environment or higher-precedence config) is "
+                f"invalid: {_sanitize_text(_redact(str(exc), max_chars=400))}"
+            ) from None
+
+
 def _merge_config_entry(
     data: dict[str, Any],
     *,
@@ -560,26 +847,38 @@ def _merge_config_entry(
     dataset: str,
     table: str,
     agy_project: str,
-    privacy_mode: str,
+    privacy_mode: str | None,
     partition_expiration_days: int | None,
     explicit_partition_expiration: bool = True,
     clear_partition_expiration: bool = False,
     clear_dry_run: bool = True,
     write_agy_project: bool | None = None,
-) -> tuple[str, dict[str, Any]]:
+    write_privacy_mode: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str | None, dict[str, Any]]:
+    """Merge init's fields into ``data`` in place.
+
+    Returns ``(scope, project_key, section)``; ``project_key`` is None for the
+    global scope. A project rule that already names this workspace, directly
+    or through an alias such as ``~/work/svc``, is updated in place rather than
+    duplicated. A new entry under a broader parent rule starts as a copy of
+    that rule, so settings init does not manage (``access_token_command``,
+    ``auto_create_table``, ``tags``, ...) keep applying to the workspace.
+    Raises ``ValueError`` if another rule would shadow the entry once saved.
+    """
     updates: dict[str, Any] = {
         "enabled": True,
         "gcp_project": gcp_project,
         "dataset": dataset,
         "table": table,
-        "privacy_mode": privacy_mode,
     }
+    if write_privacy_mode and privacy_mode is not None:
+        updates["privacy_mode"] = privacy_mode
     should_write_agy = (not is_global) if write_agy_project is None else write_agy_project
     if should_write_agy:
         updates["agy_project"] = agy_project
 
-    if is_global:
-        section = dict(data.get("defaults") or {})
+    def _apply_updates(section: dict[str, Any], *, project_scope: bool) -> None:
         section.update(updates)
         if clear_dry_run:
             section.pop("dry_run", None)
@@ -588,29 +887,44 @@ def _merge_config_entry(
         elif clear_partition_expiration or (
             explicit_partition_expiration and partition_expiration_days is None
         ):
-            section.pop("partition_expiration_days", None)
-        data["defaults"] = section
-        return "global", section
+            if project_scope:
+                # Always persist explicit null at project scope so a cleared
+                # workspace overrides BQAA_PARTITION_EXPIRATION_DAYS, parent
+                # prefix rules, and current or future global defaults.
+                section["partition_expiration_days"] = None
+            else:
+                section.pop("partition_expiration_days", None)
 
+    if is_global:
+        section = dict(data.get("defaults") or {})
+        _apply_updates(section, project_scope=False)
+        data["defaults"] = section
+        return "global", None, section
+
+    active_env = env if env is not None else os.environ
     projects = dict(data.get("projects") or {})
-    key = str(workspace)
-    existing_entry = projects.get(key)
-    section = dict(existing_entry) if isinstance(existing_entry, dict) else {}
-    section.update(updates)
-    if clear_dry_run:
-        section.pop("dry_run", None)
-    if partition_expiration_days is not None:
-        section["partition_expiration_days"] = partition_expiration_days
-    elif clear_partition_expiration or (
-        explicit_partition_expiration and partition_expiration_days is None
-    ):
-        # Always persist explicit null at project scope so a cleared workspace
-        # overrides BQAA_PARTITION_EXPIRATION_DAYS, parent prefix rules, and
-        # current or future global defaults.
-        section["partition_expiration_days"] = None
-    projects[key] = section
+    write_key, relation, _matched_key, matched_entry = _resolve_project_target(
+        projects, workspace, active_env
+    )
+    if relation in ("exact", "alias") and isinstance(matched_entry, Mapping):
+        section = dict(matched_entry)
+    elif relation == "parent" and isinstance(matched_entry, Mapping):
+        section = copy.deepcopy(dict(matched_entry))
+        if "partition_expiration_days" in section:
+            _days, invalid = _parse_persisted_retention_value(
+                section["partition_expiration_days"]
+            )
+            if invalid:
+                # Never copy an ignored (invalid) parent value into a new entry.
+                section.pop("partition_expiration_days", None)
+    else:
+        existing_entry = projects.get(write_key)
+        section = dict(existing_entry) if isinstance(existing_entry, dict) else {}
+    _apply_updates(section, project_scope=True)
+    projects[write_key] = section
     data["projects"] = projects
-    return "project", section
+    _assert_project_entry_effective(projects, write_key, workspace, active_env)
+    return "project", write_key, section
 
 
 def write_init_config(
@@ -622,16 +936,19 @@ def write_init_config(
     dataset: str,
     table: str,
     agy_project: str,
-    privacy_mode: str,
+    privacy_mode: str | None,
     partition_expiration_days: int | None,
     explicit_partition_expiration: bool = True,
     clear_partition_expiration: bool = False,
     clear_dry_run: bool = True,
     write_agy_project: bool | None = None,
+    write_privacy_mode: bool = True,
     env: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
     """Atomically merge and persist config with ``0600`` mode, refusing symlinks/junctions.
 
+    ``privacy_mode`` is written only when ``write_privacy_mode`` is set and the
+    value is not None. The serialized file must stay within the 1 MiB cap.
     Returns ``(scope, updated_entry, full_config_dict)``.
     """
     abs_path, abs_parent, name = _normalize_safe_config_path(config_path, env=env)
@@ -676,7 +993,7 @@ def write_init_config(
                 existing_bytes = _read_bounded_fd(rfd, abs_path)
 
             data = _parse_existing_config_bytes(existing_bytes, abs_path)
-            scope, entry = _merge_config_entry(
+            scope, _key, entry = _merge_config_entry(
                 data,
                 workspace=workspace,
                 is_global=is_global,
@@ -690,10 +1007,10 @@ def write_init_config(
                 clear_partition_expiration=clear_partition_expiration,
                 clear_dry_run=clear_dry_run,
                 write_agy_project=write_agy_project,
+                write_privacy_mode=write_privacy_mode,
+                env=env,
             )
-            payload = (
-                json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-            ).encode("utf-8")
+            payload = _serialize_config_payload(data, abs_path)
 
             tmp_name = f".{name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
             wflags = (
@@ -776,7 +1093,7 @@ def write_init_config(
         existing_bytes = _read_bounded_fd(rfd, abs_path)
 
     data = _parse_existing_config_bytes(existing_bytes, abs_path)
-    scope, entry = _merge_config_entry(
+    scope, _key, entry = _merge_config_entry(
         data,
         workspace=workspace,
         is_global=is_global,
@@ -790,10 +1107,10 @@ def write_init_config(
         clear_partition_expiration=clear_partition_expiration,
         clear_dry_run=clear_dry_run,
         write_agy_project=write_agy_project,
+        write_privacy_mode=write_privacy_mode,
+        env=env,
     )
-    payload = (
-        json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    ).encode("utf-8")
+    payload = _serialize_config_payload(data, abs_path)
 
     tmp_path = abs_parent / f".{name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     wfd = os.open(
@@ -952,6 +1269,7 @@ def _run_doctor_checks(
     table: str,
     live: bool,
     env: Mapping[str, str],
+    plugin_data_info: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
 
@@ -1011,6 +1329,39 @@ def _run_doctor_checks(
             f"dest={gcp_project or '<unset>'}.{dataset or '<unset>'}.{table}",
             redact_detail=True,
         )
+
+    info = plugin_data_info if isinstance(plugin_data_info, Mapping) else {}
+    raw_candidates = [str(c) for c in (info.get("candidates") or ()) if c]
+    if len(raw_candidates) > 1:
+        # Same advisory as `doctor`: hooks may spool to a different directory.
+        term_sanitize = (
+            getattr(cli_mod, "_sanitize_terminal_text", None)
+            if cli_mod is not None
+            else None
+        )
+        if not callable(term_sanitize):
+            term_sanitize = _sanitize_text
+        selected_safe = term_sanitize(str(info.get("path") or ""))
+        candidates_safe = ", ".join(term_sanitize(c) for c in raw_candidates)
+        spool_explicit_fn = (
+            getattr(cli_mod, "_spool_root_is_explicit", None)
+            if cli_mod is not None
+            else None
+        )
+        spool_explicit = bool(spool_explicit_fn(cfg)) if callable(spool_explicit_fn) else False
+        if spool_explicit:
+            adv_detail = (
+                f"Multiple host plugin data directories found ({len(raw_candidates)}); "
+                f"selected {selected_safe} (candidates: {candidates_safe}), "
+                "but spool is set by spool_dir or BQAA_SPOOL_DIR"
+            )
+        else:
+            adv_detail = (
+                f"Multiple host plugin data directories found ({len(raw_candidates)}); "
+                f"selected {selected_safe} (candidates: {candidates_safe}). "
+                "Pass --plugin-data, set PLUGIN_DATA, or set spool_dir / BQAA_SPOOL_DIR"
+            )
+        _record("plugin_data_discovery", False, adv_detail, advisory=True)
 
     if spool_mod is not None and callable(getattr(spool_mod, "check_dir_security", None)):
         spool_root = spool_mod._spool_root(cfg)
@@ -1145,6 +1496,8 @@ def run_smoke_round_trip(
 
     Retries bounded post-create HTTP 404 responses with short exponential backoff
     to tolerate BigQuery streaming metadata propagation lag on newly created tables.
+    ``table_created`` is True only when this run's ``tables.insert`` returned 2xx;
+    an HTTP 409 (the table already exists) leaves it False.
     """
     row = build_smoke_event_row(
         cfg, agy_project=agy_project, privacy_mode=privacy_mode
@@ -1177,6 +1530,10 @@ def run_smoke_round_trip(
     auto_create = bool(getattr(cfg, "auto_create_table", True))
     exp_days = getattr(cfg, "partition_expiration_days", None)
 
+    # ``table_ensured``: a create call succeeded (2xx or 409), so later attempts
+    # must not POST /tables again and table 404s are treated as propagation lag.
+    # ``table_created``: this run actually created the table (2xx only).
+    table_ensured = False
     table_created = False
     if table_exists is False and auto_create:
         create_outcome = client.ensure_table(
@@ -1203,7 +1560,8 @@ def run_smoke_round_trip(
                 "event_id": row["event_id"],
                 "event_type": row["event_type"],
             }
-        table_created = True
+        table_ensured = True
+        table_created = bool(getattr(create_outcome, "table_created", False))
 
     max_retries = max(0, int(max_post_create_retries))
     outcome: Any = None
@@ -1211,7 +1569,7 @@ def run_smoke_round_trip(
     for attempt in range(max_retries + 1):
         attempts = attempt + 1
         allow_auto_create_on_insert = bool(
-            auto_create and not table_created and attempt == 0
+            auto_create and not table_ensured and attempt == 0
         )
         outcome = client.insert_rows(
             gcp_project,
@@ -1221,6 +1579,9 @@ def run_smoke_round_trip(
             auto_create_table=allow_auto_create_on_insert,
             partition_expiration_days=exp_days,
         )
+        if getattr(outcome, "table_created", False):
+            table_ensured = True
+            table_created = True
         if outcome.kind == "ok":
             return {
                 "ok": True,
@@ -1232,19 +1593,19 @@ def run_smoke_round_trip(
                 "event_id": row["event_id"],
                 "event_type": row["event_type"],
             }
-        # If insert_rows auto-created the table on attempt 0 and hit immediate
-        # post-create streaming lag, it returns kind="retry", status_code=404.
-        # Record table_created=True so backoff retries skip redundant
-        # POST /tables while still retrying non-dataset table 404s.
+        # If insert_rows created (or found) the table on attempt 0 and hit
+        # immediate post-create streaming lag, it returns kind="retry",
+        # status_code=404. Mark the table ensured so backoff retries skip a
+        # redundant POST /tables while still retrying non-dataset table 404s.
         if (
             allow_auto_create_on_insert
             and outcome.kind == "retry"
             and outcome.status_code == 404
             and not getattr(outcome, "dataset_missing", False)
         ):
-            table_created = True
+            table_ensured = True
         is_post_create_table_404 = (
-            table_created
+            table_ensured
             and outcome.status_code == 404
             and not getattr(outcome, "dataset_missing", False)
             and outcome.kind in ("retry", "rejected")
@@ -1417,10 +1778,20 @@ def _extract_persisted_retention(
                 return None, target_state, False, "defaults"
         return None, target_state, False, invalid_source
 
-    ws_entry = projects_dict.get(str(workspace))
-    if isinstance(ws_entry, Mapping) and "partition_expiration_days" in ws_entry:
+    # The entry init will update is the rule that applies to this workspace once
+    # saved: the exact key, an alias of the same directory (both updated in
+    # place), or a broader parent rule that a new child entry copies.
+    active_env = env if env is not None else os.environ
+    _write_key, relation, _matched_key, matched_entry = _resolve_project_target(
+        projects_dict, workspace, active_env
+    )
+    has_value = (
+        isinstance(matched_entry, Mapping)
+        and "partition_expiration_days" in matched_entry
+    )
+    if relation in ("exact", "alias") and has_value:
         val, invalid = _parse_persisted_retention_value(
-            ws_entry.get("partition_expiration_days")
+            matched_entry.get("partition_expiration_days")
         )
         if invalid:
             return _defaults_fallback("invalid_exact", "project")
@@ -1428,31 +1799,20 @@ def _extract_persisted_retention(
             return val, "valid_int", False, None
         return None, "explicit_null", False, None
 
-    # Preserve valid retention (or explicit null) from an active parent or alias
-    # prefix rule so creating a more-specific child entry does not silently drop it.
+    # Preserve valid retention (or explicit null) from an active parent prefix
+    # rule so creating a more-specific child entry does not silently drop it.
     # Invalid values in a parent rule are ignored (falling through to lower layers).
     invalid_source: str | None = None
-    config_mod = _import_sibling("config")
-    matcher = (
-        getattr(config_mod, "_match_project_rule", None)
-        if config_mod is not None
-        else None
-    )
-    if callable(matcher) and projects_dict:
-        active_env = env if env is not None else os.environ
-        matched = matcher(projects_dict, str(workspace), active_env)
-        if matched is not None:
-            _matched_key, matched_entry = matched
-            if isinstance(matched_entry, Mapping) and "partition_expiration_days" in matched_entry:
-                val, invalid = _parse_persisted_retention_value(
-                    matched_entry.get("partition_expiration_days")
-                )
-                if invalid:
-                    invalid_source = "parent_project"
-                elif val is not None:
-                    return val, "valid_int", False, None
-                else:
-                    return None, "explicit_null", False, None
+    if relation == "parent" and has_value:
+        val, invalid = _parse_persisted_retention_value(
+            matched_entry.get("partition_expiration_days")
+        )
+        if invalid:
+            invalid_source = "parent_project"
+        elif val is not None:
+            return val, "valid_int", False, None
+        else:
+            return None, "explicit_null", False, None
 
     return _defaults_fallback("absent", invalid_source)
 
@@ -1465,7 +1825,7 @@ def _collect_override_warnings(
     written_table: str,
     written_agy: str,
     written_agy_explicit: bool = False,
-    written_privacy: str,
+    written_privacy: str | None,
     written_exp: int | None,
     written_exp_explicit: bool,
     resolved_cfg: Any,
@@ -1537,7 +1897,7 @@ def _collect_override_warnings(
             f"Effective agy_project is {safe_eff_agy!r}, overriding {scope_label} "
             f"{written_agy!r} (via {override_src})."
         )
-    if eff_privacy != written_privacy:
+    if written_privacy is not None and eff_privacy != written_privacy:
         warnings.append(
             f"Effective privacy_mode is {safe_eff_privacy!r}, overriding {scope_label} "
             f"{written_privacy!r} (via environment or workspace-local tighten-only policy)."
@@ -1548,6 +1908,23 @@ def _collect_override_warnings(
             f"{written_exp!r} (via environment or higher-precedence config)."
         )
     return warnings
+
+
+def _entry_privacy_mode(section: Any) -> str | None:
+    """Return the valid ``privacy_mode`` saved in ``section``, if any."""
+    if not isinstance(section, Mapping):
+        return None
+    raw = section.get("privacy_mode")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return validate_privacy_mode(raw)
+    except ValueError:
+        return None
+
+
+def _is_usable_agy_project(value: str) -> bool:
+    return bool(value) and value != "antigravity" and bool(_AGY_PROJECT_RE.match(value))
 
 
 def run_init_wizard(
@@ -1572,8 +1949,18 @@ def run_init_wizard(
     prompt_out: TextIO | None = None,
     env: Mapping[str, str] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    plugin_data_info: Mapping[str, Any] | None = None,
 ) -> tuple[int, dict[str, Any], list[str]]:
-    """Run the guided onboarding wizard and return ``(exit_code, payload, text_lines)``."""
+    """Run the guided onboarding wizard and return ``(exit_code, payload, text_lines)``.
+
+    Each value comes from its flag, else (interactive runs) the answer to a
+    prompt, else the value already saved for the scope, else a neutral default.
+    Environment overrides may be offered as prompt suggestions but are never
+    saved by a non-interactive run, and ``privacy_mode`` is saved only when it
+    is passed or typed. The planned config, including environment overrides,
+    is resolved and validated before anything is written or sent: an invalid
+    effective destination or ``BQAA_PARTITION_EXPIRATION_DAYS`` fails closed.
+    """
     active_env = env if env is not None else os.environ
     in_stream = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
@@ -1593,44 +1980,81 @@ def run_init_wizard(
     existing_global_data, _ = _read_existing_config_safe(resolved_config_path, env=active_env)
 
     config_mod = _import_sibling("config")
+    resolve_fn = (
+        getattr(config_mod, "resolve_config", None) if config_mod is not None else None
+    )
+    if not callable(resolve_fn):
+        resolve_fn = None
     resolve_workspaces = None if is_global else [str(workspace)]
     existing_cfg: Any = None
-    if config_mod is not None and callable(getattr(config_mod, "resolve_config", None)):
-        existing_cfg = config_mod.resolve_config(
+    if resolve_fn is not None:
+        existing_cfg = resolve_fn(
             workspace_paths=resolve_workspaces,
             cwd=None,
             env=active_env,
             config_path=str(resolved_config_path),
             _global_cfg_override=existing_global_data,
         )
+        # Fail before prompting on an environment value the hooks would ignore.
+        _validate_effective_config(existing_cfg, destination=False)
 
-    default_project = (
-        str(getattr(existing_cfg, "gcp_project", "") or "").strip()
-        or (
-            active_env.get("BQAA_PROJECT_ID")
-            or active_env.get("GCP_PROJECT_ID")
-            or active_env.get("GOOGLE_CLOUD_PROJECT")
-            or ""
-        ).strip()
+    # Values already saved for this scope. For a workspace this is the rule
+    # that applies to it today: its own entry, an alias of the same directory,
+    # or a broader parent rule.
+    relation = "global"
+    matched_key: str | None = None
+    matched_entry: dict[str, Any] | None = None
+    if not is_global:
+        existing_projects = existing_global_data.get("projects")
+        _target_key, relation, matched_key, matched_entry = _resolve_project_target(
+            existing_projects if isinstance(existing_projects, Mapping) else {},
+            workspace,
+            active_env,
+        )
+    stored = _stored_init_defaults(
+        existing_global_data, is_global=is_global, matched_entry=matched_entry
     )
-    default_dataset = (
-        str(getattr(existing_cfg, "dataset", "") or "").strip() or "agent_analytics"
+
+    # Interactive prompt suggestions may show environment overrides; the user
+    # sees and confirms them. Non-interactive runs never read them.
+    env_project = (
+        active_env.get("BQAA_PROJECT_ID")
+        or active_env.get("GCP_PROJECT_ID")
+        or active_env.get("GOOGLE_CLOUD_PROJECT")
+        or ""
+    ).strip()
+    suggest_project = (
+        stored.get("gcp_project")
+        or str(getattr(existing_cfg, "gcp_project", "") or "").strip()
+        or env_project
     )
-    default_table = (
-        str(getattr(existing_cfg, "table", "") or "").strip() or "agent_events"
+    suggest_dataset = (
+        stored.get("dataset")
+        or str(getattr(existing_cfg, "dataset", "") or "").strip()
+        or "agent_analytics"
     )
-    existing_agy = str(getattr(existing_cfg, "agy_project", "") or "").strip()
+    suggest_table = (
+        stored.get("table")
+        or str(getattr(existing_cfg, "table", "") or "").strip()
+        or "agent_events"
+    )
+    stored_agy = stored.get("agy_project", "")
     if is_global:
-        default_agy = existing_agy or "antigravity"
+        # Global init writes agy_project only when --agy-project is passed.
+        display_agy = stored_agy or "antigravity"
+        noninteractive_agy = display_agy
+        suggest_agy = display_agy
     else:
         ws_fallback_agy = _default_agy_project_for_workspace(workspace)
-        if existing_agy and existing_agy != "antigravity" and _AGY_PROJECT_RE.match(existing_agy):
-            default_agy = existing_agy
-        else:
-            default_agy = ws_fallback_agy
-    default_privacy = (
-        str(getattr(existing_cfg, "privacy_mode", "") or "").strip() or "full"
-    )
+        stored_agy_ok = stored_agy if _is_usable_agy_project(stored_agy) else ""
+        cfg_agy = str(getattr(existing_cfg, "agy_project", "") or "").strip()
+        noninteractive_agy = stored_agy_ok or ws_fallback_agy
+        suggest_agy = (
+            stored_agy_ok
+            or (cfg_agy if _is_usable_agy_project(cfg_agy) else "")
+            or ws_fallback_agy
+        )
+    default_privacy = stored.get("privacy_mode") or "full"
 
     persisted_exp, exp_target_state, exp_inherited, invalid_exp_source = (
         _extract_persisted_retention(
@@ -1642,25 +2066,32 @@ def run_init_wizard(
     explicit_exp_provided = False
     clear_partition_expiration = False
     exp_overwritten_by_user = False
+    final_privacy: str | None
 
     if non_interactive:
-        final_project = validate_gcp_project(
-            gcp_project if gcp_project is not None else default_project
-        )
+        if gcp_project is not None:
+            final_project = validate_gcp_project(gcp_project)
+        elif stored.get("gcp_project"):
+            final_project = validate_gcp_project(stored["gcp_project"])
+        else:
+            raise ValueError(
+                "gcp_project is required: pass --project (environment overrides such "
+                "as GOOGLE_CLOUD_PROJECT are not saved by init)"
+            )
         final_dataset = validate_dataset_id(
-            dataset if dataset is not None else default_dataset
+            dataset if dataset is not None else (stored.get("dataset") or "agent_analytics")
         )
         final_table = validate_table_id(
-            table if table is not None else default_table
+            table if table is not None else (stored.get("table") or "agent_events")
         )
-        if write_agy:
-            final_agy = validate_agy_project(
-                agy_project if agy_project is not None else default_agy
-            )
+        if agy_project is not None:
+            final_agy = validate_agy_project(agy_project)
+        elif is_global:
+            final_agy = noninteractive_agy
         else:
-            final_agy = default_agy
-        final_privacy = validate_privacy_mode(
-            privacy_mode if privacy_mode is not None else default_privacy
+            final_agy = validate_agy_project(noninteractive_agy)
+        final_privacy = (
+            validate_privacy_mode(privacy_mode) if privacy_mode is not None else None
         )
         if partition_expiration_days is not None:
             final_exp = validate_partition_expiration_days(partition_expiration_days)
@@ -1687,7 +2118,7 @@ def run_init_wizard(
             if gcp_project is not None
             else _prompt_field(
                 label="GCP project ID",
-                default=default_project or None,
+                default=suggest_project or None,
                 validator=validate_gcp_project,
                 stdin=in_stream,
                 prompt_out=p_out,
@@ -1698,7 +2129,7 @@ def run_init_wizard(
             if dataset is not None
             else _prompt_field(
                 label="BigQuery dataset",
-                default=default_dataset,
+                default=suggest_dataset,
                 validator=validate_dataset_id,
                 stdin=in_stream,
                 prompt_out=p_out,
@@ -1709,41 +2140,36 @@ def run_init_wizard(
             if table is not None
             else _prompt_field(
                 label="BigQuery table",
-                default=default_table,
+                default=suggest_table,
                 validator=validate_table_id,
                 stdin=in_stream,
                 prompt_out=p_out,
             )[0]
         )
-        if is_global:
-            final_agy = (
-                validate_agy_project(agy_project)
-                if agy_project is not None
-                else default_agy
-            )
+        if agy_project is not None:
+            final_agy = validate_agy_project(agy_project)
+        elif is_global:
+            final_agy = display_agy
         else:
-            final_agy = (
-                validate_agy_project(agy_project)
-                if agy_project is not None
-                else _prompt_field(
-                    label="Antigravity project label (agy_project)",
-                    default=default_agy,
-                    validator=validate_agy_project,
-                    stdin=in_stream,
-                    prompt_out=p_out,
-                )[0]
-            )
-        final_privacy = (
-            validate_privacy_mode(privacy_mode)
-            if privacy_mode is not None
-            else _prompt_field(
+            final_agy = _prompt_field(
+                label="Antigravity project label (agy_project)",
+                default=suggest_agy,
+                validator=validate_agy_project,
+                stdin=in_stream,
+                prompt_out=p_out,
+            )[0]
+        if privacy_mode is not None:
+            final_privacy = validate_privacy_mode(privacy_mode)
+        else:
+            prompted_privacy, privacy_typed = _prompt_field(
                 label="Privacy mode (full / metadata_only)",
                 default=default_privacy,
                 validator=validate_privacy_mode,
                 stdin=in_stream,
                 prompt_out=p_out,
-            )[0]
-        )
+            )
+            # Enter keeps the saved value (or the built-in default) unwritten.
+            final_privacy = prompted_privacy if privacy_typed else None
         if partition_expiration_days is not None:
             final_exp = validate_partition_expiration_days(partition_expiration_days)
             explicit_exp_provided = True
@@ -1791,83 +2217,92 @@ def run_init_wizard(
                 explicit_exp_provided = final_exp is not None
                 clear_partition_expiration = False
 
+    write_privacy = final_privacy is not None
+    merge_kwargs: dict[str, Any] = {
+        "workspace": workspace,
+        "is_global": is_global,
+        "gcp_project": final_project,
+        "dataset": final_dataset,
+        "table": final_table,
+        "agy_project": final_agy,
+        "privacy_mode": final_privacy,
+        "partition_expiration_days": final_exp,
+        "explicit_partition_expiration": explicit_exp_provided,
+        "clear_partition_expiration": clear_partition_expiration,
+        "clear_dry_run": True,
+        "write_agy_project": write_agy,
+        "write_privacy_mode": write_privacy,
+    }
+
+    # Plan the exact file contents first. Round-tripping through the bytes that
+    # would be written gives the preview the saved key order (which decides
+    # ties between project rules) and applies the 1 MiB cap before any write.
+    planned_data = copy.deepcopy(existing_global_data)
+    scope, planned_key, _planned_section = _merge_config_entry(
+        planned_data, env=active_env, **merge_kwargs
+    )
+    planned_data = json.loads(
+        _serialize_config_payload(planned_data, resolved_config_path).decode("utf-8")
+    )
+    if scope == "global":
+        planned_section = planned_data.get("defaults")
+    else:
+        planned_section = (planned_data.get("projects") or {}).get(planned_key)
+    planned_entry = dict(planned_section) if isinstance(planned_section, Mapping) else {}
+
+    expected_privacy = _entry_privacy_mode(planned_entry)
+    if expected_privacy is None and scope != "global":
+        expected_privacy = _entry_privacy_mode(planned_data.get("defaults"))
+    if expected_privacy is None:
+        expected_privacy = "full"
+
+    if resolve_fn is not None:
+        planned_cfg = resolve_fn(
+            workspace_paths=resolve_workspaces,
+            cwd=None,
+            env=active_env,
+            config_path=str(resolved_config_path),
+            _global_cfg_override=planned_data,
+        )
+    else:
+        planned_cfg = _build_planned_config(
+            existing_cfg,
+            gcp_project=final_project,
+            dataset=final_dataset,
+            table=final_table,
+            agy_project=final_agy,
+            privacy_mode=expected_privacy,
+            partition_expiration_days=final_exp,
+            dry_run=dry_run,
+        )
+    # Validate what the hooks will actually use, before any write or HTTP call.
+    _validate_effective_config(planned_cfg)
+
     config_written = False
     if not dry_run:
         scope, entry, _ = write_init_config(
             resolved_config_path,
-            workspace=workspace,
-            is_global=is_global,
-            gcp_project=final_project,
-            dataset=final_dataset,
-            table=final_table,
-            agy_project=final_agy,
-            privacy_mode=final_privacy,
-            partition_expiration_days=final_exp,
-            explicit_partition_expiration=explicit_exp_provided,
-            clear_partition_expiration=clear_partition_expiration,
-            clear_dry_run=True,
-            write_agy_project=write_agy,
             env=active_env,
+            **merge_kwargs,
         )
         config_written = True
-        if config_mod is not None and callable(getattr(config_mod, "resolve_config", None)):
-            resolved_cfg = config_mod.resolve_config(
+        if resolve_fn is not None:
+            resolved_cfg = resolve_fn(
                 workspace_paths=resolve_workspaces,
                 cwd=None,
                 env=active_env,
                 config_path=str(resolved_config_path),
             )
+            _validate_effective_config(resolved_cfg)
         else:
-            resolved_cfg = _build_planned_config(
-                existing_cfg,
-                gcp_project=final_project,
-                dataset=final_dataset,
-                table=final_table,
-                agy_project=final_agy,
-                privacy_mode=final_privacy,
-                partition_expiration_days=final_exp,
-                dry_run=False,
-            )
+            resolved_cfg = planned_cfg
     else:
-        planned_data = copy.deepcopy(existing_global_data)
-        scope, entry = _merge_config_entry(
-            planned_data,
-            workspace=workspace,
-            is_global=is_global,
-            gcp_project=final_project,
-            dataset=final_dataset,
-            table=final_table,
-            agy_project=final_agy,
-            privacy_mode=final_privacy,
-            partition_expiration_days=final_exp,
-            explicit_partition_expiration=explicit_exp_provided,
-            clear_partition_expiration=clear_partition_expiration,
-            clear_dry_run=True,
-            write_agy_project=write_agy,
-        )
-        if config_mod is not None and callable(getattr(config_mod, "resolve_config", None)):
-            resolved_cfg = config_mod.resolve_config(
-                workspace_paths=resolve_workspaces,
-                cwd=None,
-                env=active_env,
-                config_path=str(resolved_config_path),
-                _global_cfg_override=planned_data,
-            )
-            if dataclasses.is_dataclass(resolved_cfg):
-                resolved_cfg = dataclasses.replace(resolved_cfg, dry_run=True)
-            else:
-                resolved_cfg.dry_run = True
+        entry = planned_entry
+        resolved_cfg = planned_cfg
+        if dataclasses.is_dataclass(resolved_cfg):
+            resolved_cfg = dataclasses.replace(resolved_cfg, dry_run=True)
         else:
-            resolved_cfg = _build_planned_config(
-                existing_cfg,
-                gcp_project=final_project,
-                dataset=final_dataset,
-                table=final_table,
-                agy_project=final_agy,
-                privacy_mode=final_privacy,
-                partition_expiration_days=final_exp,
-                dry_run=True,
-            )
+            resolved_cfg.dry_run = True
 
     eff_enabled = bool(getattr(resolved_cfg, "enabled", True))
     eff_dry_run = bool(dry_run or getattr(resolved_cfg, "dry_run", False))
@@ -1898,7 +2333,7 @@ def run_init_wizard(
         written_table=final_table,
         written_agy=final_agy,
         written_agy_explicit=bool(is_global and agy_project is not None),
-        written_privacy=final_privacy,
+        written_privacy=expected_privacy,
         written_exp=expected_exp,
         written_exp_explicit=explicit_exp_provided or exp_inherited,
         resolved_cfg=resolved_cfg,
@@ -1920,6 +2355,17 @@ def run_init_wizard(
                 "Ignored invalid partition_expiration_days in global defaults; "
                 f"expected integer in 1..{MAX_PARTITION_EXPIRATION_DAYS} or null."
             )
+    if scope == "project" and relation == "parent" and isinstance(matched_entry, Mapping):
+        copied = sorted(
+            str(name) for name in matched_entry if str(name) not in _INIT_MANAGED_FIELDS
+        )
+        if copied:
+            warnings.append(
+                "New entry for this workspace copies settings from parent project rule "
+                f"{_safe_repr(str(matched_key), 256)}: "
+                f"{', '.join(_sanitize_text(name) for name in copied)}; later edits to "
+                "the parent rule will not apply to this workspace."
+            )
     safe_warnings = [_sanitize_text(_redact(w, max_chars=500)) for w in warnings]
 
     doctor_report: dict[str, Any]
@@ -1934,6 +2380,7 @@ def run_init_wizard(
             table=eff_table,
             live=not eff_dry_run,
             env=active_env,
+            plugin_data_info=plugin_data_info,
         )
 
     smoke_report: dict[str, Any]
@@ -1984,7 +2431,9 @@ def run_init_wizard(
         "config_file": str(resolved_config_path),
         "config_written": config_written,
         "workspace": str(workspace),
-        "entry": entry,
+        # Allowlisted fields only: never echo credential commands or other
+        # private settings from the saved entry.
+        "entry": _public_entry_view(entry),
         "effective": {
             "enabled": eff_enabled,
             "dry_run": eff_dry_run,

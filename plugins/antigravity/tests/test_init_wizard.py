@@ -28,6 +28,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from typing import Any
@@ -2272,7 +2273,7 @@ class TestInitWizard(unittest.TestCase):
             )
             self.assertEqual(tilde_cfg, win_home / "custom" / "bqaa.json")
 
-    def test_unvalidated_override_values_are_redacted_and_sanitized_everywhere(self) -> None:
+    def test_invalid_override_values_fail_closed_with_redacted_sanitized_errors(self) -> None:
         tok_prefix = "ya" + "29."
         tok_env = tok_prefix + "a0AfH6SMCsecretTokenValueForTesting999999"
         tok_ws = tok_prefix + "a0AfH6SMCwsSecretTokenValueForTesting8888"
@@ -2290,6 +2291,7 @@ class TestInitWizard(unittest.TestCase):
             }),
             encoding="utf-8",
         )
+        original_bytes = self.config_path.read_bytes()
         ws_agents = self.workspace / ".agents"
         ws_agents.mkdir(parents=True, exist_ok=True)
         (ws_agents / "bqaa.json").write_text(
@@ -2302,59 +2304,61 @@ class TestInitWizard(unittest.TestCase):
         hostile_env = dict(self.base_env)
         hostile_env["BQAA_PROJECT_ID"] = f"{tok_env}{osc52}{csi_clear}"
 
-        rc, payload, lines = init_wizard.run_init_wizard(
-            workspace=self.workspace,
-            config_path=self.config_path,
-            plugin_root=_PLUGIN_ROOT,
-            gcp_project="demo-gcp-proj",
-            dataset="agent_analytics",
-            table="agent_events",
-            is_global=True,
-            non_interactive=True,
-            dry_run=True,
+        def _assert_clean(surface_name: str, text: str) -> None:
+            for needle in ("ya29.", "TokenValueForTesting", "\x1b", "\x07", "\\u001b", "\\u0007"):
+                self.assertNotIn(needle, text, surface_name)
+
+        # 1. Global scope: the invalid environment project overrides --project, so the
+        #    effective destination is unusable and init fails before any write or HTTP.
+        # 2. Project scope: the hostile workspace-local dataset overrides the entry.
+        for scope_name, is_global, run_env, field in (
+            ("global", True, hostile_env, "gcp_project"),
+            ("project", False, self.base_env, "dataset"),
+        ):
+            for dry_run in (True, False):
+                with self.subTest(scope=scope_name, dry_run=dry_run):
+                    with self.assertRaises(ValueError) as ctx:
+                        init_wizard.run_init_wizard(
+                            workspace=self.workspace,
+                            config_path=self.config_path,
+                            plugin_root=_PLUGIN_ROOT,
+                            gcp_project="demo-gcp-proj",
+                            dataset="agent_analytics",
+                            table="agent_events",
+                            is_global=is_global,
+                            non_interactive=True,
+                            dry_run=dry_run,
+                            env=run_env,
+                        )
+                    message = str(ctx.exception)
+                    self.assertIn(f"Effective {field}", message)
+                    _assert_clean(f"{scope_name} error", message)
+                    _assert_clean(f"{scope_name} error repr", repr(ctx.exception))
+                    self.assertEqual(self.config_path.read_bytes(), original_bytes)
+                    self.assertEqual(self.server.requests, [])
+
+        # 3. CLI: exit code 1 with a redacted JSON error and nothing written or sent.
+        proc = self._run_cli(
+            [
+                "init",
+                "--global",
+                "--project", "demo-gcp-proj",
+                "--dataset", "agent_analytics",
+                "--table", "agent_events",
+                "--non-interactive",
+                "--workspace", str(self.workspace),
+                "--json",
+            ],
             env=hostile_env,
         )
-        self.assertEqual(rc, 0, lines)
-        serialized = json.dumps(payload)
-        joined_lines = "\n".join(lines)
-        for surface_name, text in (
-            ("lines", joined_lines),
-            ("effective", json.dumps(payload["effective"])),
-            ("warnings", json.dumps(payload["warnings"])),
-            ("doctor", json.dumps(payload["doctor"])),
-            ("payload", serialized),
-        ):
-            self.assertNotIn("ya29.", text, surface_name)
-            self.assertNotIn("secretTokenValue", text, surface_name)
-            self.assertNotIn("\x1b", text, surface_name)
-            self.assertNotIn("\x07", text, surface_name)
-            self.assertNotIn("\\u001b", text, surface_name)
-            self.assertNotIn("\\u0007", text, surface_name)
-
-        # Also check workspace-local override (project scope) leaks zero token or escapes.
-        rc_ws, payload_ws, lines_ws = init_wizard.run_init_wizard(
-            workspace=self.workspace,
-            config_path=self.config_path,
-            plugin_root=_PLUGIN_ROOT,
-            gcp_project="demo-gcp-proj",
-            dataset="agent_analytics",
-            table="agent_events",
-            is_global=False,
-            non_interactive=True,
-            dry_run=True,
-            env=self.base_env,
-        )
-        self.assertEqual(rc_ws, 0, lines_ws)
-        for surface_name, text in (
-            ("ws_lines", "\n".join(lines_ws)),
-            ("ws_payload", json.dumps(payload_ws)),
-        ):
-            self.assertNotIn("ya29.", text, surface_name)
-            self.assertNotIn("wsSecretTokenValue", text, surface_name)
-            self.assertNotIn("\x1b", text, surface_name)
-            self.assertNotIn("\x07", text, surface_name)
-            self.assertNotIn("\\u001b", text, surface_name)
-            self.assertNotIn("\\u0007", text, surface_name)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        cli_payload = json.loads(proc.stdout)
+        self.assertFalse(cli_payload["ok"])
+        self.assertIn("Effective gcp_project", cli_payload["error"])
+        _assert_clean("cli stdout", proc.stdout)
+        _assert_clean("cli stderr", proc.stderr)
+        self.assertEqual(self.config_path.read_bytes(), original_bytes)
+        self.assertEqual(self.server.requests, [])
 
     def test_global_agy_project_flag_persists_and_invalid_env_agy_does_not_fail_init(self) -> None:
         # 1. `init --global --agy-project team-x` persists defaults["agy_project"].
@@ -2486,17 +2490,39 @@ class TestInitWizard(unittest.TestCase):
             def ensure_table(self, *args: Any, **kwargs: Any) -> None:
                 pass
 
+            def insert_rows(
+                self,
+                rows: Any,
+                *,
+                partition_expiration_days: Any = None,
+                **kwargs: Any,
+            ) -> None:
+                pass
+
+        class _PassThroughClient:
+            def ensure_table(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
             def insert_rows(self, *args: Any, **kwargs: Any) -> None:
                 pass
 
         with mock.patch.object(
             drainer.inspect, "signature", side_effect=NameError("deferred annotation")
         ):
+            # The code object still shows the named parameter.
             self.assertTrue(
                 drainer._client_accepts_partition_expiration(
                     _ClientWithDeferredAnnotation()
                 )
             )
+            # A bare **kwargs does not show that the keyword is understood.
+            self.assertFalse(
+                drainer._client_accepts_partition_expiration(_PassThroughClient())
+            )
+        self.assertTrue(
+            drainer._client_accepts_partition_expiration(_ClientWithDeferredAnnotation())
+        )
+        self.assertFalse(drainer._client_accepts_partition_expiration(_PassThroughClient()))
 
     def test_interactive_eof_fails_closed_even_when_defaults_exist(self) -> None:
         env_with_proj = dict(self.base_env, GOOGLE_CLOUD_PROJECT="corp-default-proj")
@@ -2955,6 +2981,983 @@ class TestInitWizard(unittest.TestCase):
                                 env=self.base_env,
                             )
                         self.assertIn("non-regular", str(fifo_ctx2.exception))
+
+    def test_json_entry_never_echoes_credential_commands_or_private_fields(self) -> None:
+        canaries = ("CANARY-TOKEN-CMD-7f3a", "CANARY-TAG-55e2", "CANARY-PROJ-CMD-91bd")
+        stored = {
+            "version": 1,
+            "defaults": {
+                "enabled": True,
+                "gcp_project": "demo-gcp-proj",
+                "dataset": "agent_analytics",
+                "access_token_command": ["printf", canaries[0]],
+                "tags": {"owner": canaries[1]},
+            },
+            "projects": {
+                str(self.workspace): {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "access_token_command": ["printf", canaries[2]],
+                    "tags": {"owner": canaries[1]},
+                },
+            },
+        }
+        legs = [
+            (scope, mode, as_json)
+            for scope in (([], "project"), (["--global"], "global"))
+            for mode in (["--dry-run"], ["--skip-doctor", "--skip-smoke"])
+            for as_json in (True, False)
+        ]
+        for (scope_args, scope_name), mode_args, as_json in legs:
+            with self.subTest(scope=scope_name, mode=mode_args[0], as_json=as_json):
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+                self.config_path.write_text(json.dumps(stored), encoding="utf-8")
+                proc = self._run_cli([
+                    "init",
+                    *scope_args,
+                    "--config", str(self.config_path),
+                    "--workspace", str(self.workspace),
+                    "--project", "demo-gcp-proj",
+                    "--dataset", "agent_analytics",
+                    "--table", "agent_events",
+                    "--non-interactive",
+                    *mode_args,
+                    *(["--json"] if as_json else []),
+                ])
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                for canary in canaries:
+                    self.assertNotIn(canary, proc.stdout)
+                    self.assertNotIn(canary, proc.stderr)
+                self.assertNotIn("access_token_command", proc.stdout)
+                if as_json:
+                    cli_payload = json.loads(proc.stdout)
+                    public_fields = set(init_wizard._PUBLIC_ENTRY_FIELDS)
+                    self.assertLessEqual(set(cli_payload["entry"]), public_fields, cli_payload["entry"])
+                    self.assertNotIn("tags", cli_payload["entry"])
+                else:
+                    self.assertIn("Destination: demo-gcp-proj.agent_analytics.agent_events", proc.stdout)
+                saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if mode_args == ["--dry-run"]:
+                    self.assertEqual(saved, stored)
+                else:
+                    # The private settings are kept in the file, just never echoed.
+                    section = (
+                        saved["defaults"]
+                        if scope_name == "global"
+                        else saved["projects"][str(self.workspace)]
+                    )
+                    self.assertEqual(section["access_token_command"][0], "printf")
+                    self.assertEqual(section["tags"], {"owner": canaries[1]})
+                self.assertEqual(self.server.requests, [])
+
+    def test_legacy_queued_rows_inherit_retention_only_for_their_own_destination(self) -> None:
+        spool_root = self.root / "legacy_route_spool"
+        cfg_a = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_root),
+            partition_expiration_days=1,
+        )
+
+        def _legacy_cfg(table: str, root: Path) -> Any:
+            # Rows queued before retention was recorded: no partition_expiration_days.
+            return types.SimpleNamespace(
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                table=table,
+                location="US",
+                auto_create_table=True,
+                dry_run=False,
+                spool_dir=str(root),
+                batch_size=200,
+                max_batch_bytes=3 * 1024 * 1024,
+            )
+
+        # 1. The drainer applies its retention to its own table only.
+        for table, expected_ms in (("archive_events", None), ("agent_events", "86400000")):
+            with self.subTest(table=table):
+                legacy = _legacy_cfg(table, spool_root)
+                written = spool.enqueue_rows(
+                    legacy, [{"event_id": f"evt-legacy-{table}", "event_type": "AGENT_START"}]
+                )
+                self.assertEqual(len(written), 1)
+                envelope = json.loads(written[0].read_text(encoding="utf-8"))
+                self.assertNotIn("partition_expiration_days", envelope["destination"])
+                self.server.requests.clear()
+                self.server.created_tables.clear()
+                self.server.table_status = 404
+                self.server.insert_status_queue = [
+                    (404, f"Not found: Table demo-gcp-proj:agent_analytics.{table}")
+                ]
+                stats = drainer.drain_destination(
+                    spool.destination_dir(legacy),
+                    cfg_a,
+                    once=True,
+                    client=bigquery_rest.BigQueryRestClient(
+                        api_base=self.server.base_url, env=self.base_env
+                    ),
+                    ignore_backoff=True,
+                )
+                self.assertEqual(stats["rows_sent"], 1, stats)
+                self.assertEqual(len(self.server.created_tables), 1)
+                created = self.server.created_tables[0]
+                self.assertEqual(created["tableReference"]["tableId"], table)
+                self.assertEqual(created["timePartitioning"].get("expirationMs"), expected_ms)
+
+        # 2. Outbox replay follows the same rule.
+        base_dest = {
+            "project": "demo-gcp-proj",
+            "dataset": "agent_analytics",
+            "location": "US",
+            "auto_create_table": True,
+        }
+        other = state._build_outbox_target_cfg(
+            cfg_a, {"destination": dict(base_dest, table="archive_events")}
+        )
+        self.assertFalse(hasattr(other, "partition_expiration_days"))
+        same = state._build_outbox_target_cfg(
+            cfg_a, {"destination": dict(base_dest, table="agent_events")}
+        )
+        self.assertEqual(same.partition_expiration_days, 1)
+        explicit = state._build_outbox_target_cfg(
+            cfg_a,
+            {"destination": dict(base_dest, table="archive_events", partition_expiration_days=7)},
+        )
+        self.assertEqual(explicit.partition_expiration_days, 7)
+
+        # 3. `flush --all` from a workspace whose project rule sets 1-day retention.
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {},
+                "projects": {
+                    str(self.workspace): {
+                        "enabled": True,
+                        "gcp_project": "demo-gcp-proj",
+                        "dataset": "agent_analytics",
+                        "table": "agent_events",
+                        "partition_expiration_days": 1,
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        for table in ("archive_events", "agent_events"):
+            spool.enqueue_rows(
+                _legacy_cfg(table, self.spool_dir),
+                [{"event_id": f"evt-flush-{table}", "event_type": "AGENT_START"}],
+            )
+        self.server.requests.clear()
+        self.server.created_tables.clear()
+        self.server.table_status = 404
+        # Per destination: insertAll 404, tables.insert, then insertAll 200.
+        self.server.insert_status_queue = [
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.first"),
+            (200, ""),
+            (404, "Not found: Table demo-gcp-proj:agent_analytics.second"),
+        ]
+        proc = self._run_cli([
+            "flush",
+            "--all",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--json",
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        created_ms = {
+            t["tableReference"]["tableId"]: t["timePartitioning"].get("expirationMs")
+            for t in self.server.created_tables
+        }
+        self.assertEqual(created_ms, {"archive_events": None, "agent_events": "86400000"})
+
+    def test_workspace_alias_entry_updated_in_place_and_preview_matches_apply(self) -> None:
+        alias_ws = self.home / "work" / "alias-svc"
+        alias_ws.mkdir(parents=True)
+        alias_key = "~/work/alias-svc"
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {},
+                "projects": {
+                    alias_key: {
+                        "enabled": True,
+                        "gcp_project": "alias-proj-1",
+                        "dataset": "alias_ds",
+                        "table": "alias_tbl",
+                        "agy_project": "alias-svc",
+                        "auto_create_table": False,
+                        "partition_expiration_days": 45,
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        def _run(dry_run: bool) -> dict[str, Any]:
+            rc, payload, lines = init_wizard.run_init_wizard(
+                workspace=alias_ws,
+                config_path=self.config_path,
+                plugin_root=_PLUGIN_ROOT,
+                dataset="alias_ds_v2",
+                non_interactive=True,
+                skip_doctor=True,
+                skip_smoke=True,
+                dry_run=dry_run,
+                env=self.base_env,
+            )
+            self.assertEqual(rc, 0, lines)
+            self.assertFalse(
+                any("copies settings" in w for w in payload["warnings"]), payload["warnings"]
+            )
+            return payload
+
+        def _without_dry_run(effective: dict[str, Any]) -> dict[str, Any]:
+            return {k: v for k, v in effective.items() if k != "dry_run"}
+
+        preview = _run(True)
+        self.assertFalse(preview["config_written"])
+        applied = _run(False)
+        self.assertTrue(applied["config_written"])
+        self.assertEqual(_without_dry_run(preview["effective"]), _without_dry_run(applied["effective"]))
+        self.assertEqual(preview["entry"], applied["entry"])
+        self.assertIs(applied["effective"]["auto_create_table"], False)
+        self.assertEqual(applied["effective"]["partition_expiration_days"], 45)
+        self.assertEqual(applied["effective"]["dataset"], "alias_ds_v2")
+        self.assertEqual(applied["effective"]["gcp_project"], "alias-proj-1")
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(saved["projects"]), {alias_key})
+        alias_entry = saved["projects"][alias_key]
+        self.assertEqual(alias_entry["dataset"], "alias_ds_v2")
+        self.assertIs(alias_entry["auto_create_table"], False)
+        self.assertEqual(alias_entry["partition_expiration_days"], 45)
+
+        # Re-running is idempotent and still never adds a second key.
+        _run(False)
+        self.assertEqual(json.loads(self.config_path.read_text(encoding="utf-8")), saved)
+
+    def test_new_workspace_entry_under_parent_rule_copies_parent_settings_and_warns(self) -> None:
+        child_ws = self.home / "work" / "child-svc"
+        child_ws.mkdir(parents=True)
+        parent_key = "~/work"
+        canary = "CANARY-PARENT-CMD-3c9d"
+        parent_rule = {
+            "enabled": True,
+            "gcp_project": "parent-proj-1",
+            "dataset": "parent_ds",
+            "auto_create_table": False,
+            "access_token_command": ["printf", canary],
+        }
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({"version": 1, "defaults": {}, "projects": {parent_key: parent_rule}}),
+            encoding="utf-8",
+        )
+
+        def _run(dry_run: bool) -> dict[str, Any]:
+            rc, payload, lines = init_wizard.run_init_wizard(
+                workspace=child_ws,
+                config_path=self.config_path,
+                plugin_root=_PLUGIN_ROOT,
+                dataset="child_ds",
+                non_interactive=True,
+                skip_doctor=True,
+                skip_smoke=True,
+                dry_run=dry_run,
+                env=self.base_env,
+            )
+            self.assertEqual(rc, 0, lines)
+            return payload
+
+        preview = _run(True)
+        applied = _run(False)
+        for payload in (preview, applied):
+            self.assertIs(payload["effective"]["auto_create_table"], False)
+            copy_warnings = [
+                w for w in payload["warnings"] if "copies settings from parent project rule" in w
+            ]
+            self.assertEqual(len(copy_warnings), 1, payload["warnings"])
+            self.assertIn(parent_key, copy_warnings[0])
+            self.assertIn("access_token_command", copy_warnings[0])
+            self.assertIn("auto_create_table", copy_warnings[0])
+            self.assertNotIn(canary, json.dumps(payload))
+            self.assertNotIn("access_token_command", payload["entry"])
+        self.assertEqual(
+            {k: v for k, v in preview["effective"].items() if k != "dry_run"},
+            {k: v for k, v in applied["effective"].items() if k != "dry_run"},
+        )
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["projects"][parent_key], parent_rule)
+        child_entry = saved["projects"][str(child_ws)]
+        self.assertEqual(child_entry["access_token_command"], ["printf", canary])
+        self.assertIs(child_entry["auto_create_table"], False)
+        self.assertEqual(child_entry["gcp_project"], "parent-proj-1")
+        self.assertEqual(child_entry["dataset"], "child_ds")
+
+    def test_init_refuses_workspace_entry_that_another_rule_would_shadow(self) -> None:
+        if os.name == "nt":
+            self.skipTest("uses a POSIX symlink as a project rule key")
+        link = self.root / "links" / "deep" / "nested" / "work-link"
+        link.parent.mkdir(parents=True)
+        try:
+            os.symlink(str(self.workspace.parent), str(link), target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        # The deeper key names the workspace's parent, so it outranks a workspace entry.
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {},
+                "projects": {
+                    str(link): {
+                        "enabled": True,
+                        "gcp_project": "link-proj-1",
+                        "dataset": "link_ds",
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        original = self.config_path.read_bytes()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                with self.assertRaises(ValueError) as ctx:
+                    init_wizard.run_init_wizard(
+                        workspace=self.workspace,
+                        config_path=self.config_path,
+                        plugin_root=_PLUGIN_ROOT,
+                        gcp_project="demo-gcp-proj",
+                        non_interactive=True,
+                        skip_doctor=True,
+                        skip_smoke=True,
+                        dry_run=dry_run,
+                        env=self.base_env,
+                    )
+                self.assertIn("would be shadowed", str(ctx.exception))
+                self.assertEqual(self.config_path.read_bytes(), original)
+                self.assertEqual(self.server.requests, [])
+
+    def test_non_interactive_init_never_saves_environment_overrides(self) -> None:
+        stored_defaults = {
+            "enabled": True,
+            "gcp_project": "stored-proj-1",
+            "dataset": "stored_ds",
+            "table": "stored_tbl",
+            "privacy_mode": "metadata_only",
+        }
+        env_over = dict(
+            self.base_env,
+            GOOGLE_CLOUD_PROJECT="dev-only",
+            BQAA_PRIVACY_MODE="full",
+            BQAA_DATASET="env_only_ds",
+        )
+
+        def _write_stored() -> None:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            self.config_path.write_text(
+                json.dumps({"version": 1, "defaults": dict(stored_defaults), "projects": {}}),
+                encoding="utf-8",
+            )
+
+        # 1. --global keeps the saved defaults; the environment is only reported.
+        _write_stored()
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            is_global=True,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=env_over,
+        )
+        self.assertEqual(rc, 0, lines)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["defaults"], stored_defaults)
+        self.assertEqual(payload["effective"]["gcp_project"], "dev-only")
+        self.assertTrue(
+            any("Effective gcp_project is 'dev-only'" in w for w in payload["warnings"]),
+            payload["warnings"],
+        )
+
+        # 2. A workspace entry takes the saved values and no privacy_mode.
+        _write_stored()
+        rc2, payload2, lines2 = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=env_over,
+        )
+        self.assertEqual(rc2, 0, lines2)
+        entry = json.loads(self.config_path.read_text(encoding="utf-8"))["projects"][
+            str(self.workspace)
+        ]
+        self.assertEqual(
+            (entry["gcp_project"], entry["dataset"], entry["table"]),
+            ("stored-proj-1", "stored_ds", "stored_tbl"),
+        )
+        self.assertNotIn("privacy_mode", entry)
+        self.assertNotIn("privacy_mode", payload2["entry"])
+        self.assertEqual(payload2["effective"]["gcp_project"], "stored-proj-1")
+        self.assertEqual(payload2["effective"]["dataset"], "stored_ds")
+
+        # 3. Nothing saved and only the environment names a project: --project is required.
+        env_only = dict(self.base_env, GOOGLE_CLOUD_PROJECT="dev-only")
+        for is_global in (True, False):
+            with self.subTest(is_global=is_global):
+                fresh = self.root / f"env_only_{int(is_global)}" / "bqaa.json"
+                with self.assertRaises(ValueError) as ctx:
+                    init_wizard.run_init_wizard(
+                        workspace=self.workspace,
+                        config_path=fresh,
+                        plugin_root=_PLUGIN_ROOT,
+                        is_global=is_global,
+                        non_interactive=True,
+                        skip_doctor=True,
+                        skip_smoke=True,
+                        env=env_only,
+                    )
+                self.assertIn("--project", str(ctx.exception))
+                self.assertFalse(fresh.parent.exists())
+        fresh_cli = self.root / "env_only_cli" / "bqaa.json"
+        proc = self._run_cli(
+            [
+                "init",
+                "--config", str(fresh_cli),
+                "--workspace", str(self.workspace),
+                "--non-interactive",
+                "--skip-doctor",
+                "--skip-smoke",
+                "--json",
+            ],
+            env=env_only,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+        self.assertIn("--project", json.loads(proc.stdout)["error"])
+        self.assertFalse(fresh_cli.parent.exists())
+
+        # 4. An environment privacy mode applies but is not saved, in either scope.
+        for is_global in (False, True):
+            with self.subTest(env_privacy_global=is_global):
+                fresh_priv = self.root / f"env_privacy_{int(is_global)}" / "bqaa.json"
+                rc4, payload4, lines4 = init_wizard.run_init_wizard(
+                    workspace=self.workspace,
+                    config_path=fresh_priv,
+                    plugin_root=_PLUGIN_ROOT,
+                    gcp_project="demo-gcp-proj",
+                    is_global=is_global,
+                    non_interactive=True,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    env=dict(self.base_env, BQAA_PRIVACY_MODE="metadata_only"),
+                )
+                self.assertEqual(rc4, 0, lines4)
+                saved4 = json.loads(fresh_priv.read_text(encoding="utf-8"))
+                entry4 = (
+                    saved4["defaults"] if is_global else saved4["projects"][str(self.workspace)]
+                )
+                self.assertNotIn("privacy_mode", entry4)
+                self.assertNotIn("privacy_mode", payload4["entry"])
+                self.assertEqual(payload4["effective"]["privacy_mode"], "metadata_only")
+        self.assertEqual(self.server.requests, [])
+
+    def test_invalid_effective_environment_fails_closed_before_any_write_or_http(self) -> None:
+        bad_retention_env = dict(self.base_env, BQAA_PARTITION_EXPIRATION_DAYS="30d")
+        bad_dataset_env = dict(self.base_env, BQAA_DATASET="bad name")
+        cases: list[tuple[dict[str, str], bool, str | None, str]] = []
+        for is_global in (True, False):
+            # A valid --partition-expiration-days does not hide the invalid variable.
+            for flag in (None, "30"):
+                cases.append(
+                    (bad_retention_env, is_global, flag, "Ignored BQAA_PARTITION_EXPIRATION_DAYS")
+                )
+        cases.append((bad_dataset_env, True, None, "Effective dataset"))
+        for idx, (run_env, is_global, flag, needle) in enumerate(cases):
+            for dry_run in (True, False):
+                with self.subTest(case=idx, dry_run=dry_run):
+                    cfg_path = self.root / f"bad_env_{idx}_{int(dry_run)}" / "bqaa.json"
+                    with self.assertRaises(ValueError) as ctx:
+                        init_wizard.run_init_wizard(
+                            workspace=self.workspace,
+                            config_path=cfg_path,
+                            plugin_root=_PLUGIN_ROOT,
+                            gcp_project="demo-gcp-proj",
+                            dataset="agent_analytics",
+                            table="agent_events",
+                            partition_expiration_days=flag,
+                            is_global=is_global,
+                            non_interactive=True,
+                            dry_run=dry_run,
+                            env=run_env,
+                        )
+                    self.assertIn(needle, str(ctx.exception))
+                    self.assertFalse(cfg_path.parent.exists())
+                    self.assertEqual(self.server.requests, [])
+
+        # A workspace entry's dataset overrides BQAA_DATASET, so project scope succeeds.
+        ok_path = self.root / "bad_env_project_ok" / "bqaa.json"
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=ok_path,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=bad_dataset_env,
+        )
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(payload["effective"]["dataset"], "agent_analytics")
+
+        for run_env, needle, scope_args in (
+            (bad_retention_env, "Ignored BQAA_PARTITION_EXPIRATION_DAYS", []),
+            (bad_dataset_env, "Effective dataset", ["--global"]),
+        ):
+            with self.subTest(cli=needle):
+                cli_path = self.root / f"bad_env_cli_{len(scope_args)}" / "bqaa.json"
+                proc = self._run_cli(
+                    [
+                        "init",
+                        *scope_args,
+                        "--config", str(cli_path),
+                        "--workspace", str(self.workspace),
+                        "--project", "demo-gcp-proj",
+                        "--non-interactive",
+                        "--json",
+                    ],
+                    env=run_env,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+                cli_payload = json.loads(proc.stdout)
+                self.assertFalse(cli_payload["ok"])
+                self.assertIn(needle, cli_payload["error"])
+                self.assertFalse(cli_path.parent.exists())
+        self.assertEqual(self.server.requests, [])
+
+    def test_drainer_does_not_forward_retention_through_kwargs_only_wrapper(self) -> None:
+        class _LegacyClient:
+            def __init__(self) -> None:
+                self.seen: list[str] = []
+
+            def insert_rows(
+                self,
+                project: str,
+                dataset: str,
+                table: str,
+                rows: list[dict[str, Any]],
+                *,
+                auto_create_table: bool = True,
+            ) -> Any:
+                del project, dataset, table, auto_create_table
+                self.seen.extend(str(row["event_id"]) for row in rows)
+                return bigquery_rest.InsertOutcome(kind="ok", status_code=200)
+
+        class _KwargsWrapper:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def insert_rows(self, *args: Any, **kwargs: Any) -> Any:
+                return self._inner.insert_rows(*args, **kwargs)
+
+        self.assertFalse(
+            drainer._client_accepts_partition_expiration(_KwargsWrapper(_LegacyClient()))
+        )
+        self.assertTrue(
+            drainer._client_accepts_partition_expiration(
+                bigquery_rest.BigQueryRestClient(api_base=self.server.base_url, env=self.base_env)
+            )
+        )
+        for retention in (None, 30):
+            with self.subTest(retention=retention):
+                cfg = config.ResolvedConfig(
+                    enabled=True,
+                    gcp_project="demo-gcp-proj",
+                    dataset="agent_analytics",
+                    table="agent_events",
+                    spool_dir=str(self.root / f"kwargs_wrapper_spool_{retention}"),
+                    partition_expiration_days=retention,
+                )
+                spool.enqueue_rows(
+                    cfg, [{"event_id": f"evt-kwargs-{retention}", "event_type": "AGENT_START"}]
+                )
+                legacy = _LegacyClient()
+                stats = drainer.drain_destination(
+                    spool.destination_dir(cfg),
+                    cfg,
+                    once=True,
+                    client=_KwargsWrapper(legacy),
+                    ignore_backoff=True,
+                )
+                self.assertEqual(stats["rows_sent"], 1, stats)
+                self.assertEqual(legacy.seen, [f"evt-kwargs-{retention}"])
+        self.assertEqual(self.server.requests, [])
+
+    def test_temp_directory_env_does_not_trust_user_symlink_in_config_path(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX symlink ownership check")
+        real_config = self.root / "real_config"
+        real_config.mkdir()
+        (self.home / ".gemini").mkdir()
+        link = self.home / ".gemini" / "config"
+        try:
+            os.symlink(str(real_config), str(link), target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable: {exc}")
+        (link / "tmp").mkdir()
+        env = dict(
+            self.base_env,
+            TMPDIR=str(link / "tmp"),
+            TEMP=str(link / "tmp"),
+            TMP=str(link / "tmp"),
+        )
+        self.assertNotIn(link, init_wizard._trusted_system_ancestors(env))
+        modes = (False, True) if init_wizard._supports_dir_fd_atomic() else (False,)
+        for atomic in modes:
+            with self.subTest(atomic=atomic):
+                with mock.patch.object(
+                    init_wizard, "_supports_dir_fd_atomic", return_value=atomic
+                ):
+                    with self.assertRaises(OSError) as ctx:
+                        init_wizard.write_init_config(
+                            link / "bqaa.json",
+                            workspace=self.workspace,
+                            is_global=True,
+                            gcp_project="demo-gcp-proj",
+                            dataset="agent_analytics",
+                            table="agent_events",
+                            agy_project="antigravity",
+                            privacy_mode=None,
+                            partition_expiration_days=None,
+                            env=env,
+                        )
+                self.assertIn("symlink", str(ctx.exception))
+        with self.assertRaises(OSError):
+            init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=link / "bqaa.json",
+                plugin_root=_PLUGIN_ROOT,
+                gcp_project="demo-gcp-proj",
+                is_global=True,
+                non_interactive=True,
+                env=env,
+            )
+        self.assertEqual(sorted(p.name for p in real_config.iterdir()), ["tmp"])
+        self.assertEqual(self.server.requests, [])
+
+    def test_drive_relative_parent_segments_are_refused(self) -> None:
+        for raw in (
+            "C:..\\profiles\\conf.json",
+            "C:../x/bqaa.json",
+            "c:..",
+            "profiles\\D:..\\bqaa.json",
+        ):
+            with self.subTest(raw=raw):
+                self.assertTrue(init_wizard._has_parent_traversal_segment(raw))
+                with self.assertRaises(ValueError):
+                    init_wizard._normalize_safe_config_path(Path(raw), env=self.base_env)
+        for raw in (
+            "C:\\Users\\me\\bqaa.json",
+            "C:..x\\bqaa.json",
+            "dir\\a..b\\bqaa.json",
+            "C:bqaa.json",
+        ):
+            with self.subTest(raw=raw):
+                self.assertFalse(init_wizard._has_parent_traversal_segment(raw))
+        with self.assertRaises(ValueError) as ctx:
+            init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=Path("C:..\\profiles\\conf.json"),
+                plugin_root=_PLUGIN_ROOT,
+                gcp_project="demo-gcp-proj",
+                non_interactive=True,
+                env=self.base_env,
+            )
+        self.assertIn("traversal", str(ctx.exception))
+        self.assertEqual(self.server.requests, [])
+
+    def test_config_writes_refuse_output_above_1_mib_and_leave_file_unchanged(self) -> None:
+        cap = init_wizard._MAX_CONFIG_BYTES
+        # A compact file just under the cap grows past it once re-serialized.
+        cfg_dir = self.root / "near_cap"
+        cfg_dir.mkdir()
+        near_cap = cfg_dir / "bqaa.json"
+        skeleton: dict[str, Any] = {"version": 1, "defaults": {"tags": {"blob": ""}}, "projects": {}}
+        compact_overhead = len(json.dumps(skeleton, separators=(",", ":")).encode("utf-8"))
+        skeleton["defaults"]["tags"]["blob"] = "x" * (cap - 16 - compact_overhead)
+        raw = json.dumps(skeleton, separators=(",", ":")).encode("utf-8")
+        self.assertEqual(len(raw), cap - 16)
+        near_cap.write_bytes(raw)
+        modes = (False, True) if init_wizard._supports_dir_fd_atomic() else (False,)
+        for atomic in modes:
+            for is_global in (True, False):
+                with self.subTest(atomic=atomic, is_global=is_global):
+                    with mock.patch.object(
+                        init_wizard, "_supports_dir_fd_atomic", return_value=atomic
+                    ):
+                        with self.assertRaises(ValueError) as ctx:
+                            init_wizard.write_init_config(
+                                near_cap,
+                                workspace=self.workspace,
+                                is_global=is_global,
+                                gcp_project="demo-gcp-proj",
+                                dataset="agent_analytics",
+                                table="agent_events",
+                                agy_project="payments-service",
+                                privacy_mode=None,
+                                partition_expiration_days=None,
+                                env=self.base_env,
+                            )
+                    self.assertIn("larger than 1 MiB", str(ctx.exception))
+                    self.assertEqual(near_cap.read_bytes(), raw)
+                    self.assertEqual(sorted(p.name for p in cfg_dir.iterdir()), ["bqaa.json"])
+        with self.assertRaises(ValueError) as run_ctx:
+            init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=near_cap,
+                plugin_root=_PLUGIN_ROOT,
+                gcp_project="demo-gcp-proj",
+                non_interactive=True,
+                env=self.base_env,
+            )
+        self.assertIn("larger than 1 MiB", str(run_ctx.exception))
+        self.assertEqual(near_cap.read_bytes(), raw)
+        self.assertEqual(self.server.requests, [])
+
+        # Exact serializer boundary: cap bytes are accepted, cap + 1 are refused.
+        overhead = len(init_wizard._serialize_config_payload({"blob": ""}, near_cap))
+        self.assertEqual(
+            len(init_wizard._serialize_config_payload({"blob": "x" * (cap - overhead)}, near_cap)),
+            cap,
+        )
+        with self.assertRaises(ValueError):
+            init_wizard._serialize_config_payload({"blob": "x" * (cap - overhead + 1)}, near_cap)
+
+    def test_smoke_table_created_reports_only_a_2xx_table_create(self) -> None:
+        for skip_doctor in (False, True):
+            for create_status, expected in ((200, True), (409, False)):
+                with self.subTest(skip_doctor=skip_doctor, create_status=create_status):
+                    self.server.requests.clear()
+                    self.server.created_tables.clear()
+                    self.server.table_status = 404
+                    self.server.create_table_status = create_status
+                    # Without the doctor, the first insertAll finds no table and auto-creates it.
+                    self.server.insert_status_queue = (
+                        [(404, "Not found: Table demo-gcp-proj:agent_analytics.agent_events")]
+                        if skip_doctor
+                        else []
+                    )
+                    cfg_path = self.root / f"smoke_created_{int(skip_doctor)}_{create_status}" / "bqaa.json"
+                    rc, payload, lines = init_wizard.run_init_wizard(
+                        workspace=self.workspace,
+                        config_path=cfg_path,
+                        plugin_root=_PLUGIN_ROOT,
+                        gcp_project="demo-gcp-proj",
+                        dataset="agent_analytics",
+                        table="agent_events",
+                        non_interactive=True,
+                        skip_doctor=skip_doctor,
+                        env=self.base_env,
+                        sleep_fn=lambda _s: None,
+                    )
+                    self.assertEqual(rc, 0, lines)
+                    self.assertTrue(payload["smoke"]["ok"], payload["smoke"])
+                    self.assertTrue(payload["smoke"]["sent"])
+                    self.assertIs(payload["smoke"]["table_created"], expected)
+                    table_posts = [
+                        r for r in self.server.requests
+                        if r[0] == "POST" and r[1].endswith("/tables")
+                    ]
+                    self.assertEqual(len(table_posts), 1)
+
+    def test_insert_rows_validates_explicit_retention_before_any_request(self) -> None:
+        client = bigquery_rest.BigQueryRestClient(api_base=self.server.base_url, env=self.base_env)
+        row = {"event_id": "evt-eager-1", "event_type": "AGENT_START"}
+        for bad in (0, -1, 36_501, True, "30", 1.5):
+            for rows in ([], [row]):
+                with self.subTest(bad=bad, rows=len(rows)):
+                    with self.assertRaises(ValueError):
+                        client.insert_rows(
+                            "demo-gcp-proj",
+                            "agent_analytics",
+                            "agent_events",
+                            rows,
+                            partition_expiration_days=bad,
+                        )
+        self.assertEqual(self.server.requests, [])
+        for good in (None, 30):
+            outcome = client.insert_rows(
+                "demo-gcp-proj",
+                "agent_analytics",
+                "agent_events",
+                [],
+                partition_expiration_days=good,
+            )
+            self.assertEqual(outcome.kind, "ok")
+        self.assertEqual(self.server.requests, [])
+
+    def test_ensure_drainer_forwards_destination_and_retention_to_detached_drainer(self) -> None:
+        spool_dir = self.root / "forward_spool"
+        cfg_30 = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="ws-proj-1",
+            dataset="ws_ds",
+            table="ws_tbl",
+            spool_dir=str(spool_dir),
+            auto_create_table=False,
+            partition_expiration_days=30,
+        )
+        cfg_none = config.ResolvedConfig(
+            enabled=True,
+            gcp_project="demo-gcp-proj",
+            dataset="agent_analytics",
+            table="agent_events",
+            spool_dir=str(spool_dir),
+            auto_create_table=True,
+            partition_expiration_days=None,
+        )
+        captured: list[tuple[list[str], dict[str, str]]] = []
+
+        def _fake_popen(cmd: Any, **kwargs: Any) -> Any:
+            captured.append(([str(c) for c in cmd], dict(kwargs.get("env") or {})))
+            return mock.MagicMock()
+
+        stale = {
+            "BQAA_PROJECT_ID": "stale-proj-1",
+            "BQAA_DATASET": "stale_ds",
+            "BQAA_TABLE": "stale_tbl",
+            "BQAA_AUTO_CREATE_TABLE": "true",
+            "BQAA_PARTITION_EXPIRATION_DAYS": "7",
+        }
+        with mock.patch.dict(os.environ, stale, clear=False):
+            with mock.patch.object(drainer.subprocess, "Popen", side_effect=_fake_popen):
+                self.assertTrue(drainer.ensure_drainer(cfg_30))
+                self.assertTrue(drainer.ensure_drainer(cfg_none))
+        self.assertEqual(len(captured), 2)
+        cmd_30, env_30 = captured[0]
+        self.assertEqual(cmd_30[cmd_30.index("--partition-expiration-days") + 1], "30")
+        self.assertEqual(env_30["BQAA_PROJECT_ID"], "ws-proj-1")
+        self.assertEqual(env_30["BQAA_DATASET"], "ws_ds")
+        self.assertEqual(env_30["BQAA_TABLE"], "ws_tbl")
+        self.assertEqual(env_30["BQAA_AUTO_CREATE_TABLE"], "false")
+        self.assertEqual(env_30["BQAA_PARTITION_EXPIRATION_DAYS"], "30")
+        cmd_none, env_none = captured[1]
+        self.assertEqual(cmd_none[cmd_none.index("--partition-expiration-days") + 1], "none")
+        self.assertEqual(env_none["BQAA_PROJECT_ID"], "demo-gcp-proj")
+        self.assertEqual(env_none["BQAA_AUTO_CREATE_TABLE"], "true")
+        self.assertNotIn("BQAA_PARTITION_EXPIRATION_DAYS", env_none)
+
+        # The drainer applies a forwarded value (or a forwarded clear) over the file.
+        cfg_file = self.root / "drainer_forward_cfg" / "bqaa.json"
+        cfg_file.parent.mkdir(parents=True)
+        cfg_file.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {
+                    "enabled": True,
+                    "gcp_project": "demo-gcp-proj",
+                    "dataset": "agent_analytics",
+                    "partition_expiration_days": 90,
+                },
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        common: dict[str, Any] = {
+            "config_path": str(cfg_file),
+            "http_timeout": None,
+            "max_retry_age": None,
+            "batch_size": None,
+            "max_batch_bytes": None,
+        }
+        drainer_env = {
+            "BQAA_SPOOL_DIR": str(self.root / "forward_drainer_spool"),
+            "BQAA_STATE_DIR": str(self.root / "forward_drainer_state"),
+        }
+        with mock.patch.dict(os.environ, drainer_env, clear=False):
+            os.environ.pop("BQAA_PARTITION_EXPIRATION_DAYS", None)
+            self.assertEqual(
+                drainer._load_drainer_config(partition_expiration_days=30, **common).partition_expiration_days,
+                30,
+            )
+            self.assertIsNone(
+                drainer._load_drainer_config(partition_expiration_days=None, **common).partition_expiration_days
+            )
+            self.assertEqual(drainer._load_drainer_config(**common).partition_expiration_days, 90)
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as exit_ctx:
+                drainer.main([
+                    "--dest-dir", str(self.root / "unused_dest"),
+                    "--partition-expiration-days", "30d",
+                ])
+        self.assertEqual(exit_ctx.exception.code, 2)
+        for token in ("none", "", "OFF"):
+            self.assertIsNone(drainer._parse_retention_flag(token))
+        self.assertEqual(drainer._parse_retention_flag("45"), 45)
+        with self.assertRaises(drainer.argparse.ArgumentTypeError):
+            drainer._parse_retention_flag("0")
+
+    def test_init_privacy_mode_choices_plugin_data_advisory_and_recovery_docs(self) -> None:
+        parser = bqaa_agy.build_parser()
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as exit_ctx:
+                parser.parse_args(
+                    ["init", "--workspace", str(self.workspace), "--privacy-mode", "bogus"]
+                )
+        self.assertEqual(exit_ctx.exception.code, 2)
+        for mode in ("full", "metadata_only"):
+            parsed = parser.parse_args(
+                ["init", "--workspace", str(self.workspace), "--privacy-mode", mode]
+            )
+            self.assertEqual(parsed.privacy_mode, mode)
+
+        def _run(info: dict[str, Any]) -> tuple[int, dict[str, Any], list[str]]:
+            return init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=self.config_path,
+                plugin_root=_PLUGIN_ROOT,
+                gcp_project="demo-gcp-proj",
+                non_interactive=True,
+                dry_run=True,
+                skip_smoke=True,
+                env=self.base_env,
+                plugin_data_info=info,
+            )
+
+        rc, payload, lines = _run({
+            "path": "/data/a",
+            "source": "discovered_ambiguous",
+            "candidates": ["/data/a", "/data/b"],
+        })
+        self.assertEqual(rc, 0, lines)
+        self.assertTrue(payload["doctor"]["ok"])
+        advisories = [c for c in payload["doctor"]["checks"] if c["name"] == "plugin_data_discovery"]
+        self.assertEqual(len(advisories), 1)
+        self.assertTrue(advisories[0]["advisory"])
+        self.assertIn("Multiple host plugin data directories found (2)", advisories[0]["detail"])
+        self.assertTrue(any("[WARN] plugin_data_discovery" in line for line in lines), lines)
+
+        rc1, payload1, lines1 = _run({"path": "/data/a", "source": "discovered", "candidates": ["/data/a"]})
+        self.assertEqual(rc1, 0, lines1)
+        self.assertFalse(
+            any(c["name"] == "plugin_data_discovery" for c in payload1["doctor"]["checks"])
+        )
+        self.assertEqual(self.server.requests, [])
+
+        for doc in (_PLUGIN_ROOT / "skills" / "bqaa-setup" / "SKILL.md", _PLUGIN_ROOT / "README.md"):
+            with self.subTest(doc=doc.name):
+                text = doc.read_text(encoding="utf-8")
+                self.assertIn("saves the config before", text)
+                self.assertIn("check again with `doctor --live`", text)
 
 
 if __name__ == "__main__":
