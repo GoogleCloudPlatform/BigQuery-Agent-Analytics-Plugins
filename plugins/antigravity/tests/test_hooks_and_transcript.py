@@ -1079,6 +1079,287 @@ class TestParityAndTranscript(unittest.TestCase):
     with self.assertRaises(PermissionError):
       transcript.iter_transcript_steps(link_path, offset=0)
 
+  def test_unterminated_final_line_deferred_by_default_and_read_on_request(self) -> None:
+    tpath = self.root / "no_trailing_newline.jsonl"
+    line1 = json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "hi"})
+    line2 = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "yo"})
+    tpath.write_bytes((line1 + "\n" + line2).encode("utf-8"))
+    size = tpath.stat().st_size
+    off_line1 = len((line1 + "\n").encode("utf-8"))
+
+    # Live tails (the default) still leave a line the writer has not terminated.
+    for max_bytes in (262_144, 0, 16):
+      steps, off, _ = transcript.iter_transcript_steps(tpath, offset=0, max_bytes=max_bytes)
+      self.assertEqual([s["step_index"] for s in steps], [0], max_bytes)
+      self.assertEqual(off, off_line1, max_bytes)
+
+    # The hook tail does not opt in, so it keeps waiting for the newline.
+    hook_state: dict = {}
+
+    def _hook_tail() -> list[dict]:
+      return hook_entrypoint._tail_transcript_into_state(
+          hook_state,
+          str(tpath),
+          str(self.root / "tail_state"),
+          state_mod=state,
+          transcript_mod=transcript,
+          drain_all=True,
+      )
+
+    self.assertEqual([s["step_index"] for s in _hook_tail()], [0])
+    self.assertEqual(hook_state["transcript_offset"], off_line1)
+    self.assertEqual(_hook_tail(), [])
+    self.assertEqual(hook_state["transcript_offset"], off_line1)
+
+    # A static import opts in: the complete final object is returned and consumed.
+    for max_bytes in (262_144, 0, 16):
+      steps, off, ino = transcript.iter_transcript_steps(
+          tpath, offset=0, max_bytes=max_bytes, include_unterminated_eof=True
+      )
+      self.assertEqual([s["step_index"] for s in steps], [0, 1], max_bytes)
+      self.assertEqual(steps[1]["content"], "yo")
+      self.assertEqual(off, size, max_bytes)
+      again, off_again, _ = transcript.iter_transcript_steps(
+          tpath, offset=off, max_bytes=max_bytes, prev_inode=ino, include_unterminated_eof=True
+      )
+      self.assertEqual(again, [])
+      self.assertEqual(off_again, size)
+
+    # Resuming at the live cursor returns just the final line.
+    tail_steps, tail_off, _ = transcript.iter_transcript_steps(
+        tpath, offset=off_line1, include_unterminated_eof=True
+    )
+    self.assertEqual([s["step_index"] for s in tail_steps], [1])
+    self.assertEqual(tail_off, size)
+
+    # A file that is one unterminated line, and CRLF or padded endings.
+    single = self.root / "single_line.jsonl"
+    single.write_bytes(line1.encode("utf-8"))
+    self.assertEqual(transcript.iter_transcript_steps(single, offset=0)[:2], ([], 0))
+    single_steps, single_off, _ = transcript.iter_transcript_steps(
+        single, offset=0, include_unterminated_eof=True
+    )
+    self.assertEqual([s["step_index"] for s in single_steps], [0])
+    self.assertEqual(single_off, single.stat().st_size)
+
+    padded = self.root / "padded.jsonl"
+    padded.write_bytes((line1 + "\r\n" + line2 + " \r").encode("utf-8"))
+    padded_steps, padded_off, _ = transcript.iter_transcript_steps(
+        padded, offset=0, include_unterminated_eof=True
+    )
+    self.assertEqual([s["step_index"] for s in padded_steps], [0, 1])
+    self.assertEqual(padded_off, padded.stat().st_size)
+
+    # Once the writer finishes the line, the live tail emits it exactly once.
+    with open(tpath, "ab") as fh:
+      fh.write(b"\n")
+    self.assertEqual([s["step_index"] for s in _hook_tail()], [1])
+    self.assertEqual(hook_state["transcript_offset"], size + 1)
+    self.assertEqual(_hook_tail(), [])
+
+  def test_unterminated_eof_option_skips_partial_chunks_and_incomplete_tails(self) -> None:
+    def _drain(path: Path, max_bytes: int) -> tuple[list[dict], int]:
+      """Reads `path` to the end the way a static import does."""
+      collected: list[dict] = []
+      offset = 0
+      for _ in range(10_000):
+        steps, new_offset, _ = transcript.iter_transcript_steps(
+            path, offset=offset, max_bytes=max_bytes, include_unterminated_eof=True
+        )
+        collected.extend(steps)
+        if new_offset <= offset:
+          return collected, offset
+        offset = new_offset
+      self.fail("iter_transcript_steps did not converge")
+
+    line0 = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "first"})
+    line2 = json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "last"})
+    off_line0 = len((line0 + "\n").encode("utf-8"))
+
+    # A read that stops at max_bytes is not end-of-file: an object-shaped prefix
+    # of a longer line must not be mistaken for a finished final line.
+    chunked = self.root / "chunk_boundary.jsonl"
+    object_prefix = '{"step_index": 1}'
+    chunked.write_bytes(
+        (line0 + "\n" + object_prefix + " not-json-suffix\n" + line2).encode("utf-8")
+    )
+    cut = off_line0 + len(object_prefix)
+    cut_steps, cut_off, _ = transcript.iter_transcript_steps(
+        chunked, offset=0, max_bytes=cut, include_unterminated_eof=True
+    )
+    self.assertEqual([s["step_index"] for s in cut_steps], [0])
+    self.assertEqual(cut_off, off_line0)
+    for max_bytes in (cut, 8, 64, 262_144, 0):
+      drained, end = _drain(chunked, max_bytes)
+      self.assertEqual([s["step_index"] for s in drained], [0, 2], max_bytes)
+      self.assertEqual(end, chunked.stat().st_size, max_bytes)
+
+    # Many lines across many small reads: each step exactly once, the last included.
+    many = self.root / "many_lines.jsonl"
+    many_lines = [
+        json.dumps({"step_index": i, "type": "USER_INPUT", "content": "c" * (i * 7)})
+        for i in range(40)
+    ]
+    many.write_bytes("\n".join(many_lines).encode("utf-8"))
+    for max_bytes in (1, 33, 100, 4096):
+      drained, end = _drain(many, max_bytes)
+      self.assertEqual([s["step_index"] for s in drained], list(range(40)), max_bytes)
+      self.assertEqual(end, many.stat().st_size, max_bytes)
+
+    # Tails that are not a complete JSON object are left unconsumed, without raising.
+    incomplete_tails = {
+        "truncated": line2[:25].encode("utf-8"),
+        "truncated_utf8": '{"step_index": 2, "content": "caf'.encode("utf-8") + b"\xc3",
+        "deeply_nested": b'{"step_index": 2, "content": ' + b"[" * 100_000,
+        "number": b"42",
+        "array": b"[1, 2]",
+        "object_then_garbage": b'{"step_index": 2} trailing',
+        "two_objects": b'{"step_index": 2}{"step_index": 3}',
+        "whitespace": b"   \t",
+    }
+    for label, tail in incomplete_tails.items():
+      with self.subTest(tail=label):
+        tfile = self.root / f"tail_{label}.jsonl"
+        tfile.write_bytes(line0.encode("utf-8") + b"\n" + tail)
+        steps, off, _ = transcript.iter_transcript_steps(
+            tfile, offset=0, include_unterminated_eof=True
+        )
+        self.assertEqual([s["step_index"] for s in steps], [0])
+        self.assertEqual(off, off_line0)
+        drained, end = _drain(tfile, 16)
+        self.assertEqual([s["step_index"] for s in drained], [0])
+        self.assertEqual(end, off_line0)
+
+    # A complete final object parses exactly as it would with its newline.
+    complete_tails = {
+        "plain": line2.encode("utf-8"),
+        "unicode": json.dumps(
+            {"step_index": 2, "content": "caf\u00e9 \u2603"}, ensure_ascii=False
+        ).encode("utf-8"),
+        "invalid_utf8": b'{"step_index": 2, "content": "\xff\xfe"}',
+        "nested": json.dumps(
+            {"step_index": 2, "tool_calls": [{"name": "t", "args": {"k": [1, {"z": None}]}}]}
+        ).encode("utf-8"),
+    }
+    for label, tail in complete_tails.items():
+      with self.subTest(complete_tail=label):
+        bare = self.root / f"bare_{label}.jsonl"
+        bare.write_bytes(line0.encode("utf-8") + b"\n" + tail)
+        terminated = self.root / f"terminated_{label}.jsonl"
+        terminated.write_bytes(line0.encode("utf-8") + b"\n" + tail + b"\n")
+        expected, _, _ = transcript.iter_transcript_steps(terminated, offset=0)
+        self.assertEqual([s["step_index"] for s in expected], [0, 2])
+        got, off, _ = transcript.iter_transcript_steps(
+            bare, offset=0, include_unterminated_eof=True
+        )
+        self.assertEqual(got, expected)
+        self.assertEqual(off, bare.stat().st_size)
+        self.assertEqual(_drain(bare, 16), (expected, bare.stat().st_size))
+
+    # A final line longer than one read but under the single-line cap is returned.
+    long_tail = json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "L" * 3000})
+    long_file = self.root / "long_tail.jsonl"
+    long_file.write_bytes((line0 + "\n" + long_tail).encode("utf-8"))
+    drained, end = _drain(long_file, 256)
+    self.assertEqual([s["step_index"] for s in drained], [0, 1])
+    self.assertEqual(len(drained[1]["content"]), 3000)
+    self.assertEqual(end, long_file.stat().st_size)
+
+    # Past the cap it is skipped like any other oversized line, without stalling.
+    orig_cap = transcript._MAX_SINGLE_LINE_BYTES
+    try:
+      transcript._MAX_SINGLE_LINE_BYTES = 1024
+      drained, end = _drain(long_file, 256)
+    finally:
+      transcript._MAX_SINGLE_LINE_BYTES = orig_cap
+    self.assertEqual([s["step_index"] for s in drained], [0])
+    self.assertEqual(end, off_line0)
+
+    # The symlink refusal is unchanged by the option.
+    link_path = self.root / "symlink_unterminated.jsonl"
+    try:
+      os.symlink(long_file, link_path)
+    except (OSError, NotImplementedError):
+      # Only Windows may lack symlink support; elsewhere a failure is a bug.
+      if os.name != "nt":
+        raise
+      return
+    with self.assertRaises(PermissionError):
+      transcript.iter_transcript_steps(link_path, offset=0, include_unterminated_eof=True)
+
+  def test_transcript_fd_is_binary_so_crlf_offsets_stay_exact(self) -> None:
+    # Windows opens a descriptor in text mode unless asked for binary mode, and a
+    # text-mode read folds CRLF into LF: offsets then fall a byte short per line
+    # and the next tail re-reads the end of the file.
+    lines = [
+        json.dumps({"step_index": i, "type": "USER_INPUT", "content": "c" * i}).encode("utf-8")
+        for i in range(4)
+    ]
+    crlf = self.root / "crlf.jsonl"
+    crlf.write_bytes(lines[0] + b"\r\n" + lines[1] + b"\r\n")
+
+    binary_bit = getattr(os, "O_BINARY", 0)
+    # Off Windows a spare flag bit stands in for O_BINARY and is dropped again
+    # before the real open.
+    fake_bit = 0 if binary_bit else 1 << 30
+    real_open = os.open
+    seen_flags: list[int] = []
+
+    def _recording_open(path, flags, *args, **kwargs):
+      seen_flags.append(flags)
+      return real_open(path, flags & ~fake_bit, *args, **kwargs)
+
+    with mock.patch.object(os, "O_BINARY", binary_bit or fake_bit, create=True):
+      with mock.patch.object(os, "open", _recording_open):
+        steps, off, ino = transcript.iter_transcript_steps(crlf, offset=0)
+    self.assertTrue(seen_flags)
+    self.assertTrue(all(f & (binary_bit or fake_bit) for f in seen_flags), seen_flags)
+    self.assertEqual([s["step_index"] for s in steps], [0, 1])
+    self.assertEqual(off, crlf.stat().st_size)
+
+    # Lines appended later are each read once, from the exact byte offset.
+    with open(crlf, "ab") as fh:
+      fh.write(lines[2] + b"\r\n" + lines[3])
+    live, live_off, _ = transcript.iter_transcript_steps(crlf, offset=off, prev_inode=ino)
+    self.assertEqual([s["step_index"] for s in live], [2])
+    self.assertEqual(live_off, off + len(lines[2]) + 2)
+    last, last_off, _ = transcript.iter_transcript_steps(
+        crlf, offset=live_off, prev_inode=ino, include_unterminated_eof=True
+    )
+    self.assertEqual([s["step_index"] for s in last], [3])
+    self.assertEqual(last_off, crlf.stat().st_size)
+
+  def test_leading_utf8_bom_is_ignored_without_shifting_offsets(self) -> None:
+    # Some Windows tools start a UTF-8 file with a byte-order mark. It must not
+    # cost the first step, and offsets still count every byte on disk.
+    bom = b"\xef\xbb\xbf"
+    line0 = json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "first"}).encode("utf-8")
+    line1 = json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "second"}).encode("utf-8")
+    terminated = self.root / "bom_terminated.jsonl"
+    terminated.write_bytes(bom + line0 + b"\n" + line1 + b"\n")
+    size = terminated.stat().st_size
+    for max_bytes in (262_144, 0, 2):
+      steps, off, _ = transcript.iter_transcript_steps(terminated, offset=0, max_bytes=max_bytes)
+      self.assertEqual([s["step_index"] for s in steps], [0, 1], max_bytes)
+      self.assertEqual(off, size, max_bytes)
+
+    # Resuming after the first line reads the rest normally.
+    first_end = len(bom) + len(line0) + 1
+    steps, off, _ = transcript.iter_transcript_steps(terminated, offset=0, max_bytes=first_end)
+    self.assertEqual(([s["step_index"] for s in steps], off), ([0], first_end))
+    steps, off, _ = transcript.iter_transcript_steps(terminated, offset=off)
+    self.assertEqual(([s["step_index"] for s in steps], off), ([1], size))
+
+    # A file that is one unterminated line: deferred by a live tail, read by an import.
+    single = self.root / "bom_single.jsonl"
+    single.write_bytes(bom + line0)
+    self.assertEqual(transcript.iter_transcript_steps(single, offset=0)[:2], ([], 0))
+    steps, off, _ = transcript.iter_transcript_steps(
+        single, offset=0, include_unterminated_eof=True
+    )
+    self.assertEqual([s["step_index"] for s in steps], [0])
+    self.assertEqual(off, single.stat().st_size)
+
   def test_error_message_denied_tool_vs_llm_error_and_drainer_skip(self) -> None:
     cfg = config.ResolvedConfig(
         enabled=True,
