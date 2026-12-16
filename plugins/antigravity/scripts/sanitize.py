@@ -1670,11 +1670,39 @@ def _cookie_diag_tail_starts(text: str, start: int, stop: int) -> list[int]:
   return out
 
 
+def _cookie_header_name_starts(text: str, start: int, stop: int) -> list[int]:
+  """Returns, in order, the starts of the cookie header names with their
+  colon in `text[start:stop]` (`Cookie:`, `Set-Cookie :`, `set-cookie\t:`)
+  that start a token: at `start`, or after whitespace, a `;` or a `,`.
+  Runs in O(stop - start) time."""
+  out = []
+  p = start
+  while p < stop:
+    if p > start and not (_is_horiz_ws(text[p - 1]) or text[p - 1] in ";,"):
+      p += 1
+      continue
+    n_e = -1
+    for name in ("set-cookie", "cookie"):
+      if text[p : p + len(name)].lower() == name:
+        n_e = p + len(name)
+        break
+    if n_e == -1 or n_e > stop:
+      p += 1
+      continue
+    q = n_e
+    while q < stop and _is_horiz_ws(text[q]):
+      q += 1
+    if q < stop and text[q] == ":":
+      out.append(p)
+    p = max(p + 1, q)
+  return out
+
+
 def _redacted_inline_header_before_cookie_path(
     text: str,
     hdr_e: int,
     stop: int,
-    memo: dict[int, tuple[int, list[int], list[int], list[int]]],
+    memo: dict[int, tuple[int, list[int], list[int], list[int], list[int]]],
 ) -> bool:
   """Returns True when the inline header whose name and colon end at
   `hdr_e` in a request cookie value is not a cookie header, its value is
@@ -1684,15 +1712,20 @@ def _redacted_inline_header_before_cookie_path(
   Path=/billing/1`). A
   first pass leaves such a marker, and the request cookie bounds redact that
   path, so the cookie keeps that header and the path, as with no header
-  inline. A `,` path not spelled `Path` after a diagnostic field that
-  whitespace introduces and before the next `;` belongs to that diagnostic
-  text and does not count (`Path=/ status=403, path=/api`, see
-  `_cookie_diag_tail_starts`).
-  `memo` maps `stop` to where its line was searched from, the starts of
-  such paths from there, the start of the diagnostic field that each one
-  follows that way (-1 for none), and the starts of the paths that follow
-  none, so a line is searched once and the answer does not depend on the
-  order of the calls."""
+  inline. A `,` path spelled as the lowercase diagnostic key `path` after
+  a diagnostic field that whitespace introduces and before the next `;`
+  belongs to that diagnostic text and does not count (`Path=/ status=403,
+  path=/api`, see `_cookie_diag_tail_starts`); any other spelling is a
+  cookie attribute (`PATH`, `pATH`, see `_is_request_cookie_attr_name`).
+  A cookie header after the marker (`[REDACTED] Set-Cookie: b=x;
+  Path=/v1`, which a first `redact_diagnostic` pass leaves when it joins
+  the next cookie header line) starts a list of its own, so no path from
+  it on counts. `memo` maps `stop` to where its line was searched from,
+  the starts of such paths from there, the start of the diagnostic field
+  that each one follows that way (-1 for none), the starts of the paths
+  that follow none, and the starts of the cookie header names from there
+  (see `_cookie_header_name_starts`), so a line is searched once and the
+  answer does not depend on the order of the calls."""
   n_e = hdr_e - 1
   while _is_horiz_ws(text[n_e - 1]):
     n_e -= 1
@@ -1735,7 +1768,7 @@ def _redacted_inline_header_before_cookie_path(
         tail = -1
         if (
             text[ps] == ","
-            and not text.startswith("Path", ns)
+            and text.startswith("path", ns)
             and ti >= 0
             and (si < 0 or tails[ti] > semis[si])
         ):
@@ -1745,15 +1778,176 @@ def _redacted_inline_header_before_cookie_path(
         if tail == -1:
           free.append(ps)
       pm = _COOKIE_PATH_FIELD_RE.search(text, pm.end(), stop)
-    hit = (r, paths, tail_of, free)
+    hit = (r, paths, tail_of, free, _cookie_header_name_starts(text, r, stop))
     memo[stop] = hit
-  paths, tail_of, free = hit[1], hit[2], hit[3]
+  paths, tail_of, free, sibs = hit[1], hit[2], hit[3], hit[4]
+  si = bisect_left(sibs, r)
+  cap = sibs[si] if si < len(sibs) else stop
   i = bisect_left(paths, r)
-  if i == len(paths):
+  if i == len(paths) or paths[i] >= cap:
     return False
   # A diagnostic field before `r` does not count. Past the first path, a
   # path in the same `;` item follows the same field or a later one.
-  return tail_of[i] < r or bisect_left(free, r) < len(free)
+  fi = bisect_left(free, r)
+  return tail_of[i] < r or (fi < len(free) and free[fi] < cap)
+
+
+class _FoldedLineMemo:
+  """What `_folded_lines_go_on` has read of a text for one kind of cookie
+  header. Each key holds the end (`limit`) that lines were read up to and
+  the start of a line. `lines` holds the line's indent, where its text
+  starts after that indent and where it stops (at a line break or
+  `limit`), 1 when it starts or ends with `;` or `,`, else 0, or -1 when it
+  is blank, and where the next line starts (-1 for none before `limit`).
+  `runs` holds, for a line with text, the first line after it that is
+  blank or less indented (-1 for none) and whether a line from it up to
+  there starts or ends with `;` or `,`. `goes_on` holds whether a line goes
+  on as a line right after the inline header would, and `answers` holds
+  the answer for a line and the indent of the cookie header's line."""
+
+  __slots__ = ("lines", "runs", "goes_on", "answers")
+
+  def __init__(self) -> None:
+    self.lines: dict[tuple[int, int], tuple[int, int, int, int, int]] = {}
+    self.runs: dict[tuple[int, int], tuple[int, bool]] = {}
+    self.goes_on: dict[tuple[int, int], bool] = {}
+    self.answers: dict[tuple[int, int, int], bool] = {}
+
+
+def _folded_line(
+    text: str, ln: int, limit: int, memo: _FoldedLineMemo
+) -> tuple[int, int, int, int, int]:
+  """Returns what `memo.lines` holds for the line that starts at `ln`,
+  read up to `limit`, and reads the line once."""
+  key = (limit, ln)
+  hit = memo.lines.get(key)
+  if hit is not None:
+    return hit
+  s = ln
+  while s < limit and _is_horiz_ws(text[s]):
+    s += 1
+  brk = _LINE_BREAK_RE.search(text, s, limit)
+  e = limit if brk is None else brk.start()
+  delim = -1
+  if s < e:
+    t = e
+    while _is_horiz_ws(text[t - 1]):
+      t -= 1
+    delim = int(text[s] in ";," or text[t - 1] in ";,")
+  nxt = -1
+  if e < limit:
+    nxt = e + 2 if text.startswith("\r\n", e) else e + 1
+    if nxt >= limit:
+      nxt = -1
+  hit = (s - ln, s, e, delim, nxt)
+  memo.lines[key] = hit
+  return hit
+
+
+def _folded_run(
+    text: str, ln: int, limit: int, memo: _FoldedLineMemo
+) -> tuple[int, bool]:
+  """Returns what `memo.runs` holds for the line with text that starts at
+  `ln`, read up to `limit`. A monotonic stack of the lines on the way that
+  no less indented line has followed yet finds the same for each of them,
+  and a run found before counts as one line, so each line is read once in
+  all."""
+  key = (limit, ln)
+  hit = memo.runs.get(key)
+  if hit is not None:
+    return hit
+  # Lines no less indented line has followed: [start, indent, delim seen].
+  stack: list[list] = []
+  j = ln
+  while True:
+    ind = -1
+    info = None
+    if j != -1:
+      info = _folded_line(text, j, limit, memo)
+      if info[3] != -1:
+        ind = info[0]
+    while stack and stack[-1][1] > ind:
+      top = stack.pop()
+      memo.runs[(limit, top[0])] = (j, top[2])
+      if stack and top[2]:
+        stack[-1][2] = True
+    if info is None or ind == -1 or (not stack and j != ln):
+      break
+    seen = memo.runs.get((limit, j)) if j != ln else None
+    if seen is not None:
+      stack.append([j, ind, seen[1]])
+      j = seen[0]
+    else:
+      stack.append([j, ind, info[3] == 1])
+      j = info[4]
+  return memo.runs.get(key, (-1, False))
+
+
+def _folded_lines_go_on(
+    text: str,
+    ln: int,
+    base_indent: int,
+    limit: int,
+    memo: _FoldedLineMemo,
+    *,
+    set_cookie: bool,
+) -> bool:
+  """Returns True when the line at `ln` is folded, indented more than
+  `base_indent` (the indent of the cookie header's line), and a cookie
+  list may go on past the run of folded lines from there, read up to
+  `limit`: one of them starts or ends with `;` or `,` (` theme=light;`),
+  or the line after them, indented no more than `base_indent`, goes on as
+  a line right after the inline header would: it starts with one
+  (` theme=light` then `; session=...`), or with a cookie flag or
+  attribute that a `;` or `,` ends (` morekey` then `Secure;
+  session=...`), also after flags that only whitespace parts from it or
+  from a pair (`Secure theme=dark; ...`; see
+  `_starts_cookie_list_segment`), or it is a lone flag or attribute that
+  may run on in the cookie header that `set_cookie` names (see
+  `_lone_cookie_attr_line_may_run_on`). A blank line, or `limit`, ends
+  the run with no line after it. `memo` holds what was read for that kind
+  of cookie header (see `_FoldedLineMemo`); from a folded line the search
+  goes to the first less indented line after it (see `_folded_run`), so
+  each line is read once and each call takes O(1) time per indent that it
+  passes."""
+  if ln >= limit:
+    return False
+  key = (limit, ln, base_indent)
+  hit = memo.answers.get(key)
+  if hit is not None:
+    return hit
+  ans = False
+  info = _folded_line(text, ln, limit, memo)
+  if info[3] != -1 and info[0] > base_indent:
+    cur = ln
+    while True:
+      nxt, delim = _folded_run(text, cur, limit, memo)
+      if delim or nxt == -1:
+        ans = delim
+        break
+      info = _folded_line(text, nxt, limit, memo)
+      if info[3] == -1:
+        break
+      if info[0] <= base_indent:
+        # Not folded: it goes on as a line right after the header would.
+        g_key = (limit, nxt)
+        ans = memo.goes_on.get(g_key)
+        if ans is None:
+          s, e = info[1], info[2]
+          ans = (
+              text[s] in ";,"
+              or _starts_cookie_list_segment(
+                  text, s, e, set_cookie=set_cookie
+              )
+              or _lone_cookie_attr_line_may_run_on(
+                  text, s, e, set_cookie=set_cookie
+              )
+          )
+          memo.goes_on[g_key] = ans
+        break
+      cur = nxt
+  memo.answers[key] = ans
+  return ans
 
 
 def _inline_cookie_cut_can_wait(
@@ -1768,6 +1962,9 @@ def _inline_cookie_cut_can_wait(
     full_value: bool,
     *,
     set_cookie: bool,
+    base_indent: int,
+    limit: int,
+    fold_memo: _FoldedLineMemo,
 ) -> bool:
   """Returns True when a cookie value that `_find_inline_sensitive_header`
   ends at `cut` would otherwise run to `hdr_stop`, the end of its line, and
@@ -1784,15 +1981,23 @@ def _inline_cookie_cut_can_wait(
   header's own rules on a second pass. It may wait as any other header
   when the next line continues the cookie list: it starts with `;` or `,`
   (`; Secure; session=...`), or with a cookie flag or attribute that a `;`
-  or `,` ends (`Secure; session=...`, `SameSite=Lax; ...`), or it is a
+  or `,` ends (`Secure; session=...`, `SameSite=Lax; ...`), also after
+  flags that only whitespace parts from it or from a pair (`Secure
+  theme=dark; ...`; see `_starts_cookie_list_segment`), or it is a
   lone flag or attribute that another line follows or that the bounds of
   the cookie header (`set_cookie`) do not keep (see
-  `_lone_cookie_attr_line_may_run_on`). Without an enclosing quote, a line
-  or paragraph separator (U+2028, U+2029) after the inline header lets it
+  `_lone_cookie_attr_line_may_run_on`), or it is folded and the list goes
+  on past the folded lines there (` theme=light;` then `session=...`, or
+  ` morekey` then `Secure; session=...`, see `_folded_lines_go_on`, which
+  reads lines up to `limit`, folds them under `base_indent`, the indent of
+  the cookie header's line, and keeps what it read for that kind of cookie
+  header in `fold_memo`). Without an enclosing quote, a line or paragraph
+  separator (U+2028, U+2029) after the inline header lets it
   wait only when each such separator comes before a run that goes on with
   the cookie list (`X-Api-Key:`, U+2028, `; session=...`; see
-  `_uni_seps_then_cookie_pairs`), but for one that only whitespace parts
-  from the header name, whose run is that header's value.
+  `_uni_seps_then_cookie_pairs`, which also reads the line after a run of
+  cookie flags that ends this one, up to `limit`), but for one that only
+  whitespace parts from the header name, whose run is that header's value.
   """
   hm = _INLINE_SENSITIVE_HDR_RE.search(text, cut, end)
   if hm is None:
@@ -1813,14 +2018,20 @@ def _inline_cookie_cut_can_wait(
       nx += 1
     else:
       return False
+    ln = nx
     while nx < len(text) and _is_horiz_ws(text[nx]):
       nx += 1
     nx_stop = _line_stop(text, nx)
     if (
         not text.startswith((";", ","), nx)
-        and not _starts_delimited_cookie_attr_or_flag(text, nx, nx_stop)
+        and not _starts_cookie_list_segment(
+            text, nx, nx_stop, set_cookie=set_cookie
+        )
         and not _lone_cookie_attr_line_may_run_on(
             text, nx, nx_stop, set_cookie=set_cookie
+        )
+        and not _folded_lines_go_on(
+            text, ln, base_indent, limit, fold_memo, set_cookie=set_cookie
         )
     ):
       return False
@@ -1843,7 +2054,14 @@ def _inline_cookie_cut_can_wait(
   if v < hdr_stop and text[v] in "\u2028\u2029":
     v += 1
   return (
-      _uni_seps_then_cookie_pairs(text, v, hdr_stop, set_cookie=set_cookie)
+      _uni_seps_then_cookie_pairs(
+          text,
+          v,
+          hdr_stop,
+          set_cookie=set_cookie,
+          next_line_limit=limit,
+          base_indent=base_indent,
+      )
       and _find_inline_curl_header_cached(text, start, hdr_stop, None) == -1
   )
 
@@ -6747,6 +6965,11 @@ def _is_valid_set_cookie_attr(
 _COOKIE_ATTR_LEAD_NAME_RE = re.compile(
     rf"{_HORIZ_WS_RE_CLASS}*([A-Za-z][A-Za-z-]{{0,15}})"
 )
+# A `;` or `,` and then a cookie pair (`; session=...`).
+_DELIM_THEN_COOKIE_PAIR_RE = re.compile(
+    rf"[;,]{_HORIZ_WS_RE_CLASS}*[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+    rf"{_HORIZ_WS_RE_CLASS}*="
+)
 
 
 def _starts_with_cookie_attr_or_flag_name(
@@ -6769,8 +6992,9 @@ def _starts_delimited_cookie_attr_or_flag(
   """True when `text[start:end]` starts, after horizontal whitespace, with a
   cookie flag or attribute that a `;` or `,` on the line ends (`Secure;
   session=...`, `SameSite=Lax; ...`), so more of a cookie list may follow.
-  A lone flag or attribute (`Version=1`) does not count. Runs in
-  O(end - start) time."""
+  A line or paragraph separator (U+2028, U+2029) may come before that `;`
+  or `,`, after a flag as after an attribute value. A lone flag or
+  attribute (`Version=1`) does not count. Runs in O(end - start) time."""
   m_name = _COOKIE_ATTR_LEAD_NAME_RE.match(text, start, end)
   if m_name is None:
     return False
@@ -6779,10 +7003,146 @@ def _starts_delimited_cookie_attr_or_flag(
   while p < end and _is_horiz_ws(text[p]):
     p += 1
   if name_low in _SET_COOKIE_FLAG_ATTRS:
+    while p < end and (_is_horiz_ws(text[p]) or text[p] in "\u2028\u2029"):
+      p += 1
     return p < end and text[p] in ";,"
   if name_low not in _SET_COOKIE_ATTR_SHAPES or p >= end or text[p] != "=":
     return False
   return text.find(";", p, end) != -1 or text.find(",", p, end) != -1
+
+
+def _ws_parted_cookie_flags_end(text: str, start: int, end: int) -> int:
+  """Returns where the segment after one or more cookie flags at `start`
+  starts when only horizontal whitespace parts each flag from what comes
+  after it, and that segment, up to `end`, is a cookie flag or attribute
+  that a `;` or `,` ends (see `_starts_delimited_cookie_attr_or_flag`) or
+  a `name=value` pair, spaced or not, with a value, whether or not a `;`
+  or `,` comes after it (`Secure Domain = example.com; ...`, `Secure
+  theme=dark; ...`, `Secure session=...`), or with an empty value that a
+  `;` or `,` and more of the line come after (`Secure a=; session=...`).
+  A cookie list may then go on as after `Secure;`. A diagnostic field
+  there (`Secure status = 403`, `Secure path=/v1/x`) does not count, but
+  a request cookie `Path` attribute does (`Secure Path=/v1/x`; see
+  `_is_request_cookie_attr_name`). Returns -1 otherwise. Runs in
+  O(end - start) time."""
+  p = start
+  seg = -1
+  while True:
+    m = _COOKIE_ATTR_LEAD_NAME_RE.match(text, p, end)
+    if m is None or m.group(1).lower() not in _SET_COOKIE_FLAG_ATTRS:
+      break
+    w = m.end()
+    if w >= end or not _is_horiz_ws(text[w]):
+      break
+    while w < end and _is_horiz_ws(text[w]):
+      w += 1
+    if w >= end or text[w] in ";,":
+      break
+    p = seg = w
+  if seg == -1:
+    return -1
+  if _starts_delimited_cookie_attr_or_flag(text, seg, end):
+    return seg
+  m = _DIAG_KV_NAME_RE.match(text, seg, min(end, seg + 64))
+  if m is None or (
+      m.group(0).lower() in _DIAG_STOP_KEYS
+      and not _is_request_cookie_attr_name(m.group(0))
+  ):
+    return -1
+  eq = m.end()
+  while eq < end and _is_horiz_ws(text[eq]):
+    eq += 1
+  if eq >= end or text[eq] != "=":
+    return -1
+  eq += 1
+  while eq < end and _is_horiz_ws(text[eq]):
+    eq += 1
+  if eq >= end:
+    return -1
+  if text[eq] in ";,":
+    # An empty value counts when more of the line comes after its `;` or
+    # `,` (`Secure a=; session=...`), but not at the end (`Secure a=;`).
+    after = eq + 1
+    while after < end and (_is_horiz_ws(text[after]) or text[after] in ";,"):
+      after += 1
+    if after >= end:
+      return -1
+  return seg
+
+
+def _ws_parted_cookie_pair_at(text: str, start: int, end: int) -> bool:
+  """True when cookie flags at `start` that only horizontal whitespace
+  parts from what comes after them come before a `name=value` pair, up to
+  `end`, that is not a cookie flag or attribute that a `;` or `,` ends
+  (`Secure session=...`, `Secure theme=dark; HttpOnly`, `Secure
+  Path=/v1/x`; see `_ws_parted_cookie_flags_end`). Runs in O(end - start)
+  time."""
+  seg = _ws_parted_cookie_flags_end(text, start, end)
+  return seg != -1 and not _starts_delimited_cookie_attr_or_flag(
+      text, seg, end
+  )
+
+
+def _starts_cookie_list_segment(
+    text: str, start: int, end: int, *, set_cookie: bool
+) -> bool:
+  """True when `text[start:end]` starts, after horizontal whitespace, with a
+  cookie flag or attribute that a `;` or `,` ends (see
+  `_starts_delimited_cookie_attr_or_flag`), or with cookie flags that only
+  whitespace parts from a segment that is such a flag or attribute or that
+  is not a safe cookie attribute in the cookie header that `set_cookie`
+  names (`Secure Domain = example.com; ...`, `Secure theme=dark; ...`,
+  `Secure session=...`, but not `Secure Path=/`; see
+  `_ws_parted_cookie_flags_end`). More of a cookie list may then follow.
+  Runs in O(end - start) time."""
+  if _starts_delimited_cookie_attr_or_flag(text, start, end):
+    return True
+  seg = _ws_parted_cookie_flags_end(text, start, end)
+  if seg == -1:
+    return False
+  if _starts_delimited_cookie_attr_or_flag(text, seg, end):
+    return True
+  e = end
+  while e > seg and (text[e - 1] in ";," or _is_horiz_ws(text[e - 1])):
+    e -= 1
+  return not _is_safe_cookie_attr_only_line(
+      text, seg, e, set_cookie=set_cookie
+  )
+
+
+def _next_line_may_go_on_with_cookie_list(
+    text: str, line_end: int, limit: int, base_indent: int, *, set_cookie: bool
+) -> bool:
+  """True when the line break at `line_end` comes before a line, up to
+  `limit`, that a cookie list may go on into: one folded deeper than
+  `base_indent` (`  session=...`), or one that starts, after horizontal
+  whitespace, with `;` or `,` (`; session=...`), with a cookie flag or
+  attribute that a `;` or `,` ends (`Secure; session=...`), also after
+  flags that only whitespace parts from it or from a pair (`Secure
+  theme=dark; ...`; see `_starts_cookie_list_segment`), or with a lone
+  flag or attribute that may run on (see
+  `_lone_cookie_attr_line_may_run_on`). Runs in O(length of that line)
+  time plus the whitespace that starts the line after it."""
+  nx = line_end
+  if text.startswith("\r\n", nx, limit):
+    nx += 2
+  elif nx < limit and text[nx] in "\r\n":
+    nx += 1
+  else:
+    return False
+  ln = nx
+  while nx < limit and _is_horiz_ws(text[nx]):
+    nx += 1
+  if nx >= limit or text[nx] in "\r\n":
+    return False
+  if nx - ln > base_indent or text[nx] in ";,":
+    return True
+  nx_stop = min(_line_stop(text, nx), limit)
+  return _starts_cookie_list_segment(
+      text, nx, nx_stop, set_cookie=set_cookie
+  ) or _lone_cookie_attr_line_may_run_on(
+      text, nx, nx_stop, set_cookie=set_cookie
+  )
 
 
 def _lone_cookie_attr_line_may_run_on(
@@ -6790,13 +7150,14 @@ def _lone_cookie_attr_line_may_run_on(
 ) -> bool:
   """True when `text[start:end]` holds, after horizontal whitespace, only
   a cookie flag (`Secure`) or attribute (`SameSite=Lax`, `Path =
-  /billing/1`), and either a non-blank line follows it or the attribute
-  value is out of the cookie header's bounds (`Path=/billing/1` in a
-  request `Cookie:`, see `_is_valid_set_cookie_attr`). A cookie list may
-  then run on past that line. A lone flag or in-bounds attribute that ends
-  the text, or that a blank line follows (`Version=1`), does not count.
-  Runs in O(end - start) time plus the whitespace that starts the next
-  line."""
+  /billing/1`, or an `Expires` date with or without its comma, `Expires=Wed
+  21 Oct 2026 07:28:00 GMT`), and either a non-blank line follows it or
+  the attribute value is out of the cookie header's bounds
+  (`Path=/billing/1` in a request `Cookie:`, see
+  `_is_valid_set_cookie_attr`). A cookie list may then run on past that
+  line. A lone flag or in-bounds attribute that ends the text, or that a
+  blank line follows (`Version=1`), does not count. Runs in O(end - start)
+  time plus the whitespace that starts the next line."""
   m_name = _COOKIE_ATTR_LEAD_NAME_RE.match(text, start, end)
   if m_name is None:
     return False
@@ -6814,8 +7175,16 @@ def _lone_cookie_attr_line_may_run_on(
     while p < end and _is_horiz_ws(text[p]):
       p += 1
     v_s = p
-    while p < end and not text[p].isspace() and text[p] not in ";,":
-      p += 1
+    m_date = (
+        _SET_COOKIE_ATTR_SHAPES["expires"].match(text, p, end)
+        if name_low == "expires"
+        else None
+    )
+    if m_date is not None:
+      p = m_date.end()
+    else:
+      while p < end and not text[p].isspace() and text[p] not in ";,":
+        p += 1
     v_e = p
     while p < end and _is_horiz_ws(text[p]):
       p += 1
@@ -6882,9 +7251,11 @@ def _is_cookie_list_cont_line(
   `;`-led attribute out of the header's bounds (`; Path=/billing/1` in a
   request `Cookie`), or a cookie flag or attribute that a delimiter ends
   before more than flags and attributes (`; Secure; session=...`,
-  `Secure; session=...`). A `Set-Cookie` line may also start with `,`. The
-  diagnostic checks read no further than `limit`. Runs in O(end - start)
-  time."""
+  `Secure; session=...`), also after cookie flags that only whitespace
+  parts from it or from a pair (`; Secure Domain=example.com; session=...`;
+  see `_ws_parted_cookie_flags_end`). A `Set-Cookie` line may also start
+  with `,`. The diagnostic checks read no further than `limit`. Runs in
+  O(end - start) time."""
   if _is_lead_delim_plain_cookie_pair_line(
       text, start, end, set_cookie=set_cookie, closer=closer
   ):
@@ -6911,7 +7282,13 @@ def _is_cookie_list_cont_line(
         )
         or _is_unsafe_spaced_diag_field(text, p, end, limit, closer)
         or _line_has_unsafe_diag_stop_tail(
-            text, p, limit, closer, cookie_semicolon_strict=True
+            text,
+            p,
+            limit,
+            closer,
+            cookie_semicolon_strict=True,
+            spaced_keys=True,
+            request_cookie=not set_cookie,
         )
     ):
       return True
@@ -6932,7 +7309,10 @@ def _is_cookie_list_cont_line(
           )
       ):
         return True
-  if not _starts_delimited_cookie_attr_or_flag(text, p, end):
+  seg = _ws_parted_cookie_flags_end(text, p, end)
+  if seg != -1:
+    p = seg
+  elif not _starts_delimited_cookie_attr_or_flag(text, p, end):
     return False
   e = end
   while e > p and (text[e - 1] in ";," or _is_horiz_ws(text[e - 1])):
@@ -6977,34 +7357,151 @@ def _inline_header_name_ends_at(
   )
 
 
+def _is_cookie_flag_or_attr_run(text: str, start: int, end: int) -> bool:
+  """True when `text[start:end]` holds only cookie flags (`HttpOnly`),
+  cookie attributes whose value is one word (`SameSite=Lax`, `Path =
+  /billing/1`) or an `Expires` date, which holds a comma and spaces
+  (`Expires=Wed, 21 Oct 2026 07:28:00 GMT`), `;` or `,`, and horizontal
+  whitespace (`; HttpOnly`). Runs in O(end - start) time."""
+  p = start
+  while True:
+    while p < end and (text[p] in ";," or _is_horiz_ws(text[p])):
+      p += 1
+    if p >= end:
+      return True
+    m_name = _COOKIE_ATTR_LEAD_NAME_RE.match(text, p, end)
+    if m_name is None:
+      return False
+    name_low = m_name.group(1).lower()
+    p = m_name.end()
+    while p < end and _is_horiz_ws(text[p]):
+      p += 1
+    if name_low in _SET_COOKIE_FLAG_ATTRS:
+      if p < end and text[p] not in ";,":
+        return False
+      continue
+    if name_low not in _SET_COOKIE_ATTR_SHAPES or p >= end or text[p] != "=":
+      return False
+    p += 1
+    while p < end and _is_horiz_ws(text[p]):
+      p += 1
+    v_s = p
+    m_date = (
+        _SET_COOKIE_ATTR_SHAPES["expires"].match(text, p, end)
+        if name_low == "expires"
+        else None
+    )
+    if m_date is not None:
+      p = m_date.end()
+    else:
+      while p < end and not text[p].isspace() and text[p] not in ";,":
+        p += 1
+    if p == v_s:
+      return False
+    while p < end and _is_horiz_ws(text[p]):
+      p += 1
+    if p < end and text[p] not in ";,":
+      return False
+
+
 def _uni_sep_then_cookie_pair(
-    text: str, sep: int, stop: int, *, set_cookie: bool, closer: str = ""
+    text: str,
+    sep: int,
+    stop: int,
+    *,
+    set_cookie: bool,
+    closer: str = "",
+    memo: dict[tuple[int, int, bool, str, int, int], bool] | None = None,
+    next_line_limit: int = -1,
+    base_indent: int = 0,
 ) -> bool:
   """True when the line or paragraph separator at `sep` (U+2028, U+2029)
-  comes before a run, up to the next such separator or `stop`, that goes
-  on with a cookie list (`; session=...`, `; Secure; session=...`; see
-  `_is_cookie_list_cont_line`). Runs in O(length of that run) time."""
-  p = sep + 1
-  while p < stop and _is_horiz_ws(text[p]):
-    p += 1
-  e = p
-  while e < stop and text[e] not in "\u2028\u2029":
-    e += 1
-  return _is_cookie_list_cont_line(
-      text, p, e, stop, set_cookie=set_cookie, closer=closer
-  )
+  comes, after more such separators and horizontal whitespace, before a
+  run, up to the next separator or `stop`, that goes on with a cookie list
+  (`; session=...`, `; Secure; session=...`; see
+  `_is_cookie_list_cont_line`), or before a run of only cookie flags and
+  attributes (see `_is_cookie_flag_or_attr_run`) and then a separator for
+  which this holds (`Secure`, U+2028, `; HttpOnly`, U+2028, `;
+  session=...`), as a line break before such lines does. Unless
+  `next_line_limit` is -1, a run of flags and attributes that is not empty
+  and reaches `stop`, where only horizontal whitespace parts it from a
+  line break, holds when the line after that break, up to
+  `next_line_limit`, may go on with the cookie list (`a=1`, U+2028, `;
+  HttpOnly`, a line break, then `; session=...`; see
+  `_next_line_may_go_on_with_cookie_list`, which folds lines under
+  `base_indent`). `memo` maps separators, `stop`, the kind of cookie
+  header, `closer`, `next_line_limit` and `base_indent` to answers, so the
+  calls for the separators of a value read each run once. Runs in
+  O(length of the runs it reads) time, plus the line after `stop`."""
+  read: list[tuple[int, int, bool, str, int, int]] = []
+  ans = False
+  while True:
+    key = (sep, stop, set_cookie, closer, next_line_limit, base_indent)
+    hit = memo.get(key) if memo is not None else None
+    if hit is not None:
+      ans = hit
+      break
+    read.append(key)
+    p = sep + 1
+    while p < stop and (_is_horiz_ws(text[p]) or text[p] in "\u2028\u2029"):
+      p += 1
+    e = p
+    while e < stop and text[e] not in "\u2028\u2029":
+      e += 1
+    if _is_cookie_list_cont_line(
+        text, p, e, stop, set_cookie=set_cookie, closer=closer
+    ):
+      ans = True
+      break
+    if e >= stop:
+      if (
+          next_line_limit != -1
+          and p < e
+          and _is_cookie_flag_or_attr_run(text, p, e)
+      ):
+        brk = stop
+        while brk < next_line_limit and _is_horiz_ws(text[brk]):
+          brk += 1
+        ans = _next_line_may_go_on_with_cookie_list(
+            text, brk, next_line_limit, base_indent, set_cookie=set_cookie
+        )
+      break
+    if not _is_cookie_flag_or_attr_run(text, p, e):
+      break
+    sep = e
+  if memo is not None:
+    for key in read:
+      memo[key] = ans
+  return ans
 
 
 def _uni_seps_then_cookie_pairs(
-    text: str, pos: int, stop: int, *, set_cookie: bool
+    text: str,
+    pos: int,
+    stop: int,
+    *,
+    set_cookie: bool,
+    next_line_limit: int = -1,
+    base_indent: int = 0,
 ) -> bool:
   """True when each line or paragraph separator (U+2028, U+2029) from `pos`
   up to `stop` comes before a run that goes on with a cookie list (see
-  `_uni_sep_then_cookie_pair`). Runs in O(stop - pos) time."""
+  `_uni_sep_then_cookie_pair`, which gets `next_line_limit` and
+  `base_indent`). Runs in O(stop - pos) time, plus the line after
+  `stop`."""
+  memo: dict[tuple[int, int, bool, str, int, int], bool] = {}
   nxt = [text.find("\u2028", pos, stop), text.find("\u2029", pos, stop)]
   while nxt[0] != -1 or nxt[1] != -1:
     sep = nxt[0] if nxt[1] == -1 or -1 < nxt[0] < nxt[1] else nxt[1]
-    if not _uni_sep_then_cookie_pair(text, sep, stop, set_cookie=set_cookie):
+    if not _uni_sep_then_cookie_pair(
+        text,
+        sep,
+        stop,
+        set_cookie=set_cookie,
+        memo=memo,
+        next_line_limit=next_line_limit,
+        base_indent=base_indent,
+    ):
       return False
     k = 0 if text[sep] == "\u2028" else 1
     nxt[k] = text.find(text[sep], sep + 1, stop)
@@ -7015,28 +7512,32 @@ def _inline_header_before_uni_sep_cookie_pair(
     text: str,
     hdr_e: int,
     stop: int,
-    memo: dict[tuple[str, int], tuple[int, int]],
+    memo: dict[tuple[str, int], tuple[int, ...]],
     *,
     set_cookie: bool,
+    next_line_limit: int = -1,
+    base_indent: int = 0,
 ) -> bool:
   """Returns True when the inline header whose name and colon end at
   `hdr_e` in an unquoted cookie value is not a cookie header, and the first
   line or paragraph separator (U+2028, U+2029) after it on the line up to
   `stop` ends a value of that header and comes before a run that goes on
   with the cookie list (`sid=a; X-Api-Key: [REDACTED]`, the separator, then
-  `; session=...`; see `_uni_sep_then_cookie_pair`). When only whitespace
-  comes before that separator, the value is the run after it, which must
-  be a value of its own (see `_is_own_header_value`), and the next
-  separator must come before such a run (`X-Api-Key:`, a separator,
-  `[REDACTED]`, a separator, then `; session=...`). Such a run goes on
-  with the cookie list, as one on the next line does after a line break
-  (see `_inline_cookie_cut_can_wait`), so the cookie keeps that header,
-  its value and the run. `memo` maps each separator and `stop` to where
-  it was last searched from and where it was found (-1 for nowhere), the
-  same for the search after a separator that ends a header name, and
-  each separator and the kind of cookie header to `stop` and the answer
-  for the run after it, so the calls for the headers on a line take
-  O(length of that line) time in all."""
+  `; session=...`; see `_uni_sep_then_cookie_pair`, which gets
+  `next_line_limit` and `base_indent`). When only whitespace comes before
+  that separator, the value is the run after it, which must be a value of
+  its own (see `_is_own_header_value`), and the next separator must come
+  before such a run (`X-Api-Key:`, a separator, `[REDACTED]`, a
+  separator, then `; session=...`). Such a run goes on with the cookie
+  list, as one on the next line does after a line break (see
+  `_inline_cookie_cut_can_wait`), so the cookie keeps that header, its
+  value and the run. `memo` maps each separator and `stop` to where it was
+  last searched from and where it was found (-1 for nowhere), the same for
+  the search after a separator that ends a header name, and each
+  separator and the kind of cookie header to `stop`, `next_line_limit`,
+  `base_indent` and the answer for the run after it, so the calls for the
+  headers on a line take O(length of that line) time in all, plus the
+  line after `stop`."""
   n_e = hdr_e - 1
   while _is_horiz_ws(text[n_e - 1]):
     n_e -= 1
@@ -7072,11 +7573,18 @@ def _inline_header_before_uni_sep_cookie_pair(
       return False
   key = ("pair-set" if set_cookie else "pair", sep)
   hit = memo.get(key)
-  if hit is None or hit[0] != stop:
-    ok = _uni_sep_then_cookie_pair(text, sep, stop, set_cookie=set_cookie)
-    hit = (stop, int(ok))
+  if hit is None or hit[:3] != (stop, next_line_limit, base_indent):
+    ok = _uni_sep_then_cookie_pair(
+        text,
+        sep,
+        stop,
+        set_cookie=set_cookie,
+        next_line_limit=next_line_limit,
+        base_indent=base_indent,
+    )
+    hit = (stop, next_line_limit, base_indent, int(ok))
     memo[key] = hit
-  return hit[1] == 1
+  return hit[3] == 1
 
 
 def _header_value_line_then_cookie_pair(
@@ -7087,6 +7595,7 @@ def _header_value_line_then_cookie_pair(
     *,
     set_cookie: bool,
     closer: str = "",
+    memo: dict[tuple[int, int, bool, str], bool] | None = None,
 ) -> bool:
   """True when `text[start:end]`, the line after a cookie line that ends in
   an inline sensitive header name (`; X-Api-Key:`), is a value line of its
@@ -7094,23 +7603,47 @@ def _header_value_line_then_cookie_pair(
   or bracketed value, nor a line that ends in a header name; see
   `_is_own_header_value`), and the line after it, before `limit`, goes on
   with the cookie list (`; session=...`, `; Secure; session=...`; see
-  `_is_cookie_list_cont_line`). Runs in O(length of the two lines) time."""
+  `_is_cookie_list_cont_line`), also after lines of only cookie flags and
+  attributes (`; HttpOnly`, then `; session=...`; see
+  `_is_cookie_flag_or_attr_run`). A blank line, `limit`, or a line with no
+  line break after it ends those lines. `memo` maps the start of each line
+  read after the value line, `limit`, the kind of cookie header and
+  `closer` to answers, so the calls for the value lines of a header read
+  each line once. Runs in O(length of the lines it reads) time."""
   if not _is_own_header_value(text, start, end):
     return False
   q = end
   if q >= limit or text[q] not in "\r\n":
     return False
   q += 2 if text.startswith("\r\n", q, limit) else 1
-  while q < limit and _is_horiz_ws(text[q]):
-    q += 1
-  return _is_cookie_list_cont_line(
-      text,
-      q,
-      min(_line_stop(text, q), limit),
-      limit,
-      set_cookie=set_cookie,
-      closer=closer,
-  )
+  read: list[tuple[int, int, bool, str]] = []
+  ans = False
+  while True:
+    while q < limit and _is_horiz_ws(text[q]):
+      q += 1
+    key = (q, limit, set_cookie, closer)
+    hit = memo.get(key) if memo is not None else None
+    if hit is not None:
+      ans = hit
+      break
+    read.append(key)
+    q_e = min(_line_stop(text, q), limit)
+    if _is_cookie_list_cont_line(
+        text, q, q_e, limit, set_cookie=set_cookie, closer=closer
+    ):
+      ans = True
+      break
+    if (
+        q >= q_e
+        or q_e >= limit
+        or not _is_cookie_flag_or_attr_run(text, q, q_e)
+    ):
+      break
+    q = q_e + (2 if text.startswith("\r\n", q_e, limit) else 1)
+  if memo is not None:
+    for key in read:
+      memo[key] = ans
+  return ans
 
 
 def _is_safe_cookie_attr_only_line(
@@ -8964,8 +9497,21 @@ def _line_has_unsafe_diag_stop_tail(
     secret_tokens: Sequence[str] = (),
     secrets_truncated: bool = False,
     cookie_semicolon_strict: bool = False,
+    spaced_keys: bool = False,
+    request_cookie: bool = False,
 ) -> bool:
-  """True iff the bounded line at `content_start` contains a `_DIAG_STOP_KEYS` field whose tail is unsafe."""
+  """True iff the bounded line at `content_start` contains a
+  `_DIAG_STOP_KEYS` field whose tail is unsafe. With `request_cookie` (a
+  wrapped request `Cookie` header), so is a tail with a cookie attribute
+  out of the request bounds (`Secure Path=/v1/x`; see
+  `_is_safe_wrapped_diag_stop_line`).
+
+  With `spaced_keys`, a stop key that whitespace parts from its `=`
+  (`status = 403; prefs=...`, see `_is_spaced_diag_stop_key_at`) counts
+  too, also a cookie attribute name that whitespace, not a delimiter,
+  parts from a cookie flag (`; Secure Path = /v1/x`), and its line is
+  unsafe unless it stays readable after cookie flags (see
+  `_is_safe_spaced_diag_stop_tail`)."""
   ln_end = _hard_line_stop_bounded(text, content_start, next_nul)
   if ln_end <= content_start:
     return False
@@ -8993,6 +9539,22 @@ def _line_has_unsafe_diag_stop_tail(
             secret_tokens=secret_tokens,
             secrets_truncated=secrets_truncated,
             cookie_semicolon_strict=cookie_semicolon_strict,
+            request_cookie=request_cookie,
+        )
+      if (
+          spaced_keys
+          and cand_kv is None
+          and _is_spaced_diag_stop_key_at(
+              text, scan, ln_end, cookie_attrs=True
+          )
+      ):
+        return not _is_safe_spaced_diag_stop_tail(
+            text,
+            scan,
+            next_nul,
+            closer,
+            secret_tokens=secret_tokens,
+            secrets_truncated=secrets_truncated,
         )
     # Advance past one token (respecting raw and escaped inner quotes so
     # `nonce="a b",` and `nonce=\"a b\",` stay one token).
@@ -9233,6 +9795,89 @@ def _is_safe_spaced_diag_stop_line(
   )
 
 
+def _is_spaced_diag_stop_key_at(
+    text: str, pos: int, end: int, *, cookie_attrs: bool = False
+) -> bool:
+  """True when the run at `pos`, up to `end`, starts with a diagnostic stop
+  key (not a cookie attribute name such as `path`, unless `cookie_attrs`)
+  that whitespace parts from its `=` on either side (`session_id = abc`,
+  `status= 403`). Runs in O(1) time (bounded scans)."""
+  m = _DIAG_KV_NAME_RE.match(text, pos, min(end, pos + 64))
+  if m is None:
+    return False
+  key = m.group(0).lower()
+  if key not in _DIAG_STOP_KEYS or (
+      key in _SET_COOKIE_ATTR_SHAPES and not cookie_attrs
+  ):
+    return False
+  eq = m.end()
+  ws_stop = min(end, eq + 64)
+  while eq < ws_stop and _is_horiz_ws(text[eq]):
+    eq += 1
+  if eq >= end or text[eq] != "=":
+    return False
+  return eq > m.end() or (eq + 1 < end and _is_horiz_ws(text[eq + 1]))
+
+
+def _is_safe_spaced_diag_stop_tail(
+    text: str,
+    pos: int,
+    limit: int,
+    closer: str = "",
+    *,
+    secret_tokens: Sequence[str] = (),
+    secrets_truncated: bool = False,
+) -> bool:
+  """True when the line at `pos`, up to `limit`, which starts with a
+  diagnostic stop key that whitespace parts from its `=` (see
+  `_is_spaced_diag_stop_key_at`), stays readable after cookie flags
+  (`; Secure status = 403`) once the whitespace around each `=` is removed:
+  it is then a safe stop line (see `_is_safe_spaced_diag_stop_line`, here
+  also with whitespace only after the `=`: `status= 403`), or a strictly
+  safe diagnostic tail with log text or a safe header after the field
+  (`status = 403 [INFO] done`, `status = 403 Host: example.com`; see
+  `_is_valid_post_diag_kv_tail`), as the cookie cut clamp of a second
+  `redact_diagnostic` pass keeps it (see
+  `_clamp_already_redacted_header_before_safe_kv`). A `;` and a pair after
+  the field (`status = 403; prefs=...`), a closing bracket, a status in
+  non-ASCII digits and a request cookie attribute out of bounds (`Path =
+  /v1/x`) fail. Lines over 512 characters fail. Runs in O(1) time (bounded
+  line scan)."""
+  ln_end = _hard_line_stop_bounded(text, pos, limit)
+  if (
+      ln_end - pos > 512
+      or (ln_end < limit and text[ln_end] not in "\r\n\u2028\u2029")
+      or (ln_end < len(text) and text[ln_end] == "\x00")
+      or _has_following_obs_fold(text, ln_end)
+  ):
+    return False
+  norm = _SPACED_EQ_RE.sub("=", text[pos:ln_end])
+  n = len(norm)
+  if _match_diag_kv_prefix(norm, 0, n, closer) not in _DIAG_STOP_KEYS:
+    return False
+  return (
+      _is_safe_wrapped_diag_stop_line(
+          norm,
+          0,
+          n,
+          closer,
+          secret_tokens=secret_tokens,
+          secrets_truncated=secrets_truncated,
+          cookie_semicolon_strict=True,
+          request_cookie=True,
+      )
+      or _is_valid_post_diag_kv_tail(
+          norm,
+          0,
+          n,
+          closer=closer,
+          secret_tokens=secret_tokens,
+          secrets_truncated=secrets_truncated,
+          cookie_semicolon_strict=True,
+      )
+  ) and not _has_unsafe_request_cookie_attr_field(norm, 0, n)
+
+
 def _is_unsafe_spaced_diag_field(
     text: str,
     pos: int,
@@ -9243,25 +9888,13 @@ def _is_unsafe_spaced_diag_field(
     secret_tokens: Sequence[str] = (),
     secrets_truncated: bool = False,
 ) -> bool:
-  """True when the run at `pos`, up to `end`, starts with a diagnostic key
-  (not a cookie attribute name such as `path`) that whitespace parts from
-  its `=` on either side (`session_id = abc`, `status= 403`), and the line
-  is not a safe stop line once that whitespace is gone (`status = 403`; see
+  """True when the run at `pos`, up to `end`, starts with a spaced
+  diagnostic stop key (`session_id = abc`, `status= 403`; see
+  `_is_spaced_diag_stop_key_at`), and the line is not a safe stop line once
+  that whitespace is gone (`status = 403`; see
   `_is_safe_spaced_diag_stop_line`, which reads no further than `limit`).
   Runs in O(1) time (bounded scans)."""
-  m = _DIAG_KV_NAME_RE.match(text, pos, min(end, pos + 64))
-  if m is None:
-    return False
-  key = m.group(0).lower()
-  if key not in _DIAG_STOP_KEYS or key in _SET_COOKIE_ATTR_SHAPES:
-    return False
-  eq = m.end()
-  ws_stop = min(end, eq + 64)
-  while eq < ws_stop and _is_horiz_ws(text[eq]):
-    eq += 1
-  if eq >= end or text[eq] != "=":
-    return False
-  if eq == m.end() and (eq + 1 >= end or not _is_horiz_ws(text[eq + 1])):
+  if not _is_spaced_diag_stop_key_at(text, pos, end):
     return False
   return not _is_safe_spaced_diag_stop_line(
       text,
@@ -9914,6 +10547,16 @@ def _consume_redacted_sibling_header(text: str, s_pos: int, end: int) -> int:
   return sh_end
 
 
+def _is_cookie_header_name_at(text: str, pos: int, end: int) -> bool:
+  """True when a `Cookie` or `Set-Cookie` header name and its colon start
+  at `pos` in `text[:end]` (`Cookie:b=`, `Set-Cookie : b=`)."""
+  m_hdr = _SENSITIVE_HEADER_RE.match(text, pos, end)
+  return m_hdr is not None and m_hdr.group(1).lower() in (
+      "cookie",
+      "set-cookie",
+  )
+
+
 def _is_valid_redacted_sibling_header_tail(
     text: str,
     start: int,
@@ -9922,12 +10565,32 @@ def _is_valid_redacted_sibling_header_tail(
     closer: str = "",
     cookie_semicolon_strict: bool = False,
     allow_post_diag_metrics: bool = False,
+    allow_spaced_kv: bool = False,
 ) -> bool:
   """True when `text[start:end]` is a bounded chain of already-redacted sibling
   sensitive HTTP headers optionally interleaved/followed by allow-listed safe
-  diagnostic key=val fields."""
+  diagnostic key=val fields.
+
+  With `allow_spaced_kv`, a field with whitespace around its `=`
+  (`status = 403`) counts too when the chain passes once that whitespace
+  is removed, as a first `redact_diagnostic` pass keeps such a line after
+  the line of a sibling header and joins it."""
   if end - start > 512:
     return False
+  if (
+      allow_spaced_kv
+      and _SPACED_DIAG_KEY_RE.search(text, start, end) is not None
+  ):
+    sp_tail = _SPACED_EQ_RE.sub("=", text[start:end])
+    if _is_valid_redacted_sibling_header_tail(
+        sp_tail,
+        0,
+        len(sp_tail),
+        closer=closer,
+        cookie_semicolon_strict=cookie_semicolon_strict,
+        allow_post_diag_metrics=allow_post_diag_metrics,
+    ):
+      return True
   s_pos = start
   s_tokens = 0
   saw_sibling_hdr = False
@@ -10398,6 +11061,130 @@ def _is_valid_post_diag_kv_tail(
   return saw_safe_kv
 
 
+def _cookie_cut_tail_has_pair(
+    text: str, pos: int, end: int, *, set_cookie: bool, raw: bool
+) -> bool:
+  """Returns True when `text[pos:end]`, what follows the redaction marker
+  of a header that ended a cookie value on its line, may hold a pair of
+  that cookie list: a field that a `;` starts, or that a `,` starts with
+  no field after whitespace before it in the same `;` item, other than a
+  status or code field (`status=403`) or a root `Path=/`. A field that a
+  `,` starts may be a folded Set-Cookie entry (`, user_id=123456`). A
+  field that a `;` starts may also be a flag or an attribute that the
+  bounds of the cookie header (`set_cookie`) keep (`; Secure`, or
+  `; PATH=/billing` in a `Set-Cookie`).
+
+  With `raw`, the cookie value before the header still held a value to
+  mask, so the text is not what a first `redact_diagnostic` pass leaves
+  when it joins a diagnostic line to the masked value. Then a field that
+  whitespace starts may be a pair too (`[REDACTED] user_id=123456`), and
+  so may one that a `,` starts after it, except a lowercase `path` field
+  in a request cookie (`status=403, path=/x`, as in
+  `_redacted_inline_header_before_cookie_path`).
+
+  A cookie header there starts a list of its own that its own bounds
+  redact (`[REDACTED] Cookie: b=[REDACTED]; ...`, which a first
+  `redact_diagnostic` pass leaves when it joins the next cookie header
+  line to the masked value), so no field from it on counts. That holds
+  with no whitespace after its colon (`Cookie:b=[REDACTED]`) and with
+  whitespace before it (`Set-Cookie : b=[REDACTED]`) too."""
+  ws_item = False
+  p = pos
+  while p < end:
+    s = p
+    while p < end and (_is_horiz_ws(text[p]) or text[p] in ";,"):
+      p += 1
+    if p >= end:
+      break
+    run = text[s:p]
+    semi = ";" in run
+    comma = not semi and "," in run
+    k = p
+    while p < end and not _is_horiz_ws(text[p]) and text[p] not in "=;,":
+      p += 1
+    name = text[k:p]
+    key = name.lower()
+    if key.startswith(("cookie:", "set-cookie:")):
+      return False
+    q = p
+    while q < end and _is_horiz_ws(text[q]):
+      q += 1
+    if key in ("cookie", "set-cookie") and q < end and text[q] == ":":
+      return False
+    val = None
+    if q < end and text[q] == "=":
+      q += 1
+      while q < end and _is_horiz_ws(text[q]):
+        q += 1
+      v = q
+      if q < end and text[q] in "\"'":
+        qc = text[q]
+        q += 1
+        while q < end and text[q] != qc:
+          q += 2 if text[q] == "\\" and qc == '"' else 1
+        q = min(q + 1, end)
+      while q < end and not _is_horiz_ws(text[q]) and text[q] not in ";,":
+        q += 1
+      val = text[v:q]
+      p = q
+    if semi:
+      ws_item = False
+      strict = True
+    elif comma:
+      strict = not ws_item or (raw and (set_cookie or name != "path"))
+    else:
+      ws_item = True
+      strict = raw
+    if not strict:
+      continue
+    if semi and (
+        key in _SET_COOKIE_FLAG_ATTRS
+        if val is None
+        else (
+            _is_cookie_attr_name_allowed(name, set_cookie)
+            and _is_valid_set_cookie_attr(key, val, set_cookie=set_cookie)
+        )
+    ):
+      continue
+    if val is None:
+      return True
+    if key == "path" and val == "/":
+      continue
+    if key not in _CLAMP_SAFE_HTTP_CODE_KEYS or not _is_valid_safe_diag_kv(
+        key, val, allow_redacted_val=True
+    ):
+      return True
+  return False
+
+
+def _semi_cookie_flags_end(text: str, pos: int, end: int) -> int:
+  """Returns where the text after a run of cookie flags starts in
+  `text[pos:end]` when a `;` comes before each flag and whitespace comes
+  after the last one (` ; Secure status=403` gives the start of `status`),
+  or `end` when only whitespace or `;` follows the flags (` ; Secure`),
+  else -1. A first `redact_diagnostic` pass keeps such flags, and such a
+  diagnostic tail, after a masked part of a cookie list (see
+  `_clamp_already_redacted_cookie_before_safe_kv`)."""
+  p = pos
+  flags = 0
+  while True:
+    s = p
+    while p < end and (_is_horiz_ws(text[p]) or text[p] == ";"):
+      p += 1
+    if p >= end:
+      return end if flags else -1
+    if ";" not in text[s:p]:
+      return p if flags and p > s else -1
+    k = p
+    while p < end and text[p].isascii() and text[p].isalpha():
+      p += 1
+    if text[k:p].lower() not in _SET_COOKIE_FLAG_ATTRS:
+      return -1
+    if p < end and not (_is_horiz_ws(text[p]) or text[p] == ";"):
+      return -1
+    flags += 1
+
+
 def _clamp_already_redacted_header_before_safe_kv(
     text: str,
     start: int,
@@ -10409,6 +11196,9 @@ def _clamp_already_redacted_header_before_safe_kv(
     line_start: int = 0,
     match_start: int = 0,
     open_enclosers: frozenset[str] | None = None,
+    cookie_cut: bool = False,
+    cookie_cut_set_cookie: bool = False,
+    cookie_cut_raw: bool = False,
 ) -> int:
   """Clamps an already-redacted non-cookie diagnostic header before allow-listed
   safe key=val fields or already-redacted sibling sensitive HTTP headers.
@@ -10420,7 +11210,12 @@ def _clamp_already_redacted_header_before_safe_kv(
   and validated post-`status=200` `Host:` / `[INFO]` / diagnostic prose tails)
   remain idempotent on Pass 2 while failing closed if the leading marker is not
   exact-case ``[REDACTED]``, if any NUL byte appears in the span, or if any
-  trailing token falls outside the allow-list.
+  trailing token falls outside the allow-list. With `cookie_cut`, the header
+  ended a cookie value on its line (a `Set-Cookie` one with
+  `cookie_cut_set_cookie`, and one that still held a value to mask with
+  `cookie_cut_raw`), and no tail that may hold a pair of that cookie list
+  is kept (see `_cookie_cut_tail_has_pair`), but cookie flags and then a
+  diagnostic tail are (see `_semi_cookie_flags_end`).
   """
   if "\x00" in text[start:end]:
     return end
@@ -10484,6 +11279,50 @@ def _clamp_already_redacted_header_before_safe_kv(
     tail_pos += 1
   if not saw_sep or tail_pos >= end:
     return end
+  if cookie_cut and _cookie_cut_tail_has_pair(
+      text,
+      red_end,
+      end,
+      set_cookie=cookie_cut_set_cookie,
+      raw=cookie_cut_raw,
+  ):
+    return end
+  if cookie_cut:
+    # Cookie flags and then a diagnostic tail (`; Secure status=403`), as
+    # `_clamp_already_redacted_cookie_before_safe_kv` keeps them after a
+    # masked part of the cookie list. The tail passes the checks below for
+    # one with no flags before it, with `;` strict. So does one with
+    # whitespace around an `=` (`; Secure status = 403`) once that
+    # whitespace is removed, as a first `redact_diagnostic` pass keeps such
+    # a line after the header's line and joins it.
+    kv_pos = _semi_cookie_flags_end(text, red_end, end)
+    if kv_pos == end:
+      return red_end
+    if kv_pos != -1:
+      kv_tails = [(text, kv_pos, end)]
+      if allow_post_diag_tail and end - kv_pos <= 1024:
+        sp_kv = _SPACED_EQ_RE.sub("=", text[kv_pos:end])
+        if len(sp_kv) != end - kv_pos:
+          kv_tails.append((sp_kv, 0, len(sp_kv)))
+      for k_text, k_s, k_e in kv_tails:
+        if _is_safe_diag_kv_line(
+            k_text,
+            k_s,
+            k_e,
+            closer,
+            allow_id_keys=True,
+            allow_redacted_val=True,
+            allow_trailing_punct=True,
+            allow_quoted_msg=True,
+            allow_extended_keys=True,
+            cookie_semicolon_strict=True,
+        ) or (
+            allow_post_diag_tail
+            and _is_valid_post_diag_kv_tail(
+                k_text, k_s, k_e, closer=closer, cookie_semicolon_strict=True
+            )
+        ):
+          return red_end
   if _is_safe_diag_kv_line(
       text,
       tail_pos,
@@ -10522,6 +11361,23 @@ def _clamp_already_redacted_header_before_safe_kv(
         allow_extended_keys=True,
     ) or _is_valid_post_diag_kv_tail(sp_tail, 0, len(sp_tail), closer=closer):
       return red_end
+  if (
+      allow_post_diag_tail
+      and saw_delim
+      and _is_cookie_header_name_at(text, tail_pos, end)
+      and _is_valid_redacted_sibling_header_tail(
+          text,
+          tail_pos,
+          end,
+          closer=closer,
+          allow_post_diag_metrics=True,
+          allow_spaced_kv=True,
+      )
+  ):
+    # A cookie header after a `;` or `,` starts a list of its own (see
+    # `_cookie_cut_tail_has_pair`), and a first `redact_diagnostic` pass
+    # keeps it when it joins the line of that header (`; Cookie:b=...`).
+    return red_end
   if saw_delim or not _is_horiz_ws(text[red_end]):
     return end
   # Allow a chain of already-redacted sibling sensitive HTTP headers (optionally
@@ -10533,6 +11389,7 @@ def _clamp_already_redacted_header_before_safe_kv(
       end,
       closer=closer,
       allow_post_diag_metrics=allow_post_diag_tail,
+      allow_spaced_kv=allow_post_diag_tail,
   ):
     return red_end
   # Allow a consistent non-dash bullet marker before each safe diagnostic item
@@ -10689,14 +11546,27 @@ def _collect_sensitive_header_spans(
   # value on the same line, and whether that cookie header is `Set-Cookie`.
   ck_inline_cut_at = -1
   ck_inline_cut_set_cookie = False
+  # Start of an inline sensitive header name where a cookie value on the
+  # same line was cut, also when the cut waited (see the deferred cut),
+  # whether that cookie header is `Set-Cookie`, and whether the cookie value
+  # before the cut still held a value to mask.
+  ck_cut_hdr_at = -1
+  ck_cut_hdr_set_cookie = False
+  ck_cut_hdr_raw = False
   # Answers of `_inline_header_chain_runs_on` per line end.
   chain_memo: dict[tuple[int, int], bool] = {}
   # See `_redacted_inline_header_before_cookie_path`.
   cookie_path_memo: dict[
-      int, tuple[int, list[int], list[int], list[int]]
+      int, tuple[int, list[int], list[int], list[int], list[int]]
   ] = {}
   # See `_inline_header_before_uni_sep_cookie_pair`.
-  uni_pair_memo: dict[tuple[str, int], tuple[int, int]] = {}
+  uni_pair_memo: dict[tuple[str, int], tuple[int, ...]] = {}
+  # See `_uni_sep_then_cookie_pair`.
+  uni_chain_memo: dict[tuple[int, int, bool, str, int, int], bool] = {}
+  # See `_header_value_line_then_cookie_pair`.
+  value_line_memo: dict[tuple[int, int, bool, str], bool] = {}
+  # See `_folded_lines_go_on`: one memo for `Cookie`, one for `Set-Cookie`.
+  fold_memos = (_FoldedLineMemo(), _FoldedLineMemo())
   while True:
     m = header_re.search(text, pos)
     if pend_h != -1 and (pos > pend_h or m is None or m.start() != pend_h):
@@ -10745,6 +11615,10 @@ def _collect_sensitive_header_spans(
     if ck_inline_cut_at != -1 and m.start() >= ck_inline_cut_at:
       after_ck_inline_cut = m.start() == ck_inline_cut_at
       ck_inline_cut_at = -1
+    after_ck_cut = False
+    if ck_cut_hdr_at != -1 and m.start() >= ck_cut_hdr_at:
+      after_ck_cut = m.start() == ck_cut_hdr_at
+      ck_cut_hdr_at = -1
     header = m.group(1).lower()
     match_start = m.start()
     if header_boundaries and not _header_has_leading_boundary(
@@ -10914,6 +11788,38 @@ def _collect_sensitive_header_spans(
                     earlier_ends=earlier_ends,
                     cookie_semicolon_strict=(header in ("cookie", "set-cookie")),
                 )
+                # A cookie list that starts with a flag or attribute that a
+                # `;` or `,` ends, and that a pair follows (`Cookie:` then
+                # `Secure; session=...`), or a line that the list may go on
+                # into (`Secure; HttpOnly` then `; session=...`). Flags that
+                # only whitespace parts from such a segment or from a pair
+                # count as delimited (`Secure Domain = example.com; ...`,
+                # `Secure session=...`).
+                or (
+                    header in ("cookie", "set-cookie")
+                    and _starts_cookie_list_segment(
+                        text,
+                        wrap_start,
+                        wrap_line_end,
+                        set_cookie=(header == "set-cookie"),
+                    )
+                    and (
+                        _DELIM_THEN_COOKIE_PAIR_RE.search(
+                            text, wrap_start, wrap_line_end
+                        )
+                        is not None
+                        or _ws_parted_cookie_pair_at(
+                            text, wrap_start, wrap_line_end
+                        )
+                        or _next_line_may_go_on_with_cookie_list(
+                            text,
+                            wrap_line_end,
+                            wrap_limit,
+                            base_indent,
+                            set_cookie=(header == "set-cookie"),
+                        )
+                    )
+                )
             )
             if not wrap_ok and _is_row_status_line_followed_by_cred(
                 text,
@@ -10962,6 +11868,12 @@ def _collect_sensitive_header_spans(
         and ctx.last_uni_sep_before(text, match_start)
         > saved_quote_open_positions[-1]
     )
+    # Where the line after a run of cookie flags that ends the value line
+    # after a line or paragraph separator may still go on with the cookie
+    # list (see `_uni_sep_then_cookie_pair`); -1 when values do not wrap.
+    uni_next_limit = (
+        next_nul if allow_wrapped_value and not clamped_by_nul else -1
+    )
     inline_lim = -1
     if unclosed_after_sep:
       end = _memo_header_value_stop(
@@ -10993,6 +11905,8 @@ def _collect_sensitive_header_spans(
                     hdr_stop,
                     uni_pair_memo,
                     set_cookie=header == "set-cookie",
+                    next_line_limit=uni_next_limit,
+                    base_indent=base_indent,
                 )
             )
         ):
@@ -11196,6 +12110,9 @@ def _collect_sensitive_header_spans(
                   end,
                   set_cookie=header == "set-cookie",
                   closer=closer,
+                  memo=uni_chain_memo,
+                  next_line_limit=uni_next_limit,
+                  base_indent=base_indent,
               )
               # So does one after a sensitive header name whose value is the
               # run after it (`X-Api-Key:`, U+2028, `[REDACTED]`, U+2028,
@@ -11213,6 +12130,8 @@ def _collect_sensitive_header_spans(
                       hdr_stop,
                       uni_pair_memo,
                       set_cookie=header == "set-cookie",
+                      next_line_limit=uni_next_limit,
+                      base_indent=base_indent,
                   )
               )
           ):
@@ -11228,6 +12147,9 @@ def _collect_sensitive_header_spans(
                   uni_brk,
                   end,
                   set_cookie=ck_inline_cut_set_cookie,
+                  memo=uni_chain_memo,
+                  next_line_limit=uni_next_limit,
+                  base_indent=base_indent,
               )
           ):
             # The value of an inline header that ended a cookie value on its
@@ -11285,6 +12207,8 @@ def _collect_sensitive_header_spans(
                     hdr_stop,
                     uni_pair_memo,
                     set_cookie=header == "set-cookie",
+                    next_line_limit=uni_next_limit,
+                    base_indent=base_indent,
                 )
             )
         ):
@@ -11306,6 +12230,9 @@ def _collect_sensitive_header_spans(
               ctx.http_block_eol,
               unclosed_after_sep,
               set_cookie=header == "set-cookie",
+              base_indent=base_indent,
+              limit=next_nul,
+              fold_memo=fold_memos[header == "set-cookie"],
           )
       ):
         # A wrapped line may still continue the cookie list after the
@@ -11323,6 +12250,8 @@ def _collect_sensitive_header_spans(
           fold_hdr_at, fold_base_indent = hm_cut.start(), base_indent
           ck_inline_cut_at = hm_cut.start()
           ck_inline_cut_set_cookie = header == "set-cookie"
+          ck_cut_hdr_at = hm_cut.start()
+          ck_cut_hdr_set_cookie = header == "set-cookie"
     elif strict_row_wrap and wrapped_empty_header and end == hdr_stop:
       # A wrapped value line that ends in a sensitive header name whose value
       # is on the next line (`X-Api-Key:` then `theme= light X-Api-Key:`)
@@ -11641,6 +12570,8 @@ def _collect_sensitive_header_spans(
             )
         ):
           return True
+        # In a cookie header, a later stop key with whitespace around its
+        # `=` counts as well (`; Secure status = 403; session=abc`).
         return _line_has_unsafe_diag_stop_tail(
             text,
             after_d,
@@ -11651,6 +12582,8 @@ def _collect_sensitive_header_spans(
             secret_tokens=_get_hdr_secret_tokens(),
             secrets_truncated=_get_hdr_secrets_truncated(),
             cookie_semicolon_strict=is_cookie_hdr,
+            spaced_keys=is_cookie_hdr,
+            request_cookie=header == "cookie",
         )
 
       def _cached_is_safe_cookie_attr_only_line(
@@ -11731,8 +12664,12 @@ def _collect_sensitive_header_spans(
         `;`/`,` delimiter followed by a delimited cookie flag (`Secure; ...`,
         `HttpOnly, ...`, `Partitioned;\\t...`) or cookie attribute
         (`SameSite=Lax; ...`, `Domain=example.com; ...`, etc.) with non-empty
-        trailing content that fails safe-attribute-only validation. Fails
-        closed on >1024-byte lines in O(1) via bounded leading-segment scan."""
+        trailing content that fails safe-attribute-only validation. Cookie
+        flags that only whitespace parts from such a segment or from a pair
+        count as delimited (`Secure Domain = example.com; ...`; see
+        `_ws_parted_cookie_flags_end`), and validation starts at that
+        segment. Fails closed on >1024-byte lines in O(1) via bounded
+        leading-segment scan."""
         if line_e <= line_s:
           return False
         ck_key = (line_s, line_e, header == "set-cookie", 1)
@@ -11750,6 +12687,9 @@ def _collect_sensitive_header_spans(
           p_s += 1
         if p_s >= line_e:
           return _store(False)
+        ws_seg = _ws_parted_cookie_flags_end(text, p_s, line_e)
+        if ws_seg != -1:
+          p_s = ws_seg
         scan_lim = min(line_e, p_s + 1024)
         delim_pos = -1
         for dp in range(p_s, scan_lim):
@@ -11757,6 +12697,20 @@ def _collect_sensitive_header_spans(
             delim_pos = dp
             break
         if delim_pos == -1:
+          if ws_seg != -1:
+            # One segment after the flags, with no delimiter on the line
+            # (`; Secure session=...`, `; Secure Max-Age = 123456`), goes on
+            # with the cookie list unless it is a safe attribute (`; Secure
+            # Path=/`). A masked value there (`; Secure session=[REDACTED]`)
+            # goes on too, so a pair after it is redacted as after a raw one.
+            # So does a segment longer than 1024 bytes without its trailing
+            # whitespace, as `_is_safe_cookie_attr_only_line` passes none.
+            x_e = line_e
+            while x_e > p_s and _is_horiz_ws(text[x_e - 1]):
+              x_e -= 1
+            if x_e - p_s > 1024:
+              return _store(True)
+            return _store(not _cached_is_safe_cookie_attr_only_line(p_s, x_e))
           if scan_lim >= line_e:
             return _store(False)
           x_e = line_e
@@ -11771,7 +12725,8 @@ def _collect_sensitive_header_spans(
           # with a known cookie attribute prefix (`Domain=<over-long value>;
           # otp=...`), since a delimiter and secret may follow. Prose such as
           # `Secure connection failed ...` has a non-flag word after the flag
-          # inside the window and stays preserved.
+          # inside the window and stays preserved. A line or paragraph
+          # separator (U+2028, U+2029) pads a flag as whitespace does.
           w_s = p_s
           saw_flag = False
           while True:
@@ -11780,10 +12735,13 @@ def _collect_sensitive_header_spans(
                 f_e < scan_lim
                 and text[f_e] != "="
                 and not _is_horiz_ws(text[f_e])
+                and text[f_e] not in "\u2028\u2029"
             ):
               f_e += 1
             w_e = f_e
-            while w_e < scan_lim and _is_horiz_ws(text[w_e]):
+            while w_e < scan_lim and (
+                _is_horiz_ws(text[w_e]) or text[w_e] in "\u2028\u2029"
+            ):
               w_e += 1
             lead_low = text[w_s:f_e].lower()
             if w_e >= scan_lim:
@@ -11814,16 +12772,23 @@ def _collect_sensitive_header_spans(
         b_s = p_s
         while b_s < delim_pos and _is_horiz_ws(text[b_s]):
           b_s += 1
+        # A line or paragraph separator may come before the delimiter, as in
+        # `_starts_delimited_cookie_attr_or_flag` (`Secure`, U+2028, `;
+        # session=...`).
         b_e = delim_pos
-        while b_e > b_s and _is_horiz_ws(text[b_e - 1]):
+        while b_e > b_s and (
+            _is_horiz_ws(text[b_e - 1]) or text[b_e - 1] in "\u2028\u2029"
+        ):
           b_e -= 1
         if b_s >= b_e:
           return _store(False)
+        # `_ws_parted_cookie_flags_end` has already read a segment after
+        # flags that whitespace parts from it.
         eq_idx = text.find("=", b_s, b_e)
-        if eq_idx == -1:
+        if ws_seg == -1 and eq_idx == -1:
           if text[b_s:b_e].lower() not in _SET_COOKIE_FLAG_ATTRS:
             return _store(False)
-        else:
+        elif ws_seg == -1:
           name_clean = text[b_s:eq_idx].strip(" \t\r\n")
           val_clean = text[eq_idx + 1 : b_e].strip(" \t\r\n")
           if (
@@ -13277,7 +14242,7 @@ def _collect_sensitive_header_spans(
         while (
             fl_e < line_end
             and not _is_horiz_ws(text[fl_e])
-            and text[fl_e] not in ";,"
+            and text[fl_e] not in ";,\u2028\u2029"
         ):
           fl_e += 1
         return text[line_cs:fl_e].lower() in _SET_COOKIE_FLAG_ATTRS and (
@@ -13869,6 +14834,7 @@ def _collect_sensitive_header_spans(
                     secret_tokens=_get_hdr_secret_tokens(end),
                     secrets_truncated=_get_hdr_secrets_truncated(end),
                     cookie_semicolon_strict=True,
+                    spaced_keys=True,
                 )
           else:
             has_unsafe_diag_tail_row = _line_has_unsafe_diag_stop_tail(
@@ -13881,6 +14847,7 @@ def _collect_sensitive_header_spans(
                 secret_tokens=_get_hdr_secret_tokens(end),
                 secrets_truncated=_get_hdr_secrets_truncated(end),
                 cookie_semicolon_strict=is_cookie_hdr,
+                spaced_keys=is_cookie_hdr,
             )
         # On the row path a line of flags and attributes within the request
         # bounds that ends with a delimiter is judged below the same way
@@ -14041,6 +15008,7 @@ def _collect_sensitive_header_spans(
                   next_nul,
                   set_cookie=header == "set-cookie",
                   closer=closer,
+                  memo=value_line_memo,
               )
               and _wrapped_line_inline_header_cut(
                   text, prev_line_floor, prev_trim_end, next_nul
@@ -14275,6 +15243,7 @@ def _collect_sensitive_header_spans(
                   next_nul,
                   set_cookie=header == "set-cookie",
                   closer=closer,
+                  memo=value_line_memo,
               )
               and _wrapped_line_inline_header_cut(
                   text, prev_line_floor, prev_trim_end, next_nul
@@ -14460,9 +15429,21 @@ def _collect_sensitive_header_spans(
                                   # ... or with a plain pair (`;
                                   # session=...`), unless the line ends in
                                   # a header name that the next line may
-                                  # give a value (`X-Api-Key:`).
+                                  # give a value (`a=1; X-Api-Key:`). A
+                                  # name with no cookie value before it
+                                  # (`Cookie: X-Api-Key:`) or that ends no
+                                  # value there (`a=1; Foo:`) does not.
                                   or (
-                                      text[prev_trim_end - 1] != ":"
+                                      (
+                                          text[prev_trim_end - 1] != ":"
+                                          or _wrapped_line_inline_header_cut(
+                                              text,
+                                              prev_line_floor,
+                                              prev_trim_end,
+                                              next_nul,
+                                          )
+                                          <= start
+                                      )
                                       and _is_lead_delim_plain_cookie_pair_line(
                                           text,
                                           content_start,
@@ -14500,10 +15481,22 @@ def _collect_sensitive_header_spans(
                                   # `Set-Cookie`) whose diagnostic field is
                                   # not a safe stop (`; session_id=...`,
                                   # `; status=403; session=...`) goes on
-                                  # with the cookie list too.
+                                  # with the cookie list too, unless the
+                                  # line before it ends in a header name
+                                  # that ends the cookie value there, as
+                                  # for a plain pair above.
                                   or (
                                       text[content_start] in ";,"
-                                      and text[prev_trim_end - 1] != ":"
+                                      and (
+                                          text[prev_trim_end - 1] != ":"
+                                          or _wrapped_line_inline_header_cut(
+                                              text,
+                                              prev_line_floor,
+                                              prev_trim_end,
+                                              next_nul,
+                                          )
+                                          <= start
+                                      )
                                   )
                               )
                               and _is_lead_delim_unsafe_diag(
@@ -17343,6 +18336,14 @@ def _collect_sensitive_header_spans(
                         cookie_semicolon_strict=is_cookie_hdr,
                     )
                     and not _has_following_obs_fold(text, next_hdr_stop)
+                    # A request cookie attribute out of its bounds
+                    # (`Secure Path=/v1/x`) does not end the value here.
+                    and not (
+                        header == "cookie"
+                        and _has_unsafe_request_cookie_attr_field(
+                            text, scan, next_end
+                        )
+                    )
                 ):
                   break
                 if is_cookie_hdr:
@@ -17350,6 +18351,32 @@ def _collect_sensitive_header_spans(
                   scan = next_end
                   break
                 saw_unsafe_diag_stop = True
+              if (
+                  is_cookie_hdr
+                  and tok_kv is None
+                  and not prev_ended_with_delim
+                  and next_end - scan <= 512
+                  and _is_spaced_diag_stop_key_at(
+                      text, scan, next_end, cookie_attrs=True
+                  )
+                  and not _is_safe_spaced_diag_stop_tail(
+                      text,
+                      scan,
+                      next_end,
+                      closer,
+                      secret_tokens=_get_hdr_secret_tokens(last_tok_end),
+                      secrets_truncated=_get_hdr_secrets_truncated(
+                          last_tok_end
+                      ),
+                  )
+              ):
+                # So does a stop key with whitespace around its `=` whose line
+                # does not stay readable once that whitespace is gone
+                # (`Secure status = 403; session=abc`, `Secure Path = /v1/x`;
+                # see `_is_safe_spaced_diag_stop_tail`).
+                last_tok_end = next_end
+                scan = next_end
+                break
               if (
                   is_cookie_hdr
                   and prev_ended_with_delim
@@ -17498,6 +18525,8 @@ def _collect_sensitive_header_spans(
                             last_tok_end
                         ),
                         cookie_semicolon_strict=is_cookie_hdr,
+                        spaced_keys=is_cookie_hdr,
+                        request_cookie=header == "cookie",
                     ):
                       last_tok_end = next_end
                       scan = next_end
@@ -18510,6 +19539,9 @@ def _collect_sensitive_header_spans(
         ck_inline_cut_at = hm_at.start()
         ck_inline_cut_set_cookie = header == "set-cookie"
         sep_line_end = hdr_stop
+      if hm_at is not None:
+        ck_cut_hdr_at = hm_at.start()
+        ck_cut_hdr_set_cookie = header == "set-cookie"
       if hm_at is not None and end > hdr_stop:
         pend_h = hm_at.start()
         pend_ec = end
@@ -18551,10 +19583,14 @@ def _collect_sensitive_header_spans(
             line_start=hdr_line_start if allow_wrapped_value else ctx.line_start,
             match_start=match_start,
             open_enclosers=hdr_open_enclosers,
+            cookie_cut=after_ck_cut,
+            cookie_cut_set_cookie=ck_cut_hdr_set_cookie,
+            cookie_cut_raw=ck_cut_hdr_raw,
         )
     pos = end
     ctx.advance_past_value(end)
     if header in ("cookie", "set-cookie"):
+      n_ck_spans = len(spans)
       _append_cookie_value_spans(
           text,
           start,
@@ -18567,6 +19603,7 @@ def _collect_sensitive_header_spans(
           spans,
           ctx,
       )
+      ck_cut_hdr_raw = len(spans) > n_ck_spans
       continue
     core_end = end
     while core_end > start and (
@@ -21127,7 +22164,11 @@ def sanitize_string(
 
 
 def _normalize_diagnostic_uni_line_seps(text: str) -> str:
-  """Converts U+2028/U+2029 to LF outside closed same-line quotes in O(n) time."""
+  """Converts U+2028/U+2029 to LF outside closed same-line quotes in O(n) time.
+  A run of such separators that only horizontal whitespace parts becomes one
+  LF, also when a quote that does not close on its line breaks at the first
+  one, as the header scan reads the run as one separator (`Secure`, U+2028,
+  U+2028, `; session=...`; see `_uni_sep_then_cookie_pair`)."""
   if "\u2028" not in text and "\u2029" not in text:
     return text
   out: list[str] = []
@@ -21136,6 +22177,9 @@ def _normalize_diagnostic_uni_line_seps(text: str) -> str:
   escaped = False
   line_end = -1
   quote_cache: dict[str, tuple[int, int]] = {}
+  # Length of `out` right after an LF that an unquoted separator became,
+  # while only horizontal whitespace has followed it; else -1.
+  sep_lf_at = -1
   for i, ch in enumerate(text):
     if ch in ("\r", "\n"):
       val_quote = ""
@@ -21143,11 +22187,16 @@ def _normalize_diagnostic_uni_line_seps(text: str) -> str:
       escaped = False
       line_end = -1
       quote_cache.clear()
+      sep_lf_at = -1
       out.append(ch)
       continue
     if ch in ("\u2028", "\u2029"):
       if not val_quote:
-        out.append("\n")
+        if sep_lf_at != -1:
+          del out[sep_lf_at:]
+        else:
+          out.append("\n")
+          sep_lf_at = len(out)
         continue
       if line_end <= i:
         line_end = _line_stop(text, i + 1)
@@ -21164,6 +22213,9 @@ def _normalize_diagnostic_uni_line_seps(text: str) -> str:
         quote_has_non_ws = False
         escaped = False
         out.append("\n")
+        # The unclosed quote broke here, so a following separator run joins
+        # this LF like an unquoted one does.
+        sep_lf_at = len(out)
       continue
     if val_quote:
       if escaped:
@@ -21184,6 +22236,8 @@ def _normalize_diagnostic_uni_line_seps(text: str) -> str:
       elif ch == "'" and _is_single_quote_opener(text, i):
         val_quote = "'"
         quote_has_non_ws = False
+    if not _is_horiz_ws(ch):
+      sep_lf_at = -1
     out.append(ch)
   return "".join(out)
 

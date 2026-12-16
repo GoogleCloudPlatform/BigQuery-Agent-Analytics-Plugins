@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -40,6 +41,24 @@ import bigquery_rest  # noqa: E402
 import sanitize  # noqa: E402
 import schema  # noqa: E402
 import state  # noqa: E402
+
+# On Windows, `time.process_time()` reads `GetProcessTimes()`, which counts
+# CPU time in scheduler ticks of 1/64 s although `time.get_clock_info()`
+# reports 100 ns. A reading can be up to a tick off, so a short run can
+# read 0.0s and a longer one a tick more than it took.
+_CPU_TIME_TICK = 1.0 / 64.0 if sys.platform == "win32" else 0.0
+
+
+def _linear_cpu_time_cap(
+    small: float, factor: float, slack: float, tick: float = _CPU_TIME_TICK
+) -> float:
+  """Returns the most CPU time a run on a larger input may read when the
+  work grows linearly, given the best reading on the smaller input: the
+  larger of `factor` times the small time and the small time plus `slack`.
+  The small time counts one clock `tick` more and the cap gains one tick,
+  so a clock that moves in ticks cannot fail a linear run."""
+  small += tick
+  return max(small * factor, small + slack) + tick
 
 
 class _WorkStr(str):
@@ -20692,7 +20711,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         dt_l = min(t_l_list)
         self.assertLessEqual(
             dt_l,
-            max(dt_s * 8.5, dt_s + 0.05),
+            _linear_cpu_time_cap(dt_s, 8.5, 0.05),
             f"{hdr_name} attr chain scaled super-linearly: 500={dt_s:.4f}s, 2000={dt_l:.4f}s",
         )
 
@@ -21215,7 +21234,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     dt_l = min(t_l_list)
     self.assertLessEqual(
         dt_l,
-        max(dt_s * 8.5, dt_s + 0.05),
+        _linear_cpu_time_cap(dt_s, 8.5, 0.05),
         f"Cookie flag chain scaled super-linearly: 500={dt_s:.4f}s, 2000={dt_l:.4f}s",
     )
 
@@ -21898,7 +21917,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         dt_l = min(t_l_list)
         self.assertLessEqual(
             dt_l,
-            max(dt_s * 8.5, dt_s + 0.05),
+            _linear_cpu_time_cap(dt_s, 8.5, 0.05),
             f"{label} alternating chain scaled super-linearly: "
             f"200={dt_s:.4f}s, 800={dt_l:.4f}s",
         )
@@ -23113,7 +23132,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         dt_l = best[3200]
         self.assertLessEqual(
             dt_l,
-            max(dt_s * 8.5, dt_s + 0.05),
+            _linear_cpu_time_cap(dt_s, 8.5, 0.05),
             f"{label} inline headers scaled super-linearly: "
             f"800={dt_s:.4f}s, 3200={dt_l:.4f}s",
         )
@@ -25369,7 +25388,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           dt_l = best[3200][idx]
           self.assertLessEqual(
               dt_l,
-              max(dt_s * 17, dt_s + 0.1),
+              _linear_cpu_time_cap(dt_s, 17, 0.1),
               f"{label} {name} scaled super-linearly: "
               f"400={dt_s:.4f}s, 3200={dt_l:.4f}s",
           )
@@ -25449,7 +25468,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           dt_l = best[3200][idx]
           self.assertLessEqual(
               dt_l,
-              max(dt_s * 17, dt_s + 0.1),
+              _linear_cpu_time_cap(dt_s, 17, 0.1),
               f"{label} {name} scaled super-linearly: "
               f"400={dt_s:.4f}s, 3200={dt_l:.4f}s",
           )
@@ -28100,7 +28119,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           dt_l = best[2000][idx]
           self.assertLessEqual(
               dt_l,
-              max(dt_s * 8.5, dt_s + 0.1),
+              _linear_cpu_time_cap(dt_s, 8.5, 0.1),
               f"{label} {name} scaled super-linearly: "
               f"500={dt_s:.4f}s, 2000={dt_l:.4f}s",
           )
@@ -28207,7 +28226,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           dt_l = best[2000][idx]
           self.assertLessEqual(
               dt_l,
-              max(dt_s * 8.5, dt_s + 0.1),
+              _linear_cpu_time_cap(dt_s, 8.5, 0.1),
               f"{label} {name} scaled super-linearly: "
               f"500={dt_s:.4f}s, 2000={dt_l:.4f}s",
           )
@@ -29333,7 +29352,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     that starts a `;` or `,` separated item (not `status = 403 path =
     /api`), and `_starts_delimited_cookie_attr_or_flag`, which accepts a
     line that starts with a cookie flag or attribute that a `;` or `,`
-    ends and rejects a lone attribute or a status field."""
+    ends, also after a line or paragraph separator (U+2028, U+2029), and
+    rejects a lone attribute or a status field."""
     path_re = sanitize._COOKIE_PATH_FIELD_RE
     for line in ("status = 403 path = /api/v1/query", "x path = /api"):
       with self.subTest(line=line):
@@ -29353,9 +29373,14 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
         ("  HttpOnly, a=b", True),
         ("SameSite=Lax; session=x", True),
         ("Max-Age=5; a=b", True),
+        ("Secure\u2028; session=x", True),
+        ("Partitioned \u2029, a=b", True),
+        ("SameSite=Lax\u2028; a=b", True),
         ("Version=1", False),
         ("Secure", False),
+        ("Secure\u2028", False),
         ("Secure a=b", False),
+        ("Secure\u2028 a=b", False),
         ("status=403; a=b", False),
         ("status = 403", False),
     ):
@@ -29557,8 +29582,8 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     path=/api/v1/query`, also once `redact_diagnostic` joins the lines)
     belongs to that diagnostic text, so it does not make the cookie keep
     the header, and a second pass keeps the same text. A path that a `;`
-    separates from the diagnostic field, or that is spelled `Path`, still
-    counts."""
+    separates from the diagnostic field, or that is spelled any other way
+    than the lowercase `path`, still counts."""
     self._assert_wrapped_cookie_error_surface_cases((
         (
             "request_cookie_masked_api_key_root_path_then_status_path_line",
@@ -29994,6 +30019,1244 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
     self._assert_wrapped_cookie_error_surface_cases(cases)
     self._assert_hidden_and_stable_on_second_pass(cases)
 
+  def test_folded_cookie_pair_after_masked_inline_header(
+      self,
+  ) -> None:
+    """Locks a cookie list that goes on across a folded line after an
+    inline sensitive header whose value is masked (`X-Api-Key: [REDACTED]`,
+    `Authorization: Bearer [REDACTED]`): a folded pair that a `;` or `,`
+    ends (` theme=light;` then `session=...`), or folded lines and then a
+    line that starts with `;` or `,` (` theme=light` then `; session=...`),
+    with a cookie flag or attribute that a `;` or `,` ends (` morekey` then
+    `Secure; session=...`), or with a lone flag that another line follows.
+    As after a raw header value, the later pairs stay in the redacted
+    cookie value with LF or CRLF breaks, a tab fold, more folded lines and
+    in a `Set-Cookie` header, so the row fields, `redact_diagnostic` and
+    `format_api_error` leak none of them, and a second pass returns the
+    same text. A `; status=403` line after the folded pair is redacted as a
+    part of the list, as after a raw header value, and a line that starts
+    with no delimiter (`status=403`) still ends the cookie value."""
+    cases = (
+        (
+            "api_key_folded_pair_semi_then_pair",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n theme=light;\n"
+            "session=Echo91; lang=en",
+            "Cookie: sid=[REDACTED]; [REDACTED];\nsession=[REDACTED]; "
+            "lang=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]; "
+            "lang=[REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "bearer_folded_pair_then_semi_line",
+            "Cookie: sid=SecA111; Authorization: Bearer [REDACTED]\n "
+            "theme=light\n; session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "api_key_folded_pair_then_semi_line",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n theme=light\n; "
+            "session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "bearer_folded_pair_semi_then_pair",
+            "Cookie: sid=SecA111; Authorization: Bearer [REDACTED]\n "
+            "theme=light;\nsession=Echo91; lang=en",
+            "Cookie: sid=[REDACTED]; Authorization: [REDACTED]",
+            "Cookie: sid=[REDACTED]; Authorization: [REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "api_key_folded_pair_comma_then_pair",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n theme=light,\n"
+            "session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "api_key_folded_pair_then_comma_line",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n theme=light\n, "
+            "session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "api_key_folded_pair_semi_crlf",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\r\n theme=light;\r\n"
+            "session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED];\r\nsession=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "api_key_tab_folded_pair_semi",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n\ttheme=light;\n"
+            "session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED];\nsession=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "api_key_folded_pair_space_semi",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n theme=light ;\n"
+            "session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED];\nsession=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "api_key_two_folded_lines_then_semi_line",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n theme=light\n "
+            "lang=en\n; session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "api_key_three_folded_pairs_semi",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n theme=light;\n "
+            "lang=en;\n a=b;\nsession=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED];\n lang=[REDACTED];\n "
+            "a=[REDACTED];\nsession=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; lang=[REDACTED]; "
+            "a=[REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "set_cookie_folded_pair_semi_then_pair",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n theme=light;\n"
+            "session=Echo91; lang=en",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED];\nsession=[REDACTED]; "
+            "lang=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]; "
+            "lang=[REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "set_cookie_bearer_folded_pair_then_semi_line",
+            "Set-Cookie: sid=SecA111; Authorization: Bearer [REDACTED]\n "
+            "theme=light\n; session=Echo91",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "api_key_folded_pair_then_semi_status_line",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n theme=light\n; "
+            "status=403",
+            "Cookie: sid=[REDACTED]; [REDACTED]; status=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; status=[REDACTED]",
+            ("SecA111",),
+        ),
+        (
+            "api_key_folded_pair_then_bare_status_line_kept",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n theme=light\n"
+            "status=403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\nstatus=403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] status=403",
+            ("SecA111",),
+        ),
+        (
+            "api_key_folded_line_then_flag_led_line",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n morekey\nSecure; "
+            "session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "morekey"),
+        ),
+        (
+            "api_key_folded_line_then_comma_flag_line",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n morekey\nSecure, "
+            "session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+            ("SecA111", "Echo91", "morekey"),
+        ),
+        (
+            "api_key_folded_line_then_attr_led_line",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n morekey\n"
+            "SameSite=Lax; session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "morekey"),
+        ),
+        (
+            "api_key_folded_line_then_lone_flag_line",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n morekey\nSecure\n; "
+            "session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "morekey"),
+        ),
+        (
+            "api_key_folded_pair_then_flag_led_line",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n theme=light\n"
+            "Secure; session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "light"),
+        ),
+        (
+            "bearer_two_folded_lines_then_flag_led_line",
+            "Cookie: sid=SecA111; Authorization: Bearer [REDACTED]\n morekey\n"
+            " lang=en\nSecure; session=Echo91",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "morekey"),
+        ),
+        (
+            "set_cookie_folded_line_then_flag_led_line",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n morekey\n"
+            "Secure; session=Echo91",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "morekey"),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_set_cookie_entry_after_masked_inline_header(
+      self,
+  ) -> None:
+    """Locks the text after an inline sensitive header whose value is
+    masked and that ends a cookie value on its line. A field there that may
+    be a pair of the cookie list is not kept as a diagnostic tail: a folded
+    `Set-Cookie` entry (`[REDACTED], user_id=123456; Path=/`), also after a
+    status field or another entry, a pair that a `;` starts, and, when the
+    cookie value before the header still held a value to mask, a pair that
+    whitespace starts. So the row fields, `redact_diagnostic` and
+    `format_api_error` leak none of it, and a second pass returns the same
+    text. A status field, a root `Path=/` and a `Set-Cookie` attribute on
+    the next line are still kept, and a cookie header that follows (also
+    once `redact_diagnostic` joins its line) keeps its own list."""
+    cases = (
+        (
+            "set_cookie_api_key_comma_entry",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED], user_id=123456; "
+            "Path=/",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "set_cookie_api_key_comma_session_entry",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED], session=Echo91; "
+            "Path=/",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "Echo91"),
+        ),
+        (
+            "set_cookie_bearer_comma_entry",
+            "Set-Cookie: sid=SecA111; Authorization: Bearer [REDACTED], "
+            "user_id=123456; Path=/",
+            "Set-Cookie: sid=[REDACTED]; Authorization: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Authorization: [REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "set_cookie_basic_comma_entry",
+            "Set-Cookie: sid=SecA111; Authorization: Basic [REDACTED], "
+            "user_id=123456",
+            "Set-Cookie: sid=[REDACTED]; Authorization: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Authorization: [REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "set_cookie_quoted_marker_comma_entry",
+            "Set-Cookie: sid=SecA111; X-Api-Key: \"[REDACTED]\", "
+            "user_id=123456; Path=/",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "set_cookie_status_then_comma_entry",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED], status=403, "
+            "user_id=123456",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "set_cookie_two_comma_entries",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED], a=1, "
+            "user_id=123456",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "set_cookie_api_key_semi_pair",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED]; session_id=123456",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "cookie_api_key_semi_pair",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]; user_id=123456",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "cookie_api_key_comma_pair",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED], user_id=123456; "
+            "lang=en",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "cookie_api_key_space_pair",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED] user_id=123456",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "set_cookie_api_key_space_pair",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED] user_id=123456; "
+            "Path=/",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "set_cookie_space_status_then_comma_pair",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED] status=403, "
+            "user_id=123456",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "set_cookie_premasked_comma_entry",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED], user_id=123456",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("123456",),
+        ),
+        (
+            "set_cookie_lf_comma_entry",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n, "
+            "user_id=123456; Path=/",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED], user_id=[REDACTED]; "
+            "Path=/",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED], user_id=[REDACTED]; "
+            "Path=/",
+            ("SecA111", "123456"),
+        ),
+        (
+            "cookie_api_key_semi_status_kept",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]; status=403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; status=403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; status=403",
+            ("SecA111",),
+        ),
+        (
+            "cookie_api_key_semi_root_path_kept",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]; Path=/",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Path=/",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Path=/",
+            ("SecA111",),
+        ),
+        (
+            "set_cookie_api_key_comma_status_kept",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED], status=403; "
+            "Path=/",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED], status=403; "
+            "Path=/",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED], status=403; "
+            "Path=/",
+            ("SecA111",),
+        ),
+        (
+            "set_cookie_api_key_lf_upper_path_kept",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n; "
+            "PATH=/billing/123456",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\n; "
+            "PATH=/billing/123456",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; "
+            "PATH=/billing/123456",
+            ("SecA111",),
+        ),
+        (
+            "next_cookie_line_kept",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\nCookie: b=SecB222; "
+            "session=Echo91",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\nCookie: "
+            "b=[REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] Cookie: "
+            "b=[REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "SecB222"),
+        ),
+        (
+            "next_set_cookie_line_kept",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\nSet-Cookie: "
+            "b=SecB222; X-Api-Key: [REDACTED]\n; session=Echo91",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\nSet-Cookie: "
+            "b=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] Set-Cookie: "
+            "b=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91", "SecB222"),
+        ),
+        (
+            "masked_inline_cookie_after_masked_header_kept",
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED] Cookie: "
+            "b=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED] Cookie: "
+            "b=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED] Cookie: "
+            "b=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            (),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_masked_inline_header_cookie_path_spelling(
+      self,
+  ) -> None:
+    """Locks that in a request cookie, after an inline header whose
+    value is masked, only a path field spelled as the lowercase diagnostic
+    key `path` after a status field that whitespace introduces belongs to
+    that diagnostic text (`Path=/ status=403, path=/billing/...`). Any other
+    spelling (`PATH`, `pATH`, `Path`, `PaTh`) is a cookie attribute that the
+    request cookie bounds redact, on one line, when the status field starts
+    the next line, and with no inline header."""
+    cases = (
+        (
+            "upper_path_after_status",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]; Path=/ status=403, "
+            "PATH=/billing/123456",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "mixed_path_after_status",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]; Path=/ status=403, "
+            "pATH=/billing/123456",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "title_path_after_status",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]; Path=/ status=403, "
+            "Path=/billing/123456",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "other_mixed_path_after_status",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]; Path=/ status=403, "
+            "PaTh=/billing/123456",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "upper_path_line_after_status",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]; Path=/\nstatus=403, "
+            "PATH=/billing/123456",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "mixed_path_line_after_status",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]; Path=/\nstatus=403, "
+            "pATH=/billing/123456",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "plain_cookie_upper_path_line_after_status",
+            "Cookie: sid=SecA111; Path=/\nstatus=403, PATH=/billing/123456",
+            "Cookie: sid=[REDACTED]; Path=[REDACTED]",
+            "Cookie: sid=[REDACTED]; Path=[REDACTED]",
+            ("SecA111", "123456"),
+        ),
+        (
+            "lowercase_path_after_status_kept",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]; Path=/ status=403, "
+            "path=/billing/123456",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Path=/ "
+            "status=403, path=/billing/123456",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Path=/ "
+            "status=403, path=/billing/123456",
+            ("SecA111",),
+        ),
+        (
+            "lowercase_path_line_after_status_kept",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]; Path=/\nstatus=403, "
+            "path=/billing/123456",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Path=/\n"
+            "status=403, path=/billing/123456",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]; Path=/ "
+            "status=403, path=/billing/123456",
+            ("SecA111",),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_cookie_flags_and_status_after_masked_inline_header(
+      self,
+  ) -> None:
+    """Locks cookie flags and then a diagnostic tail on the line after
+    an inline sensitive header whose value is masked (`X-Api-Key:
+    [REDACTED]` then `; Secure status=403 path=/v1/x`). `redact_text` keeps
+    that line, `redact_diagnostic` keeps it joined to the header, and a
+    second pass of each returns the same text, with LF or CRLF breaks,
+    with whitespace around an `=` (`status = 403`, also before log text
+    such as `[INFO] done` or `Host: example.com`), after a bearer token
+    and in a `Set-Cookie` header. On the header's own line, flags and a
+    safe status field after them stay too (`[REDACTED] ; Secure
+    status=403`). They are redacted with the header's value only when a
+    field there may be a pair of the cookie list: `session=...`, or a field
+    after whitespace (`path=/v1/x`) when the cookie value before the header
+    is not masked yet."""
+    cases = (
+        (
+            "api_key_lf_secure_status_path",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n; Secure status=403 "
+            "path=/v1/x",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\n; Secure "
+            "status=403 path=/v1/x",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status=403 path=/v1/x",
+            ("SecA111",),
+        ),
+        (
+            "api_key_lf_secure",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n; Secure",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\n; Secure",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure",
+            ("SecA111",),
+        ),
+        (
+            "api_key_lf_secure_httponly",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n; Secure; HttpOnly",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\n; Secure; HttpOnly",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure; HttpOnly",
+            ("SecA111",),
+        ),
+        (
+            "api_key_lf_httponly_status",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n; HttpOnly status=403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\n; HttpOnly "
+            "status=403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; HttpOnly "
+            "status=403",
+            ("SecA111",),
+        ),
+        (
+            "api_key_crlf_secure_status_path",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\r\n; Secure "
+            "status=403 path=/v1/x",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\r\n; Secure "
+            "status=403 path=/v1/x",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status=403 path=/v1/x",
+            ("SecA111",),
+        ),
+        (
+            "bearer_lf_secure_status_path",
+            "Cookie: sid=SecA111; Authorization: Bearer [REDACTED]\n; Secure "
+            "status=403 path=/v1/x",
+            "Cookie: sid=[REDACTED]; Authorization: Bearer [REDACTED]\n; "
+            "Secure status=403 path=/v1/x",
+            "Cookie: sid=[REDACTED]; Authorization: Bearer [REDACTED] ; "
+            "Secure status=403 path=/v1/x",
+            ("SecA111",),
+        ),
+        (
+            "set_cookie_lf_secure_status_path",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n; Secure "
+            "status=403 path=/v1/x",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\n; Secure "
+            "status=403 path=/v1/x",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status=403 path=/v1/x",
+            ("SecA111",),
+        ),
+        (
+            "api_key_lf_secure_spaced_status",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n; Secure "
+            "status = 403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\n; Secure "
+            "status = 403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status = 403",
+            ("SecA111",),
+        ),
+        (
+            "api_key_lf_secure_status_space_before_eq",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n; Secure "
+            "status =403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\n; Secure "
+            "status =403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status =403",
+            ("SecA111",),
+        ),
+        (
+            "api_key_lf_secure_status_space_after_eq",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n; Secure "
+            "status= 403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\n; Secure "
+            "status= 403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status= 403",
+            ("SecA111",),
+        ),
+        (
+            "set_cookie_crlf_secure_spaced_status",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED]\r\n; Secure "
+            "status = 403",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\r\n; Secure "
+            "status = 403",
+            "Set-Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status = 403",
+            ("SecA111",),
+        ),
+        (
+            "api_key_lf_secure_spaced_status_log_tail",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n; Secure "
+            "status = 403 [INFO] done",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\n; Secure "
+            "status = 403 [INFO] done",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status = 403 [INFO] done",
+            ("SecA111",),
+        ),
+        (
+            "api_key_lf_secure_spaced_status_header_tail",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED]\n; Secure "
+            "status = 403 Host: example.com",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]\n; Secure "
+            "status = 403 Host: example.com",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status = 403 Host: example.com",
+            ("SecA111",),
+        ),
+        (
+            "bearer_lf_httponly_spaced_status_path",
+            "Cookie: sid=SecA111; Authorization: Bearer [REDACTED]\n; "
+            "HttpOnly status = 403 path = /v1/x",
+            "Cookie: sid=[REDACTED]; Authorization: Bearer [REDACTED]\n; "
+            "HttpOnly status = 403 path = /v1/x",
+            "Cookie: sid=[REDACTED]; Authorization: Bearer [REDACTED] ; "
+            "HttpOnly status = 403 path = /v1/x",
+            ("SecA111",),
+        ),
+        (
+            "api_key_secure_one_line_kept",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED] ; Secure",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure",
+            ("SecA111",),
+        ),
+        (
+            "api_key_secure_status_one_line_kept",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED] ; Secure status=403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status=403",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status=403",
+            ("SecA111",),
+        ),
+        (
+            "masked_api_key_secure_status_path_one_line_kept",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status=403 path=/v1/x",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status=403 path=/v1/x",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "status=403 path=/v1/x",
+            (),
+        ),
+        (
+            "api_key_secure_status_path_one_line",
+            "Cookie: sid=SecA111; X-Api-Key: [REDACTED] ; Secure status=403 "
+            "path=/v1/x",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("SecA111", "/v1/x"),
+        ),
+        (
+            "api_key_secure_then_session_one_line",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure "
+            "session=Echo91",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("Echo91",),
+        ),
+        (
+            "api_key_secure_semi_session_one_line",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED] ; Secure; "
+            "session=Echo91",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("Echo91",),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_sibling_cookie_header_spellings_after_masked_inline_header(
+      self,
+  ) -> None:
+    """Locks a cookie header on the line after an inline sensitive header
+    whose value is masked when it is spelled with no whitespace after its
+    colon (`Cookie:b=...`, `Set-Cookie:b=...`) or with a space or tab
+    before the colon (`Cookie : b=...`), as after one spelled `Cookie:
+    b=...`. That header starts a list of its own that its own bounds
+    redact, so the first header keeps its masked value, `redact_diagnostic`
+    keeps the second header after it, and a second pass returns the same
+    text. Text that already went through `redact_diagnostic` keeps both
+    headers too."""
+    head = "Cookie: sid=SecA111; X-Api-Key: [REDACTED]"
+    masked = "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]"
+    leaked = ("SecA111", "SecB222", "Echo91")
+    cases = (
+        (
+            "next_cookie_line_no_space_after_colon",
+            head + "\nCookie:b=SecB222; session=Echo91",
+            masked + "\nCookie:b=[REDACTED]; session=[REDACTED]",
+            masked + " Cookie:b=[REDACTED]; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "next_set_cookie_line_no_space_after_colon",
+            head + "\nSet-Cookie:b=SecB222; session=Echo91",
+            masked + "\nSet-Cookie:b=[REDACTED]; session=[REDACTED]",
+            masked + " Set-Cookie:b=[REDACTED]; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "next_cookie_line_space_before_colon",
+            head + "\nCookie : b=SecB222; session=Echo91",
+            masked + "\nCookie : b=[REDACTED]; session=[REDACTED]",
+            masked + " Cookie : b=[REDACTED]; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "next_set_cookie_line_tab_before_colon",
+            head + "\nSet-Cookie\t: b=SecB222; session=Echo91",
+            masked + "\nSet-Cookie\t: b=[REDACTED]; session=[REDACTED]",
+            masked + " Set-Cookie : b=[REDACTED]; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "next_lower_cookie_line_crlf_no_space_after_colon",
+            head + "\r\ncookie:b=SecB222; session=Echo91",
+            masked + "\r\ncookie:b=[REDACTED]; session=[REDACTED]",
+            masked + " cookie:b=[REDACTED]; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "masked_cookie_no_space_after_colon_kept",
+            masked + " Cookie:b=[REDACTED]; session=[REDACTED]",
+            masked + " Cookie:b=[REDACTED]; session=[REDACTED]",
+            masked + " Cookie:b=[REDACTED]; session=[REDACTED]",
+            (),
+        ),
+        (
+            "masked_set_cookie_no_space_after_colon_kept",
+            masked + " Set-Cookie:b=[REDACTED]; session=[REDACTED]",
+            masked + " Set-Cookie:b=[REDACTED]; session=[REDACTED]",
+            masked + " Set-Cookie:b=[REDACTED]; session=[REDACTED]",
+            (),
+        ),
+        (
+            "masked_cookie_space_before_colon_kept",
+            masked + " Cookie : b=[REDACTED]; session=[REDACTED]",
+            masked + " Cookie : b=[REDACTED]; session=[REDACTED]",
+            masked + " Cookie : b=[REDACTED]; session=[REDACTED]",
+            (),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_empty_cookie_header_then_flag_led_cookie_list(
+      self,
+  ) -> None:
+    """Locks a cookie header with an empty value (`Cookie:`, also inline
+    after another cookie value) whose next line starts with a cookie flag
+    or attribute and then a pair (`Secure; session=...`), also with a line
+    or paragraph separator (U+2028, U+2029) before the `;` or `,` after
+    the flag. The same holds for a line with only flags (`Secure;
+    HttpOnly`) when the line after it goes on with the cookie list (`;
+    session=...`, a `Set-Cookie` line that starts with `,`, or a folded
+    pair). Such lines are the header's value, so the row fields,
+    `redact_diagnostic` and `format_api_error` leak none of them, and a
+    second pass returns the same text. A line with only flags and no such
+    line after it, or with prose after the flag, keeps the redaction it
+    had."""
+    cases = (
+        (
+            "set_cookie_then_empty_cookie_flag_line",
+            "Set-Cookie: sid=SecA111; Cookie:\nSecure; session=Echo91",
+            "Set-Cookie: sid=[REDACTED]; Cookie:\n[REDACTED]; "
+            "session=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Cookie: [REDACTED]; "
+            "session=[REDACTED]",
+            ("SecA111", "Echo91"),
+        ),
+        (
+            "cookie_then_empty_cookie_flag_line",
+            "Cookie: sid=SecA111; Cookie:\nSecure; session=Echo91",
+            "Cookie: sid=[REDACTED]; Cookie:\n[REDACTED]; session=[REDACTED]",
+            "Cookie: sid=[REDACTED]; Cookie: [REDACTED]; session=[REDACTED]",
+            ("SecA111", "Echo91"),
+        ),
+        (
+            "set_cookie_then_empty_set_cookie_flag_line",
+            "Set-Cookie: sid=SecA111; Set-Cookie:\nHttpOnly; session=Echo91",
+            "Set-Cookie: sid=[REDACTED]; Set-Cookie:\n[REDACTED]; "
+            "session=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Set-Cookie: [REDACTED]; "
+            "session=[REDACTED]",
+            ("SecA111", "Echo91"),
+        ),
+        (
+            "set_cookie_then_empty_cookie_attr_line_crlf",
+            "Set-Cookie: sid=SecA111; Cookie:\r\nSameSite=Lax; session=Echo91",
+            "Set-Cookie: sid=[REDACTED]; Cookie:\r\nSameSite=[REDACTED]; "
+            "session=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Cookie: SameSite=[REDACTED]; "
+            "session=[REDACTED]",
+            ("SecA111", "Echo91"),
+        ),
+        (
+            "empty_cookie_flag_line",
+            "Cookie:\nSecure; session=Echo91",
+            "Cookie:\n[REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; session=[REDACTED]",
+            ("Echo91",),
+        ),
+        (
+            "set_cookie_then_empty_cookie_flag_line_sep",
+            "Set-Cookie: sid=SecA111; Cookie:\nSecure\u2028; session=Echo91",
+            "Set-Cookie: sid=[REDACTED]; Cookie:\n[REDACTED]; "
+            "session=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Cookie: [REDACTED]; "
+            "session=[REDACTED]",
+            ("SecA111", "Echo91"),
+        ),
+        (
+            "empty_cookie_flag_line_sep",
+            "Cookie:\nSecure\u2028; session=Echo91",
+            "Cookie:\n[REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; session=[REDACTED]",
+            ("Echo91",),
+        ),
+        (
+            "empty_cookie_flag_paragraph_sep",
+            "Cookie:\nPartitioned\u2029; session=Echo91",
+            "Cookie:\n[REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; session=[REDACTED]",
+            ("Echo91",),
+        ),
+        (
+            "empty_set_cookie_flag_line_sep_comma",
+            "Set-Cookie:\nSecure\u2028, session=Echo91",
+            "Set-Cookie:\n[REDACTED], session=[REDACTED]",
+            "Set-Cookie: [REDACTED], session=[REDACTED]",
+            ("Echo91",),
+        ),
+        (
+            "empty_cookie_flags_then_semi_line",
+            "Cookie:\nSecure; HttpOnly\n; session=Echo91",
+            "Cookie:\n[REDACTED]; HttpOnly\n; session=[REDACTED]",
+            "Cookie: [REDACTED]; HttpOnly ; session=[REDACTED]",
+            ("Echo91",),
+        ),
+        (
+            "set_cookie_then_empty_cookie_flags_then_semi_line",
+            "Set-Cookie: sid=SecA111; Cookie:\nSecure; HttpOnly\n; "
+            "session=Echo91",
+            "Set-Cookie: sid=[REDACTED]; Cookie:\n[REDACTED]; HttpOnly\n; "
+            "session=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; Cookie: [REDACTED]; HttpOnly ; "
+            "session=[REDACTED]",
+            ("SecA111", "Echo91"),
+        ),
+        (
+            "empty_cookie_flags_crlf_then_semi_line",
+            "Cookie:\nSecure; HttpOnly\r\n; session=Echo91",
+            "Cookie:\n[REDACTED]; HttpOnly\r\n; session=[REDACTED]",
+            "Cookie: [REDACTED]; HttpOnly ; session=[REDACTED]",
+            ("Echo91",),
+        ),
+        (
+            "empty_set_cookie_flags_then_comma_line",
+            "Set-Cookie:\nSecure; HttpOnly\n, session=Echo91",
+            "Set-Cookie:\n[REDACTED]; HttpOnly\n, session=[REDACTED]",
+            "Set-Cookie: [REDACTED]; HttpOnly , session=[REDACTED]",
+            ("Echo91",),
+        ),
+        (
+            "empty_cookie_flags_then_folded_pair",
+            "Cookie:\nSecure; HttpOnly\n  session=Echo91",
+            "Cookie:\n[REDACTED]; [REDACTED]",
+            "Cookie: [REDACTED]; [REDACTED]",
+            ("Echo91",),
+        ),
+        (
+            "empty_cookie_flags_only_as_before",
+            "Cookie:\nSecure; HttpOnly",
+            "Cookie:\nSecure; HttpOnly",
+            "Cookie: [REDACTED]; HttpOnly",
+            (),
+        ),
+        (
+            "empty_cookie_flags_only_line_as_before",
+            "Cookie:\nSecure; HttpOnly\n",
+            "Cookie:\nSecure; HttpOnly\n",
+            "Cookie: [REDACTED]; HttpOnly",
+            (),
+        ),
+        (
+            "empty_cookie_flag_prose_as_before",
+            "Cookie:\nSecure; cookies are set on the response",
+            "Cookie:\nSecure; cookies are set on the response",
+            "Cookie: [REDACTED]; [REDACTED]",
+            (),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_folded_cookie_list_and_cookie_cut_tail_helpers(self) -> None:
+    """Locks `_folded_lines_go_on`, which tells whether a cookie list may
+    go on past a run of folded lines in a `Cookie` or `Set-Cookie` header
+    (`set_cookie`), here under a header line with no indent and read to the
+    end of the text, `_cookie_cut_tail_has_pair`, which
+    tells whether the text after the masked value of a header that ended a
+    cookie value may hold a pair of that list, and `_semi_cookie_flags_end`,
+    which finds a diagnostic tail after cookie flags that a `;` starts.
+    Also checks that the memo of `_folded_lines_go_on` gives the answer of
+    a fresh search whatever the order of the calls."""
+    fold = sanitize._folded_lines_go_on
+    memo_cls = sanitize._FoldedLineMemo
+    for text, set_cookie, want in (
+        ("x\n theme=light;\nsession=1", False, True),
+        ("x\n theme=light\n; session=1", False, True),
+        ("x\n theme=light\n, session=1", True, True),
+        ("x\n ;theme=light\nsession=1", False, True),
+        ("x\n theme=light ;\nsession=1", False, True),
+        ("x\r\n theme=light\r\n; session=1", False, True),
+        ("x\n\ttheme=light;\nsession=1", False, True),
+        ("x\n theme=light\n lang=en;\nsession=1", False, True),
+        ("x\n theme=light\n lang=en\n; session=1", False, True),
+        ("x\n morekey\nSecure; session=1", False, True),
+        ("x\n morekey\nSecure, session=1", True, True),
+        ("x\n morekey\nSameSite=Lax; s=1", False, True),
+        ("x\n morekey\nSecure\n; session=1", False, True),
+        ("x\n morekey\nSecure\nsession=1", True, True),
+        ("x\n morekey\nPath=/billing/1", False, True),
+        ("x\n morekey\nPath=/billing/1", True, False),
+        ("x\n morekey\nSecure", False, False),
+        ("x\n morekey\nSecure\n\nsession=1", False, False),
+        ("x\n morekey\nsecure-ish; s=1", False, False),
+        ("x\n morekey\nVersion=1", False, False),
+        ("x\n theme=light\nsession=1", False, False),
+        ("x\n theme=light\n\n; session=1", False, False),
+        ("x\n theme=light\n \n; session=1", False, False),
+        ("x\n theme=light", False, False),
+        ("x\nsession=1", False, False),
+        ("x\n; session=1", False, False),
+        ("x\nSecure; session=1", False, False),
+        ("x\n \n; session=1", False, False),
+        ("x\n", False, False),
+    ):
+      with self.subTest(helper="fold", text=text, set_cookie=set_cookie):
+        self.assertEqual(
+            fold(
+                text,
+                text.index("\n") + 1,
+                0,
+                len(text),
+                memo_cls(),
+                set_cookie=set_cookie,
+            ),
+            want,
+        )
+    with self.subTest(helper="fold", case="seeded_memo"):
+      rng = random.Random(7)
+      parts = (
+          " theme=light",
+          " theme=light;",
+          " ;a=b",
+          "\t, c=d",
+          "session=1",
+          "; s=1",
+          ", s=2",
+          "",
+          " ",
+          "x=1 ;",
+          " lang=en ,",
+          "Secure; s=1",
+          "Secure",
+          "Path=/billing/1",
+          " morekey",
+      )
+      for _ in range(2000):
+        n = rng.randint(1, 10)
+        text = "x" + "".join(
+            rng.choice(("\n", "\r\n")) + rng.choice(parts) for _ in range(n)
+        )
+        starts = [i + 1 for i, ch in enumerate(text) if ch == "\n"]
+        rng.shuffle(starts)
+        for set_cookie in (False, True):
+          memo = memo_cls()
+          for ln in starts:
+            self.assertEqual(
+                fold(text, ln, 0, len(text), memo, set_cookie=set_cookie),
+                fold(text, ln, 0, len(text), memo_cls(), set_cookie=set_cookie),
+                (text, ln, set_cookie),
+            )
+    has_pair = sanitize._cookie_cut_tail_has_pair
+    for text, set_cookie, raw, want in (
+        ("; user_id=123456", False, False, True),
+        (", user_id=123456", True, False, True),
+        (", user_id=123456", False, False, True),
+        (" user_id=123456", False, False, False),
+        (" user_id=123456", False, True, True),
+        (" user_id", False, True, True),
+        ("; status=403", False, False, False),
+        ("; status=abc", False, False, True),
+        (", status=403", True, False, False),
+        (" status=403", False, True, False),
+        ("; Path=/", False, False, False),
+        ("; Secure", False, False, False),
+        ("; HttpOnly", True, False, False),
+        ("; Secure x", False, False, False),
+        ("; Secure x", False, True, True),
+        ("; PATH=/billing/1", True, False, False),
+        ("; PATH=/billing/1", False, False, True),
+        (" status=403, path=/x", False, True, False),
+        (" status=403, path=/x", True, True, True),
+        (" status=403, PATH=/x", False, True, True),
+        (" status=403, user_id=1", False, False, False),
+        (" status=403, user_id=1", False, True, True),
+        (" status=403; user_id=1", False, False, True),
+        (" Cookie: b=[REDACTED]; [REDACTED]", False, False, False),
+        ("; Cookie: b=1", False, True, False),
+        (" Set-Cookie: b=1; x=2", True, False, False),
+        (" Cookie:b=[REDACTED]; session=[REDACTED]", False, False, False),
+        (" Set-Cookie:b=1; x=2", True, True, False),
+        (" Cookie : b=1; x=2", False, True, False),
+        (" Set-Cookie\t: b=1", True, False, False),
+        (" COOKIE :b=1", False, True, False),
+        (" Cookies:b=1; x=2", False, True, True),
+        (" user_id=1 Cookie: b=1", False, True, True),
+        (" ;, ", False, True, False),
+        ("", False, True, False),
+    ):
+      with self.subTest(
+          helper="has_pair", text=text, set_cookie=set_cookie, raw=raw
+      ):
+        self.assertEqual(
+            has_pair(text, 0, len(text), set_cookie=set_cookie, raw=raw),
+            want,
+        )
+    flags_end = sanitize._semi_cookie_flags_end
+    for text, want in (
+        (" ; Secure status=403", "status"),
+        (" ; Partitioned  status=403", "status"),
+        (" ; secure\xa0status=403", "status"),
+        ("; Secure; HttpOnly x=1", "x=1"),
+        (" ; Secure", ""),
+        (" ; Secure;", ""),
+        (" ; Secure ; ", ""),
+        (" ; Securex", None),
+        (" ; Secure=1", None),
+        (" ; Max-Age status=403", None),
+        (" Secure status=403", None),
+        (" ; Secure;status=403", None),
+        (" ; Secure,status=403", None),
+        (" ; ", None),
+        ("", None),
+    ):
+      with self.subTest(helper="flags_end", text=text):
+        if want is None:
+          expect = -1
+        elif want:
+          expect = text.index(want)
+        else:
+          expect = len(text)
+        self.assertEqual(flags_end(text, 0, len(text)), expect)
+
+  def test_folded_lines_after_masked_inline_headers_scale_by_work_counter(
+      self,
+  ) -> None:
+    """Locks linear work when many cookie headers, each folded under the
+    one before and each with a masked inline header, share one run of
+    folded lines before a line that goes on with the cookie list. Each line
+    of the run is read once for each kind of cookie header (see
+    `_folded_lines_go_on`), so the lines that are read grow with the input,
+    and no value leaks."""
+    orig_line_stop = sanitize._line_stop
+    calls = [0]
+
+    def counting_line_stop(text: str, pos: int) -> int:
+      calls[0] += 1
+      return orig_line_stop(text, pos)
+
+    payloads = {
+        "cookie_flag_led_tail": (
+            " Cookie: a=b; X-Api-Key: [REDACTED]\n",
+            "Secure; session=SecA111",
+        ),
+        "set_cookie_flag_led_tail": (
+            " Set-Cookie: a=b; X-Api-Key: [REDACTED]\n",
+            "Secure; session=SecA111",
+        ),
+        "cookie_semicolon_tail": (
+            " Cookie: a=b; X-Api-Key: [REDACTED]\n",
+            "; session=SecA111",
+        ),
+    }
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        (
+            "redact_diagnostic",
+            lambda raw: sanitize.redact_diagnostic(raw, max_chars=0),
+        ),
+    )
+    for label, (unit, tail) in payloads.items():
+      for name, fn in entries:
+        with self.subTest(scaling=label, entry=name):
+          work = {}
+          for n in (50, 100, 200):
+            calls[0] = 0
+            with mock.patch.object(
+                sanitize, "_line_stop", counting_line_stop
+            ):
+              out = fn(unit * n + tail)
+            self.assertNotIn("SecA111", out)
+            work[n] = calls[0]
+          self.assertGreater(work[50], 0)
+          for small, large in ((50, 100), (100, 200)):
+            self.assertLessEqual(
+                work[large] / work[small],
+                2.2,
+                f"{label} {name} read lines super-linearly: "
+                f"{small}={work[small]}, {large}={work[large]}",
+            )
+
+  def test_next_line_may_go_on_with_cookie_list_helper(self) -> None:
+    """Locks `_next_line_may_go_on_with_cookie_list`, which tells whether
+    the line after a line break may go on with a cookie list: one folded
+    deeper than the line before, or one that starts with `;` or `,`, with a
+    cookie flag or attribute that a `;` or `,` ends, or with a lone flag or
+    attribute that may run on. No line break, a blank line, a header line
+    and text past the limit do not count."""
+    go_on = sanitize._next_line_may_go_on_with_cookie_list
+    for text, base_indent, set_cookie, want in (
+        ("x\n; session=1", 0, False, True),
+        ("x\r\n, session=1", 0, True, True),
+        ("x\n  session=1", 0, False, True),
+        ("x\n\tsession=1", 0, False, True),
+        ("x\nSecure; session=1", 0, False, True),
+        ("x\nSecure\nsession=1", 0, False, True),
+        ("x\nPath=/billing/1", 0, False, True),
+        ("x\n  session=1", 2, False, False),
+        ("x\nPath=/billing/1", 0, True, False),
+        ("x\nSecure", 0, False, False),
+        ("x\nsession=1", 0, False, False),
+        ("x\nHost: example.com", 0, False, False),
+        ("x\n\n; session=1", 0, False, False),
+        ("x\n \t\n; session=1", 0, False, False),
+        ("x\n", 0, False, False),
+        ("x; session=1", 0, False, False),
+    ):
+      with self.subTest(
+          text=text, base_indent=base_indent, set_cookie=set_cookie
+      ):
+        self.assertEqual(
+            go_on(text, 1, len(text), base_indent, set_cookie=set_cookie),
+            want,
+        )
+    for limit in (1, 2):
+      with self.subTest(limit=limit):
+        self.assertFalse(
+            go_on("x\n; session=1", 1, limit, 0, set_cookie=False)
+        )
+
+  def test_empty_cookie_headers_then_flag_lines_scale_by_work_counter(
+      self,
+  ) -> None:
+    """Locks linear work when many empty cookie headers each have a line
+    with only flags or a flag before a line separator, and then a line
+    that goes on with the cookie list (`Cookie:`, `Secure; HttpOnly`, `;
+    session=...`): each line is read a bounded number of times, so the
+    lines that are read grow with the input, and no value leaks."""
+    orig_line_stop = sanitize._line_stop
+    calls = [0]
+
+    def counting_line_stop(text: str, pos: int) -> int:
+      calls[0] += 1
+      return orig_line_stop(text, pos)
+
+    payloads = {
+        "cookie_flags_then_semi_line": (
+            "Cookie:\nSecure; HttpOnly\n; session=SecA111\n"
+        ),
+        "inline_cookie_flags_then_semi_line": (
+            "Set-Cookie: a=b; Cookie:\nSecure; HttpOnly\n; session=SecA111\n"
+        ),
+        "set_cookie_flags_then_comma_line": (
+            "Set-Cookie:\nSecure; HttpOnly\n, session=SecA111\n"
+        ),
+        "cookie_flag_line_sep": "Cookie:\nSecure\u2028; session=SecA111\n",
+    }
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        (
+            "redact_diagnostic",
+            lambda raw: sanitize.redact_diagnostic(raw, max_chars=0),
+        ),
+    )
+    for label, unit in payloads.items():
+      for name, fn in entries:
+        with self.subTest(scaling=label, entry=name):
+          work = {}
+          for n in (50, 100, 200):
+            calls[0] = 0
+            with mock.patch.object(
+                sanitize, "_line_stop", counting_line_stop
+            ):
+              out = fn(unit * n)
+            self.assertNotIn("SecA111", out)
+            work[n] = calls[0]
+          self.assertGreater(work[50], 0)
+          for small, large in ((50, 100), (100, 200)):
+            self.assertLessEqual(
+                work[large] / work[small],
+                2.2,
+                f"{label} {name} read lines super-linearly: "
+                f"{small}={work[small]}, {large}={work[large]}",
+            )
+
   def test_plain_cookie_pair_after_line_separator_and_masked_header(
       self,
   ) -> None:
@@ -30172,7 +31435,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           dt_l = best[800][idx]
           self.assertLessEqual(
               dt_l,
-              max(dt_s * 8.5, dt_s + 0.1),
+              _linear_cpu_time_cap(dt_s, 8.5, 0.1),
               f"{label} {name} scaled super-linearly: "
               f"200={dt_s:.4f}s, 800={dt_l:.4f}s",
           )
@@ -31194,7 +32457,7 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           dt_l = best[800][idx]
           self.assertLessEqual(
               dt_l,
-              max(dt_s * 8.5, dt_s + 0.1),
+              _linear_cpu_time_cap(dt_s, 8.5, 0.1),
               f"{label} {name} scaled super-linearly: "
               f"200={dt_s:.4f}s, 800={dt_l:.4f}s",
           )
@@ -31666,10 +32929,2731 @@ class TestSanitizeAndPrivacy(unittest.TestCase):
           dt_l = best[800][idx]
           self.assertLessEqual(
               dt_l,
-              max(dt_s * 8.5, dt_s + 0.1),
+              _linear_cpu_time_cap(dt_s, 8.5, 0.1),
               f"{label} {name} scaled super-linearly: "
               f"200={dt_s:.4f}s, 800={dt_l:.4f}s",
           )
+
+  def test_linear_cpu_time_cap_allows_coarse_clock_ticks(self) -> None:
+    """Locks the cap of the CPU-time scaling checks. With no clock tick it
+    is the larger of `factor` times the small time and the small time plus
+    `slack`. With the 1/64 s tick of `time.process_time()` on Windows, a
+    run whose time grows by no more than `factor` passes whatever the tick
+    phase (such as a reading of 0.0s on the small input and seven ticks on
+    the eight times larger one), while a run that takes one or more ticks
+    on the small input and whose time grows with the square of the input
+    (64 times for 8 times the input) still fails."""
+    for small, factor, slack in (
+        (0.0, 17, 0.1),
+        (0.02, 8.5, 0.05),
+        (0.3, 17, 0.1),
+    ):
+      with self.subTest(small=small, factor=factor, slack=slack):
+        self.assertEqual(
+            _linear_cpu_time_cap(small, factor, slack, tick=0.0),
+            max(small * factor, small + slack),
+        )
+    tick = 1.0 / 64.0
+    self.assertLess(_linear_cpu_time_cap(0.0, 17, 0.1, tick=0.0), 7 * tick)
+    for factor, slack in ((17, 0.1), (8.5, 0.1), (8.5, 0.05)):
+      for small_ticks in (0, 1, 2, 8):
+        with self.subTest(factor=factor, slack=slack, ticks=small_ticks):
+          # A small reading of n ticks took less than n + 1 ticks, so a run
+          # that grows by `factor` reads at most this many ticks.
+          most = math.ceil(factor * (small_ticks + 1))
+          self.assertGreaterEqual(
+              _linear_cpu_time_cap(small_ticks * tick, factor, slack, tick),
+              most * tick,
+          )
+    for small_ticks in (1, 2, 8):
+      with self.subTest(small_ticks=small_ticks):
+        self.assertLess(
+            _linear_cpu_time_cap(small_ticks * tick, 17, 0.1, tick=tick),
+            (64 * small_ticks - 1) * tick,
+        )
+
+  def test_folded_lines_under_indented_cookie_header_after_masked_header(
+      self,
+  ) -> None:
+    """Locks folded lines after a masked inline header in a cookie header
+    whose own line is indented. A line counts as folded only when it is
+    indented more than the cookie header's line, and the line after the
+    folded lines, indented no more than that line, goes on with the cookie
+    list when it starts with a flag or attribute that a `;` ends, when it
+    is a lone attribute that the cookie bounds do not keep, or when a
+    folded line ends with `;`. Then every value is redacted, and a second
+    pass returns the same text. A line indented more than the header's
+    line stays folded, so it belongs to the masked header's own value."""
+    cases = (
+        (
+            "indented_cookie_folded_line_then_flag_led_line",
+            "  Cookie: a=1; X-Api-Key: [REDACTED]\n    morekey\n  Secure; "
+            "session=TOPSECRET301",
+            "  Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("TOPSECRET301", "morekey"),
+        ),
+        (
+            "indented_cookie_folded_line_then_attr_led_line",
+            "  Cookie: a=1; X-Api-Key: [REDACTED]\n    morekey\n  "
+            "SameSite=Lax; session=TOPSECRET302",
+            "  Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("TOPSECRET302", "morekey"),
+        ),
+        (
+            "indented_cookie_folded_line_then_billing_path",
+            "  Cookie: a=1; X-Api-Key: [REDACTED]\n    morekey\n  "
+            "Path=/billing/1",
+            "  Cookie: a=[REDACTED]; [REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]",
+            ("/billing/1", "morekey"),
+        ),
+        (
+            "indented_cookie_folded_line_then_two_flag_lines",
+            "  Cookie: a=1; X-Api-Key: [REDACTED]\n    morekey\n  Secure\n  "
+            "HttpOnly; session=TOPSECRET501",
+            "  Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("TOPSECRET501", "morekey"),
+        ),
+        (
+            "tab_indented_set_cookie_folded_line_then_flag_led_line",
+            "\tSet-Cookie: a=1; X-Api-Key: [REDACTED]\n\t  morekey\n\tSecure; "
+            "session=TOPSECRET305",
+            "\tSet-Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Set-Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("TOPSECRET305", "morekey"),
+        ),
+        (
+            "indented_cookie_shallower_flag_led_line",
+            "  Cookie: a=1; X-Api-Key: [REDACTED]\n    morekey\n Secure; "
+            "session=TOPSECRET307",
+            "  Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("TOPSECRET307", "morekey"),
+        ),
+        (
+            "indented_cookie_deeper_flag_led_line_stays_folded",
+            "  Cookie: a=1; X-Api-Key: [REDACTED]\n    morekey\n   Secure; "
+            "session=TOPSECRET306",
+            "  Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]",
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]",
+            ("TOPSECRET306", "morekey"),
+        ),
+        (
+            "cookie_folded_line_then_flag_led_line",
+            "Cookie: a=1; X-Api-Key: [REDACTED]\n  morekey\nSecure; "
+            "session=TOPSECRET301",
+            "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("TOPSECRET301", "morekey"),
+        ),
+        (
+            "cookie_folded_line_then_billing_path",
+            "Cookie: a=1; X-Api-Key: [REDACTED]\n  morekey\nPath=/billing/1",
+            "Cookie: a=[REDACTED]; [REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]",
+            ("/billing/1", "morekey"),
+        ),
+        (
+            "indented_bearer_folded_pair_then_semi_line",
+            "  Cookie: a=1; Authorization: Bearer [REDACTED]\n    "
+            "theme=light\n  ; session=TOPSECRET308",
+            "  Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("TOPSECRET308", "light"),
+        ),
+        (
+            "indented_cookie_folded_pair_semi_then_pair",
+            "  Cookie: a=1; X-Api-Key: [REDACTED]\n    theme=light;\n  "
+            "session=TOPSECRET309; lang=en",
+            "  Cookie: a=[REDACTED]; [REDACTED];\n  session=[REDACTED]; "
+            "lang=[REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]; "
+            "lang=[REDACTED]",
+            ("TOPSECRET309", "light"),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_folded_lines_go_on_reads_runs_from_base_indent(self) -> None:
+    """Locks `_folded_lines_go_on`. A line counts as folded only when it is
+    indented more than `base_indent`. The run of folded lines from there
+    ends at a blank line, at `limit`, or at a line indented no more than
+    `base_indent`, and the cookie list goes on when a line of the run
+    starts or ends with `;` or `,`, or when the line after the run goes on
+    as a line right after the inline header would. The answers do not
+    depend on the order of the calls or on what a shared memo holds."""
+    go_on = sanitize._folded_lines_go_on
+    memo_cls = sanitize._FoldedLineMemo
+    flag = "x\n    morekey\n  Secure; session=1"
+    semi = "x\n    theme=light;\nsession=1"
+    blank = "x\n    morekey\n\n  Secure; session=1"
+    lone = "x\n    morekey\n  Secure"
+    flags = "x\n    morekey\n  Secure\n  HttpOnly; session=1"
+    path_folded = "x\n\tmorekey\n  Path=/billing/1"
+    path = "x\n\tmorekey\nPath=/billing/1"
+    stairs = "x\n      a\n    b\n  ; session=1"
+    nested = "x\n  morekey\n    deeper\n  ; session=1"
+    crlf = "x\r\n    morekey\r\n  Secure; session=1"
+    queries = (
+        (flag, 2, 2, len(flag), False, True),
+        (flag, 2, 2, len(flag), True, True),
+        (flag, 2, 4, len(flag), False, False),
+        (flag, 2, 0, len(flag), False, False),
+        (flag, 2, 2, flag.index("\n  Secure"), False, False),
+        (flag, 2, 2, flag.index("\n  Secure") + 1, False, False),
+        (flag, 2, 2, 2, False, False),
+        (semi, 2, 0, len(semi), False, True),
+        (semi, 2, 0, semi.index(";"), False, False),
+        (blank, 2, 2, len(blank), False, False),
+        (lone, 2, 2, len(lone), False, False),
+        (flags, 2, 2, len(flags), False, True),
+        (path_folded, 2, 0, len(path_folded), False, False),
+        (path, 2, 0, len(path), False, True),
+        (path, 2, 0, len(path), True, False),
+        (stairs, 2, 2, len(stairs), False, True),
+        (stairs, 2, 4, len(stairs), False, False),
+        (stairs, stairs.index("    b"), 2, len(stairs), False, True),
+        (nested, 2, 0, len(nested), False, True),
+        (nested, 2, 2, len(nested), False, False),
+        (nested, nested.index("    deeper"), 2, len(nested), False, True),
+        (crlf, 3, 2, len(crlf), False, True),
+    )
+    for text, ln, base, limit, set_cookie, want in queries:
+      with self.subTest(
+          text=text, ln=ln, base=base, limit=limit, set_cookie=set_cookie
+      ):
+        self.assertEqual(
+            go_on(text, ln, base, limit, memo_cls(), set_cookie=set_cookie),
+            want,
+        )
+    for order, seq in (("forward", queries), ("reverse", queries[::-1])):
+      memos = {}
+      for text, ln, base, limit, set_cookie, want in seq:
+        memo = memos.setdefault((text, set_cookie), memo_cls())
+        with self.subTest(
+            order=order, text=text, ln=ln, base=base, limit=limit
+        ):
+          self.assertEqual(
+              go_on(text, ln, base, limit, memo, set_cookie=set_cookie),
+              want,
+          )
+
+  def test_folded_line_runs_after_masked_headers_scale_by_work_counter(
+      self,
+  ) -> None:
+    """Locks linear work when cookie headers with a masked inline header
+    are indented more and more, less and less, or by turns, or when one is
+    followed by lines that are each indented less than the line before,
+    and a line that goes on with the cookie list comes last. A run of
+    folded lines found once counts as one line after that (see
+    `_folded_run`), so the lines asked for grow with the input, and no
+    value leaks."""
+    orig_folded_line = sanitize._folded_line
+    calls = [0]
+
+    def counting_folded_line(
+        text: str, ln: int, limit: int, memo: sanitize._FoldedLineMemo
+    ) -> tuple[int, int, int, int, int]:
+      calls[0] += 1
+      return orig_folded_line(text, ln, limit, memo)
+
+    head = "Cookie: a=1; X-Api-Key: [REDACTED]"
+    set_head = "Set-Cookie: a=1; X-Api-Key: [REDACTED]"
+    shapes = {
+        "indent_grows": lambda n: "\n".join(
+            " " * i + head for i in range(n)
+        ),
+        "set_cookie_indent_grows": lambda n: "\n".join(
+            " " * i + set_head for i in range(n)
+        ),
+        "indent_shrinks": lambda n: "\n".join(
+            " " * (n - i) + head for i in range(n)
+        ),
+        "indent_by_turns": lambda n: "\n".join(
+            " " * (i % 7) + head for i in range(n)
+        ),
+        "header_then_shallower_lines": lambda n: "\n".join(
+            [head] + [" " * (n - i) + "morekey" for i in range(n)]
+        ),
+    }
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        (
+            "redact_diagnostic",
+            lambda raw: sanitize.redact_diagnostic(raw, max_chars=0),
+        ),
+    )
+    for label, make in shapes.items():
+      for name, fn in entries:
+        with self.subTest(scaling=label, entry=name):
+          work = {}
+          for n in (50, 100, 200):
+            calls[0] = 0
+            with mock.patch.object(
+                sanitize, "_folded_line", counting_folded_line
+            ):
+              out = fn(make(n) + "\n; session=SecA111")
+            self.assertNotIn("SecA111", out)
+            work[n] = calls[0]
+          self.assertGreater(work[50], 0)
+          for small, large in ((50, 100), (100, 200)):
+            self.assertLessEqual(
+                work[large] / work[small],
+                2.2,
+                f"{label} {name} asked for lines super-linearly: "
+                f"{small}={work[small]}, {large}={work[large]}",
+            )
+
+  def test_cookie_flags_across_line_separators_before_cookie_pair(
+      self,
+  ) -> None:
+    """Locks a cookie list whose flags or attributes a line or paragraph
+    separator (U+2028, U+2029) parts before a cookie pair: two separators
+    in a row after a flag, a chain of flags that each come before a
+    separator, flags that a separator parts with no `;`, and a flag before
+    a separator after other flag lines. Each run of separators goes on
+    with the cookie list, so the pair is redacted in every entry point,
+    and a second pass returns the same text."""
+    cases = (
+        (
+            "flag_then_two_line_seps_then_pair",
+            "Cookie:\nSecure\u2028\u2028; session=TOPSECRET201",
+            "Cookie:\n[REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; session=[REDACTED]",
+            ("TOPSECRET201",),
+        ),
+        (
+            "flag_then_line_and_paragraph_seps_then_pair",
+            "Cookie:\nSecure\u2028\u2029; session=TOPSECRET202",
+            "Cookie:\n[REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; session=[REDACTED]",
+            ("TOPSECRET202",),
+        ),
+        (
+            "flag_then_line_seps_with_space_then_pair",
+            "Cookie:\nSecure\u2028 \u2028; session=TOPSECRET503",
+            "Cookie:\n[REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; session=[REDACTED]",
+            ("TOPSECRET503",),
+        ),
+        (
+            "set_cookie_flag_then_two_line_seps_then_comma_pair",
+            "Set-Cookie:\nSecure\u2028\u2028, session=TOPSECRET312",
+            "Set-Cookie:\n[REDACTED], session=[REDACTED]",
+            "Set-Cookie: [REDACTED], session=[REDACTED]",
+            ("TOPSECRET312",),
+        ),
+        (
+            "attr_then_two_line_seps_then_pair",
+            "Cookie:\nSameSite=Lax\u2028\u2028; session=TOPSECRET217",
+            "Cookie:\nSameSite=[REDACTED]; session=[REDACTED]",
+            "Cookie: SameSite=[REDACTED]; session=[REDACTED]",
+            ("TOPSECRET217",),
+        ),
+        (
+            "flag_chain_line_seps_then_pair",
+            "Cookie:\nSecure\u2028; HttpOnly\u2028; session=TOPSECRET203",
+            "Cookie:\n[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; HttpOnly ; session=[REDACTED]",
+            ("TOPSECRET203",),
+        ),
+        (
+            "flag_attr_chain_line_seps_then_pair",
+            "Cookie:\nSecure\u2028; SameSite=Lax\u2028; session=TOPSECRET204",
+            "Cookie:\n[REDACTED]; SameSite=[REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; SameSite=Lax ; session=[REDACTED]",
+            ("TOPSECRET204",),
+        ),
+        (
+            "set_cookie_flag_chain_line_seps_then_comma_pair",
+            "Set-Cookie:\nSecure\u2028; HttpOnly\u2028, session=TOPSECRET313",
+            "Set-Cookie:\n[REDACTED]; [REDACTED], session=[REDACTED]",
+            "Set-Cookie: [REDACTED]; HttpOnly , session=[REDACTED]",
+            ("TOPSECRET313",),
+        ),
+        (
+            "inline_cookie_flag_chain_line_seps_then_pair",
+            "Set-Cookie: a=b; Cookie:\nSecure\u2028; HttpOnly\u2028; "
+            "session=TOPSECRET131",
+            "Set-Cookie: a=[REDACTED]; Cookie:\n[REDACTED]; [REDACTED]; "
+            "session=[REDACTED]",
+            "Set-Cookie: a=[REDACTED]; Cookie: [REDACTED]; HttpOnly ; "
+            "session=[REDACTED]",
+            ("TOPSECRET131",),
+        ),
+        (
+            "flag_chain_line_seps_then_prefs_pair",
+            "Cookie:\nSecure\u2028; HttpOnly\u2028; prefs=SecB222",
+            "Cookie:\n[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            "Cookie: [REDACTED]; HttpOnly ; prefs=[REDACTED]",
+            ("SecB222",),
+        ),
+        (
+            "flags_split_by_line_sep_then_prefs_pair",
+            "Cookie:\nSecure\u2028HttpOnly\u2028; prefs=SecB222",
+            "Cookie:\n[REDACTED]; prefs=[REDACTED]",
+            "Cookie: [REDACTED]; prefs=[REDACTED]",
+            ("SecB222",),
+        ),
+        (
+            "set_cookie_flag_chain_paragraph_seps_then_comma_pair",
+            "Set-Cookie:\nSecure\u2029; HttpOnly\u2029, prefs=SecB222",
+            "Set-Cookie:\n[REDACTED]; [REDACTED], prefs=[REDACTED]",
+            "Set-Cookie: [REDACTED]; HttpOnly , prefs=[REDACTED]",
+            ("SecB222",),
+        ),
+        (
+            "cookie_value_then_flag_chain_line_seps_then_pair",
+            "Cookie: a=SecA111\u2028; HttpOnly\u2028; prefs=SecB222",
+            "Cookie: a=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            "Cookie: a=[REDACTED]; HttpOnly ; prefs=[REDACTED]",
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "flag_lines_then_flag_line_sep_then_pair",
+            "Cookie:\nSecure; HttpOnly\nSecure\u2028; session=TOPSECRET602",
+            "Cookie:\n[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("TOPSECRET602",),
+        ),
+        (
+            "flag_lines_then_flag_paragraph_sep_then_pair",
+            "Cookie:\nSecure; HttpOnly\nSecure\u2029; session=TOPSECRET603",
+            "Cookie:\n[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("TOPSECRET603",),
+        ),
+        (
+            "set_cookie_flag_lines_then_flag_line_sep_then_comma_pair",
+            "Set-Cookie:\nSecure; HttpOnly\nSecure\u2028, session=TOPSECRET606",
+            "Set-Cookie:\n[REDACTED]; [REDACTED], session=[REDACTED]",
+            "Set-Cookie: [REDACTED]; [REDACTED], session=[REDACTED]",
+            ("TOPSECRET606",),
+        ),
+        (
+            "cookie_pair_then_flag_line_sep_then_pair",
+            "Cookie: a=1\nSecure\u2028; session=TOPSECRET604",
+            "Cookie: a=[REDACTED]; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; session=[REDACTED]",
+            ("TOPSECRET604",),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_cookie_flag_runs_and_line_separator_chain_helpers(self) -> None:
+    """Locks `_is_cookie_flag_or_attr_run`, which tells whether a run holds
+    only cookie flags, attributes with a one-word value, `;`, `,` and
+    whitespace, and `_uni_sep_then_cookie_pair`, which goes on past such
+    runs from one line or paragraph separator to the next until a run goes
+    on with the cookie list. Its memo holds the answer for each separator
+    it passed, so a later call for any of them gives the same answer."""
+    flag_run = sanitize._is_cookie_flag_or_attr_run
+    for text, want in (
+        ("; HttpOnly", True),
+        ("Secure; HttpOnly", True),
+        ("SameSite=Lax", True),
+        ("Path = /billing/1", True),
+        ("Max-Age=10, Secure ;", True),
+        (" \t", True),
+        ("", True),
+        ("; session=1", False),
+        ("Secure x", False),
+        ("SameSite=", False),
+        ("SameSite=Lax x", False),
+        ("Secure=1", False),
+        ("status=403", False),
+    ):
+      with self.subTest(helper="flag_run", text=text):
+        self.assertEqual(flag_run(text, 0, len(text)), want)
+    self.assertTrue(flag_run("Secure; session=1", 0, 7))
+    pair = sanitize._uni_sep_then_cookie_pair
+    for text, set_cookie, want, keys in (
+        ("Secure\u2028; HttpOnly\u2028; session=1", False, True, 2),
+        ("Secure\u2028; HttpOnly\u2029, session=1", True, True, 2),
+        ("Secure\u2028HttpOnly\u2028; session=1", False, True, 2),
+        ("Secure\u2028\u2028 ; session=1", False, True, 1),
+        ("Secure\u2028; SameSite=Lax\u2028; session=1", False, True, 2),
+        ("Secure\u2028; HttpOnly\u2028status=403", False, False, 2),
+        ("Secure\u2028; HttpOnly", False, False, 1),
+        ("Secure\u2028session=1", False, False, 1),
+        ("Secure\u2028; HttpOnly x\u2028; session=1", False, False, 1),
+    ):
+      sep = text.index("\u2028")
+      with self.subTest(helper="separators", text=text):
+        memo = {}
+        self.assertEqual(
+            pair(text, sep, len(text), set_cookie=set_cookie, memo=memo),
+            want,
+        )
+        self.assertEqual(len(memo), keys)
+        self.assertEqual(set(memo.values()), {want})
+        self.assertEqual(
+            pair(text, sep, len(text), set_cookie=set_cookie), want
+        )
+    text = "Secure\u2028; HttpOnly\u2028; session=1"
+    first = text.index("\u2028")
+    second = text.index("\u2028", first + 1)
+    memo = {}
+    self.assertTrue(
+        pair(text, second, len(text), set_cookie=False, memo=memo)
+    )
+    self.assertTrue(pair(text, first, len(text), set_cookie=False, memo=memo))
+    self.assertEqual(
+        memo,
+        {
+            (first, len(text), False, "", -1, 0): True,
+            (second, len(text), False, "", -1, 0): True,
+        },
+    )
+    self.assertFalse(pair(text, first, second, set_cookie=False))
+
+  def test_cookie_flag_chains_across_line_separators_scale_by_work_counter(
+      self,
+  ) -> None:
+    """Locks linear work when a long chain of cookie flags, each before a
+    line or paragraph separator, comes before a cookie pair: after an
+    empty cookie header, after a cookie value, and after a masked inline
+    header. Each separator's run is judged as a flag run at most a fixed
+    number of times (see `_uni_sep_then_cookie_pair`), so the runs judged
+    grow with the input, and no value leaks. `redact_diagnostic` turns
+    such separators into line breaks first, so it is only checked for
+    leaks."""
+    orig_flag_run = sanitize._is_cookie_flag_or_attr_run
+    calls = [0]
+
+    def counting_flag_run(text: str, start: int, end: int) -> bool:
+      calls[0] += 1
+      return orig_flag_run(text, start, end)
+
+    payloads = {
+        "cookie_flag_chain": lambda n: (
+            "Cookie:\nSecure" + "\u2028; HttpOnly" * n
+            + "\u2028; session=SecA111"
+        ),
+        "set_cookie_flag_chain": lambda n: (
+            "Set-Cookie:\nSecure" + "\u2029; HttpOnly" * n
+            + "\u2029, session=SecA111"
+        ),
+        "cookie_value_flag_chain": lambda n: (
+            "Cookie: a=b" + "\u2028; HttpOnly" * n + "\u2028; session=SecA111"
+        ),
+        "masked_header_flag_chain": lambda n: (
+            "Cookie: a=b; X-Api-Key: [REDACTED]" + "\u2028; HttpOnly" * n
+            + "\u2028; session=SecA111"
+        ),
+    }
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        ("sanitize_string", sanitize.sanitize_string),
+    )
+    for label, make in payloads.items():
+      with self.subTest(scaling=label, entry="redact_diagnostic"):
+        self.assertNotIn(
+            "SecA111", sanitize.redact_diagnostic(make(200), max_chars=0)
+        )
+      for name, fn in entries:
+        with self.subTest(scaling=label, entry=name):
+          work = {}
+          for n in (50, 100, 200):
+            calls[0] = 0
+            with mock.patch.object(
+                sanitize, "_is_cookie_flag_or_attr_run", counting_flag_run
+            ):
+              out = fn(make(n))
+            self.assertNotIn("SecA111", out)
+            work[n] = calls[0]
+          self.assertGreater(work[50], 0)
+          for small, large in ((50, 100), (100, 200)):
+            self.assertLessEqual(
+                work[large] / work[small],
+                2.2,
+                f"{label} {name} judged runs super-linearly: "
+                f"{small}={work[small]}, {large}={work[large]}",
+            )
+
+  def test_cookie_flag_then_spaced_diagnostic_field_before_cookie_pair(
+      self,
+  ) -> None:
+    """Locks a wrapped cookie list line with a flag, then a diagnostic
+    field whose `=` has whitespace on either side (`; Secure status = 403;
+    prefs=...`), then a cookie pair, after a masked inline header or after
+    a plain cookie value. The field does not end the cookie list there, so
+    the pair after it is redacted, and a second pass returns the same
+    text. A line with only safe fields after the flag stays readable."""
+    head = "Cookie: sid=SecA111; X-Api-Key: [REDACTED]"
+    masked = "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]"
+    leaked = ("SecA111", "SecB222")
+    cases = (
+        (
+            "masked_header_flag_spaced_status_then_pair",
+            head + "\n; Secure status = 403; prefs=SecB222",
+            "Cookie: sid=[REDACTED]; [REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            leaked,
+        ),
+        (
+            "masked_header_flag_spaced_status_then_token",
+            head + "\n; Secure status = 403; token=SecB222",
+            "Cookie: sid=[REDACTED]; [REDACTED]; [REDACTED]; token=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; [REDACTED]; token=[REDACTED]",
+            leaked,
+        ),
+        (
+            "masked_header_flag_status_then_pair",
+            head + "\n; Secure status=403; prefs=SecB222",
+            "Cookie: sid=[REDACTED]; [REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            masked,
+            leaked,
+        ),
+        (
+            "flag_spaced_status_then_pair",
+            "Cookie: sid=SecA111\n; Secure status = 403; prefs=SecB222",
+            "Cookie: sid=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            leaked,
+        ),
+        (
+            "flag_spaced_status_then_token",
+            "Cookie: sid=SecA111\n; Secure status = 403; token=SecB222",
+            "Cookie: sid=[REDACTED]; [REDACTED]; token=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; token=[REDACTED]",
+            leaked,
+        ),
+        (
+            "set_cookie_flag_spaced_status_then_pair",
+            "Set-Cookie: sid=SecA111\n; Secure status = 403; prefs=SecB222",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            leaked,
+        ),
+        (
+            "set_cookie_comma_flag_spaced_status_then_pair",
+            "Set-Cookie: sid=SecA111\n, Secure status = 403, prefs=SecB222",
+            "Set-Cookie: sid=[REDACTED], [REDACTED], prefs=[REDACTED]",
+            "Set-Cookie: sid=[REDACTED], [REDACTED], prefs=[REDACTED]",
+            leaked,
+        ),
+        (
+            "flag_spaced_error_then_pair",
+            "Cookie: sid=SecA111\n; HttpOnly error = timeout; prefs=SecB222",
+            "Cookie: sid=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            leaked,
+        ),
+        (
+            "flag_spaced_status_space_semi_then_pair",
+            "Cookie: sid=SecA111\n; Secure status = 403 ; prefs=SecB222",
+            "Cookie: sid=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            leaked,
+        ),
+        (
+            "flag_status_space_before_eq_then_pair",
+            "Cookie: sid=SecA111\n; Secure status =403; prefs=SecB222",
+            "Cookie: sid=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            leaked,
+        ),
+        (
+            "flag_status_space_after_eq_then_pair",
+            "Cookie: sid=SecA111\n; Secure status= 403; prefs=SecB222",
+            "Cookie: sid=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            leaked,
+        ),
+        (
+            "masked_header_flag_spaced_status_kept",
+            head + "\n; Secure status = 403",
+            masked + "\n; Secure status = 403",
+            masked + " ; Secure status = 403",
+            ("SecA111",),
+        ),
+        (
+            "masked_header_flag_spaced_status_and_request_id_kept",
+            head + "\n; Secure status = 403 request_id = req-123",
+            masked + "\n; Secure status = 403 request_id = req-123",
+            masked + " ; Secure status = 403 request_id = req-123",
+            ("SecA111",),
+        ),
+        (
+            "flag_spaced_status_kept",
+            "Cookie: sid=SecA111\n; Secure status = 403",
+            "Cookie: sid=[REDACTED]\n; Secure status = 403",
+            "Cookie: sid=[REDACTED]; Secure status = 403",
+            ("SecA111",),
+        ),
+        (
+            "flag_spaced_status_and_request_id_kept",
+            "Cookie: sid=SecA111\n; Secure status = 403 request_id = req-123",
+            "Cookie: sid=[REDACTED]\n; Secure status = 403 request_id = "
+            "req-123",
+            "Cookie: sid=[REDACTED]; Secure status = 403 request_id = req-123",
+            ("SecA111",),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_spaced_diag_stop_key_and_unsafe_stop_tail_helpers(self) -> None:
+    """Locks `_is_spaced_diag_stop_key_at`, which tells whether a run starts
+    with a diagnostic stop key that whitespace parts from its `=` (not a
+    cookie attribute name such as `path`), the `spaced_keys` switch of
+    `_line_has_unsafe_diag_stop_tail`, which then judges a line with such a
+    key, or with such a cookie attribute name after a cookie flag (`; Secure
+    Path = /v1/x`), so a cookie pair after the key or a path other than `/`
+    makes the line unsafe, and `_is_safe_spaced_diag_stop_tail`, which keeps
+    such a line readable when only safe fields, log text or a safe header
+    follow the key."""
+    spaced = sanitize._is_spaced_diag_stop_key_at
+    for text, want in (
+        ("status = 403", True),
+        ("status =403", True),
+        ("status= 403", True),
+        ("Status = 403", True),
+        ("status\t=\t403", True),
+        ("error = timeout", True),
+        ("request_id = req-1", True),
+        ("status=403", False),
+        ("path = /x", False),
+        ("prefs = 1", False),
+        ("status", False),
+        ("status 403", False),
+        (" status = 403", False),
+    ):
+      with self.subTest(helper="spaced_key", text=text):
+        self.assertEqual(spaced(text, 0, len(text)), want)
+    self.assertFalse(spaced("status = 403", 0, len("status ")))
+    self.assertFalse(spaced("status= 403", 0, len("status=")))
+    tail = sanitize._line_has_unsafe_diag_stop_tail
+    for text, want in (
+        ("; Secure status = 403; prefs=SecB222", (False, True)),
+        ("; HttpOnly error = timeout; prefs=SecB222", (False, True)),
+        ("; Secure status = \u0664\u0660\u0663", (False, True)),
+        ("; Secure status = 403]", (False, True)),
+        ("; Secure status = 403 Path = /v1/x", (False, True)),
+        ("; Secure status= 403; prefs=SecB222", (False, True)),
+        ("; Secure status = 403 [INFO] done; prefs=SecB222", (False, True)),
+        ("; Secure status = 403", (False, False)),
+        ("; Secure status= 403", (False, False)),
+        ("; Secure status = 403 request_id = req-1", (False, False)),
+        ("; Secure status = 403 [INFO] done", (False, False)),
+        ("; Secure status = 403 Host: example.com", (False, False)),
+        ("; Secure path = /x; prefs=SecB222", (False, True)),
+        ("; Secure Path = /v1/x", (False, True)),
+        ("; Secure Path = /", (False, False)),
+        ("; Secure status=403; prefs=SecB222", (True, True)),
+        ("; Secure status=403", (False, False)),
+    ):
+      with self.subTest(helper="stop_tail", text=text):
+        self.assertEqual(
+            tuple(
+                tail(text, 0, len(text), spaced_keys=spaced_keys)
+                for spaced_keys in (False, True)
+            ),
+            want,
+        )
+    safe = sanitize._is_safe_spaced_diag_stop_tail
+    for text, want in (
+        ("status = 403", True),
+        ("status= 403", True),
+        ("status = 403 request_id = req-1", True),
+        ("status = 403 [INFO] done", True),
+        ("status = 403 Host: example.com", True),
+        ("status = 403\nnext line", True),
+        ("status = 403" + " request_id = req-1" * 20, True),
+        ("status = 403; prefs=SecB222", False),
+        ("status = 403, prefs=SecB222", False),
+        ("status = 403 [INFO] done; prefs=SecB222", False),
+        ("status = 403 Path = /v1/x", False),
+        ("status = \u0664\u0660\u0663", False),
+        ("status = 403]", False),
+        ("status = 403\n theme=light", False),
+        ("status = 403\x00", False),
+        ("status = 403" + " request_id = req-1" * 30, False),
+    ):
+      with self.subTest(helper="safe_tail", text=text[:48]):
+        self.assertEqual(safe(text, 0, len(text)), want)
+    line = "; Secure status = 403"
+    self.assertTrue(safe(line, len("; Secure "), len(line)))
+    self.assertTrue(safe("status = 403]", 0, len("status = 403]"), "]"))
+
+  def test_sibling_cookie_header_path_after_masked_inline_header(
+      self,
+  ) -> None:
+    """Locks a `Path` other than `/` in a cookie header on the line after a
+    masked inline header, for each spelling of that header (`Set-Cookie:b=`,
+    `Set-Cookie : b=`, a tab before the colon, `Cookie:b=`, `Cookie : b=`,
+    any case). The path belongs to the list that the second header starts,
+    so it does not make the first header take in the masked header, and a
+    second `redact_diagnostic` pass returns the same text. A path on the
+    masked header's own line still counts."""
+    head = "Cookie: sid=SecA111; X-Api-Key: [REDACTED]"
+    masked = "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]"
+    leaked = ("SecA111", "SecB222")
+    cases = (
+        (
+            "set_cookie_no_space_path",
+            head + "\nSet-Cookie:b=SecB222; Path=/v1/app",
+            masked + "\nSet-Cookie:b=[REDACTED]; Path=/v1/app",
+            masked + " Set-Cookie:b=[REDACTED]; Path=/v1/app",
+            leaked,
+        ),
+        (
+            "set_cookie_space_before_colon_path",
+            head + "\nSet-Cookie : b=SecB222; Path=/v1/app",
+            masked + "\nSet-Cookie : b=[REDACTED]; Path=/v1/app",
+            masked + " Set-Cookie : b=[REDACTED]; Path=/v1/app",
+            leaked,
+        ),
+        (
+            "set_cookie_tab_before_colon_path",
+            head + "\nSet-Cookie\t: b=SecB222; Path=/v1/app",
+            masked + "\nSet-Cookie\t: b=[REDACTED]; Path=/v1/app",
+            masked + " Set-Cookie : b=[REDACTED]; Path=/v1/app",
+            leaked,
+        ),
+        (
+            "set_cookie_path",
+            head + "\nSet-Cookie: b=SecB222; Path=/v1/app",
+            masked + "\nSet-Cookie: b=[REDACTED]; Path=/v1/app",
+            masked + " Set-Cookie: b=[REDACTED]; Path=/v1/app",
+            leaked,
+        ),
+        (
+            "lowercase_set_cookie_path",
+            head + "\nset-cookie: b=SecB222; path=/v1/app",
+            masked + "\nset-cookie: b=[REDACTED]; path=/v1/app",
+            masked + " set-cookie: b=[REDACTED]; path=/v1/app",
+            leaked,
+        ),
+        (
+            "uppercase_set_cookie_path",
+            head + "\nSET-COOKIE: b=SecB222; PATH=/v1/app",
+            masked + "\nSET-COOKIE: b=[REDACTED]; PATH=/v1/app",
+            masked + " SET-COOKIE: b=[REDACTED]; PATH=/v1/app",
+            leaked,
+        ),
+        (
+            "cookie_no_space_path",
+            head + "\nCookie:b=SecB222; Path=/v1/app",
+            masked + "\nCookie:b=[REDACTED]; Path=[REDACTED]",
+            masked + " Cookie:b=[REDACTED]; Path=[REDACTED]",
+            leaked,
+        ),
+        (
+            "cookie_space_before_colon_path",
+            head + "\nCookie : b=SecB222; Path=/v1/app",
+            masked + "\nCookie : b=[REDACTED]; Path=[REDACTED]",
+            masked + " Cookie : b=[REDACTED]; Path=[REDACTED]",
+            leaked,
+        ),
+        (
+            "two_masked_headers_then_set_cookie_path",
+            head + "; Authorization: [REDACTED]\nSet-Cookie: b=SecB222; "
+            "Path=/v1/app",
+            masked + "\nSet-Cookie: b=[REDACTED]; Path=/v1/app",
+            masked + " Set-Cookie: b=[REDACTED]; Path=/v1/app",
+            leaked,
+        ),
+        (
+            "masked_header_own_billing_path",
+            head + "; Path=/billing/1",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED]",
+            ("SecA111", "/billing/1"),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_cookie_header_name_starts_and_sibling_path_cap_helpers(
+      self,
+  ) -> None:
+    """Locks `_cookie_header_name_starts`, which finds the cookie header
+    names with their colon that start a token, and the cap that the first
+    such name after a masked inline header puts on the path search of
+    `_redacted_inline_header_before_cookie_path`: a path before that name
+    counts and one after it does not, with a fresh memo or one shared by
+    the inline headers of a line in either order."""
+    starts = sanitize._cookie_header_name_starts
+    text = "a Cookie:b Set-Cookie : c;cookie\t:d XCookie: e,COOKIE:f Cookies:"
+    want = [
+        text.index("Cookie:b"),
+        text.index("Set-Cookie :"),
+        text.index("cookie\t:"),
+        text.index("COOKIE:f"),
+    ]
+    self.assertEqual(starts(text, 0, len(text)), want)
+    self.assertEqual(starts(text, 3, len(text)), want[1:])
+    self.assertEqual(starts("Cookie :b", 0, len("Cookie ")), [])
+    self.assertEqual(starts("", 0, 0), [])
+    path = sanitize._redacted_inline_header_before_cookie_path
+    head = "Cookie: sid=a; X-Api-Key: [REDACTED]"
+    for line, want in (
+        (head + "; Path=/billing/1", [True]),
+        (head + " Set-Cookie: b=x; Path=/v1/app", [False]),
+        (head + " Cookie:b=x; Path=/v1/app", [False]),
+        (head + "; Path=/b Set-Cookie: c=x; Path=/v1", [True]),
+        (
+            head + "; Path=/b; Authorization: [REDACTED] Set-Cookie: c=x; "
+            "Path=/v1",
+            [True, False],
+        ),
+        (
+            head + "; Authorization: [REDACTED]; Path=/b Set-Cookie: c=x; "
+            "Path=/v1",
+            [True, True],
+        ),
+    ):
+      ends = [
+          m.end() for m in re.finditer(r"(?:X-Api-Key|Authorization):", line)
+      ]
+      with self.subTest(line=line):
+        self.assertEqual(
+            [path(line, e, len(line), {}) for e in ends], want
+        )
+        memo = {}
+        self.assertEqual(
+            [path(line, e, len(line), memo) for e in ends], want
+        )
+        memo = {}
+        self.assertEqual(
+            [path(line, e, len(line), memo) for e in ends[::-1]],
+            want[::-1],
+        )
+
+  def test_spaced_fields_and_sibling_cookie_headers_after_masked_header(
+      self,
+  ) -> None:
+    """Locks what a first `redact_diagnostic` pass keeps after a masked
+    inline header so that a second pass returns the same text: a flag and
+    a spaced status line before an outer closing bracket or with digits
+    that are not ASCII (both redacted with the line), a spaced `Path`
+    after a spaced status in a request cookie (redacted), a sibling cookie
+    header line and then a spaced diagnostic field line (kept), and a
+    cookie header after a `;` or `,` that starts the next line (kept), also
+    after a plain sensitive header."""
+    head = "Cookie: a=SecA111; X-Api-Key: [REDACTED]"
+    masked = "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED]"
+    sid_head = "Cookie: sid=SecA111; X-Api-Key: [REDACTED]"
+    sid_masked = "Cookie: sid=[REDACTED]; X-Api-Key: [REDACTED]"
+    leaked = ("SecA111", "SecB222")
+    cases = (
+        (
+            "bracketed_masked_header_flag_spaced_status",
+            "[" + head + "\n; Secure status = 403]",
+            "[Cookie: a=[REDACTED]; [REDACTED]; [REDACTED]",
+            "[Cookie: a=[REDACTED]; [REDACTED]; [REDACTED]",
+            ("SecA111",),
+        ),
+        (
+            "masked_header_flag_spaced_status_arabic_indic_digits",
+            head + "\n; Secure status = \u0664\u0660\u0663",
+            "Cookie: a=[REDACTED]; [REDACTED]; [REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]; [REDACTED]",
+            ("SecA111",),
+        ),
+        (
+            "flag_spaced_status_then_spaced_path",
+            "Cookie: sid=SecA111\n; Secure status = 403 Path = /v1/x",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]",
+            ("SecA111", "/v1/x"),
+        ),
+        (
+            "masked_header_flag_spaced_status_then_spaced_path",
+            sid_head + "\n; Secure status = 403 Path = /v1/x",
+            "Cookie: sid=[REDACTED]; [REDACTED]; [REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; [REDACTED]",
+            ("SecA111", "/v1/x"),
+        ),
+        (
+            "sibling_spaced_set_cookie_then_spaced_status",
+            head + "\nSet-Cookie : b=SecB222; Secure; HttpOnly\nstatus = 403",
+            masked + "\nSet-Cookie : b=[REDACTED]; Secure; HttpOnly\n"
+            "status = 403",
+            masked + " Set-Cookie : b=[REDACTED]; Secure; HttpOnly "
+            "status = 403",
+            leaked,
+        ),
+        (
+            "sibling_spaced_set_cookie_then_spaced_status_and_request_id",
+            head + "\nSet-Cookie : b=SecB222; Secure; HttpOnly\n"
+            "status = 403 request_id = req-1",
+            masked + "\nSet-Cookie : b=[REDACTED]; Secure; HttpOnly\n"
+            "status = 403 request_id = req-1",
+            masked + " Set-Cookie : b=[REDACTED]; Secure; HttpOnly "
+            "status = 403 request_id = req-1",
+            leaked,
+        ),
+        (
+            "sibling_cookie_no_space_then_spaced_status",
+            head + "\nCookie:b=SecB222\nstatus = 403",
+            masked + "\nCookie:b=[REDACTED]\nstatus = 403",
+            masked + " Cookie:b=[REDACTED] status = 403",
+            leaked,
+        ),
+        (
+            "semi_led_sibling_cookie_no_space",
+            sid_head + "\n; Cookie:b=SecB222",
+            sid_masked + "\n; Cookie:b=[REDACTED]",
+            sid_masked + " ; Cookie:b=[REDACTED]",
+            leaked,
+        ),
+        (
+            "semi_led_sibling_cookie",
+            sid_head + "\n; Cookie: b=SecB222",
+            sid_masked + "\n; Cookie: b=[REDACTED]",
+            sid_masked + " ; Cookie: b=[REDACTED]",
+            leaked,
+        ),
+        (
+            "comma_led_sibling_cookie",
+            sid_head + "\n, Cookie: b=SecB222",
+            sid_masked + "\n, Cookie: b=[REDACTED]",
+            sid_masked + " , Cookie: b=[REDACTED]",
+            leaked,
+        ),
+        (
+            "api_key_then_sibling_cookie_then_spaced_status",
+            "X-Api-Key: TOPSECRET901\nCookie:b=SecB222\nstatus = 403",
+            "X-Api-Key: [REDACTED]\nCookie:b=[REDACTED]\nstatus = 403",
+            "X-Api-Key: [REDACTED] Cookie:b=[REDACTED] status = 403",
+            ("TOPSECRET901", "SecB222"),
+        ),
+        (
+            "api_key_then_semi_led_sibling_cookie",
+            "X-Api-Key: TOPSECRET902\n; Cookie:b=SecB222",
+            "X-Api-Key: [REDACTED]\n; Cookie:b=[REDACTED]",
+            "X-Api-Key: [REDACTED] ; Cookie:b=[REDACTED]",
+            ("TOPSECRET902", "SecB222"),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_cookie_header_name_and_spaced_sibling_tail_helpers(self) -> None:
+    """Locks `_is_cookie_header_name_at`, which tells whether a cookie
+    header name and its colon start at a position, and the
+    `allow_spaced_kv` switch of `_is_valid_redacted_sibling_header_tail`,
+    which also takes a chain of masked sibling headers whose diagnostic
+    fields have whitespace around `=` when the chain passes once that
+    whitespace is removed. A value that is not masked or not safe still
+    fails, as does a tail longer than the bound."""
+    name_at = sanitize._is_cookie_header_name_at
+    for text, pos, want in (
+        ("Cookie:b=1", 0, True),
+        ("Set-Cookie : b=1", 0, True),
+        ("set-cookie\t:b=1", 0, True),
+        ("; Cookie:b=1", 2, True),
+        ("Cookies: b=1", 0, False),
+        ("XCookie: b=1", 0, False),
+        ("XCookie: b=1", 1, False),
+        ("Authorization: x", 0, False),
+        ("Cookie b=1", 0, False),
+    ):
+      with self.subTest(helper="name_at", text=text, pos=pos):
+        self.assertEqual(name_at(text, pos, len(text)), want)
+    self.assertFalse(name_at("Cookie:b", 0, len("Cookie")))
+    sib_tail = sanitize._is_valid_redacted_sibling_header_tail
+    for text, want in (
+        (" Cookie:b=[REDACTED] status = 403", (False, True)),
+        (
+            " Set-Cookie : b=[REDACTED]; Secure; HttpOnly status = 403",
+            (False, True),
+        ),
+        (
+            " Cookie:b=[REDACTED] status = 403 request_id = req-1",
+            (False, True),
+        ),
+        (" Cookie:b=[REDACTED] status=403", (True, True)),
+        (" Cookie:b=[REDACTED] status = TOPSECRET906", (False, False)),
+        (" Cookie:b=TOPSECRET907 status = 403", (False, False)),
+        (" Cookie:b=[REDACTED] prefs = SecB222", (False, False)),
+        (
+            " Cookie:b=[REDACTED]" + " status = 403" * 40,
+            (False, False),
+        ),
+    ):
+      with self.subTest(helper="sibling_tail", text=text):
+        self.assertEqual(
+            tuple(
+                sib_tail(
+                    text,
+                    0,
+                    len(text),
+                    allow_post_diag_metrics=True,
+                    allow_spaced_kv=allow_spaced_kv,
+                )
+                for allow_spaced_kv in (False, True)
+            ),
+            want,
+        )
+
+  def test_expires_date_in_cookie_flag_run_between_line_separators(
+      self,
+  ) -> None:
+    """Locks an `Expires` date, which holds a comma and spaces, in a run of
+    cookie flags and attributes between line or paragraph separators
+    (U+2028, U+2029). Like a run of one-word attributes, it does not end
+    the cookie value, so a `; session=...` run after the next separator is
+    redacted, also after a flag line or an inline header, and each entry
+    point returns the same text on a second pass. A diagnostic field after
+    the next separator (`status=403`) still ends the value.
+    `_is_cookie_flag_or_attr_run` reads the date as one value, but not a
+    date with more text after it."""
+    exp = "Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+    flag_run = sanitize._is_cookie_flag_or_attr_run
+    for text, want in (
+        ("; " + exp, True),
+        (exp + "; Secure", True),
+        (exp + ", Secure", True),
+        ("Secure; " + exp, True),
+        ("expires=wed, 21 oct 2026 07:28:00 gmt", True),
+        (exp + " x", False),
+        ("Expires=", False),
+    ):
+      with self.subTest(helper="flag_run", text=text):
+        self.assertEqual(flag_run(text, 0, len(text)), want)
+    u8 = "\u2028"
+    u9 = "\u2029"
+    rt_tail = "; Expires=[REDACTED]; session=[REDACTED]"
+    rd_tail = "; " + exp + " ; session=[REDACTED]"
+    leaked = ("SecA111", "SecB222")
+    cases = (
+        (
+            "set_cookie_expires_run_between_line_separators",
+            "Set-Cookie: a=SecA111" + u8 + "; " + exp + u8
+            + "; session=SecB222",
+            "Set-Cookie: a=[REDACTED]" + rt_tail,
+            "Set-Cookie: a=[REDACTED]" + rd_tail,
+            leaked,
+        ),
+        (
+            "request_cookie_expires_run_between_line_separators",
+            "Cookie: a=SecA111" + u8 + "; " + exp + u8 + "; session=SecB222",
+            "Cookie: a=[REDACTED]" + rt_tail,
+            "Cookie: a=[REDACTED]" + rd_tail,
+            leaked,
+        ),
+        (
+            "set_cookie_expires_run_between_paragraph_separators",
+            "Set-Cookie: a=SecA111" + u9 + "; " + exp + u9
+            + "; session=SecB222",
+            "Set-Cookie: a=[REDACTED]" + rt_tail,
+            "Set-Cookie: a=[REDACTED]" + rd_tail,
+            leaked,
+        ),
+        (
+            "set_cookie_flag_line_then_expires_run",
+            "Set-Cookie:\nSecure" + u8 + "; " + exp + u8 + "; session=SecB222",
+            "Set-Cookie:\n[REDACTED]" + rt_tail,
+            "Set-Cookie: [REDACTED]" + rd_tail,
+            ("SecB222",),
+        ),
+        (
+            "inline_header_then_expires_run",
+            "Cookie: a=SecA111; X-Api-Key: SecKey444" + u8 + "; " + exp + u8
+            + "; session=SecB222",
+            "Cookie: a=[REDACTED]; [REDACTED]" + rt_tail,
+            "Cookie: a=[REDACTED]; [REDACTED]" + rd_tail,
+            ("SecA111", "SecKey444", "SecB222"),
+        ),
+        (
+            "set_cookie_expires_then_flag_run",
+            "Set-Cookie: a=SecA111" + u8 + "; " + exp + "; Secure" + u8
+            + "; session=SecB222",
+            "Set-Cookie: a=[REDACTED]; " + exp
+            + "; [REDACTED]; session=[REDACTED]",
+            "Set-Cookie: a=[REDACTED]; " + exp
+            + "; Secure ; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "set_cookie_expires_run_then_status_stays_readable",
+            "Set-Cookie: a=SecA111" + u8 + "; " + exp + u8 + "status=403",
+            "Set-Cookie: a=[REDACTED]" + u8 + "; " + exp + u8 + "status=403",
+            "Set-Cookie: a=[REDACTED]; " + exp + " status=403",
+            ("SecA111",),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_unclosed_quote_line_separator_run_becomes_one_line_break(
+      self,
+  ) -> None:
+    """Locks a run of line or paragraph separators (U+2028, U+2029) that
+    only horizontal whitespace parts, where a quoted cookie or header value
+    that does not close on its line breaks. `redact_diagnostic` turns the
+    run into one line break, as the header scan reads it as one separator,
+    so a `; name=value` run after it stays in the redacted value, the
+    formatted API errors match it, and a second pass returns the same text.
+    A field that a space folds under the value after such a run also stays
+    in the value, as in `redact_text`."""
+    norm = sanitize._normalize_diagnostic_uni_line_seps
+    for text, want in (
+        ('a="foo\u2028\u2028; b', 'a="foo\n; b'),
+        ('a="foo\u2028 \t \u2028; b', 'a="foo\n; b'),
+        ("a='foo\u2028\u2028; b", "a='foo\n; b"),
+        ('a="foo\u2029\u2029; b', 'a="foo\n; b'),
+        ('a="foo\u2028; b', 'a="foo\n; b'),
+        ("a=foo\u2028\u2028; b", "a=foo\n; b"),
+        ('a="foo"\u2028\u2028; b', 'a="foo"\n; b'),
+    ):
+      with self.subTest(helper="normalize", text=text):
+        self.assertEqual(norm(text), want)
+    u8 = "\u2028"
+    masked = "Cookie: a=[REDACTED]; b=[REDACTED]"
+    leaked = ("secret",)
+    cases = (
+        (
+            "request_cookie_unclosed_quote_separator_pair_then_status",
+            'Cookie: a="foo' + u8 + u8 + "; b=secret" + u8 + "status=401",
+            masked,
+            masked + " status=401",
+            leaked,
+        ),
+        (
+            "request_cookie_unclosed_quote_spaced_separator_run",
+            'Cookie: a="foo' + u8 + " \t " + u8 + "; b=secret",
+            masked,
+            masked,
+            leaked,
+        ),
+        (
+            "request_cookie_unclosed_single_quote_separator_pair",
+            "Cookie: a='foo" + u8 + u8 + "; b=secret",
+            masked,
+            masked,
+            leaked,
+        ),
+        (
+            "set_cookie_unclosed_quote_separator_pair_then_root_path",
+            'Set-Cookie: a="foo' + u8 + u8 + "; b=secret; Path=/",
+            "Set-Cookie: a=[REDACTED]; b=[REDACTED]; Path=/",
+            "Set-Cookie: a=[REDACTED]; b=[REDACTED]; Path=/",
+            leaked,
+        ),
+        (
+            "api_key_unclosed_quote_separator_pair_then_status",
+            'X-Api-Key: "foo' + u8 + u8 + "  secret2" + u8 + "status=401",
+            "X-Api-Key: [REDACTED]",
+            "X-Api-Key: [REDACTED] status=401",
+            ("secret2",),
+        ),
+        (
+            "request_cookie_unclosed_quote_paragraph_separator_pair",
+            'Cookie: a="foo\u2029\u2029; b=secret',
+            masked,
+            masked,
+            leaked,
+        ),
+        (
+            "request_cookie_unclosed_quote_spaced_run_then_folded_status",
+            'Cookie: a="foo' + u8 + " " + u8 + " status=401",
+            "Cookie: a=[REDACTED]",
+            "Cookie: a=[REDACTED]",
+            ("foo",),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_cookie_flag_run_before_line_break_after_line_separator(
+      self,
+  ) -> None:
+    """Locks a run of cookie flags and attributes after a line separator
+    (U+2028) that ends its line, before a line that goes on with the cookie
+    list (`a=...`, U+2028, `; HttpOnly`, a line break, then `;
+    session=...`). As after `; HttpOnly` on a line of its own, the cookie
+    value keeps that line, with LF or CRLF breaks, trailing whitespace,
+    `Set-Cookie`, an `Expires` date, a flag line or an inline header before
+    the separator, an inline header with no value before two separators,
+    or a deeper folded line. A diagnostic line after the run stays
+    readable. `_uni_sep_then_cookie_pair` reads the next line only
+    when it gets `next_line_limit`, and its memo keys hold
+    `next_line_limit` and `base_indent`, under which a line does not
+    fold."""
+    exp = "Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+    u8 = "\u2028"
+    pair = sanitize._uni_sep_then_cookie_pair
+    for text, set_cookie, base_indent, want in (
+        ("a=1" + u8 + "; HttpOnly\n; s=1", False, 0, True),
+        ("a=1" + u8 + "; HttpOnly\nSecure; s=1", False, 0, True),
+        ("a=1" + u8 + "; HttpOnly" + u8 + "; Secure\n; s=1", False, 0, True),
+        ("a=1" + u8 + "; HttpOnly  \n; s=1", False, 0, True),
+        ("a=1" + u8 + "; HttpOnly\r\n; s=1", False, 0, True),
+        ("a=1" + u8 + "; HttpOnly\n  s=1", False, 0, True),
+        ("a=1" + u8 + "; HttpOnly\n    s=1", False, 2, True),
+        ("a=1" + u8 + "; Secure\n, s=1", True, 0, True),
+        ("a=1" + u8 + "; " + exp + "\n; s=1", True, 0, True),
+        ("a=1" + u8 + "; HttpOnly\n  s=1", False, 2, False),
+        ("a=1" + u8 + "; HttpOnly\nstatus=403", False, 0, False),
+        ("a=1" + u8 + "; HttpOnly\n\n; s=1", False, 0, False),
+        ("a=1" + u8 + "\n; s=1", False, 0, False),
+        ("a=1" + u8 + "  \n; s=1", False, 0, False),
+        ("a=1" + u8 + "; HttpOnly x\n; s=1", False, 0, False),
+    ):
+      sep = text.index(u8)
+      stop = len(text.split("\n", 1)[0].rstrip("\r").rstrip(" \t"))
+      with self.subTest(helper="uni_pair", text=text, indent=base_indent):
+        memo = {}
+        got = pair(
+            text,
+            sep,
+            stop,
+            set_cookie=set_cookie,
+            memo=memo,
+            next_line_limit=len(text),
+            base_indent=base_indent,
+        )
+        self.assertEqual(got, want)
+        key = (sep, stop, set_cookie, "", len(text), base_indent)
+        self.assertEqual(memo[key], want)
+        self.assertFalse(
+            pair(
+                text, sep, stop, set_cookie=set_cookie, base_indent=base_indent
+            )
+        )
+    head = "Cookie: a=SecA111" + u8
+    leaked = ("SecA111", "SecB222")
+    cases = (
+        (
+            "request_cookie_flag_run_then_line_break_pair",
+            head + "; HttpOnly\n; session=SecB222",
+            "Cookie: a=[REDACTED]; HttpOnly\n; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; HttpOnly ; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "request_cookie_two_flag_runs_then_line_break_pair",
+            head + "; HttpOnly" + u8 + "; Secure\n; session=SecB222",
+            "Cookie: a=[REDACTED]; [REDACTED]; Secure\n; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; HttpOnly ; Secure ; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "set_cookie_expires_run_then_line_break_pair",
+            "Set-Cookie: a=SecA111" + u8 + "; " + exp + "\n; session=SecB222",
+            "Set-Cookie: a=[REDACTED]; " + exp + "\n; session=[REDACTED]",
+            "Set-Cookie: a=[REDACTED]; " + exp + " ; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "request_cookie_flag_line_then_flag_run_then_pair",
+            "Cookie:\nSecure" + u8 + "; HttpOnly\n; session=SecB222",
+            "Cookie:\n[REDACTED]; HttpOnly\n; session=[REDACTED]",
+            "Cookie: [REDACTED]; HttpOnly ; session=[REDACTED]",
+            ("SecB222",),
+        ),
+        (
+            "set_cookie_flag_run_then_line_break_pair",
+            "Set-Cookie: a=SecA111" + u8 + "; Secure\n; session=SecB222",
+            "Set-Cookie: a=[REDACTED]; Secure\n; session=[REDACTED]",
+            "Set-Cookie: a=[REDACTED]; Secure ; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "inline_header_then_flag_run_then_line_break_pair",
+            "Cookie: a=SecA111; X-Api-Key: SecKey444" + u8
+            + "; HttpOnly\n; session=SecB222",
+            "Cookie: a=[REDACTED]; [REDACTED]; HttpOnly\n; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]; HttpOnly ; session=[REDACTED]",
+            ("SecA111", "SecKey444", "SecB222"),
+        ),
+        (
+            "empty_inline_header_then_separator_run_then_flag_run_pair",
+            "Cookie: a=SecA111; X-Api-Key:" + u8 + u8
+            + "; HttpOnly\n; session=SecB222",
+            "Cookie: a=[REDACTED]; [REDACTED]; HttpOnly\n; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]; HttpOnly ; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "indented_cookie_flag_run_then_deeper_folded_pair",
+            "  Cookie: a=SecA111" + u8 + "; HttpOnly\n    session=SecB222",
+            "  Cookie: a=[REDACTED]; [REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]",
+            leaked,
+        ),
+        (
+            "request_cookie_flag_run_trailing_spaces_then_pair",
+            head + "; HttpOnly  \n; session=SecB222",
+            "Cookie: a=[REDACTED]; HttpOnly  \n; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; HttpOnly ; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "request_cookie_flag_run_then_crlf_pair",
+            head + "; HttpOnly\r\n; session=SecB222",
+            "Cookie: a=[REDACTED]; HttpOnly\r\n; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; HttpOnly ; session=[REDACTED]",
+            leaked,
+        ),
+        (
+            "request_cookie_flag_run_then_status_stays_readable",
+            head + "; HttpOnly\nstatus=403",
+            "Cookie: a=[REDACTED]" + u8 + "; HttpOnly\nstatus=403",
+            "Cookie: a=[REDACTED]; HttpOnly status=403",
+            ("SecA111",),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_cookie_attribute_after_whitespace_parted_cookie_flag(
+      self,
+  ) -> None:
+    """Locks a wrapped request cookie line where only whitespace parts a
+    cookie flag from a cookie attribute or a pair (`; Secure Path = /v1/x;
+    prefs=...`, `; Secure Domain = example.com; ...`, `; Secure theme=dark;
+    ...`), after a cookie value, a masked inline header or its value line,
+    also after a line separator (U+2028) or with no `;` before the flag.
+    Such a line goes on with the cookie list, and a `Path` out of the
+    request bounds, spaced or not, does not end the value there, so it is
+    redacted with the pairs after it, and a second pass returns the same
+    text. A `Path` of `/`, a status field, a lowercase `path` key and a
+    `Set-Cookie` path stay readable."""
+    spaced = sanitize._is_spaced_diag_stop_key_at
+    for text, want in (
+        ("path = /x", (False, True)),
+        ("Path = /x", (False, True)),
+        ("PATH= /x", (False, True)),
+        ("domain = x", (False, False)),
+        ("status = 403", (True, True)),
+        ("path=/x", (False, False)),
+        ("prefs = 1", (False, False)),
+    ):
+      with self.subTest(helper="spaced_key", text=text):
+        self.assertEqual(
+            tuple(
+                spaced(text, 0, len(text), cookie_attrs=cookie_attrs)
+                for cookie_attrs in (False, True)
+            ),
+            want,
+        )
+    ws_end = sanitize._ws_parted_cookie_flags_end
+    for text, want in (
+        ("Secure Domain = example.com; s=1", 7),
+        ("Secure theme=dark; s=1", 7),
+        ("Secure HttpOnly; s=1", 7),
+        ("Secure HttpOnly Path=/; s=1", 16),
+        ("Secure  \tDomain=x; s=1", 9),
+        ("Secure status = 403; s=1", -1),
+        ("Secure Domain = example.com", 7),
+        ("Secure HttpOnly", -1),
+        ("Secure; s=1", -1),
+        ("Secure=1; s=1", -1),
+        ("theme=dark; s=1", -1),
+        ("Secure [INFO] done; s=1", -1),
+    ):
+      with self.subTest(helper="ws_parted", text=text):
+        self.assertEqual(ws_end(text, 0, len(text)), want)
+    tail = sanitize._line_has_unsafe_diag_stop_tail
+    for text, want in (
+        ("; Secure Path=/v1/x", (False, True)),
+        ("; Secure PATH=/v1/x", (False, True)),
+        ("; Secure status=403 Path=/v1/x", (False, True)),
+        ("; Secure Path=/", (False, False)),
+        ("; Secure path=/v1/x", (False, False)),
+        ("; Secure status=403", (False, False)),
+        ("; Secure status=403; prefs=SecB222", (True, True)),
+    ):
+      with self.subTest(helper="stop_tail", text=text):
+        self.assertEqual(
+            tuple(
+                tail(text, 0, len(text), request_cookie=request_cookie)
+                for request_cookie in (False, True)
+            ),
+            want,
+        )
+    sid = "Cookie: sid=SecA111"
+    hdr = sid + "; X-Api-Key: [REDACTED]"
+    one = "Cookie: sid=[REDACTED]; [REDACTED]"
+    two = one + "; prefs=[REDACTED]"
+    three = one + "; [REDACTED]; prefs=[REDACTED]"
+    path_leaked = ("SecA111", "/v1/x")
+    pair_leaked = ("SecA111", "SecB222", "/v1/x")
+    domain_leaked = ("SecA111", "SecB222", "example.com")
+    cases = (
+        (
+            "flag_then_spaced_path_then_pair",
+            sid + "\n; Secure Path = /v1/x; prefs=SecB222",
+            two,
+            two,
+            pair_leaked,
+        ),
+        (
+            "flag_then_spaced_path_at_end",
+            sid + "\n; Secure Path = /v1/x",
+            one,
+            one,
+            path_leaked,
+        ),
+        (
+            "masked_header_flag_then_spaced_domain_then_pair",
+            hdr + "\n; Secure Domain = example.com; prefs=SecB222",
+            three,
+            three,
+            domain_leaked,
+        ),
+        (
+            "flag_then_spaced_domain_then_pair",
+            sid + "\n; Secure Domain = example.com; prefs=SecB222",
+            two,
+            two,
+            domain_leaked,
+        ),
+        (
+            "http_only_then_spaced_path_then_pair",
+            sid + "\n; HttpOnly Path = /v1/x; prefs=SecB222",
+            two,
+            two,
+            pair_leaked,
+        ),
+        (
+            "flag_then_spaced_lowercase_path_then_pair",
+            sid + "\n; Secure path = /v1/x; prefs=SecB222",
+            two,
+            two,
+            pair_leaked,
+        ),
+        (
+            "flag_then_path_at_end",
+            sid + "\n; Secure Path=/v1/x",
+            one,
+            one,
+            path_leaked,
+        ),
+        (
+            "flag_then_upper_case_path_at_end",
+            sid + "\n; Secure PATH=/v1/x",
+            one,
+            one,
+            path_leaked,
+        ),
+        (
+            "line_separator_flag_then_path_at_end",
+            sid + "\u2028; Secure Path=/v1/x",
+            one,
+            one,
+            path_leaked,
+        ),
+        (
+            "line_separator_flag_then_spaced_domain_then_pair",
+            sid + "\u2028; Secure Domain = example.com; prefs=SecB222",
+            two,
+            two,
+            domain_leaked,
+        ),
+        (
+            "masked_header_line_separator_flag_then_pair_then_pair",
+            hdr + "\u2028; Secure theme=dark; prefs=SecB222",
+            three,
+            three,
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "masked_header_line_separator_flag_then_spaced_domain_then_pair",
+            hdr + "\u2028; Secure Domain = example.com; prefs=SecB222",
+            three,
+            three,
+            domain_leaked,
+        ),
+        (
+            "masked_header_value_line_flag_then_spaced_domain_then_pair",
+            "Cookie: sid=SecA111; X-Api-Key:\n[REDACTED]"
+            "\n; Secure Domain = example.com; prefs=SecB222",
+            three,
+            three,
+            domain_leaked,
+        ),
+        (
+            "set_cookie_masked_header_flag_then_spaced_domain_then_pair",
+            "Set-Cookie: sid=SecA111; X-Api-Key: [REDACTED]"
+            "\u2028; Secure Domain = example.com; prefs=SecB222",
+            "Set-" + three,
+            "Set-" + three,
+            domain_leaked,
+        ),
+        (
+            "flag_line_line_separator_flag_then_spaced_domain_then_pair",
+            "Cookie:\nSecure\u2028; Secure Domain = example.com;"
+            " prefs=SecB222",
+            "Cookie:\n[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            "Cookie: [REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            ("SecB222", "example.com"),
+        ),
+        (
+            "masked_header_flag_then_path_at_end",
+            hdr + "\n; Secure Path=/v1/x",
+            "Cookie: sid=[REDACTED]; [REDACTED]; [REDACTED]",
+            "Cookie: sid=[REDACTED]; [REDACTED]; [REDACTED]",
+            path_leaked,
+        ),
+        (
+            "flag_then_status_then_path_at_end",
+            sid + "\n; Secure status=403 Path=/v1/x",
+            one,
+            one,
+            path_leaked,
+        ),
+        (
+            "flag_then_plain_pair_then_pair",
+            sid + "\n; Secure theme=dark; prefs=SecB222",
+            two,
+            two,
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "two_flags_then_spaced_path_at_end",
+            sid + "\n; Secure HttpOnly Path = /v1/x",
+            one,
+            one,
+            path_leaked,
+        ),
+        (
+            "bare_flag_then_spaced_domain_then_pair",
+            sid + "\nSecure Domain = example.com; prefs=SecB222",
+            "Cookie: sid=[REDACTED]; prefs=[REDACTED]",
+            "Cookie: sid=[REDACTED]; prefs=[REDACTED]",
+            domain_leaked,
+        ),
+        (
+            "flag_then_root_path_stays_readable",
+            sid + "\n; Secure Path=/",
+            "Cookie: sid=[REDACTED]\n; Secure Path=/",
+            "Cookie: sid=[REDACTED]; Secure Path=/",
+            ("SecA111",),
+        ),
+        (
+            "flag_then_spaced_root_path_stays_readable",
+            sid + "\n; Secure Path = /",
+            "Cookie: sid=[REDACTED]\n; Secure Path = /",
+            "Cookie: sid=[REDACTED]; Secure Path = /",
+            ("SecA111",),
+        ),
+        (
+            "flag_then_lowercase_path_key_stays_readable",
+            sid + "\n; Secure path=/v1/x",
+            "Cookie: sid=[REDACTED]\n; Secure path=/v1/x",
+            "Cookie: sid=[REDACTED]; Secure path=/v1/x",
+            ("SecA111",),
+        ),
+        (
+            "flag_then_spaced_status_stays_readable",
+            sid + "\n; Secure status = 403",
+            "Cookie: sid=[REDACTED]\n; Secure status = 403",
+            "Cookie: sid=[REDACTED]; Secure status = 403",
+            ("SecA111",),
+        ),
+        (
+            "flag_then_status_stays_readable",
+            sid + "\n; Secure status=403",
+            "Cookie: sid=[REDACTED]\n; Secure status=403",
+            "Cookie: sid=[REDACTED]; Secure status=403",
+            ("SecA111",),
+        ),
+        (
+            "set_cookie_flag_then_path_stays_readable",
+            "Set-Cookie: sid=SecA111\n; Secure Path=/v1/x",
+            "Set-Cookie: sid=[REDACTED]; Secure Path=/v1/x",
+            "Set-Cookie: sid=[REDACTED]; Secure Path=/v1/x",
+            ("SecA111",),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_cookie_runs_before_line_breaks_scale_by_work_counter(
+      self,
+  ) -> None:
+    """Locks the work for runs of cookie flags after line separators
+    (U+2028) that end their lines before a line that goes on with the
+    cookie list, for runs with `Expires` dates, and for wrapped request
+    cookie lines where whitespace parts a flag from an attribute or a pair.
+    The calls that judge such runs and lines, and that read the next line,
+    grow linearly with the input on each entry point, and no value
+    leaks."""
+    calls = [0]
+
+    def counting(orig):
+      def wrapper(*args, **kwargs):
+        calls[0] += 1
+        return orig(*args, **kwargs)
+
+      return wrapper
+
+    patches = {
+        name: counting(getattr(sanitize, name))
+        for name in (
+            "_is_cookie_flag_or_attr_run",
+            "_next_line_may_go_on_with_cookie_list",
+            "_ws_parted_cookie_flags_end",
+        )
+    }
+    u8 = "\u2028"
+    exp = "Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+    payloads = {
+        "flag_run_line_breaks": lambda n: (
+            "Cookie: a=b"
+            + "".join(u8 + f"; HttpOnly\n; k{i}=v" for i in range(n))
+            + u8
+            + "; HttpOnly\n; session=SecA111"
+        ),
+        "masked_header_flag_run_line_breaks": lambda n: (
+            "Cookie: a=b; X-Api-Key: [REDACTED]"
+            + "".join(u8 + f"; HttpOnly\n; k{i}=v" for i in range(n))
+            + u8
+            + "; HttpOnly\n; session=SecA111"
+        ),
+        "flag_chain_then_line_break": lambda n: (
+            "Cookie: a=b" + (u8 + "; HttpOnly") * n + "\n; session=SecA111"
+        ),
+        "expires_chain": lambda n: (
+            "Set-Cookie: a=b" + (u8 + "; " + exp) * n + u8
+            + "; session=SecA111"
+        ),
+        "ws_parted_flag_lines": lambda n: (
+            "Cookie: sid=x"
+            + "".join(f"\n; Secure Domain = d{i}.com; k{i}=v" for i in range(n))
+            + "\n; Secure Path = /v1/x; prefs=SecA111"
+        ),
+    }
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        (
+            "redact_diagnostic",
+            lambda s: sanitize.redact_diagnostic(s, max_chars=0),
+        ),
+    )
+    for label, make in payloads.items():
+      for name, fn in entries:
+        with self.subTest(scaling=label, entry=name):
+          work = {}
+          for n in (50, 100, 200):
+            calls[0] = 0
+            with mock.patch.multiple(sanitize, **patches):
+              out = fn(make(n))
+            self.assertNotIn("SecA111", out)
+            self.assertNotIn("/v1/x", out)
+            work[n] = calls[0]
+          self.assertGreater(work[50], 0)
+          for small, large in ((50, 100), (100, 200)):
+            self.assertLessEqual(
+                work[large] / work[small],
+                2.2,
+                f"{label} {name} judged runs super-linearly: "
+                f"{small}={work[small]}, {large}={work[large]}",
+            )
+
+  def test_whitespace_parted_cookie_flags_in_next_line_checks(
+      self,
+  ) -> None:
+    """Locks a line where only whitespace parts cookie flags from a pair or
+    an attribute (`Secure theme=dark; ...`, `Secure Domain = example.com;
+    ...`, `Secure Path = /v1/x; ...`, `Secure session=...`) right after a
+    masked inline header, its folded lines, a flag line after a line
+    separator (U+2028), or an empty `Cookie:` or `Set-Cookie:` line, and a
+    lone `Expires` date with no comma before a line that goes on with the
+    list. The cookie list goes on into such a line, so its values and the
+    pairs after it are redacted on each entry point, and a second pass
+    returns the same text. After an empty `Cookie:` line, flags before an
+    in-bounds `Domain` or a `Path` of `/` alone stay in the row text."""
+    seg = sanitize._starts_cookie_list_segment
+    pair_at = sanitize._ws_parted_cookie_pair_at
+    for text, want_seg, want_pair in (
+        ("Secure; s=1", (True, True), False),
+        ("Secure theme=dark; s=1", (True, True), True),
+        ("Secure session=x", (True, True), True),
+        ("Secure HttpOnly theme=dark", (True, True), True),
+        ("Secure Domain = example.com; s=1", (True, True), False),
+        ("Secure Domain = example.com", (False, False), True),
+        ("Secure Path=/v1/x", (True, False), True),
+        ("Secure Max-Age = 123456", (True, False), True),
+        ("Secure Path=/", (False, False), True),
+        ("Secure path=/v1/x", (False, False), False),
+        ("Secure status = 403", (False, False), False),
+        ("Secure HttpOnly;", (True, True), False),
+        ("Secure HttpOnly", (False, False), False),
+        ("theme=dark", (False, False), False),
+    ):
+      with self.subTest(helper="segment", text=text):
+        self.assertEqual(
+            tuple(
+                seg(text, 0, len(text), set_cookie=set_cookie)
+                for set_cookie in (False, True)
+            ),
+            want_seg,
+        )
+        self.assertEqual(pair_at(text, 0, len(text)), want_pair)
+    run_on = sanitize._lone_cookie_attr_line_may_run_on
+    date = "Wed 21 Oct 2026 07:28:00 GMT"
+    for text, want in (
+        ("Expires=" + date + "\n; s=1", True),
+        ("Expires = " + date + "\n; s=1", True),
+        ("Expires=" + date, False),
+        ("Expires=" + date + " x\n; s=1", False),
+    ):
+      with self.subTest(helper="lone_expires", text=text):
+        end = sanitize._line_stop(text, 0)
+        self.assertEqual(run_on(text, 0, end, set_cookie=True), want)
+    hdr = "Cookie: a=SECRET_A; X-Api-Key: [REDACTED]\n"
+    fold = hdr + "  morekey\n"
+    u8_flag = "Cookie: a=SECRET_A\u2028; HttpOnly\n"
+    flags = "Cookie:\nSecure; HttpOnly\n"
+    sess = "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]"
+    prefs = "Cookie: a=[REDACTED]; [REDACTED]; prefs=[REDACTED]"
+    set_sess = "Set-Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]"
+    theme = "Secure theme=dark; session=SECRET_B"
+    domain = "Secure Domain = example.com; prefs=SecB222"
+    path = "Secure Path = /v1/x; prefs=SecB222"
+    expires = "Expires=" + date + "\n; session=SECRET_B"
+    theme_leaked = ("SECRET_A", "SECRET_B", "dark")
+    domain_leaked = ("SECRET_A", "SecB222", "example.com")
+    path_leaked = ("SECRET_A", "SecB222", "/v1/x")
+    cases = (
+        (
+            "masked_header_then_flag_then_pair_then_pair",
+            hdr + theme,
+            sess,
+            sess,
+            theme_leaked,
+        ),
+        (
+            "masked_header_then_flag_then_spaced_domain_then_pair",
+            hdr + domain,
+            prefs,
+            prefs,
+            domain_leaked,
+        ),
+        (
+            "masked_header_then_flag_then_spaced_path_then_pair",
+            hdr + path,
+            prefs,
+            prefs,
+            path_leaked,
+        ),
+        (
+            "masked_header_folded_line_then_flag_then_pair_then_pair",
+            fold + theme,
+            sess,
+            sess,
+            theme_leaked + ("morekey",),
+        ),
+        (
+            "masked_header_folded_line_then_flag_then_spaced_domain",
+            fold + domain,
+            prefs,
+            prefs,
+            domain_leaked + ("morekey",),
+        ),
+        (
+            "masked_header_folded_line_then_flag_then_spaced_path",
+            fold + path,
+            prefs,
+            prefs,
+            path_leaked + ("morekey",),
+        ),
+        (
+            "line_separator_flag_line_then_flag_then_pair_then_pair",
+            u8_flag + theme,
+            sess,
+            sess,
+            theme_leaked,
+        ),
+        (
+            "line_separator_flag_line_then_flag_then_spaced_domain",
+            u8_flag + "Secure Domain = example.com; session=SECRET_B",
+            sess,
+            sess,
+            ("SECRET_A", "SECRET_B", "example.com"),
+        ),
+        (
+            "line_separator_flag_line_then_flag_then_spaced_path",
+            u8_flag + "Secure Path = /v1/x; session=SECRET_B",
+            sess,
+            sess,
+            ("SECRET_A", "SECRET_B", "/v1/x"),
+        ),
+        (
+            "empty_header_flag_line_then_flag_then_pair_then_pair",
+            flags + theme,
+            "Cookie:\n[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SECRET_B", "dark"),
+        ),
+        (
+            "empty_header_flag_line_then_flag_then_spaced_domain",
+            flags + domain,
+            "Cookie:\n[REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            "Cookie: [REDACTED]; [REDACTED]; prefs=[REDACTED]",
+            ("SecB222", "example.com"),
+        ),
+        (
+            "empty_header_flag_then_spaced_domain_then_pair",
+            "Cookie:\n" + domain,
+            "Cookie:\n[REDACTED]; prefs=[REDACTED]",
+            "Cookie: [REDACTED]; prefs=[REDACTED]",
+            ("SecB222", "example.com"),
+        ),
+        (
+            "empty_header_flag_then_spaced_path_then_pair",
+            "Cookie:\n" + path,
+            "Cookie:\n[REDACTED]; prefs=[REDACTED]",
+            "Cookie: [REDACTED]; prefs=[REDACTED]",
+            ("SecB222", "/v1/x"),
+        ),
+        (
+            "empty_header_flag_then_pair_then_pair",
+            "Cookie:\nSecure theme=dark; prefs=SecB222",
+            "Cookie:\n[REDACTED]; prefs=[REDACTED]",
+            "Cookie: [REDACTED]; prefs=[REDACTED]",
+            ("SecB222", "dark"),
+        ),
+        (
+            "empty_set_cookie_flag_then_spaced_domain_then_pair",
+            "Set-Cookie:\n" + domain,
+            "Set-Cookie:\n[REDACTED]; prefs=[REDACTED]",
+            "Set-Cookie: [REDACTED]; prefs=[REDACTED]",
+            ("SecB222", "example.com"),
+        ),
+        (
+            "empty_header_flag_then_one_pair",
+            "Cookie:\nSecure session=SECRET_B",
+            "Cookie:\n[REDACTED]",
+            "Cookie: [REDACTED]",
+            ("SECRET_B",),
+        ),
+        (
+            "empty_header_flag_then_one_plain_pair",
+            "Cookie:\nSecure theme=dark",
+            "Cookie:\n[REDACTED]",
+            "Cookie: [REDACTED]",
+            ("dark",),
+        ),
+        (
+            "empty_header_flag_then_pair_then_flag",
+            "Cookie:\nSecure theme=dark; HttpOnly",
+            "Cookie:\n[REDACTED]; HttpOnly",
+            "Cookie: [REDACTED]; HttpOnly",
+            ("dark",),
+        ),
+        (
+            "empty_header_flag_then_path_at_end",
+            "Cookie:\nSecure Path=/v1/x",
+            "Cookie:\n[REDACTED]",
+            "Cookie: [REDACTED]",
+            ("/v1/x",),
+        ),
+        (
+            "set_cookie_masked_header_then_expires_date_then_pair",
+            "Set-Cookie: a=SECRET_A; X-Api-Key: [REDACTED]\n" + expires,
+            set_sess,
+            set_sess,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "set_cookie_line_separator_flag_then_expires_date_then_pair",
+            "Set-Cookie: a=SECRET_A\u2028; HttpOnly\n" + expires,
+            set_sess,
+            set_sess,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "empty_header_flag_then_in_bounds_domain_at_end",
+            "Cookie:\nSecure Domain = example.com",
+            "Cookie:\nSecure Domain = example.com",
+            "Cookie: [REDACTED]",
+            (),
+        ),
+        (
+            "empty_header_flag_then_root_path_at_end",
+            "Cookie:\nSecure Path=/",
+            "Cookie:\nSecure Path=/",
+            "Cookie: [REDACTED]",
+            (),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_one_cookie_segment_after_whitespace_parted_flags(self) -> None:
+    """Locks a wrapped cookie line where only whitespace parts cookie flags
+    from one pair or attribute with no `;` or `,` after it (`; Secure
+    session=...`, `; Secure Domain = secret.internal`, `; Secure Max-Age =
+    123456`, `Secure Path=/v1/x`), in a request `Cookie:` or a
+    `Set-Cookie:`. The cookie list goes on into such a line, also when its
+    value is already masked (`; Secure session=[REDACTED]`, `; Secure
+    Max-Age=[REDACTED]`), so it is redacted with the cookie value and a
+    pair after it on each entry point, and a second pass returns the same
+    text. A flag before a lowercase `path` key, a status field or an
+    attribute with no value does not start such a segment."""
+    ws_end = sanitize._ws_parted_cookie_flags_end
+    for text, want in (
+        ("Secure session=x", 7),
+        ("Secure Path=/v1/x", 7),
+        ("Secure PATH=/v1/x", 7),
+        ("Secure Max-Age = 123456", 7),
+        ("Secure HttpOnly session=x", 16),
+        ("Secure path=/v1/x", -1),
+        ("Secure status = 403", -1),
+        ("Secure status=403", -1),
+        ("Secure Domain =", -1),
+        ("Secure Domain =  ", -1),
+    ):
+      with self.subTest(helper="ws_parted", text=text):
+        self.assertEqual(ws_end(text, 0, len(text)), want)
+    one = "Cookie: a=[REDACTED]; [REDACTED]"
+    masked_pair = "Cookie: a=[REDACTED]; [REDACTED]; prefs=[REDACTED]"
+    cases = (
+        (
+            "flag_then_one_pair",
+            "Cookie: a=SECRET_A\n; Secure session=SECRET_B",
+            one,
+            one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "set_cookie_flag_then_one_pair",
+            "Set-Cookie: a=SECRET_A\n; Secure session=SECRET_B",
+            "Set-" + one,
+            "Set-" + one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "flag_then_spaced_domain_at_end",
+            "Cookie: a=SECRET_A\n; Secure Domain = secret.internal",
+            one,
+            one,
+            ("SECRET_A", "secret.internal"),
+        ),
+        (
+            "flag_then_spaced_max_age_at_end",
+            "Cookie: a=SECRET_A\n; Secure Max-Age = 123456",
+            one,
+            one,
+            ("SECRET_A", "123456"),
+        ),
+        (
+            "flag_then_spaced_same_site_at_end",
+            "Cookie: a=SECRET_A\n; Secure SameSite = secretval",
+            one,
+            one,
+            ("SECRET_A", "secretval"),
+        ),
+        (
+            "bare_flag_then_path_at_end",
+            "Cookie: a=SECRET_A\nSecure Path=/v1/x",
+            "Cookie: a=[REDACTED]",
+            "Cookie: a=[REDACTED]",
+            ("SECRET_A", "/v1/x"),
+        ),
+        (
+            "flag_then_masked_pair_at_end",
+            "Cookie: a=SECRET_A\n; Secure session=[REDACTED]",
+            one,
+            one,
+            ("SECRET_A",),
+        ),
+        (
+            "flag_then_masked_pair_then_pair",
+            "Cookie: a=SECRET_A\n; Secure session=[REDACTED]\n; prefs=SecB222",
+            masked_pair,
+            masked_pair,
+            ("SECRET_A", "SecB222"),
+        ),
+        (
+            "line_separator_flag_then_masked_pair_then_pair",
+            "Cookie: a=SECRET_A\u2028; Secure session=[REDACTED]"
+            "\n; prefs=SecB222",
+            masked_pair,
+            masked_pair,
+            ("SECRET_A", "SecB222"),
+        ),
+        (
+            "crlf_flag_then_masked_spaced_max_age_then_pair",
+            "Cookie: a=SECRET_A\r\n; Secure Max-Age = [REDACTED]"
+            "\r\n; prefs=SecB222",
+            masked_pair,
+            masked_pair,
+            ("SECRET_A", "SecB222"),
+        ),
+        (
+            "masked_cookie_flag_then_masked_max_age_then_pair",
+            "Cookie: a=[REDACTED]\n; Secure Max-Age=[REDACTED]"
+            "\n; prefs=SecB222",
+            "Cookie: a=[REDACTED]\n; [REDACTED]; prefs=[REDACTED]",
+            "Cookie: a=[REDACTED] ; [REDACTED]; prefs=[REDACTED]",
+            ("SecB222",),
+        ),
+        (
+            "masked_cookie_flag_then_masked_path_then_pair",
+            "Cookie: a=[REDACTED]\n; Secure Path=[REDACTED]\n; prefs=SecB222",
+            "Cookie: a=[REDACTED]\n; [REDACTED]; prefs=[REDACTED]",
+            "Cookie: a=[REDACTED] ; [REDACTED]; prefs=[REDACTED]",
+            ("SecB222",),
+        ),
+        (
+            "set_cookie_masked_flag_then_masked_domain_then_pair",
+            "Set-Cookie: a=[REDACTED]\n; Secure Domain=[REDACTED]"
+            "\n; prefs=SecB222",
+            "Set-Cookie: a=[REDACTED]\n; [REDACTED]; prefs=[REDACTED]",
+            "Set-Cookie: a=[REDACTED] ; [REDACTED]; prefs=[REDACTED]",
+            ("SecB222",),
+        ),
+        (
+            "header_name_only_then_flag_then_masked_pair_then_pair",
+            "Cookie: X-Api-Key:\n; Secure session=[REDACTED]"
+            "\n; session=SecB222",
+            "Cookie: [REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecB222",),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_cookie_line_ending_in_name_that_cuts_no_cookie_value(
+      self,
+  ) -> None:
+    """Locks a cookie line that ends in a header name that cuts no cookie
+    value there: a sensitive header name with no pair before it (`Cookie:
+    X-Api-Key:`, `Cookie: ; X-Api-Key:`) or a name that is not sensitive
+    (`a=1; Foo:`). A wrapped line after it that goes on with the cookie
+    list (`; session=...`, `; status=403; session=...`, `; Secure
+    Path=/v1/x`) stays in the redacted cookie value after a line break or a
+    line separator (U+2028), in a request `Cookie:` or a `Set-Cookie:`, as
+    such a line does after a pair and a sensitive header name
+    (`sid=...; X-Api-Key:`), and a second pass returns the same text."""
+    pair = "Cookie: [REDACTED]; session=[REDACTED]"
+    path_pair = "Cookie: [REDACTED]; [REDACTED]; session=[REDACTED]"
+    sid_path_pair = (
+        "Cookie: sid=[REDACTED]; [REDACTED]; [REDACTED]; session=[REDACTED]"
+    )
+    status_pair = (
+        "Cookie: a=[REDACTED]; [REDACTED]; status=[REDACTED];"
+        " session=[REDACTED]"
+    )
+    sid_plain_path = (
+        "Cookie: sid=[REDACTED]; [REDACTED]; Path=[REDACTED];"
+        " session=[REDACTED]"
+    )
+    cases = (
+        (
+            "header_name_only_then_flag_then_path_then_pair",
+            "Cookie: X-Api-Key:\n; Secure Path=/v1/x\n; session=SecB222",
+            path_pair,
+            path_pair,
+            ("SecB222", "/v1/x"),
+        ),
+        (
+            "header_name_only_then_flag_then_path_at_end",
+            "Cookie: X-Api-Key:\n; Secure Path=/v1/x",
+            "Cookie: [REDACTED]; [REDACTED]",
+            "Cookie: [REDACTED]; [REDACTED]",
+            ("/v1/x",),
+        ),
+        (
+            "header_name_only_then_pair",
+            "Cookie: X-Api-Key:\n; session=SecB222",
+            pair,
+            pair,
+            ("SecB222",),
+        ),
+        (
+            "header_name_only_crlf_then_pair",
+            "Cookie: X-Api-Key:\r\n; session=SecB222",
+            pair,
+            pair,
+            ("SecB222",),
+        ),
+        (
+            "header_name_only_line_separator_then_pair",
+            "Cookie: X-Api-Key:\u2028; session=SecB222",
+            pair,
+            pair,
+            ("SecB222",),
+        ),
+        (
+            "set_cookie_header_name_only_then_pair",
+            "Set-Cookie: X-Api-Key:\n; session=SecB222",
+            "Set-" + pair,
+            "Set-" + pair,
+            ("SecB222",),
+        ),
+        (
+            "header_name_only_then_status_then_pair",
+            "Cookie: X-Api-Key:\n; status=403; session=SecB222",
+            "Cookie: [REDACTED]; status=[REDACTED]; session=[REDACTED]",
+            "Cookie: [REDACTED]; status=[REDACTED]; session=[REDACTED]",
+            ("SecB222",),
+        ),
+        (
+            "empty_pair_then_header_name_then_pair",
+            "Cookie: ; X-Api-Key:\n; session=SecB222",
+            "Cookie: ; [REDACTED]; session=[REDACTED]",
+            "Cookie: ; [REDACTED]; session=[REDACTED]",
+            ("SecB222",),
+        ),
+        (
+            "plain_name_after_pair_then_pair",
+            "Cookie: a=SecA111; Foo:\n; session=SecB222",
+            "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]",
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "plain_name_after_pair_then_status_then_pair",
+            "Cookie: a=SecA111; Foo:\n; status=403; session=SecB222",
+            status_pair,
+            status_pair,
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "header_name_after_pair_then_flag_then_path_then_pair",
+            "Cookie: sid=SecA111; X-Api-Key:\n; Secure Path=/v1/x"
+            "\n; session=SecB222",
+            sid_path_pair,
+            sid_path_pair,
+            ("SecA111", "SecB222", "/v1/x"),
+        ),
+        (
+            "header_name_after_pair_then_flag_then_spaced_path_then_pair",
+            "Cookie: sid=SecA111; X-Api-Key:\n; Secure Path = /v1/x"
+            "\n; session=SecB222",
+            sid_path_pair,
+            sid_path_pair,
+            ("SecA111", "SecB222", "/v1/x"),
+        ),
+        (
+            "header_name_after_pair_then_path_then_pair",
+            "Cookie: sid=SecA111; X-Api-Key:\n; Path=/v1/x\n; session=SecB222",
+            sid_plain_path,
+            sid_plain_path,
+            ("SecA111", "SecB222", "/v1/x"),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_header_value_line_then_cookie_flag_lines_then_pair(
+      self,
+  ) -> None:
+    """Locks the value line of an inline sensitive header that ends a
+    cookie line (`; X-Api-Key:` then `SECRET` or `[REDACTED]`), after a
+    line break or a line separator (U+2028), when lines of only cookie
+    flags or attributes (`; HttpOnly`, `; Secure`) come before the line
+    that goes on with the cookie list (`; session=...`). The value line and
+    the pair after the flag lines are redacted on each entry point, with LF
+    or CRLF line breaks, and a second pass returns the same text. A status
+    line after the flag lines stays readable. Through its memo,
+    `_header_value_line_then_cookie_pair` reads each line after the value
+    lines once, and its answers still depend on the bounds, the kind of
+    cookie header and the quote that closes the text."""
+    val = sanitize._header_value_line_then_cookie_pair
+    for text, want in (
+        ("SECK\n; HttpOnly\n; session=x", (True, True)),
+        ("SECK\n; HttpOnly\n; Secure\n; session=x", (True, True)),
+        ("SECK\r\n; HttpOnly\r\n; session=x", (True, True)),
+        ("SECK\n; Max-Age=60\n; session=x", (True, True)),
+        ("SECK\n; HttpOnly\n, session=x", (False, True)),
+        ("SECK\n; HttpOnly\n\n; session=x", (False, False)),
+        ("SECK\n; HttpOnly\n; status=403", (False, False)),
+        ("SECK\n; HttpOnly x\n; session=x", (False, False)),
+        ("SECK\n; HttpOnly", (False, False)),
+    ):
+      with self.subTest(helper="value_line_chain", text=text):
+        end = sanitize._line_stop(text, 0)
+        self.assertEqual(
+            tuple(
+                val(text, 0, end, len(text), set_cookie=set_cookie)
+                for set_cookie in (False, True)
+            ),
+            want,
+        )
+    text = "SECK\n; HttpOnly\n, session=x"
+    end = sanitize._line_stop(text, 0)
+    memo = {}
+    with self.subTest(helper="value_line_memo", key="set_cookie"):
+      self.assertEqual(
+          [
+              val(text, 0, end, len(text), set_cookie=set_cookie, memo=memo)
+              for set_cookie in (False, True, False, True)
+          ],
+          [False, True, False, True],
+      )
+    text = 'SECK\n; HttpOnly\n; session="x'
+    end = sanitize._line_stop(text, 0)
+    cut = text.index("; session")
+    memo = {}
+    with self.subTest(helper="value_line_memo", key="limit"):
+      self.assertEqual(
+          [
+              val(text, 0, end, limit, set_cookie=False, memo=memo)
+              for limit in (len(text), cut, len(text), cut)
+          ],
+          [True, False, True, False],
+      )
+    memo = {}
+    with self.subTest(helper="value_line_memo", key="closer"):
+      self.assertEqual(
+          [
+              val(
+                  text,
+                  0,
+                  end,
+                  len(text),
+                  set_cookie=False,
+                  closer=closer,
+                  memo=memo,
+              )
+              for closer in ("", '"', "", '"')
+          ],
+          [True, False, True, False],
+      )
+    reads = [0]
+    cont = sanitize._is_cookie_list_cont_line
+
+    def counting_cont(*args, **kwargs):
+      reads[0] += 1
+      return cont(*args, **kwargs)
+
+    text = "SECK\nHttpOnly\n; Secure\n; session=x"
+    first_end = text.index("\n")
+    second_end = text.index("\n", first_end + 1)
+    memo = {}
+    with self.subTest(helper="value_line_memo", reads="once"):
+      with mock.patch.object(
+          sanitize, "_is_cookie_list_cont_line", counting_cont
+      ):
+        first = val(text, 0, first_end, len(text), set_cookie=False, memo=memo)
+        first_reads = reads[0]
+        second = val(
+            text,
+            first_end + 1,
+            second_end,
+            len(text),
+            set_cookie=False,
+            memo=memo,
+        )
+      self.assertEqual((first, second), (True, True))
+      self.assertEqual((first_reads, reads[0]), (3, 3))
+    lf_rt = "Cookie: a=[REDACTED]; [REDACTED]; HttpOnly\n; session=[REDACTED]"
+    rd = "Cookie: a=[REDACTED]; [REDACTED]; HttpOnly ; session=[REDACTED]"
+    cases = (
+        (
+            "value_line_then_flag_line_then_pair",
+            "Cookie: a=SECRET_A; X-Api-Key:\nSECRET_K\n; HttpOnly"
+            "\n; session=SECRET_B",
+            lf_rt,
+            rd,
+            ("SECRET_A", "SECRET_K", "SECRET_B"),
+        ),
+        (
+            "masked_value_line_then_flag_line_then_pair",
+            "Cookie: a=SecA111; X-Api-Key:\n[REDACTED]\n; HttpOnly"
+            "\n; session=SecB222",
+            lf_rt,
+            rd,
+            ("SecA111", "SecB222"),
+        ),
+        (
+            "value_line_then_two_flag_lines_then_pair",
+            "Cookie: a=SecA111; X-Api-Key:\nSECK\n; HttpOnly\n; Secure"
+            "\n; session=SecB222",
+            "Cookie: a=[REDACTED]; [REDACTED]; HttpOnly\n; Secure"
+            "\n; session=[REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]; HttpOnly ; Secure"
+            " ; session=[REDACTED]",
+            ("SecA111", "SECK", "SecB222"),
+        ),
+        (
+            "crlf_value_line_then_flag_line_then_pair",
+            "Cookie: a=SecA111; X-Api-Key:\r\nSECK\r\n; HttpOnly"
+            "\r\n; session=SecB222",
+            "Cookie: a=[REDACTED]; [REDACTED]; HttpOnly\r\n;"
+            " session=[REDACTED]",
+            rd,
+            ("SecA111", "SECK", "SecB222"),
+        ),
+        (
+            "line_separator_value_then_flag_line_then_pair",
+            "Cookie: a=SECRET_A; X-Api-Key:\u2028SECRET_K\u2028; HttpOnly"
+            "\n; session=SECRET_B",
+            lf_rt,
+            rd,
+            ("SECRET_A", "SECRET_K", "SECRET_B"),
+        ),
+        (
+            "line_separator_masked_value_then_flag_line_then_pair",
+            "Cookie: a=[REDACTED]; X-Api-Key:\u2028[REDACTED]\u2028;"
+            " HttpOnly\n; session=SECRET_B",
+            lf_rt,
+            rd,
+            ("SECRET_B",),
+        ),
+        (
+            "value_line_then_flag_line_then_status_stays_readable",
+            "Cookie: a=SecA111; X-Api-Key:\nSECK\n; HttpOnly\nstatus=403",
+            "Cookie: a=[REDACTED]; X-Api-Key:\n[REDACTED]\n; HttpOnly"
+            "\nstatus=403",
+            "Cookie: a=[REDACTED]; X-Api-Key: [REDACTED] ; HttpOnly"
+            " status=403",
+            ("SecA111", "SECK"),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+  def test_cookie_flag_lines_and_value_line_chains_scale_by_work_counter(
+      self,
+  ) -> None:
+    """Locks the work for wrapped cookie lines where whitespace parts
+    flags from one pair, for header value lines followed by runs of cookie
+    flag or attribute lines, for cookie lines that end in a name that cuts
+    no cookie value, and for lone `Expires` dates. The calls that judge
+    such lines and read the lines after them grow linearly with the input
+    on each entry point, and no value leaks."""
+    calls = [0]
+
+    def counting(orig):
+      def wrapper(*args, **kwargs):
+        calls[0] += 1
+        return orig(*args, **kwargs)
+
+      return wrapper
+
+    patches = {
+        name: counting(getattr(sanitize, name))
+        for name in (
+            "_header_value_line_then_cookie_pair",
+            "_is_cookie_list_cont_line",
+            "_is_cookie_flag_or_attr_run",
+            "_starts_cookie_list_segment",
+            "_ws_parted_cookie_flags_end",
+            "_wrapped_line_inline_header_cut",
+        )
+    }
+    u8 = "\u2028"
+    date = "Expires=Wed 21 Oct 2026 07:28:00 GMT\n"
+    payloads = {
+        "value_line_flag_lines": lambda n: (
+            "Cookie: a=b; X-Api-Key:\nSECK\n"
+            + "; HttpOnly\n" * n
+            + "; session=SecA111"
+        ),
+        "line_separator_value_flag_lines": lambda n: (
+            "Cookie: a=b; X-Api-Key:" + u8 + "SECK" + u8
+            + "; HttpOnly\n" * n
+            + "; session=SecA111"
+        ),
+        "value_lines_after_attr_lines_ending_in_colon": lambda n: (
+            "Cookie: a=b; X-Api-Key:\nv\n"
+            + "Path=/a:\nHttpOnly\n" * n
+            + "; session=SecA111"
+        ),
+        "ws_parted_one_pair_lines": lambda n: (
+            "Cookie: a=b"
+            + "".join(f"\n; Secure k{i}=v" for i in range(n))
+            + "\n; Secure session=SecA111"
+        ),
+        "header_name_only_lines": lambda n: (
+            "Cookie: X-Api-Key:" + "\n; k=v" * n + "\n; session=SecA111"
+        ),
+        "plain_name_lines": lambda n: (
+            "Cookie: a=b" + "; Foo:\n; k=v" * n + "\n; session=SecA111"
+        ),
+        "expires_date_lines": lambda n: (
+            "Set-Cookie: a=b; X-Api-Key: [REDACTED]\n"
+            + date * n
+            + "; session=SecA111"
+        ),
+    }
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        (
+            "redact_diagnostic",
+            lambda s: sanitize.redact_diagnostic(s, max_chars=0),
+        ),
+    )
+    for label, make in payloads.items():
+      for name, fn in entries:
+        with self.subTest(scaling=label, entry=name):
+          work = {}
+          for n in (50, 100, 200):
+            calls[0] = 0
+            with mock.patch.multiple(sanitize, **patches):
+              out = fn(make(n))
+            self.assertNotIn("SecA111", out)
+            work[n] = calls[0]
+          self.assertGreater(work[50], 0)
+          for small, large in ((50, 100), (100, 200)):
+            self.assertLessEqual(
+                work[large] / work[small],
+                2.2,
+                f"{label} {name} judged lines super-linearly: "
+                f"{small}={work[small]}, {large}={work[large]}",
+            )
+
+  def test_empty_cookie_value_after_whitespace_parted_flags(self) -> None:
+    """Locks a wrapped cookie line where only whitespace parts cookie flags
+    from a pair with an empty value that a `;` or `,` and more of the line
+    come after (`; Secure a=; session=...`, `; Secure a= ; ...`, `; Secure
+    a=, ...`), in a request `Cookie:` or a `Set-Cookie:`, also after a
+    header value line or a masked inline header. The cookie list goes on
+    into such a line, so the pair after the empty value is redacted on each
+    entry point, and a second pass returns the same text. An empty value
+    at the end of the line (`; Secure a=`, `; Secure a=;`) does not start
+    such a segment, and the line stays readable."""
+    ws_end = sanitize._ws_parted_cookie_flags_end
+    for text, want in (
+        ("Secure a=; session=x", 7),
+        ("Secure a= ; session=x", 7),
+        ("Secure a=, session=x", 7),
+        ("Secure a=;session=x", 7),
+        ("Secure a=;; session=x", 7),
+        ("Secure HttpOnly a=; session=x", 16),
+        ("Secure a=", -1),
+        ("Secure a=;", -1),
+        ("Secure a= ;", -1),
+        ("Secure a=; ", -1),
+        ("Secure a=;,", -1),
+        ("Secure a=, \t", -1),
+        ("Secure status=; session=x", -1),
+    ):
+      with self.subTest(helper="ws_parted", text=text):
+        self.assertEqual(ws_end(text, 0, len(text)), want)
+    one = "Cookie: a=[REDACTED]; [REDACTED]; session=[REDACTED]"
+    two = "Cookie: a=[REDACTED]; [REDACTED]; [REDACTED]; session=[REDACTED]"
+    cases = (
+        (
+            "flag_then_empty_value_then_pair",
+            "Cookie: a=SECRET_A\n; Secure a=; session=SECRET_B",
+            one,
+            one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "flag_then_spaced_empty_value_then_pair",
+            "Cookie: a=SECRET_A\n; Secure a= ; session=SECRET_B",
+            one,
+            one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "line_separator_flag_then_empty_value_then_pair",
+            "Cookie: a=SECRET_A\u2028; Secure a=; session=SECRET_B",
+            one,
+            one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "flag_then_empty_value_then_comma_pair",
+            "Cookie: a=SECRET_A\n; Secure a=, session=SECRET_B",
+            "Cookie: a=[REDACTED]; [REDACTED]",
+            "Cookie: a=[REDACTED]; [REDACTED]",
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "crlf_flags_then_empty_value_then_pair",
+            "Cookie: a=SECRET_A\r\n; Secure HttpOnly a=; session=SECRET_B",
+            one,
+            one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "set_cookie_flag_then_empty_value_then_pair",
+            "Set-Cookie: a=SECRET_A\n; Secure a=; session=SECRET_B",
+            "Set-" + one,
+            "Set-" + one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "value_line_then_flag_then_empty_value_then_pair",
+            "Cookie: a=SECRET_A; X-Api-Key:\nSECRET_K\n; Secure a=; "
+            "session=SECRET_B",
+            two,
+            two,
+            ("SECRET_A", "SECRET_K", "SECRET_B"),
+        ),
+        (
+            "masked_header_then_bare_flag_then_empty_value_then_pair",
+            "Cookie: a=SECRET_A; X-Api-Key: [REDACTED]\nSecure a=; "
+            "session=SECRET_B",
+            one,
+            one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "flag_then_empty_value_then_masked_pair_then_pair",
+            "Cookie: a=SECRET_A\n; Secure a=; session=[REDACTED]"
+            "\n; p=SECRET_B",
+            one + "\n; p=[REDACTED]",
+            one + " ; p=[REDACTED]",
+            ("SECRET_A", "SECRET_B"),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+    for raw, want in (
+        (
+            "Cookie: a=SECRET_A\n; Secure a=",
+            "Cookie: a=[REDACTED]\n; Secure a=",
+        ),
+        (
+            "Cookie: a=SECRET_A\n; Secure a=;",
+            "Cookie: a=[REDACTED]\n; Secure a=;",
+        ),
+    ):
+      with self.subTest(empty_value_at_end=raw):
+        rt1 = sanitize.redact_text(raw)
+        self.assertEqual(rt1, want)
+        self.assertEqual(sanitize.redact_text(rt1), rt1)
+        self.assertEqual(sanitize.sanitize_string(raw), rt1)
+
+  def test_long_segment_after_whitespace_parted_cookie_flags(self) -> None:
+    """Locks a wrapped cookie line where only whitespace parts cookie flags
+    from one segment with no `;` or `,` in its first 1024 bytes: a token
+    longer than that (`; Secure session=` and a long value), also before a
+    delimited pair, or a shorter one that trailing whitespace carries past
+    those bytes. The cookie list goes on into such a line in a request
+    `Cookie:` or a `Set-Cookie:`, also after a masked inline header, so the
+    token and the pairs after it are redacted on each entry point, and a
+    second pass returns the same text. A root `Path=/` padded past those
+    bytes stays readable. The work to judge such lines grows linearly with
+    their number."""
+    big = "X" * 1100
+    one = "Cookie: a=[REDACTED]; [REDACTED]"
+    cases = (
+        (
+            "flag_then_pair_padded_past_window",
+            "Cookie: a=SECRET_A\n; Secure session=" + "X" * 1000
+            + "SECRET_B" + " " * 20,
+            one + " " * 20,
+            one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "flag_then_pair_ending_past_window_then_padding",
+            "Cookie: a=SECRET_A\n; Secure session=" + "X" * 1010
+            + "SECRET_B" + " " * 20,
+            one + " " * 20,
+            one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "flag_then_long_pair",
+            "Cookie: a=SECRET_A\n; Secure session=" + big + "SECRET_B",
+            one,
+            one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "set_cookie_flag_then_long_pair",
+            "Set-Cookie: a=SECRET_A\n; Secure session=" + big + "SECRET_B",
+            "Set-" + one,
+            "Set-" + one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "flag_then_long_pair_then_delimited_pair",
+            "Cookie: a=SECRET_A\n; Secure theme=" + big + "; b=SECRET_B",
+            one + "; b=[REDACTED]",
+            one + "; b=[REDACTED]",
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "masked_header_then_bare_flag_then_long_pair",
+            "Cookie: a=SECRET_A; X-Api-Key: [REDACTED]\nSecure session="
+            + big
+            + "SECRET_B",
+            one,
+            one,
+            ("SECRET_A", "SECRET_B"),
+        ),
+        (
+            "flag_then_long_pair_then_pair_line",
+            "Cookie: a=SECRET_A\n; Secure session=" + big + "SECRET_B"
+            "\n; p=SECRET_C",
+            one + "; p=[REDACTED]",
+            one + "; p=[REDACTED]",
+            ("SECRET_A", "SECRET_B", "SECRET_C"),
+        ),
+        (
+            "flag_then_root_path_padded_past_window",
+            "Cookie: a=SECRET_A\n; Secure Path=/" + " " * 1100,
+            "Cookie: a=[REDACTED]; Secure Path=/" + " " * 1100,
+            "Cookie: a=[REDACTED]; Secure Path=/",
+            ("SECRET_A",),
+        ),
+    )
+    self._assert_wrapped_cookie_error_surface_cases(cases)
+    self._assert_hidden_and_stable_on_second_pass(cases)
+
+    calls = [0]
+
+    def counting(orig):
+      def wrapper(*args, **kwargs):
+        calls[0] += 1
+        return orig(*args, **kwargs)
+
+      return wrapper
+
+    # `_is_horiz_ws` runs once per character that a trim or scan reads.
+    patches = {
+        name: counting(getattr(sanitize, name))
+        for name in ("_is_horiz_ws", "_ws_parted_cookie_flags_end")
+    }
+    payloads = {
+        "long_pair_lines": lambda n: (
+            "Cookie: a=b"
+            + "".join(f"\n; Secure k{i}=" + big for i in range(n))
+            + "\n; Secure session=SecA111"
+        ),
+        "padded_pair_lines": lambda n: (
+            "Cookie: a=b"
+            + "".join(f"\n; Secure k{i}=v" + " " * 1100 for i in range(n))
+            + "\n; Secure session=SecA111"
+        ),
+        "set_cookie_long_pair_lines": lambda n: (
+            "Set-Cookie: a=b"
+            + "".join(f"\n; Secure k{i}=" + big for i in range(n))
+            + "\n; Secure session=SecA111"
+        ),
+    }
+    entries = (
+        ("redact_text", sanitize.redact_text),
+        (
+            "redact_diagnostic",
+            lambda s: sanitize.redact_diagnostic(s, max_chars=0),
+        ),
+    )
+    for label, make in payloads.items():
+      for name, fn in entries:
+        with self.subTest(scaling=label, entry=name):
+          work = {}
+          for n in (10, 20, 40):
+            calls[0] = 0
+            with mock.patch.multiple(sanitize, **patches):
+              out = fn(make(n))
+            self.assertNotIn("SecA111", out)
+            self.assertNotIn(big, out)
+            work[n] = calls[0]
+          self.assertGreater(work[10], 0)
+          for small, large in ((10, 20), (20, 40)):
+            self.assertLessEqual(
+                work[large] / work[small],
+                2.2,
+                f"{label} {name} read long lines super-linearly: "
+                f"{small}={work[small]}, {large}={work[large]}",
+            )
 
 
 if __name__ == "__main__":
