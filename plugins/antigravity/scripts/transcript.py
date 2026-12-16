@@ -30,6 +30,7 @@ _pkg = __package__ or ""
 schema_mod = importlib.import_module(f"{_pkg}.schema" if _pkg else "schema")
 
 _MAX_SINGLE_LINE_BYTES = 4 * 1024 * 1024
+_UTF8_BOM = b"\xef\xbb\xbf"
 _CMD_EXIT_LINE_RE = re.compile(r"^Command exited with code (\d+)\.\s*$")
 _CMD_TIMESTAMP_HDR_RE = re.compile(r"^(?:Created|Completed)\s+At:\s+")
 _CMD_BODY_MARKERS = frozenset({
@@ -62,6 +63,7 @@ def iter_transcript_steps(
     max_bytes: int = 262_144,
     *,
     prev_inode: int | None = None,
+    include_unterminated_eof: bool = False,
 ) -> tuple[list[dict[str, Any]], int, int]:
   """Tails complete JSONL lines from a regular non-symlink transcript file.
 
@@ -70,6 +72,11 @@ def iter_transcript_steps(
     offset: Byte offset to resume reading from.
     max_bytes: Maximum bytes to read in one call (<= 0 reads to EOF).
     prev_inode: Optional prior inode to detect file replacement/rotation.
+    include_unterminated_eof: Also return a final line that has no trailing
+      newline, when the read stopped at end-of-file and the line is a complete
+      JSON object. Live tails keep the default so a line the writer has not
+      finished stays pending; a static import of a finished file sets it so the
+      last step is not dropped.
 
   Returns:
     Tuple of (parsed_steps, new_offset, file_inode).
@@ -93,6 +100,7 @@ def iter_transcript_steps(
     raise
 
   skipped_oversized_offset: int | None = None
+  at_eof = False
   try:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
@@ -153,6 +161,10 @@ def iter_transcript_steps(
           raw = b""
         else:
           raw = b"".join(chunks)
+    if include_unterminated_eof and raw and not raw.endswith(b"\n"):
+      # Only a read that stopped at end-of-file may treat its tail as a whole
+      # line; a tail cut off by max_bytes is still a partial line.
+      at_eof = not os.read(fd, 1)
   finally:
     os.close(fd)
 
@@ -163,11 +175,16 @@ def iter_transcript_steps(
     return [], eff_offset, inode
 
   last_nl = raw.rfind(b"\n")
-  if last_nl == -1:
+  if last_nl == -1 and not at_eof:
     # Trailing partial line without newline: defer until writer completes line.
     return [], eff_offset, inode
 
-  complete = raw[: last_nl + 1]
+  # A UTF-8 byte-order mark can only open the file. Parse past it, but keep the
+  # offsets counting the bytes on disk.
+  parse_start = 0
+  if eff_offset == 0 and raw.startswith(_UTF8_BOM):
+    parse_start = len(_UTF8_BOM)
+  complete = raw[parse_start : last_nl + 1]
   new_offset = eff_offset + last_nl + 1
 
   steps: list[dict[str, Any]] = []
@@ -177,10 +194,22 @@ def iter_transcript_steps(
       continue
     try:
       obj = json.loads(stripped.decode("utf-8", errors="replace"))
-    except ValueError:
+    except (ValueError, RecursionError):
       continue
     if isinstance(obj, dict):
       steps.append(obj)
+  if at_eof:
+    # A JSON object is self-delimiting, so one that parses whole at end-of-file
+    # is a finished step even without its newline. Anything else (cut-off or
+    # non-object text) stays unconsumed, exactly as without the option.
+    tail = raw[max(parse_start, last_nl + 1) :].strip()
+    try:
+      obj = json.loads(tail.decode("utf-8", errors="replace")) if tail else None
+    except (ValueError, RecursionError):
+      obj = None
+    if isinstance(obj, dict):
+      steps.append(obj)
+      new_offset = eff_offset + len(raw)
   return steps, new_offset, inode
 
 
