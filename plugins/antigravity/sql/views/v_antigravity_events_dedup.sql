@@ -752,7 +752,27 @@ indexed_events_counts_cte AS (
           _call_index
       ),
       0
-    ) AS _transcript_call_count
+    ) AS _transcript_call_count,
+    IF(
+      _is_hook_fallback
+      AND NULLIF(session_id, '') IS NOT NULL
+      AND NULLIF(invocation_id, '') IS NOT NULL
+      AND NULLIF(event_id, '') IS NOT NULL,
+      SUM(
+        CASE
+          WHEN _is_transcript_llm THEN 1
+          ELSE 0
+        END
+      ) OVER (
+        PARTITION BY
+          session_id,
+          CASE
+            WHEN _is_hook_fallback THEN NULLIF(event_id, '')
+            ELSE _fallback_event_id
+          END
+      ) > 0,
+      FALSE
+    ) AS _has_explicit_fallback_match
   FROM indexed_events_cte
 ),
 hook_fallback_explicit_matched_cte AS (
@@ -803,14 +823,10 @@ hook_fallback_edges_cte AS (
       PARTITION BY t.session_id, t.invocation_id, t._row_seq
     ) AS t_deg
   FROM indexed_events_counts_cte AS h
-  LEFT JOIN hook_fallback_explicit_matched_cte AS emh
-    ON h.session_id = emh.session_id
-    AND h.invocation_id = emh.invocation_id
-    AND h._row_seq = emh.hook_row_seq
   JOIN indexed_events_counts_cte AS t
     ON h._is_hook_fallback
     AND t._is_transcript_llm
-    AND emh.hook_row_seq IS NULL
+    AND NOT h._has_explicit_fallback_match
     AND t._fallback_event_id IS NULL
     AND NULLIF(h.session_id, '') IS NOT NULL
     AND NULLIF(h.invocation_id, '') IS NOT NULL
@@ -1015,27 +1031,14 @@ matched_hook_fallbacks_cte AS (
     session_id,
     invocation_id,
     hook_row_seq,
-    transcript_invocation_id,
-    transcript_row_seq,
-    TRUE AS is_explicit_match
-  FROM hook_fallback_explicit_matched_cte
-  UNION ALL
-  SELECT
-    session_id,
-    invocation_id,
-    hook_row_seq,
-    invocation_id AS transcript_invocation_id,
-    transcript_row_seq,
-    FALSE AS is_explicit_match
+    transcript_row_seq
   FROM hook_fallback_pass1_matched_cte
   UNION ALL
   SELECT
     session_id,
     invocation_id,
     hook_row_seq,
-    invocation_id AS transcript_invocation_id,
-    transcript_row_seq,
-    FALSE AS is_explicit_match
+    transcript_row_seq
   FROM hook_fallback_pass2_matched_cte
 ),
 matched_transcript_models_cte AS (
@@ -1044,17 +1047,16 @@ matched_transcript_models_cte AS (
     m.transcript_invocation_id AS invocation_id,
     m.transcript_row_seq,
     h_win._model AS matched_hook_model
-  FROM matched_hook_fallbacks_cte AS m
+  FROM hook_fallback_explicit_matched_cte AS m
   JOIN indexed_events_cte AS h_win
     ON m.session_id = h_win.session_id
     AND m.invocation_id = h_win.invocation_id
     AND m.hook_row_seq = h_win._row_seq
-  WHERE m.is_explicit_match
-    AND h_win._model IS NOT NULL
+  WHERE h_win._model IS NOT NULL
   UNION ALL
   SELECT
     m.session_id,
-    m.transcript_invocation_id AS invocation_id,
+    m.invocation_id,
     m.transcript_row_seq,
     IF(
       COUNT(DISTINCT COALESCE(h_cand._model, '__NULL__')) = 1
@@ -1069,7 +1071,7 @@ matched_transcript_models_cte AS (
     AND m.hook_row_seq = h_win._row_seq
   JOIN hook_fallback_edges_cte AS e
     ON m.session_id = e.session_id
-    AND m.transcript_invocation_id = e.invocation_id
+    AND m.invocation_id = e.invocation_id
     AND m.transcript_row_seq = e.transcript_row_seq
   LEFT JOIN matched_hook_fallbacks_cte AS mh_other
     ON e.session_id = mh_other.session_id
@@ -1079,16 +1081,12 @@ matched_transcript_models_cte AS (
     ON e.session_id = h_cand.session_id
     AND e.invocation_id = h_cand.invocation_id
     AND e.hook_row_seq = h_cand._row_seq
-  WHERE NOT m.is_explicit_match
-    AND h_win._model IS NOT NULL
+  WHERE h_win._model IS NOT NULL
     AND (
       mh_other.transcript_row_seq IS NULL
-      OR (
-        mh_other.transcript_invocation_id = m.transcript_invocation_id
-        AND mh_other.transcript_row_seq = m.transcript_row_seq
-      )
+      OR mh_other.transcript_row_seq = m.transcript_row_seq
     )
-  GROUP BY m.session_id, m.transcript_invocation_id, m.transcript_row_seq
+  GROUP BY m.session_id, m.invocation_id, m.transcript_row_seq
 ),
 canonical_events_cte AS (
   SELECT
@@ -1127,11 +1125,16 @@ canonical_events_cte AS (
     ON e.session_id = m.session_id
     AND e.invocation_id = m.invocation_id
     AND e._row_seq = m.hook_row_seq
+  LEFT JOIN hook_fallback_explicit_matched_cte AS m_ex
+    ON e.session_id = m_ex.session_id
+    AND e.invocation_id = m_ex.invocation_id
+    AND e._row_seq = m_ex.hook_row_seq
   LEFT JOIN matched_transcript_models_cte AS tm
     ON e.session_id = tm.session_id
     AND e.invocation_id = tm.invocation_id
     AND e._row_seq = tm.transcript_row_seq
   WHERE m.hook_row_seq IS NULL
+    AND m_ex.hook_row_seq IS NULL
 )
 SELECT
   timestamp,

@@ -19,6 +19,7 @@ Looker Studio blueprint, and configuration examples.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import functools
 import json
 import os
 from pathlib import Path
@@ -337,72 +338,61 @@ def _split_top_level_args(text: str) -> list[str]:
   return args
 
 
+_SQL_QUOTE_OR_PAREN_RE = re.compile(
+    r"'(?:''|\\.|[^'\\])*(?:'|$)"
+    r'|"(?:""|\\.|[^"\\])*(?:"|$)'
+    r"|`(?:``|\\.|[^`\\])*(?:`|$)"
+    r"|[()]",
+    re.DOTALL,
+)
+
+
+@functools.lru_cache(maxsize=64)
+def _sql_call_token_re(func_name: str) -> re.Pattern[str]:
+  return re.compile(
+      r"'(?:''|\\.|[^'\\])*(?:'|$)"
+      r'|"(?:""|\\.|[^"\\])*(?:"|$)'
+      r"|`(?:``|\\.|[^`\\])*(?:`|$)"
+      rf"|(?P<call>\b{re.escape(func_name)}\s*\()",
+      re.IGNORECASE | re.DOTALL,
+  )
+
+
 def _replace_sql_call(sql: str, func_name: str, replacer) -> str:
   """Replaces all occurrences of `func_name(...)` outside SQL strings."""
-  pattern = re.compile(rf"\b{re.escape(func_name)}\s*\(", re.IGNORECASE)
+  token_re = _sql_call_token_re(func_name)
   current = sql
+  pos = 0
   while True:
-    # Scan quote-aware for the first match outside string literals.
-    in_quote: str | None = None
+    # Scan quote-aware for the next match outside string literals.
     match_span: tuple[int, int] | None = None
-    i = 0
-    n = len(current)
-    while i < n:
-      ch = current[i]
-      if in_quote is not None:
-        if ch == in_quote and i + 1 < n and current[i + 1] == in_quote:
-          i += 2
-          continue
-        if ch == "\\" and i + 1 < n:
-          i += 2
-          continue
-        if ch == in_quote:
-          in_quote = None
-        i += 1
-        continue
-      if ch in ("'", '"', "`"):
-        in_quote = ch
-        i += 1
-        continue
-      m = pattern.match(current, i)
-      if m is not None and (i == 0 or not (current[i - 1].isalnum() or current[i - 1] == "_")):
-        match_span = (m.start(), m.end())
-        break
-      i += 1
+    for m in token_re.finditer(current, pos):
+      if m.group("call") is not None:
+        i = m.start()
+        if i == 0 or not (current[i - 1].isalnum() or current[i - 1] == "_"):
+          match_span = (i, m.end())
+          break
     if match_span is None:
       return current
     start, open_end = match_span
     depth = 1
-    in_quote = None
-    j = open_end
-    while j < n and depth > 0:
-      ch = current[j]
-      if in_quote is not None:
-        if ch == in_quote and j + 1 < n and current[j + 1] == in_quote:
-          j += 2
-          continue
-        if ch == "\\" and j + 1 < n:
-          j += 2
-          continue
-        if ch == in_quote:
-          in_quote = None
-        j += 1
-        continue
-      if ch in ("'", '"', "`"):
-        in_quote = ch
-        j += 1
-        continue
-      if ch == "(":
+    close_end: int | None = None
+    for pm in _SQL_QUOTE_OR_PAREN_RE.finditer(current, open_end):
+      tok = pm.group(0)
+      if tok == "(":
         depth += 1
-      elif ch == ")":
+      elif tok == ")":
         depth -= 1
-      j += 1
-    if depth != 0:
+        if depth == 0:
+          close_end = pm.end()
+          break
+    if close_end is None:
       raise AssertionError(f"Unclosed {func_name}( call in SQL")
-    inner = current[open_end : j - 1]
+    inner = current[open_end : close_end - 1]
     args = _split_top_level_args(inner)
     replacement = replacer(args)
-    current = current[:start] + replacement + current[j:]
+    current = current[:start] + replacement + current[close_end:]
+    pos = start
 
 
 def _find_top_level_keyword(sql: str, keyword: str, start: int = 0) -> int | None:
@@ -474,6 +464,7 @@ def _rewrite_qualify_in_cte(cte_body: str) -> str:
   )
 
 
+@functools.lru_cache(maxsize=128)
 def _transpile_bq_query_to_sqlite(cleaned_query: str) -> str:
   """Mechanically translates a comment-stripped BigQuery SELECT/WITH query to SQLite."""
   query = cleaned_query.strip().rstrip(";").strip()
@@ -538,6 +529,7 @@ def _transpile_bq_query_to_sqlite(cleaned_query: str) -> str:
   return query
 
 
+@functools.lru_cache(maxsize=128)
 def _transpile_bq_view_to_sqlite(view_sql: str) -> str:
   """Mechanically translates a checked-in BigQuery view SQL file to SQLite."""
   cleaned = _strip_sql_comments_preserving_strings(view_sql)
@@ -729,7 +721,7 @@ def _eval_views_in_sqlite(
         else (_VIEWS_DIR / "v_antigravity_tool_health.sql").read_text(encoding="utf-8")
     )
     dedup_query = _transpile_bq_view_to_sqlite(dedup_src)
-    conn.execute(f"CREATE VIEW v_antigravity_events_dedup AS {dedup_query}")
+    conn.execute(f"CREATE TEMP TABLE v_antigravity_events_dedup AS {dedup_query}")
     dedup_rows = [
         dict(r)
         for r in conn.execute(
@@ -741,7 +733,7 @@ def _eval_views_in_sqlite(
     by_user_query = _transpile_bq_view_to_sqlite(by_user_src)
     by_user_rows = [dict(r) for r in conn.execute(by_user_query).fetchall()]
     tool_health_query = _transpile_bq_view_to_sqlite(tool_health_src)
-    conn.execute(f"CREATE VIEW v_antigravity_tool_health AS {tool_health_query}")
+    conn.execute(f"CREATE TEMP TABLE v_antigravity_tool_health AS {tool_health_query}")
     tool_health_rows = [
         dict(r)
         for r in conn.execute(
@@ -10998,6 +10990,106 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
         if r["event_type"] == "LLM_RESPONSE"
     }
     self.assertEqual(dedup_nonllm_ids, {eid_a})
+
+    # 7. Explicit-match exclusion from legacy edges: when hook eid_a is explicitly
+    #    matched to transcript row eid_auth_a (even in another invocation), eid_a MUST
+    #    NOT enter hook_fallback_edges_cte to compete with hook eid_b for an unlinked
+    #    legacy transcript row eid_auth_b in the same invocation.
+    eid_auth_b = "44444444444444444444444444444444"
+    explicit_excl_rows = [
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "8",
+            timestamp="2026-12-03T10:03:02Z",
+            content={"content": "Explicit hook A"},
+            attributes={
+                "source": "hook",
+                "transcript_pending": True,
+                "model": "gemini-2.5-flash",
+                "call_index": 0,
+            },
+            latency_ms={"total_ms": 150},
+            status="OK",
+            event_id=eid_a,
+            session_id="conv-explicit-excl",
+            invocation_id="conv-explicit-excl:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "9",
+            timestamp="2026-12-03T10:03:05Z",
+            content={"content": "Legacy hook B"},
+            attributes={
+                "source": "hook",
+                "transcript_pending": True,
+                "model": "gemini-2.5-pro",
+                "call_index": 0,
+            },
+            latency_ms={"total_ms": 320},
+            status="OK",
+            event_id=eid_b,
+            session_id="conv-explicit-excl",
+            invocation_id="conv-explicit-excl:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "a",
+            timestamp="2026-12-03T10:03:01.100000Z",
+            content={"content": "Legacy transcript B (no fallback_event_id, no model)"},
+            attributes={
+                "source": "transcript",
+                "step_type": "PLANNER_RESPONSE",
+                "step_index": 2,
+                "call_index": 0,
+                "call_index_inferred": False,
+            },
+            latency_ms={"total_ms": 320},
+            status="OK",
+            event_id=eid_auth_b,
+            session_id="conv-explicit-excl",
+            invocation_id="conv-explicit-excl:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+        schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "b",
+            timestamp="2026-12-03T10:03:10Z",
+            content={"content": "Late cross-inv transcript A"},
+            attributes={
+                "source": "transcript",
+                "step_type": "PLANNER_RESPONSE",
+                "step_index": 1,
+                "call_index": 0,
+                "call_index_inferred": False,
+                "model": "gemini-2.5-flash",
+                "fallback_event_id": eid_a,
+            },
+            latency_ms={"total_ms": 150},
+            status="OK",
+            event_id=eid_auth,
+            session_id="conv-explicit-excl",
+            invocation_id="conv-explicit-excl:inv-2",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_leg,
+        ),
+    ]
+    dedup_excl = [
+        r
+        for r in _eval_views_in_sqlite(explicit_excl_rows)["dedup"]
+        if r["event_type"] == "LLM_RESPONSE"
+    ]
+    self.assertEqual({r["event_id"] for r in dedup_excl}, {eid_auth, eid_auth_b})
+    by_eid_excl = {r["event_id"]: r for r in dedup_excl}
+    self.assertEqual(by_eid_excl[eid_auth_b]["model"], "gemini-2.5-pro")
 
 
 if __name__ == "__main__":
