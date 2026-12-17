@@ -43468,6 +43468,137 @@ class TestLlmResponseLatency(unittest.TestCase):
     r_c1 = self._fire("PostInvocation", cid2, tx2, now_ms=2_500, invocationNum=1, modelOutput="C1")
     self.assertEqual(json.loads(str([r for r in r_c1 if r["event_type"] == "LLM_RESPONSE"][0]["latency_ms"])), {"total_ms": 500})
 
+  def test_retry_after_lost_post_invocation_times_from_its_own_start(self) -> None:
+    """Only a duplicate PreInvocation within 15s keeps an earlier call start."""
+    model = "gemini-2.5-pro"
+    first = {"modelName": model, "executionId": "exec-1", "executionNum": 1}
+    first_identity = {"t": 2_000, "m": model, "x": "exec-1", "n": 1}
+
+    def _lats(rows: list[dict[str, object]]) -> list[object]:
+      return [None if r["latency_ms"] is None else json.loads(str(r["latency_ms"])) for r in rows if r["event_type"] == "LLM_RESPONSE"]
+
+    def _run(name: str, retries: list[tuple[int, dict[str, object]]], first_pre: dict[str, object]) -> dict[str, object]:
+      tx = self.root / f"{name}.jsonl"
+      cid = f"conv-lat-{name}"
+      self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Go"})
+      self._fire("PreInvocation", cid, tx, now_ms=1_000, invocationNum=0, lastUserInput="Go", **first)
+      self._append_step(tx, {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": model, "content": "Plan"})
+      self._fire("PostInvocation", cid, tx, now_ms=1_200, invocationNum=0, modelOutput="Plan", **first)
+      # Call 1 starts at 2000 and its PostInvocation is lost.
+      self._fire("PreInvocation", cid, tx, now_ms=2_000, invocationNum=1, **first_pre)
+      identities = [self._state_doc(cid)["llm_call_identity"].get("1")]
+      starts: list[object] = []
+      last_ms, last_kw = 2_000, first_pre
+      for pre_ms, kw in retries:
+        self._fire("PreInvocation", cid, tx, now_ms=pre_ms, invocationNum=1, **kw)
+        st_pre = self._state_doc(cid)
+        starts.append(st_pre["llm_call_start_ms"].get("1"))
+        identities.append(st_pre["llm_call_identity"].get("1"))
+        last_ms, last_kw = pre_ms, kw
+      post = self._fire("PostInvocation", cid, tx, now_ms=last_ms + 200, invocationNum=1, modelOutput="Answer", **{"modelName": model, **last_kw})
+      st_post = self._state_doc(cid)
+      self._append_step(tx, {"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "model": str(last_kw.get("modelName") or model), "content": "Answer"})
+      stop = self._fire("Stop", cid, tx, now_ms=last_ms + 300, terminationReason="COMPLETED", fullyIdle=True, executionId="exec-1", executionNum=1)
+      return {"starts": starts, "identities": identities, "post": _lats(post), "stop": _lats(stop), "post_identity": st_post["llm_call_identity"], "stop_identity": self._state_doc(cid)["llm_call_identity"]}
+
+    for name, retries, want_starts, want_ms in (
+        # A retry after a lost PostInvocation times from its own start.
+        ("retry-other-model", [(2_500, {**first, "modelName": "other-model"})], [2_500], 200),
+        ("retry-same-model-40s", [(42_000, first)], [42_000], 200),
+        ("retry-other-exec-num", [(2_500, {**first, "executionNum": 2})], [2_500], 200),
+        ("retry-other-exec-id", [(2_500, {**first, "executionId": "exec-2"})], [2_500], 200),
+        ("retry-58min-later", [(2_000 + 58 * 60_000, first)], [3_482_000], 200),
+        # A duplicate delivery within 15s keeps the earliest start.
+        ("dup-same-identity", [(2_150, first)], [2_000], 350),
+        ("dup-missing-fields", [(2_150, {})], [2_000], 350),
+        ("dup-window-edge", [(17_000, first)], [2_000], 15_200),
+        ("retry-past-window", [(17_001, first)], [17_001], 200),
+    ):
+      with self.subTest(case=name):
+        got = _run(name, retries, first)
+        self.assertEqual(got["identities"][0], first_identity)
+        self.assertEqual(got["starts"], want_starts)
+        self.assertEqual(got["post"], [{"total_ms": want_ms}])
+        self.assertEqual(got["stop"], [{"total_ms": want_ms}])
+        self.assertEqual((got["post_identity"], got["stop_identity"]), ({}, {}))
+
+    with self.subTest(case="identity-learned-from-duplicate"):
+      got = _run("dup-learns-identity", [(2_100, first), (2_500, {**first, "modelName": "other-model"})], {})
+      self.assertEqual(got["identities"][:2], [None, first_identity])
+      self.assertEqual(got["starts"], [2_000, 2_500])
+      self.assertEqual(got["post"], [{"total_ms": 200}])
+
+  def test_bare_int_call_start_from_older_state_file_still_times_calls(self) -> None:
+    """A state file with bare call starts and no identities keeps working."""
+    model = "gemini-2.5-pro"
+    first = {"modelName": model, "executionId": "exec-1", "executionNum": 1}
+    for name, identity, retry_ms, want_start in (
+        ("legacy-dup", None, 2_150, 2_000),
+        ("legacy-40s", None, 42_000, 42_000),
+        # An identity left from another start, or a malformed one, is unknown.
+        ("legacy-stale-identity", {"1": {"t": 1_999, "m": "other-model"}}, 2_150, 2_000),
+        ("legacy-malformed-identity", ["bad"], 2_150, 2_000),
+    ):
+      with self.subTest(case=name):
+        tx = self.root / f"{name}.jsonl"
+        cid = f"conv-lat-{name}"
+        self._append_step(tx, {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Go"})
+        self._fire("PreInvocation", cid, tx, now_ms=1_000, invocationNum=0, lastUserInput="Go", **first)
+        self._append_step(tx, {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "model": model, "content": "Plan"})
+        self._fire("PostInvocation", cid, tx, now_ms=1_200, invocationNum=0, modelOutput="Plan", **first)
+        self._fire("PreInvocation", cid, tx, now_ms=2_000, invocationNum=1, **first)
+        doc = self._state_doc(cid)
+        self.assertEqual(doc["llm_call_start_ms"], {"1": 2_000})
+        doc.pop("llm_call_identity")
+        if identity is not None:
+          doc["llm_call_identity"] = identity
+        self._state_path(cid).write_text(json.dumps(doc) + "\n", encoding="utf-8")
+        self._fire("PreInvocation", cid, tx, now_ms=retry_ms, invocationNum=1, **first)
+        st_retry = self._state_doc(cid)
+        self.assertEqual(st_retry["llm_call_start_ms"], {"1": want_start})
+        self.assertEqual(st_retry["llm_call_identity"], {"1": {"t": want_start, "m": model, "x": "exec-1", "n": 1}})
+        post = self._fire("PostInvocation", cid, tx, now_ms=retry_ms + 200, invocationNum=1, modelOutput="Answer", **first)
+        self.assertEqual([json.loads(str(r["latency_ms"])) for r in post if r["event_type"] == "LLM_RESPONSE"], [{"total_ms": retry_ms + 200 - want_start}])
+
+  def test_call_start_identity_is_bound_to_its_start_and_bounded(self) -> None:
+    """Identities persist only beside the start they describe, and stay capped."""
+    max_i64 = (1 << 63) - 1
+    long_model = "m" * 300
+    starts = {"1": 1_000, "2": 2_000, "3": 1, "4": 4_000, "5": 5_000, "6": 6_000, "_": 7_000}
+    raw = {
+        "1": {"t": 1_000, "m": " gemini-2.5-pro ", "x": "e" * 200, "n": 0},
+        "2": {"t": 1_999, "m": "stale"},
+        "3": {"t": True, "m": "bool-start"},
+        "4": {"t": 4_000},
+        "5": {"t": 5_000, "m": long_model, "x": "", "n": max_i64 + 1},
+        "6": "not-a-dict",
+        "_": {"t": 7_000, "x": "exec-u", "n": True},
+        "9": {"t": 9_000, "m": "no-start"},
+    }
+    got = state._sanitize_llm_call_identity(raw, starts)
+    self.assertEqual(set(got), {"1", "5", "_"})
+    self.assertEqual(got["1"], {"t": 1_000, "m": "gemini-2.5-pro", "x": "e" * 128, "n": 0})
+    self.assertEqual(got["5"], {"t": 5_000, "m": state.normalize_model_tag(long_model)})
+    self.assertLessEqual(len(got["5"]["m"]), 256)
+    self.assertEqual(got["_"], {"t": 7_000, "x": "exec-u"})
+    self.assertEqual(state._sanitize_llm_call_identity(None, starts), {})
+
+    raw_st = state._default_state("conv-lat-ident-ckpt")
+    self.assertEqual(raw_st["llm_call_identity"], {})
+    raw_st["llm_call_start_ms"] = {str(i): 1_000 + i for i in range(80)}
+    raw_st["llm_call_identity"] = {str(i): {"t": 1_000 + i, "m": "gemini-2.5-pro", "n": i} for i in range(80)}
+    raw_st["llm_call_identity"]["78"]["t"] = 1_000
+    ckpt = state._build_replay_checkpoint(raw_st)
+    self.assertIsNotNone(ckpt)
+    assert ckpt is not None
+    self.assertEqual(set(ckpt["llm_call_identity"]), set(ckpt["llm_call_start_ms"]) - {"78"})
+    self.assertEqual(len(ckpt["llm_call_identity"]), state._MAX_PENDING_LLM_CALLS - 1)
+    self.assertEqual(ckpt["llm_call_identity"]["79"], {"t": 1_079, "m": "gemini-2.5-pro", "n": 79})
+    ckpt_path = self.root / "replay-ident.json"
+    ckpt_path.write_text(json.dumps(ckpt) + "\n", encoding="utf-8")
+    restored = state._read_replay_file(ckpt_path, "conv-lat-ident-ckpt")
+    self.assertEqual(restored["llm_call_identity"], ckpt["llm_call_identity"])
+
   def test_concurrent_sessions_isolated_latencies(self) -> None:
     tx_a = self.root / "sess_a.jsonl"
     tx_b = self.root / "sess_b.jsonl"

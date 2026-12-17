@@ -470,8 +470,9 @@ the rows rebuilt from its `transcript_full.jsonl` (found through the hook
 state), else its pending rows. Once a session has gone live, its older dry-run
 rows stay hidden even when no live rows are left to show; a warning then says so
 (`--source dry-run` still shows them). Rows rebuilt for a live session come with
-a warning that their trace, span, and invocation ids can differ from the rows
-the plugin sends to BigQuery. Choose with `--source dry-run|spool|state`,
+a warning that their trace, span, and invocation ids, and their `latency_ms`
+(from the transcript, not hook timing), can differ from the rows the plugin
+sends to BigQuery. Choose with `--source dry-run|spool|state`,
 `--session <id>`, or `--transcript <file>` (a transcript or one spool envelope
 `.json`). Each event shows its `event_type`, `trace_id`, token and cache counts,
 tool, exit code, latency, and a preview of its payload. The preview masks the

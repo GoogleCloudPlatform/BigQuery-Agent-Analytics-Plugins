@@ -276,6 +276,7 @@ def _default_state(conversation_id: str) -> dict[str, Any]:
       "pending_llm_call_indices": [],
       "llm_call_bounds": {},
       "llm_call_start_ms": {},
+      "llm_call_identity": {},
       "llm_call_latencies": {},
       "llm_fallback_latencies": [],
       "pending_unindexed_empty_calls": 0,
@@ -820,6 +821,45 @@ def _sanitize_llm_call_int_map(
 
 def _sanitize_llm_call_start_ms(raw: Any) -> dict[str, int]:
   return _sanitize_llm_call_int_map(raw, min_value=1)
+
+
+def _sanitize_llm_call_identity(
+    raw: Any, starts: dict[str, int]
+) -> dict[str, dict[str, Any]]:
+  """Keeps the identity of each pending LLM call start in `starts`.
+
+  An entry is {"t": start_ms, "m": model, "x": execution_id,
+  "n": execution_num}, with absent fields unknown. It is kept only while "t"
+  equals the start it describes, so an older state file without identities,
+  or an entry left behind by a changed start, reads as unknown.
+  """
+  if not isinstance(raw, dict):
+    return {}
+  out: dict[str, dict[str, Any]] = {}
+  for key, start in starts.items():
+    item = raw.get(key)
+    if not isinstance(item, dict):
+      continue
+    t = item.get("t")
+    if not isinstance(t, int) or isinstance(t, bool) or t != start:
+      continue
+    entry: dict[str, Any] = {"t": start}
+    model = normalize_model_tag(item.get("m"))
+    if model:
+      entry["m"] = model
+    exec_id = item.get("x")
+    if isinstance(exec_id, str) and exec_id:
+      entry["x"] = exec_id[:128]
+    exec_num = item.get("n")
+    if (
+        isinstance(exec_num, int)
+        and not isinstance(exec_num, bool)
+        and 0 <= exec_num <= _MAX_INT64
+    ):
+      entry["n"] = exec_num
+    if len(entry) > 1:
+      out[key] = entry
+  return out
 
 
 def _sanitize_llm_call_latencies(raw: Any) -> dict[str, int]:
@@ -1467,6 +1507,9 @@ def _read_replay_file(
   merged["llm_call_start_ms"] = _sanitize_llm_call_start_ms(
       parsed.get("llm_call_start_ms")
   )
+  merged["llm_call_identity"] = _sanitize_llm_call_identity(
+      parsed.get("llm_call_identity"), merged["llm_call_start_ms"]
+  )
   merged["llm_call_latencies"] = _sanitize_llm_call_latencies(
       parsed.get("llm_call_latencies")
   )
@@ -1876,6 +1919,9 @@ def _read_state_file(
   merged["llm_call_start_ms"] = _sanitize_llm_call_start_ms(
       merged.get("llm_call_start_ms")
   )
+  merged["llm_call_identity"] = _sanitize_llm_call_identity(
+      merged.get("llm_call_identity"), merged["llm_call_start_ms"]
+  )
   merged["llm_call_latencies"] = _sanitize_llm_call_latencies(
       merged.get("llm_call_latencies")
   )
@@ -2235,6 +2281,9 @@ def _write_state_atomic(path: Path, state: dict[str, Any]) -> bytes:
   save_pm_records = _sanitize_privacy_mode(state.get("privacy_mode"))
   state["llm_call_start_ms"] = _sanitize_llm_call_start_ms(
       state.get("llm_call_start_ms")
+  )
+  state["llm_call_identity"] = _sanitize_llm_call_identity(
+      state.get("llm_call_identity"), state["llm_call_start_ms"]
   )
   state["llm_call_latencies"] = _sanitize_llm_call_latencies(
       state.get("llm_call_latencies")
@@ -4358,6 +4407,9 @@ def _build_replay_checkpoint(
   llm_call_start_ms = _sanitize_llm_call_start_ms(
       raw_state.get("llm_call_start_ms")
   )
+  llm_call_identity = _sanitize_llm_call_identity(
+      raw_state.get("llm_call_identity"), llm_call_start_ms
+  )
   llm_call_latencies = _sanitize_llm_call_latencies(
       raw_state.get("llm_call_latencies")
   )
@@ -4588,6 +4640,7 @@ def _build_replay_checkpoint(
       "pending_llm_call_indices": pending_llm_calls,
       "llm_call_bounds": llm_call_bounds,
       "llm_call_start_ms": llm_call_start_ms,
+      "llm_call_identity": llm_call_identity,
       "llm_call_latencies": llm_call_latencies,
       "llm_fallback_latencies": llm_fallback_latencies,
       "pending_unindexed_empty_calls": pending_unindexed_empty_calls,

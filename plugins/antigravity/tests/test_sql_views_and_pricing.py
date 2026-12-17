@@ -904,6 +904,9 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     model_sentinel_pos = step1_sql.find(
         "WHEN NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL THEN 1"
     )
+    total_ms_present_pos = step1_sql.find(
+        "IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC"
+    )
     latency_pos = step1_sql.find("IF(latency_ms IS NOT NULL, 0, 1) ASC")
     user_id_named_pos = step1_sql.find(
         "WHEN user_id IS NOT NULL AND user_id != '' AND user_id != '(unknown)' THEN 0"
@@ -925,6 +928,7 @@ class TestSqlViewsAndPricing(unittest.TestCase):
         ("raw_uncached_input_token_count presence", uncached_present_pos),
         ("attributed model branch", model_named_pos),
         ("sentinel model branch", model_sentinel_pos),
+        ("integer total_ms presence", total_ms_present_pos),
         ("latency presence", latency_pos),
         ("attributed user_id branch", user_id_named_pos),
         ("sentinel user_id branch", user_id_sentinel_pos),
@@ -940,7 +944,8 @@ class TestSqlViewsAndPricing(unittest.TestCase):
     self.assertLess(norm_prompt_desc_pos, uncached_present_pos)
     self.assertLess(uncached_present_pos, model_named_pos)
     self.assertLess(model_named_pos, model_sentinel_pos)
-    self.assertLess(model_sentinel_pos, latency_pos)
+    self.assertLess(model_sentinel_pos, total_ms_present_pos)
+    self.assertLess(total_ms_present_pos, latency_pos)
     self.assertLess(latency_pos, user_id_named_pos)
     self.assertLess(user_id_named_pos, user_id_sentinel_pos)
     self.assertLess(user_id_sentinel_pos, attr_len_pos)
@@ -10376,11 +10381,56 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
     ttft_only = _dup_row({"ttft_ms": 10}, with_fallback_event_id=True)
     empty_object = _dup_row(None, with_fallback_event_id=True)
     empty_object["latency_ms"] = "{}"
-    for name, untimed in (("ttft_only", ttft_only), ("empty_object", empty_object)):
+    null_total = _dup_row(None, with_fallback_event_id=True)
+    null_total["latency_ms"] = '{"total_ms": null}'
+    for name, untimed in (("ttft_only", ttft_only), ("empty_object", empty_object), ("null_total", null_total)):
       for order, rows in (("untimed_first", [untimed, timed]), ("timed_first", [timed, untimed])):
         with self.subTest(untimed=name, order=order):
           self.assertIsNotNone(untimed["latency_ms"])
           self.assertEqual(self._eval_verbatim_query3(rows), [250])
+          # The dedup view keeps the same twin as Query 3.
+          dedup = _eval_views_in_sqlite(rows)["dedup"]
+          self.assertEqual([json.loads(str(r["latency_ms"])) for r in dedup], [{"total_ms": 250}])
+
+  def test_sample_query_3_safe_cast_int64_matches_bigquery(self) -> None:
+    """Query 3 reads total_ms as NULL unless it is a decimal INT64 string."""
+    cfg_sc = config.ResolvedConfig(
+        enabled=True,
+        agy_project="sql-lat-proj",
+        gcp_project="gcp-sql",
+        dataset="agent_analytics",
+        user_id="dev",
+    )
+    for total_ms, expected in (
+        (" 250 ", 250),
+        ("-5", -5),
+        (str(2**63 - 1), 2**63 - 1),
+        ("4_2", None),
+        ("\u0664\u0662", None),
+        ("1.5", None),
+        (1.5, None),
+        ("", None),
+        (str(2**63), None),
+        (str(-(2**63) - 1), None),
+    ):
+      with self.subTest(total_ms=total_ms):
+        row = schema.make_row(
+            event_type="LLM_RESPONSE",
+            span_id="0" * 15 + "5",
+            timestamp="2026-12-03T10:30:00Z",
+            content={"content": "Cast"},
+            attributes={"source": "transcript", "step_type": "PLANNER_RESPONSE", "step_index": 1, "model": "gemini-2.5-pro"},
+            latency_ms=None,
+            status="OK",
+            event_id="abcdef0123456789abcdef0123456789",
+            session_id="conv-q3-cast",
+            invocation_id="conv-q3-cast:inv-1",
+            trace_id="0" * 32,
+            parent_span_id="0" * 16,
+            cfg=cfg_sc,
+        )
+        row["latency_ms"] = json.dumps({"total_ms": total_ms})
+        self.assertEqual(self._eval_verbatim_query3([row]), [expected])
 
   def _eval_verbatim_query3(self, rows: list[dict[str, object]]) -> list[int | None]:
     sample_sql = (_PLUGIN_ROOT / "sql" / "sample_queries.sql").read_text(
@@ -10413,12 +10463,15 @@ class TestExamplesAndLookerStudioDocs(unittest.TestCase):
       return str(cur)
 
     def _safe_cast_int64(val: object) -> int | None:
-      if val is None or isinstance(val, bool):
+      # Like BigQuery SAFE_CAST(... AS INT64): an optional "-" and ASCII digits
+      # (surrounding whitespace allowed) within the INT64 range, else NULL.
+      if isinstance(val, int) and not isinstance(val, bool):
+        num = val
+      elif isinstance(val, str) and re.fullmatch(r"-?[0-9]+", val.strip()):
+        num = int(val.strip())
+      else:
         return None
-      try:
-        return int(str(val).strip())
-      except Exception:
-        return None
+      return num if -(2**63) <= num < 2**63 else None
 
     # Mechanically adapt the verbatim BigQuery Query 3 CTEs to SQLite.
     sql = q3_sql

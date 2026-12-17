@@ -4132,6 +4132,12 @@ def handle_hook(
         st.get("llm_call_start_ms")
     )
     st["llm_call_start_ms"] = llm_call_start_ms
+    llm_call_identity: dict[str, dict[str, Any]] = (
+        state_mod._sanitize_llm_call_identity(
+            st.get("llm_call_identity"), llm_call_start_ms
+        )
+    )
+    st["llm_call_identity"] = llm_call_identity
     llm_call_latencies: dict[str, int] = state_mod._sanitize_llm_call_latencies(
         st.get("llm_call_latencies")
     )
@@ -4170,6 +4176,7 @@ def handle_hook(
 
     def _reset_turn_latency_state(*, clear_fallbacks: bool = True) -> None:
       llm_call_start_ms.clear()
+      llm_call_identity.clear()
       llm_call_latencies.clear()
       if clear_fallbacks:
         llm_fallback_latencies.clear()
@@ -4184,7 +4191,11 @@ def handle_hook(
       _keep_fallbacks_for_inv(llm_fallback_latencies, cur_inv_id)
 
     def _is_valid_call_start(start: Any) -> bool:
-      """True for a call start that is not after now and at most 1h old."""
+      """True for a call start that is not after now and at most 1h old.
+
+      A start in the same millisecond as now is valid on purpose: a coarse
+      clock can report {"total_ms": 0} for a fast call.
+      """
       return (
           isinstance(start, int)
           and not isinstance(start, bool)
@@ -4192,7 +4203,13 @@ def handle_hook(
           and (now_ms - start) <= _MAX_LLM_CALL_START_AGE_MS
       )
 
-    def _record_llm_call_start(call_num: int | None) -> None:
+    def _record_llm_call_start(
+        call_num: int | None,
+        *,
+        model: str = "",
+        exec_id: str = "",
+        exec_num: int | None = None,
+    ) -> None:
       st["unindexed_post_latched"] = False
       st["tool_since_last_post"] = False
       if now_ms <= 0 or now_ms > _MAX_INT64:
@@ -4200,9 +4217,29 @@ def handle_hook(
       key = str(call_num) if call_num is not None else "_"
       if call_num is None:
         llm_call_latencies.pop("_", None)
-      if _is_valid_call_start(llm_call_start_ms.get(key)):
+      cur_id: dict[str, Any] = {
+          k: v
+          for k, v in (("m", model), ("x", exec_id), ("n", exec_num))
+          if v is not None and v != ""
+      }
+      start = llm_call_start_ms.get(key)
+      old_id = llm_call_identity.get(key) or {}
+      # Only a duplicate delivery of this PreInvocation keeps the earliest
+      # start: within 15s, with no differing model or execution. A retry after
+      # a lost PostInvocation times from its own start.
+      if (
+          _is_valid_call_start(start)
+          and now_ms - start <= _MAX_DUP_PRE_INVOCATION_AGE_MS
+          and all(old_id.get(k, v) == v for k, v in cur_id.items())
+      ):
+        if cur_id or old_id:
+          llm_call_identity[key] = {**cur_id, **old_id, "t": start}
         return
       llm_call_start_ms[key] = now_ms
+      if cur_id:
+        llm_call_identity[key] = {**cur_id, "t": now_ms}
+      else:
+        llm_call_identity.pop(key, None)
 
     def _record_fallback_latency(
         *,
@@ -6843,7 +6880,12 @@ def handle_hook(
               model_call_num,
               min_step=explicit_initial_num_steps,
           )
-        _record_llm_call_start(model_call_num)
+        _record_llm_call_start(
+            model_call_num,
+            model=state_mod.normalize_model_tag(payload.get("modelName")),
+            exec_id=cur_pre_exec_id,
+            exec_num=cur_pre_exec_num,
+        )
       else:
         prev_active_inv_id_pre = ""
         is_same_active_unindexed_turn = False
@@ -6887,6 +6929,7 @@ def handle_hook(
           pending_llm_call_indices.clear()
           llm_call_bounds.clear()
           llm_call_start_ms.clear()
+          llm_call_identity.clear()
           llm_call_latencies.clear()
           st["unindexed_post_latched"] = False
           st["tool_since_last_post"] = False
@@ -7170,7 +7213,12 @@ def handle_hook(
             model_call_num,
             min_step=explicit_initial_num_steps,
         )
-        _record_llm_call_start(model_call_num)
+        _record_llm_call_start(
+            model_call_num,
+            model=state_mod.normalize_model_tag(payload.get("modelName")),
+            exec_id=cur_pre_exec_id,
+            exec_num=cur_pre_exec_num,
+        )
 
         if last_user and not is_adopt_backlog_continuation:
           if uhash in turn_emitted_user_hashes:
@@ -10966,6 +11014,7 @@ def handle_hook(
           pending_llm_call_indices.clear()
           llm_call_bounds.clear()
           llm_call_start_ms.clear()
+          llm_call_identity.clear()
           llm_call_latencies.clear()
           if not bool(st.get("turn_active", False)):
             st["pending_unindexed_empty_calls"] = 0
@@ -11078,6 +11127,7 @@ def handle_hook(
         if eff_call_idx is not None:
           call_lat_key = str(eff_call_idx)
           call_start_ms = llm_call_start_ms.pop(call_lat_key, None)
+          llm_call_identity.pop(call_lat_key, None)
           # Any recorded start means a PreInvocation began a new call, even
           # when that start cannot time it.
           post_was_new_call = call_start_ms is not None
@@ -11104,6 +11154,7 @@ def handle_hook(
         else:
           st["unindexed_post_latched"] = True
           call_start_ms = llm_call_start_ms.pop("_", None)
+          llm_call_identity.pop("_", None)
           post_was_new_call = call_start_ms is not None
           if _is_valid_call_start(call_start_ms):
             post_call_latency_ms = now_ms - call_start_ms
@@ -11319,7 +11370,9 @@ def handle_hook(
                   explicit_call_num=eff_call_idx,
                   is_post_invocation=True,
                   was_new_call=post_was_new_call,
-                  cur_call_untimed=post_call_latency_ms is None,
+                  cur_call_untimed=(
+                      post_was_new_call and post_call_latency_ms is None
+                  ),
                   model_output=model_output,
                   model_thinking=model_thinking,
                   model_name=model_name,
@@ -12428,6 +12481,7 @@ def handle_hook(
         # Stop ONLY when pending calls remain; clear all call maps immediately
         # when none remain.
         llm_call_start_ms.clear()
+        llm_call_identity.clear()
         st["pending_unindexed_empty_calls"] = 0
         st["unindexed_post_latched"] = False
         st["tool_since_last_post"] = False
@@ -12474,6 +12528,9 @@ def handle_hook(
     st["llm_call_bounds"] = llm_call_bounds
     st["llm_call_start_ms"] = state_mod._sanitize_llm_call_start_ms(
         llm_call_start_ms
+    )
+    st["llm_call_identity"] = state_mod._sanitize_llm_call_identity(
+        llm_call_identity, st["llm_call_start_ms"]
     )
     st["llm_call_latencies"] = state_mod._sanitize_llm_call_latencies(
         llm_call_latencies

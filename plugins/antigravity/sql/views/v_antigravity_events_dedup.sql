@@ -25,9 +25,9 @@
 --      timestamp, deterministically tie-breaking same-timestamp re-imports in
 --      favor of richer legacy-normalized token totals, cached input, output,
 --      and prompt tokens, then explicit uncached field presence, populated
---      model, latency, non-empty attributed user_id, attributes length,
---      content, deterministic non-null/ascending `user_id`, and `total_ms` /
---      serialized `latency_ms`).
+--      model, integer `total_ms`, latency, non-empty attributed user_id,
+--      attributes length, content, deterministic non-null/ascending
+--      `user_id`, and `total_ms` / serialized `latency_ms`).
 --   2. For `TOOL_COMPLETED` rows with a non-null `attributes.step_index`,
 --      collapse provisional `transcript_pending = true` rows against the
 --      authoritative transcript row per `(session_id, event_type, step_index)`
@@ -438,6 +438,7 @@ event_id_deduped_cte AS (
              WHEN NULLIF(JSON_VALUE(attributes, '$.model'), '') IS NOT NULL THEN 1
              ELSE 2
            END ASC,
+           IF(SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) IS NOT NULL, 0, 1) ASC,
            IF(latency_ms IS NOT NULL, 0, 1) ASC,
            CASE
              WHEN user_id IS NOT NULL AND user_id != '' AND user_id != '(unknown)' THEN 0
