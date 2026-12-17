@@ -265,15 +265,29 @@ def _safe_temp_dir(env: Mapping[str, str] | None = None) -> Path:
             return Path(sys_tmp)
 
     if os.name == "nt":
-        # Same rules as config._safe_temp_dir: strip before coalescing and
-        # never return a relative or NUL-bearing temp dir.
-        windir = (active_env.get("SYSTEMROOT") or "").strip() or (
-            active_env.get("WINDIR") or ""
-        ).strip()
-        if not windir or "\x00" in windir or not PureWindowsPath(windir).is_absolute():
-            windir = r"C:\Windows"
-        return Path(windir) / "Temp"
+        # Same rules as config._safe_temp_dir: never a relative or
+        # NUL-bearing temp dir.
+        return Path(_windows_dir(active_env)) / "Temp"
     return Path("/tmp")
+
+
+def _windows_dir(env: Mapping[str, str]) -> str:
+    """The Windows dir that env names: SystemRoot, else WINDIR, else C:\\Windows.
+
+    As in config._windows_temp_dirs(), each name is looked up in any case, as
+    Windows does, and each value is stripped and skipped on its own unless it
+    is a full path without NUL, so a blank or relative SystemRoot never hides
+    a full WINDIR.
+    """
+    for name in ("SystemRoot", "WINDIR"):
+        value = env.get(name)
+        if value is None:
+            folded = name.upper()
+            value = next((v for k, v in env.items() if str(k).upper() == folded), None)
+        root = value.strip() if isinstance(value, str) else ""
+        if root and "\x00" not in root and PureWindowsPath(root).is_absolute():
+            return root
+    return r"C:\Windows"
 
 
 def _spool_root(cfg: Any) -> Path:

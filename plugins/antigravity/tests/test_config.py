@@ -1976,8 +1976,11 @@ class TestConfigResolution(unittest.TestCase):
   def test_safe_temp_dir_windows_fallback_skips_blank_and_relative_system_root(
       self,
   ) -> None:
-    """The last-resort Windows temp dir strips SYSTEMROOT/WINDIR before
-    coalescing and never returns a relative or NUL-bearing path."""
+    """The last-resort Windows temp dir is in SystemRoot, else WINDIR, each
+    looked up in any case, stripped, and skipped on its own unless it is a
+    full path without NUL, so it is never relative and, with no profile or
+    local app data dir in env, it is the dir _windows_temp_dirs() puts
+    first."""
     import bqaa_agy  # noqa: PLC0415
     import spool  # noqa: PLC0415
 
@@ -1987,13 +1990,21 @@ class TestConfigResolution(unittest.TestCase):
         ({"SYSTEMROOT": "", "WINDIR": r"D:\Win"}, r"D:\Win\Temp"),
         ({"SYSTEMROOT": "   ", "WINDIR": "   "}, r"C:\Windows\Temp"),
         ({"SYSTEMROOT": "relative"}, r"C:\Windows\Temp"),
-        ({"SYSTEMROOT": "relative", "WINDIR": r"D:\Win"}, r"C:\Windows\Temp"),
+        ({"SYSTEMROOT": "relative", "WINDIR": r"D:\Win"}, r"D:\Win\Temp"),
+        ({"SYSTEMROOT": r"\Windows", "WINDIR": r"D:\Win"}, r"D:\Win\Temp"),
+        ({"SYSTEMROOT": "C:\\Win\x00dows", "WINDIR": r"D:\Win"}, r"D:\Win\Temp"),
+        ({"SystemRoot": "relative", "windir": r"D:\Win"}, r"D:\Win\Temp"),
+        ({"systemroot": r"D:\Win"}, r"D:\Win\Temp"),
+        ({"windir": r"D:\Win"}, r"D:\Win\Temp"),
+        ({"SystemRoot": r"E:\Sys", "WINDIR": r"D:\Win"}, r"E:\Sys\Temp"),
         ({"WINDIR": r"\Windows"}, r"C:\Windows\Temp"),
         ({"SYSTEMROOT": "C:\\Win\x00dows"}, r"C:\Windows\Temp"),
         ({"SYSTEMROOT": "  E:\\Sys  "}, r"E:\Sys\Temp"),
         ({}, r"C:\Windows\Temp"),
     ]
     with mock.patch.object(os, "name", "nt"), mock.patch.object(
+        os, "path", ntpath
+    ), mock.patch.object(
         config, "Path", PureWindowsPath
     ), mock.patch.object(bqaa_agy, "Path", PureWindowsPath), mock.patch.object(
         spool, "Path", PureWindowsPath
@@ -2019,6 +2030,10 @@ class TestConfigResolution(unittest.TestCase):
             self.assertNotIn("\x00", str(got), label)
             self.assertTrue(PureWindowsPath(got).is_absolute(), f"{label}: {got!r}")
             self.assertEqual(PureWindowsPath(got), PureWindowsPath(expected), label)
+          self.assertEqual(
+              PureWindowsPath(config._windows_temp_dirs(env_case)[0]),
+              PureWindowsPath(expected),
+          )
 
   def test_tmpdir_unresolved_tilde_never_falls_back_to_cwd(self) -> None:
     """When TMPDIR='~/tmp' is unresolved and <CWD>/~/tmp exists and is writable,

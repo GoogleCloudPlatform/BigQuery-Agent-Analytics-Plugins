@@ -44815,16 +44815,24 @@ class TestParityAndTranscript(unittest.TestCase):
       self,
   ) -> None:
     """A saved "~/ws" owner root that cannot be expanded never counts as the
-    CWD-relative ./~/ws directory: the saved owner hash is still re-resolved
-    through global.projects, so the owner's metadata_only policy is kept."""
+    CWD-relative ./~/ws directory. The owner's real ~/ws is disabled, while
+    the planted ./~/ws asks for full content, so a turn with no workspace
+    paths and no cwd emits nothing and keeps the saved root; the control
+    turn, whose saved root is the planted dir itself, does emit."""
     base = Path(os.path.realpath(self.root))
+    real_ws = base / "saved_root_real_home" / "ws"
+    (real_ws / ".agents").mkdir(parents=True)
+    (real_ws / ".agents" / "bqaa.json").write_text(
+        json.dumps({"enabled": False}), encoding="utf-8"
+    )
+    real_canon = os.path.normpath(os.path.realpath(str(real_ws)))
     planted_cwd = base / "saved_root_cwd"
     planted_ws = planted_cwd / "~" / "ws"
     (planted_ws / ".agents").mkdir(parents=True)
     (planted_ws / ".agents" / "bqaa.json").write_text(
-        json.dumps({"privacy_mode": "metadata_only"}), encoding="utf-8"
+        json.dumps({"enabled": True, "privacy_mode": "full"}), encoding="utf-8"
     )
-    ws_canon = os.path.normpath(os.path.realpath(str(planted_ws)))
+    planted_canon = os.path.normpath(os.path.realpath(str(planted_ws)))
     gcfg = base / "saved_root_gcfg.json"
     gcfg.write_text(
         json.dumps({
@@ -44836,59 +44844,79 @@ class TestParityAndTranscript(unittest.TestCase):
                 "privacy_mode": "full",
                 "dry_run": True,
             },
-            "projects": {ws_canon: {"enabled": True}},
+            "projects": {},
         }),
         encoding="utf-8",
     )
-    st_dir = base / "saved_root_st"
-    sp_dir = base / "saved_root_sp"
-    st_dir.mkdir()
-    sp_dir.mkdir()
-    cid = "conv-saved-root-unexpanded-tilde"
-    sf = st_dir / f"conv-{state._conv_digest(cid)}.json"
-    seeded = state._default_state(cid)
-    seeded.update({
-        "privacy_mode": "full",
-        "workspace_root": "~/ws",
-        "workspace_root_hash": state.path_hash(ws_canon),
-        "config_path": str(gcfg),
-    })
-    sf.write_text(json.dumps(seeded), encoding="utf-8")
-    env_blank_home = {
-        "BQAA_CONFIG_PATH": str(gcfg),
-        "BQAA_STATE_DIR": str(st_dir),
-        "BQAA_SPOOL_DIR": str(sp_dir),
-        "BQAA_DRY_RUN": "true",
-        "TMPDIR": str(base),
-        "HOME": "",
-    }
-    emitted: list[dict[str, object]] = []
-    orig_cwd = os.getcwd()
-    try:
-      os.chdir(planted_cwd)
-      with mock.patch.dict(
-          os.environ, env_blank_home, clear=True
-      ), mock.patch.object(
-          Path,
-          "home",
-          side_effect=RuntimeError("Could not determine home directory."),
-      ), mock.patch.object(
-          os.path, "expanduser", side_effect=lambda p: p
-      ), _patch_passwd_home(None):
-        _, rows = hook_entrypoint.handle_hook(
-            "SessionStart",
-            {"conversationId": cid},
-            config_path=str(gcfg),
-            env=env_blank_home,
-            enqueue_fn=lambda _c, r: emitted.extend(r),
-            drainer_fn=lambda _c: False,
-        )
-    finally:
-      os.chdir(orig_cwd)
-    self.assertEqual(rows, [])
-    self.assertEqual(emitted, [])
-    after = json.loads(sf.read_text(encoding="utf-8"))
-    self.assertEqual(after["privacy_mode"], "metadata_only")
+    prompt = "Turn from the planted dir while HOME is blank"
+
+    def _turn(label: str, saved_root: str, saved_hash: str):
+      st_dir = base / f"saved_root_st_{label}"
+      sp_dir = base / f"saved_root_sp_{label}"
+      st_dir.mkdir()
+      sp_dir.mkdir()
+      cid = f"conv-saved-root-{label}"
+      sf = st_dir / f"conv-{state._conv_digest(cid)}.json"
+      seeded = state._default_state(cid)
+      seeded.update({
+          "privacy_mode": "full",
+          "workspace_root": saved_root,
+          "workspace_root_hash": saved_hash,
+          "config_path": str(gcfg),
+      })
+      sf.write_text(json.dumps(seeded), encoding="utf-8")
+      env_blank_home = {
+          "BQAA_CONFIG_PATH": str(gcfg),
+          "BQAA_STATE_DIR": str(st_dir),
+          "BQAA_SPOOL_DIR": str(sp_dir),
+          "BQAA_DRY_RUN": "true",
+          "TMPDIR": str(base),
+          "HOME": "",
+      }
+      emitted: list[dict[str, object]] = []
+      orig_cwd = os.getcwd()
+      try:
+        os.chdir(planted_cwd)
+        with mock.patch.dict(
+            os.environ, env_blank_home, clear=True
+        ), mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ), mock.patch.object(
+            os.path, "expanduser", side_effect=lambda p: p
+        ), _patch_passwd_home(None):
+          # No workspacePaths and no cwd: the turn falls back to the saved
+          # owner root.
+          _, rows = hook_entrypoint.handle_hook(
+              "PreInvocation",
+              {
+                  "conversationId": cid,
+                  "invocationNum": 0,
+                  "lastUserInput": prompt,
+              },
+              config_path=str(gcfg),
+              env=env_blank_home,
+              enqueue_fn=lambda _c, r: emitted.extend(r),
+              drainer_fn=lambda _c: False,
+          )
+      finally:
+        os.chdir(orig_cwd)
+      return rows, emitted, json.loads(sf.read_text(encoding="utf-8"))
+
+    rows, _, _ = _turn("control", planted_canon, state.path_hash(planted_canon))
+    self.assertTrue(rows)
+    self.assertTrue(any(prompt in json.dumps(row, default=str) for row in rows))
+    for label, saved_hash in (
+        ("real-home-hash", state.path_hash(real_canon)),
+        ("planted-hash", state.path_hash(planted_canon)),
+    ):
+      with self.subTest(saved_hash=label):
+        rows, emitted, after = _turn(label, "~/ws", saved_hash)
+        self.assertEqual(rows, [])
+        self.assertEqual(emitted, [])
+        self.assertEqual(after["workspace_root"], "~/ws")
+        self.assertEqual(after["workspace_root_hash"], saved_hash)
 
   def test_intermediate_ancestor_turn_preserves_unresolvable_tilde_effective_root(
       self,

@@ -4336,9 +4336,10 @@ class CliAndE2ETests(unittest.TestCase):
                             self.assertFalse(parsed["ok"])
                             self.assertFalse((planted_cwd / "~").exists())
 
-                # 3b. Every CLI subcommand fails closed on unresolvable tilde
-                #     --workspace, --config, BQAA_CONFIG_PATH, --plugin-data,
-                #     PLUGIN_DATA, empty --config, and import BQAA_SPOOL_DIR,
+                # 3b. Every CLI subcommand, inspect and tail included, fails
+                #     closed on unresolvable tilde --workspace, --config,
+                #     BQAA_CONFIG_PATH, --plugin-data, PLUGIN_DATA, empty or
+                #     whitespace-only --config, and import BQAA_SPOOL_DIR,
                 #     never creating <cwd>/~.
                 valid_ws = self.root / "cli_tilde_valid_ws"
                 valid_ws.mkdir(parents=True, exist_ok=True)
@@ -4346,6 +4347,20 @@ class CliAndE2ETests(unittest.TestCase):
                 sample_tx.write_text(
                     json.dumps([{"type": "USER_INPUT", "content": "hello"}]),
                     encoding="utf-8",
+                )
+                # inspect and tail are read-only, but they still read the
+                # config's privacy_mode, so they resolve it the same way.
+                trace_view_rows = tuple(
+                    row
+                    for cmd in (["inspect"], ["tail", "--once"])
+                    for row in (
+                        ([*cmd, "--workspace", "~/ws", "--config", str(real_cfg)], {}, "home directory for --workspace"),
+                        ([*cmd, "--workspace", str(valid_ws), "--config", "~/bqaa.json"], {}, "home directory for --config"),
+                        ([*cmd, "--workspace", str(valid_ws), "--config", ""], {}, "--config must not be empty"),
+                        ([*cmd, "--workspace", str(valid_ws), "--config", "   "], {}, "--config must not be empty"),
+                        ([*cmd, "--workspace", str(valid_ws)], {"BQAA_CONFIG_PATH": "~/bqaa.json"}, "home directory for BQAA_CONFIG_PATH"),
+                        ([*cmd, "--workspace", str(valid_ws)], {}, "home directory for default config path"),
+                    )
                 )
                 # Rows are (args, extra env[, text the error message must contain]).
                 fail_closed_matrix = (
@@ -4376,6 +4391,7 @@ class CliAndE2ETests(unittest.TestCase):
                     (["init", "--non-interactive", "--workspace", str(valid_ws), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke", "--dry-run"], {}),
                     (["init", "--non-interactive", "--workspace", str(valid_ws), "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke"], {"HOME": "rel_home"}),
                     (["init", "--non-interactive", "--workspace", str(valid_ws), "--config", "~/bqaa.json", "--project", "demo-project", "--dataset", "agent_analytics", "--skip-doctor", "--skip-smoke", "--dry-run"], {"HOME": "rel_home"}),
+                    *trace_view_rows,
                 )
                 for base_args, extra_env, *expected_error in fail_closed_matrix:
                     env_row = {
@@ -4490,7 +4506,8 @@ class CliAndE2ETests(unittest.TestCase):
 
     def test_cli_blank_or_missing_home_never_targets_filesystem_root(self) -> None:
         """A blank, whitespace-only, or unresolvable home never makes status,
-        projects, doctor, or enable --global use <root>/.gemini/config/bqaa.json;
+        projects, doctor, enable --global, inspect, or tail use
+        <root>/.gemini/config/bqaa.json or run without the default config;
         a blank HOME falls through to a valid USERPROFILE, and an unset HOME
         uses the passwd-database home on POSIX."""
         import contextlib  # noqa: PLC0415
@@ -4541,6 +4558,8 @@ class CliAndE2ETests(unittest.TestCase):
             ["projects", "--json"],
             ["doctor", "--json"],
             ["enable", "--global", "--json"],
+            ["inspect", "--json"],
+            ["tail", "--once", "--json"],
         )
         fail_closed_rows = (
             ({"HOME": ""}, passwd_sandbox),
@@ -4615,6 +4634,31 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertFalse(parsed["ok"])
                 self.assertIn("default config path", parsed.get("error", ""))
                 _assert_no_root_target([*_strings(parsed), proc.stderr], str(cli_args))
+
+    def test_global_config_path_never_takes_a_blank_value_as_a_relative_path(self) -> None:
+        """A blank or whitespace-only explicit config path counts as unset and a
+        padded one is stripped, so neither names a file in the current directory."""
+        import bqaa_agy  # noqa: PLC0415
+
+        home = self.root / "blank_cfg_home"
+        home.mkdir()
+        env = {"HOME": str(home), "USERPROFILE": str(home)}
+        default_cfg = home / ".gemini" / "config" / "bqaa.json"
+        env_cfg = self.root / "blank_cfg_env.json"
+        padded_cfg = self.root / "blank_cfg_padded.json"
+        cases = [
+            ("", env, default_cfg),
+            ("   ", env, default_cfg),
+            ("\t \n", env, default_cfg),
+            ("   ", {**env, "BQAA_CONFIG_PATH": str(env_cfg)}, env_cfg),
+            (f"  {padded_cfg}  ", env, padded_cfg),
+            ("  ~/custom.json  ", env, home / "custom.json"),
+        ]
+        for explicit, case_env, expected in cases:
+            with self.subTest(explicit=explicit, env=sorted(case_env)):
+                self.assertEqual(
+                    bqaa_agy._global_config_path(explicit, env=case_env), expected
+                )
 
 
 if __name__ == "__main__":

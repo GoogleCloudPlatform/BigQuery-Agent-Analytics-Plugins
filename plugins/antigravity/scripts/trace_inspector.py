@@ -381,21 +381,41 @@ def _windows_temp_anchors() -> list[str]:
     return [path for path in found if path]
 
 
+def _is_full_path(path: str) -> bool:
+    """Whether `path` is absolute, without NUL, and on Windows names its drive or share.
+
+    A rooted Windows path without a drive, such as \\Temp, is relative to the
+    current drive, and os.path.isabs() calls it absolute before Python 3.13.
+    """
+    if not path or "\x00" in path or not os.path.isabs(path):
+        return False
+    return os.name != "nt" or bool(os.path.splitdrive(path)[0])
+
+
 def _anchor_dirs() -> frozenset[str]:
     """Home and temp directories, as given and resolved, normalized by _norm().
 
-    On Windows, also the dirs _windows_temp_anchors() names. Never calls
-    tempfile.gettempdir(), whose first call writes a probe file.
+    A leading ~ is expanded by _expand_user(), and a value whose ~ cannot be
+    expanded is left out instead of being taken relative to the current
+    directory, as is any value that _is_full_path() rejects, such as a
+    relative HOME, TMPDIR, or tempfile.tempdir. On Windows, also the dirs
+    _windows_temp_anchors() names. Never calls tempfile.gettempdir(), whose
+    first call writes a probe file.
     """
+    values = [
+        (os.environ.get(name) or "").strip()
+        for name in ("HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP")
+    ]
+    # "~" adds the home directory that config.py finds, also with HOME unset.
+    values.append("~")
     raw: list[str] = []
-    for name in ("HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP"):
-        value = (os.environ.get(name) or "").strip()
-        if value:
-            raw.append(os.path.expanduser(value))
-    try:
-        raw.append(str(Path.home()))
-    except (RuntimeError, KeyError, OSError, ValueError):
-        pass
+    for value in values:
+        if not value:
+            continue
+        try:
+            raw.append(os.fspath(_expand_user(value)))
+        except ValueError:
+            continue
     cached = tempfile.tempdir
     if isinstance(cached, str) and cached:
         raw.append(cached)
@@ -405,6 +425,8 @@ def _anchor_dirs() -> frozenset[str]:
         raw.extend(_windows_temp_anchors())
     anchors: set[str] = set()
     for item in raw:
+        if not _is_full_path(item):
+            continue
         for form in (os.path.abspath, os.path.realpath):
             try:
                 key = os.path.normcase(form(item))
@@ -1167,18 +1189,31 @@ def _state_info(doc: Any, path: Path, name: str, st: os.stat_result) -> _StateIn
     )
 
 
+def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
+    return os.fspath(path).lstrip().startswith("~")
+
+
 def _expand_user(raw: str) -> Path:
-    """Expands a leading ~ the way the plugin config does (HOME, then USERPROFILE)."""
+    """Expands a leading ~ the way the plugin config does (HOME, then USERPROFILE).
+
+    Raises ValueError when the ~ cannot be expanded, so that the path is never
+    read relative to the current directory instead.
+    """
     config_mod = _import_sibling("config")
     expand = getattr(config_mod, "expand_home_path", None) or getattr(
         config_mod, "_expand_path", None
     )
+    if not callable(expand):
+        if _has_unexpanded_tilde(raw):
+            raise ValueError(f"Cannot expand ~ in {_disp(raw)}: config.py is missing")
+        return Path(raw)
     try:
-        if callable(expand):
-            return Path(expand(raw, os.environ))
-        return Path(raw).expanduser()
+        path = Path(expand(raw, os.environ))
     except (RuntimeError, KeyError, OSError) as exc:
         raise ValueError(f"Cannot expand ~ in {_disp(raw)}: {_disp(exc)}") from exc
+    if _has_unexpanded_tilde(path):
+        raise ValueError(f"Cannot expand ~ in {_disp(raw)}: home directory not found")
+    return path
 
 
 def _dir_problem(path: Path, *, chain: bool = True) -> str | None:
@@ -1443,8 +1478,13 @@ class _SourceReader:
     def _spool_root(self, spool_mod: Any, warnings: list[str]) -> Path | None:
         try:
             if str(getattr(self.cfg, "spool_dir", "") or "").strip():
-                return Path(spool_mod._spool_root(self.cfg))
-            return _default_spool_root()
+                root = Path(spool_mod._spool_root(self.cfg))
+            else:
+                root = _default_spool_root()
+            if _has_unexpanded_tilde(root):
+                # Never read a spool dir relative to the current directory.
+                raise ValueError(f"Cannot expand ~ in {_disp(root)}: home directory not found")
+            return root
         except (RuntimeError, KeyError, OSError, ValueError) as exc:
             warnings.append(f"Skipped spool directory: {_disp(exc)}")
             return None

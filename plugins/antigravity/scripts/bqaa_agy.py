@@ -124,6 +124,9 @@ def _normalize_workspace(workspace: str | None, env: Mapping[str, str] | None = 
 
 def _global_config_path(explicit: str | None = None, env: Mapping[str, str] | None = None) -> Path:
     active_env = env if env is not None else os.environ
+    # A blank or whitespace-only value counts as unset, never as a path
+    # relative to the current directory.
+    explicit = (explicit or "").strip()
     if explicit:
         return Path(_expand_user_path(explicit, active_env))
     env_path = active_env.get("BQAA_CONFIG_PATH", "").strip()
@@ -901,13 +904,29 @@ def _safe_temp_dir(env: Mapping[str, str]) -> Path:
             return Path(sys_tmp)
 
     if os.name == "nt":
-        # Same rules as config._safe_temp_dir: strip before coalescing and
-        # never return a relative or NUL-bearing temp dir.
-        windir = (env.get("SYSTEMROOT") or "").strip() or (env.get("WINDIR") or "").strip()
-        if not windir or "\x00" in windir or not PureWindowsPath(windir).is_absolute():
-            windir = r"C:\Windows"
-        return Path(windir) / "Temp"
+        # Same rules as config._safe_temp_dir: never a relative or
+        # NUL-bearing temp dir.
+        return Path(_windows_dir(env)) / "Temp"
     return Path("/tmp")
+
+
+def _windows_dir(env: Mapping[str, str]) -> str:
+    """The Windows dir that env names: SystemRoot, else WINDIR, else C:\\Windows.
+
+    As in config._windows_temp_dirs(), each name is looked up in any case, as
+    Windows does, and each value is stripped and skipped on its own unless it
+    is a full path without NUL, so a blank or relative SystemRoot never hides
+    a full WINDIR.
+    """
+    for name in ("SystemRoot", "WINDIR"):
+        value = env.get(name)
+        if value is None:
+            folded = name.upper()
+            value = next((v for k, v in env.items() if str(k).upper() == folded), None)
+        root = value.strip() if isinstance(value, str) else ""
+        if root and "\x00" not in root and PureWindowsPath(root).is_absolute():
+            return root
+    return r"C:\Windows"
 
 
 def _resolve_config(
@@ -2977,9 +2996,15 @@ def _cmd_import(args: argparse.Namespace) -> int:
 
 
 def _run_trace_inspector(args: argparse.Namespace, entry: str) -> int:
-    """Runs a read-only trace_inspector command; it never writes or calls the network."""
-    workspace = _normalize_workspace(args.workspace)
-    cfg_path = _global_config_path(args.config)
+    """Runs a read-only trace_inspector command; it never writes or calls the network.
+
+    Like the other commands, it refuses an empty --config, and a ~ in
+    --workspace, --config, BQAA_CONFIG_PATH, or the default config path whose
+    home directory cannot be found, so the privacy_mode set there is never
+    dropped and nothing is read relative to the current directory instead.
+    """
+    workspace = _require_resolved_workspace(args.workspace)
+    cfg_path = _require_resolved_config_path(args.config)
     cfg = _get_resolved_config(args, workspace, cfg_path)
     inspector = _import_sibling("trace_inspector")
     if inspector is None:

@@ -22,7 +22,7 @@ import getpass
 import hashlib
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 import re
 import shlex
 import stat
@@ -429,12 +429,14 @@ def _safe_temp_dir(env: Mapping[str, str], *, probe: bool = True) -> Path:
       return Path(sys_tmp)
 
   if os.name == "nt":
-    # Strip each candidate before coalescing so a blank SYSTEMROOT never
-    # shadows WINDIR, and never return a relative or NUL-bearing temp dir.
-    windir = _env_text(env, "SYSTEMROOT") or _env_text(env, "WINDIR")
-    if not windir or "\x00" in windir or not PureWindowsPath(windir).is_absolute():
-      windir = r"C:\Windows"
-    return Path(windir) / "Temp"
+    # The Windows dir's Temp folder, as in _windows_temp_dirs(): SystemRoot,
+    # then WINDIR, each taken only if it is a full path, so a blank or
+    # relative SystemRoot never hides a full WINDIR.
+    for name in ("SystemRoot", "WINDIR"):
+      root = _env_text(env, name)
+      if _is_full_path(root):
+        return Path(root) / "Temp"
+    return Path(_WINDOWS_TEMP_FALLBACK)
   return Path("/tmp")
 
 
