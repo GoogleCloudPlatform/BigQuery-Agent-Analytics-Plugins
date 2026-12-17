@@ -35,6 +35,7 @@ DEFAULT_DATASET = "agent_analytics"
 DEFAULT_TABLE = "agent_events"
 DEFAULT_LOCATION = "US"
 DEFAULT_HTTP_ENDPOINT = "https://bigquery.googleapis.com"
+MIN_PARTITION_EXPIRATION_DAYS = 1
 MAX_PARTITION_EXPIRATION_DAYS = 36_500
 # Empty means "no explicit command": bigquery_rest.TokenProvider then uses its
 # built-in chain (BQAA_ACCESS_TOKEN, the ADC file refreshed in-process,
@@ -344,17 +345,18 @@ _UNSIGNED_INT_RE = re.compile(r"^[0-9]+$")
 def parse_partition_expiration_days(
     value: Any, *, allow_none: bool = True
 ) -> tuple[int | None, bool]:
-  """Strictly validates partition_expiration_days in 1..MAX_PARTITION_EXPIRATION_DAYS.
+  """Strictly validates partition_expiration_days.
 
-  Returns ``(days, invalid)``. Booleans, floats, non-positive values, values
-  above ``MAX_PARTITION_EXPIRATION_DAYS``, and malformed strings are rejected.
+  Returns ``(days, invalid)``. Valid values are integers (or digit strings)
+  from ``MIN_PARTITION_EXPIRATION_DAYS`` to ``MAX_PARTITION_EXPIRATION_DAYS``;
+  booleans, floats, out-of-range values, and malformed strings are rejected.
   """
   if value is None:
     return (None, False) if allow_none else (None, True)
   if isinstance(value, bool):
     return None, True
   if isinstance(value, int):
-    if 1 <= value <= MAX_PARTITION_EXPIRATION_DAYS:
+    if MIN_PARTITION_EXPIRATION_DAYS <= value <= MAX_PARTITION_EXPIRATION_DAYS:
       return value, False
     return None, True
   if isinstance(value, str):
@@ -364,7 +366,7 @@ def parse_partition_expiration_days(
     if len(stripped) > 10 or not _UNSIGNED_INT_RE.match(stripped):
       return None, True
     parsed = int(stripped)
-    if 1 <= parsed <= MAX_PARTITION_EXPIRATION_DAYS:
+    if MIN_PARTITION_EXPIRATION_DAYS <= parsed <= MAX_PARTITION_EXPIRATION_DAYS:
       return parsed, False
     return None, True
   return None, True
@@ -1164,7 +1166,8 @@ def _apply_trusted_layer(
     if exp_invalid:
       cfg.warnings.append(
           f"Ignored partition_expiration_days in {layer_label}: expected"
-          f" integer in 1..{MAX_PARTITION_EXPIRATION_DAYS} or null"
+          f" integer in {MIN_PARTITION_EXPIRATION_DAYS}.."
+          f"{MAX_PARTITION_EXPIRATION_DAYS} or null"
       )
     else:
       cfg.partition_expiration_days = exp_days
@@ -1540,7 +1543,7 @@ def resolve_config(
     if exp_invalid:
       cfg.warnings.append(
           "Ignored BQAA_PARTITION_EXPIRATION_DAYS: expected integer in"
-          f" 1..{MAX_PARTITION_EXPIRATION_DAYS}"
+          f" {MIN_PARTITION_EXPIRATION_DAYS}..{MAX_PARTITION_EXPIRATION_DAYS}"
       )
     elif exp_days is not None:
       cfg.partition_expiration_days = exp_days
