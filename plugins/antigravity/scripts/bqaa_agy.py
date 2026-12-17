@@ -663,6 +663,7 @@ class _FallbackResolvedConfig:
     privacy_mode: str = "full"
     tags: dict[str, str] = dataclasses.field(default_factory=dict)
     auto_create_table: bool = True
+    partition_expiration_days: int | None = None
     user_id: str = ""
     record_hostname: bool = False
     access_token_command: list[str] = dataclasses.field(default_factory=list)
@@ -696,15 +697,21 @@ def _resolve_config(
     *,
     config_path: Path,
     env: Mapping[str, str] | None = None,
+    global_config: Mapping[str, Any] | None = None,
 ) -> Any:
+    """Resolve layered config; ``global_config`` is pre-validated file content."""
     active_env = env if env is not None else os.environ
     config_mod = _import_sibling("config")
     if config_mod is not None and callable(getattr(config_mod, "resolve_config", None)):
+        extra: dict[str, Any] = {}
+        if global_config is not None:
+            extra["global_config"] = global_config
         return config_mod.resolve_config(
             workspace_paths=[str(workspace)],
             cwd=str(workspace),
             env=active_env,
             config_path=str(config_path),
+            **extra,
         )
 
     # Fallback resolver implementing spec precedence when config.py is absent.
@@ -722,7 +729,9 @@ def _resolve_config(
             "env" if has_env_spool else ("plugin_data" if has_plugin_data else "tmpdir")
         ),
     )
-    global_data = _load_global_config(config_path)
+    global_data = (
+        dict(global_config) if global_config is not None else _load_global_config(config_path)
+    )
     defaults = global_data.get("defaults") if isinstance(global_data.get("defaults"), dict) else {}
     projects = global_data.get("projects") if isinstance(global_data.get("projects"), dict) else {}
     allow_ws_dest = bool(global_data.get("allow_workspace_destination_override", False))
@@ -1179,6 +1188,7 @@ _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
 )
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_MULTILINE_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]+")
 
 
 def _sanitize_terminal_text(text: str) -> str:
@@ -1186,6 +1196,12 @@ def _sanitize_terminal_text(text: str) -> str:
     cleaned = _ANSI_ESCAPE_RE.sub("", text)
     cleaned = _CONTROL_CHARS_RE.sub(" ", cleaned)
     return " ".join(cleaned.split())
+
+
+def _sanitize_multiline_terminal_text(text: str) -> str:
+    """Strip ANSI escapes and control chars while preserving tabs and newlines."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    return _MULTILINE_CONTROL_CHARS_RE.sub(" ", cleaned)
 
 
 _ASCII_WHITESPACE = " \t\r\n\f\v"
@@ -1691,11 +1707,13 @@ def _get_resolved_config(
     args: argparse.Namespace,
     workspace: Path,
     cfg_path: Path,
+    *,
+    global_config: Mapping[str, Any] | None = None,
 ) -> Any:
     cached = getattr(args, "_resolved_cfg", None)
-    if cached is not None:
+    if cached is not None and global_config is None:
         return cached
-    return _resolve_config(workspace, config_path=cfg_path)
+    return _resolve_config(workspace, config_path=cfg_path, global_config=global_config)
 
 
 def _spool_root_is_explicit(cfg: Any) -> bool:
@@ -1770,6 +1788,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "location": getattr(cfg, "location", "US"),
         "privacy_mode": getattr(cfg, "privacy_mode", "full"),
         "auto_create_table": bool(getattr(cfg, "auto_create_table", True)),
+        "partition_expiration_days": getattr(cfg, "partition_expiration_days", None),
         "tags": dict(getattr(cfg, "tags", {}) or {}),
         "access_token_command": token_cmd,
         "access_token_source": token_source,
@@ -2819,6 +2838,343 @@ def _cmd_drain(args: argparse.Namespace) -> int:
     return 1 if payload.get("outcome") in ("error", "timeout", "locked") else 0
 
 
+_MAX_EXPLICIT_CONFIG_BYTES = 1 * 1024 * 1024  # 1 MiB safety cap (matches config.py)
+_MAX_EXPLICIT_CONFIG_DEPTH = 64  # Iterative nesting cap (uniform across Python 3.9..3.15+)
+
+
+def _exceeds_json_depth(value: Any, max_depth: int) -> bool:
+    """Return True when a parsed JSON container tree exceeds ``max_depth`` levels."""
+    if not isinstance(value, (dict, list)):
+        return False
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        children = node.values() if isinstance(node, dict) else node
+        for child in children:
+            if isinstance(child, (dict, list)):
+                if depth >= max_depth:
+                    return True
+                stack.append((child, depth + 1))
+    return False
+
+
+def _safe_expanduser(raw: str, *, label: str) -> Path:
+    """Expand ``~`` safely, converting unresolvable ``~user`` RuntimeError to ValueError."""
+    try:
+        return Path(_expand_user_path(raw, os.environ))
+    except (RuntimeError, OSError) as exc:
+        raise ValueError(f"Invalid {label} path {raw!r}: {exc}") from exc
+
+
+def _validate_explicit_config_file(
+    config_path: Path, *, label: str = "--config"
+) -> dict[str, Any]:
+    """Fail closed when an explicitly selected config file is missing or invalid.
+
+    Rejects missing, unreadable, symlink/junction, non-regular, oversized
+    (> 1 MiB), invalid UTF-8, deeply nested, malformed JSON, and non-object
+    JSON files before any environment fallback, OAuth lookup, or network call.
+    ``label`` names the source (``--config`` or ``BQAA_CONFIG_PATH``) in errors.
+
+    Returns the parsed JSON object so callers resolve config from exactly the
+    bytes that were validated, without opening the file a second time.
+    """
+    try:
+        st = os.lstat(config_path)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Explicit {label} file not found: {config_path}"
+        ) from exc
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot inspect explicit {label} file {config_path}: {exc}"
+        ) from exc
+
+    is_reparse = getattr(_bq_rest, "_is_reparse_or_junction", None)
+    if stat.S_ISLNK(st.st_mode) or (
+        callable(is_reparse) and is_reparse(config_path, st)
+    ):
+        raise ValueError(
+            f"Refusing symlink or junction {label} file: {config_path}"
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular {label} file: {config_path}")
+    if st.st_size > _MAX_EXPLICIT_CONFIG_BYTES:
+        raise ValueError(
+            f"Explicit {label} file exceeds {_MAX_EXPLICIT_CONFIG_BYTES} bytes: {config_path}"
+        )
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd: int | None = None
+    try:
+        fd = os.open(str(config_path), flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Refusing non-regular {label} file: {config_path}")
+        if info.st_size > _MAX_EXPLICIT_CONFIG_BYTES:
+            raise ValueError(
+                f"Explicit {label} file exceeds {_MAX_EXPLICIT_CONFIG_BYTES} bytes: {config_path}"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_MAX_EXPLICIT_CONFIG_BYTES + 1)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise ValueError(
+                f"Refusing symlink {label} file: {config_path}"
+            ) from exc
+        if exc.errno == errno.EISDIR:
+            raise ValueError(
+                f"Refusing non-regular {label} file: {config_path}"
+            ) from exc
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            # Windows os.open() fails with EACCES on a directory, e.g. one
+            # swapped in after the lstat above; re-check the entry.
+            try:
+                denied_st = os.lstat(config_path)
+            except OSError:
+                denied_st = None
+            if denied_st is not None:
+                if stat.S_ISLNK(denied_st.st_mode) or (
+                    callable(is_reparse) and is_reparse(config_path, denied_st)
+                ):
+                    raise ValueError(
+                        f"Refusing symlink or junction {label} file: {config_path}"
+                    ) from exc
+                if not stat.S_ISREG(denied_st.st_mode):
+                    raise ValueError(
+                        f"Refusing non-regular {label} file: {config_path}"
+                    ) from exc
+        raise ValueError(
+            f"Cannot read explicit {label} file {config_path}: {exc}"
+        ) from exc
+    finally:
+        if fd is not None and fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if len(raw) > _MAX_EXPLICIT_CONFIG_BYTES:
+        raise ValueError(
+            f"Explicit {label} file exceeds {_MAX_EXPLICIT_CONFIG_BYTES} bytes: {config_path}"
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"Explicit {label} file is not valid UTF-8 ({config_path}): {exc}"
+        ) from exc
+
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(
+            f"Explicit {label} file contains invalid JSON ({config_path}): {exc}"
+        ) from exc
+    if _exceeds_json_depth(parsed, _MAX_EXPLICIT_CONFIG_DEPTH):
+        raise ValueError(
+            f"Explicit {label} file contains invalid JSON ({config_path}): "
+            f"nesting depth exceeds {_MAX_EXPLICIT_CONFIG_DEPTH}"
+        )
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"Explicit {label} file must contain a JSON object: {config_path}"
+        )
+    return parsed
+
+
+def _cmd_init_views(args: argparse.Namespace) -> int:
+    """Create or refresh the 5 canonical Antigravity BigQuery views in dependency order."""
+    workspace = _normalize_workspace(args.workspace)
+    raw_config_arg = getattr(args, "config", None)
+    env_config_path = os.environ.get("BQAA_CONFIG_PATH", "").strip()
+    validated_config: dict[str, Any] | None = None
+    if raw_config_arg is not None:
+        if not isinstance(raw_config_arg, str) or not raw_config_arg.strip():
+            raise ValueError("--config must not be empty")
+        cfg_path = _safe_expanduser(raw_config_arg, label="--config")
+        validated_config = _validate_explicit_config_file(cfg_path)
+    elif env_config_path:
+        # A file named by BQAA_CONFIG_PATH is as explicit as --config: fail
+        # closed instead of falling back to ambient environment variables.
+        cfg_path = _safe_expanduser(env_config_path, label="BQAA_CONFIG_PATH")
+        validated_config = _validate_explicit_config_file(
+            cfg_path, label="BQAA_CONFIG_PATH"
+        )
+    else:
+        cfg_path = _global_config_path(None)
+    # Resolve from the validated contents so the file is never re-read.
+    cfg = _get_resolved_config(
+        args, workspace, cfg_path, global_config=validated_config
+    )
+
+    gcp_project = getattr(cfg, "gcp_project", "")
+    raw_dataset = getattr(cfg, "dataset", "")
+    table = getattr(cfg, "table", "")
+
+    views_dataset_arg = getattr(args, "views_dataset", None)
+    if views_dataset_arg is not None and not str(views_dataset_arg).strip():
+        raise ValueError("--views-dataset must not be empty")
+
+    raw_plugin_root = getattr(args, "plugin_root", None)
+    if raw_plugin_root is not None:
+        if not isinstance(raw_plugin_root, str) or not raw_plugin_root.strip():
+            raise ValueError("--plugin-root must not be empty")
+        plugin_root = _safe_expanduser(raw_plugin_root, label="--plugin-root")
+    else:
+        plugin_root = _PLUGIN_ROOT
+
+    rendered_views = _bq_rest.render_canonical_views(
+        gcp_project,
+        raw_dataset,
+        table,
+        views_dataset=views_dataset_arg,
+        plugin_root=plugin_root,
+    )
+    effective_views_dataset = (
+        views_dataset_arg if views_dataset_arg is not None else raw_dataset
+    )
+    effective_dry_run = (getattr(args, "dry_run", False) is True) or (
+        getattr(cfg, "dry_run", False) is True
+    )
+    print_sql = getattr(args, "print_sql", False) is True
+
+    view_entries: list[dict[str, Any]] = []
+    first_error = ""
+
+    if effective_dry_run:
+        overall_ok = True
+        for rv in rendered_views:
+            entry: dict[str, Any] = {
+                "name": rv.name,
+                "dataset": rv.dataset,
+                "full_id": rv.full_id,
+                "source_file": rv.source_file,
+                "description": rv.description,
+                "status": "planned",
+                "query_chars": len(rv.query),
+            }
+            if print_sql:
+                entry["query"] = rv.query
+            view_entries.append(entry)
+    else:
+        client = _bq_rest.BigQueryRestClient.from_config(cfg)
+        try:
+            apply_results = client.init_views(rendered_views)
+        except _bq_rest.TransportError as exc:
+            safe_err = _sanitize_terminal_text(
+                _redact_diag(str(exc), max_chars=1000)
+            )
+            first_view = rendered_views[0]
+            apply_results = [
+                _bq_rest.ViewApplyResult(
+                    name=first_view.name,
+                    dataset=first_view.dataset,
+                    full_id=first_view.full_id,
+                    source_file=first_view.source_file,
+                    status="error",
+                    description=first_view.description,
+                    query_chars=len(first_view.query),
+                    error=safe_err,
+                )
+            ]
+
+        query_by_name = {rv.name: rv.query for rv in rendered_views}
+        for res in apply_results:
+            entry = {
+                "name": res.name,
+                "dataset": res.dataset,
+                "full_id": res.full_id,
+                "source_file": res.source_file,
+                "description": res.description,
+                "status": res.status,
+                "query_chars": res.query_chars,
+            }
+            if res.status_code:
+                entry["status_code"] = res.status_code
+            if res.error:
+                sanitized_err = _sanitize_terminal_text(
+                    _redact_diag(res.error, max_chars=1000)
+                )
+                entry["error"] = sanitized_err
+                if not first_error:
+                    first_error = sanitized_err
+            if print_sql and res.name in query_by_name:
+                entry["query"] = query_by_name[res.name]
+            view_entries.append(entry)
+
+        overall_ok = len(apply_results) == len(rendered_views) and all(
+            r.status in ("created", "updated") for r in apply_results
+        )
+        if not overall_ok and not first_error:
+            first_error = "One or more views failed to deploy"
+
+    notes: list[str] = []
+    if overall_ok and effective_views_dataset != raw_dataset:
+        if effective_views_dataset.lower() == raw_dataset.lower():
+            notes.append(
+                f"Dataset names {raw_dataset!r} and {effective_views_dataset!r} differ only in case: "
+                f"BigQuery dataset IDs are case-sensitive by default (two distinct datasets, "
+                f"requiring Recipe C Authorized Views on {gcp_project}.{raw_dataset}), "
+                f"but if either dataset has is_case_insensitive=TRUE they resolve to the same "
+                f"dataset and granting roles/bigquery.dataViewer on {effective_views_dataset} "
+                f"would also expose raw {gcp_project}.{raw_dataset}.{table}. "
+                f"Use a distinct reporting dataset name for Recipe C isolation."
+            )
+        else:
+            notes.append(
+                f"Separate reporting dataset (Recipe C): authorize the 4 rollup views in "
+                f"{gcp_project}.{effective_views_dataset} on {gcp_project}.{raw_dataset} "
+                f"before granting dashboard viewers roles/bigquery.dataViewer on "
+                f"{effective_views_dataset}."
+            )
+
+    payload: dict[str, Any] = {
+        "action": "init-views",
+        "ok": overall_ok,
+        "dry_run": effective_dry_run,
+        "gcp_project": gcp_project,
+        "raw_dataset": raw_dataset,
+        "views_dataset": effective_views_dataset,
+        "table": table,
+        "views": view_entries,
+    }
+    if notes:
+        payload["notes"] = notes
+    if first_error:
+        payload["error"] = first_error
+
+    mode_label = "dry-run" if effective_dry_run else ("ok" if overall_ok else "failed")
+    lines = [
+        f"Init views ({mode_label}): {len(view_entries)}/{len(rendered_views)} view(s) "
+        f"(raw={gcp_project}.{raw_dataset}.{table}, views={gcp_project}.{effective_views_dataset})"
+    ]
+    for item in view_entries:
+        line = (
+            f"  [{item['status']}] {item['full_id']} "
+            f"({item['source_file']}, {item['query_chars']} chars)"
+        )
+        if item.get("error"):
+            line = f"{line}: {_sanitize_terminal_text(str(item['error']))}"
+        lines.append(line)
+        if print_sql and item.get("query"):
+            lines.append(f"--- SQL: {item['full_id']} ---")
+            lines.append(_sanitize_multiline_terminal_text(str(item["query"])))
+            lines.append(f"--- END SQL: {item['full_id']} ---")
+    for note in notes:
+        lines.append(f"  note: {_sanitize_terminal_text(note)}")
+
+    _emit(payload, as_json=bool(args.json), text_lines=lines)
+    return 0 if overall_ok else 1
+
+
 def _add_shared_flags(parser: argparse.ArgumentParser, *, is_subparser: bool) -> None:
     if is_subparser:
         parser.add_argument(
@@ -2874,6 +3230,39 @@ _PLUGIN_DATA_HELP = (
 )
 
 
+def _cmd_init(args: argparse.Namespace) -> int:
+    wizard_mod = _import_sibling("init_wizard")
+    if wizard_mod is None or not callable(getattr(wizard_mod, "run_init_wizard", None)):
+        raise RuntimeError("init_wizard module is unavailable")
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+    plugin_root = (
+        Path(args.plugin_root).expanduser().resolve()
+        if getattr(args, "plugin_root", None)
+        else _PLUGIN_ROOT
+    )
+    rc, payload, lines = wizard_mod.run_init_wizard(
+        workspace=workspace,
+        config_path=cfg_path,
+        plugin_root=plugin_root,
+        gcp_project=args.gcp_project,
+        dataset=args.dataset,
+        table=args.table,
+        agy_project=args.agy_project,
+        privacy_mode=args.privacy_mode,
+        partition_expiration_days=args.partition_expiration_days,
+        is_global=bool(args.is_global),
+        non_interactive=bool(args.non_interactive),
+        skip_doctor=bool(args.skip_doctor),
+        skip_smoke=bool(args.skip_smoke),
+        dry_run=bool(args.dry_run),
+        as_json=bool(args.json),
+        plugin_data_info=dict(_PLUGIN_DATA_INFO),
+    )
+    _emit(payload, as_json=bool(args.json), text_lines=lines)
+    return int(rc)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bqaa_agy.py",
@@ -2881,6 +3270,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_shared_flags(parser, is_subparser=False)
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_init = subparsers.add_parser(
+        "init",
+        help="Guided onboarding wizard with optional retention, live doctor, and smoke check.",
+    )
+    _add_shared_flags(p_init, is_subparser=True)
+    p_init.add_argument("--project", "--gcp-project", dest="gcp_project", default=None)
+    p_init.add_argument("--dataset", default=None)
+    p_init.add_argument("--table", default=None)
+    p_init.add_argument("--agy-project", default=None)
+    p_init.add_argument(
+        "--privacy-mode", default=None, choices=("full", "metadata_only")
+    )
+    p_init.add_argument(
+        "--partition-expiration-days",
+        dest="partition_expiration_days",
+        default=None,
+        help=(
+            "Optional partition retention in days (1-36500) for auto-created "
+            "tables, or 'none'/'' to clear an existing setting."
+        ),
+    )
+    p_init.add_argument("--global", dest="is_global", action="store_true", default=False)
+    p_init.add_argument("--non-interactive", action="store_true", default=False)
+    p_init.add_argument("--skip-doctor", action="store_true", default=False)
+    p_init.add_argument("--skip-smoke", action="store_true", default=False)
+    p_init.add_argument("--dry-run", action="store_true", default=False)
+    p_init.add_argument("--plugin-root", default=None, help="Override plugin root directory for validation.")
+    p_init.set_defaults(func=_cmd_init)
 
     p_enable = subparsers.add_parser("enable", help="Enable analytics for a workspace or globally.")
     _add_shared_flags(p_enable, is_subparser=True)
@@ -2972,7 +3390,90 @@ def build_parser() -> argparse.ArgumentParser:
     p_drain.add_argument("--idle-exit", type=float, default=5.0)
     p_drain.set_defaults(func=_cmd_drain)
 
+    p_init_views = subparsers.add_parser(
+        "init-views",
+        help="Create or refresh the 5 canonical Antigravity BigQuery analytics views.",
+    )
+    _add_shared_flags(p_init_views, is_subparser=True)
+    p_init_views.add_argument(
+        "--views-dataset",
+        default=None,
+        help=(
+            "Target BigQuery dataset for the 4 rollup views (defaults to the configured "
+            "raw dataset; set to a separate reporting dataset for Authorized Views / Recipe C)."
+        ),
+    )
+    p_init_views.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Validate identifiers and render all 5 views without OAuth or network calls.",
+    )
+    p_init_views.add_argument(
+        "--print-sql",
+        action="store_true",
+        default=False,
+        help="Include rendered view SQL queries in the output.",
+    )
+    p_init_views.add_argument(
+        "--plugin-root",
+        default=None,
+        help="Override plugin root directory used to locate sql/views/*.sql.",
+    )
+    p_init_views.set_defaults(func=_cmd_init_views)
+
     return parser
+
+
+_ERROR_MAX_LINES = 20
+_ERROR_MAX_LINE_CHARS = 500
+_ERROR_SCAN_MAX_CHARS = 65_536
+# Redacts PEM/PGP private-key blocks only when sanitize.py cannot be loaded. A
+# block without its matching END line is redacted through the end of the text.
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN ([A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----.*?(?:-----END \1-----|\Z)",
+    re.DOTALL,
+)
+
+
+def _redact_error_lines(exc: BaseException) -> list[str]:
+    """Redact an error message for display while keeping its first lines apart.
+
+    Some secrets span lines (a PEM or PGP private-key block, or a credential
+    wrapped onto the next line), so the message is redacted as a whole before
+    it is split. Each line is then redacted and capped on its own, and any word
+    that redacting the message as one line would hide is masked as well. The
+    message is withheld, never printed raw, when redaction is unavailable or
+    fails.
+    """
+    if _bq_rest is not None:
+        redact = _bq_rest.redact_diagnostic
+    elif _sanitize is not None:
+        redact = _sanitize.redact_diagnostic
+    else:
+        return [f"{type(exc).__name__} (details withheld: redaction is unavailable)"]
+    try:
+        text = str(exc)
+        if _sanitize is not None:
+            text = _sanitize.sanitize_string(text, max_chars=_ERROR_SCAN_MAX_CHARS)
+        else:
+            text = _PRIVATE_KEY_BLOCK_RE.sub(
+                "[REDACTED:private-key]", text[:_ERROR_SCAN_MAX_CHARS]
+            )
+        lines = (text.splitlines() or [text])[:_ERROR_MAX_LINES]
+        whole = redact("\n".join(lines), max_chars=0)
+        out: list[str] = []
+        for line in lines:
+            words = redact(line, max_chars=_ERROR_MAX_LINE_CHARS).split()
+            out.append(" ".join(
+                word
+                if word in whole or (word.endswith("...") and word[:-3] in whole)
+                else "[REDACTED]"
+                for word in words
+            ))
+        return out
+    except Exception:
+        return [f"{type(exc).__name__} (details withheld: redaction failed)"]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2995,11 +3496,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError(_ambiguous_plugin_data_error(args.command, info["candidates"]))
         args._resolved_cfg = resolved_cfg
         return int(args.func(args))
-    except (ValueError, FileNotFoundError, OSError) as exc:
+    except KeyboardInterrupt:
         if bool(getattr(args, "json", False)):
-            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            print(json.dumps({"ok": False, "error": "interrupted by user"}, indent=2))
         else:
-            safe = "\n".join(_sanitize_terminal_text(line) for line in str(exc).splitlines())
+            print("error: interrupted by user", file=sys.stderr)
+        return 130
+    except (ValueError, FileNotFoundError, OSError, RecursionError) as exc:
+        redacted_lines = _redact_error_lines(exc)
+        redacted_err = "\n".join(redacted_lines)
+        if bool(getattr(args, "json", False)):
+            print(json.dumps({"ok": False, "error": redacted_err}, indent=2))
+        else:
+            safe = "\n".join(
+                _sanitize_terminal_text(line) for line in redacted_lines
+            )
             print(f"error: {safe}", file=sys.stderr)
         return 1
     finally:

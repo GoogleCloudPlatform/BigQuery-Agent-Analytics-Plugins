@@ -508,13 +508,21 @@ def enqueue_rows(
         rows, batch_size=batch_size, max_batch_bytes=max_batch_bytes
     )
 
-    destination_meta = {
+    destination_meta: dict[str, Any] = {
         "project": str(getattr(cfg, "gcp_project", "") or ""),
         "dataset": str(getattr(cfg, "dataset", "") or ""),
         "table": str(getattr(cfg, "table", "") or ""),
         "location": str(getattr(cfg, "location", "US") or "US"),
         "auto_create_table": bool(getattr(cfg, "auto_create_table", True)),
     }
+    if hasattr(cfg, "partition_expiration_days"):
+        raw_exp = getattr(cfg, "partition_expiration_days", None)
+        exp_days = (
+            raw_exp
+            if isinstance(raw_exp, int) and not isinstance(raw_exp, bool) and 1 <= raw_exp <= 36_500
+            else None
+        )
+        destination_meta["partition_expiration_days"] = exp_days
     dry_run = bool(getattr(cfg, "dry_run", False))
     clean_bid = ""
     if batch_id:

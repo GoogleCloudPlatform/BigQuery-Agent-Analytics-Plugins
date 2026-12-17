@@ -24,6 +24,7 @@ access token cache.
 from __future__ import annotations
 
 import dataclasses
+import errno
 import http.client
 import importlib
 import json
@@ -32,6 +33,7 @@ import re
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import threading
 import time
@@ -45,6 +47,38 @@ TOKEN_CACHE_TTL_S = 45 * 60
 DEFAULT_HTTP_TIMEOUT_S = 15.0
 DEFAULT_PER_OP_TIMEOUT_S = 10.0
 MAX_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB safety cap
+MAX_PARTITION_EXPIRATION_DAYS = 36_500
+_MS_PER_DAY = 86_400_000
+_UNSET: Any = object()
+_MAX_VIEW_SQL_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap for SQL templates
+
+# Canonical Antigravity BigQuery views in strict dependency order:
+# (view_name, sql_filename, deploy_in_raw_dataset)
+CANONICAL_VIEW_SPECS: tuple[tuple[str, str, bool], ...] = (
+    ("v_antigravity_events_dedup", "v_antigravity_events_dedup.sql", True),
+    ("v_antigravity_daily_usage_by_project", "v_antigravity_daily_usage_by_project.sql", False),
+    ("v_antigravity_daily_usage_by_model", "v_antigravity_daily_usage_by_model.sql", False),
+    ("v_antigravity_daily_usage_by_user", "v_antigravity_daily_usage_by_user.sql", False),
+    ("v_antigravity_tool_health", "v_antigravity_tool_health.sql", False),
+)
+
+_GCP_PROJECT_ID_RE = re.compile(
+    r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+:)?"
+    r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\Z",
+    re.ASCII,
+)
+_BQ_DATASET_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,1024}\Z", re.ASCII)
+_BQ_TABLE_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,1023}\Z", re.ASCII)
+_SQL_PLACEHOLDER_RE = re.compile(r"\{(PROJECT|RAW_DATASET|DATASET|TABLE)\}")
+_UNRESOLVED_PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost"})
+# Visible US-ASCII VCHARs only (RFC 6750 / RFC 9110 header-value safe):
+# rejects CR, LF, NUL, spaces, tabs, control chars, and non-ASCII chars.
+_BEARER_TOKEN_RE = re.compile(r"^[\x21-\x7e]+\Z", re.ASCII)
+# A table etag echoed back in an If-Match header must be the same kind of
+# visible US-ASCII header value (RFC 9110 entity-tag characters).
+_ETAG_RE = re.compile(r"^[\x21-\x7e]{1,1024}\Z", re.ASCII)
 
 # Reasons BigQuery returns when the caller should retry later rather than
 # quarantining rows into dead-letter storage.
@@ -325,6 +359,9 @@ class InsertOutcome:
     rejected_rows: dict[int, str] = dataclasses.field(default_factory=dict)
     retry_rows: set[int] = dataclasses.field(default_factory=set)
     status_code: int = 0
+    # True only when this call created the table (``tables.insert`` returned
+    # 2xx). An HTTP 409 "already exists" response is ``kind="ok"`` but False.
+    table_created: bool = False
 
 
 def _remaining_or_raise(deadline: float, triggered: bool) -> float:
@@ -641,14 +678,42 @@ def build_insert_all_body(rows: Sequence[Mapping[str, Any]]) -> bytes:
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+def _validate_partition_expiration_days(
+    partition_expiration_days: int | None,
+) -> int | None:
+    if partition_expiration_days is None:
+        return None
+    if isinstance(partition_expiration_days, bool) or not isinstance(
+        partition_expiration_days, int
+    ):
+        raise ValueError(
+            "partition_expiration_days must be an integer in "
+            f"1..{MAX_PARTITION_EXPIRATION_DAYS}"
+        )
+    if (
+        partition_expiration_days < 1
+        or partition_expiration_days > MAX_PARTITION_EXPIRATION_DAYS
+    ):
+        raise ValueError(
+            "partition_expiration_days must be an integer in "
+            f"1..{MAX_PARTITION_EXPIRATION_DAYS}"
+        )
+    return partition_expiration_days
+
+
 def build_create_table_body(
     gcp_project: str,
     dataset: str,
     table: str,
     *,
     table_schema: Mapping[str, Any] | None = None,
+    partition_expiration_days: int | None = None,
 ) -> bytes:
     """Build a BigQuery REST v2 ``tables.insert`` payload for ``agent_events`` v2."""
+    exp_days = _validate_partition_expiration_days(partition_expiration_days)
+    time_partitioning: dict[str, Any] = {"type": "DAY", "field": "timestamp"}
+    if exp_days is not None:
+        time_partitioning["expirationMs"] = str(exp_days * _MS_PER_DAY)
     payload = {
         "tableReference": {
             "projectId": gcp_project,
@@ -656,7 +721,7 @@ def build_create_table_body(
             "tableId": table,
         },
         "schema": dict(table_schema) if table_schema is not None else _get_table_schema(),
-        "timePartitioning": {"type": "DAY", "field": "timestamp"},
+        "timePartitioning": time_partitioning,
         "clustering": {"fields": ["event_type", "agent", "user_id"]},
         "description": (
             "BigQuery Agent Analytics events written by the "
@@ -860,6 +925,77 @@ def _decode_process_output(raw: bytes | str | None) -> str:
     return data.decode("utf-8-sig", errors="replace")
 
 
+def _validate_bearer_token(
+    token: Any, *, exc_cls: type[Exception] = TokenError
+) -> str:
+    """Validate a Bearer token before caching or Authorization header construction.
+
+    Never echoes the raw token value in error messages so opaque or malformed
+    credentials containing CR/LF or control characters cannot leak into logs.
+    """
+    if not isinstance(token, str) or not token or not _BEARER_TOKEN_RE.match(token):
+        raise exc_cls(
+            "Invalid OAuth access token (contains disallowed whitespace, "
+            "control, or non-ASCII characters)"
+        )
+    return token
+
+
+def _validate_view_mutation_response(
+    parsed: dict[str, Any] | None,
+    *,
+    expected_project: str,
+    expected_dataset: str,
+    expected_view: str,
+    operation: str,
+    status: int,
+) -> str | None:
+    """Validate a 2xx BigQuery ``tables.insert`` / ``tables.patch`` JSON body.
+
+    Returns a descriptive error string when the body is empty, carries an error
+    payload, or lacks a ``VIEW`` type and a complete, matching
+    ``tableReference`` (``projectId``, ``datasetId``, ``tableId``); returns
+    ``None`` when valid. A partial 2xx body never counts as success.
+    """
+    if not parsed or "error" in parsed:
+        return f"HTTP {status} with invalid {operation} response body"
+    kind = parsed.get("kind")
+    if kind is not None and kind != "bigquery#table":
+        return (
+            f"HTTP {status} with invalid {operation} response body "
+            "(unexpected resource kind)"
+        )
+    table_ref = parsed.get("tableReference")
+    if not isinstance(table_ref, dict):
+        return (
+            f"HTTP {status} with invalid {operation} response body "
+            "(missing tableReference metadata)"
+        )
+    for key, expected in (
+        ("tableId", expected_view),
+        ("datasetId", expected_dataset),
+        ("projectId", expected_project),
+    ):
+        value = table_ref.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return (
+                f"HTTP {status} with invalid {operation} response body "
+                f"(missing tableReference.{key})"
+            )
+        if value.lower() != expected.lower():
+            return (
+                f"HTTP {status} with invalid {operation} response body "
+                f"(tableReference.{key} mismatch)"
+            )
+    resp_type = parsed.get("type")
+    if not isinstance(resp_type, str) or resp_type.upper() != "VIEW":
+        return (
+            f"HTTP {status} with invalid {operation} response body "
+            "(expected VIEW resource type)"
+        )
+    return None
+
+
 class TokenProvider:
     """In-memory bearer token resolver with a 45-minute cache TTL.
 
@@ -912,7 +1048,7 @@ class TokenProvider:
         with self._lock:
             if not force_refresh and self._cached_token and now < self._expires_at:
                 return self._cached_token
-        token = self._fetch_fresh_token()
+        token = _validate_bearer_token(self._fetch_fresh_token(), exc_cls=TokenError)
         with self._lock:
             self._cached_token = token
             self._expires_at = time.monotonic() + self._token_ttl_s
@@ -1076,11 +1212,15 @@ class BigQueryRestClient:
         per_op_timeout_s: float | None = None,
         ssl_context: ssl.SSLContext | None = None,
         env: Mapping[str, str] | None = None,
+        partition_expiration_days: int | None = None,
     ) -> None:
         self.api_base = resolve_api_base(api_base=api_base, env=env)
         self.http_timeout_s = max(0.05, float(http_timeout_s))
         self.per_op_timeout_s = per_op_timeout_s
         self.ssl_context = ssl_context
+        self.partition_expiration_days = _validate_partition_expiration_days(
+            partition_expiration_days
+        )
         self.token_provider = token_provider or TokenProvider(
             env=env, http_timeout_s=self.http_timeout_s
         )
@@ -1118,6 +1258,7 @@ class BigQueryRestClient:
             api_base=resolve_api_base(cfg, api_base=api_base, env=env),
             http_timeout_s=timeout,
             env=env,
+            partition_expiration_days=getattr(cfg, "partition_expiration_days", None),
         )
 
     def _authed_request(
@@ -1127,11 +1268,14 @@ class BigQueryRestClient:
         *,
         body: bytes | None = None,
         token: str,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> HttpResponse:
-        headers = {
-            "Authorization": f"Bearer {token}",
+        safe_token = _validate_bearer_token(token, exc_cls=TransportError)
+        headers = dict(extra_headers or {})
+        headers.update({
+            "Authorization": f"Bearer {safe_token}",
             "Accept": "application/json",
-        }
+        })
         if body is not None:
             headers["Content-Type"] = "application/json; charset=utf-8"
         return http_request(
@@ -1152,11 +1296,21 @@ class BigQueryRestClient:
         *,
         token: str,
         table_schema: Mapping[str, Any] | None = None,
+        partition_expiration_days: Any = _UNSET,
     ) -> tuple[InsertOutcome, str]:
         """Attempt ``tables.insert``; returns ``(outcome, active_token)``."""
+        eff_exp = (
+            self.partition_expiration_days
+            if partition_expiration_days is _UNSET
+            else _validate_partition_expiration_days(partition_expiration_days)
+        )
         url = tables_url(gcp_project, dataset, api_base=self.api_base)
         body = build_create_table_body(
-            gcp_project, dataset, table, table_schema=table_schema
+            gcp_project,
+            dataset,
+            table,
+            table_schema=table_schema,
+            partition_expiration_days=eff_exp,
         )
         active_token = token
         for auth_attempt in range(2):
@@ -1170,7 +1324,14 @@ class BigQueryRestClient:
                     ),
                     active_token,
                 )
-            if 200 <= resp.status < 300 or resp.status == 409:
+            if 200 <= resp.status < 300:
+                return (
+                    InsertOutcome(
+                        kind="ok", status_code=resp.status, table_created=True
+                    ),
+                    active_token,
+                )
+            if resp.status == 409:
                 return InsertOutcome(kind="ok", status_code=resp.status), active_token
             if resp.status == 401 and auth_attempt == 0:
                 self.token_provider.invalidate()
@@ -1206,6 +1367,35 @@ class BigQueryRestClient:
             active_token,
         )
 
+    def ensure_table(
+        self,
+        gcp_project: str,
+        dataset: str,
+        table: str,
+        *,
+        table_schema: Mapping[str, Any] | None = None,
+        partition_expiration_days: Any = _UNSET,
+    ) -> InsertOutcome:
+        """Create ``agent_events`` table if absent (treats HTTP 409 as ok)."""
+        eff_exp = (
+            self.partition_expiration_days
+            if partition_expiration_days is _UNSET
+            else _validate_partition_expiration_days(partition_expiration_days)
+        )
+        try:
+            token = self.token_provider.get_token()
+        except TokenError as exc:
+            return InsertOutcome(kind="retry", message=redact_diagnostic(str(exc), 1000))
+        outcome, _ = self._create_table(
+            gcp_project,
+            dataset,
+            table,
+            token=token,
+            table_schema=table_schema,
+            partition_expiration_days=eff_exp,
+        )
+        return outcome
+
     def insert_rows(
         self,
         gcp_project: str,
@@ -1215,8 +1405,19 @@ class BigQueryRestClient:
         *,
         auto_create_table: bool = True,
         table_schema: Mapping[str, Any] | None = None,
+        partition_expiration_days: Any = _UNSET,
     ) -> InsertOutcome:
-        """Stream rows via ``tabledata.insertAll`` with 401 refresh and 404 auto-create."""
+        """Stream rows via ``tabledata.insertAll`` with 401 refresh and 404 auto-create.
+
+        An explicit ``partition_expiration_days`` is validated up front (even for
+        an empty batch) so a bad value fails fast instead of only when a table
+        happens to be auto-created. The returned outcome has
+        ``table_created=True`` when this call created the table.
+        """
+        if partition_expiration_days is not _UNSET:
+            partition_expiration_days = _validate_partition_expiration_days(
+                partition_expiration_days
+            )
         if not rows:
             return InsertOutcome(kind="ok", status_code=200)
         try:
@@ -1229,49 +1430,63 @@ class BigQueryRestClient:
 
         refreshed_auth = False
         created_table = False
+        table_created = False
+
+        def _finish(result: InsertOutcome) -> InsertOutcome:
+            if table_created and not result.table_created:
+                return dataclasses.replace(result, table_created=True)
+            return result
 
         while True:
             try:
                 resp = self._authed_request("POST", url, body=body, token=token)
             except TransportError as exc:
-                return InsertOutcome(
-                    kind="retry", message=redact_diagnostic(str(exc), 1000)
+                return _finish(
+                    InsertOutcome(kind="retry", message=redact_diagnostic(str(exc), 1000))
                 )
 
             outcome = classify_insert_response(resp, row_count=len(rows))
 
             if outcome.kind == "auth":
                 if refreshed_auth:
-                    return InsertOutcome(
-                        kind="retry", message=outcome.message, status_code=401
+                    return _finish(
+                        InsertOutcome(
+                            kind="retry", message=outcome.message, status_code=401
+                        )
                     )
                 refreshed_auth = True
                 self.token_provider.invalidate()
                 try:
                     token = self.token_provider.get_token(force_refresh=True)
                 except TokenError as exc:
-                    return InsertOutcome(
-                        kind="retry",
-                        message=redact_diagnostic(str(exc), 1000),
-                        status_code=401,
+                    return _finish(
+                        InsertOutcome(
+                            kind="retry",
+                            message=redact_diagnostic(str(exc), 1000),
+                            status_code=401,
+                        )
                     )
                 continue
 
             if outcome.kind == "not_found":
                 if outcome.dataset_missing or not auto_create_table:
-                    return InsertOutcome(
-                        kind="rejected",
-                        message=outcome.message,
-                        dataset_missing=outcome.dataset_missing,
-                        status_code=404,
+                    return _finish(
+                        InsertOutcome(
+                            kind="rejected",
+                            message=outcome.message,
+                            dataset_missing=outcome.dataset_missing,
+                            status_code=404,
+                        )
                     )
                 if created_table:
                     # Newly created tables can lag briefly in BigQuery streaming
                     # metadata; keep rows in spool for backoff retry.
-                    return InsertOutcome(
-                        kind="retry",
-                        message=outcome.message,
-                        status_code=404,
+                    return _finish(
+                        InsertOutcome(
+                            kind="retry",
+                            message=outcome.message,
+                            status_code=404,
+                        )
                     )
                 created_table = True
                 create_outcome, token = self._create_table(
@@ -1280,12 +1495,14 @@ class BigQueryRestClient:
                     table,
                     token=token,
                     table_schema=table_schema,
+                    partition_expiration_days=partition_expiration_days,
                 )
                 if create_outcome.kind == "ok":
+                    table_created = bool(create_outcome.table_created)
                     continue
                 return create_outcome
 
-            return outcome
+            return _finish(outcome)
 
     def check_access(
         self, gcp_project: str, dataset: str, table: str
@@ -1335,3 +1552,1096 @@ class BigQueryRestClient:
         except TransportError as exc:
             result["error"] = redact_diagnostic(str(exc), 500)
         return result
+
+    def _authed_request_with_refresh(
+        self,
+        method: str,
+        url: str,
+        *,
+        body: bytes | None = None,
+        token: str,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> tuple[HttpResponse, str]:
+        """Execute an authenticated request, refreshing the token once on HTTP 401."""
+        active_token = token
+        resp = self._authed_request(
+            method, url, body=body, token=active_token, extra_headers=extra_headers
+        )
+        if resp.status == 401:
+            self.token_provider.invalidate()
+            active_token = self.token_provider.get_token(force_refresh=True)
+            resp = self._authed_request(
+                method, url, body=body, token=active_token, extra_headers=extra_headers
+            )
+        return resp, active_token
+
+    def create_or_update_view(
+        self,
+        gcp_project: str,
+        dataset: str,
+        view_name: str,
+        query: str,
+        *,
+        description: str = "",
+        source_file: str = "",
+        token: str | None = None,
+    ) -> tuple[ViewApplyResult, str]:
+        """Create a BigQuery Standard SQL view or update an existing VIEW in place.
+
+        Refuses to overwrite non-VIEW resources (such as a base TABLE) on HTTP 409.
+        """
+        gcp_project = validate_gcp_project(gcp_project)
+        dataset = validate_dataset_id(dataset, label="dataset")
+        view_name = validate_view_id(view_name, label="view_name")
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError(f"View query for {view_name} must be a non-empty string")
+        _validate_view_api_base(self.api_base)
+
+        full_id = f"{gcp_project}.{dataset}.{view_name}"
+        active_token = token or ""
+        if not active_token:
+            try:
+                active_token = self.token_provider.get_token()
+            except TokenError as exc:
+                return (
+                    ViewApplyResult(
+                        name=view_name,
+                        dataset=dataset,
+                        full_id=full_id,
+                        source_file=source_file,
+                        status="error",
+                        description=description,
+                        query_chars=len(query),
+                        error=redact_diagnostic(str(exc), 1000),
+                    ),
+                    "",
+                )
+
+        create_url = tables_url(gcp_project, dataset, api_base=self.api_base)
+        create_body = build_create_view_body(
+            gcp_project, dataset, view_name, query, description=description
+        )
+        try:
+            resp, active_token = self._authed_request_with_refresh(
+                "POST", create_url, body=create_body, token=active_token
+            )
+        except (TransportError, TokenError) as exc:
+            return (
+                ViewApplyResult(
+                    name=view_name,
+                    dataset=dataset,
+                    full_id=full_id,
+                    source_file=source_file,
+                    status="error",
+                    description=description,
+                    query_chars=len(query),
+                    error=redact_diagnostic(str(exc), 1000),
+                ),
+                active_token,
+            )
+
+        if 200 <= resp.status < 300:
+            parsed = _parse_json_object(resp.text)
+            invalid_reason = _validate_view_mutation_response(
+                parsed,
+                expected_project=gcp_project,
+                expected_dataset=dataset,
+                expected_view=view_name,
+                operation="tables.insert",
+                status=resp.status,
+            )
+            if invalid_reason is not None:
+                return (
+                    ViewApplyResult(
+                        name=view_name,
+                        dataset=dataset,
+                        full_id=full_id,
+                        source_file=source_file,
+                        status="error",
+                        description=description,
+                        query_chars=len(query),
+                        error=invalid_reason,
+                        status_code=resp.status,
+                    ),
+                    active_token,
+                )
+            return (
+                ViewApplyResult(
+                    name=view_name,
+                    dataset=dataset,
+                    full_id=full_id,
+                    source_file=source_file,
+                    status="created",
+                    description=description,
+                    query_chars=len(query),
+                    status_code=resp.status,
+                ),
+                active_token,
+            )
+
+        if resp.status != 409:
+            return (
+                ViewApplyResult(
+                    name=view_name,
+                    dataset=dataset,
+                    full_id=full_id,
+                    source_file=source_file,
+                    status="error",
+                    description=description,
+                    query_chars=len(query),
+                    error=format_api_error(resp.status, resp.text),
+                    status_code=resp.status,
+                ),
+                active_token,
+            )
+
+        # HTTP 409 ALREADY_EXISTS: inspect existing resource first and refuse to
+        # overwrite anything that is not a VIEW (e.g., base TABLE).
+        item_url = table_url(gcp_project, dataset, view_name, api_base=self.api_base)
+        try:
+            get_resp, active_token = self._authed_request_with_refresh(
+                "GET", item_url, token=active_token
+            )
+        except (TransportError, TokenError) as exc:
+            return (
+                ViewApplyResult(
+                    name=view_name,
+                    dataset=dataset,
+                    full_id=full_id,
+                    source_file=source_file,
+                    status="error",
+                    description=description,
+                    query_chars=len(query),
+                    error=redact_diagnostic(str(exc), 1000),
+                ),
+                active_token,
+            )
+
+        if not (200 <= get_resp.status < 300):
+            return (
+                ViewApplyResult(
+                    name=view_name,
+                    dataset=dataset,
+                    full_id=full_id,
+                    source_file=source_file,
+                    status="error",
+                    description=description,
+                    query_chars=len(query),
+                    error=format_api_error(get_resp.status, get_resp.text),
+                    status_code=get_resp.status,
+                ),
+                active_token,
+            )
+
+        existing = _parse_json_object(get_resp.text)
+        if existing is None or "error" in existing:
+            return (
+                ViewApplyResult(
+                    name=view_name,
+                    dataset=dataset,
+                    full_id=full_id,
+                    source_file=source_file,
+                    status="error",
+                    description=description,
+                    query_chars=len(query),
+                    error=(
+                        f"HTTP {get_resp.status} with invalid tables.get response body"
+                    ),
+                    status_code=get_resp.status,
+                ),
+                active_token,
+            )
+
+        existing_type = existing.get("type")
+        if not isinstance(existing_type, str) or existing_type.upper() != "VIEW":
+            type_label = (
+                redact_diagnostic(str(existing_type), 64)
+                if existing_type is not None and str(existing_type).strip()
+                else "UNKNOWN"
+            )
+            return (
+                ViewApplyResult(
+                    name=view_name,
+                    dataset=dataset,
+                    full_id=full_id,
+                    source_file=source_file,
+                    status="error",
+                    description=description,
+                    query_chars=len(query),
+                    error=(
+                        f"Refusing to overwrite existing BigQuery resource {full_id} "
+                        f"of type {type_label} (expected VIEW)"
+                    ),
+                    status_code=409,
+                ),
+                active_token,
+            )
+
+        # Make the PATCH conditional on the VIEW version inspected above, so a
+        # concurrent replacement or edit fails with HTTP 412 instead of being
+        # overwritten.
+        etag = existing.get("etag")
+        patch_headers: dict[str, str] = {}
+        if etag is not None and etag != "":
+            if not isinstance(etag, str) or not _ETAG_RE.match(etag):
+                return (
+                    ViewApplyResult(
+                        name=view_name,
+                        dataset=dataset,
+                        full_id=full_id,
+                        source_file=source_file,
+                        status="error",
+                        description=description,
+                        query_chars=len(query),
+                        error=(
+                            f"Refusing to update existing BigQuery view {full_id}: "
+                            "tables.get returned an invalid etag"
+                        ),
+                        status_code=409,
+                    ),
+                    active_token,
+                )
+            patch_headers["If-Match"] = etag
+
+        patch_body = build_patch_view_body(query, description=description)
+        try:
+            patch_resp, active_token = self._authed_request_with_refresh(
+                "PATCH",
+                item_url,
+                body=patch_body,
+                token=active_token,
+                extra_headers=patch_headers,
+            )
+        except (TransportError, TokenError) as exc:
+            return (
+                ViewApplyResult(
+                    name=view_name,
+                    dataset=dataset,
+                    full_id=full_id,
+                    source_file=source_file,
+                    status="error",
+                    description=description,
+                    query_chars=len(query),
+                    error=redact_diagnostic(str(exc), 1000),
+                ),
+                active_token,
+            )
+
+        if 200 <= patch_resp.status < 300:
+            parsed_patch = _parse_json_object(patch_resp.text)
+            invalid_patch_reason = _validate_view_mutation_response(
+                parsed_patch,
+                expected_project=gcp_project,
+                expected_dataset=dataset,
+                expected_view=view_name,
+                operation="tables.patch",
+                status=patch_resp.status,
+            )
+            if invalid_patch_reason is not None:
+                return (
+                    ViewApplyResult(
+                        name=view_name,
+                        dataset=dataset,
+                        full_id=full_id,
+                        source_file=source_file,
+                        status="error",
+                        description=description,
+                        query_chars=len(query),
+                        error=invalid_patch_reason,
+                        status_code=patch_resp.status,
+                    ),
+                    active_token,
+                )
+            return (
+                ViewApplyResult(
+                    name=view_name,
+                    dataset=dataset,
+                    full_id=full_id,
+                    source_file=source_file,
+                    status="updated",
+                    description=description,
+                    query_chars=len(query),
+                    status_code=patch_resp.status,
+                ),
+                active_token,
+            )
+
+        return (
+            ViewApplyResult(
+                name=view_name,
+                dataset=dataset,
+                full_id=full_id,
+                source_file=source_file,
+                status="error",
+                description=description,
+                query_chars=len(query),
+                error=format_api_error(patch_resp.status, patch_resp.text),
+                status_code=patch_resp.status,
+            ),
+            active_token,
+        )
+
+    def init_views(self, views: Sequence[RenderedView]) -> list[ViewApplyResult]:
+        """Deploy rendered views in strict dependency order, stopping on first error."""
+        if not views:
+            return []
+        _validate_view_api_base(self.api_base)
+        try:
+            active_token = self.token_provider.get_token()
+        except TokenError as exc:
+            first = views[0]
+            return [
+                ViewApplyResult(
+                    name=first.name,
+                    dataset=first.dataset,
+                    full_id=first.full_id,
+                    source_file=first.source_file,
+                    status="error",
+                    description=first.description,
+                    query_chars=len(first.query),
+                    error=redact_diagnostic(str(exc), 1000),
+                )
+            ]
+
+        results: list[ViewApplyResult] = []
+        for view in views:
+            res, active_token = self.create_or_update_view(
+                view.gcp_project,
+                view.dataset,
+                view.name,
+                view.query,
+                description=view.description,
+                source_file=view.source_file,
+                token=active_token,
+            )
+            results.append(res)
+            if res.status == "error":
+                break
+        return results
+
+
+def validate_gcp_project(value: Any, *, label: str = "gcp_project") -> str:
+    """Validate a GCP project ID (standard or domain-scoped) strictly."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Invalid {label}: must be a non-empty GCP project ID")
+    if len(value) > 128 or not _GCP_PROJECT_ID_RE.match(value):
+        raise ValueError(
+            f"Invalid {label} {redact_diagnostic(value, 80)!r}: "
+            "must be a valid GCP project ID (lowercase letters, digits, hyphens, "
+            "and optional 'domain:' prefix)"
+        )
+    return value
+
+
+def validate_dataset_id(value: Any, *, label: str = "dataset") -> str:
+    """Validate a BigQuery dataset ID (ASCII letters, digits, and underscores)."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Invalid {label}: must be a non-empty BigQuery dataset ID")
+    if not _BQ_DATASET_ID_RE.match(value):
+        raise ValueError(
+            f"Invalid {label} {redact_diagnostic(value, 80)!r}: "
+            "BigQuery dataset IDs may contain only ASCII letters, digits, and underscores (1-1024 chars)"
+        )
+    return value
+
+
+def validate_table_id(value: Any, *, label: str = "table") -> str:
+    """Validate a BigQuery table or view ID (ASCII letters, digits, underscores, hyphens)."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"Invalid {label}: must be a non-empty BigQuery table ID")
+    if not _BQ_TABLE_ID_RE.match(value):
+        raise ValueError(
+            f"Invalid {label} {redact_diagnostic(value, 80)!r}: "
+            "BigQuery table/view IDs must start with an ASCII letter, digit, or underscore "
+            "and contain only ASCII letters, digits, underscores, and hyphens (1-1024 chars)"
+        )
+    return value
+
+
+def validate_view_id(value: Any, *, label: str = "view_name") -> str:
+    """Validate a BigQuery view ID."""
+    return validate_table_id(value, label=label)
+
+
+def _validate_view_api_base(api_base: str) -> None:
+    """Enforce HTTPS for remote BigQuery endpoints (allowing loopback HTTP for tests)."""
+    parsed = urlsplit(api_base)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise TransportError("BigQuery API base URL is missing a hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise TransportError(
+            "BigQuery API base URL must not contain userinfo or credentials"
+        )
+    if parsed.query or parsed.fragment or "?" in api_base or "#" in api_base:
+        raise TransportError(
+            "BigQuery API base URL must not contain a query string or fragment"
+        )
+    if scheme == "https":
+        return
+    if scheme == "http" and host in _LOOPBACK_HOSTS:
+        return
+    raise TransportError(
+        f"Refusing insecure non-HTTPS BigQuery API base URL scheme {scheme!r} for host {host!r}"
+    )
+
+
+def build_create_view_body(
+    gcp_project: str,
+    dataset: str,
+    view_name: str,
+    query: str,
+    *,
+    description: str = "",
+) -> bytes:
+    """Build a BigQuery REST v2 ``tables.insert`` JSON payload for a Standard SQL view."""
+    payload: dict[str, Any] = {
+        "tableReference": {
+            "projectId": gcp_project,
+            "datasetId": dataset,
+            "tableId": view_name,
+        },
+        "view": {
+            "query": query,
+            "useLegacySql": False,
+        },
+    }
+    if description:
+        payload["description"] = description
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def build_patch_view_body(
+    query: str,
+    *,
+    description: str = "",
+) -> bytes:
+    """Build a BigQuery REST v2 ``tables.patch`` JSON payload for updating a view."""
+    payload: dict[str, Any] = {
+        "view": {
+            "query": query,
+            "useLegacySql": False,
+        },
+    }
+    if description:
+        payload["description"] = description
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+@dataclasses.dataclass(frozen=True)
+class RenderedView:
+    """Validated, placeholder-resolved BigQuery view definition."""
+
+    name: str
+    gcp_project: str
+    dataset: str
+    source_file: str
+    description: str
+    query: str
+
+    @property
+    def full_id(self) -> str:
+        return f"{self.gcp_project}.{self.dataset}.{self.name}"
+
+
+@dataclasses.dataclass(frozen=True)
+class ViewApplyResult:
+    """Per-view outcome from ``init-views`` dry-run or BigQuery REST deployment."""
+
+    name: str
+    dataset: str
+    full_id: str
+    source_file: str
+    status: str  # "created" | "updated" | "planned" | "error"
+    description: str = ""
+    query_chars: int = 0
+    error: str = ""
+    status_code: int = 0
+
+
+def _skip_ws_and_sql_comments(sql: str, idx: int) -> int:
+    n = len(sql)
+    while idx < n:
+        ch = sql[idx]
+        if ch.isspace():
+            idx += 1
+            continue
+        if ch == "#":
+            nl = sql.find("\n", idx + 1)
+            idx = n if nl == -1 else nl + 1
+            continue
+        if ch == "-" and idx + 1 < n and sql[idx + 1] == "-":
+            nl = sql.find("\n", idx + 2)
+            idx = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and idx + 1 < n and sql[idx + 1] == "*":
+            end = sql.find("*/", idx + 2)
+            if end == -1:
+                raise ValueError("Unterminated block comment in SQL view template")
+            idx = end + 2
+            continue
+        break
+    return idx
+
+
+def _read_sql_word(sql: str, idx: int) -> tuple[str, int]:
+    n = len(sql)
+    start = idx
+    if idx < n and (sql[idx].isalpha() or sql[idx] == "_"):
+        idx += 1
+        while idx < n and (sql[idx].isalnum() or sql[idx] == "_"):
+            idx += 1
+    return sql[start:idx], idx
+
+
+def _parse_sql_quoted_string(sql: str, start: int) -> tuple[str, int]:
+    quote_ch = sql[start]
+    if quote_ch not in ("'", '"'):
+        raise ValueError(f"Expected SQL string literal at offset {start}")
+    n = len(sql)
+    out: list[str] = []
+    triple = quote_ch * 3
+    if sql[start : start + 3] == triple:
+        i = start + 3
+        while i < n:
+            if sql[i : i + 3] == triple:
+                return "".join(out), i + 3
+            ch = sql[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = sql[i + 1]
+                if nxt == quote_ch:
+                    out.append(quote_ch)
+                elif nxt == "\\":
+                    out.append("\\")
+                elif nxt == "n":
+                    out.append("\n")
+                elif nxt == "t":
+                    out.append("\t")
+                elif nxt == "r":
+                    out.append("\r")
+                else:
+                    out.append("\\" + nxt)
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+        raise ValueError("Unterminated triple-quoted string literal in SQL view template")
+
+    i = start + 1
+    while i < n:
+        ch = sql[i]
+        if ch == quote_ch:
+            if i + 1 < n and sql[i + 1] == quote_ch:
+                out.append(quote_ch)
+                i += 2
+                continue
+            return "".join(out), i + 1
+        if ch == "\\" and i + 1 < n:
+            nxt = sql[i + 1]
+            if nxt == quote_ch:
+                out.append(quote_ch)
+            elif nxt == "\\":
+                out.append("\\")
+            elif nxt == "n":
+                out.append("\n")
+            elif nxt == "t":
+                out.append("\t")
+            elif nxt == "r":
+                out.append("\r")
+            else:
+                out.append("\\" + nxt)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    raise ValueError("Unterminated string literal in SQL view template")
+
+
+def _parse_options_description(sql: str, open_paren_idx: int) -> tuple[str, int]:
+    """Parse ``OPTIONS (...)``, returning ``(description, index_after_closing_paren)``."""
+    if open_paren_idx >= len(sql) or sql[open_paren_idx] != "(":
+        raise ValueError("Expected '(' after OPTIONS in SQL view template")
+    idx = open_paren_idx + 1
+    n = len(sql)
+    depth = 1
+    description = ""
+    while idx < n and depth > 0:
+        idx = _skip_ws_and_sql_comments(sql, idx)
+        if idx >= n:
+            break
+        ch = sql[idx]
+        if ch == "(":
+            depth += 1
+            idx += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            _, idx = _parse_sql_quoted_string(sql, idx)
+            continue
+        if depth == 1 and (ch.isalpha() or ch == "_"):
+            word, next_idx = _read_sql_word(sql, idx)
+            idx = _skip_ws_and_sql_comments(sql, next_idx)
+            if word.lower() == "description" and idx < n and sql[idx] == "=":
+                idx = _skip_ws_and_sql_comments(sql, idx + 1)
+                if idx >= n or sql[idx] not in ("'", '"'):
+                    raise ValueError(
+                        "OPTIONS description value must be a quoted string literal"
+                    )
+                description, idx = _parse_sql_quoted_string(sql, idx)
+                continue
+            continue
+        idx += 1
+    if depth != 0:
+        raise ValueError("Unterminated OPTIONS (...) block in SQL view template")
+    return description, idx
+
+
+def _strip_trailing_semicolon_and_assert_single_statement(query: str) -> str:
+    """Strip one optional trailing top-level ``;`` (even before trailing comments)
+    and reject multi-statement SQL bodies."""
+    n = len(query)
+    idx = 0
+    while idx < n:
+        ch = query[idx]
+        if ch == "#":
+            nl = query.find("\n", idx + 1)
+            idx = n if nl == -1 else nl + 1
+            continue
+        if ch == "-" and idx + 1 < n and query[idx + 1] == "-":
+            nl = query.find("\n", idx + 2)
+            idx = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and idx + 1 < n and query[idx + 1] == "*":
+            end = query.find("*/", idx + 2)
+            if end == -1:
+                raise ValueError("Unterminated block comment in SQL view query")
+            idx = end + 2
+            continue
+        if ch in ("'", '"'):
+            _, idx = _parse_sql_quoted_string(query, idx)
+            continue
+        if ch == "`":
+            end = query.find("`", idx + 1)
+            if end == -1:
+                raise ValueError("Unterminated backtick identifier in SQL view query")
+            idx = end + 1
+            continue
+        if ch == ";":
+            after_semi = _skip_ws_and_sql_comments(query, idx + 1)
+            if after_semi < n:
+                raise ValueError(
+                    "SQL view query must contain a single SELECT/WITH statement"
+                )
+            return query[:idx].rstrip()
+        idx += 1
+    return query.strip()
+
+
+def _assert_single_sql_statement(query: str) -> None:
+    """Reject multi-statement SQL bodies (unquoted/uncommented semicolons)."""
+    n = len(query)
+    idx = 0
+    while idx < n:
+        ch = query[idx]
+        if ch == "#":
+            nl = query.find("\n", idx + 1)
+            idx = n if nl == -1 else nl + 1
+            continue
+        if ch == "-" and idx + 1 < n and query[idx + 1] == "-":
+            nl = query.find("\n", idx + 2)
+            idx = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and idx + 1 < n and query[idx + 1] == "*":
+            end = query.find("*/", idx + 2)
+            if end == -1:
+                raise ValueError("Unterminated block comment in SQL view query")
+            idx = end + 2
+            continue
+        if ch in ("'", '"'):
+            _, idx = _parse_sql_quoted_string(query, idx)
+            continue
+        if ch == "`":
+            end = query.find("`", idx + 1)
+            if end == -1:
+                raise ValueError("Unterminated backtick identifier in SQL view query")
+            idx = end + 1
+            continue
+        if ch == ";":
+            raise ValueError("SQL view query must contain a single SELECT/WITH statement")
+        idx += 1
+
+
+def parse_view_sql_template(
+    raw_sql: str, *, expected_view_name: str | None = None
+) -> tuple[str, str]:
+    """Extract ``(description, query_template)`` from a ``CREATE OR REPLACE VIEW`` DDL file."""
+    if not isinstance(raw_sql, str) or not raw_sql.strip():
+        raise ValueError("SQL view template is empty")
+    sql = raw_sql.replace("\r\n", "\n").replace("\r", "\n")
+    idx = _skip_ws_and_sql_comments(sql, 0)
+
+    word, idx = _read_sql_word(sql, idx)
+    if word.upper() != "CREATE":
+        raise ValueError("SQL view template must begin with CREATE [OR REPLACE] VIEW")
+    idx = _skip_ws_and_sql_comments(sql, idx)
+
+    word, idx = _read_sql_word(sql, idx)
+    if word.upper() == "OR":
+        idx = _skip_ws_and_sql_comments(sql, idx)
+        word, idx = _read_sql_word(sql, idx)
+        if word.upper() != "REPLACE":
+            raise ValueError("Expected REPLACE after CREATE OR in SQL view template")
+        idx = _skip_ws_and_sql_comments(sql, idx)
+        word, idx = _read_sql_word(sql, idx)
+    if word.upper() != "VIEW":
+        raise ValueError("Expected VIEW keyword in SQL view template")
+    idx = _skip_ws_and_sql_comments(sql, idx)
+
+    # Optional IF NOT EXISTS
+    peek_word, after_peek = _read_sql_word(sql, idx)
+    if peek_word.upper() == "IF":
+        idx = _skip_ws_and_sql_comments(sql, after_peek)
+        w2, idx = _read_sql_word(sql, idx)
+        idx = _skip_ws_and_sql_comments(sql, idx)
+        w3, idx = _read_sql_word(sql, idx)
+        if w2.upper() != "NOT" or w3.upper() != "EXISTS":
+            raise ValueError("Invalid IF NOT EXISTS clause in SQL view template")
+        idx = _skip_ws_and_sql_comments(sql, idx)
+
+    # Target view identifier (backticked or unquoted)
+    if idx >= len(sql):
+        raise ValueError("Missing view name in SQL view template")
+    if sql[idx] == "`":
+        end_bt = sql.find("`", idx + 1)
+        if end_bt == -1:
+            raise ValueError("Unterminated backtick view identifier in SQL view template")
+        target_ident = sql[idx + 1 : end_bt].strip()
+        idx = end_bt + 1
+    else:
+        start_id = idx
+        while idx < len(sql) and not sql[idx].isspace() and sql[idx] not in ("(", ";"):
+            idx += 1
+        target_ident = sql[start_id:idx].strip()
+
+    if not target_ident:
+        raise ValueError("Empty view identifier in SQL view template")
+    if expected_view_name is not None:
+        declared_leaf = target_ident.rsplit(".", 1)[-1]
+        if declared_leaf != expected_view_name:
+            raise ValueError(
+                f"SQL view template declares {declared_leaf!r}, expected {expected_view_name!r}"
+            )
+
+    idx = _skip_ws_and_sql_comments(sql, idx)
+    description = ""
+    word, after_word = _read_sql_word(sql, idx)
+    if word.upper() == "OPTIONS":
+        idx = _skip_ws_and_sql_comments(sql, after_word)
+        description, idx = _parse_options_description(sql, idx)
+        idx = _skip_ws_and_sql_comments(sql, idx)
+        word, after_word = _read_sql_word(sql, idx)
+
+    if word.upper() != "AS":
+        raise ValueError("Expected AS keyword before view query in SQL view template")
+
+    query_body = _strip_trailing_semicolon_and_assert_single_statement(
+        sql[after_word:].strip()
+    )
+    if not query_body:
+        raise ValueError("SQL view template has an empty query body after AS")
+
+    q_start = _skip_ws_and_sql_comments(query_body, 0)
+    if q_start >= len(query_body):
+        raise ValueError("SQL view template query body contains only comments")
+    if query_body[q_start] != "(":
+        first_kw, _ = _read_sql_word(query_body, q_start)
+        if first_kw.upper() not in ("WITH", "SELECT"):
+            raise ValueError(
+                f"SQL view query must start with WITH or SELECT, got {first_kw!r}"
+            )
+
+    _assert_single_sql_statement(query_body)
+    return description, query_body
+
+
+_IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+_IO_REPARSE_TAG_SYMLINK = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+
+
+def _is_reparse_or_junction(path: Path, st: os.stat_result) -> bool:
+    """Detect Windows NTFS junctions / mount points and symlink reparse points."""
+    isjunction_fn = getattr(os.path, "isjunction", None)
+    if callable(isjunction_fn):
+        try:
+            if isjunction_fn(path):
+                return True
+        except OSError:
+            pass
+    reparse_tag = getattr(st, "st_reparse_tag", 0)
+    return reparse_tag in (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK)
+
+
+def _resolve_strict(path: Path, label: str) -> Path:
+    """Resolve ``path`` strictly, normalizing Python 3.9-3.12 symlink-loop RuntimeError."""
+    try:
+        return path.resolve(strict=True)
+    except RuntimeError as exc:
+        raise ValueError(f"Refusing symlink loop in {label}: {path}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlink loop in {label}: {path}") from exc
+        raise
+
+
+def _assert_contained_under(parent_real: Path, child_real: Path, label: str) -> None:
+    """Verify ``child_real`` is canonically contained under ``parent_real`` (cross-drive safe)."""
+    try:
+        common = os.path.commonpath([str(parent_real), str(child_real)])
+    except ValueError as exc:
+        raise ValueError(
+            f"{label} {child_real} escapes canonical root {parent_real}"
+        ) from exc
+    if common != str(parent_real):
+        raise ValueError(f"{label} {child_real} escapes canonical root {parent_real}")
+
+
+def _assert_real_dir(path: Path, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Missing {label}: {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or _is_reparse_or_junction(path, st):
+        raise ValueError(f"Refusing symlink or junction {label}: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Expected directory for {label}: {path}")
+
+
+def _read_view_template_file(
+    views_dir: Path,
+    filename: str,
+    *,
+    plugin_root: Path | None = None,
+) -> str:
+    """Safely read a SQL view template under ``sql/views/``, refusing symlinks,
+    Windows junctions, and directory traversal."""
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or "/" in filename
+        or "\\" in filename
+        or filename in (".", "..")
+        or Path(filename).name != filename
+    ):
+        raise ValueError(f"Invalid SQL view template filename: {filename!r}")
+
+    if plugin_root is not None:
+        root_real = _resolve_strict(plugin_root, "plugin root")
+        sql_dir = root_real / "sql"
+        _assert_real_dir(sql_dir, "SQL directory")
+        sql_real = _resolve_strict(sql_dir, "SQL directory")
+        if sql_real != root_real / "sql":
+            raise ValueError(
+                f"SQL directory {sql_dir} escapes canonical plugin root {root_real}"
+            )
+        expected_views_dir = sql_real / "views"
+        _assert_real_dir(expected_views_dir, "SQL views directory")
+        views_root = _resolve_strict(expected_views_dir, "SQL views directory")
+        if views_root != root_real / "sql" / "views":
+            raise ValueError(
+                f"SQL views directory {expected_views_dir} escapes canonical plugin root {root_real}"
+            )
+        _assert_contained_under(root_real, views_root, "SQL views directory")
+        _assert_real_dir(views_dir, "SQL views directory")
+        if _resolve_strict(views_dir, "SQL views directory") != views_root:
+            raise ValueError(
+                f"SQL views directory {views_dir} escapes canonical plugin root {root_real}"
+            )
+    else:
+        _assert_real_dir(views_dir, "SQL views directory")
+        views_root = _resolve_strict(views_dir, "SQL views directory")
+
+    candidate = views_root / filename
+    try:
+        cand_st = os.lstat(candidate)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Missing SQL view template: {candidate}") from exc
+    if stat.S_ISLNK(cand_st.st_mode) or _is_reparse_or_junction(candidate, cand_st):
+        raise ValueError(f"Refusing symlink SQL view template: {filename}")
+    # Refuse directories and other non-regular entries before os.open(): on
+    # Windows, opening a directory fails with EACCES instead of succeeding.
+    if not stat.S_ISREG(cand_st.st_mode):
+        raise ValueError(f"Refusing non-regular SQL view template: {filename}")
+
+    base_flags = (
+        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+    )
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    odir = getattr(os, "O_DIRECTORY", 0)
+    leaf_flags = base_flags | getattr(os, "O_NONBLOCK", 0) | nofollow
+
+    fd: int | None = None
+    dir_fd: int | None = None
+    try:
+        if os.open in getattr(os, "supports_dir_fd", set()) and odir and nofollow:
+            dir_fd = os.open(str(views_root), base_flags | odir | nofollow)
+            fd = os.open(filename, leaf_flags, dir_fd=dir_fd)
+        else:
+            fd = os.open(str(candidate), leaf_flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Refusing non-regular SQL view template: {filename}")
+        if info.st_size > _MAX_VIEW_SQL_BYTES:
+            raise ValueError(
+                f"SQL view template {filename} exceeds {_MAX_VIEW_SQL_BYTES} bytes"
+            )
+        cand_real = _resolve_strict(candidate, f"SQL view template {filename}")
+        if cand_real.parent != views_root:
+            raise ValueError(
+                f"SQL view template {filename} resolves outside {views_root}"
+            )
+        _assert_contained_under(views_root, cand_real, f"SQL view template {filename}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_MAX_VIEW_SQL_BYTES + 1)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            raise ValueError(f"Refusing symlink SQL view template: {filename}") from exc
+        if exc.errno == errno.EISDIR:
+            raise ValueError(f"Refusing non-regular SQL view template: {filename}") from exc
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            # Windows os.open() fails with EACCES on a directory instead of
+            # opening it, so fstat() never runs. Re-check the entry so only a
+            # real permission problem on a regular file surfaces as one.
+            try:
+                denied_st = os.lstat(candidate)
+            except OSError:
+                denied_st = None
+            if denied_st is not None:
+                if stat.S_ISLNK(denied_st.st_mode) or _is_reparse_or_junction(
+                    candidate, denied_st
+                ):
+                    raise ValueError(
+                        f"Refusing symlink SQL view template: {filename}"
+                    ) from exc
+                if not stat.S_ISREG(denied_st.st_mode):
+                    raise ValueError(
+                        f"Refusing non-regular SQL view template: {filename}"
+                    ) from exc
+        raise
+    finally:
+        if fd is not None and fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+    if len(raw) > _MAX_VIEW_SQL_BYTES:
+        raise ValueError(
+            f"SQL view template {filename} exceeds {_MAX_VIEW_SQL_BYTES} bytes"
+        )
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"SQL view template {filename} is not valid UTF-8: {exc}"
+        ) from exc
+
+
+def render_canonical_views(
+    gcp_project: str,
+    raw_dataset: str,
+    table: str,
+    *,
+    views_dataset: str | None = None,
+    plugin_root: Path | None = None,
+    views_dir: Path | None = None,
+) -> list[RenderedView]:
+    """Validate identifiers and render all 5 canonical Antigravity BigQuery views.
+
+    Returns views in strict dependency order: ``v_antigravity_events_dedup``
+    first (in ``raw_dataset``), followed by the 4 rollup views (in
+    ``views_dataset``, defaulting to ``raw_dataset``).
+    """
+    project = validate_gcp_project(gcp_project, label="gcp_project")
+    raw_ds = validate_dataset_id(raw_dataset, label="dataset")
+    tbl = validate_table_id(table, label="table")
+    if views_dataset is None:
+        rollup_ds = raw_ds
+    else:
+        rollup_ds = validate_dataset_id(views_dataset, label="views_dataset")
+
+    effective_plugin_root: Path | None
+    effective_views_dir: Path
+    if views_dir is not None:
+        effective_plugin_root = plugin_root
+        effective_views_dir = Path(views_dir)
+    else:
+        effective_plugin_root = (
+            Path(plugin_root)
+            if plugin_root is not None
+            else Path(__file__).resolve().parent.parent
+        )
+        effective_views_dir = (
+            _resolve_strict(effective_plugin_root, "plugin root") / "sql" / "views"
+        )
+
+    rendered: list[RenderedView] = []
+    for view_name, filename, is_raw_view in CANONICAL_VIEW_SPECS:
+        validate_view_id(view_name, label="view_name")
+        raw_sql = _read_view_template_file(
+            effective_views_dir,
+            filename,
+            plugin_root=effective_plugin_root,
+        )
+        description_tmpl, query_tmpl = parse_view_sql_template(
+            raw_sql, expected_view_name=view_name
+        )
+        target_ds = raw_ds if is_raw_view else rollup_ds
+        replacements = {
+            "PROJECT": project,
+            "RAW_DATASET": raw_ds,
+            "DATASET": target_ds,
+            "TABLE": tbl,
+        }
+        rendered_query = _SQL_PLACEHOLDER_RE.sub(
+            lambda m: replacements[m.group(1)], query_tmpl
+        )
+        rendered_desc = _SQL_PLACEHOLDER_RE.sub(
+            lambda m: replacements[m.group(1)], description_tmpl
+        )
+        leftover_q = _UNRESOLVED_PLACEHOLDER_RE.findall(rendered_query)
+        if leftover_q:
+            raise ValueError(
+                f"Unresolved SQL placeholder(s) in {view_name}: "
+                + ", ".join(sorted(set(leftover_q)))
+            )
+        leftover_d = _UNRESOLVED_PLACEHOLDER_RE.findall(rendered_desc)
+        if leftover_d:
+            raise ValueError(
+                f"Unresolved placeholder(s) in {view_name} description: "
+                + ", ".join(sorted(set(leftover_d)))
+            )
+        rendered.append(
+            RenderedView(
+                name=view_name,
+                gcp_project=project,
+                dataset=target_ds,
+                source_file=filename,
+                description=rendered_desc,
+                query=rendered_query,
+            )
+        )
+    return rendered
