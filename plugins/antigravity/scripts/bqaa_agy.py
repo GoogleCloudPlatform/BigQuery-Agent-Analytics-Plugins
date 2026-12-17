@@ -3373,6 +3373,57 @@ def _cmd_import(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _run_trace_inspector(args: argparse.Namespace, entry: str) -> int:
+    """Runs a read-only trace_inspector command; it never writes or calls the network."""
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+    cfg = _get_resolved_config(args, workspace, cfg_path)
+    inspector = _import_sibling("trace_inspector")
+    if inspector is None:
+        raise ValueError("trace_inspector.py is missing from the plugin scripts directory")
+    return int(getattr(inspector, entry)(args, cfg))
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    return _run_trace_inspector(args, "run_inspect")
+
+
+def _cmd_tail(args: argparse.Namespace) -> int:
+    return _run_trace_inspector(args, "run_tail")
+
+
+def _add_trace_view_flags(parser: argparse.ArgumentParser) -> None:
+    """Flags shared by the read-only `inspect` and `tail` commands."""
+    parser.add_argument(
+        "--source",
+        choices=("auto", "dry-run", "spool", "state"),
+        default="auto",
+        help=(
+            "Where to look: the dry-run spool, the hook state (re-reads the session's "
+            "transcript), or the live spool. auto (default) picks the most recently "
+            "active session across all three."
+        ),
+    )
+    parser.add_argument(
+        "--transcript",
+        default=None,
+        help="Read this transcript_full.jsonl (or one spool envelope .json) instead.",
+    )
+    parser.add_argument("--session", default=None, help="Show this session id, not the latest.")
+    parser.add_argument(
+        "--event-type",
+        action="append",
+        default=None,
+        help="Only show these event types (repeat the flag or separate with commas).",
+    )
+    parser.add_argument(
+        "--privacy-mode",
+        choices=("full", "metadata_only"),
+        default=None,
+        help="Preview payloads as this privacy mode (default: the configured privacy_mode).",
+    )
+
+
 def _normalized_dest_paths(raw: str) -> list[Path]:
     """Symlink-resolved form and lexical absolute form of a user-supplied path.
 
@@ -4090,6 +4141,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--flush", action="store_true", default=False, help="Immediately flush imported rows to BigQuery.")
     p_import.add_argument("--timeout", type=float, default=30.0)
     p_import.set_defaults(func=_cmd_import)
+
+    p_inspect = subparsers.add_parser(
+        "inspect",
+        help="Print the latest local session as a timeline (read-only; no writes or network).",
+    )
+    _add_shared_flags(p_inspect, is_subparser=True)
+    _add_trace_view_flags(p_inspect)
+    p_inspect.add_argument(
+        "--limit",
+        type=int,
+        default=100,
+        help="Show the last N matching events (default 100; 0 shows all).",
+    )
+    p_inspect.set_defaults(func=_cmd_inspect)
+
+    p_tail = subparsers.add_parser(
+        "tail",
+        help="Print the latest local session's recent rows, then poll for new ones (read-only).",
+    )
+    _add_shared_flags(p_tail, is_subparser=True)
+    _add_trace_view_flags(p_tail)
+    tail_mode = p_tail.add_mutually_exclusive_group()
+    tail_mode.add_argument(
+        "--follow", action="store_true", default=False, help="Keep polling (the default)."
+    )
+    tail_mode.add_argument(
+        "--once", action="store_true", default=False, help="Print the recent events and exit."
+    )
+    p_tail.add_argument("--interval", type=float, default=1.0, help="Seconds between polls.")
+    p_tail.add_argument("--max-wait", type=float, default=None, help="Stop after N seconds.")
+    p_tail.add_argument("--count", type=int, default=None, help="Stop after N new events.")
+    p_tail.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        help="Recent events to print before following (default 10; 0 prints none).",
+    )
+    p_tail.set_defaults(func=_cmd_tail)
 
     p_drain = subparsers.add_parser(
         "drain",

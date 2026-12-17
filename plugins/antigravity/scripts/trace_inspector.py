@@ -1,0 +1,2334 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Read-only local trace inspector and live tail for the Antigravity plugin.
+
+`bqaa_agy.py inspect` and `bqaa_agy.py tail` call `run_inspect` and `run_tail`.
+They pick the latest local session from the dry-run spool, the hook state (by
+re-reading that session's transcript), or the live spool, or read the one
+transcript_full.jsonl or spool envelope file named with --transcript. They
+print the rows the plugin writes as a short terminal timeline or as JSON.
+
+Nothing here writes: no files, directories, locks, or state, and no network
+calls. Files are opened without following symlinks or Windows junctions, and a
+link among the parent directories of a transcript or of the spool and state
+directories is refused unless it is the home or temp directory, a parent of
+one, or (on POSIX, when not running as root) owned by root. The spool and state
+directories, and every directory between them and the home or temp directory
+that holds them, must be real directories owned by the user. Every printed
+string is stripped of escape sequences, control characters, and the
+zero-width, bidi, and other format characters in _DELETED_RE; surrogates
+become U+FFFD.
+"""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import errno
+import hashlib
+import importlib
+import inspect
+import json
+import math
+import os
+import re
+import stat
+import tempfile
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+# Looked up at call time so tests can drive `tail` with a fake clock.
+_sleep = time.sleep
+_monotonic = time.monotonic
+
+
+def _import_sibling(module_name: str) -> Any | None:
+    pkg = __package__
+    if pkg:
+        try:
+            return importlib.import_module(f"{pkg}.{module_name}")
+        except ImportError:
+            pass
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:
+        return None
+
+
+def _require(module_name: str) -> Any:
+    module = _import_sibling(module_name)
+    if module is None:
+        raise ValueError(f"Required plugin module {module_name}.py is missing")
+    return module
+
+
+_MAX_TRANSCRIPT_BYTES = 256 * 1024 * 1024
+_MAX_ENVELOPE_BYTES = 64 * 1024 * 1024
+_MAX_STATE_BYTES = 16 * 1024 * 1024
+# Same per-line cap as the transcript reader: longer lines are skipped.
+_MAX_LINE_BYTES = 4 * 1024 * 1024
+_READ_CHUNK_BYTES = 1024 * 1024
+# Before reading more of a transcript, tail checks that it still starts with the
+# bytes already read: all of them up to this size, sampled windows beyond it (the
+# same check the hook makes before it trusts a saved transcript offset).
+_MAX_FULL_DIGEST_BYTES = 8 * 1024 * 1024
+_DIGEST_WINDOW_BYTES = 256
+_MAX_PREVIEW_CHARS = 160
+_MAX_ERROR_CHARS = 240
+_MAX_NAME_CHARS = 120
+_MAX_ID_CHARS = 200
+_MAX_MESSAGE_CHARS = 1000
+# Same cap as `status` puts on each config warning.
+_MAX_WARNING_CHARS = 500
+# Previews drop escape sequences and invisible characters chunk by chunk until
+# this many visible characters past the display limit are kept, so padding can
+# never push a secret out of the text that is redacted. A cut text is longer than
+# redact_diagnostic()'s 64 KiB margin, so its guard for a secret cut at the end
+# of its window applies.
+_REDACT_SCAN_CHARS = 66_560
+_STRIP_CHUNK_CHARS = 65_536
+_DEFAULT_INSPECT_LIMIT = 100
+_DEFAULT_TAIL_LIMIT = 10
+_MAX_INTERVAL_S = 3600.0
+_MAX_TREE_DEPTH = 32
+_BOM = b"\xef\xbb\xbf"
+_SOURCES = ("auto", "dry-run", "spool", "state")
+
+_STATE_FILE_RE = re.compile(r"conv-([0-9a-f]{24})\.json")
+_EVENT_TYPE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+# Error text that metadata_only already reduced to codes and a byte count.
+_FILTERED_ERROR_RE = re.compile(
+    r"(?:(?:error_code|exit_code)=-?[0-9]+ )*\[REDACTED: [0-9]+ bytes\]"
+)
+# metadata_only rows that fit_row_bytes() shrank keep this in their preview.
+_META_MARKER_RE = re.compile(r'"privacy_mode"\s*:\s*"metadata_only"')
+# IO_REPARSE_TAG_MOUNT_POINT (NTFS junction) and IO_REPARSE_TAG_SYMLINK.
+_LINK_REPARSE_TAGS = frozenset({0xA0000003, 0xA000000C})
+_POSIX_TEMP_DIRS = ("/tmp", "/var/tmp", "/usr/tmp")
+_PREVIEW_KEYS = (
+    "text_summary",
+    "text",
+    "content",
+    "result",
+    "response",
+    "error",
+    "message",
+    "output",
+    "preview",
+)
+# (JSON key, text label, usage_metadata key)
+_TOKEN_FIELDS = (
+    ("prompt", "prompt", "prompt_token_count"),
+    ("uncached_input", "uncached", "uncached_input_token_count"),
+    ("cached", "cached", "cached_content_token_count"),
+    ("cache_write", "cache_write", "cache_creation_input_token_count"),
+    ("output", "output", "candidates_token_count"),
+    ("total", "total", "total_token_count"),
+)
+_OVERRIDE_WARNING = (
+    "--privacy-mode full overrides the configured privacy_mode=metadata_only for this "
+    "preview only; the plugin still writes metadata_only rows."
+)
+_STORED_META_WARNING = (
+    "Some events were stored with privacy_mode=metadata_only and are shown as stored; "
+    "--privacy-mode full cannot restore their payloads."
+)
+
+# --- terminal sanitization ------------------------------------------------------
+
+_ESCAPE_SEQ_RE = re.compile(
+    # CSI (7-bit ESC [ or 8-bit 0x9B): parameter bytes, intermediates, final byte.
+    r"(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]"
+    # OSC, DCS, SOS, PM, and APC strings up to BEL or ST. The body never holds ESC
+    # or C1 bytes, so every attempt stops at the next introducer (linear time).
+    r"|(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x80-\x9f]*(?:\x07|\x1b\\|\x9c)"
+    # Any other ESC sequence: intermediates plus a final byte.
+    r"|\x1b[\x20-\x2f]*[\x30-\x7e]"
+)
+_LINE_LIKE_RE = re.compile(r"[\t\n\r\x0b\x0c\x85\u2028\u2029]")
+# Deleted outright: the other C0 and C1 controls (ESC included), bidi controls,
+# and invisible format characters (zero-width, soft hyphen, word joiners, BOM,
+# interlinear annotation, musical formatting, and tag characters).
+_DELETED_RE = re.compile(
+    r"[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\xad\u061c\u180e\u200b-\u200f\u202a-\u202e"
+    r"\u2060-\u206f\ufeff\ufff9-\ufffb\U0001d173-\U0001d17a\U000e0000-\U000e007f]"
+)
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+# Characters that can start a match of _ESCAPE_SEQ_RE.
+_ESCAPE_INTRODUCERS = ("\x1b", "\x90", "\x98", "\x9b", "\x9d", "\x9e", "\x9f")
+
+
+def _strip_unsafe(text: str) -> str:
+    """Removes escape sequences and unsafe characters; line breaks become spaces."""
+    cleaned = _ESCAPE_SEQ_RE.sub("", text)
+    cleaned = _LINE_LIKE_RE.sub(" ", cleaned)
+    cleaned = _DELETED_RE.sub("", cleaned)
+    return _SURROGATE_RE.sub("\ufffd", cleaned)
+
+
+def sanitize_terminal(value: Any) -> str:
+    """Returns one safe display line: no escapes, controls, bidi marks, or surrogates."""
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    return " ".join(_strip_unsafe(text).split())
+
+
+def sanitize_tree(value: Any, _depth: int = 0) -> Any:
+    """Applies sanitize_terminal to every string (keys included) in a JSON-like tree."""
+    if _depth > _MAX_TREE_DEPTH:
+        return None
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return sanitize_terminal(value)
+    if isinstance(value, Mapping):
+        return {
+            sanitize_terminal(key): sanitize_tree(item, _depth + 1) for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [sanitize_tree(item, _depth + 1) for item in value]
+    return sanitize_terminal(value)
+
+
+def _clip(text: str, limit: int) -> str:
+    if limit > 3 and len(text) > limit:
+        return text[: limit - 3] + "..."
+    return text
+
+
+def _short(value: Any, limit: int) -> str | None:
+    if value is None:
+        return None
+    return _clip(sanitize_terminal(value), limit) or None
+
+
+def _name(value: Any) -> str | None:
+    return _short(value, _MAX_NAME_CHARS) if isinstance(value, str) else None
+
+
+def _disp(value: Any) -> str:
+    """Safe, bounded text for a path, value, or exception inside a message."""
+    if isinstance(value, os.PathLike):
+        value = os.fspath(value)
+    return _clip(sanitize_terminal(value), _MAX_MESSAGE_CHARS)
+
+
+def _chunk_end(text: str, start: int, end: int) -> int:
+    """Moves a chunk end past an escape sequence that would straddle it."""
+    # Sequence bodies hold no introducer except the ESC of an "ESC \" string
+    # terminator, and that ESC alone matches as a two-character sequence, so
+    # only a match that starts at the last introducer can cross `end`.
+    last = max(text.rfind(ch, start, end) for ch in _ESCAPE_INTRODUCERS)
+    if last < 0:
+        return end
+    match = _ESCAPE_SEQ_RE.match(text, last)
+    return match.end() if match is not None and match.end() > end else end
+
+
+def _strip_for_redaction(text: str, limit: int) -> str:
+    """Drops escapes and deleted characters until limit + _REDACT_SCAN_CHARS remain.
+
+    Works in chunks that never split an escape sequence, so the kept text is the
+    start of what stripping the whole string would give.
+    """
+    want = limit + _REDACT_SCAN_CHARS
+    total = len(text)
+    pieces: list[str] = []
+    pos = size = 0
+    while pos < total and size < want:
+        end = min(total, pos + _STRIP_CHUNK_CHARS)
+        if end < total:
+            end = _chunk_end(text, pos, end)
+        piece = _DELETED_RE.sub("", _ESCAPE_SEQ_RE.sub("", text[pos:end]))
+        piece = _SURROGATE_RE.sub("\ufffd", piece)
+        pieces.append(piece)
+        size += len(piece)
+        pos = end
+    return "".join(pieces)
+
+
+def _redacted_display(value: Any, limit: int) -> str:
+    """Secret-redacted, sanitized, clipped preview text ("" when empty)."""
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    if not text:
+        return ""
+    # Delete what the display pass deletes *before* redacting, so removing a
+    # character afterwards can never join the halves of a secret, and measure
+    # the redaction window in visible characters, so padding made of escapes or
+    # invisible characters cannot cut a secret off. Line breaks stay until then
+    # because some redaction rules stop at the end of a line.
+    redacted = _require("sanitize").redact_diagnostic(
+        _strip_for_redaction(text, limit), max_chars=limit
+    )
+    return _clip(sanitize_terminal(redacted), limit)
+
+
+# --- numbers --------------------------------------------------------------------
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    number = _finite_float(value)
+    return int(number) if number is not None else None
+
+
+def _strict_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+# --- safe, read-only file access -------------------------------------------------
+
+
+def _euid() -> int | None:
+    for name in ("geteuid", "getuid"):
+        fn = getattr(os, name, None)
+        if fn is not None:
+            return int(fn())
+    return None
+
+
+def _stat_is_link(st: Any) -> bool:
+    """True when an lstat() result is a symlink or a Windows junction."""
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """True for a symlink or a Windows junction (other lstat errors propagate)."""
+    if os.path.islink(path):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction) and isjunction(path):
+        return True
+    try:
+        st = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return _stat_is_link(st)
+
+
+def _norm(path: Any) -> str:
+    """Absolute, case-normalized form of a path, for comparisons only."""
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def _components(path: Any) -> list[str]:
+    """Each directory on the way to `path` (itself included), from the top down.
+
+    The root is left out, and ".." parts are kept so that every entry is a path
+    that open() walks through.
+    """
+    raw = os.fspath(path)
+    full = Path(raw) if os.path.isabs(raw) else Path(os.getcwd()) / raw
+    parts = full.parts
+    found: list[str] = []
+    if not parts:
+        return found
+    current = Path(parts[0])
+    for part in parts[1:]:
+        current = current / part
+        found.append(str(current))
+    return found
+
+
+def _windows_temp_anchors() -> list[str]:
+    """The local app data dir and every temp dir config.py may pick on Windows.
+
+    With TMPDIR, TEMP, and TMP unset, the default data dir sits in one of
+    these, maybe outside the profile, and _dir_problem() needs it as a
+    boundary. None are added when config.py cannot be imported, and then the
+    default data dir cannot be found either.
+    """
+    config = _import_sibling("config")
+    local_dir = getattr(config, "_windows_local_app_data", None)
+    temp_dirs = getattr(config, "_windows_temp_dirs", None)
+    if not (callable(local_dir) and callable(temp_dirs)):
+        return []
+    found = [local_dir(os.environ), *temp_dirs(os.environ)]
+    return [path for path in found if path]
+
+
+def _anchor_dirs() -> frozenset[str]:
+    """Home and temp directories, as given and resolved, normalized by _norm().
+
+    On Windows, also the dirs _windows_temp_anchors() names. Never calls
+    tempfile.gettempdir(), whose first call writes a probe file.
+    """
+    raw: list[str] = []
+    for name in ("HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP"):
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            raw.append(os.path.expanduser(value))
+    try:
+        raw.append(str(Path.home()))
+    except (RuntimeError, KeyError, OSError, ValueError):
+        pass
+    cached = tempfile.tempdir
+    if isinstance(cached, str) and cached:
+        raw.append(cached)
+    if os.name == "posix":
+        raw.extend(_POSIX_TEMP_DIRS)
+    elif os.name == "nt":
+        raw.extend(_windows_temp_anchors())
+    anchors: set[str] = set()
+    for item in raw:
+        for form in (os.path.abspath, os.path.realpath):
+            try:
+                key = os.path.normcase(form(item))
+            except (OSError, ValueError):
+                continue
+            if os.path.dirname(key) != key:
+                anchors.add(key)
+    return frozenset(anchors)
+
+
+def _is_system_link(key: str, st: Any, anchors: frozenset[str]) -> bool:
+    """Whether a link among the parent directories of a file may be followed.
+
+    Allowed: the home or temp directory, a parent of one, or (on POSIX, when not
+    running as root) a link owned by root.
+    """
+    if key in anchors or any(anchor.startswith(key + os.sep) for anchor in anchors):
+        return True
+    euid = _euid()
+    return os.name == "posix" and euid is not None and euid != 0 and st.st_uid == 0
+
+
+def _path_link_problem(path: Any) -> str | None:
+    """Why a link among the parent directories of `path` makes it unsafe, or None."""
+    anchors: frozenset[str] | None = None
+    for comp in _components(path)[:-1]:
+        try:
+            st = os.lstat(comp)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if not _stat_is_link(st):
+            continue
+        if anchors is None:
+            anchors = _anchor_dirs()
+        if not _is_system_link(_norm(comp), st, anchors):
+            return f"Refusing symlink or junction in path: {_disp(comp)}"
+    return None
+
+
+def _open_regular(
+    path: Path, *, check_owner: bool, check_ancestors: bool = False
+) -> tuple[int, os.stat_result]:
+    """Opens a regular file read-only without following links; returns (fd, stat)."""
+    if check_ancestors:
+        problem = _path_link_problem(path)
+        if problem is not None:
+            raise PermissionError(problem)
+    if _is_link_or_junction(path):
+        raise PermissionError(f"Refusing symlink or junction: {_disp(path)}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            raise PermissionError(f"Refusing symlink or junction: {_disp(path)}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing non-regular file: {_disp(path)}")
+        if check_ancestors:
+            # Walk the parents again, so one swapped for a link while the file
+            # was being opened is refused as well.
+            problem = _path_link_problem(path)
+            if problem is not None:
+                raise PermissionError(problem)
+        # Windows has no O_NOFOLLOW: make sure the path still names the file that
+        # was opened, so a link swapped in after the checks above is refused too.
+        # Some Windows file systems report 0 for st_ino, which defeats samestat(),
+        # so look for a link first.
+        after = os.lstat(path)
+        if _stat_is_link(after):
+            raise PermissionError(
+                "Refusing file replaced while opening (now a symlink or junction): "
+                f"{_disp(path)}"
+            )
+        if not os.path.samestat(after, st):
+            raise PermissionError(f"Refusing file replaced while opening: {_disp(path)}")
+        euid = _euid() if check_owner else None
+        if euid is not None and st.st_uid != euid:
+            raise PermissionError(f"Refusing file owned by uid {st.st_uid}: {_disp(path)}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
+def _read_span(fd: int, start: int, length: int) -> bytes:
+    os.lseek(fd, start, os.SEEK_SET)
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = os.read(fd, min(remaining, _READ_CHUNK_BYTES))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_whole(
+    path: Path, *, max_bytes: int, check_owner: bool, label: str, check_ancestors: bool = False
+) -> tuple[bytes, os.stat_result]:
+    fd, st = _open_regular(path, check_owner=check_owner, check_ancestors=check_ancestors)
+    try:
+        if st.st_size > max_bytes:
+            raise ValueError(f"{label} {_disp(path)} is larger than {max_bytes} bytes")
+        return _read_span(fd, 0, st.st_size), st
+    finally:
+        os.close(fd)
+
+
+def _signature(st: Any) -> tuple[int, int, int]:
+    return (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+
+
+def _prefix_digest(
+    source: bytes | int, length: int, *, full_limit: int = _MAX_FULL_DIGEST_BYTES
+) -> str | None:
+    """SHA-256 of the first `length` bytes of `source` (bytes, or an open file).
+
+    Every byte is hashed up to `full_limit`; above it, only the length and three
+    windows at the start, middle, and end are, so the cost stays bounded. Returns
+    None when `source` is shorter than `length`; raises ValueError when `length`
+    is negative.
+    """
+    if length < 0:
+        raise ValueError(f"Digest length must not be negative: {length}")
+    if isinstance(source, int):
+        fd = source
+
+        def read(start: int, size: int) -> Any:
+            return _read_span(fd, start, size)
+
+    else:
+        if len(source) < length:
+            return None
+        view = memoryview(source)
+
+        def read(start: int, size: int) -> Any:
+            return view[start:start + size]
+
+    digest = hashlib.sha256()
+    if length <= full_limit:
+        pos = 0
+        while pos < length:
+            chunk = read(pos, min(_READ_CHUNK_BYTES, length - pos))
+            if not chunk:
+                return None
+            digest.update(chunk)
+            pos += len(chunk)
+        return digest.hexdigest()
+    digest.update(b"%d:" % length)
+    middle = max(0, length // 2 - _DIGEST_WINDOW_BYTES // 2)
+    for start in (0, middle, max(0, length - _DIGEST_WINDOW_BYTES)):
+        size = min(_DIGEST_WINDOW_BYTES, length - start)
+        window = read(start, size)
+        if len(window) != size:
+            return None
+        digest.update(window)
+        digest.update(b"\x00")
+    return "sampled:" + digest.hexdigest()
+
+
+def _check_explicit_file(path: Path) -> None:
+    problem = _path_link_problem(path)
+    if problem is not None:
+        raise PermissionError(problem)
+    if _is_link_or_junction(path):
+        raise PermissionError(f"Refusing symlink or junction: {_disp(path)}")
+    if os.path.isdir(path):
+        raise ValueError(f"--transcript expects a file, not a directory: {_disp(path)}")
+    if not os.path.lexists(path):
+        raise FileNotFoundError(f"Transcript file does not exist: {_disp(path)}")
+
+
+# --- JSON and JSONL parsing ------------------------------------------------------
+
+
+def _parse_json_bytes(raw: bytes) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _parse_step_line(raw: bytes) -> dict[str, Any] | None:
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    obj = _parse_json_bytes(stripped)
+    return obj if isinstance(obj, dict) else None
+
+
+def _parse_jsonl_chunk(data: bytes, base: int) -> tuple[list[dict[str, Any]], int]:
+    """Parses JSONL bytes read at file offset `base`; returns (steps, bytes consumed).
+
+    A final line without a newline is taken only when it already parses as a JSON
+    object; otherwise it stays unconsumed until the writer finishes it.
+    """
+    start = len(_BOM) if base == 0 and data.startswith(_BOM) else 0
+    steps: list[dict[str, Any]] = []
+    consumed = 0
+    last_nl = data.rfind(b"\n")
+    if last_nl >= start:
+        for segment in data[start:last_nl].split(b"\n"):
+            if len(segment) >= _MAX_LINE_BYTES:
+                continue
+            for raw_line in segment.splitlines():
+                step = _parse_step_line(raw_line)
+                if step is not None:
+                    steps.append(step)
+        consumed = last_nl + 1
+    tail = data[max(consumed, start):]
+    if tail.strip() and len(tail) < _MAX_LINE_BYTES:
+        step = _parse_step_line(tail)
+        if step is not None:
+            steps.append(step)
+            consumed = len(data)
+    return steps, consumed
+
+
+def _envelope_or_none(data: bytes) -> dict[str, Any] | None:
+    """Returns the spool envelope in `data`, or None when it is not one (JSONL)."""
+    body = (data[len(_BOM):] if data.startswith(_BOM) else data).lstrip()
+    if not body.startswith(b"{"):
+        return None
+    first, _, rest = body.partition(b"\n")
+    doc = _parse_json_bytes(first)
+    if isinstance(doc, dict):
+        if rest.strip():
+            return None
+    else:
+        doc = _parse_json_bytes(body)
+    if isinstance(doc, dict) and isinstance(doc.get("rows"), list) and "version" in doc:
+        return doc
+    return None
+
+
+def _parse_json_col(value: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (ValueError, RecursionError):
+            return value
+    return value
+
+
+# --- rows from transcripts --------------------------------------------------------
+
+
+def infer_conversation_id(transcript_path: Path) -> str:
+    """Session id of a transcript file, derived the same way as `bqaa_agy.py import`."""
+    parts = transcript_path.resolve().parts
+    for idx, part in enumerate(parts):
+        if part == ".system_generated" and idx >= 1:
+            return parts[idx - 1]
+    parent_name = transcript_path.parent.name
+    if parent_name and parent_name not in ("logs", ".", "/"):
+        return parent_name
+    resolved = str(transcript_path.resolve()).encode("utf-8", errors="surrogateescape")
+    return hashlib.sha256(resolved).hexdigest()[:16]
+
+
+class _PrivacyOverride:
+    """Config view whose privacy_mode is the requested preview mode."""
+
+    def __init__(self, cfg: Any, privacy_mode: str) -> None:
+        self._cfg = cfg
+        self.privacy_mode = privacy_mode
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cfg, name)
+
+
+# steps_to_rows() keyword arguments needed to carry a turn from one call to the next.
+_TURN_PARAMS = ("trace_id", "invocation_id", "parent_span_id", "pending_planner_tool_names")
+# Step types that become rows (so does every tool step).
+_ROW_STEP_TYPES = ("USER_INPUT", "PLANNER_RESPONSE", "ERROR_MESSAGE")
+
+
+def _converter() -> tuple[Any, dict[str, Any], Any]:
+    """Returns steps_to_rows, its import-mode kwargs, and step_is_tool_step or None.
+
+    The last item is None when steps_to_rows cannot carry a turn from one call to
+    the next, so that rows can only be built from all the steps at once.
+    """
+    module = _require("transcript")
+    fn = module.steps_to_rows
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    kwargs: dict[str, Any] = {}
+    if "writer_mode" in params:
+        kwargs["writer_mode"] = "import"
+    elif "mode" in params:
+        kwargs["mode"] = "import"
+    is_tool = getattr(module, "step_is_tool_step", None)
+    if not callable(is_tool) or not all(name in params for name in _TURN_PARAMS):
+        is_tool = None
+    return fn, kwargs, is_tool
+
+
+def _steps_to_rows(
+    steps: list[dict[str, Any]], cfg: Any, conversation_id: str
+) -> list[dict[str, Any]]:
+    fn, kwargs, _ = _converter()
+    return [row for row in fn(list(steps), cfg, conversation_id, **kwargs) if isinstance(row, dict)]
+
+
+def _turn_ids(conversation_id: str, turn: int) -> dict[str, str]:
+    """The ids steps_to_rows() gives the rows of turn `turn` (from 1) of an import."""
+    schema_mod = _require("schema")
+    return {
+        "trace_id": schema_mod.deterministic_span(f"agy:trace:{conversation_id}:{turn}", chars=32),
+        "invocation_id": f"{conversation_id}:inv-{turn}",
+        "parent_span_id": schema_mod.deterministic_span(
+            f"agy:invspan:{conversation_id}:{turn}", chars=16
+        ),
+    }
+
+
+class _RowBuilder:
+    """Builds the rows of a growing list of steps, converting each step once.
+
+    The rows always equal _steps_to_rows() of all the steps so far. New steps
+    are converted a turn at a time, passing the ids of that turn and the queue of
+    tool names announced by the last planner step: the state that steps_to_rows()
+    carries from one step to the next. When a step fails to convert (and
+    steps_to_rows() skips it, maybe after changing that state), or when
+    steps_to_rows() cannot take that state, every later call converts all the
+    steps again instead.
+    """
+
+    def __init__(self, cfg: Any, conversation_id: str) -> None:
+        self.cfg = cfg
+        self.conversation_id = conversation_id
+        self.rows: list[dict[str, Any]] = []
+        self.done = 0
+        self._turn = 0
+        self._queue: list[str] = []
+        self._fn, self._kwargs, self._is_tool = _converter()
+        self._incremental = self._is_tool is not None
+
+    def extend(self, steps: list[dict[str, Any]], end: int) -> list[dict[str, Any]]:
+        """Returns the rows of steps[:end].
+
+        `steps` must start with the steps of earlier calls, and `end` never goes down.
+        """
+        end = min(end, len(steps))
+        if end <= self.done:
+            return self.rows
+        if self._incremental:
+            added = self._convert(steps[self.done:end])
+            if added is not None:
+                self.rows = self.rows + added
+                self.done = end
+                return self.rows
+            self._incremental = False
+        self.rows = [
+            row
+            for row in self._fn(list(steps[:end]), self.cfg, self.conversation_id, **self._kwargs)
+            if isinstance(row, dict)
+        ]
+        self.done = end
+        return self.rows
+
+    def _convert(self, steps: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        """Rows of the next steps, or None when all the steps must be converted again."""
+        turn = self._turn
+        groups: list[tuple[int, list[Mapping[str, Any]]]] = []
+        added: list[dict[str, Any]] = []
+        try:
+            for step in steps:
+                if not isinstance(step, Mapping):
+                    continue
+                kind = str(step.get("type") or "").upper()
+                if kind not in _ROW_STEP_TYPES and not self._is_tool(step):
+                    continue  # Never a row, and leaves the turn and the queue alone.
+                if kind == "USER_INPUT" or turn == 0:
+                    # A user step starts the next turn, and the first row step
+                    # opens turn 1 whatever its type.
+                    turn += 1
+                    groups.append((turn, []))
+                elif not groups:
+                    groups.append((turn, []))
+                groups[-1][1].append(step)
+            for number, group in groups:
+                rows = self._fn(
+                    group,
+                    self.cfg,
+                    self.conversation_id,
+                    pending_planner_tool_names=self._queue,
+                    **_turn_ids(self.conversation_id, number),
+                    **self._kwargs,
+                )
+                rows = [row for row in rows if isinstance(row, dict)]
+                if len(rows) != len(group):
+                    return None  # A step failed to convert.
+                added.extend(rows)
+        except Exception:  # steps_to_rows() skips a step that raises; so does the rebuild.
+            return None
+        self._turn = turn
+        return added
+
+
+class _TranscriptCursor:
+    """Incrementally reads one transcript and builds rows from the new steps only.
+
+    `baseline` is the (inode, size, sampled digest) the transcript had when
+    `tail` started, or (None, 0, None) when it did not exist yet: steps read from
+    those first bytes were already there, the rest are new. `epoch` counts the
+    times the file was found replaced, truncated, or rewritten (also since the
+    baseline). Its steps are then numbered from 0 again, so the rows of a later
+    epoch are new even when their ids repeat those of an earlier one.
+    """
+
+    def __init__(
+        self, path: Path, baseline: tuple[int | None, int, str | None] | None = None
+    ) -> None:
+        self.path = path
+        self.offset = 0
+        self.inode: int | None = None
+        self.steps: list[dict[str, Any]] = []
+        self.epoch = 0
+        # Whether a step was ever read: the file is then a transcript even while
+        # it is empty.
+        self.confirmed = False
+        # The row builder, and the keys of the rows of the baseline steps (if known).
+        self._built: tuple[_RowBuilder, frozenset[str] | None] | None = None
+        self._baseline = baseline
+        # How many of the steps were there at the baseline, if known.
+        self._baseline_steps: int | None = None
+        # SHA-256 of the bytes read so far, and their sampled digest once there
+        # are too many of them to hash in full at every poll.
+        self._hash = hashlib.sha256()
+        self._sampled: str | None = None
+        # Set by release(): the steps were dropped and must be read again.
+        self._released = False
+
+    def _restart(self) -> None:
+        """Forgets the steps read so far and every row built from them."""
+        self.offset = 0
+        self.steps = []
+        self._built = None
+        self._hash = hashlib.sha256()
+        self._sampled = None
+        # Read from the start again, which also brings back what release()
+        # dropped.
+        self._released = False
+
+    def release(self) -> None:
+        """Drops the steps and rows to save memory; the next poll reads them again."""
+        self.steps = []
+        self._built = None
+        self._released = True
+
+    def seed(self, data: bytes, st: os.stat_result) -> None:
+        self._restart()
+        self.inode = int(st.st_ino)
+        self._baseline = None
+        self._baseline_steps = None
+        self._consume(data)
+        if self.offset > _MAX_FULL_DIGEST_BYTES:
+            self._sampled = _prefix_digest(data, self.offset)
+
+    def _intact(self, fd: int) -> bool:
+        """Whether the open file still starts with the bytes read so far."""
+        if self.offset == 0:
+            return True
+        if self.offset <= _MAX_FULL_DIGEST_BYTES:
+            expected: str | None = self._hash.hexdigest()
+        else:
+            expected = self._sampled
+        return expected is not None and _prefix_digest(fd, self.offset) == expected
+
+    def poll(self) -> None:
+        fd, st = _open_regular(self.path, check_owner=False, check_ancestors=True)
+        try:
+            size = int(st.st_size)
+            if size > _MAX_TRANSCRIPT_BYTES:
+                raise ValueError(
+                    f"Transcript {_disp(self.path)} is larger than {_MAX_TRANSCRIPT_BYTES} bytes"
+                )
+            inode = int(st.st_ino)
+            # Rotated, truncated, or rewritten in place: the file no longer starts
+            # with the bytes read so far. Some file systems report 0 for every
+            # inode, so the bytes are checked as well.
+            changed = self.inode is not None and (
+                inode != self.inode or size < self.offset or not self._intact(fd)
+            )
+            reread = changed or self._released
+            start = 0 if reread else self.offset
+            data = _read_span(fd, start, size - start) if size > start else b""
+            if reread:
+                self._restart()
+            if changed:
+                # None of its steps was there at the baseline.
+                self.epoch += 1
+                self._baseline_steps = 0
+            self._released = False
+            self.inode = inode
+            self._take(data)
+            self._sampled = None
+            if self.offset > _MAX_FULL_DIGEST_BYTES:
+                self._sampled = _prefix_digest(fd, self.offset)
+        finally:
+            os.close(fd)
+
+    def _take(self, data: bytes) -> None:
+        """Consumes bytes read at the offset; the first poll splits off the baseline."""
+        baseline, self._baseline = self._baseline, None
+        if baseline is not None:
+            inode, old_size, digest = baseline
+            if (
+                self.offset == 0
+                and inode in (None, self.inode)
+                and old_size <= len(data)
+                and (old_size == 0 or _prefix_digest(data, old_size, full_limit=0) == digest)
+            ):
+                self._consume(data[:old_size])
+                data = data[self.offset:]
+                self._baseline_steps = len(self.steps)
+            else:
+                # Replaced, truncated, or rewritten since tail started: every step
+                # is new, even one numbered like a step that was there then.
+                self.epoch += 1
+                self._baseline_steps = 0
+            # Rows built before this poll did not know where the baseline ends.
+            self._built = None
+        if data:
+            self._consume(data)
+
+    def _consume(self, data: bytes) -> None:
+        steps, consumed = _parse_jsonl_chunk(data, self.offset)
+        if steps:
+            self.confirmed = True
+        self.steps.extend(steps)
+        self._hash.update(memoryview(data)[:consumed])
+        self.offset += consumed
+
+    def rows_for(self, conversation_id: str, cfg: Any) -> list[dict[str, Any]]:
+        """Rows of the steps read so far, converting only steps added since the last call."""
+        built = self._built
+        if built is None or built[0].cfg is not cfg or built[0].conversation_id != conversation_id:
+            builder = _RowBuilder(cfg, conversation_id)
+            keys: frozenset[str] | None = None
+            if self._baseline_steps is not None:
+                old = builder.extend(self.steps, self._baseline_steps)
+                keys = frozenset(_row_key(row) for row in old)
+            built = self._built = (builder, keys)
+        return built[0].extend(self.steps, len(self.steps))
+
+    def baseline_keys(self, conversation_id: str, cfg: Any) -> frozenset[str] | None:
+        """Keys of the rows built from the steps there at the baseline, if known."""
+        self.rows_for(conversation_id, cfg)
+        return self._built[1] if self._built is not None else None
+
+
+# --- source discovery ---------------------------------------------------------------
+
+
+class _Group:
+    """Rows of one session from spool envelopes, kept in timeline order."""
+
+    def __init__(self) -> None:
+        self.items: list[tuple[tuple[float, str, int], dict[str, Any]]] = []
+        self.activity = -math.inf
+        self.paths: set[str] = set()
+
+    def add(self, key: tuple[float, str, int], row: dict[str, Any], path: str) -> None:
+        self.items.append((key, row))
+        self.activity = max(self.activity, key[0])
+        self.paths.add(path)
+
+    def rows(self) -> list[dict[str, Any]]:
+        return [row for _, row in sorted(self.items, key=lambda item: item[0])]
+
+
+class _StateInfo:
+    def __init__(
+        self,
+        session_id: str,
+        state_file: Path,
+        transcript: Path | None,
+        updated_at: float,
+        dry_run: bool | None = None,
+    ) -> None:
+        self.session_id = session_id
+        self.state_file = state_file
+        self.transcript = transcript
+        self.updated_at = updated_at
+        # The dry_run setting of the last turn the hook saved (None if unknown).
+        self.dry_run = dry_run
+
+
+class _Selection:
+    def __init__(
+        self,
+        session_id: str | None,
+        kind: str,
+        paths: list[str],
+        rows: list[dict[str, Any]],
+        warnings: list[str],
+        *,
+        known: frozenset[str] = frozenset(),
+        baseline: frozenset[str] | None = None,
+        epoch: int = 0,
+    ) -> None:
+        self.session_id = session_id
+        self.kind = kind
+        self.paths = paths
+        self.rows = rows
+        self.warnings = warnings
+        # Every session that has rows right now (tail uses the first poll's).
+        self.known_sessions = known
+        # Keys of this session's rows that existed when tail started, if known.
+        self.baseline = baseline
+        # How often the transcript the rows were built from started over (0 for
+        # spool rows): rows of a later epoch are new even when their ids repeat.
+        self.epoch = epoch
+
+
+class _EnvelopeSnapshot:
+    def __init__(self, rows: list[dict[str, Any]], fallback: float) -> None:
+        self.rows = rows
+        self.fallback = fallback
+
+
+class _ViewOptions:
+    def __init__(self, **fields: Any) -> None:
+        self.source: str = fields["source"]
+        self.transcript: Path | None = fields["transcript"]
+        self.session: str | None = fields["session"]
+        self.event_types: frozenset[str] | None = fields["event_types"]
+        self.limit: int = fields["limit"]
+        self.mode: str = fields["mode"]
+        self.config_mode: str = fields["config_mode"]
+        self.mode_flag: str | None = fields["mode_flag"]
+
+
+def _view_options(args: Any, cfg: Any, default_limit: int) -> _ViewOptions:
+    source = getattr(args, "source", None) or "auto"
+    if source not in _SOURCES:
+        raise ValueError(f"--source must be one of: {', '.join(_SOURCES)}")
+    transcript: Path | None = None
+    raw_transcript = getattr(args, "transcript", None)
+    if raw_transcript is not None:
+        text = str(raw_transcript).strip()
+        if not text:
+            raise ValueError("--transcript must not be empty")
+        if source != "auto":
+            raise ValueError("--transcript cannot be combined with --source")
+        transcript = _expand_user(text)
+    session = getattr(args, "session", None)
+    if session is not None:
+        session = str(session).strip()
+        if not session:
+            raise ValueError("--session must not be empty")
+    event_types: frozenset[str] | None = None
+    raw_types = getattr(args, "event_type", None)
+    if raw_types is not None:
+        names: set[str] = set()
+        for raw in raw_types:
+            for part in str(raw).split(","):
+                name = part.strip().upper()
+                if not name:
+                    continue
+                if not _EVENT_TYPE_RE.fullmatch(name):
+                    raise ValueError(f"Invalid --event-type value: {_disp(part.strip())!r}")
+                names.add(name)
+        if not names:
+            raise ValueError("--event-type must name at least one event type")
+        event_types = frozenset(names)
+    limit = getattr(args, "limit", None)
+    if limit is None:
+        limit = default_limit
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("--limit must be an integer >= 0")
+    # Same rule as the writer: only "metadata_only" filters payloads.
+    configured = getattr(cfg, "privacy_mode", None)
+    config_mode = "metadata_only" if configured == "metadata_only" else "full"
+    mode_flag = getattr(args, "privacy_mode", None)
+    if mode_flag is not None and mode_flag not in ("full", "metadata_only"):
+        raise ValueError("--privacy-mode must be full or metadata_only")
+    return _ViewOptions(
+        source=source,
+        transcript=transcript,
+        session=session,
+        event_types=event_types,
+        limit=limit,
+        mode=mode_flag or config_mode,
+        config_mode=config_mode,
+        mode_flag=mode_flag,
+    )
+
+
+def _row_epoch(schema_mod: Any, row: Mapping[str, Any], fallback: float) -> float:
+    ts = row.get("timestamp")
+    if isinstance(ts, str):
+        parsed = schema_mod.parse_iso_timestamp(ts)
+        if parsed is not None:
+            try:
+                value = parsed.timestamp()
+            except (OverflowError, OSError, ValueError):
+                return fallback
+            if math.isfinite(value):
+                return value
+    return fallback
+
+
+def _group_rows(
+    groups: dict[str, _Group], rows: list[dict[str, Any]], fallback: float, name: str, path: str
+) -> None:
+    schema_mod = _require("schema")
+    for idx, row in enumerate(rows):
+        sid = row.get("session_id")
+        sid = sid if isinstance(sid, str) else ""
+        group = groups.get(sid)
+        if group is None:
+            group = groups[sid] = _Group()
+        group.add((_row_epoch(schema_mod, row, fallback), name, idx), row, path)
+
+
+def _envelope_fallback_epoch(doc: Mapping[str, Any], st: os.stat_result) -> float:
+    enqueued = _finite_float(doc.get("enqueued_at"))
+    return enqueued if enqueued is not None else float(st.st_mtime)
+
+
+def _state_info(doc: Any, path: Path, name: str, st: os.stat_result) -> _StateInfo:
+    if not isinstance(doc, dict):
+        raise ValueError("state file is not a JSON object")
+    conv = doc.get("conversation_id")
+    if not isinstance(conv, str) or not conv:
+        raise ValueError("state file has no conversation_id")
+    match = _STATE_FILE_RE.fullmatch(name)
+    try:
+        digest = hashlib.sha256(conv.encode("utf-8")).hexdigest()[:24]
+    except UnicodeEncodeError:
+        digest = ""
+    if match is None or digest != match.group(1):
+        raise ValueError("conversation_id does not match the file name")
+    updated_at = _finite_float(doc.get("updated_at"))
+    raw_path = doc.get("transcript_path")
+    transcript = Path(raw_path) if isinstance(raw_path, str) and os.path.isabs(raw_path) else None
+    dry_run = doc.get("dry_run")
+    return _StateInfo(
+        conv,
+        path,
+        transcript,
+        updated_at if updated_at is not None else float(st.st_mtime),
+        dry_run if isinstance(dry_run, bool) else None,
+    )
+
+
+def _expand_user(raw: str) -> Path:
+    """Expands a leading ~ the way the plugin config does (HOME, then USERPROFILE)."""
+    config_mod = _import_sibling("config")
+    expand = getattr(config_mod, "expand_home_path", None) or getattr(
+        config_mod, "_expand_path", None
+    )
+    try:
+        if callable(expand):
+            return Path(expand(raw, os.environ))
+        return Path(raw).expanduser()
+    except (RuntimeError, KeyError, OSError) as exc:
+        raise ValueError(f"Cannot expand ~ in {_disp(raw)}: {_disp(exc)}") from exc
+
+
+def _dir_problem(path: Path, *, chain: bool = True) -> str | None:
+    """Why a spool or state directory is unsafe to read from, or None.
+
+    The directory itself must be a real directory owned by the user. With
+    `chain`, so must every directory between it and the home or temp directory
+    that holds it, and a link further up must pass _is_system_link(). Missing
+    directories are left to the caller.
+    """
+    target = _norm(path)
+    comps = _components(path) if chain else [os.fspath(path)]
+    anchors = _anchor_dirs() if chain else frozenset()
+    holders = [a for a in anchors if target == a or target.startswith(a + os.sep)]
+    boundary = max(holders, key=len) if holders else None
+    euid = _euid()
+    for comp in comps:
+        key = _norm(comp)
+        strict = key == target or (boundary is not None and key.startswith(boundary + os.sep))
+        try:
+            st = os.lstat(comp)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if _stat_is_link(st):
+            if strict or not _is_system_link(key, st, anchors):
+                return f"symlink or junction in path: {_disp(comp)}"
+            continue
+        if not strict:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            return f"{_disp(comp)} is not a directory"
+        if euid is not None and st.st_uid != euid:
+            return f"{_disp(comp)} is owned by uid {st.st_uid}, expected {euid}"
+    return None
+
+
+def _dir_is_safe(path: Path, label: str, warnings: list[str], *, chain: bool = True) -> bool:
+    try:
+        problem = _dir_problem(path, chain=chain)
+    except (OSError, ValueError) as exc:
+        warnings.append(f"Skipped unreadable {label} directory {_disp(path)}: {_disp(exc)}")
+        return False
+    if problem is not None:
+        warnings.append(f"Skipped {label} directory {_disp(path)}: {problem}")
+        return False
+    return True
+
+
+def _default_spool_root() -> Path:
+    """The spool dir resolve_config() picks when none is configured.
+
+    Unlike spool._spool_root(), never calls tempfile.gettempdir(), whose first
+    call in a process creates and deletes a file.
+    """
+    default_dir = getattr(_require("config"), "_default_base_data_dir", None)
+    if not callable(default_dir):
+        raise ValueError("config.py cannot tell the default spool directory")
+    return Path(default_dir(os.environ)) / "spool"
+
+
+def _baseline_size(path: Path) -> tuple[int | None, int, str | None] | None:
+    """(inode, size, digest) of a transcript now, (None, 0, None) if missing, None if unknown.
+
+    The digest only covers sampled windows, so recording the transcript of every
+    session when tail starts stays cheap however long they are.
+    """
+    try:
+        fd, st = _open_regular(path, check_owner=False, check_ancestors=True)
+    except (FileNotFoundError, NotADirectoryError):
+        return (None, 0, None)
+    except (OSError, ValueError):
+        return None
+    try:
+        size = int(st.st_size)
+        digest = _prefix_digest(fd, size, full_limit=0)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return None if digest is None else (int(st.st_ino), size, digest)
+
+
+class _SourceReader:
+    """Finds the selected session's rows; caches unchanged files across tail polls.
+
+    With `track_baseline`, the first read also records which rows (spool) and
+    how many transcript bytes (hook state) every session had, so that `tail`
+    can tell those rows from ones added later when it switches sessions.
+    """
+
+    def __init__(self, cfg: Any, opts: _ViewOptions, *, track_baseline: bool = False) -> None:
+        self.cfg = cfg
+        self.opts = opts
+        # One config for every row built, so that cursors can keep their rows.
+        self._view_cfg = _PrivacyOverride(cfg, opts.mode)
+        self._envelopes: dict[str, tuple[tuple[int, int, int], Any]] = {}
+        self._states: dict[str, tuple[tuple[int, int, int], Any]] = {}
+        self._cursors: dict[str, _TranscriptCursor] = {}
+        # The one cursor that keeps its steps. The others stay, without steps, for
+        # the whole run: each remembers how often its transcript started over
+        # while tail followed other sessions.
+        self._active: _TranscriptCursor | None = None
+        self._explicit: Any = None
+        # Signature of the --transcript file when it was last read whole.
+        self._explicit_sig: tuple[int, int, int] | None = None
+        self._explicit_conv: str | None = None
+        self._track = track_baseline
+        self._first = True
+        self._baseline_keys: dict[str, frozenset[str]] = {}
+        self._baseline_sizes: dict[str, tuple[int | None, int, str | None] | None] = {}
+
+    def _activate(self, cursor: _TranscriptCursor | None) -> None:
+        """Makes `cursor` the only one whose steps stay in memory."""
+        if self._active is not None and self._active is not cursor:
+            self._active.release()
+        self._active = cursor
+
+    def collect(self, preferred: str | None = None) -> _Selection:
+        if self.opts.transcript is not None:
+            selection = self._collect_explicit(preferred)
+        else:
+            selection = self._collect_discovered(preferred)
+        self._first = False
+        return selection
+
+    def _record_baseline(
+        self, spools: tuple[dict[str, _Group], ...], states: dict[str, _StateInfo]
+    ) -> None:
+        keys: dict[str, set[str]] = {}
+        for groups in spools:
+            for sid, group in groups.items():
+                keys.setdefault(sid, set()).update(_row_key(row) for _, row in group.items)
+        self._baseline_keys = {sid: frozenset(found) for sid, found in keys.items()}
+        self._baseline_sizes = {
+            str(info.transcript): _baseline_size(info.transcript)
+            for info in states.values()
+            if info.transcript is not None
+        }
+
+    def _spool_selection(
+        self,
+        session: str,
+        kind: str,
+        group: _Group,
+        warnings: list[str],
+        known: frozenset[str],
+    ) -> _Selection:
+        baseline = self._baseline_keys.get(session, frozenset()) if self._track else None
+        return _Selection(
+            session,
+            kind,
+            sorted(group.paths),
+            group.rows(),
+            warnings,
+            known=known,
+            baseline=baseline,
+        )
+
+    # -- --transcript FILE -----------------------------------------------------
+
+    def _load_explicit(self, path: Path, warnings: list[str]) -> None:
+        _check_explicit_file(path)
+        data, st = _read_whole(
+            path,
+            max_bytes=_MAX_TRANSCRIPT_BYTES,
+            check_owner=False,
+            label="Transcript",
+            check_ancestors=True,
+        )
+        self._explicit_sig = _signature(st)
+        envelope = _envelope_or_none(data)
+        if envelope is not None:
+            rows = [row for row in envelope["rows"] if isinstance(row, dict)]
+            self._explicit = _EnvelopeSnapshot(rows, _envelope_fallback_epoch(envelope, st))
+        elif isinstance(self._explicit, _EnvelopeSnapshot):
+            # Most likely read while it was being rewritten: keep the last
+            # complete copy, and read the file again once it changes.
+            warnings.append(
+                f"Spool envelope {_disp(path)} is incomplete or invalid right now; "
+                "showing the last complete copy."
+            )
+        else:
+            cursor = _TranscriptCursor(path)
+            cursor.seed(data, st)
+            self._explicit = cursor
+
+    def _explicit_changed(self, path: Path, warnings: list[str]) -> bool:
+        """Whether the --transcript file changed since it was last read whole."""
+        try:
+            return _signature(os.lstat(path)) != self._explicit_sig
+        except OSError as exc:
+            warnings.append(
+                f"Could not check {_disp(path)} for changes: {_disp(exc)}; "
+                "showing what was read before."
+            )
+            return False
+
+    def _collect_explicit(self, preferred: str | None) -> _Selection:
+        path = self.opts.transcript
+        assert path is not None
+        warnings: list[str] = []
+        if self._explicit is None:
+            self._load_explicit(path, warnings)
+        else:
+            current = self._explicit
+            try:
+                if isinstance(current, _TranscriptCursor) and current.confirmed:
+                    # Also while it is empty, so that a file emptied and
+                    # written again keeps its epoch.
+                    current.poll()
+                elif self._explicit_changed(path, warnings):
+                    # An envelope, or a file without a complete step yet
+                    # (maybe an envelope that was still being written): read
+                    # it whole again.
+                    self._load_explicit(path, warnings)
+            except (OSError, ValueError) as exc:
+                # Gone or unreadable for a moment: keep what was read before
+                # and try again at the next poll.
+                warnings.append(
+                    f"Could not read {_disp(path)} again: {_disp(exc)}; "
+                    "showing what was read before."
+                )
+        source = self._explicit
+        if isinstance(source, _EnvelopeSnapshot):
+            groups: dict[str, _Group] = {}
+            _group_rows(groups, source.rows, source.fallback, "", str(path))
+            if self._track and self._first:
+                self._record_baseline((groups,), {})
+            known = frozenset(groups)
+            session = self.opts.session
+            if session is None:
+                if not groups:
+                    return _Selection(None, "envelope", [str(path)], [], warnings, known=known)
+                session = max(groups, key=lambda sid: (groups[sid].activity, sid == preferred, sid))
+            group = groups.get(session)
+            if group is None:
+                return _Selection(session, "envelope", [str(path)], [], warnings, known=known)
+            return self._spool_selection(session, "envelope", group, warnings, known)
+        if self._track and not source.confirmed:
+            # No step yet, maybe an envelope still being written: wait for it
+            # rather than take a session from where the file is.
+            return _Selection(None, "none", [str(path)], [], warnings)
+        if self._explicit_conv is None:
+            self._explicit_conv = infer_conversation_id(path)
+        conv = self._explicit_conv
+        known = frozenset({conv})
+        if self.opts.session is not None and self.opts.session != conv:
+            warnings.append(
+                f"Transcript {_disp(path)} belongs to session {_disp(conv)}, "
+                f"not {_disp(self.opts.session)}."
+            )
+            return _Selection(
+                self.opts.session, "transcript", [str(path)], [], warnings, known=known
+            )
+        rows = source.rows_for(conv, self._view_cfg)
+        return _Selection(
+            conv, "transcript", [str(path)], rows, warnings, known=known, epoch=source.epoch
+        )
+
+    # -- discovered sources ------------------------------------------------------
+
+    def _spool_root(self, spool_mod: Any, warnings: list[str]) -> Path | None:
+        try:
+            if str(getattr(self.cfg, "spool_dir", "") or "").strip():
+                return Path(spool_mod._spool_root(self.cfg))
+            return _default_spool_root()
+        except (RuntimeError, KeyError, OSError, ValueError) as exc:
+            warnings.append(f"Skipped spool directory: {_disp(exc)}")
+            return None
+
+    def _collect_discovered(self, preferred: str | None) -> _Selection:
+        warnings: list[str] = []
+        visited: set[str] = set()
+        source = self.opts.source
+        dry: dict[str, _Group] = {}
+        live: dict[str, _Group] = {}
+        states: dict[str, _StateInfo] = {}
+        if source != "state":
+            spool_mod = _require("spool")
+            root = self._spool_root(spool_mod, warnings)
+            if root is not None and _dir_is_safe(root, "spool", warnings):
+                if source in ("auto", "dry-run"):
+                    dry_root = root / spool_mod.DRY_RUN_DIRNAME
+                    dry = self._scan_spool_dir(dry_root, warnings, visited)
+                if source in ("auto", "spool"):
+                    live = self._scan_spool_dir(root, warnings, visited)
+        if source in ("auto", "state"):
+            states = self._scan_states(warnings, visited)
+        self._envelopes = {k: v for k, v in self._envelopes.items() if k in visited}
+        self._states = {k: v for k, v in self._states.items() if k in visited}
+        if self._track and self._first:
+            self._record_baseline((dry, live), states)
+
+        activity: dict[str, float] = {}
+        for groups in (dry, live):
+            for sid, group in groups.items():
+                activity[sid] = max(activity.get(sid, -math.inf), group.activity)
+        for sid, info in states.items():
+            activity[sid] = max(activity.get(sid, -math.inf), info.updated_at)
+        known = frozenset(activity)
+        session = self.opts.session
+        if session is None:
+            if not activity:
+                self._activate(None)
+                return _Selection(None, "none", [], [], warnings, known=known)
+            session = max(activity, key=lambda sid: (activity[sid], sid == preferred, sid))
+
+        dry_group, live_group, info = dry.get(session), live.get(session), states.get(session)
+        live_newer = live_group is not None and (
+            dry_group is None or live_group.activity > dry_group.activity
+        )
+        # Dry-run rows are exactly what the plugin would insert, so they win unless
+        # the session has gone live since: it has newer live rows, or the hook saved
+        # a live (dry_run=false) turn after the last dry-run row. The hook state's
+        # transcript holds the whole session, while live pending rows only hold
+        # what has not been flushed yet.
+        dry_stale = dry_group is not None and (
+            live_newer
+            or (
+                info is not None
+                and info.dry_run is False
+                and info.updated_at > dry_group.activity
+            )
+        )
+        if dry_group is not None and not dry_stale:
+            self._activate(None)
+            return self._spool_selection(session, "dry_run_spool", dry_group, warnings, known)
+        rows: list[dict[str, Any]] = []
+        baseline: frozenset[str] | None = None
+        epoch = 0
+        if info is not None and info.transcript is not None:
+            try:
+                rows, baseline, epoch = self._state_rows(info)
+            except (OSError, ValueError) as exc:
+                warnings.append(
+                    f"Could not read the transcript for session {_disp(session)}: {_disp(exc)}"
+                )
+                rows, baseline = [], None
+                # The cursor still counts how often the transcript started
+                # over: report that, not 0.
+                cursor = self._cursors.get(str(info.transcript))
+                epoch = cursor.epoch if cursor is not None else 0
+            if rows:
+                if live_group is not None or info.dry_run is False:
+                    warnings.append(
+                        f"Rows for session {_disp(session)} were rebuilt from its transcript; "
+                        "their trace, span, and invocation ids can differ from the rows the "
+                        "plugin sends to BigQuery."
+                    )
+                paths = [str(info.transcript), str(info.state_file)]
+                return _Selection(
+                    session,
+                    "state",
+                    paths,
+                    rows,
+                    warnings,
+                    known=known,
+                    baseline=baseline,
+                    epoch=epoch,
+                )
+        else:
+            self._activate(None)
+        if live_group is not None and live_newer:
+            # Shown instead of the transcript: drop its steps from memory.
+            self._activate(None)
+            return self._spool_selection(session, "spool", live_group, warnings, known)
+        if dry_group is not None:
+            # These rows are stale (fresh ones were returned above) and no live
+            # rows are newer, so the hook state saved a live turn after them:
+            # fall back to that state.
+            warnings.append(
+                f"Not showing the older dry-run rows of session {_disp(session)}: the session "
+                "switched to live inserts after they were written (--source dry-run shows "
+                "them)."
+            )
+        if info is not None:
+            if info.transcript is None:
+                warnings.append(
+                    f"Hook state for session {_disp(session)} records no transcript path "
+                    "(metadata_only state keeps only a path hash); pass --transcript FILE "
+                    "to preview its transcript."
+                )
+                paths = [str(info.state_file)]
+            else:
+                paths = [str(info.transcript), str(info.state_file)]
+            return _Selection(
+                session,
+                "state",
+                paths,
+                rows,
+                warnings,
+                known=known,
+                baseline=baseline,
+                epoch=epoch,
+            )
+        return _Selection(session, "none", [], [], warnings, known=known)
+
+    def _state_rows(
+        self, info: _StateInfo
+    ) -> tuple[list[dict[str, Any]], frozenset[str] | None, int]:
+        """Rows of the session's transcript, the keys of its baseline rows, its epoch."""
+        assert info.transcript is not None
+        key = str(info.transcript)
+        cursor = self._cursors.get(key)
+        if cursor is None:
+            # A transcript first read after tail started splits its steps at the
+            # size recorded then.
+            baseline = self._baseline_sizes.get(key) if self._track and not self._first else None
+            cursor = self._cursors[key] = _TranscriptCursor(info.transcript, baseline=baseline)
+        self._activate(cursor)
+        cursor.poll()
+        rows = cursor.rows_for(info.session_id, self._view_cfg)
+        return rows, cursor.baseline_keys(info.session_id, self._view_cfg), cursor.epoch
+
+    def _scan_spool_dir(
+        self, base: Path, warnings: list[str], visited: set[str]
+    ) -> dict[str, _Group]:
+        groups: dict[str, _Group] = {}
+        if not _dir_is_safe(base, "spool", warnings, chain=False):
+            return groups
+        spool_mod = _require("spool")
+        try:
+            with spool_mod.open_dir_entries(base) as entries:
+                dests = [
+                    (
+                        entry.name,
+                        Path(entry.path),
+                        entry.is_symlink(),
+                        entry.is_dir(follow_symlinks=False),
+                    )
+                    for entry in entries
+                    if entry.name.startswith("dest-")
+                ]
+        except OSError as exc:
+            warnings.append(f"Skipped unreadable spool directory {_disp(base)}: {_disp(exc)}")
+            return groups
+        dests.sort(key=lambda item: item[0])
+        for _, dest, is_link, is_dir in dests:
+            # Directory entries report a Windows junction as neither a symlink
+            # nor a directory, so ask lstat() as well.
+            try:
+                is_link = is_link or _is_link_or_junction(dest)
+            except OSError as exc:
+                warnings.append(f"Skipped unreadable spool directory {_disp(dest)}: {_disp(exc)}")
+                continue
+            if is_link:
+                warnings.append(f"Skipped symlink or junction: {_disp(dest)}")
+                continue
+            if not is_dir or not _dir_is_safe(dest, "spool", warnings, chain=False):
+                continue
+            try:
+                files = spool_mod.list_pending_files(dest)
+            except OSError as exc:
+                warnings.append(f"Skipped unreadable spool directory {_disp(dest)}: {_disp(exc)}")
+                continue
+            for fpath in files:
+                loaded = self._load_envelope(fpath, visited)
+                if loaded is None:
+                    continue
+                rows, fallback, warning = loaded
+                if warning:
+                    warnings.append(warning)
+                    continue
+                _group_rows(groups, rows, fallback, fpath.name, str(dest))
+        return groups
+
+    def _load_envelope(self, path: Path, visited: set[str]) -> Any:
+        key = str(path)
+        visited.add(key)
+        try:
+            signature = _signature(os.lstat(path))
+        except FileNotFoundError:
+            return None  # Drained between listing and reading.
+        except OSError as exc:
+            return [], 0.0, f"Skipped unreadable spool file {_disp(path)}: {_disp(exc)}"
+        cached = self._envelopes.get(key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        try:
+            data, st = _read_whole(
+                path, max_bytes=_MAX_ENVELOPE_BYTES, check_owner=True, label="Spool file"
+            )
+            doc = json.loads(data.decode("utf-8-sig"))
+            if not isinstance(doc, dict) or not isinstance(doc.get("rows"), list):
+                raise ValueError("not a spool envelope (no rows list)")
+            rows = [row for row in doc["rows"] if isinstance(row, dict)]
+            result: Any = (rows, _envelope_fallback_epoch(doc, st), None)
+        except FileNotFoundError:
+            self._envelopes.pop(key, None)
+            return None
+        except (OSError, ValueError, RecursionError) as exc:
+            result = ([], 0.0, f"Skipped unreadable spool file {_disp(path)}: {_disp(exc)}")
+        self._envelopes[key] = (signature, result)
+        return result
+
+    def _scan_states(self, warnings: list[str], visited: set[str]) -> dict[str, _StateInfo]:
+        infos: dict[str, _StateInfo] = {}
+        raw_dir = str(getattr(self.cfg, "state_dir", "") or "").strip()
+        if not raw_dir:
+            return infos
+        try:
+            state_dir = _expand_user(raw_dir)
+        except ValueError as exc:
+            warnings.append(f"Skipped state directory: {_disp(exc)}")
+            return infos
+        if not _dir_is_safe(state_dir, "state", warnings):
+            return infos
+        try:
+            with _require("spool").open_dir_entries(state_dir) as entries:
+                found = [
+                    (entry.name, Path(entry.path), entry.is_symlink())
+                    for entry in entries
+                    if _STATE_FILE_RE.fullmatch(entry.name)
+                ]
+        except OSError as exc:
+            warnings.append(f"Skipped unreadable state directory {_disp(state_dir)}: {_disp(exc)}")
+            return infos
+        found.sort(key=lambda item: item[0])
+        for name, path, is_link in found:
+            if is_link:
+                warnings.append(f"Skipped symlink or junction: {_disp(path)}")
+                continue
+            info, warning = self._load_state(path, name, visited)
+            if warning:
+                warnings.append(warning)
+            if info is not None:
+                infos[info.session_id] = info
+        return infos
+
+    def _load_state(self, path: Path, name: str, visited: set[str]) -> Any:
+        key = str(path)
+        visited.add(key)
+        try:
+            signature = _signature(os.lstat(path))
+        except FileNotFoundError:
+            return None, None
+        except OSError as exc:
+            return None, f"Skipped unreadable state file {_disp(path)}: {_disp(exc)}"
+        cached = self._states.get(key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        try:
+            data, st = _read_whole(
+                path, max_bytes=_MAX_STATE_BYTES, check_owner=True, label="State file"
+            )
+            doc = json.loads(data.decode("utf-8-sig"))
+            result: Any = (_state_info(doc, path, name, st), None)
+        except FileNotFoundError:
+            self._states.pop(key, None)
+            return None, None
+        except (OSError, ValueError, RecursionError) as exc:
+            result = (None, f"Skipped unreadable state file {_disp(path)}: {_disp(exc)}")
+        self._states[key] = (signature, result)
+        return result
+
+
+# --- event views ------------------------------------------------------------------
+
+
+def _matched_rows(
+    rows: list[dict[str, Any]], event_types: frozenset[str] | None
+) -> list[dict[str, Any]]:
+    if event_types is None:
+        return list(rows)
+    return [row for row in rows if sanitize_terminal(row.get("event_type")).upper() in event_types]
+
+
+def _row_key(row: Mapping[str, Any]) -> str:
+    event_id = row.get("event_id")
+    if isinstance(event_id, str) and event_id:
+        return event_id
+    try:
+        blob = json.dumps(row, sort_keys=True, default=str, ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        blob = repr(row)
+    return "sha256:" + hashlib.sha256(blob.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _preview_source(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        for key in _PREVIEW_KEYS:
+            value = content.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    if isinstance(content, (dict, list)):
+        if not content:
+            return ""
+        try:
+            return json.dumps(
+                content, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
+            )
+        except (TypeError, ValueError, RecursionError):
+            return ""
+    return str(content)
+
+
+def _scrub_keys(value: Any, is_sensitive: Any, mask: str, depth: int = 0) -> Any:
+    """Copy of a JSON-like value with the values of credential-like keys masked."""
+    if depth > _MAX_TREE_DEPTH:
+        return None
+    if isinstance(value, Mapping):
+        scrubbed = {}
+        for key, item in value.items():
+            if is_sensitive(str(key)):
+                scrubbed[key] = mask
+            else:
+                scrubbed[key] = _scrub_keys(item, is_sensitive, mask, depth + 1)
+        return scrubbed
+    if isinstance(value, (list, tuple)):
+        return [_scrub_keys(item, is_sensitive, mask, depth + 1) for item in value]
+    return value
+
+
+def _stored_metadata_only(attrs: Mapping[str, Any], error: str | None) -> bool:
+    """Whether a row was written with privacy_mode=metadata_only.
+
+    fit_row_bytes() may replace oversized attributes with a truncated preview (or
+    "{}"), which drops the privacy_mode key; then fall back to error text that
+    metadata_only filtered, or to the key inside that preview.
+    """
+    if "privacy_mode" in attrs:
+        return attrs.get("privacy_mode") == "metadata_only"
+    if error is not None and _FILTERED_ERROR_RE.fullmatch(error):
+        return True
+    preview = attrs.get("preview")
+    return (
+        attrs.get("truncated") is True
+        and isinstance(preview, str)
+        and _META_MARKER_RE.search(preview) is not None
+    )
+
+
+def _event_view(row: Mapping[str, Any], requested: str) -> tuple[dict[str, Any], bool]:
+    """Display fields for one row; also returns whether it was stored metadata_only."""
+    content = _parse_json_col(row.get("content"))
+    attrs = _parse_json_col(row.get("attributes"))
+    if not isinstance(attrs, dict):
+        attrs = {}
+    latency = _parse_json_col(row.get("latency_ms"))
+    error = row.get("error_message")
+    if not isinstance(error, str) or not error:
+        error = None
+    stored_meta = _stored_metadata_only(attrs, error)
+    if requested == "metadata_only":
+        if content is not None and not isinstance(content, dict):
+            content = {"content": content}
+        # Keep error text that metadata_only already filtered instead of
+        # re-measuring the filtered text itself.
+        kept_error = error if error is not None and _FILTERED_ERROR_RE.fullmatch(error) else None
+        content, attrs, error = _require("sanitize").apply_privacy_mode(
+            content, attrs, None if kept_error is not None else error, "metadata_only"
+        )
+        if kept_error is not None:
+            error = kept_error
+    # The plugin masks these values when it writes a row, but an envelope from
+    # elsewhere may not have: mask them before any preview is built.
+    sanitize_mod = _require("sanitize")
+    content = _scrub_keys(content, sanitize_mod.is_sensitive_key, sanitize_mod.REDACTED)
+    tool = _name(attrs.get("tool_name"))
+    if tool is None and isinstance(content, dict):
+        tool = _name(content.get("tool"))
+    exit_code = _strict_int(attrs.get("exit_code"))
+    if exit_code is None and isinstance(content, dict):
+        exit_code = _strict_int(content.get("exit_code"))
+    tokens: dict[str, int] = {}
+    usage = attrs.get("usage_metadata")
+    if isinstance(usage, dict):
+        for key, _, usage_key in _TOKEN_FIELDS:
+            value = _as_int(usage.get(usage_key))
+            if value is not None:
+                tokens[key] = value
+    latency_view: dict[str, int] = {}
+    if isinstance(latency, dict):
+        for name, value in latency.items():
+            number = _as_int(value)
+            label = _clip(sanitize_terminal(name), _MAX_NAME_CHARS)
+            if number is not None and label:
+                latency_view[label] = number
+    redaction = attrs.get("redaction")
+    count = redaction.get("values") if isinstance(redaction, dict) else None
+    redactions = count if _strict_int(count) is not None and count > 0 else 0
+    content_keys: list[str] = []
+    if isinstance(content, dict):
+        labels = (_clip(sanitize_terminal(key), _MAX_NAME_CHARS) for key in content)
+        content_keys = sorted({label for label in labels if label})
+    effective = "metadata_only" if stored_meta or requested == "metadata_only" else "full"
+    view = {
+        "timestamp": _short(row.get("timestamp"), _MAX_ID_CHARS),
+        "event_type": _short(row.get("event_type"), _MAX_NAME_CHARS),
+        "event_id": _short(row.get("event_id"), _MAX_ID_CHARS),
+        "session_id": _short(row.get("session_id"), _MAX_ID_CHARS),
+        "invocation_id": _short(row.get("invocation_id"), _MAX_ID_CHARS),
+        "trace_id": _short(row.get("trace_id"), _MAX_ID_CHARS),
+        "span_id": _short(row.get("span_id"), _MAX_ID_CHARS),
+        "parent_span_id": _short(row.get("parent_span_id"), _MAX_ID_CHARS),
+        "agent": _short(row.get("agent"), _MAX_NAME_CHARS),
+        "status": _short(row.get("status"), _MAX_NAME_CHARS),
+        "privacy_mode": effective,
+        "model": _name(attrs.get("model")),
+        "tool": tool,
+        "exit_code": exit_code,
+        "tokens": tokens,
+        "latency_ms": latency_view,
+        "error_message": _redacted_display(error, _MAX_ERROR_CHARS) or None,
+        "redactions": redactions,
+        "is_truncated": row.get("is_truncated") is True,
+        "content_keys": content_keys,
+        "preview": _redacted_display(_preview_source(content), _MAX_PREVIEW_CHARS),
+    }
+    return view, stored_meta
+
+
+def _mode_warnings(opts: _ViewOptions, has_stored_meta: bool) -> list[str]:
+    warnings: list[str] = []
+    if opts.mode_flag == "full" and opts.config_mode == "metadata_only":
+        warnings.append(_OVERRIDE_WARNING)
+    if opts.mode == "full" and has_stored_meta:
+        warnings.append(_STORED_META_WARNING)
+    return warnings
+
+
+def _config_warnings(cfg: Any) -> list[str]:
+    """Problems found while loading the config, redacted and capped as `status` shows them."""
+    raw = getattr(cfg, "warnings", None)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    found: list[str] = []
+    for item in raw:
+        text = _redacted_display(str(item), _MAX_WARNING_CHARS)
+        if text and text not in found:
+            found.append(text)
+    return found
+
+
+def _event_lines(event: Mapping[str, Any], requested: str) -> list[str]:
+    head = [f"#{event['index']}", event.get("timestamp") or "-", event.get("event_type") or "-"]
+    if event.get("status"):
+        head.append(f"status={event['status']}")
+    if event.get("trace_id"):
+        head.append(f"trace_id={event['trace_id']}")
+    lines = [" ".join(head)]
+    detail: list[str] = []
+    for key in ("model", "tool"):
+        if event.get(key):
+            detail.append(f"{key}={event[key]}")
+    if event.get("exit_code") is not None:
+        detail.append(f"exit_code={event['exit_code']}")
+    tokens = event.get("tokens") or {}
+    if tokens:
+        detail.append(
+            "tokens: "
+            + " ".join(f"{label}={tokens[key]}" for key, label, _ in _TOKEN_FIELDS if key in tokens)
+        )
+    latency = event.get("latency_ms") or {}
+    if latency:
+        parts = []
+        for name, value in latency.items():
+            label = name[:-3] if name.endswith("_ms") and len(name) > 3 else name
+            parts.append(f"{label}={value}ms")
+        detail.append("latency: " + " ".join(parts))
+    if event.get("redactions"):
+        detail.append(f"redactions={event['redactions']}")
+    if event.get("is_truncated"):
+        detail.append("truncated=yes")
+    if event.get("privacy_mode") and event["privacy_mode"] != requested:
+        detail.append(f"privacy_mode={event['privacy_mode']}")
+    if detail:
+        lines.append("   " + " ".join(detail))
+    if event.get("error_message"):
+        lines.append(f"   error: {event['error_message']}")
+    if event.get("preview"):
+        lines.append(f"   preview: {event['preview']}")
+    return lines
+
+
+# --- output -------------------------------------------------------------------------
+
+
+def _write_line(text: str, stream: Any = None) -> None:
+    stream = sys.stdout if stream is None else stream
+    line = text + "\n"
+    try:
+        stream.write(line)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        try:
+            line = line.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        except LookupError:
+            line = line.encode("ascii", errors="replace").decode("ascii")
+        stream.write(line)
+
+
+def _write_err(text: str) -> None:
+    _write_line(_strip_unsafe(text), sys.stderr)
+    sys.stderr.flush()
+
+
+def _silence_stdout() -> None:
+    """Points stdout at the null device after a closed pipe so exit stays quiet."""
+    try:
+        fd = sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        return
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(devnull, fd)
+    except OSError:
+        pass
+    finally:
+        os.close(devnull)
+
+
+def _json_source(kind: str, paths: list[str]) -> dict[str, Any]:
+    """The JSON `source` object; unlike sanitize_tree(), keeps the spaces in paths."""
+    return {"kind": sanitize_terminal(kind), "paths": [_strip_unsafe(path) for path in paths]}
+
+
+def _paths_suffix(paths: list[str]) -> str:
+    if not paths:
+        return ""
+    more = f" +{len(paths) - 1} more" if len(paths) > 1 else ""
+    return f" ({_disp(paths[0])}{more})"
+
+
+def _inspect_lines(
+    selection: _Selection,
+    opts: _ViewOptions,
+    events: list[dict[str, Any]],
+    matched_count: int,
+    warnings: list[str],
+) -> list[str]:
+    lines: list[str] = []
+    if selection.session_id is None:
+        lines.append("No local trace events found.")
+    else:
+        session = _short(selection.session_id, _MAX_ID_CHARS) or "(none)"
+        lines.append(
+            f"Session: {session} ({len(events)} of {matched_count} matching events, "
+            f"{len(selection.rows)} total, privacy_mode={opts.mode})"
+        )
+        lines.append(f"Source: {selection.kind}{_paths_suffix(selection.paths)}")
+        if not selection.rows:
+            lines.append("No local trace events found.")
+        elif not matched_count:
+            lines.append("No events match the filters.")
+        for event in events:
+            lines.extend(_event_lines(event, opts.mode))
+    lines.extend(f"warning: {_disp(warning)}" for warning in warnings)
+    return lines
+
+
+def run_inspect(args: Any, cfg: Any) -> int:
+    """Prints the selected session as a timeline (or JSON); returns the exit code."""
+    opts = _view_options(args, cfg, _DEFAULT_INSPECT_LIMIT)
+    try:
+        selection = _SourceReader(cfg, opts).collect()
+        matched = _matched_rows(selection.rows, opts.event_types)
+        first = max(0, len(matched) - opts.limit) if opts.limit > 0 else 0
+        events: list[dict[str, Any]] = []
+        has_stored_meta = False
+        for offset, row in enumerate(matched[first:]):
+            view, stored_meta = _event_view(row, opts.mode)
+            has_stored_meta = has_stored_meta or stored_meta
+            events.append({"index": first + offset + 1, **view})
+        warnings = (
+            _config_warnings(cfg) + selection.warnings + _mode_warnings(opts, has_stored_meta)
+        )
+        if bool(getattr(args, "json", False)):
+            payload = {
+                "action": "inspect",
+                "ok": True,
+                "session_id": selection.session_id,
+                "privacy_mode": opts.mode,
+                "config_privacy_mode": opts.config_mode,
+                "total_events": len(selection.rows),
+                "matched_events": len(matched),
+                "event_count": len(events),
+                "limit": opts.limit,
+                "events": events,
+                "warnings": warnings,
+            }
+            payload = sanitize_tree(payload)
+            payload["source"] = _json_source(selection.kind, selection.paths)
+            _write_line(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+        else:
+            for line in _inspect_lines(selection, opts, events, len(matched), warnings):
+                _write_line(_strip_unsafe(line))
+        sys.stdout.flush()
+    except BrokenPipeError:
+        _silence_stdout()
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+# --- tail -----------------------------------------------------------------------------
+
+
+def _tail_bounds(args: Any) -> tuple[bool, float, float | None, int | None]:
+    """Validates --once/--interval/--max-wait/--count before anything is read."""
+    once = bool(getattr(args, "once", False))
+    raw_interval = getattr(args, "interval", None)
+    interval = 1.0 if raw_interval is None else _finite_float(raw_interval)
+    if interval is None or not 0 < interval <= _MAX_INTERVAL_S:
+        raise ValueError(
+            "--interval must be a finite number of seconds greater than 0 and at most 3600"
+        )
+    max_wait: float | None = None
+    raw_wait = getattr(args, "max_wait", None)
+    if raw_wait is not None:
+        max_wait = _finite_float(raw_wait)
+        if max_wait is None or max_wait < 0:
+            raise ValueError("--max-wait must be a finite number of seconds >= 0")
+    count: int | None = None
+    raw_count = getattr(args, "count", None)
+    if raw_count is not None:
+        if _strict_int(raw_count) is None or raw_count < 1:
+            raise ValueError("--count must be an integer >= 1")
+        count = raw_count
+    if once and (max_wait is not None or count is not None):
+        raise ValueError("--once cannot be combined with --max-wait or --count")
+    return once, interval, max_wait, count
+
+
+class _TailRun:
+    """Output and counters for one `tail` run."""
+
+    def __init__(
+        self,
+        opts: _ViewOptions,
+        *,
+        as_json: bool,
+        once: bool,
+        config_warnings: list[str] | None = None,
+    ) -> None:
+        self.opts = opts
+        self.as_json = as_json
+        self.once = once
+        self.config_warnings = list(config_warnings or [])
+        self.session_id: str | None = None
+        self.source: dict[str, Any] = {"kind": "none", "paths": []}
+        self.seen_sessions: set[str] = set()
+        self.seen_keys: set[tuple[str, int, str]] = set()
+        self.backlog_events = 0
+        self.new_events = 0
+        self.polls = 0
+        self.stop_reason: str | None = None
+        self.warnings: list[str] = []
+        self._started = False
+        self._known_at_start: frozenset[str] = frozenset()
+
+    def warn(self, message: str) -> None:
+        if message in self.warnings:
+            return
+        self.warnings.append(message)
+        if not self.as_json:
+            _write_err(f"warning: {_disp(message)}")
+
+    def _header(self, selection: _Selection) -> None:
+        if self.as_json:
+            return
+        if selection.session_id is None:
+            _write_err(
+                "No local trace events found."
+                if self.once
+                else "No local trace events found yet; waiting for new ones (Ctrl-C stops)."
+            )
+            return
+        session = _short(selection.session_id, _MAX_ID_CHARS) or "(none)"
+        verb = "Showing" if self.once else "Following"
+        suffix = "" if self.once else "; press Ctrl-C to stop"
+        _write_err(
+            f"{verb} session {session} (source: {selection.kind}, "
+            f"privacy_mode={self.opts.mode}){suffix}"
+        )
+
+    def _announce(self, selection: _Selection) -> None:
+        if self.as_json:
+            return
+        if self.session_id is None:
+            self._header(selection)
+            return
+        session = _short(selection.session_id, _MAX_ID_CHARS) or "(none)"
+        _write_err(f"Switched to session {session} (source: {selection.kind})")
+
+    def observe(self, selection: _Selection, count: int | None) -> None:
+        initial = not self._started
+        sid = selection.session_id
+        if initial:
+            self._started = True
+            self._known_at_start = selection.known_sessions
+            self._header(selection)
+            for warning in self.config_warnings + _mode_warnings(self.opts, False):
+                self.warn(warning)
+        elif sid is not None and sid != self.session_id:
+            self._announce(selection)
+        for warning in selection.warnings:
+            self.warn(warning)
+        if sid is None:
+            return
+        self.source = {"kind": selection.kind, "paths": list(selection.paths)}
+        self.session_id = sid
+        matched = _matched_rows(selection.rows, self.opts.event_types)
+        # The epoch tells the rows of a transcript that started over from those
+        # of its earlier copy, whose ids they repeat.
+        keys = [(sid, selection.epoch, _row_key(row)) for row in matched]
+        if sid not in self.seen_sessions:
+            self.seen_sessions.add(sid)
+            # Rows that existed when tail started are context: show the last
+            # --limit of them. Rows added since are new, so a session that starts
+            # (or resumes) while tail runs reports them as new events.
+            old: frozenset[str] | None
+            if initial:
+                old = None
+            elif sid in self._known_at_start:
+                old = selection.baseline  # None when unknown: treat all as context.
+            else:
+                old = frozenset()
+            context = [i for i, key in enumerate(keys) if old is None or key[2] in old]
+            self.seen_keys.update(keys[i] for i in context)
+            limit = self.opts.limit
+            if limit > 0:
+                for i in context[-limit:]:
+                    self._emit(matched[i], i + 1, backlog=True)
+        elif selection.baseline:
+            # Rows that were there when tail started are never new, even when they
+            # only show up later (older dry-run rows once live rows drain).
+            self.seen_keys.update(key for key in keys if key[2] in selection.baseline)
+        for idx, (row, key) in enumerate(zip(matched, keys), 1):
+            if count is not None and self.new_events >= count:
+                break
+            if key in self.seen_keys:
+                continue
+            self.seen_keys.add(key)
+            self._emit(row, idx, backlog=False)
+
+    def _emit(self, row: Mapping[str, Any], index: int, *, backlog: bool) -> None:
+        view, stored_meta = _event_view(row, self.opts.mode)
+        if stored_meta and self.opts.mode == "full":
+            self.warn(_STORED_META_WARNING)
+        event = {"index": index, **view}
+        if self.as_json:
+            _write_line(
+                json.dumps(
+                    sanitize_tree({"kind": "event", **event}),
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+        else:
+            for line in _event_lines(event, self.opts.mode):
+                _write_line(_strip_unsafe(line))
+        sys.stdout.flush()
+        if backlog:
+            self.backlog_events += 1
+        else:
+            self.new_events += 1
+
+    def finish(self) -> None:
+        total = self.backlog_events + self.new_events
+        if self.as_json:
+            summary = {
+                "kind": "summary",
+                "action": "tail",
+                "ok": True,
+                "session_id": self.session_id,
+                "privacy_mode": self.opts.mode,
+                "backlog_events": self.backlog_events,
+                "new_events": self.new_events,
+                "events_emitted": total,
+                "polls": self.polls,
+                "stop_reason": self.stop_reason,
+                "warnings": self.warnings,
+            }
+            summary = sanitize_tree(summary)
+            summary["source"] = _json_source(self.source["kind"], self.source["paths"])
+            _write_line(
+                json.dumps(summary, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            )
+            sys.stdout.flush()
+        else:
+            _write_err(
+                f"Stopped ({self.stop_reason}): {total} event(s) shown "
+                f"({self.backlog_events} backlog, {self.new_events} new) "
+                f"after {self.polls} poll(s)."
+            )
+
+
+def run_tail(args: Any, cfg: Any) -> int:
+    """Prints recent events, then polls for new ones; returns the exit code.
+
+    Stops after --once, after --count new events, after --max-wait seconds, or on
+    Ctrl-C (exit code 130). JSON mode prints one object per line and a final
+    summary line.
+    """
+    opts = _view_options(args, cfg, _DEFAULT_TAIL_LIMIT)
+    once, interval, max_wait, count = _tail_bounds(args)
+    reader = _SourceReader(cfg, opts, track_baseline=not once)
+    run = _TailRun(
+        opts,
+        as_json=bool(getattr(args, "json", False)),
+        once=once,
+        config_warnings=_config_warnings(cfg),
+    )
+    rc = 0
+    try:
+        try:
+            started = _monotonic()
+            selection = reader.collect()
+            run.polls = 1
+            run.observe(selection, count)
+            while True:
+                if once:
+                    run.stop_reason = "once"
+                    break
+                if count is not None and run.new_events >= count:
+                    run.stop_reason = "count"
+                    break
+                delay = interval
+                if max_wait is not None:
+                    remaining = max_wait - (_monotonic() - started)
+                    if remaining <= 0:
+                        run.stop_reason = "max_wait"
+                        break
+                    delay = min(interval, remaining)
+                _sleep(delay)
+                run.polls += 1
+                try:
+                    selection = reader.collect(preferred=run.session_id)
+                except (OSError, ValueError) as exc:
+                    run.warn(f"Poll failed: {_disp(exc)}")
+                    continue
+                run.observe(selection, count)
+        except KeyboardInterrupt:
+            run.stop_reason = "interrupted"
+            rc = 130
+        try:
+            run.finish()
+        except KeyboardInterrupt:
+            return 130
+    except BrokenPipeError:
+        _silence_stdout()
+        return 0
+    return rc

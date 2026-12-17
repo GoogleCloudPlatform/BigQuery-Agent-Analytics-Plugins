@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
 import stat
@@ -1286,6 +1287,201 @@ class TestConfigResolution(unittest.TestCase):
       self.assertEqual(cfg_global.state_dir, explicit_state)
       self.assertEqual(cfg_global.spool_dir_source, "global:defaults")
       gettemp_mock_cfg.assert_not_called()
+
+  def test_default_data_dirs_never_probe_the_temp_dir(self) -> None:
+    """Without PLUGIN_DATA, TMPDIR, TEMP, or TMP, the default data dirs sit
+    in the temp dir tempfile already picked, else in the platform default,
+    and never come from tempfile.gettempdir(), whose first call creates and
+    deletes a file. Blank temp variables count as unset, and on Windows the
+    platform default comes from the env passed in, never from os.environ."""
+    missing = str(self.root / "missing.json")
+    env = {"HOME": str(self.home), "USER": "testuser"}
+    decoy = self.root / "decoy"
+    # The process env names another profile: none of it may leak in.
+    outer = {
+        "HOME": str(decoy),
+        "USERPROFILE": str(decoy),
+        "HOMEDRIVE": "Z:",
+        "HOMEPATH": r"\decoy",
+        "LOCALAPPDATA": str(decoy / "local"),
+    }
+    if os.name == "nt":
+      env["USERPROFILE"] = str(self.home)
+      local = self.root / "local"
+      local_env = {"LOCALAPPDATA": str(local)}
+      platform = self.home / "AppData" / "Local" / "Temp"
+      cases = [
+          ("local app data", local_env, None, local / "Temp"),
+          ("profile", {}, None, platform),
+      ]
+    else:
+      platform = Path("/tmp")
+      cases = [("platform", {}, None, platform)]
+    cached = self.root / "cached"
+    blank = {"TMPDIR": "   ", "TEMP": "\t", "TMP": " \n"}
+    padded = {"TMPDIR": "   ", "TMP": f"  {self.tmpdir}  "}
+    cases += [
+        ("cached", {}, str(cached), cached),
+        ("env first", {"TMP": str(self.tmpdir)}, str(cached), self.tmpdir),
+        ("blank TMPDIR", {"TMPDIR": "   "}, None, platform),
+        ("blank temp variables", blank, None, platform),
+        ("padded TMP", padded, str(cached), self.tmpdir),
+    ]
+    for name, extra, tempdir, expected in cases:
+      case_env = {**env, **extra}
+      suffix = config._default_uid_suffix(case_env)
+      base = expected / f"bqaa-antigravity-{suffix}"
+      with self.subTest(case=name), mock.patch.dict(
+          os.environ, outer
+      ), mock.patch.object(
+          config.tempfile, "tempdir", tempdir
+      ), mock.patch.object(
+          config.tempfile, "gettempdir", side_effect=AssertionError("probe")
+      ) as probe:
+        cfg = config.resolve_config(env=case_env, config_path=missing)
+        self.assertEqual(cfg.spool_dir, str(base / "spool"))
+        self.assertEqual(cfg.state_dir, str(base / "state"))
+        self.assertEqual(cfg.spool_dir_source, "tmpdir")
+        probe.assert_not_called()
+
+  def test_windows_temp_dir_comes_from_the_env_only(self) -> None:
+    """On Windows the platform temp dir comes from the env passed in alone,
+    never from os.environ, and is always an absolute path: a blank, relative,
+    or drive-relative value is skipped, and C:\\Windows\\Temp comes last."""
+    user = r"C:\Users\tester"
+    user_temp = user + r"\AppData\Local\Temp"
+    last = r"C:\Windows\Temp"
+    homes = {"HOMEDRIVE": "D:", "HOMEPATH": r"\hd", "HOME": r"E:\home"}
+    blank = {
+        "LOCALAPPDATA": "  ",
+        "USERPROFILE": "\t",
+        "HOMEDRIVE": " ",
+        "HOMEPATH": " ",
+        "HOME": "",
+        "SystemRoot": " ",
+        "WINDIR": "\n",
+    }
+    cases = [
+        ("empty env", {}, last),
+        ("blank values", blank, last),
+        (
+            "local app data",
+            {"LOCALAPPDATA": r"D:\Local", "USERPROFILE": user},
+            r"D:\Local\Temp",
+        ),
+        (
+            "padded local app data",
+            {"LOCALAPPDATA": "  D:\\Local  "},
+            r"D:\Local\Temp",
+        ),
+        (
+            "relative local app data",
+            {"LOCALAPPDATA": r"rel\local", "USERPROFILE": user},
+            user_temp,
+        ),
+        (
+            "relative local app data alone",
+            {"LOCALAPPDATA": r"rel\local"},
+            last,
+        ),
+        (
+            "local app data under ~",
+            {"LOCALAPPDATA": r"~\Local", "USERPROFILE": user},
+            r"C:\Users\tester\Local\Temp",
+        ),
+        ("~ without a profile", {"LOCALAPPDATA": r"~\Local"}, last),
+        (
+            "~user is not expanded",
+            {"LOCALAPPDATA": r"~other\Local", "USERPROFILE": user},
+            user_temp,
+        ),
+        ("profile", {"USERPROFILE": user}, user_temp),
+        (
+            "unc profile",
+            {"USERPROFILE": r"\\server\share\tester"},
+            r"\\server\share\tester\AppData\Local\Temp",
+        ),
+        (
+            "home drive and path",
+            {"HOMEDRIVE": "C:", "HOMEPATH": r"\Users\hd"},
+            r"C:\Users\hd\AppData\Local\Temp",
+        ),
+        (
+            "home path without a drive",
+            {"HOMEPATH": r"\Users\hd", "SystemRoot": r"C:\Win"},
+            r"C:\Win\Temp",
+        ),
+        (
+            "home",
+            {"HOME": r"E:\home\tester"},
+            r"E:\home\tester\AppData\Local\Temp",
+        ),
+        (
+            "relative profile",
+            {"USERPROFILE": "rel", "HOME": r"E:\home"},
+            r"E:\home\AppData\Local\Temp",
+        ),
+        (
+            "profile first",
+            {**homes, "USERPROFILE": user, "SystemRoot": r"C:\Win"},
+            user_temp,
+        ),
+        (
+            "home drive and path before home",
+            homes,
+            r"D:\hd\AppData\Local\Temp",
+        ),
+        (
+            "rooted profile without a drive",
+            {"USERPROFILE": r"\Users\x"},
+            last,
+        ),
+        ("system root", {"SystemRoot": r"C:\Win"}, r"C:\Win\Temp"),
+        (
+            "system root before windir",
+            {"SystemRoot": r"C:\Win", "WINDIR": r"C:\WinDir"},
+            r"C:\Win\Temp",
+        ),
+        ("upper-case name", {"SYSTEMROOT": r"C:\Upper"}, r"C:\Upper\Temp"),
+        ("lower-case windir", {"windir": r"C:\WinDir"}, r"C:\WinDir\Temp"),
+        (
+            "relative system dirs",
+            {"SystemRoot": "Windows", "WINDIR": "Win"},
+            last,
+        ),
+        (
+            "drive-relative values",
+            {"LOCALAPPDATA": "C:Local", "SystemRoot": "C:Windows"},
+            last,
+        ),
+    ]
+    decoy = {
+        "LOCALAPPDATA": r"Z:\decoy\local",
+        "USERPROFILE": r"Z:\decoy",
+        "HOMEDRIVE": "Z:",
+        "HOMEPATH": r"\decoy",
+        "HOME": r"Z:\decoy",
+        "SystemRoot": r"Z:\decoy\win",
+        "WINDIR": r"Z:\decoy\win",
+    }
+    got = {}
+    # Windows is simulated only while _system_temp_dir() runs.
+    for outer_name, outer in (("decoy", decoy), ("bare", {})):
+      with mock.patch.dict(os.environ, outer, clear=True), mock.patch.object(
+          config.os, "name", "nt"
+      ), mock.patch.object(config.os, "path", ntpath), mock.patch.object(
+          config.tempfile, "tempdir", None
+      ):
+        for name, case_env, _ in cases:
+          got[outer_name, name] = config._system_temp_dir(case_env)
+    wanted = {name: want for name, _, want in cases}
+    self.assertEqual(len(wanted), len(cases))
+    for (outer_name, name), result in got.items():
+      expected = wanted[name]
+      with self.subTest(process_env=outer_name, case=name):
+        self.assertTrue(ntpath.isabs(result), result)
+        self.assertNotIn("decoy", result)
+        self.assertEqual(result, expected)
 
   def test_windows_path_command_parsing_parity_and_expand_path_double_slash(self) -> None:
     import bqaa_agy  # noqa: PLC0415

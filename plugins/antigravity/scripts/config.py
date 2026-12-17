@@ -180,15 +180,117 @@ def _default_uid_suffix(env: Mapping[str, str]) -> str:
   return cleaned or "user"
 
 
+_WINDOWS_TEMP_FALLBACK = r"C:\Windows\Temp"
+
+
+def _env_text(env: Mapping[str, str], name: str) -> str:
+  """env[name] without surrounding whitespace, or "" when unset or blank.
+
+  Windows environment names are case-insensitive, and a copy of os.environ
+  there holds them in upper case, so on Windows a name missing as given is
+  looked up in any case.
+  """
+  value = env.get(name)
+  if value is None and os.name == "nt":
+    folded = name.upper()
+    value = next(
+        (v for k, v in env.items() if str(k).upper() == folded), None
+    )
+  return value.strip() if isinstance(value, str) else ""
+
+
+def _is_full_path(path: str) -> bool:
+  """Whether a Windows path is absolute and names its drive or UNC share.
+
+  A rooted path without a drive, such as \\Temp, is relative to the current
+  drive, and os.path.isabs() calls it absolute before Python 3.13.
+  """
+  if not path or not os.path.isabs(path):
+    return False
+  return bool(os.path.splitdrive(path)[0])
+
+
+def _windows_profile_dir(env: Mapping[str, str]) -> str:
+  """The user profile dir that env names, or "" if none is a full path.
+
+  USERPROFILE, else HOMEDRIVE plus HOMEPATH, else HOME. Never reads
+  os.environ, as os.path.expanduser() does.
+  """
+  drive, path = _env_text(env, "HOMEDRIVE"), _env_text(env, "HOMEPATH")
+  for value in (
+      _env_text(env, "USERPROFILE"),
+      drive + path if drive and path else "",
+      _env_text(env, "HOME"),
+  ):
+    if _is_full_path(value):
+      return value
+  return ""
+
+
+def _windows_local_app_data(env: Mapping[str, str]) -> str:
+  """The local app data dir that env names, or "" if it is not a full path.
+
+  A value of ~, or one starting with ~\\ or ~/, is taken to be in the profile
+  that _windows_profile_dir() finds; ~user is not expanded.
+  """
+  local = _env_text(env, "LOCALAPPDATA")
+  if local.startswith("~"):
+    rest, profile = local[1:], _windows_profile_dir(env)
+    if not profile or rest[:1] not in ("", "\\", "/"):
+      return ""
+    tail = rest.lstrip("\\/")
+    local = os.path.join(profile, tail) if tail else profile
+  return local if _is_full_path(local) else ""
+
+
+def _windows_temp_dirs(env: Mapping[str, str]) -> list[str]:
+  """Where Windows keeps temp files, best first, found from env alone.
+
+  The Temp folder of the local app data dir, of the user profile, and of the
+  Windows dir (SystemRoot, then WINDIR), then C:\\Windows\\Temp. A blank or
+  relative value is skipped, so every entry is a full path.
+  """
+  found: list[str] = []
+  local = _windows_local_app_data(env)
+  if local:
+    found.append(os.path.join(local, "Temp"))
+  profile = _windows_profile_dir(env)
+  if profile:
+    found.append(os.path.join(profile, "AppData", "Local", "Temp"))
+  for name in ("SystemRoot", "WINDIR"):
+    root = _env_text(env, name)
+    if _is_full_path(root):
+      found.append(os.path.join(root, "Temp"))
+  found.append(_WINDOWS_TEMP_FALLBACK)
+  return found
+
+
+def _system_temp_dir(env: Mapping[str, str]) -> str:
+  """The system temp dir, found without calling tempfile.gettempdir().
+
+  The first gettempdir() call in a process creates and deletes a file to test
+  each candidate dir, and read-only commands such as inspect and tail resolve
+  the config too. Use the dir tempfile already picked, if any, else the usual
+  default: the first of _windows_temp_dirs() on Windows, /tmp elsewhere.
+  """
+  cached = tempfile.tempdir
+  if isinstance(cached, str) and cached:
+    return cached
+  if os.name == "nt":
+    return _windows_temp_dirs(env)[0]
+  return "/tmp"
+
+
 def _default_base_data_dir(env: Mapping[str, str]) -> Path:
   plugin_data = (env.get("PLUGIN_DATA") or "").strip()
   if plugin_data:
     return _expand_path(plugin_data, env)
+  # A blank temp variable counts as unset.
   tmpdir = (
-      (env.get("TMPDIR") or "").strip()
-      or (env.get("TEMP") or "").strip()
-      or (env.get("TMP") or "").strip()
-      or tempfile.gettempdir()
+      _env_text(env, "TMPDIR")
+      or _env_text(env, "TEMP")
+      or _env_text(env, "TMP")
+      or _system_temp_dir(env)
   )
   return Path(tmpdir) / f"bqaa-antigravity-{_default_uid_suffix(env)}"
 
