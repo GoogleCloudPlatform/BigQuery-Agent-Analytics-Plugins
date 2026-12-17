@@ -2679,6 +2679,8 @@ class CliAndE2ETests(unittest.TestCase):
             ("oversized_json", json.dumps({"agy_project": "big"}) + (" " * (1_048_576 + 64))),
             ("directory_instead_of_file", None),
         ]
+        # The CLI names the refused candidate with the OS path separator.
+        refused = "unreadable or refused workspace config " + os.path.join(".agents", "bqaa.json")
         for label, content in cases:
             with self.subTest(case=label):
                 ws = self.root / "work" / f"repo-projects-refuse-{label}"
@@ -2699,10 +2701,7 @@ class CliAndE2ETests(unittest.TestCase):
                 payload = json.loads(out_j)
                 self.assertIsNone(payload["active_workspace_local_config"])
                 self.assertTrue(
-                    any(
-                        "unreadable or refused workspace config .agents/bqaa.json" in w
-                        for w in payload.get("warnings", [])
-                    ),
+                    any(refused in w for w in payload.get("warnings", [])),
                     payload,
                 )
 
@@ -2712,7 +2711,7 @@ class CliAndE2ETests(unittest.TestCase):
                 self.assertEqual(rc_t, 0, out_t + err_t)
                 self.assertNotIn("Active workspace local config:", out_t)
                 self.assertIn("warning", out_t)
-                self.assertIn("unreadable or refused workspace config .agents/bqaa.json", out_t)
+                self.assertIn(refused, out_t)
 
         # (b) Positive control: valid regular workspace JSON reports path with no warnings.
         ws_ok = self.root / "work" / "repo-projects-valid-local"
