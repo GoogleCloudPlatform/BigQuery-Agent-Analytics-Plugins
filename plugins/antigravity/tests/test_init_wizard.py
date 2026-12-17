@@ -3549,21 +3549,24 @@ class TestInitWizard(unittest.TestCase):
         link = self.root / "links" / "deep" / "nested" / "work-link"
         link.parent.mkdir(parents=True)
         try:
-            os.symlink(str(self.workspace.parent), str(link), target_is_directory=True)
+            os.symlink(str(self.workspace), str(link), target_is_directory=True)
         except (OSError, NotImplementedError) as exc:
             self.skipTest(f"symlinks unavailable: {exc}")
-        # The deeper key names the workspace's parent, so it outranks a workspace entry.
+        # Both keys name the workspace. The opt-out alias is the more restrictive of
+        # the equally specific pair, so it applies today and init updates it in place;
+        # once enabled, the workspace's own key wins the tie and would shadow it.
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         self.config_path.write_text(
             json.dumps({
                 "version": 1,
                 "defaults": {},
                 "projects": {
-                    str(link): {
+                    str(self.workspace): {
                         "enabled": True,
-                        "gcp_project": "link-proj-1",
-                        "dataset": "link_ds",
+                        "gcp_project": "exact-proj-1",
+                        "dataset": "exact_ds",
                     },
+                    str(link): {"enabled": False},
                 },
             }),
             encoding="utf-8",
@@ -3584,8 +3587,80 @@ class TestInitWizard(unittest.TestCase):
                         env=self.base_env,
                     )
                 self.assertIn("would be shadowed", str(ctx.exception))
+                # The message names the key being written (the alias).
+                self.assertIn("work-link", str(ctx.exception))
                 self.assertEqual(self.config_path.read_bytes(), original)
                 self.assertEqual(self.server.requests, [])
+
+    def test_init_updates_the_alias_rule_that_inherited_privacy_mode_selects(self) -> None:
+        alias_ws = self.home / "work" / "floor-svc"
+        alias_ws.mkdir(parents=True)
+        alias_key = "~/work/floor-svc"
+        full_key = str(alias_ws)
+        # Both keys name the workspace. The "~" key leaves privacy_mode out, so it
+        # inherits metadata_only from defaults and is the more restrictive of the
+        # equally specific pair: the hooks apply it. init must read and update that
+        # rule, not the full-path key that sets privacy_mode=full.
+        full_entry = {
+            "enabled": True,
+            "gcp_project": "full-proj-1",
+            "dataset": "full_ds",
+            "privacy_mode": "full",
+            "partition_expiration_days": 30,
+        }
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {"privacy_mode": "metadata_only"},
+                "projects": {
+                    alias_key: {
+                        "enabled": True,
+                        "gcp_project": "alias-proj-1",
+                        "dataset": "alias_ds",
+                    },
+                    full_key: full_entry,
+                },
+            }),
+            encoding="utf-8",
+        )
+        original = self.config_path.read_bytes()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                rc, payload, lines = init_wizard.run_init_wizard(
+                    workspace=alias_ws,
+                    config_path=self.config_path,
+                    plugin_root=_PLUGIN_ROOT,
+                    dataset="floor_ds",
+                    non_interactive=True,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    dry_run=dry_run,
+                    env=self.base_env,
+                )
+                self.assertEqual(rc, 0, lines)
+                self.assertEqual(payload["warnings"], [])
+                effective = payload["effective"]
+                self.assertEqual(effective["gcp_project"], "alias-proj-1")
+                self.assertEqual(effective["dataset"], "floor_ds")
+                self.assertEqual(effective["privacy_mode"], "metadata_only")
+                self.assertIsNone(effective["partition_expiration_days"])
+                if dry_run:
+                    self.assertEqual(self.config_path.read_bytes(), original)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(saved["projects"]), {alias_key, full_key})
+        self.assertEqual(saved["projects"][full_key], full_entry)
+        alias_entry = saved["projects"][alias_key]
+        self.assertEqual(alias_entry["dataset"], "floor_ds")
+        self.assertNotIn("privacy_mode", alias_entry)
+        self.assertNotIn("partition_expiration_days", alias_entry)
+        resolved = config.resolve_config(
+            workspace_paths=[str(alias_ws)],
+            env=self.base_env,
+            config_path=str(self.config_path),
+        )
+        self.assertEqual(resolved.dataset, "floor_ds")
+        self.assertEqual(resolved.privacy_mode, "metadata_only")
 
     def test_merge_config_entry_leaves_data_unchanged_when_entry_would_be_shadowed(self) -> None:
         data: dict[str, Any] = {

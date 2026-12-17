@@ -738,10 +738,42 @@ def _same_workspace_path(
         return False
 
 
+def _project_rule_floor(data: Mapping[str, Any], env: Mapping[str, str]) -> dict[str, Any]:
+    """Return the ``dry_run`` and ``privacy_mode`` that project rules inherit.
+
+    ``config.resolve_config`` ranks equally specific project rules by what they
+    resolve to on top of the built-in values, the saved ``defaults``, and the
+    environment, so a rule that leaves ``dry_run`` or ``privacy_mode`` out is
+    ranked by the inherited value. Matching with the same floor keeps ``init`` on
+    the rule the hooks apply. Returns keyword arguments for ``_match_project_rule``.
+    """
+    floor: dict[str, Any] = {"base_dry_run": False, "base_privacy_mode": "full"}
+    config_mod = _import_sibling("config")
+    resolve = getattr(config_mod, "resolve_config", None) if config_mod is not None else None
+    if not callable(resolve):
+        return floor
+    defaults = data.get("defaults")
+    # Without a workspace neither project rules nor workspace-local config apply;
+    # with global_config given, config_path is only a label and is never read.
+    base = resolve(
+        workspace_paths=None,
+        cwd=None,
+        env=env,
+        config_path=os.devnull,
+        global_config={"defaults": defaults} if isinstance(defaults, dict) else {},
+    )
+    floor["base_dry_run"] = bool(getattr(base, "dry_run", False))
+    floor["base_privacy_mode"] = str(getattr(base, "privacy_mode", "full") or "full")
+    return floor
+
+
 def _resolve_project_target(
     projects: Mapping[str, Any],
     workspace: Path,
     env: Mapping[str, str],
+    *,
+    base_dry_run: bool = False,
+    base_privacy_mode: str = "full",
 ) -> tuple[str, str, str | None, dict[str, Any] | None]:
     """Find the project rule that ``init`` should update for ``workspace``.
 
@@ -749,6 +781,7 @@ def _resolve_project_target(
     is ``"exact"`` (a rule keyed by this path), ``"alias"`` (a rule naming the
     same directory differently, e.g. ``~/work/svc``; it is updated in place),
     ``"parent"`` (a broader prefix rule; a new entry is added), or ``"new"``.
+    ``base_dry_run`` and ``base_privacy_mode`` come from ``_project_rule_floor``.
     """
     ws_key = str(workspace)
     config_mod = _import_sibling("config")
@@ -762,7 +795,13 @@ def _resolve_project_target(
         if isinstance(entry, dict):
             return ws_key, "exact", ws_key, entry
         return ws_key, "new", None, None
-    matched = matcher(_sorted_project_rules(projects), ws_key, env)
+    matched = matcher(
+        _sorted_project_rules(projects),
+        ws_key,
+        env,
+        base_dry_run=base_dry_run,
+        base_privacy_mode=base_privacy_mode,
+    )
     if matched is None:
         return ws_key, "new", None, None
     matched_key, matched_entry = matched
@@ -778,6 +817,9 @@ def _assert_project_entry_effective(
     write_key: str,
     workspace: Path,
     env: Mapping[str, str],
+    *,
+    base_dry_run: bool = False,
+    base_privacy_mode: str = "full",
 ) -> None:
     """Refuse a project entry that another rule would shadow once saved."""
     config_mod = _import_sibling("config")
@@ -788,12 +830,18 @@ def _assert_project_entry_effective(
     )
     if not callable(matcher):
         return
-    matched = matcher(_sorted_project_rules(projects), str(workspace), env)
+    matched = matcher(
+        _sorted_project_rules(projects),
+        str(workspace),
+        env,
+        base_dry_run=base_dry_run,
+        base_privacy_mode=base_privacy_mode,
+    )
     if matched is not None and matched[0] == write_key:
         return
     shadow = matched[0] if matched is not None else "<none>"
     raise ValueError(
-        f"Refusing to write project entry for {_safe_repr(str(workspace), 512)}: it would "
+        f"Refusing to write project entry {_safe_repr(write_key, 512)}: it would "
         f"be shadowed by project rule {_safe_repr(str(shadow), 512)} "
         "(edit the config file or use --global)"
     )
@@ -938,8 +986,9 @@ def _merge_config_entry(
 
     active_env = env if env is not None else os.environ
     projects = dict(data.get("projects") or {})
+    floor = _project_rule_floor(data, active_env)
     write_key, relation, _matched_key, matched_entry = _resolve_project_target(
-        projects, workspace, active_env
+        projects, workspace, active_env, **floor
     )
     if relation in ("exact", "alias") and isinstance(matched_entry, Mapping):
         section = dict(matched_entry)
@@ -959,7 +1008,7 @@ def _merge_config_entry(
         section = dict(existing_entry) if isinstance(existing_entry, dict) else {}
     _apply_updates(section, project_scope=True)
     projects[write_key] = section
-    _assert_project_entry_effective(projects, write_key, workspace, active_env)
+    _assert_project_entry_effective(projects, write_key, workspace, active_env, **floor)
     data["projects"] = projects
     return "project", write_key, section
 
@@ -1823,7 +1872,7 @@ def _extract_persisted_retention(
     # place), or a broader parent rule that a new child entry copies.
     active_env = env if env is not None else os.environ
     _write_key, relation, _matched_key, matched_entry = _resolve_project_target(
-        projects_dict, workspace, active_env
+        projects_dict, workspace, active_env, **_project_rule_floor(existing_data, active_env)
     )
     has_value = (
         isinstance(matched_entry, Mapping)
@@ -2050,6 +2099,7 @@ def run_init_wizard(
             existing_projects if isinstance(existing_projects, Mapping) else {},
             workspace,
             active_env,
+            **_project_rule_floor(existing_global_data, active_env),
         )
     stored = _stored_init_defaults(
         existing_global_data, is_global=is_global, matched_entry=matched_entry
