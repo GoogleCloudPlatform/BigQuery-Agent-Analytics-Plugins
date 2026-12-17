@@ -1834,6 +1834,8 @@ def _load_drainer_config(
     an int, or None to clear). Envelope destination metadata still wins over
     both; see ``_extract_destination``.
     """
+    # Detached drainer resolves global/env defaults without a workspace path;
+    # workspace-local policies are enforced at hook and CLI enqueue time.
     cfg: Any = None
     config_mod = _import_sibling("config")
     if config_mod is not None and callable(getattr(config_mod, "resolve_config", None)):
@@ -1872,20 +1874,31 @@ def _load_drainer_config(
                             cfg.access_token_command = norm_cmd
                             cfg.access_token_command_malformed = False
                     if isinstance(defaults.get("http_endpoint"), str):
-                        cfg.http_endpoint = defaults["http_endpoint"].strip()
-                    if isinstance(defaults.get("http_timeout_s"), (int, float)):
-                        cfg.http_timeout_s = float(defaults["http_timeout_s"])
-                    if isinstance(defaults.get("max_retry_age_s"), int):
-                        cfg.max_retry_age_s = int(defaults["max_retry_age_s"])
-                    if isinstance(defaults.get("batch_size"), int):
-                        cfg.batch_size = int(defaults["batch_size"])
-                    if isinstance(defaults.get("max_batch_bytes"), int):
-                        cfg.max_batch_bytes = int(defaults["max_batch_bytes"])
+                        cleaned_ep = defaults["http_endpoint"].strip().rstrip("/")
+                        if cleaned_ep:
+                            cfg.http_endpoint = cleaned_ep
+                    raw_timeout = defaults.get("http_timeout_s")
+                    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
+                        try:
+                            parsed_timeout = float(raw_timeout)
+                        except (TypeError, ValueError, OverflowError):
+                            parsed_timeout = float("nan")
+                        if math.isfinite(parsed_timeout):
+                            cfg.http_timeout_s = max(0.1, min(300.0, parsed_timeout))
+                    raw_retry = defaults.get("max_retry_age_s")
+                    if isinstance(raw_retry, int) and not isinstance(raw_retry, bool):
+                        cfg.max_retry_age_s = max(60, min(7 * 86_400, int(raw_retry)))
+                    raw_batch = defaults.get("batch_size")
+                    if isinstance(raw_batch, int) and not isinstance(raw_batch, bool):
+                        cfg.batch_size = max(1, min(5000, int(raw_batch)))
+                    raw_bytes = defaults.get("max_batch_bytes")
+                    if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool):
+                        cfg.max_batch_bytes = max(4096, min(10 * 1024 * 1024, int(raw_bytes)))
                     if "partition_expiration_days" in defaults:
                         cfg.partition_expiration_days = _parse_optional_retention_days(
                             defaults.get("partition_expiration_days")
                         )
-            except (OSError, ValueError):
+            except (OSError, ValueError, OverflowError, RecursionError):
                 pass
         exp_env = os.environ.get("BQAA_PARTITION_EXPIRATION_DAYS", "").strip()
         if exp_env:
@@ -1902,8 +1915,8 @@ def _load_drainer_config(
                 cfg.access_token_command = norm_cmd
                 cfg.access_token_command_malformed = False
         ep_env = (
-            os.environ.get("BQAA_HTTP_ENDPOINT", "").strip()
-            or os.environ.get("BQAA_BIGQUERY_API_BASE", "").strip()
+            os.environ.get("BQAA_HTTP_ENDPOINT", "").strip().rstrip("/")
+            or os.environ.get("BQAA_BIGQUERY_API_BASE", "").strip().rstrip("/")
         )
         if ep_env:
             cfg.http_endpoint = ep_env
