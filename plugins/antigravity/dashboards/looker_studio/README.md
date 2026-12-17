@@ -148,7 +148,23 @@ views into `${DATASET}` second, and `model_pricing.sql` into `${DATASET}` last
 `v_antigravity_daily_usage_by_model` with `antigravity_model_pricing`).
 Re-running this script is safe and non-destructive: `sql/model_pricing.sql`
 uses `CREATE TABLE IF NOT EXISTS` and an insert-only `MERGE`, so customized
-rates in `antigravity_model_pricing` are preserved.
+rates in `antigravity_model_pricing` are preserved. To create or refresh the 5
+canonical views directly via the BigQuery REST API without the `bq` CLI, run
+`python3 -B plugins/antigravity/scripts/bqaa_agy.py init-views` (which reads
+`gcp_project`, `dataset`, and `table` from plugin config; add
+`--views-dataset "${DATASET}"` for Recipe C or `--dry-run` to preview, ensuring
+the target views dataset already exists—re-running after creating it is
+idempotent), then deploy `sql/model_pricing.sql` separately if you use the cost
+view.
+
+Either way, the raw `${TABLE}` table (`agent_events`) must exist before the
+views are deployed, because BigQuery rejects a view whose source table is
+missing. Create it with an initial `bqaa_agy.py flush` once at least one event
+is spooled (with the default `"auto_create_table": true`, the first insert
+creates the table in an existing dataset), or pre-create it from
+[`sql/agent_events_ddl.sql`](../../sql/agent_events_ddl.sql). To review the
+rendered SQL of all 5 views without OAuth or network calls, run
+`python3 -B plugins/antigravity/scripts/bqaa_agy.py init-views --dry-run --print-sql`.
 
 ```bash
 set -euo pipefail
