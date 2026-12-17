@@ -32866,6 +32866,64 @@ class TestParityAndTranscript(unittest.TestCase):
     h_nul = state._canonical_root_hash("/tmp/bad\x00root")
     self.assertEqual(h_nul, state.path_hash("/tmp/bad\x00root"))
 
+  def test_root_hash_nul_and_fallback_ignore_windows_path_separators(
+      self,
+  ) -> None:
+    # Windows pathlib renders "/tmp/x" as r"\tmp\x". NUL roots and the
+    # abspath/realpath failure fallback must hash the stripped input instead,
+    # so they hash identically on POSIX and Windows and never raise.
+    env = {"HOME": str(self.root), "USERPROFILE": str(self.root)}
+    nul_roots = {
+        "/tmp/bad\x00root": "/tmp/bad\x00root",
+        " \t/tmp/bad\x00root \n": "/tmp/bad\x00root",
+        "rel\\bad\x00dir": "rel\\bad\x00dir",
+        "~/bad\x00root": "~/bad\x00root",
+        "~//bad\x00root": "~/bad\x00root",
+        "~\\bad\x00root": "~/bad\x00root",
+        "~bad\x00user/x": "~bad\x00user/x",
+    }
+
+    def check_nul_roots(label: str) -> None:
+      for raw, literal in nul_roots.items():
+        with self.subTest(label, raw=raw):
+          self.assertEqual(
+              state._canonical_root_hash(raw, env=env), state.path_hash(literal)
+          )
+        for key in ("workspace_root", "effective_workspace_root"):
+          with self.subTest(label, raw=raw, key=key):
+            st: dict[str, object] = {key: raw}
+            state._drop_text_for_privacy_mode(st, "metadata_only", env=env)
+            self.assertEqual(st[key], "")
+            self.assertEqual(st[f"{key}_hash"], state.path_hash(literal))
+            self.assertEqual(
+                st.get("_unexpanded_tilde_root_scrubbed", False),
+                literal.startswith("~"),
+            )
+
+    check_nul_roots("posix")
+    with mock.patch.object(config, "Path", PureWindowsPath), mock.patch.object(
+        state, "Path", PureWindowsPath
+    ):
+      # The patch reproduces Windows separator rendering in home expansion.
+      self.assertEqual(
+          str(state._expand_home_path("/tmp/x", env=env)), "\\tmp\\x"
+      )
+      check_nul_roots("windows_pathlib")
+      # abspath/realpath failure fallback: non-tilde roots hash verbatim while
+      # tilde roots keep hashing their expanded home path.
+      win_env = {"HOME": r"C:\Users\u", "USERPROFILE": r"C:\Users\u"}
+      with mock.patch.object(
+          state.os.path, "abspath", side_effect=OSError("cwd removed")
+      ):
+        self.assertEqual(
+            state._canonical_root_hash(" /srv/ws/a ", env=env),
+            state.path_hash("/srv/ws/a"),
+        )
+        self.assertEqual(
+            state._canonical_root_hash("~/ws", env=win_env),
+            state.path_hash(r"C:\Users\u\ws"),
+        )
+
   def test_metadata_only_stale_stop_drains_trailing_steps_under_prior_invocation(
       self,
   ) -> None:

@@ -1036,9 +1036,11 @@ def _canonical_root_hash(
   cleaned = raw.strip()
   if not cleaned:
     return ""
+  # Hash NUL roots before any Path conversion: Windows pathlib renders "/" as a
+  # backslash, and POSIX ~user lookups raise ValueError on NUL bytes.
+  if "\x00" in cleaned:
+    return path_hash(_normalize_unexpanded_tilde_literal(cleaned))
   expanded = str(_expand_home_path(cleaned, env=env))
-  if "\x00" in expanded:
-    return path_hash(expanded)
   if _has_unexpanded_tilde(expanded):
     return path_hash(_normalize_unexpanded_tilde_literal(expanded))
   try:
@@ -1054,7 +1056,8 @@ def _canonical_root_hash(
     real_p = os.path.normpath(os.path.realpath(abs_p))
     return path_hash(real_p)
   except (OSError, ValueError):
-    return path_hash(expanded)
+    # Non-tilde roots hash verbatim so the result is host-independent.
+    return path_hash(expanded if cleaned.startswith("~") else cleaned)
 
 
 def _sanitize_completed_turn_calls(raw: Any) -> list[dict[str, Any]]:
@@ -1924,7 +1927,12 @@ def _drop_text_for_privacy_mode(
       if isinstance(raw_val, str) and raw_val.strip():
         cleaned_val = raw_val.strip()
         if path_key in ("workspace_root", "effective_workspace_root"):
-          exp_val = str(_expand_home_path(cleaned_val, env=env))
+          # NUL roots are never expanded, matching _canonical_root_hash.
+          exp_val = (
+              cleaned_val
+              if "\x00" in cleaned_val
+              else str(_expand_home_path(cleaned_val, env=env))
+          )
           if _has_unexpanded_tilde(exp_val):
             state["_unexpanded_tilde_root_scrubbed"] = True
           if not _is_hex_hash(state.get(hash_key)):
