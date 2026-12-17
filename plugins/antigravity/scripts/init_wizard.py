@@ -247,6 +247,35 @@ def _supports_dir_fd_atomic() -> bool:
     )
 
 
+def _fsync_dir_best_effort(*, dir_fd: int | None = None, path: Path | None = None) -> None:
+    """Flush a directory entry after an atomic rename, where the platform allows it.
+
+    Some filesystems reject a directory fsync (EINVAL, EPERM) and Windows cannot
+    open a directory as a file descriptor, so every ``OSError`` is ignored.
+    """
+    owned_fd = -1
+    try:
+        if dir_fd is None:
+            if path is None:
+                return
+            # Resolve the path as os.replace() did, so the directory that
+            # received the new entry is the one flushed.
+            owned_fd = os.open(
+                str(path),
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+            dir_fd = owned_fd
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        if owned_fd >= 0:
+            try:
+                os.close(owned_fd)
+            except OSError:
+                pass
+
+
 def _is_symlink_or_junction(path: Path, st: os.stat_result | None = None) -> bool:
     """Return True if ``path`` is a symlink or a Windows NTFS junction/reparse point."""
     if st is None:
@@ -533,6 +562,9 @@ def _read_existing_config_safe(
 
     o_binary = getattr(os, "O_BINARY", 0)
     o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    # A FIFO swapped in after the stat check must not block open();
+    # _read_bounded_fd then refuses it as non-regular.
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
     trusted = _trusted_system_ancestors(env)
 
     if _supports_dir_fd_atomic():
@@ -561,7 +593,7 @@ def _read_existing_config_safe(
                 raise OSError(f"Refusing non-regular config file: {abs_path}")
             rfd = os.open(
                 name,
-                os.O_RDONLY | os.O_NOFOLLOW | o_binary | o_cloexec,
+                os.O_RDONLY | os.O_NOFOLLOW | o_nonblock | o_binary | o_cloexec,
                 dir_fd=dir_fd,
             )
             raw = _read_bounded_fd(rfd, abs_path)
@@ -580,7 +612,7 @@ def _read_existing_config_safe(
         raise OSError(f"Refusing symlink or junction config file: {abs_path}")
     if not stat.S_ISREG(st_leaf.st_mode):
         raise OSError(f"Refusing non-regular config file: {abs_path}")
-    rfd = os.open(str(abs_path), os.O_RDONLY | o_binary | o_cloexec)
+    rfd = os.open(str(abs_path), os.O_RDONLY | o_nonblock | o_binary | o_cloexec)
     raw = _read_bounded_fd(rfd, abs_path)
     return _parse_existing_config_bytes(raw, abs_path), True
 
@@ -864,7 +896,8 @@ def _merge_config_entry(
     duplicated. A new entry under a broader parent rule starts as a copy of
     that rule, so settings init does not manage (``access_token_command``,
     ``auto_create_table``, ``tags``, ...) keep applying to the workspace.
-    Raises ``ValueError`` if another rule would shadow the entry once saved.
+    Raises ``ValueError``, leaving ``data`` unchanged, if another rule would
+    shadow the entry once saved.
     """
     updates: dict[str, Any] = {
         "enabled": True,
@@ -926,8 +959,8 @@ def _merge_config_entry(
         section = dict(existing_entry) if isinstance(existing_entry, dict) else {}
     _apply_updates(section, project_scope=True)
     projects[write_key] = section
-    data["projects"] = projects
     _assert_project_entry_effective(projects, write_key, workspace, active_env)
+    data["projects"] = projects
     return "project", write_key, section
 
 
@@ -961,6 +994,7 @@ def write_init_config(
 
     o_binary = getattr(os, "O_BINARY", 0)
     o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
     trusted = _trusted_system_ancestors(env)
 
     if _supports_dir_fd_atomic():
@@ -991,7 +1025,7 @@ def write_init_config(
                     raise OSError(f"Refusing non-regular config file: {abs_path}")
                 rfd = os.open(
                     name,
-                    os.O_RDONLY | os.O_NOFOLLOW | o_binary | o_cloexec,
+                    os.O_RDONLY | os.O_NOFOLLOW | o_nonblock | o_binary | o_cloexec,
                     dir_fd=dir_fd,
                 )
                 existing_bytes = _read_bounded_fd(rfd, abs_path)
@@ -1051,6 +1085,7 @@ def write_init_config(
 
             os.rename(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             tmp_name = None
+            _fsync_dir_best_effort(dir_fd=dir_fd)
             return scope, entry, data
         except BaseException:
             if wfd >= 0:
@@ -1093,7 +1128,7 @@ def write_init_config(
             raise OSError(f"Refusing symlink or junction config file: {abs_path}")
         if not stat.S_ISREG(st_leaf.st_mode):
             raise OSError(f"Refusing non-regular config file: {abs_path}")
-        rfd = os.open(str(abs_path), os.O_RDONLY | o_binary | o_cloexec)
+        rfd = os.open(str(abs_path), os.O_RDONLY | o_nonblock | o_binary | o_cloexec)
         existing_bytes = _read_bounded_fd(rfd, abs_path)
 
     data = _parse_existing_config_bytes(existing_bytes, abs_path)
@@ -1148,6 +1183,7 @@ def write_init_config(
                 f"Refusing symlink, junction, or non-regular config file: {abs_path}"
             )
         os.replace(str(tmp_path), str(abs_path))
+        _fsync_dir_best_effort(path=abs_parent)
         return scope, entry, data
     except BaseException:
         if wfd >= 0:

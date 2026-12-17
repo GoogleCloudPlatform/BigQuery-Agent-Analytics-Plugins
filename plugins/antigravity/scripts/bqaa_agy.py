@@ -3425,6 +3425,57 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_ERROR_MAX_LINES = 20
+_ERROR_MAX_LINE_CHARS = 500
+_ERROR_SCAN_MAX_CHARS = 65_536
+# Redacts PEM/PGP private-key blocks only when sanitize.py cannot be loaded. A
+# block without its matching END line is redacted through the end of the text.
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN ([A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----.*?(?:-----END \1-----|\Z)",
+    re.DOTALL,
+)
+
+
+def _redact_error_lines(exc: BaseException) -> list[str]:
+    """Redact an error message for display while keeping its first lines apart.
+
+    Some secrets span lines (a PEM or PGP private-key block, or a credential
+    wrapped onto the next line), so the message is redacted as a whole before
+    it is split. Each line is then redacted and capped on its own, and any word
+    that redacting the message as one line would hide is masked as well. The
+    message is withheld, never printed raw, when redaction is unavailable or
+    fails.
+    """
+    if _bq_rest is not None:
+        redact = _bq_rest.redact_diagnostic
+    elif _sanitize is not None:
+        redact = _sanitize.redact_diagnostic
+    else:
+        return [f"{type(exc).__name__} (details withheld: redaction is unavailable)"]
+    try:
+        text = str(exc)
+        if _sanitize is not None:
+            text = _sanitize.sanitize_string(text, max_chars=_ERROR_SCAN_MAX_CHARS)
+        else:
+            text = _PRIVATE_KEY_BLOCK_RE.sub(
+                "[REDACTED:private-key]", text[:_ERROR_SCAN_MAX_CHARS]
+            )
+        lines = (text.splitlines() or [text])[:_ERROR_MAX_LINES]
+        whole = redact("\n".join(lines), max_chars=0)
+        out: list[str] = []
+        for line in lines:
+            words = redact(line, max_chars=_ERROR_MAX_LINE_CHARS).split()
+            out.append(" ".join(
+                word
+                if word in whole or (word.endswith("...") and word[:-3] in whole)
+                else "[REDACTED]"
+                for word in words
+            ))
+        return out
+    except Exception:
+        return [f"{type(exc).__name__} (details withheld: redaction failed)"]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -3452,11 +3503,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("error: interrupted by user", file=sys.stderr)
         return 130
     except (ValueError, FileNotFoundError, OSError, RecursionError) as exc:
-        raw_lines = str(exc).splitlines() or [str(exc)]
-        redacted_lines = [
-            _bq_rest.redact_diagnostic(line, max_chars=500)
-            for line in raw_lines[:20]
-        ]
+        redacted_lines = _redact_error_lines(exc)
         redacted_err = "\n".join(redacted_lines)
         if bool(getattr(args, "json", False)):
             print(json.dumps({"ok": False, "error": redacted_err}, indent=2))

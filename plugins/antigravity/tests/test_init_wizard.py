@@ -20,6 +20,8 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import copy
+import gc
 import http.server
 import io
 import json
@@ -30,6 +32,7 @@ import tempfile
 import threading
 import types
 import unittest
+import weakref
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -2096,6 +2099,120 @@ class TestInitWizard(unittest.TestCase):
         self.assertIn("line4: remediation hint", err_text)
         self.assertGreaterEqual(len(err_text.strip().splitlines()), 4)
 
+    def _main_with_init_error(self, exc: Exception, *, as_json: bool) -> tuple[int, str, str]:
+        """Runs ``bqaa_agy.main(["init", ...])`` in-process with ``_cmd_init`` raising ``exc``."""
+        argv = [
+            "init",
+            "--config", str(self.config_path),
+            "--workspace", str(self.workspace),
+            "--non-interactive",
+        ]
+        if as_json:
+            argv.append("--json")
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.object(bqaa_agy, "_cmd_init", side_effect=exc):
+            with mock.patch.object(sys, "stdout", out_buf):
+                with mock.patch.object(sys, "stderr", err_buf):
+                    rc = bqaa_agy.main(argv)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_cli_error_redacts_whole_multiline_private_key_blocks(self) -> None:
+        body = (
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7keyBodyCanaryOne",
+            "Zm9vYmFyYmF6cXV4keyBodyCanaryTwoQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+        )
+        blocks = {
+            "pem": (
+                ["-----BEGIN PRIVATE KEY-----", *body],
+                "-----END PRIVATE KEY-----",
+            ),
+            "pgp": (
+                ["-----BEGIN PGP PRIVATE KEY BLOCK-----", "Version: keyArmorCanary", "", *body,
+                 "=keyCrcCanary"],
+                "-----END PGP PRIVATE KEY BLOCK-----",
+            ),
+        }
+        for label, (head, footer) in blocks.items():
+            message = "\n".join(
+                ["could not load key material:", *head, footer, "hint: rotate the key"]
+            )
+            for as_json in (False, True):
+                with self.subTest(block=label, json=as_json):
+                    rc, out, err = self._main_with_init_error(
+                        ValueError(message), as_json=as_json
+                    )
+                    self.assertEqual(rc, 1)
+                    shown = json.loads(out)["error"] if as_json else err
+                    for secret in (*body, "Canary", footer, "-----END"):
+                        self.assertNotIn(secret, out + err)
+                    self.assertIn("[REDACTED:private-key]", shown)
+                    self.assertIn("could not load key material:", shown)
+                    self.assertIn("hint: rotate the key", shown)
+                    self.assertEqual(len(shown.strip().splitlines()), 3, shown)
+
+    def test_cli_error_redacts_credentials_wrapped_onto_the_next_line(self) -> None:
+        token = "Zx9Qw8Er7Ty6Ui5Op4As3Df2Gh1JkLmNbVcXz"
+        messages = {
+            "bearer": f"request failed with Bearer\n{token}\nhint: retry later",
+            "api_key_flag": f"command failed: curl --api-key\n{token}\nhint: retry later",
+            "token_kv": f"invalid setting token=\n{token}\nhint: retry later",
+            "password_kv": f"invalid setting password:\n{token}\nhint: retry later",
+        }
+        for label, message in messages.items():
+            for as_json in (False, True):
+                with self.subTest(case=label, json=as_json):
+                    rc, out, err = self._main_with_init_error(
+                        ValueError(message), as_json=as_json
+                    )
+                    self.assertEqual(rc, 1)
+                    shown = json.loads(out)["error"] if as_json else err
+                    self.assertNotIn(token, out + err)
+                    self.assertIn("hint: retry later", shown)
+                    self.assertEqual(len(shown.strip().splitlines()), 3, shown)
+
+    def test_cli_error_never_prints_raw_message_without_redaction_modules(self) -> None:
+        body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7fallbackCanary"
+        message = "\n".join([
+            "could not load key material:",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            body,
+            "-----END RSA PRIVATE KEY-----",
+            "Authorization: Bearer fallbackHeaderCanary0123456789",
+        ])
+        bq_rest = bqaa_agy._bq_rest
+        real_import_sibling = bq_rest._import_sibling
+
+        def import_without_sanitize(name: str) -> Any:
+            return None if name == "sanitize" else real_import_sibling(name)
+
+        cases = {
+            "no_bigquery_rest": ({"_bq_rest": None}, 3),
+            "no_sanitize": ({"_sanitize": None}, 3),
+            "neither": ({"_bq_rest": None, "_sanitize": None}, 1),
+        }
+        for label, (missing, line_count) in cases.items():
+            # bigquery_rest loads sanitize.py on its own, so hide it there as well.
+            importer = import_without_sanitize if "_sanitize" in missing else real_import_sibling
+            for as_json in (False, True):
+                with self.subTest(case=label, json=as_json):
+                    with mock.patch.multiple(bqaa_agy, **missing), mock.patch.object(
+                        bq_rest, "_import_sibling", importer
+                    ):
+                        rc, out, err = self._main_with_init_error(
+                            ValueError(message), as_json=as_json
+                        )
+                    self.assertEqual(rc, 1)
+                    shown = json.loads(out)["error"] if as_json else err
+                    for secret in (body, "Canary", "-----END"):
+                        self.assertNotIn(secret, out + err)
+                    self.assertEqual(len(shown.strip().splitlines()), line_count, shown)
+                    if label == "neither":
+                        self.assertIn("details withheld", shown)
+                        self.assertIn("ValueError", shown)
+                    else:
+                        self.assertIn("could not load key material:", shown)
+                        self.assertIn("[REDACTED:private-key]", shown)
+
     def test_deeply_nested_dict_config_dry_run_json_fails_closed(self) -> None:
         cases = (
             ("nested_dict", ('{"a":' * 3000) + "{}" + ("}" * 3000)),
@@ -2531,6 +2648,56 @@ class TestInitWizard(unittest.TestCase):
             drainer._client_accepts_partition_expiration(_ClientWithDeferredAnnotation())
         )
         self.assertFalse(drainer._client_accepts_partition_expiration(_PassThroughClient()))
+
+    def test_drainer_caches_retention_support_per_function_without_strong_refs(self) -> None:
+        def make_client_class() -> type:
+            class _Client:
+                def insert_rows(
+                    self,
+                    project: str,
+                    dataset: str,
+                    table: str,
+                    rows: Any,
+                    *,
+                    auto_create_table: bool = True,
+                    partition_expiration_days: int | None = None,
+                ) -> None:
+                    pass
+
+            return _Client
+
+        client_cls = make_client_class()
+        with mock.patch.object(
+            drainer.inspect, "signature", wraps=drainer.inspect.signature
+        ) as signature:
+            for _ in range(3):
+                self.assertTrue(drainer._client_accepts_partition_expiration(client_cls()))
+            self.assertEqual(signature.call_count, 1)
+            signature.reset_mock()
+        func_ref = weakref.ref(vars(client_cls)["insert_rows"])
+        class_ref = weakref.ref(client_cls)
+        del client_cls, signature
+        gc.collect()
+        self.assertIsNone(func_ref(), "the cache must hold insert_rows functions weakly")
+        self.assertIsNone(class_ref(), "the cache must not keep client classes alive")
+
+        class _SlotsCallable:
+            __slots__ = ()
+
+            def __call__(self, project: str, *, partition_expiration_days: Any = None) -> None:
+                pass
+
+        class _UnhashableCallable:
+            __hash__ = None  # type: ignore[assignment]
+
+            def __call__(self, project: str, *, partition_expiration_days: Any = None) -> None:
+                pass
+
+        for insert_rows in (_SlotsCallable(), _UnhashableCallable()):
+            with self.subTest(callable=type(insert_rows).__name__):
+                holder = types.SimpleNamespace(insert_rows=insert_rows)
+                self.assertTrue(drainer._client_accepts_partition_expiration(holder))
+                self.assertTrue(drainer._client_accepts_partition_expiration(holder))
 
     def test_interactive_eof_fails_closed_even_when_defaults_exist(self) -> None:
         env_with_proj = dict(self.base_env, GOOGLE_CLOUD_PROJECT="corp-default-proj")
@@ -3419,6 +3586,143 @@ class TestInitWizard(unittest.TestCase):
                 self.assertIn("would be shadowed", str(ctx.exception))
                 self.assertEqual(self.config_path.read_bytes(), original)
                 self.assertEqual(self.server.requests, [])
+
+    def test_merge_config_entry_leaves_data_unchanged_when_entry_would_be_shadowed(self) -> None:
+        data: dict[str, Any] = {
+            "version": 1,
+            "defaults": {"enabled": True, "gcp_project": "defaults-proj"},
+            "projects": {
+                str(self.root / "other-service"): {
+                    "enabled": True,
+                    "gcp_project": "other-proj",
+                    "dataset": "other_ds",
+                },
+            },
+        }
+        snapshot = copy.deepcopy(data)
+        projects_before = data["projects"]
+        with mock.patch.object(
+            init_wizard,
+            "_assert_project_entry_effective",
+            side_effect=ValueError("would be shadowed"),
+        ):
+            with self.assertRaises(ValueError):
+                init_wizard._merge_config_entry(
+                    data,
+                    workspace=self.workspace,
+                    is_global=False,
+                    gcp_project="demo-gcp-proj",
+                    dataset="agent_analytics",
+                    table="agent_events",
+                    agy_project="payments-service",
+                    privacy_mode=None,
+                    partition_expiration_days=30,
+                    env=self.base_env,
+                )
+        self.assertEqual(data, snapshot)
+        self.assertIs(data["projects"], projects_before)
+
+    def test_config_reads_do_not_block_on_fifo_swapped_in_after_stat_check(self) -> None:
+        if not hasattr(os, "mkfifo") or not init_wizard._supports_dir_fd_atomic():
+            self.skipTest("needs POSIX FIFOs and dir_fd support")
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        real_open = os.open
+        leaf = self.config_path.name
+
+        def swapping_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            # Swap the regular file for a FIFO between the stat check and open().
+            if path == leaf and kwargs.get("dir_fd") is not None and not (
+                flags & (os.O_WRONLY | os.O_RDWR)
+            ):
+                os.unlink(self.config_path)
+                os.mkfifo(self.config_path, 0o600)
+            return real_open(path, flags, *args, **kwargs)
+
+        calls = {
+            "read": lambda: init_wizard._read_existing_config_safe(
+                self.config_path, env=self.base_env
+            ),
+            "write": lambda: init_wizard.write_init_config(
+                self.config_path,
+                workspace=self.workspace,
+                is_global=False,
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                table="agent_events",
+                agy_project="payments-service",
+                privacy_mode=None,
+                partition_expiration_days=None,
+                env=self.base_env,
+            ),
+        }
+        for label, call in calls.items():
+            with self.subTest(call=label):
+                if os.path.lexists(self.config_path):
+                    os.unlink(self.config_path)
+                self.config_path.write_text(
+                    '{"version": 1, "defaults": {}, "projects": {}}', encoding="utf-8"
+                )
+                outcome: dict[str, BaseException] = {}
+
+                def run(call: Any = call) -> None:
+                    try:
+                        call()
+                    except BaseException as exc:
+                        outcome["exc"] = exc
+
+                with mock.patch.object(init_wizard, "_supports_dir_fd_atomic", return_value=True):
+                    with mock.patch.object(init_wizard.os, "open", swapping_open):
+                        worker = threading.Thread(target=run, daemon=True)
+                        worker.start()
+                        worker.join(10)
+                        blocked = worker.is_alive()
+                        if blocked:
+                            # Give the reader stuck in open() a writer so the thread ends.
+                            os.close(
+                                real_open(str(self.config_path), os.O_WRONLY | os.O_NONBLOCK)
+                            )
+                            worker.join(10)
+                self.assertFalse(blocked, "open() blocked on a FIFO swapped in after stat")
+                self.assertIsInstance(outcome.get("exc"), OSError)
+                self.assertIn("non-regular", str(outcome["exc"]))
+
+    def test_write_init_config_fsyncs_directory_after_rename_best_effort(self) -> None:
+        real_fsync = os.fsync
+        paths = [("fallback", False)]
+        if init_wizard._supports_dir_fd_atomic():
+            paths.insert(0, ("dir_fd", True))
+        for label, use_dir_fd in paths:
+            for dir_fsync_fails in (False, True):
+                with self.subTest(path=label, dir_fsync_fails=dir_fsync_fails):
+                    synced_dirs: list[int] = []
+
+                    def recording_fsync(fd: int, fails: bool = dir_fsync_fails) -> None:
+                        if stat.S_ISDIR(os.fstat(fd).st_mode):
+                            synced_dirs.append(fd)
+                            if fails:
+                                raise OSError("directory fsync is not supported here")
+                        real_fsync(fd)
+
+                    with mock.patch.object(
+                        init_wizard, "_supports_dir_fd_atomic", return_value=use_dir_fd
+                    ):
+                        with mock.patch.object(init_wizard.os, "fsync", recording_fsync):
+                            scope, _entry, _data = init_wizard.write_init_config(
+                                self.config_path,
+                                workspace=self.workspace,
+                                is_global=False,
+                                gcp_project="demo-gcp-proj",
+                                dataset="agent_analytics",
+                                table="agent_events",
+                                agy_project="payments-service",
+                                privacy_mode=None,
+                                partition_expiration_days=None,
+                                env=self.base_env,
+                            )
+                    self.assertEqual(scope, "project")
+                    self.assertIn("demo-gcp-proj", self.config_path.read_text(encoding="utf-8"))
+                    if os.name != "nt":
+                        self.assertEqual(len(synced_dirs), 1, synced_dirs)
 
     def test_non_interactive_init_never_saves_environment_overrides(self) -> None:
         stored_defaults = {

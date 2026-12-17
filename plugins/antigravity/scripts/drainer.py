@@ -33,6 +33,7 @@ import shlex
 import subprocess
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple
 
@@ -976,6 +977,12 @@ def _code_names_parameter(fn: Any, name: str) -> bool:
         return False
 
 
+# Answers of ``_client_accepts_partition_expiration`` keyed by the underlying
+# ``insert_rows`` function. Weak keys let short-lived clients and their classes
+# be garbage-collected.
+_ACCEPTS_RETENTION_CACHE: weakref.WeakKeyDictionary[Any, bool] = weakref.WeakKeyDictionary()
+
+
 def _client_accepts_partition_expiration(client: Any) -> bool:
     """Return True if ``client.insert_rows`` names a ``partition_expiration_days`` parameter.
 
@@ -983,20 +990,32 @@ def _client_accepts_partition_expiration(client: Any) -> bool:
     ``**kwargs`` does not: a pass-through wrapper around an older client would
     forward the keyword and fail with ``TypeError``. When the signature cannot be
     built (for example, an annotation that cannot be evaluated), fall back to the
-    function's code object.
+    function's code object. The answer is cached per underlying function; a
+    callable that cannot be weakly referenced or hashed is inspected every time.
     """
     fn = getattr(client, "insert_rows", None)
     if fn is None:
         return False
+    key = getattr(fn, "__func__", fn)
+    try:
+        return _ACCEPTS_RETENTION_CACHE[key]
+    except (KeyError, TypeError):
+        pass
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError, NameError, AttributeError):
-        return _code_names_parameter(fn, "partition_expiration_days")
-    param = sig.parameters.get("partition_expiration_days")
-    return param is not None and param.kind in (
-        inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        inspect.Parameter.KEYWORD_ONLY,
-    )
+        accepts = _code_names_parameter(fn, "partition_expiration_days")
+    else:
+        param = sig.parameters.get("partition_expiration_days")
+        accepts = param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    try:
+        _ACCEPTS_RETENTION_CACHE[key] = accepts
+    except TypeError:
+        pass
+    return accepts
 
 
 def _cfg_destination(cfg: Any) -> tuple[str, str, str]:
