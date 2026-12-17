@@ -1673,8 +1673,9 @@ class PluginDataDiscoveryTest(unittest.TestCase):
                 rows: list[dict[str, Any]],
                 *,
                 auto_create_table: bool = True,
+                partition_expiration_days: int | None = None,
             ) -> Any:
-                del project, dataset, table, rows, auto_create_table
+                del project, dataset, table, rows, auto_create_table, partition_expiration_days
                 return types.SimpleNamespace(kind="ok")
 
         with mock.patch.object(

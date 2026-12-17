@@ -663,6 +663,7 @@ class _FallbackResolvedConfig:
     privacy_mode: str = "full"
     tags: dict[str, str] = dataclasses.field(default_factory=dict)
     auto_create_table: bool = True
+    partition_expiration_days: int | None = None
     user_id: str = ""
     record_hostname: bool = False
     access_token_command: list[str] = dataclasses.field(default_factory=list)
@@ -1787,6 +1788,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         "location": getattr(cfg, "location", "US"),
         "privacy_mode": getattr(cfg, "privacy_mode", "full"),
         "auto_create_table": bool(getattr(cfg, "auto_create_table", True)),
+        "partition_expiration_days": getattr(cfg, "partition_expiration_days", None),
         "tags": dict(getattr(cfg, "tags", {}) or {}),
         "access_token_command": token_cmd,
         "access_token_source": token_source,
@@ -3279,6 +3281,39 @@ _PLUGIN_DATA_HELP = (
 )
 
 
+def _cmd_init(args: argparse.Namespace) -> int:
+    wizard_mod = _import_sibling("init_wizard")
+    if wizard_mod is None or not callable(getattr(wizard_mod, "run_init_wizard", None)):
+        raise RuntimeError("init_wizard module is unavailable")
+    workspace = _normalize_workspace(args.workspace)
+    cfg_path = _global_config_path(args.config)
+    plugin_root = (
+        Path(args.plugin_root).expanduser().resolve()
+        if getattr(args, "plugin_root", None)
+        else _PLUGIN_ROOT
+    )
+    rc, payload, lines = wizard_mod.run_init_wizard(
+        workspace=workspace,
+        config_path=cfg_path,
+        plugin_root=plugin_root,
+        gcp_project=args.gcp_project,
+        dataset=args.dataset,
+        table=args.table,
+        agy_project=args.agy_project,
+        privacy_mode=args.privacy_mode,
+        partition_expiration_days=args.partition_expiration_days,
+        is_global=bool(args.is_global),
+        non_interactive=bool(args.non_interactive),
+        skip_doctor=bool(args.skip_doctor),
+        skip_smoke=bool(args.skip_smoke),
+        dry_run=bool(args.dry_run),
+        as_json=bool(args.json),
+        plugin_data_info=dict(_PLUGIN_DATA_INFO),
+    )
+    _emit(payload, as_json=bool(args.json), text_lines=lines)
+    return int(rc)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bqaa_agy.py",
@@ -3286,6 +3321,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_shared_flags(parser, is_subparser=False)
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_init = subparsers.add_parser(
+        "init",
+        help="Guided onboarding wizard with optional retention, live doctor, and smoke check.",
+    )
+    _add_shared_flags(p_init, is_subparser=True)
+    p_init.add_argument("--project", "--gcp-project", dest="gcp_project", default=None)
+    p_init.add_argument("--dataset", default=None)
+    p_init.add_argument("--table", default=None)
+    p_init.add_argument("--agy-project", default=None)
+    p_init.add_argument(
+        "--privacy-mode", default=None, choices=("full", "metadata_only")
+    )
+    p_init.add_argument(
+        "--partition-expiration-days",
+        dest="partition_expiration_days",
+        default=None,
+        help=(
+            "Optional partition retention in days (1-36500) for auto-created "
+            "tables, or 'none'/'' to clear an existing setting."
+        ),
+    )
+    p_init.add_argument("--global", dest="is_global", action="store_true", default=False)
+    p_init.add_argument("--non-interactive", action="store_true", default=False)
+    p_init.add_argument("--skip-doctor", action="store_true", default=False)
+    p_init.add_argument("--skip-smoke", action="store_true", default=False)
+    p_init.add_argument("--dry-run", action="store_true", default=False)
+    p_init.add_argument("--plugin-root", default=None, help="Override plugin root directory for validation.")
+    p_init.set_defaults(func=_cmd_init)
 
     p_enable = subparsers.add_parser("enable", help="Enable analytics for a workspace or globally.")
     _add_shared_flags(p_enable, is_subparser=True)
@@ -3450,6 +3514,57 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_ERROR_MAX_LINES = 20
+_ERROR_MAX_LINE_CHARS = 500
+_ERROR_SCAN_MAX_CHARS = 65_536
+# Redacts PEM/PGP private-key blocks only when sanitize.py cannot be loaded. A
+# block without its matching END line is redacted through the end of the text.
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN ([A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----.*?(?:-----END \1-----|\Z)",
+    re.DOTALL,
+)
+
+
+def _redact_error_lines(exc: BaseException) -> list[str]:
+    """Redact an error message for display while keeping its first lines apart.
+
+    Some secrets span lines (a PEM or PGP private-key block, or a credential
+    wrapped onto the next line), so the message is redacted as a whole before
+    it is split. Each line is then redacted and capped on its own, and any word
+    that redacting the message as one line would hide is masked as well. The
+    message is withheld, never printed raw, when redaction is unavailable or
+    fails.
+    """
+    if _bq_rest is not None:
+        redact = _bq_rest.redact_diagnostic
+    elif _sanitize is not None:
+        redact = _sanitize.redact_diagnostic
+    else:
+        return [f"{type(exc).__name__} (details withheld: redaction is unavailable)"]
+    try:
+        text = str(exc)
+        if _sanitize is not None:
+            text = _sanitize.sanitize_string(text, max_chars=_ERROR_SCAN_MAX_CHARS)
+        else:
+            text = _PRIVATE_KEY_BLOCK_RE.sub(
+                "[REDACTED:private-key]", text[:_ERROR_SCAN_MAX_CHARS]
+            )
+        lines = (text.splitlines() or [text])[:_ERROR_MAX_LINES]
+        whole = redact("\n".join(lines), max_chars=0)
+        out: list[str] = []
+        for line in lines:
+            words = redact(line, max_chars=_ERROR_MAX_LINE_CHARS).split()
+            out.append(" ".join(
+                word
+                if word in whole or (word.endswith("...") and word[:-3] in whole)
+                else "[REDACTED]"
+                for word in words
+            ))
+        return out
+    except Exception:
+        return [f"{type(exc).__name__} (details withheld: redaction failed)"]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -3470,11 +3585,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError(_ambiguous_plugin_data_error(args.command, info["candidates"]))
         args._resolved_cfg = resolved_cfg
         return int(args.func(args))
-    except (ValueError, FileNotFoundError, OSError) as exc:
+    except KeyboardInterrupt:
         if bool(getattr(args, "json", False)):
-            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            print(json.dumps({"ok": False, "error": "interrupted by user"}, indent=2))
         else:
-            safe = "\n".join(_sanitize_terminal_text(line) for line in str(exc).splitlines())
+            print("error: interrupted by user", file=sys.stderr)
+        return 130
+    except (ValueError, FileNotFoundError, OSError, RecursionError) as exc:
+        redacted_lines = _redact_error_lines(exc)
+        redacted_err = "\n".join(redacted_lines)
+        if bool(getattr(args, "json", False)):
+            print(json.dumps({"ok": False, "error": redacted_err}, indent=2))
+        else:
+            safe = "\n".join(
+                _sanitize_terminal_text(line) for line in redacted_lines
+            )
             print(f"error: {safe}", file=sys.stderr)
         return 1
     finally:
