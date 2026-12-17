@@ -201,6 +201,8 @@ precedence (highest priority first):
    project. A key whose `~user` cannot be expanded (an unknown account, or on
    Windows any account other than `USERNAME` or `USER`) matches nothing, and
    `bqaa_agy.py projects` lists it under `warnings`.
+   Which of several keys for the same directory applies never depends on their
+   order in the file, and `init` keeps that order when it saves.
    Project-scope `bqaa_agy.py enable` and `disable` update every key that names
    the workspace in place (`project_key`, then `aliases_updated`) and add the
    workspace path as a new key only when no such key exists. They also copy
@@ -260,6 +262,13 @@ precedence (highest priority first):
   }
 }
 ```
+
+With `"partition_expiration_days": 90`, BigQuery automatically deletes each
+daily partition of the events table, and the events in it, once the partition
+is older than 90 days. The setting applies when the plugin creates the table
+(during the `init` smoke check, or on the first upload when
+`auto_create_table` is on); a table that already exists keeps its own
+expiration.
 
 ### Example Workspace-Local Config (`.agents/bqaa.json`)
 
@@ -420,10 +429,29 @@ Notes on `bqaa_agy.py init`:
   turn tracing off with `disable`.
 - Each value comes from its flag, then (interactive runs) the answer to its
   prompt, then the value already saved for that scope, then a built-in
-  default. Environment overrides such as `GOOGLE_CLOUD_PROJECT` or
-  `BQAA_PRIVACY_MODE` are never saved: a non-interactive run needs `--project`
-  when no project is saved yet, and `privacy_mode` is written only when
-  `--privacy-mode` is passed or a value is typed.
+  default. Prompts offer only saved values and built-in defaults: never
+  environment overrides such as `GOOGLE_CLOUD_PROJECT` or `BQAA_PRIVACY_MODE`
+  (an interactive run lists the ones that are set in a note), and never
+  values from a workspace-local config. Environment overrides are never
+  saved, so pass `--project` (or type the project) when none is saved yet.
+  `privacy_mode` is written only when `--privacy-mode` is passed or a value is
+  typed.
+- `init` never drops a saved `dry_run: true` silently. `init --global` keeps
+  it in `defaults`. A workspace `init` clears it from the workspace's own
+  entry so the workspace can send rows, and a new entry does not copy it from
+  a parent rule; an explicit `false` is never removed. A warning names the
+  rule each time `dry_run: true` is kept, cleared, or not copied, when an
+  unrecognized `dry_run` value is kept or copied, and when `dry_run` stays on
+  through `defaults`, `BQAA_DRY_RUN`, or a workspace-local config. Warnings
+  appear in text and `--json` output, including `--dry-run` previews.
+- A saved `agy_project` label is kept as written, even one such as
+  `Payments Service` that a new `--agy-project` value could not use; the
+  hooks record its cleaned form (`Payments-Service`), which `init` reports. A
+  blank label, one with no usable characters, or the generic `antigravity`
+  falls back to the workspace folder name.
+- `HOME` and the directories above it may be symlinks (for example a home
+  directory on another volume), but `init` refuses to write through a
+  symlinked `~/.gemini`, `~/.gemini/config`, or `bqaa.json`.
 - Before any write or BigQuery call, `init` resolves the config the hooks will
   use, environment included, and fails closed if it is invalid: for example
   `BQAA_PARTITION_EXPIRATION_DAYS=30d`, or (with `--global`) a `BQAA_DATASET`
@@ -434,7 +462,9 @@ Notes on `bqaa_agy.py init`:
   such as `access_token_command` and `auto_create_table` keep applying; `init`
   names the copied keys in a warning, including `privacy_mode` when none was
   passed or typed. Invalid `privacy_mode` and `partition_expiration_days`
-  values are not copied. An entry that another rule would shadow is refused.
+  values are not copied. An entry that another rule would shadow is refused;
+  edit or remove that rule in the config file, since global `defaults` cannot
+  override a project rule.
 - `--json` output reports only the public fields of the saved entry; credential
   commands and other private settings are never echoed.
 
