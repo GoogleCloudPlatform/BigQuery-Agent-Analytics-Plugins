@@ -1832,7 +1832,10 @@ def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
   return os.fspath(path).lstrip().startswith("~")
 
 
-def _expand_tilde_user_fallback(cleaned: str, env: Mapping[str, str]) -> str:
+def _expand_tilde_user_fallback(
+    cleaned: str, env: Mapping[str, str], home_path: Path | None
+) -> str:
+  """Expands ``~user``; ``home_path`` is what ``~`` expands to, or None."""
   sep_idx = -1
   for idx, ch in enumerate(cleaned):
     if ch in ("/", "\\"):
@@ -1856,26 +1859,11 @@ def _expand_tilde_user_fallback(cleaned: str, env: Mapping[str, str]) -> str:
 
   user_dir: Path | None = None
   if os.name == "nt":
-    userprofile = (env.get("USERPROFILE") or "").strip()
-    if not userprofile:
-      homedrive = (env.get("HOMEDRIVE") or "").strip()
-      homepath = (env.get("HOMEPATH") or "").strip()
-      if homedrive and homepath and homepath[:1] in ("/", "\\"):
-        userprofile = homedrive + homepath
-    if userprofile:
-      profile_path = Path(userprofile)
-      if profile_path.is_absolute():
-        current_user = (env.get("USERNAME") or "").strip() or profile_path.name
-        if current_user and target_user.casefold() == current_user.casefold():
-          user_dir = profile_path
-        elif profile_path.parent != profile_path:
-          guessed = profile_path.parent / target_user
-          if (
-              guessed.parent == profile_path.parent
-              and guessed.name == target_user
-              and os.path.isdir(str(guessed))
-          ):
-            user_dir = guessed
+    # Windows has no lookup for another account's profile directory, so only
+    # the current user's name (USERNAME or USER) expands, to ~ itself.
+    names = {(env.get(var) or "").strip().casefold() for var in ("USERNAME", "USER")}
+    if target_user.casefold() in names - {""}:
+      user_dir = home_path
   else:
     try:
       expanded_user = Path(user_prefix).expanduser()
@@ -1919,7 +1907,7 @@ def _expand_workspace_home(
   if callable(expand_fn):
     return str(expand_fn(cleaned, env))
   active_env = os.environ if env is None else env
-  if cleaned == "~" or cleaned.startswith("~/") or cleaned.startswith("~\\"):
+  if cleaned.startswith("~"):
     home = (active_env.get("HOME") or "").strip() or (
         active_env.get("USERPROFILE") or ""
     ).strip()
@@ -1946,14 +1934,14 @@ def _expand_workspace_home(
       candidate_home = Path(home)
       if candidate_home.is_absolute():
         home_path = candidate_home
+    if cleaned != "~" and not cleaned.startswith(("~/", "~\\")):
+      return _expand_tilde_user_fallback(cleaned, active_env, home_path)
     if home_path is None:
       return cleaned
     if cleaned == "~":
       return str(home_path)
     suffix = cleaned[2:].lstrip("/\\")
     return str(home_path / f"./{suffix}") if suffix else str(home_path)
-  if cleaned.startswith("~"):
-    return _expand_tilde_user_fallback(cleaned, active_env)
   return cleaned
 
 

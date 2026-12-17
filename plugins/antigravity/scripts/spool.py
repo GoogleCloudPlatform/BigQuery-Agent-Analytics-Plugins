@@ -96,8 +96,9 @@ def _has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
 
 
 def _expand_tilde_user_fallback(
-    cleaned: str, env: Mapping[str, str] | None = None
+    cleaned: str, env: Mapping[str, str] | None = None, home_path: Path | None = None
 ) -> Path:
+    """Expands `~user`; `home_path` is what `~` expands to, or None."""
     active_env = os.environ if env is None else env
     sep_idx = -1
     for idx, ch in enumerate(cleaned):
@@ -122,26 +123,13 @@ def _expand_tilde_user_fallback(
 
     user_dir: Path | None = None
     if os.name == "nt":
-        userprofile = (active_env.get("USERPROFILE") or "").strip()
-        if not userprofile:
-            homedrive = (active_env.get("HOMEDRIVE") or "").strip()
-            homepath = (active_env.get("HOMEPATH") or "").strip()
-            if homedrive and homepath and homepath[:1] in ("/", "\\"):
-                userprofile = homedrive + homepath
-        if userprofile:
-            profile_path = Path(userprofile)
-            if profile_path.is_absolute():
-                current_user = (active_env.get("USERNAME") or "").strip() or profile_path.name
-                if current_user and target_user.casefold() == current_user.casefold():
-                    user_dir = profile_path
-                elif profile_path.parent != profile_path:
-                    guessed = profile_path.parent / target_user
-                    if (
-                        guessed.parent == profile_path.parent
-                        and guessed.name == target_user
-                        and os.path.isdir(str(guessed))
-                    ):
-                        user_dir = guessed
+        # Windows has no lookup for another account's profile directory, so only
+        # the current user's name (USERNAME or USER) expands, to ~ itself.
+        names = {
+            (active_env.get(var) or "").strip().casefold() for var in ("USERNAME", "USER")
+        }
+        if target_user.casefold() in names - {""}:
+            user_dir = home_path
     else:
         try:
             expanded_user = Path(user_prefix).expanduser()
@@ -204,7 +192,7 @@ def _expand_user_path(raw: str, env: Mapping[str, str] | None = None) -> Path:
         suffix = cleaned[2:].lstrip("/\\")
         return home_path / f"./{suffix}" if suffix else home_path
     if cleaned.startswith("~"):
-        return _expand_tilde_user_fallback(cleaned, active_env)
+        return _expand_tilde_user_fallback(cleaned, active_env, home_path)
     return Path(raw)
 
 

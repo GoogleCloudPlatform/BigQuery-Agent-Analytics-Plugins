@@ -21,8 +21,9 @@ import errno
 import getpass
 import hashlib
 import json
+import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import stat
@@ -81,6 +82,8 @@ WORKSPACE_DESTINATION_KEYS: frozenset[str] = frozenset({
 _TRUTHY = frozenset({"true", "1", "yes", "on"})
 _FALSY = frozenset({"false", "0", "no", "off"})
 _AGY_PROJECT_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
+# Module flag (not os.name directly) so tests can exercise the Windows rules.
+_IS_WINDOWS = os.name == "nt"
 
 
 @dataclass
@@ -123,6 +126,22 @@ def _get_env_map(env: Mapping[str, str] | None) -> Mapping[str, str]:
   return os.environ if env is None else env
 
 
+def _windows_rules() -> bool:
+  """Whether home paths follow Windows rules: on Windows, or a test says so."""
+  return _IS_WINDOWS or os.name == "nt"
+
+
+def _windows_user_names(env: Mapping[str, str]) -> frozenset[str]:
+  """USERNAME and USER from env, casefolded, without blanks.
+
+  On Windows these are the only names `~name` expands for: Windows has no
+  lookup for another account's profile directory (ntpath only guesses a
+  sibling of the current one).
+  """
+  names = {(env.get(var) or "").strip().casefold() for var in ("USERNAME", "USER")}
+  return frozenset(names - {""})
+
+
 def _passwd_home() -> str:
   """Returns the passwd-database home of the current uid, or "" if unknown."""
   try:
@@ -136,13 +155,14 @@ def _passwd_home() -> str:
 def _home_dir(env: Mapping[str, str]) -> Path | None:
   # Strip each candidate before coalescing so a blank HOME never shadows a
   # valid USERPROFILE.
+  windows = _windows_rules()
   home = (env.get("HOME") or "").strip() or (env.get("USERPROFILE") or "").strip()
-  if not home and os.name == "nt":
+  if not home and windows:
     homedrive = (env.get("HOMEDRIVE") or "").strip()
     homepath = (env.get("HOMEPATH") or "").strip()
     if homedrive and homepath and homepath[:1] in ("/", "\\"):
       home = homedrive + homepath
-  if not home and os.name != "nt" and env is os.environ and "HOME" not in env:
+  if not home and not windows and env is os.environ and "HOME" not in env:
     # Only the live process environment with HOME genuinely unset may use the
     # passwd database. An explicit env mapping, or a HOME that is set but
     # blank, never borrows a home from elsewhere: Path.home() would read
@@ -151,7 +171,9 @@ def _home_dir(env: Mapping[str, str]) -> Path | None:
   if not home or "\x00" in home:
     return None
   home_path = Path(home)
-  return home_path if home_path.is_absolute() else None
+  # Under Windows rules a path such as \Users\me, with no drive, is relative.
+  absolute = PureWindowsPath(home).is_absolute() if windows else home_path.is_absolute()
+  return home_path if absolute else None
 
 
 def has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
@@ -160,7 +182,11 @@ def has_unexpanded_tilde(path: str | os.PathLike[str]) -> bool:
 
 
 def _expand_tilde_user(cleaned: str, env_map: Mapping[str, str]) -> Path:
-  """Expands ``~user`` safely without guessing nonexistent Windows profiles."""
+  """Expands ``~user``, or returns it unexpanded when it cannot be resolved.
+
+  On Windows only the current user's name expands (see
+  _windows_user_names()); another account's profile is never guessed.
+  """
   sep_idx = -1
   for idx, ch in enumerate(cleaned):
     if ch in ("/", "\\"):
@@ -184,27 +210,10 @@ def _expand_tilde_user(cleaned: str, env_map: Mapping[str, str]) -> Path:
     return Path(cleaned)
 
   user_dir: Path | None = None
-  if os.name == "nt":
-    userprofile = (env_map.get("USERPROFILE") or "").strip()
-    if not userprofile:
-      homedrive = (env_map.get("HOMEDRIVE") or "").strip()
-      homepath = (env_map.get("HOMEPATH") or "").strip()
-      if homedrive and homepath and homepath[:1] in ("/", "\\"):
-        userprofile = homedrive + homepath
-    if userprofile:
-      profile_path = Path(userprofile)
-      if profile_path.is_absolute():
-        current_user = (env_map.get("USERNAME") or "").strip() or profile_path.name
-        if current_user and target_user.casefold() == current_user.casefold():
-          user_dir = profile_path
-        elif profile_path.parent != profile_path:
-          guessed = profile_path.parent / target_user
-          if (
-              guessed.parent == profile_path.parent
-              and guessed.name == target_user
-              and os.path.isdir(str(guessed))
-          ):
-            user_dir = guessed
+  if _windows_rules():
+    # Only the current user's name expands, to the same home as ~ itself.
+    if target_user.casefold() in _windows_user_names(env_map):
+      user_dir = _home_dir(env_map)
   else:
     try:
       expanded_user = Path(user_prefix).expanduser()
@@ -260,7 +269,10 @@ def _default_uid_suffix(env: Mapping[str, str]) -> str:
   geteuid = getattr(os, "geteuid", None)
   if geteuid is not None:
     return str(geteuid())
-  user = (env.get("USER") or env.get("USERNAME") or "").strip()
+  user = (
+      (env.get("USER") or "").strip()
+      or (env.get("USERNAME") or "").strip()
+  )
   if not user:
     try:
       user = getpass.getuser()
@@ -468,12 +480,26 @@ def _parse_bool(value: Any) -> bool | None:
   return None
 
 
+def _parse_dry_run(value: Any) -> tuple[bool | None, bool]:
+  """Parses dry_run, returning (parsed, malformed); non-empty unknown values fail closed."""
+  if value is None:
+    return None, False
+  if isinstance(value, str) and not value.strip():
+    return None, False
+  parsed = _parse_bool(value)
+  if parsed is not None:
+    return parsed, False
+  return True, True
+
+
 def _parse_int(value: Any, *, minimum: int, maximum: int) -> int | None:
   if isinstance(value, bool):
     return None
+  if isinstance(value, float) and not math.isfinite(value):
+    return None
   try:
     parsed = int(value)
-  except (TypeError, ValueError):
+  except (TypeError, ValueError, OverflowError):
     return None
   return max(minimum, min(maximum, parsed))
 
@@ -515,9 +541,9 @@ def _parse_float(value: Any, *, minimum: float, maximum: float) -> float | None:
     return None
   try:
     parsed = float(value)
-  except (TypeError, ValueError):
+  except (TypeError, ValueError, OverflowError):
     return None
-  if parsed != parsed:
+  if not math.isfinite(parsed):
     return None
   return max(minimum, min(maximum, parsed))
 
@@ -677,13 +703,38 @@ def default_global_config_path(env: Mapping[str, str] | None = None) -> Path:
   return home_dir / ".gemini" / "config" / "bqaa.json"
 
 
+def _is_symlink_or_junction(path: Path) -> tuple[bool, str]:
+  """Detects POSIX/Windows symlinks and Windows NTFS directory junctions."""
+  if os.path.islink(path):
+    return True, "symlink"
+  isjunction = getattr(os.path, "isjunction", None)
+  if callable(isjunction):
+    try:
+      if isjunction(path):
+        return True, "Windows junction"
+    except OSError:
+      pass
+  try:
+    st = os.lstat(path)
+  except OSError:
+    st = None
+  if st is not None:
+    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    if getattr(st, "st_reparse_tag", 0) == mount_tag:
+      return True, "Windows junction"
+  return False, ""
+
+
 def _open_nofollow_within(
     path: Path,
     *,
     workspace_root: Path | None = None,
     disable_on_error: bool = False,
 ) -> tuple[int | None, str | None]:
-  """Opens `path` read-only, refusing symlink leaf and interior directories."""
+  """Opens `path` read-only, refusing symlink/junction leaf and interior directories."""
+  action_prefix = (
+      "Disabling telemetry due to" if disable_on_error else "Refusing"
+  )
   symlink_prefix = (
       "Disabling telemetry due to symlink"
       if disable_on_error
@@ -723,11 +774,13 @@ def _open_nofollow_within(
     interior_dirs.append(path.parent)
 
   for dpath in interior_dirs:
-    if os.path.islink(dpath):
-      return None, f"{symlink_prefix} config directory: {dpath.name}"
+    is_link, kind = _is_symlink_or_junction(dpath)
+    if is_link:
+      return None, f"{action_prefix} {kind} config directory: {dpath.name}"
 
-  if os.path.islink(path):
-    return None, f"{symlink_prefix} config file: {path.name}"
+  is_leaf_link, leaf_kind = _is_symlink_or_junction(path)
+  if is_leaf_link:
+    return None, f"{action_prefix} {leaf_kind} config file: {path.name}"
 
   supports_dir_fd = (
       os.open in getattr(os, "supports_dir_fd", set())
@@ -794,6 +847,17 @@ def _open_nofollow_within(
           os.close(dir_fd)
         except OSError:
           pass
+
+  if not supports_dir_fd and workspace_root is not None:
+    ws_real = os.path.realpath(str(workspace_root))
+    for check_path in (*interior_dirs, path):
+      if os.path.lexists(check_path):
+        cand_real = os.path.realpath(str(check_path))
+        if not _is_path_within(cand_real, ws_real):
+          return (
+              None,
+              f"{action_prefix} out-of-workspace config path: {check_path.name}",
+          )
 
   try:
     fd = os.open(path, leaf_flags | nofollow)
@@ -991,16 +1055,147 @@ def _normalize_path(raw: str, env: Mapping[str, str]) -> str:
 
 def _is_path_within(candidate: str, prefix: str) -> bool:
   try:
-    return os.path.commonpath([candidate, prefix]) == prefix
+    return os.path.normcase(
+        os.path.commonpath([candidate, prefix])
+    ) == os.path.normcase(prefix)
   except ValueError:
     return False
+
+
+def _path_parts_count(path_str: str) -> int:
+  if os.path.sep == "\\":
+    return len(PureWindowsPath(path_str).parts)
+  return len(Path(path_str).parts)
+
+
+def _rule_restrictiveness(
+    entry: Mapping[str, Any],
+    *,
+    base_enabled: bool = False,
+    base_dry_run: bool = False,
+    base_privacy_mode: str = "full",
+    base_gcp_project: str = "",
+    trace_enabled: bool = False,
+    base_workspace_override: bool = False,
+    workspace_gcp_project: str = "",
+) -> tuple[int, int, int]:
+  """Returns the fail-closed rank used for tied or disjoint-space rule conflicts.
+
+  A rule is ranked by what it resolves to on top of the built-in values, the
+  defaults, and the environment variables (the ``base_*`` arguments); a higher
+  rank is more restrictive. An explicit enabled=false ranks above every other
+  rule, since nothing applied after a rule turns that back on. A rule that sets
+  no usable enabled, dry_run, or privacy_mode inherits the base value, and
+  BQAA_TRACE_ENABLED=true (``trace_enabled``) enables a rule that leaves enabled
+  out once it has a project (the dataset always has a value): its own, else
+  ``base_gcp_project``, else ``workspace_gcp_project``, the project of a
+  readable workspace-local config, when the rule's own valid
+  allow_workspace_destination_override, else ``base_workspace_override``, lets
+  the workspace config set it. A workspace config that fails closed supplies no
+  project. The workspace-local opt-out, dry_run, and privacy_mode and the kill
+  switch only tighten whichever rule wins, so they do not change the rank.
+  """
+  en = _parse_bool(entry.get("enabled"))
+  if en is None:
+    rule_project = entry.get("gcp_project")
+    project = rule_project.strip() if isinstance(rule_project, str) else base_gcp_project
+    override = _parse_bool(entry.get("allow_workspace_destination_override"))
+    if override is None:
+      override = bool(base_workspace_override)
+    if not project and override:
+      project = workspace_gcp_project.strip()
+    enabled_rank = 0 if base_enabled or (trace_enabled and project) else 1
+  else:
+    enabled_rank = 0 if en else 2
+  dr_val, dr_mal = _parse_dry_run(entry.get("dry_run"))
+  dry_run = bool(base_dry_run) if dr_val is None and not dr_mal else dr_val is True
+  pm = _parse_privacy_mode(entry.get("privacy_mode"))
+  if pm is None:
+    pm = base_privacy_mode
+  return (
+      enabled_rank,
+      1 if dry_run else 0,
+      1 if pm == "metadata_only" else 0,
+  )
+
+
+def _select_project_rule(
+    best_real: tuple[str, str, dict[str, Any], bool, bool] | None,
+    best_lex: tuple[str, str, dict[str, Any], bool, bool] | None,
+    *,
+    base_enabled: bool = False,
+    base_dry_run: bool = False,
+    base_privacy_mode: str = "full",
+    base_gcp_project: str = "",
+    trace_enabled: bool = False,
+    base_workspace_override: bool = False,
+    workspace_gcp_project: str = "",
+) -> tuple[str, str, dict[str, Any]] | None:
+  """Selects the winning project rule using same-space comparison + fail-closed disjoint tiebreak."""
+  if best_real is None and best_lex is None:
+    return None
+  if best_real is None:
+    assert best_lex is not None
+    return best_lex[0], best_lex[1], best_lex[2]
+  if best_lex is None or best_real[0] == best_lex[0]:
+    return best_real[0], best_real[1], best_real[2]
+  # If both rules matched in canonical space, canonical specificity decides.
+  if best_lex[4]:
+    return best_real[0], best_real[1], best_real[2]
+  # If both rules matched in lexical space, lexical specificity decides.
+  if best_real[3]:
+    return best_lex[0], best_lex[1], best_lex[2]
+  # Truly disjoint spaces (best_real matched only canonically, best_lex only lexically):
+  # prefer the more restrictive / fail-closed policy, breaking equal ties to canonical target.
+  def rank(entry: Mapping[str, Any]) -> tuple[int, int, int]:
+    return _rule_restrictiveness(
+        entry,
+        base_enabled=base_enabled,
+        base_dry_run=base_dry_run,
+        base_privacy_mode=base_privacy_mode,
+        base_gcp_project=base_gcp_project,
+        trace_enabled=trace_enabled,
+        base_workspace_override=base_workspace_override,
+        workspace_gcp_project=workspace_gcp_project,
+    )
+
+  if rank(best_lex[2]) > rank(best_real[2]):
+    return best_lex[0], best_lex[1], best_lex[2]
+  return best_real[0], best_real[1], best_real[2]
 
 
 def _match_project_rule(
     projects: Mapping[str, Any],
     primary_workspace: str,
     env: Mapping[str, str],
+    *,
+    base_enabled: bool = False,
+    base_dry_run: bool = False,
+    base_privacy_mode: str = "full",
+    base_gcp_project: str = "",
+    base_workspace_override: bool = False,
+    workspace_gcp_project: str = "",
 ) -> tuple[str, dict[str, Any]] | None:
+  """Returns the (key, rule) of the most specific matching project rule.
+
+  Rules are ranked by specificity in canonical (realpath) and lexical space. Rules
+  that are equally specific name the same directory (for example `~/proj` and
+  `/home/me/proj`, or a symlink and its target), so the more restrictive rule
+  wins and an alias can never override an opt-out. A rule that leaves enabled,
+  dry_run, or privacy_mode out is ranked by the value it inherits: the
+  ``base_*`` arguments are the values resolved from the built-in values,
+  defaults, and environment variables before any project rule applies
+  (``base_enabled`` ignores BQAA_TRACE_ENABLED, and ``base_workspace_override``
+  is the resolved allow_workspace_destination_override). BQAA_TRACE_ENABLED=true
+  in ``env`` enables a rule that leaves enabled out once the rule, its base, or
+  the workspace-local config names a project; ``workspace_gcp_project`` is the
+  project a readable workspace-local config would supply (see
+  ``_rule_restrictiveness``).
+  Remaining ties prefer a rule that matched in both spaces (then, in canonical
+  space, the deeper lexical spelling), then the normalized spelling, then the
+  first key in sorted order, so the result never depends on dict insertion order.
+  A key whose `~user` cannot be expanded names no directory and is skipped.
+  """
   if not primary_workspace or not isinstance(projects, Mapping):
     return None
   ws_expanded = _expand_path(primary_workspace, env)
@@ -1008,33 +1203,80 @@ def _match_project_rule(
     return None
   ws_norm = os.path.normpath(os.path.abspath(str(ws_expanded)))
   ws_real = os.path.normpath(os.path.realpath(ws_norm))
+  trace_enabled = (env.get("BQAA_TRACE_ENABLED") or "").strip().lower() in _TRUTHY
 
-  best_key: str | None = None
-  best_val: dict[str, Any] | None = None
-  best_rank: tuple[int, int] = (-1, -1)
+  best_real: tuple[str, str, dict[str, Any], bool, bool] | None = None
+  best_real_rank: tuple[int, ...] = ()
+  best_lex: tuple[str, str, dict[str, Any], bool, bool] | None = None
+  best_lex_rank: tuple[int, ...] = ()
 
-  for raw_prefix, entry in projects.items():
-    if not isinstance(raw_prefix, str) or not raw_prefix.strip():
+  for raw_prefix in sorted(k for k in projects if isinstance(k, str)):
+    entry = projects[raw_prefix]
+    if not raw_prefix.strip() or not isinstance(entry, dict):
       continue
-    if not isinstance(entry, dict):
+    try:
+      prefix_expanded = _expand_path(raw_prefix, env)
+      if has_unexpanded_tilde(prefix_expanded):
+        continue
+      prefix_norm = os.path.normpath(os.path.abspath(str(prefix_expanded)))
+      prefix_real = os.path.normpath(os.path.realpath(prefix_norm))
+    except (OSError, RuntimeError, ValueError):
       continue
-    prefix_expanded = _expand_path(raw_prefix, env)
-    if has_unexpanded_tilde(prefix_expanded):
+    matched_direct = _is_path_within(ws_norm, prefix_norm)
+    matched_real = _is_path_within(ws_real, prefix_real)
+    if not (matched_direct or matched_real):
       continue
-    prefix_norm = os.path.normpath(os.path.abspath(str(prefix_expanded)))
-    prefix_real = os.path.normpath(os.path.realpath(prefix_norm))
-    if _is_path_within(ws_norm, prefix_norm) or _is_path_within(
-        ws_real, prefix_real
-    ):
-      parts_count = len(Path(prefix_norm).parts)
-      rank = (parts_count, len(prefix_norm))
-      if rank > best_rank:
-        best_rank = rank
-        best_key = raw_prefix
-        best_val = entry
+    norm_case = os.path.normcase(prefix_norm)
+    restrictiveness = _rule_restrictiveness(
+        entry,
+        base_enabled=base_enabled,
+        base_dry_run=base_dry_run,
+        base_privacy_mode=base_privacy_mode,
+        base_gcp_project=base_gcp_project,
+        trace_enabled=trace_enabled,
+        base_workspace_override=base_workspace_override,
+        workspace_gcp_project=workspace_gcp_project,
+    )
+    normalized_spelling = int(raw_prefix == prefix_norm)
+    if matched_real:
+      real_case = os.path.normcase(prefix_real)
+      real_rank = (
+          _path_parts_count(real_case),
+          len(real_case),
+          *restrictiveness,
+          int(matched_direct),
+          _path_parts_count(norm_case),
+          len(norm_case),
+          normalized_spelling,
+      )
+      if real_rank > best_real_rank:
+        best_real_rank = real_rank
+        best_real = (raw_prefix, prefix_norm, entry, matched_direct, matched_real)
+    if matched_direct:
+      lex_rank = (
+          _path_parts_count(norm_case),
+          len(norm_case),
+          *restrictiveness,
+          int(matched_real),
+          normalized_spelling,
+      )
+      if lex_rank > best_lex_rank:
+        best_lex_rank = lex_rank
+        best_lex = (raw_prefix, prefix_norm, entry, matched_direct, matched_real)
 
-  if best_key is not None and best_val is not None:
-    return best_key, best_val
+  winner = _select_project_rule(
+      best_real,
+      best_lex,
+      base_enabled=base_enabled,
+      base_dry_run=base_dry_run,
+      base_privacy_mode=base_privacy_mode,
+      base_gcp_project=base_gcp_project,
+      trace_enabled=trace_enabled,
+      base_workspace_override=base_workspace_override,
+      workspace_gcp_project=workspace_gcp_project,
+  )
+  if winner is not None:
+    return winner[0], winner[2]
   return None
 
 
@@ -1059,8 +1301,13 @@ def _apply_trusted_layer(
       enabled_set = True
 
   if "dry_run" in layer:
-    b = _parse_bool(layer["dry_run"])
-    if b is not None:
+    b, malformed = _parse_dry_run(layer["dry_run"])
+    if malformed:
+      cfg.dry_run = True
+      cfg.warnings.append(
+          f"Invalid dry_run value in {layer_label}: failing closed with dry_run=true"
+      )
+    elif b is not None:
       cfg.dry_run = b
 
   if isinstance(layer.get("agy_project"), str) and layer["agy_project"].strip():
@@ -1132,8 +1379,10 @@ def _apply_trusted_layer(
   if isinstance(layer.get("state_dir"), str) and layer["state_dir"].strip():
     cfg.state_dir = str(_expand_path(layer["state_dir"].strip(), env))
 
-  if isinstance(layer.get("http_endpoint"), str) and layer["http_endpoint"].strip():
-    cfg.http_endpoint = layer["http_endpoint"].strip().rstrip("/")
+  if isinstance(layer.get("http_endpoint"), str):
+    cleaned_ep = layer["http_endpoint"].strip().rstrip("/")
+    if cleaned_ep:
+      cfg.http_endpoint = cleaned_ep
 
   val = _parse_int(layer.get("batch_size"), minimum=1, maximum=5000)
   if val is not None:
@@ -1188,8 +1437,13 @@ def _apply_workspace_layer(
     if key == "enabled":
       continue
     if key == "dry_run":
-      b = _parse_bool(value)
-      if b is True:
+      b, malformed = _parse_dry_run(value)
+      if malformed:
+        cfg.dry_run = True
+        cfg.warnings.append(
+            "Invalid workspace-local dry_run value: failing closed with dry_run=true"
+        )
+      elif b is True:
         cfg.dry_run = True
       elif b is False and cfg.dry_run:
         cfg.warnings.append(
@@ -1258,7 +1512,8 @@ def _workspace_candidate_present(candidate_path: Path, ws_root: Path) -> bool:
     cur = ws_root
     for part in rel.parts[:-1]:
       cur = cur / part
-      if os.path.islink(cur) and not os.path.exists(cur):
+      is_link, _ = _is_symlink_or_junction(cur)
+      if is_link and not os.path.exists(cur):
         return True
   try:
     os.lstat(candidate_path)
@@ -1267,6 +1522,41 @@ def _workspace_candidate_present(candidate_path: Path, ws_root: Path) -> bool:
     return False
   except OSError:
     return True
+
+
+def _read_workspace_config(
+    primary_workspace: str, env: Mapping[str, str]
+) -> tuple[str, dict[str, Any] | None, str | None] | None:
+  """Reads the first present workspace-local config file in candidate order.
+
+  Returns None when no candidate is present, else ``(relative candidate, JSON
+  object, warning)``, where the object is None when the file is refused or
+  cannot be read safely as a JSON object (the workspace layer then fails
+  closed). A workspace whose `~` cannot be expanded names no directory, so
+  it has no config file here (and a relative ./~ path is never read).
+  """
+  ws_root = _expand_path(primary_workspace, env)
+  if has_unexpanded_tilde(ws_root):
+    return None
+  for rel_candidate in WORKSPACE_CONFIG_CANDIDATES:
+    candidate_path = ws_root / rel_candidate
+    if _workspace_candidate_present(candidate_path, ws_root):
+      ws_cfg, ws_warn = _read_json_dict(
+          candidate_path,
+          reject_symlink=True,
+          workspace_root=ws_root,
+          disable_on_error=True,
+      )
+      return rel_candidate, ws_cfg, ws_warn
+  return None
+
+
+def _workspace_gcp_project(ws_cfg: Mapping[str, Any] | None) -> str:
+  """Returns the non-blank gcp_project a workspace-local config sets, else ""."""
+  if not isinstance(ws_cfg, Mapping):
+    return ""
+  value = ws_cfg.get("gcp_project")
+  return value.strip() if isinstance(value, str) else ""
 
 
 def resolve_config(
@@ -1294,8 +1584,9 @@ def resolve_config(
     primary_workspace = cwd.strip()
 
   default_user = (
-      env_map.get("USER") or env_map.get("USERNAME") or ""
-  ).strip()
+      (env_map.get("USER") or "").strip()
+      or (env_map.get("USERNAME") or "").strip()
+  )
   if not default_user:
     if env is None:
       try:
@@ -1417,8 +1708,14 @@ def resolve_config(
     env_applied = True
 
   if "BQAA_DRY_RUN" in env_map:
-    b = _parse_bool(env_map["BQAA_DRY_RUN"])
-    if b is not None:
+    b, malformed = _parse_dry_run(env_map["BQAA_DRY_RUN"])
+    if malformed:
+      cfg.dry_run = True
+      cfg.warnings.append(
+          "Invalid BQAA_DRY_RUN value: failing closed with dry_run=true"
+      )
+      env_applied = True
+    elif b is not None:
       cfg.dry_run = b
       env_applied = True
 
@@ -1476,8 +1773,9 @@ def resolve_config(
     cfg.state_dir = str(_expand_path(env_map["BQAA_STATE_DIR"].strip(), env_map))
     env_applied = True
 
-  if (env_map.get("BQAA_HTTP_ENDPOINT") or "").strip():
-    cfg.http_endpoint = env_map["BQAA_HTTP_ENDPOINT"].strip().rstrip("/")
+  cleaned_ep = (env_map.get("BQAA_HTTP_ENDPOINT") or "").strip().rstrip("/")
+  if cleaned_ep:
+    cfg.http_endpoint = cleaned_ep
     env_applied = True
 
   for env_key, attr, lo, hi in (
@@ -1504,10 +1802,35 @@ def resolve_config(
   if env_applied:
     cfg.source_chain.append("env")
 
-  # Layer 3: Global config "projects" longest matching prefix.
+  # Layer 2 is read once, here, because the project a readable workspace config
+  # supplies can enable a project rule that leaves enabled out, and so decides how
+  # tied rules rank. It is applied below, after the project rule. A workspace
+  # whose `~` cannot be expanded names no directory, so nothing is read for it.
+  ws_root = _expand_path(primary_workspace, env_map) if primary_workspace else None
+  ws_unresolved = ws_root is not None and has_unexpanded_tilde(ws_root)
+  workspace_found = (
+      _read_workspace_config(primary_workspace, env_map)
+      if primary_workspace and not ws_unresolved
+      else None
+  )
+
+  # Layer 3: Global config "projects" longest matching prefix. Rules that tie are
+  # ranked by what they resolve to on top of the layers applied so far.
   projects_section = global_cfg.get("projects")
   if isinstance(projects_section, Mapping) and primary_workspace:
-    matched = _match_project_rule(projects_section, primary_workspace, env_map)
+    matched = _match_project_rule(
+        projects_section,
+        primary_workspace,
+        env_map,
+        base_enabled=cfg.enabled,
+        base_dry_run=cfg.dry_run,
+        base_privacy_mode=cfg.privacy_mode,
+        base_gcp_project=cfg.gcp_project,
+        base_workspace_override=cfg.allow_workspace_destination_override,
+        workspace_gcp_project=_workspace_gcp_project(
+            workspace_found[1] if workspace_found is not None else None
+        ),
+    )
     if matched is not None:
       matched_prefix, proj_cfg = matched
       if _apply_trusted_layer(
@@ -1522,46 +1845,38 @@ def resolve_config(
       cfg.enabled = True
 
   # Layer 2: Workspace-local config (first existing file in strict order).
-  if primary_workspace:
-    ws_root = _expand_path(primary_workspace, env_map)
-    if has_unexpanded_tilde(ws_root):
+  if ws_unresolved:
+    # Fail closed: the workspace policy cannot be found, so it may be an opt-out.
+    cfg.enabled = False
+    cfg.privacy_mode = "metadata_only"
+    cfg.dry_run = True
+    cfg.warnings.append(
+        f"Disabled telemetry for workspace: unresolved home path {ws_root}"
+    )
+    cfg.source_chain.append("workspace:unresolved:disabled")
+  elif workspace_found is not None:
+    rel_candidate, ws_cfg, ws_warn = workspace_found
+    if ws_warn:
+      cfg.warnings.append(ws_warn)
+    if ws_cfg is not None:
+      _apply_workspace_layer(
+          cfg,
+          ws_cfg,
+          env_trace_true=env_trace_true,
+          enabled_overridden_by_project=enabled_overridden_by_project,
+      )
+      cfg.source_chain.append(f"workspace:{rel_candidate}")
+    else:
+      # Fail closed when an existing workspace policy cannot be read safely
+      # so an opted-out or restricted workspace never reverts to full capture.
       cfg.enabled = False
       cfg.privacy_mode = "metadata_only"
+      cfg.dry_run = True
       cfg.warnings.append(
-          f"Disabled telemetry for workspace: unresolved home path {ws_root}"
+          "Disabled telemetry for workspace: unreadable or refused workspace"
+          f" config {rel_candidate}"
       )
-      cfg.source_chain.append("workspace:unresolved:disabled")
-    else:
-      for rel_candidate in WORKSPACE_CONFIG_CANDIDATES:
-        candidate_path = ws_root / rel_candidate
-        if _workspace_candidate_present(candidate_path, ws_root):
-          ws_cfg, ws_warn = _read_json_dict(
-              candidate_path,
-              reject_symlink=True,
-              workspace_root=ws_root,
-              disable_on_error=True,
-          )
-          if ws_warn:
-            cfg.warnings.append(ws_warn)
-          if ws_cfg is not None:
-            _apply_workspace_layer(
-                cfg,
-                ws_cfg,
-                env_trace_true=env_trace_true,
-                enabled_overridden_by_project=enabled_overridden_by_project,
-            )
-            cfg.source_chain.append(f"workspace:{rel_candidate}")
-          else:
-            # Fail closed when an existing workspace policy cannot be read safely
-            # so an opted-out or restricted workspace never reverts to full capture.
-            cfg.enabled = False
-            cfg.privacy_mode = "metadata_only"
-            cfg.warnings.append(
-                "Disabled telemetry for workspace: unreadable or refused workspace"
-                f" config {rel_candidate}"
-            )
-            cfg.source_chain.append(f"workspace:{rel_candidate}:disabled")
-          break
+      cfg.source_chain.append(f"workspace:{rel_candidate}:disabled")
 
   # Layer 1: Emergency kill switch unconditionally disables telemetry.
   if env_kill_switch:
