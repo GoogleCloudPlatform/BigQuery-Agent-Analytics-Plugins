@@ -62,7 +62,16 @@ def _import_sibling(module_name: str) -> Any | None:
         return None
 
 
-MAX_PARTITION_EXPIRATION_DAYS = 36_500
+def _config_bound(name: str, fallback: int) -> int:
+    """Return an integer constant from config.py, or ``fallback`` without it."""
+    value = getattr(_import_sibling("config"), name, fallback)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return fallback
+
+
+MIN_PARTITION_EXPIRATION_DAYS = _config_bound("MIN_PARTITION_EXPIRATION_DAYS", 1)
+MAX_PARTITION_EXPIRATION_DAYS = _config_bound("MAX_PARTITION_EXPIRATION_DAYS", 36_500)
 _MAX_CONFIG_BYTES = 1_048_576
 _MAX_JSON_NESTING_DEPTH = 64
 _CLEAR_EXPIRATION_TOKENS = frozenset({"none", "off"})
@@ -79,6 +88,19 @@ _ANSI_ESCAPE_RE = re.compile(
 )
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _MAX_PROMPT_ATTEMPTS = 3
+# Boolean spellings config.py accepts for dry_run.
+_TRUTHY = frozenset({"true", "1", "yes", "on"})
+_FALSY = frozenset({"false", "0", "no", "off"})
+# Environment variables that override the values init prompts for, in the
+# order config.py checks them; the first non-empty one in a group applies.
+_ENV_OVERRIDE_GROUPS = (
+    ("BQAA_PROJECT_ID", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT"),
+    ("BQAA_DATASET", "BQ_DATASET"),
+    ("BQAA_TABLE", "BQ_TABLE"),
+    ("BQAA_AGY_PROJECT",),
+    ("BQAA_PRIVACY_MODE",),
+    ("BQAA_PARTITION_EXPIRATION_DAYS",),
+)
 
 
 def _sanitize_text(text: str) -> str:
@@ -171,8 +193,21 @@ def validate_privacy_mode(value: Any) -> str:
     )
 
 
+def _retention_range_error() -> ValueError:
+    return ValueError(
+        "Invalid partition_expiration_days: expected integer in "
+        f"{MIN_PARTITION_EXPIRATION_DAYS}..{MAX_PARTITION_EXPIRATION_DAYS}, "
+        "blank, or 'none'/'off'"
+    )
+
+
 def validate_partition_expiration_days(value: Any) -> int | None:
-    """Validate optional partition_expiration_days (None/blank/'none'/'off' or 1..36500)."""
+    """Validate optional partition_expiration_days.
+
+    None, blank, ``'none'``, and ``'off'`` mean no expiration. Any other value
+    must be an integer from ``MIN_PARTITION_EXPIRATION_DAYS`` to
+    ``MAX_PARTITION_EXPIRATION_DAYS``.
+    """
     if isinstance(value, str) and value.strip().lower() in _CLEAR_EXPIRATION_TOKENS:
         return None
     config_mod = _import_sibling("config")
@@ -184,10 +219,7 @@ def validate_partition_expiration_days(value: Any) -> int | None:
     if callable(parser):
         parsed, invalid = parser(value, allow_none=True)
         if invalid:
-            raise ValueError(
-                "Invalid partition_expiration_days: expected integer in "
-                f"1..{MAX_PARTITION_EXPIRATION_DAYS}, blank, or 'none'/'off'"
-            )
+            raise _retention_range_error()
         return parsed
 
     if value is None:
@@ -197,32 +229,20 @@ def validate_partition_expiration_days(value: Any) -> int | None:
             "Invalid partition_expiration_days: boolean is not allowed"
         )
     if isinstance(value, int):
-        if 1 <= value <= MAX_PARTITION_EXPIRATION_DAYS:
+        if MIN_PARTITION_EXPIRATION_DAYS <= value <= MAX_PARTITION_EXPIRATION_DAYS:
             return value
-        raise ValueError(
-            "Invalid partition_expiration_days: expected integer in "
-            f"1..{MAX_PARTITION_EXPIRATION_DAYS}, blank, or 'none'/'off'"
-        )
+        raise _retention_range_error()
     if isinstance(value, str):
         stripped = value.strip()
         if not stripped:
             return None
         if len(stripped) > 10 or not _UNSIGNED_INT_RE.match(stripped):
-            raise ValueError(
-                "Invalid partition_expiration_days: expected integer in "
-                f"1..{MAX_PARTITION_EXPIRATION_DAYS}, blank, or 'none'/'off'"
-            )
+            raise _retention_range_error()
         parsed_int = int(stripped)
-        if 1 <= parsed_int <= MAX_PARTITION_EXPIRATION_DAYS:
+        if MIN_PARTITION_EXPIRATION_DAYS <= parsed_int <= MAX_PARTITION_EXPIRATION_DAYS:
             return parsed_int
-        raise ValueError(
-            "Invalid partition_expiration_days: expected integer in "
-            f"1..{MAX_PARTITION_EXPIRATION_DAYS}, blank, or 'none'/'off'"
-        )
-    raise ValueError(
-        "Invalid partition_expiration_days: expected integer in "
-        f"1..{MAX_PARTITION_EXPIRATION_DAYS}, blank, or 'none'/'off'"
-    )
+        raise _retention_range_error()
+    raise _retention_range_error()
 
 
 def _default_agy_project_for_workspace(workspace: Path) -> str:
@@ -297,11 +317,14 @@ def _is_symlink_or_junction(path: Path, st: os.stat_result | None = None) -> boo
 def _trusted_system_ancestors(env: Mapping[str, str] | None = None) -> set[Path]:
     """Return OS-level path components that may legitimately be symlinks.
 
-    These are the strict ancestors of HOME/USERPROFILE (for example ``/home``
-    when it is a link), the macOS ``/var``, ``/tmp``, and ``/etc`` links, and
-    root-owned symlinks on the way to the temp directory. A directory is never
-    trusted just because TMPDIR, TEMP, or TMP points at or below it, so a
-    user-created symlink stays refused wherever those variables point.
+    These are HOME/USERPROFILE themselves and their ancestors (for example a
+    home directory that links to another volume, or ``/home`` when it is a
+    link), the macOS ``/var``, ``/tmp``, and ``/etc`` links, and root-owned
+    symlinks on the way to the temp directory. Nothing below HOME is trusted,
+    so a symlinked ``~/.gemini``, ``~/.gemini/config``, or ``bqaa.json`` is
+    still refused. A directory is never trusted just because TMPDIR, TEMP, or
+    TMP points at or below it, so a user-created symlink stays refused wherever
+    those variables point.
     """
     trusted: set[Path] = set()
     active_env = env if env is not None else os.environ
@@ -310,6 +333,7 @@ def _trusted_system_ancestors(env: Mapping[str, str] | None = None) -> set[Path]
         if raw:
             try:
                 p = Path(os.path.abspath(_expand_user_path(raw, active_env)))
+                trusted.add(p)
                 for anc in p.parents:
                     trusted.add(anc)
             except OSError:
@@ -620,11 +644,14 @@ def _read_existing_config_safe(
 def _serialize_config_payload(data: Mapping[str, Any], path: Path) -> bytes:
     """Serialize config exactly as written, refusing output above the 1 MiB cap.
 
-    The same cap applies when reading, so a write must never produce a file
-    that the next read would refuse.
+    Keys keep their existing order. When two project rules match a workspace
+    equally well, the first one in the file wins, so sorting the keys could
+    switch which rule applies to another workspace. The same cap applies when
+    reading, so a write must never produce a file that the next read would
+    refuse.
     """
     payload = (
-        json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        json.dumps(data, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
     ).encode("utf-8")
     if len(payload) > _MAX_CONFIG_BYTES:
         raise ValueError(
@@ -705,15 +732,6 @@ def _public_entry_view(entry: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _sorted_project_rules(projects: Mapping[str, Any]) -> dict[str, Any]:
-    """Return ``projects`` in the key order the saved file will have.
-
-    Config is written with sorted keys, and project rules of equal precedence
-    are decided by key order, so matching must use the order of the saved file.
-    """
-    return dict(sorted(projects.items(), key=lambda item: str(item[0])))
-
-
 def _same_workspace_path(
     key: str, workspace: Path, env: Mapping[str, str]
 ) -> bool:
@@ -762,7 +780,7 @@ def _resolve_project_target(
         if isinstance(entry, dict):
             return ws_key, "exact", ws_key, entry
         return ws_key, "new", None, None
-    matched = matcher(_sorted_project_rules(projects), ws_key, env)
+    matched = matcher(projects, ws_key, env)
     if matched is None:
         return ws_key, "new", None, None
     matched_key, matched_entry = matched
@@ -788,14 +806,15 @@ def _assert_project_entry_effective(
     )
     if not callable(matcher):
         return
-    matched = matcher(_sorted_project_rules(projects), str(workspace), env)
+    matched = matcher(projects, str(workspace), env)
     if matched is not None and matched[0] == write_key:
         return
     shadow = matched[0] if matched is not None else "<none>"
     raise ValueError(
         f"Refusing to write project entry for {_safe_repr(str(workspace), 512)}: it would "
         f"be shadowed by project rule {_safe_repr(str(shadow), 512)} "
-        "(edit the config file or use --global)"
+        "(edit or remove that rule in the config file; global defaults cannot "
+        "override a project rule)"
     )
 
 
@@ -870,6 +889,27 @@ def _validate_effective_config(cfg: Any, *, destination: bool = True) -> None:
             ) from None
 
 
+def _dry_run_state(value: Any) -> str:
+    """Classify a saved ``dry_run`` value as ``on``, ``off``, ``unset``, or ``invalid``.
+
+    Booleans and the spellings config.py accepts are ``on``/``off``; None and
+    blank strings are ``unset``; anything else is ``invalid``.
+    """
+    if value is None:
+        return "unset"
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if not low:
+            return "unset"
+        if low in _TRUTHY:
+            return "on"
+        if low in _FALSY:
+            return "off"
+    return "invalid"
+
+
 def _merge_config_entry(
     data: dict[str, Any],
     *,
@@ -896,8 +936,11 @@ def _merge_config_entry(
     duplicated. A new entry under a broader parent rule starts as a copy of
     that rule, so settings init does not manage (``access_token_command``,
     ``auto_create_table``, ``tags``, ...) keep applying to the workspace.
-    Raises ``ValueError``, leaving ``data`` unchanged, if another rule would
-    shadow the entry once saved.
+    With ``clear_dry_run``, a project entry drops its own ``dry_run: true``
+    (including one copied from a parent rule); an explicit false or an
+    unrecognized value stays, and global ``defaults`` always keep ``dry_run``
+    because every workspace inherits them. Raises ``ValueError``, leaving
+    ``data`` unchanged, if another rule would shadow the entry once saved.
     """
     updates: dict[str, Any] = {
         "enabled": True,
@@ -913,7 +956,11 @@ def _merge_config_entry(
 
     def _apply_updates(section: dict[str, Any], *, project_scope: bool) -> None:
         section.update(updates)
-        if clear_dry_run:
+        if (
+            clear_dry_run
+            and project_scope
+            and _dry_run_state(section.get("dry_run")) == "on"
+        ):
             section.pop("dry_run", None)
         if partition_expiration_days is not None:
             section["partition_expiration_days"] = partition_expiration_days
@@ -1759,7 +1806,7 @@ def _parse_persisted_retention_value(val: Any) -> tuple[int | None, bool]:
     if isinstance(val, bool):
         return None, True
     if isinstance(val, int):
-        if 1 <= val <= MAX_PARTITION_EXPIRATION_DAYS:
+        if MIN_PARTITION_EXPIRATION_DAYS <= val <= MAX_PARTITION_EXPIRATION_DAYS:
             return val, False
         return None, True
     if isinstance(val, str):
@@ -1768,7 +1815,7 @@ def _parse_persisted_retention_value(val: Any) -> tuple[int | None, bool]:
             return None, False
         if len(cleaned) <= 10 and cleaned.isascii() and cleaned.isdigit():
             parsed = int(cleaned)
-            if 1 <= parsed <= MAX_PARTITION_EXPIRATION_DAYS:
+            if MIN_PARTITION_EXPIRATION_DAYS <= parsed <= MAX_PARTITION_EXPIRATION_DAYS:
                 return parsed, False
         return None, True
     return None, True
@@ -1869,13 +1916,11 @@ def _collect_override_warnings(
     written_exp: int | None,
     written_exp_explicit: bool,
     resolved_cfg: Any,
-    cli_dry_run: bool,
 ) -> list[str]:
     warnings: list[str] = []
     scope_label = "written global default" if scope == "global" else "written project entry"
 
     eff_enabled = bool(getattr(resolved_cfg, "enabled", True))
-    eff_dry_run = bool(getattr(resolved_cfg, "dry_run", False))
     eff_project = str(getattr(resolved_cfg, "gcp_project", "") or "")
     eff_dataset = str(getattr(resolved_cfg, "dataset", "") or "")
     eff_table = str(getattr(resolved_cfg, "table", "agent_events") or "agent_events")
@@ -1906,12 +1951,6 @@ def _collect_override_warnings(
                 "Telemetry resolved to enabled=false; live smoke delivery skipped."
             )
 
-    if eff_dry_run and not cli_dry_run:
-        warnings.append(
-            "Effective dry_run=true (from environment or workspace-local config); "
-            "live BigQuery verification and smoke delivery were skipped."
-        )
-
     if eff_project != written_project:
         warnings.append(
             f"Effective gcp_project is {safe_eff_project!r}, overriding {scope_label} "
@@ -1927,7 +1966,10 @@ def _collect_override_warnings(
             f"Effective table is {safe_eff_table!r}, overriding {scope_label} "
             f"{written_table!r} (via environment or higher-precedence config)."
         )
-    if (scope != "global" or written_agy_explicit) and eff_agy != written_agy:
+    # The hooks record a cleaned label, so compare against that form.
+    if (scope != "global" or written_agy_explicit) and eff_agy != _clean_agy_project(
+        written_agy
+    ):
         override_src = (
             "environment or workspace-local config"
             if scope == "global"
@@ -1935,7 +1977,7 @@ def _collect_override_warnings(
         )
         warnings.append(
             f"Effective agy_project is {safe_eff_agy!r}, overriding {scope_label} "
-            f"{written_agy!r} (via {override_src})."
+            f"{_safe_repr(written_agy, 128)} (via {override_src})."
         )
     if written_privacy is not None and eff_privacy != written_privacy:
         warnings.append(
@@ -1963,8 +2005,223 @@ def _entry_privacy_mode(section: Any) -> str | None:
         return None
 
 
-def _is_usable_agy_project(value: str) -> bool:
-    return bool(value) and value != "antigravity" and bool(_AGY_PROJECT_RE.match(value))
+def _clean_agy_project(raw: str) -> str:
+    """Return the label the hooks record for an ``agy_project`` value."""
+    config_mod = _import_sibling("config")
+    sanitize = (
+        getattr(config_mod, "_sanitize_agy_project", None) if config_mod is not None else None
+    )
+    if callable(sanitize):
+        return str(sanitize(raw))
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw.strip()).strip("-")
+    return cleaned[:128] if cleaned else "antigravity"
+
+
+def _preserved_agy_label(raw: Any) -> str | None:
+    """Return a saved ``agy_project`` label that init keeps as written, else None.
+
+    The hooks accept any label and record its cleaned form, so a saved label
+    is kept even when it would fail the strict check for new input. A blank
+    label, one that cleans to nothing, and the generic ``antigravity`` label
+    are not kept; the workspace folder name is used instead.
+    """
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    if not stripped or _clean_agy_project(stripped) == "antigravity":
+        return None
+    return stripped
+
+
+def _saved_dry_run_plan(
+    *,
+    is_global: bool,
+    relation: str,
+    matched_key: str | None,
+    matched_entry: Mapping[str, Any] | None,
+    defaults: Any,
+) -> tuple[str, str, Any] | None:
+    """Describe what saving does with a ``dry_run`` value in the rule init updates.
+
+    Returns ``(action, where, raw)``, or None when there is nothing to report.
+    ``action`` is ``keep`` (global defaults keep ``dry_run: true``), ``clear``
+    (the workspace's own entry drops it), ``skip_copy`` (a new entry does not
+    copy it from a parent rule), ``keep_invalid`` (an unrecognized value
+    stays), or ``copy_invalid`` (a new entry copies an unrecognized value from
+    a parent rule).
+    """
+    section: Any
+    if is_global:
+        section = defaults
+        where = 'global "defaults"'
+    elif relation in ("exact", "alias", "parent") and matched_key is not None:
+        section = matched_entry
+        kind = "parent project rule" if relation == "parent" else "project entry"
+        where = f"{kind} {_safe_repr(str(matched_key), 128)}"
+    else:
+        return None
+    if not isinstance(section, Mapping) or "dry_run" not in section:
+        return None
+    raw = section.get("dry_run")
+    state = _dry_run_state(raw)
+    if state == "invalid":
+        return ("copy_invalid" if relation == "parent" else "keep_invalid"), where, raw
+    if state != "on":
+        return None
+    if is_global:
+        return "keep", where, raw
+    return ("skip_copy" if relation == "parent" else "clear"), where, raw
+
+
+def _dry_run_origin(
+    *,
+    defaults: Any,
+    project_key: str | None,
+    project_entry: Any,
+    env: Mapping[str, str],
+    source_chain: list[str],
+) -> str:
+    """Name the setting that keeps the effective ``dry_run`` on.
+
+    Walks config.py's trusted layers in order (global defaults, then
+    ``BQAA_DRY_RUN``, then the project rule), where an explicit false resets
+    the walk. A tighten-only workspace-local config can only turn ``dry_run``
+    on, so it is named when no trusted layer did.
+    """
+    layers: list[tuple[str, Any]] = []
+    if isinstance(defaults, Mapping) and "dry_run" in defaults:
+        layers.append(('global "defaults"', defaults.get("dry_run")))
+    if "BQAA_DRY_RUN" in env:
+        layers.append(("BQAA_DRY_RUN", env.get("BQAA_DRY_RUN")))
+    if (
+        project_key is not None
+        and isinstance(project_entry, Mapping)
+        and "dry_run" in project_entry
+    ):
+        layers.append((
+            f"project entry {_safe_repr(str(project_key), 128)}",
+            project_entry.get("dry_run"),
+        ))
+    origin: str | None = None
+    unrecognized: str | None = None
+    for name, raw in layers:
+        state = _dry_run_state(raw)
+        if state == "on":
+            origin = name
+        elif state == "off":
+            origin = None
+            unrecognized = None
+        elif state == "invalid":
+            unrecognized = name
+    if origin is not None:
+        return origin
+    if any(
+        str(item).startswith("workspace:") and not str(item).endswith(":disabled")
+        for item in source_chain
+    ):
+        return "workspace-local config"
+    if unrecognized is not None:
+        return f"the unrecognized dry_run value in {unrecognized}"
+    return "the resolved configuration"
+
+
+def _dry_run_warnings(
+    *,
+    plan: tuple[str, str, Any] | None,
+    config_dry_run: bool,
+    enabled: bool,
+    preview: bool,
+    origin: str,
+) -> list[str]:
+    """Return warnings for a saved ``dry_run`` value and the effective ``dry_run``.
+
+    ``config_dry_run`` is the value the saved config produces, without the
+    ``--dry-run`` preview flag.
+    """
+    warnings: list[str] = []
+    if plan is not None:
+        action, where, raw = plan
+        if action == "keep":
+            warnings.append(
+                f"dry_run: true in {where} is kept; workspaces that inherit it send no "
+                "rows to BigQuery until you remove it from the config file."
+            )
+        elif action in ("keep_invalid", "copy_invalid"):
+            verb = "is copied to the new entry" if action == "copy_invalid" else "is kept"
+            warnings.append(
+                f"Unrecognized dry_run value {_safe_repr(raw, 64)} in {where} {verb}; "
+                "set it to true or false, or remove it, in the config file."
+            )
+        else:
+            if config_dry_run:
+                outcome = f"dry_run stays on through {origin}, so no rows are sent to BigQuery"
+            elif not enabled:
+                outcome = "rows will be sent to BigQuery once telemetry is enabled"
+            elif preview:
+                outcome = "this workspace will then send live rows to BigQuery"
+            else:
+                outcome = "this workspace now sends live rows to BigQuery"
+            if action == "clear":
+                change = (
+                    f"Will clear dry_run: true from {where} when saved"
+                    if preview
+                    else f"Cleared dry_run: true from {where}"
+                )
+            else:
+                change = (
+                    f"New entry for this workspace will not copy dry_run: true from {where}"
+                    if preview
+                    else f"New entry for this workspace does not copy dry_run: true from {where}"
+                )
+            warnings.append(f"{change}; {outcome}.")
+    if config_dry_run:
+        if preview:
+            warnings.append(
+                f"Effective dry_run=true from {origin} also applies after saving; a live "
+                "init would skip BigQuery verification and smoke delivery."
+            )
+        else:
+            warnings.append(
+                f"Effective dry_run=true from {origin}; live BigQuery verification and "
+                "smoke delivery were skipped."
+            )
+    return warnings
+
+
+def _dry_run_note(plan: tuple[str, str, Any] | None) -> str | None:
+    """Return the note an interactive run prints before its first prompt."""
+    if plan is None:
+        return None
+    action, where, raw = plan
+    if action == "keep":
+        return (
+            f"Note: dry_run: true in {where} is kept; workspaces that inherit it send "
+            "no rows to BigQuery."
+        )
+    if action in ("clear", "skip_copy"):
+        change = (
+            f"saving clears dry_run: true from {where}"
+            if action == "clear"
+            else f"the new entry for this workspace does not copy dry_run: true from {where}"
+        )
+        return (
+            f"Note: {change}; unless dry_run is set elsewhere, this workspace then sends "
+            "live rows to BigQuery."
+        )
+    verb = "is copied to the new entry" if action == "copy_invalid" else "is kept"
+    return f"Note: unrecognized dry_run value {_safe_repr(raw, 64)} in {where} {verb}."
+
+
+def _active_env_overrides(env: Mapping[str, str]) -> list[str]:
+    """Return ``NAME='value'`` for each environment override of a prompted value."""
+    found: list[str] = []
+    for group in _ENV_OVERRIDE_GROUPS:
+        for name in group:
+            value = (env.get(name) or "").strip()
+            if value:
+                found.append(f"{name}={_safe_repr(value, 64)}")
+                break
+    return found
 
 
 def run_init_wizard(
@@ -1994,12 +2251,16 @@ def run_init_wizard(
     """Run the guided onboarding wizard and return ``(exit_code, payload, text_lines)``.
 
     Each value comes from its flag, else (interactive runs) the answer to a
-    prompt, else the value already saved for the scope, else a neutral default.
-    Environment overrides may be offered as prompt suggestions but are never
-    saved by a non-interactive run, and ``privacy_mode`` is saved only when it
-    is passed or typed. The planned config, including environment overrides,
-    is resolved and validated before anything is written or sent: an invalid
-    effective destination or ``BQAA_PARTITION_EXPIRATION_DAYS`` fails closed.
+    prompt, else the value already saved for the scope, else a built-in
+    default. Prompts offer only saved values and built-in defaults:
+    environment overrides are listed in a note but never offered or saved, and
+    ``privacy_mode`` is saved only when it is passed or typed. A saved
+    ``agy_project`` label is kept as written. Global ``defaults`` keep
+    ``dry_run: true``, while a workspace entry drops its own ``dry_run: true``;
+    either way a warning names the rule. The planned config, including
+    environment overrides, is resolved and validated before anything is
+    written or sent: an invalid effective destination or
+    ``BQAA_PARTITION_EXPIRATION_DAYS`` fails closed.
     """
     active_env = env if env is not None else os.environ
     in_stream = stdin if stdin is not None else sys.stdin
@@ -2055,46 +2316,31 @@ def run_init_wizard(
         existing_global_data, is_global=is_global, matched_entry=matched_entry
     )
 
-    # Interactive prompt suggestions may show environment overrides; the user
-    # sees and confirms them. Non-interactive runs never read them.
-    env_project = (
-        active_env.get("BQAA_PROJECT_ID")
-        or active_env.get("GCP_PROJECT_ID")
-        or active_env.get("GOOGLE_CLOUD_PROJECT")
-        or ""
-    ).strip()
-    suggest_project = (
-        stored.get("gcp_project")
-        or str(getattr(existing_cfg, "gcp_project", "") or "").strip()
-        or env_project
-    )
-    suggest_dataset = (
-        stored.get("dataset")
-        or str(getattr(existing_cfg, "dataset", "") or "").strip()
-        or "agent_analytics"
-    )
-    suggest_table = (
-        stored.get("table")
-        or str(getattr(existing_cfg, "table", "") or "").strip()
-        or "agent_events"
-    )
+    # Prompts offer only values saved in the config file or built-in defaults.
+    # Environment overrides apply when the hooks run but are never offered or
+    # saved, and workspace-local config never flows into this file.
+    suggest_project = stored.get("gcp_project") or None
+    suggest_dataset = stored.get("dataset") or "agent_analytics"
+    suggest_table = stored.get("table") or "agent_events"
     stored_agy = stored.get("agy_project", "")
+    ws_fallback_agy = _default_agy_project_for_workspace(workspace)
+    preserved_agy: str | None = None
     if is_global:
         # Global init writes agy_project only when --agy-project is passed.
         display_agy = stored_agy or "antigravity"
         noninteractive_agy = display_agy
-        suggest_agy = display_agy
     else:
-        ws_fallback_agy = _default_agy_project_for_workspace(workspace)
-        stored_agy_ok = stored_agy if _is_usable_agy_project(stored_agy) else ""
-        cfg_agy = str(getattr(existing_cfg, "agy_project", "") or "").strip()
-        noninteractive_agy = stored_agy_ok or ws_fallback_agy
-        suggest_agy = (
-            stored_agy_ok
-            or (cfg_agy if _is_usable_agy_project(cfg_agy) else "")
-            or ws_fallback_agy
-        )
+        # A saved label is kept as written; the hooks record its cleaned form.
+        preserved_agy = _preserved_agy_label(stored_agy)
+        noninteractive_agy = preserved_agy or validate_agy_project(ws_fallback_agy)
     default_privacy = stored.get("privacy_mode") or "full"
+    dry_run_plan = _saved_dry_run_plan(
+        is_global=is_global,
+        relation=relation,
+        matched_key=matched_key,
+        matched_entry=matched_entry,
+        defaults=existing_global_data.get("defaults"),
+    )
 
     persisted_exp, exp_target_state, exp_inherited, invalid_exp_source = (
         _extract_persisted_retention(
@@ -2126,10 +2372,8 @@ def run_init_wizard(
         )
         if agy_project is not None:
             final_agy = validate_agy_project(agy_project)
-        elif is_global:
-            final_agy = noninteractive_agy
         else:
-            final_agy = validate_agy_project(noninteractive_agy)
+            final_agy = noninteractive_agy
         final_privacy = (
             validate_privacy_mode(privacy_mode) if privacy_mode is not None else None
         )
@@ -2153,6 +2397,20 @@ def run_init_wizard(
                 explicit_exp_provided = False
             clear_partition_expiration = False
     else:
+        notes: list[str] = []
+        env_overrides = _active_env_overrides(active_env)
+        if env_overrides:
+            notes.append(
+                f"Note: environment overrides are set ({', '.join(env_overrides)}); init "
+                "never saves them or offers them as prompt defaults."
+            )
+        dry_run_note = _dry_run_note(dry_run_plan)
+        if dry_run_note:
+            notes.append(dry_run_note)
+        for note in notes:
+            p_out.write(_sanitize_line(note) + "\n")
+        if notes:
+            p_out.flush()
         final_project = (
             validate_gcp_project(gcp_project)
             if gcp_project is not None
@@ -2191,10 +2449,28 @@ def run_init_wizard(
         elif is_global:
             final_agy = display_agy
         else:
+            kept_agy = preserved_agy
+            if kept_agy is not None and _clean_agy_project(kept_agy) != kept_agy:
+                p_out.write(
+                    _sanitize_line(
+                        f"Note: saved agy_project {_safe_repr(kept_agy, 128)} is recorded "
+                        f"by hooks as {_safe_repr(_clean_agy_project(kept_agy), 128)}."
+                    )
+                    + "\n"
+                )
+                p_out.flush()
+
+            def _validate_agy_answer(value: Any) -> str:
+                # Enter (or retyping the saved label) keeps the saved label as
+                # written; any other answer must pass the strict check.
+                if kept_agy is not None and isinstance(value, str) and value.strip() == kept_agy:
+                    return kept_agy
+                return validate_agy_project(value)
+
             final_agy = _prompt_field(
                 label="Antigravity project label (agy_project)",
-                default=suggest_agy,
-                validator=validate_agy_project,
+                default=kept_agy or ws_fallback_agy,
+                validator=_validate_agy_answer,
                 stdin=in_stream,
                 prompt_out=p_out,
             )[0]
@@ -2218,13 +2494,15 @@ def run_init_wizard(
         else:
             if persisted_exp is not None:
                 exp_label = (
-                    f"Partition expiration in days (1-36500, Enter to keep "
-                    f"{persisted_exp}, or 'none' to clear)"
+                    f"Partition expiration in days ({MIN_PARTITION_EXPIRATION_DAYS}-"
+                    f"{MAX_PARTITION_EXPIRATION_DAYS}, Enter to keep {persisted_exp}, or "
+                    "'none' to clear)"
                 )
                 exp_default = str(persisted_exp)
             else:
                 exp_label = (
-                    "Partition expiration in days (1-36500, blank or 'none' for no expiration)"
+                    f"Partition expiration in days ({MIN_PARTITION_EXPIRATION_DAYS}-"
+                    f"{MAX_PARTITION_EXPIRATION_DAYS}, blank or 'none' for no expiration)"
                 )
                 exp_default = ""
             prompted_exp, was_entered = _prompt_field(
@@ -2317,10 +2595,14 @@ def run_init_wizard(
         )
     # Validate what the hooks will actually use, before any write or HTTP call.
     _validate_effective_config(planned_cfg)
+    # A preview reports dry_run=True for itself below, so keep the value the
+    # saved config produces for the dry_run warnings.
+    planned_dry_run = resolve_fn is not None and bool(getattr(planned_cfg, "dry_run", False))
 
     config_written = False
+    saved_data: Mapping[str, Any] = planned_data
     if not dry_run:
-        scope, entry, _ = write_init_config(
+        scope, entry, saved_data = write_init_config(
             resolved_config_path,
             env=active_env,
             **merge_kwargs,
@@ -2377,8 +2659,43 @@ def run_init_wizard(
         written_exp=expected_exp,
         written_exp_explicit=explicit_exp_provided or exp_inherited,
         resolved_cfg=resolved_cfg,
-        cli_dry_run=dry_run,
     )
+    config_dry_run = (
+        planned_dry_run if dry_run else bool(getattr(resolved_cfg, "dry_run", False))
+    )
+    dry_run_origin = (
+        _dry_run_origin(
+            defaults=saved_data.get("defaults"),
+            project_key=planned_key if scope == "project" else None,
+            project_entry=entry if scope == "project" else None,
+            env=active_env,
+            source_chain=source_chain,
+        )
+        if config_dry_run
+        else ""
+    )
+    warnings.extend(
+        _dry_run_warnings(
+            plan=dry_run_plan,
+            config_dry_run=config_dry_run,
+            enabled=eff_enabled,
+            preview=dry_run,
+            origin=dry_run_origin,
+        )
+    )
+    if write_agy:
+        cleaned_agy = _clean_agy_project(final_agy)
+        if cleaned_agy != final_agy:
+            if preserved_agy is not None and final_agy == preserved_agy:
+                warnings.append(
+                    f"Saved agy_project {_safe_repr(final_agy, 128)} is kept as written; "
+                    f"hooks record it as {_safe_repr(cleaned_agy, 128)}."
+                )
+            else:
+                warnings.append(
+                    f"agy_project {_safe_repr(final_agy, 128)} is recorded by hooks as "
+                    f"{_safe_repr(cleaned_agy, 128)}."
+                )
     if invalid_exp_source is not None and not exp_overwritten_by_user:
         if invalid_exp_source == "project":
             warnings.append(
@@ -2393,7 +2710,8 @@ def run_init_wizard(
         elif invalid_exp_source == "defaults":
             warnings.append(
                 "Ignored invalid partition_expiration_days in global defaults; "
-                f"expected integer in 1..{MAX_PARTITION_EXPIRATION_DAYS} or null."
+                "expected integer in "
+                f"{MIN_PARTITION_EXPIRATION_DAYS}..{MAX_PARTITION_EXPIRATION_DAYS} or null."
             )
     if scope == "project" and relation == "parent" and isinstance(matched_entry, Mapping):
         parent_privacy_valid = _entry_privacy_mode(matched_entry) is not None
@@ -2408,6 +2726,9 @@ def run_init_wizard(
         if not write_privacy and parent_privacy_valid:
             # The new entry keeps the parent's mode as its own saved value.
             copied_names.add("privacy_mode")
+        if _dry_run_state(matched_entry.get("dry_run")) in ("off", "invalid"):
+            # An explicit false (or an unrecognized value) is copied as is.
+            copied_names.add("dry_run")
         copied = sorted(copied_names)
         if copied:
             warnings.append(

@@ -2789,8 +2789,18 @@ class TestInitWizard(unittest.TestCase):
         self.assertFalse(eof_cfg_2.exists())
         self.assertEqual(self.server.requests, [])
 
-        # 3. Blank newline-terminated lines ("\n" / "\r\n") still accept defaults cleanly.
+        # 3. Blank newline-terminated lines ("\n" / "\r\n") still accept saved values
+        # cleanly; the GOOGLE_CLOUD_PROJECT override is never offered or saved.
         enter_cfg = self.root / "enter_defaults" / "bqaa.json"
+        enter_cfg.parent.mkdir(parents=True)
+        enter_cfg.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {"gcp_project": "corp-saved-proj"},
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
         rc_ok, payload_ok, lines_ok = init_wizard.run_init_wizard(
             workspace=self.workspace,
             config_path=enter_cfg,
@@ -2804,7 +2814,8 @@ class TestInitWizard(unittest.TestCase):
             env=env_with_proj,
         )
         self.assertEqual(rc_ok, 0, lines_ok)
-        self.assertEqual(payload_ok["entry"]["gcp_project"], "corp-default-proj")
+        self.assertEqual(payload_ok["entry"]["gcp_project"], "corp-saved-proj")
+        self.assertNotIn("corp-default-proj", enter_cfg.read_text(encoding="utf-8"))
 
     def test_invalid_persisted_retention_never_converted_to_explicit_null(self) -> None:
         invalid_values: tuple[Any, ...] = (
@@ -3584,6 +3595,9 @@ class TestInitWizard(unittest.TestCase):
                         env=self.base_env,
                     )
                 self.assertIn("would be shadowed", str(ctx.exception))
+                # Global defaults rank below every project rule, so --global is no fix.
+                self.assertIn("edit or remove that rule", str(ctx.exception))
+                self.assertNotIn("--global", str(ctx.exception))
                 self.assertEqual(self.config_path.read_bytes(), original)
                 self.assertEqual(self.server.requests, [])
 
@@ -4340,6 +4354,976 @@ class TestInitWizard(unittest.TestCase):
                 text = doc.read_text(encoding="utf-8")
                 self.assertIn("saves the config before", text)
                 self.assertIn("check again with `doctor --live`", text)
+
+    def test_init_keeps_project_rule_key_order_so_tied_rules_do_not_flip(self) -> None:
+        other_ws = self.home / "work" / "other-svc"
+        other_ws.mkdir(parents=True)
+        tilde_key = "~/work/other-svc"
+        abs_key = str(other_ws)
+        ws_key = str(self.workspace)
+        tilde_rule = {
+            "enabled": True,
+            "gcp_project": "tilde-proj-1",
+            "dataset": "tilde_ds",
+            "privacy_mode": "metadata_only",
+        }
+        abs_rule = {
+            "enabled": True,
+            "gcp_project": "abs-proj-1",
+            "dataset": "abs_ds",
+            "privacy_mode": "full",
+        }
+        # Both keys name the same directory, so the first one in the file wins.
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps({
+                "version": 1,
+                "projects": {tilde_key: tilde_rule, abs_key: abs_rule},
+                "defaults": {},
+            }),
+            encoding="utf-8",
+        )
+        original = self.config_path.read_bytes()
+
+        def _other_rule() -> tuple[str, str, str]:
+            cfg = config.resolve_config(
+                workspace_paths=[str(other_ws)],
+                env=self.base_env,
+                config_path=str(self.config_path),
+            )
+            return cfg.gcp_project, cfg.dataset, cfg.privacy_mode
+
+        self.assertEqual(_other_rule(), ("tilde-proj-1", "tilde_ds", "metadata_only"))
+
+        # 1. Init for another workspace appends its entry and moves no existing key.
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                rc, payload, lines = init_wizard.run_init_wizard(
+                    workspace=self.workspace,
+                    config_path=self.config_path,
+                    plugin_root=_PLUGIN_ROOT,
+                    gcp_project="demo-gcp-proj",
+                    non_interactive=True,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    dry_run=dry_run,
+                    env=self.base_env,
+                )
+                self.assertEqual(rc, 0, lines)
+                self.assertEqual(payload["effective"]["gcp_project"], "demo-gcp-proj")
+                if dry_run:
+                    self.assertEqual(self.config_path.read_bytes(), original)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(list(saved), ["version", "projects", "defaults"])
+        self.assertEqual(list(saved["projects"]), [tilde_key, abs_key, ws_key])
+        self.assertEqual(saved["projects"][tilde_key], tilde_rule)
+        self.assertEqual(saved["projects"][abs_key], abs_rule)
+        self.assertEqual(_other_rule(), ("tilde-proj-1", "tilde_ds", "metadata_only"))
+
+        # 2. Init for the tied workspace updates the rule that applies to it, in place.
+        rc2, payload2, lines2 = init_wizard.run_init_wizard(
+            workspace=other_ws,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            dataset="new_ds",
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=self.base_env,
+        )
+        self.assertEqual(rc2, 0, lines2)
+        self.assertEqual(payload2["effective"]["privacy_mode"], "metadata_only")
+        saved2 = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(list(saved2["projects"]), [tilde_key, abs_key, ws_key])
+        self.assertEqual(saved2["projects"][tilde_key]["dataset"], "new_ds")
+        self.assertEqual(saved2["projects"][tilde_key]["privacy_mode"], "metadata_only")
+        self.assertEqual(saved2["projects"][abs_key], abs_rule)
+        self.assertEqual(_other_rule(), ("tilde-proj-1", "new_ds", "metadata_only"))
+        self.assertEqual(self.server.requests, [])
+
+    def test_init_keeps_saved_agy_project_label_and_reports_the_recorded_form(self) -> None:
+        ws_key = str(self.workspace)
+        parent_key = str(self.workspace.parent)
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def _write(projects: dict[str, Any], defaults: dict[str, Any] | None = None) -> None:
+            self.config_path.write_text(
+                json.dumps({"version": 1, "defaults": defaults or {}, "projects": projects}),
+                encoding="utf-8",
+            )
+
+        def _entry(label: Any) -> dict[str, Any]:
+            return {"enabled": True, "gcp_project": "demo-gcp-proj", "agy_project": label}
+
+        def _run(**overrides: Any) -> tuple[int, dict[str, Any], list[str]]:
+            kwargs: dict[str, Any] = {
+                "workspace": self.workspace,
+                "config_path": self.config_path,
+                "plugin_root": _PLUGIN_ROOT,
+                "non_interactive": True,
+                "skip_doctor": True,
+                "skip_smoke": True,
+                "env": self.base_env,
+            }
+            kwargs.update(overrides)
+            return init_wizard.run_init_wizard(**kwargs)
+
+        def _label_warnings(payload: dict[str, Any]) -> list[str]:
+            return [
+                w for w in payload["warnings"] if "recorded by hooks" in w or "hooks record" in w
+            ]
+
+        def _saved_label() -> Any:
+            saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+            return saved["projects"][ws_key].get("agy_project")
+
+        # 1. A saved label is kept in preview and live runs; hooks record its cleaned form.
+        for dry_run in (True, False):
+            with self.subTest(case="exact", dry_run=dry_run):
+                _write({ws_key: _entry("Payments Service")})
+                rc, payload, lines = _run(dry_run=dry_run)
+                self.assertEqual(rc, 0, lines)
+                self.assertEqual(payload["entry"]["agy_project"], "Payments Service")
+                self.assertEqual(payload["effective"]["agy_project"], "Payments-Service")
+                notes = _label_warnings(payload)
+                self.assertEqual(len(notes), 1, payload["warnings"])
+                self.assertIn("'Payments Service' is kept as written", notes[0])
+                self.assertIn("'Payments-Service'", notes[0])
+                self.assertTrue(any(notes[0] in line for line in lines), lines)
+                self.assertFalse(
+                    any("Effective agy_project" in w for w in payload["warnings"]),
+                    payload["warnings"],
+                )
+                self.assertTrue(
+                    any("Project label: Payments-Service " in line for line in lines), lines
+                )
+                self.assertEqual(_saved_label(), "Payments Service")
+
+        # 2. Enter at the interactive prompt keeps it too, after a note on the recorded form.
+        _write({ws_key: _entry("Payments Service")})
+        prompts = io.StringIO()
+        rc_i, payload_i, lines_i = _run(
+            non_interactive=False,
+            stdin=io.StringIO("\n" * 6),
+            stdout=io.StringIO(),
+            prompt_out=prompts,
+        )
+        self.assertEqual(rc_i, 0, lines_i)
+        self.assertEqual(payload_i["entry"]["agy_project"], "Payments Service")
+        self.assertEqual(_saved_label(), "Payments Service")
+        self.assertIn("(agy_project) [Payments Service]:", prompts.getvalue())
+        self.assertIn(
+            "saved agy_project 'Payments Service' is recorded by hooks as 'Payments-Service'",
+            prompts.getvalue(),
+        )
+
+        # 3. Labels saved in global defaults or a parent rule are kept the same way.
+        parent_rule = {
+            "enabled": True,
+            "gcp_project": "parent-proj-1",
+            "agy_project": "Team Payments",
+        }
+        cases: tuple[tuple[str, dict[str, Any], dict[str, Any] | None, str, str], ...] = (
+            ("defaults", {}, {"gcp_project": "demo-gcp-proj", "agy_project": "Team X"},
+             "Team X", "Team-X"),
+            ("parent", {parent_key: parent_rule}, None, "Team Payments", "Team-Payments"),
+            ("lenient", {ws_key: _entry("_payments")}, None, "_payments", "_payments"),
+        )
+        for name, projects, defaults, kept, recorded in cases:
+            with self.subTest(case=name):
+                _write(projects, defaults)
+                rc3, payload3, lines3 = _run()
+                self.assertEqual(rc3, 0, lines3)
+                self.assertEqual(payload3["entry"]["agy_project"], kept)
+                self.assertEqual(payload3["effective"]["agy_project"], recorded)
+                self.assertEqual(_saved_label(), kept)
+                self.assertEqual(
+                    len(_label_warnings(payload3)),
+                    0 if kept == recorded else 1,
+                    payload3["warnings"],
+                )
+
+        # 4. Blank, unusable, and generic labels fall back to the folder name.
+        for label in ("", "   ", "!!!", "antigravity"):
+            with self.subTest(fallback=label):
+                _write({ws_key: _entry(label)})
+                rc4, payload4, lines4 = _run()
+                self.assertEqual(rc4, 0, lines4)
+                self.assertEqual(payload4["entry"]["agy_project"], "payments-service")
+                self.assertEqual(_label_warnings(payload4), [])
+
+        # 5. New input still gets the strict check, and a typed retry works.
+        _write({ws_key: _entry("Payments Service")})
+        original = self.config_path.read_bytes()
+        with self.assertRaises(ValueError) as ctx:
+            _run(agy_project="Bad Label")
+        self.assertIn("Invalid agy_project", str(ctx.exception))
+        self.assertEqual(self.config_path.read_bytes(), original)
+        prompts5 = io.StringIO()
+        rc5, payload5, lines5 = _run(
+            non_interactive=False,
+            stdin=io.StringIO("\n\n\nBad Label\ngood-label\n\n\n"),
+            stdout=io.StringIO(),
+            prompt_out=prompts5,
+        )
+        self.assertEqual(rc5, 0, lines5)
+        self.assertEqual(payload5["entry"]["agy_project"], "good-label")
+        self.assertIn("invalid input", prompts5.getvalue())
+        self.assertEqual(_label_warnings(payload5), [])
+
+        # 6. A strict-valid label that hooks still change is reported, not called an override.
+        _write({})
+        rc6, payload6, lines6 = _run(gcp_project="demo-gcp-proj", agy_project="svc-")
+        self.assertEqual(rc6, 0, lines6)
+        self.assertEqual(payload6["entry"]["agy_project"], "svc-")
+        self.assertEqual(payload6["effective"]["agy_project"], "svc")
+        self.assertEqual(
+            _label_warnings(payload6), ["agy_project 'svc-' is recorded by hooks as 'svc'."]
+        )
+        self.assertFalse(
+            any("Effective agy_project" in w for w in payload6["warnings"]), payload6["warnings"]
+        )
+        self.assertEqual(self.server.requests, [])
+
+    def test_global_init_keeps_defaults_dry_run_and_warns_in_text_and_json(self) -> None:
+        keep = (
+            'dry_run: true in global "defaults" is kept; workspaces that inherit it send no '
+            "rows to BigQuery until you remove it from the config file."
+        )
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def _write(dry_run_value: Any) -> bytes:
+            self.config_path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "defaults": {
+                        "enabled": True,
+                        "gcp_project": "demo-gcp-proj",
+                        "dry_run": dry_run_value,
+                    },
+                    "projects": {},
+                }),
+                encoding="utf-8",
+            )
+            return self.config_path.read_bytes()
+
+        def _run(dry_run: bool) -> tuple[int, dict[str, Any], list[str]]:
+            return init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=self.config_path,
+                plugin_root=_PLUGIN_ROOT,
+                is_global=True,
+                non_interactive=True,
+                skip_doctor=True,
+                skip_smoke=True,
+                dry_run=dry_run,
+                env=self.base_env,
+            )
+
+        # 1. Preview: nothing is written, and the warnings say what saving would do.
+        original = _write(True)
+        rc, payload, lines = _run(True)
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(self.config_path.read_bytes(), original)
+        self.assertIs(payload["entry"]["dry_run"], True)
+        self.assertIn(keep, payload["warnings"])
+        self.assertIn(
+            'Effective dry_run=true from global "defaults" also applies after saving; a live '
+            "init would skip BigQuery verification and smoke delivery.",
+            payload["warnings"],
+        )
+        self.assertIn(f"  Warning: {keep}", lines)
+
+        # 2. Live: the defaults keep dry_run, so the saved config still sends no rows.
+        rc2, payload2, lines2 = _run(False)
+        self.assertEqual(rc2, 0, lines2)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertIs(saved["defaults"]["dry_run"], True)
+        self.assertIs(payload2["entry"]["dry_run"], True)
+        self.assertTrue(payload2["effective"]["dry_run"])
+        self.assertIn("live delivery suppressed by dry_run", lines2[0])
+        self.assertIn(keep, payload2["warnings"])
+        self.assertIn(
+            'Effective dry_run=true from global "defaults"; live BigQuery verification and '
+            "smoke delivery were skipped.",
+            payload2["warnings"],
+        )
+        self.assertIn(f"  Warning: {keep}", lines2)
+
+        # 3. The CLI reports the same warning in --dry-run --json output.
+        proc = self._run_cli([
+            "init",
+            "--global",
+            "--config", str(self.config_path),
+            "--non-interactive",
+            "--skip-doctor",
+            "--skip-smoke",
+            "--dry-run",
+            "--json",
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn(keep, json.loads(proc.stdout)["warnings"])
+
+        # 4. An unrecognized value is kept as written and reported.
+        _write("maybe")
+        rc4, payload4, lines4 = _run(False)
+        self.assertEqual(rc4, 0, lines4)
+        saved4 = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved4["defaults"]["dry_run"], "maybe")
+        self.assertIn(
+            "Unrecognized dry_run value 'maybe' in global \"defaults\" is kept; set it to "
+            "true or false, or remove it, in the config file.",
+            payload4["warnings"],
+        )
+        self.assertEqual(self.server.requests, [])
+
+    def test_project_init_clears_only_its_own_dry_run_true_and_names_the_rule(self) -> None:
+        ws_key = str(self.workspace)
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        from_defaults_live = (
+            'Effective dry_run=true from global "defaults"; live BigQuery verification and '
+            "smoke delivery were skipped."
+        )
+
+        def _write(entry_extra: dict[str, Any], defaults: dict[str, Any] | None = None) -> bytes:
+            entry: dict[str, Any] = {"enabled": True, "gcp_project": "demo-gcp-proj"}
+            entry.update(entry_extra)
+            self.config_path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "defaults": defaults or {},
+                    "projects": {ws_key: entry},
+                }),
+                encoding="utf-8",
+            )
+            return self.config_path.read_bytes()
+
+        def _run(dry_run: bool) -> tuple[int, dict[str, Any], list[str]]:
+            return init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=self.config_path,
+                plugin_root=_PLUGIN_ROOT,
+                non_interactive=True,
+                skip_doctor=True,
+                skip_smoke=True,
+                dry_run=dry_run,
+                env=self.base_env,
+            )
+
+        def _dry_run_warnings(payload: dict[str, Any]) -> list[str]:
+            return [w for w in payload["warnings"] if "dry_run" in w]
+
+        def _saved_entry() -> dict[str, Any]:
+            return json.loads(self.config_path.read_text(encoding="utf-8"))["projects"][ws_key]
+
+        # 1. The entry's own dry_run: true is cleared, with a warning that names the entry.
+        original = _write({"dry_run": True})
+        rc, payload, lines = _run(True)
+        self.assertEqual(rc, 0, lines)
+        self.assertEqual(self.config_path.read_bytes(), original)
+        self.assertNotIn("dry_run", payload["entry"])
+        warns = _dry_run_warnings(payload)
+        self.assertEqual(len(warns), 1, payload["warnings"])
+        self.assertTrue(warns[0].startswith("Will clear dry_run: true from project entry "), warns)
+        self.assertIn("payments-service", warns[0])
+        self.assertTrue(
+            warns[0].endswith(" when saved; this workspace will then send live rows to BigQuery."),
+            warns,
+        )
+        self.assertTrue(any(warns[0] in line for line in lines), lines)
+        rc_l, payload_l, lines_l = _run(False)
+        self.assertEqual(rc_l, 0, lines_l)
+        self.assertNotIn("dry_run", _saved_entry())
+        self.assertFalse(payload_l["effective"]["dry_run"])
+        warns_l = _dry_run_warnings(payload_l)
+        self.assertEqual(len(warns_l), 1, payload_l["warnings"])
+        self.assertTrue(warns_l[0].startswith("Cleared dry_run: true from project entry "))
+        self.assertTrue(
+            warns_l[0].endswith("; this workspace now sends live rows to BigQuery."), warns_l
+        )
+
+        # 2. When dry_run stays on through the defaults, the warning says so.
+        _write({"dry_run": True}, {"dry_run": True})
+        rc2, payload2, lines2 = _run(False)
+        self.assertEqual(rc2, 0, lines2)
+        self.assertNotIn("dry_run", _saved_entry())
+        self.assertTrue(payload2["effective"]["dry_run"])
+        self.assertIn("live delivery suppressed by dry_run", lines2[0])
+        warns2 = _dry_run_warnings(payload2)
+        self.assertEqual(len(warns2), 2, payload2["warnings"])
+        self.assertTrue(warns2[0].startswith("Cleared dry_run: true from project entry "))
+        self.assertTrue(
+            warns2[0].endswith(
+                '; dry_run stays on through global "defaults", so no rows are sent to BigQuery.'
+            ),
+            warns2,
+        )
+        self.assertEqual(warns2[1], from_defaults_live)
+
+        # 3. An explicit false is kept and needs no warning.
+        _write({"dry_run": False}, {"dry_run": True})
+        for dry_run in (True, False):
+            with self.subTest(explicit_false_preview=dry_run):
+                rc3, payload3, lines3 = _run(dry_run)
+                self.assertEqual(rc3, 0, lines3)
+                self.assertIs(payload3["entry"]["dry_run"], False)
+                self.assertEqual(_dry_run_warnings(payload3), [])
+        self.assertIs(_saved_entry()["dry_run"], False)
+        self.assertFalse(payload3["effective"]["dry_run"])
+
+        # 4. With nothing to clear, the effective warning still names the setting.
+        _write({}, {"dry_run": True})
+        rc4, payload4, lines4 = _run(True)
+        self.assertEqual(rc4, 0, lines4)
+        self.assertEqual(
+            _dry_run_warnings(payload4),
+            [
+                'Effective dry_run=true from global "defaults" also applies after saving; a '
+                "live init would skip BigQuery verification and smoke delivery."
+            ],
+        )
+        rc4l, payload4l, lines4l = _run(False)
+        self.assertEqual(rc4l, 0, lines4l)
+        self.assertEqual(_dry_run_warnings(payload4l), [from_defaults_live])
+
+        # 5. An unrecognized value is kept as written.
+        _write({"dry_run": "maybe"})
+        rc5, payload5, lines5 = _run(False)
+        self.assertEqual(rc5, 0, lines5)
+        self.assertEqual(_saved_entry()["dry_run"], "maybe")
+        unrecognized = [
+            w
+            for w in payload5["warnings"]
+            if w.startswith("Unrecognized dry_run value 'maybe' in project entry ")
+        ]
+        self.assertEqual(len(unrecognized), 1, payload5["warnings"])
+        self.assertTrue(
+            unrecognized[0].endswith(
+                " is kept; set it to true or false, or remove it, in the config file."
+            ),
+            unrecognized,
+        )
+
+        # 6. An interactive run says what saving will do before the first prompt.
+        _write({"dry_run": True})
+        prompts = io.StringIO()
+        rc6, payload6, lines6 = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.config_path,
+            plugin_root=_PLUGIN_ROOT,
+            non_interactive=False,
+            skip_doctor=True,
+            skip_smoke=True,
+            dry_run=True,
+            stdin=io.StringIO("\n" * 6),
+            stdout=io.StringIO(),
+            prompt_out=prompts,
+            env=self.base_env,
+        )
+        self.assertEqual(rc6, 0, lines6)
+        text = prompts.getvalue()
+        self.assertIn("Note: saving clears dry_run: true from project entry ", text)
+        self.assertLess(text.index("Note: saving clears"), text.index("GCP project ID"))
+        self.assertEqual(self.server.requests, [])
+
+    def test_new_entry_under_parent_rule_does_not_copy_dry_run_true(self) -> None:
+        parent_key = str(self.workspace.parent)
+        ws_key = str(self.workspace)
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def _write(parent_dry_run: Any, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+            parent_rule = {
+                "enabled": True,
+                "gcp_project": "parent-proj-1",
+                "auto_create_table": False,
+                "dry_run": parent_dry_run,
+            }
+            self.config_path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "defaults": defaults or {},
+                    "projects": {parent_key: parent_rule},
+                }),
+                encoding="utf-8",
+            )
+            return parent_rule
+
+        def _run(dry_run: bool) -> tuple[int, dict[str, Any], list[str]]:
+            return init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=self.config_path,
+                plugin_root=_PLUGIN_ROOT,
+                non_interactive=True,
+                skip_doctor=True,
+                skip_smoke=True,
+                dry_run=dry_run,
+                env=self.base_env,
+            )
+
+        def _copy_warning(payload: dict[str, Any]) -> str:
+            found = [
+                w
+                for w in payload["warnings"]
+                if "copies settings from parent project rule" in w
+            ]
+            self.assertEqual(len(found), 1, payload["warnings"])
+            return found[0]
+
+        def _saved() -> dict[str, Any]:
+            return json.loads(self.config_path.read_text(encoding="utf-8"))["projects"]
+
+        # 1. dry_run: true stays on the parent rule and is not copied to the new entry.
+        parent_rule = _write(True)
+        rc, payload, lines = _run(True)
+        self.assertEqual(rc, 0, lines)
+        self.assertNotIn("dry_run", payload["entry"])
+        skip = [
+            w
+            for w in payload["warnings"]
+            if w.startswith(
+                "New entry for this workspace will not copy dry_run: true from parent project "
+                "rule "
+            )
+        ]
+        self.assertEqual(len(skip), 1, payload["warnings"])
+        self.assertTrue(
+            skip[0].endswith("; this workspace will then send live rows to BigQuery."), skip
+        )
+        self.assertNotIn("dry_run", _copy_warning(payload))
+        rc_l, payload_l, lines_l = _run(False)
+        self.assertEqual(rc_l, 0, lines_l)
+        self.assertEqual(_saved()[parent_key], parent_rule)
+        self.assertNotIn("dry_run", _saved()[ws_key])
+        self.assertFalse(payload_l["effective"]["dry_run"])
+        skip_l = [
+            w
+            for w in payload_l["warnings"]
+            if w.startswith(
+                "New entry for this workspace does not copy dry_run: true from parent project "
+                "rule "
+            )
+        ]
+        self.assertEqual(len(skip_l), 1, payload_l["warnings"])
+        self.assertTrue(
+            skip_l[0].endswith("; this workspace now sends live rows to BigQuery."), skip_l
+        )
+
+        # 2. An explicit false is copied, so the defaults' dry_run: true still does not apply.
+        _write(False, {"dry_run": True})
+        rc2, payload2, lines2 = _run(False)
+        self.assertEqual(rc2, 0, lines2)
+        self.assertIs(_saved()[ws_key]["dry_run"], False)
+        self.assertFalse(payload2["effective"]["dry_run"])
+        self.assertIn("dry_run", _copy_warning(payload2))
+        self.assertFalse(
+            any(
+                w.startswith((
+                    "Cleared dry_run",
+                    "New entry for this workspace does not copy dry_run",
+                    "Effective dry",
+                ))
+                for w in payload2["warnings"]
+            ),
+            payload2["warnings"],
+        )
+
+        # 3. An unrecognized value is copied as written and reported.
+        _write("maybe")
+        rc3, payload3, lines3 = _run(False)
+        self.assertEqual(rc3, 0, lines3)
+        self.assertEqual(_saved()[ws_key]["dry_run"], "maybe")
+        copied = [
+            w
+            for w in payload3["warnings"]
+            if w.startswith("Unrecognized dry_run value 'maybe' in parent project rule ")
+        ]
+        self.assertEqual(len(copied), 1, payload3["warnings"])
+        self.assertTrue(
+            copied[0].endswith(
+                " is copied to the new entry; set it to true or false, or remove it, in the "
+                "config file."
+            ),
+            copied,
+        )
+        self.assertIn("dry_run", _copy_warning(payload3))
+        self.assertEqual(self.server.requests, [])
+
+    def test_effective_dry_run_warning_names_the_setting_that_keeps_it_on(self) -> None:
+        # 1. BQAA_DRY_RUN in the environment.
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=self.root / "env_dry" / "bqaa.json",
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=dict(self.base_env, BQAA_DRY_RUN="true"),
+        )
+        self.assertEqual(rc, 0, lines)
+        self.assertTrue(payload["effective"]["dry_run"])
+        self.assertIn(
+            "Effective dry_run=true from BQAA_DRY_RUN; live BigQuery verification and smoke "
+            "delivery were skipped.",
+            payload["warnings"],
+        )
+
+        # 2. A tighten-only workspace-local config, in preview and live runs.
+        local_ws = self.root / "work" / "local-dry-svc"
+        (local_ws / ".agents").mkdir(parents=True)
+        (local_ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({"dry_run": True}), encoding="utf-8"
+        )
+        expected = {
+            True: (
+                "Effective dry_run=true from workspace-local config also applies after saving; "
+                "a live init would skip BigQuery verification and smoke delivery."
+            ),
+            False: (
+                "Effective dry_run=true from workspace-local config; live BigQuery "
+                "verification and smoke delivery were skipped."
+            ),
+        }
+        for dry_run in (True, False):
+            with self.subTest(workspace_local_preview=dry_run):
+                rc2, payload2, lines2 = init_wizard.run_init_wizard(
+                    workspace=local_ws,
+                    config_path=self.root / "local_dry" / "bqaa.json",
+                    plugin_root=_PLUGIN_ROOT,
+                    gcp_project="demo-gcp-proj",
+                    non_interactive=True,
+                    skip_doctor=True,
+                    skip_smoke=True,
+                    dry_run=dry_run,
+                    env=self.base_env,
+                )
+                self.assertEqual(rc2, 0, lines2)
+                self.assertIn(expected[dry_run], payload2["warnings"])
+
+        # 3. An explicit false in a later layer outranks the defaults, so the workspace-local
+        #    config is named, not the defaults.
+        reset_cfg = self.root / "reset_dry" / "bqaa.json"
+        reset_cfg.parent.mkdir(parents=True)
+        reset_cfg.write_text(
+            json.dumps({"version": 1, "defaults": {"dry_run": True}, "projects": {}}),
+            encoding="utf-8",
+        )
+        rc3, payload3, lines3 = init_wizard.run_init_wizard(
+            workspace=local_ws,
+            config_path=reset_cfg,
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=dict(self.base_env, BQAA_DRY_RUN="false"),
+        )
+        self.assertEqual(rc3, 0, lines3)
+        self.assertTrue(payload3["effective"]["dry_run"])
+        self.assertIn(expected[False], payload3["warnings"])
+
+        # 4. An unrecognized value is named only when no setting turns dry_run on.
+        def _origin(defaults: dict[str, Any], env: dict[str, str]) -> str:
+            return init_wizard._dry_run_origin(
+                defaults=defaults, project_key=None, project_entry=None, env=env, source_chain=[]
+            )
+
+        self.assertEqual(
+            _origin({"dry_run": "maybe"}, {}),
+            'the unrecognized dry_run value in global "defaults"',
+        )
+        self.assertEqual(_origin({"dry_run": "maybe"}, {"BQAA_DRY_RUN": "1"}), "BQAA_DRY_RUN")
+        self.assertEqual(
+            _origin({"dry_run": True}, {"BQAA_DRY_RUN": "off"}), "the resolved configuration"
+        )
+        self.assertEqual(self.server.requests, [])
+
+    def test_symlinked_home_is_trusted_but_links_below_it_are_still_refused(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX symlinked home directory")
+
+        def _linked_home(name: str) -> tuple[Path, Path, dict[str, str]]:
+            real = self.root / f"{name}-real"
+            real.mkdir()
+            link = self.root / f"{name}-link"
+            try:
+                os.symlink(str(real), str(link), target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlinks unavailable: {exc}")
+            return real, link, dict(self.base_env, HOME=str(link), USERPROFILE=str(link))
+
+        def _write(cfg_path: Path, env: dict[str, str]) -> None:
+            init_wizard.write_init_config(
+                cfg_path,
+                workspace=self.workspace,
+                is_global=True,
+                gcp_project="demo-gcp-proj",
+                dataset="agent_analytics",
+                table="agent_events",
+                agy_project="antigravity",
+                privacy_mode=None,
+                partition_expiration_days=None,
+                env=env,
+            )
+
+        modes = (False, True) if init_wizard._supports_dir_fd_atomic() else (False,)
+
+        # 1. HOME itself may be a symlink: the default config path works through it.
+        real_home, link_home, env = _linked_home("home")
+        self.assertIn(link_home, init_wizard._trusted_system_ancestors(env))
+        real_cfg = real_home / ".gemini" / "config" / "bqaa.json"
+        for atomic in modes:
+            with self.subTest(atomic=atomic):
+                with mock.patch.object(
+                    init_wizard, "_supports_dir_fd_atomic", return_value=atomic
+                ):
+                    _write(link_home / ".gemini" / "config" / "bqaa.json", env)
+                self.assertTrue(real_cfg.is_file())
+                self.assertEqual(stat.S_IMODE(real_cfg.stat().st_mode), 0o600)
+        rc, payload, lines = init_wizard.run_init_wizard(
+            workspace=self.workspace,
+            config_path=Path("~") / ".gemini" / "config" / "bqaa.json",
+            plugin_root=_PLUGIN_ROOT,
+            gcp_project="demo-gcp-proj",
+            non_interactive=True,
+            skip_doctor=True,
+            skip_smoke=True,
+            env=env,
+        )
+        self.assertEqual(rc, 0, lines)
+        self.assertTrue(payload["config_written"])
+        self.assertIn(
+            str(self.workspace), json.loads(real_cfg.read_text(encoding="utf-8"))["projects"]
+        )
+        proc = self._run_cli(
+            [
+                "init",
+                "--workspace", str(self.workspace),
+                "--project", "demo-gcp-proj",
+                "--dataset", "cli_ds",
+                "--non-interactive",
+                "--skip-doctor",
+                "--skip-smoke",
+                "--json",
+            ],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertTrue(json.loads(proc.stdout)["config_written"])
+        saved = json.loads(real_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(saved["projects"][str(self.workspace)]["dataset"], "cli_ds")
+
+        # 2. Links below HOME are still refused, and nothing is written through them.
+        target_dir = self.root / "elsewhere"
+        target_dir.mkdir()
+        target_file = target_dir / "bqaa.json"
+        target_file.write_text("{}", encoding="utf-8")
+        for case in ("gemini", "config", "file"):
+            with self.subTest(refused=case):
+                real, link, env_c = _linked_home(f"refuse-{case}")
+                gemini = real / ".gemini"
+                if case == "gemini":
+                    os.symlink(str(target_dir), str(gemini), target_is_directory=True)
+                else:
+                    gemini.mkdir()
+                    if case == "config":
+                        os.symlink(
+                            str(target_dir), str(gemini / "config"), target_is_directory=True
+                        )
+                    else:
+                        (gemini / "config").mkdir()
+                        os.symlink(str(target_file), str(gemini / "config" / "bqaa.json"))
+                cfg_c = link / ".gemini" / "config" / "bqaa.json"
+                for atomic in modes:
+                    with mock.patch.object(
+                        init_wizard, "_supports_dir_fd_atomic", return_value=atomic
+                    ):
+                        with self.assertRaises(OSError) as ctx:
+                            _write(cfg_c, env_c)
+                    self.assertIn("symlink", str(ctx.exception))
+                with self.assertRaises((OSError, ValueError)):
+                    init_wizard.run_init_wizard(
+                        workspace=self.workspace,
+                        config_path=cfg_c,
+                        plugin_root=_PLUGIN_ROOT,
+                        gcp_project="demo-gcp-proj",
+                        non_interactive=True,
+                        skip_doctor=True,
+                        skip_smoke=True,
+                        env=env_c,
+                    )
+        self.assertEqual(sorted(p.name for p in target_dir.iterdir()), ["bqaa.json"])
+        self.assertEqual(target_file.read_text(encoding="utf-8"), "{}")
+        self.assertEqual(self.server.requests, [])
+
+    def test_interactive_init_never_offers_environment_or_workspace_values(self) -> None:
+        env = dict(
+            self.base_env,
+            GOOGLE_CLOUD_PROJECT="env-proj-1",
+            BQAA_DATASET="env_ds",
+            BQAA_TABLE="env_tbl",
+            BQAA_AGY_PROJECT="env-label",
+        )
+
+        def _run(**overrides: Any) -> tuple[int, dict[str, Any], list[str]]:
+            kwargs: dict[str, Any] = {
+                "workspace": self.workspace,
+                "plugin_root": _PLUGIN_ROOT,
+                "non_interactive": False,
+                "skip_doctor": True,
+                "skip_smoke": True,
+                "stdout": io.StringIO(),
+                "env": env,
+            }
+            kwargs.update(overrides)
+            return init_wizard.run_init_wizard(**kwargs)
+
+        # 1. With nothing saved, Enter does not accept GOOGLE_CLOUD_PROJECT.
+        fresh = self.root / "env_defaults" / "bqaa.json"
+        prompts = io.StringIO()
+        with self.assertRaises(ValueError) as ctx:
+            _run(config_path=fresh, stdin=io.StringIO("\n" * 7), prompt_out=prompts)
+        self.assertIn("gcp_project is required", str(ctx.exception))
+        self.assertFalse(fresh.exists())
+        self.assertNotIn("env-proj-1]", prompts.getvalue())
+
+        # 2. Typed answers and built-in defaults are saved; the overrides are only listed.
+        prompts2 = io.StringIO()
+        rc2, payload2, lines2 = _run(
+            config_path=fresh,
+            stdin=io.StringIO("typed-proj-1\n" + "\n" * 5),
+            prompt_out=prompts2,
+        )
+        self.assertEqual(rc2, 0, lines2)
+        entry2 = json.loads(fresh.read_text(encoding="utf-8"))["projects"][str(self.workspace)]
+        self.assertEqual(
+            (entry2["gcp_project"], entry2["dataset"], entry2["table"], entry2["agy_project"]),
+            ("typed-proj-1", "agent_analytics", "agent_events", "payments-service"),
+        )
+        text2 = prompts2.getvalue()
+        self.assertIn("Note: environment overrides are set (", text2)
+        for name in ("GOOGLE_CLOUD_PROJECT", "BQAA_DATASET", "BQAA_TABLE", "BQAA_AGY_PROJECT"):
+            self.assertIn(name, text2)
+        self.assertLess(text2.index("Note: environment overrides"), text2.index("GCP project ID"))
+        for value in ("[env-proj-1]", "[env_ds]", "[env_tbl]", "[env-label]"):
+            self.assertNotIn(value, text2)
+
+        # 3. Workspace-local destination values are never offered for the trusted file.
+        local_ws = self.root / "work" / "local-dest-svc"
+        (local_ws / ".agents").mkdir(parents=True)
+        (local_ws / ".agents" / "bqaa.json").write_text(
+            json.dumps({"gcp_project": "repo-proj-1", "dataset": "repo_ds"}), encoding="utf-8"
+        )
+        cfg3 = self.root / "local_dest" / "bqaa.json"
+        cfg3.parent.mkdir(parents=True)
+        cfg3.write_text(
+            json.dumps({
+                "version": 1,
+                "defaults": {"allow_workspace_destination_override": True},
+                "projects": {},
+            }),
+            encoding="utf-8",
+        )
+        prompts3 = io.StringIO()
+        rc3, payload3, lines3 = _run(
+            workspace=local_ws,
+            config_path=cfg3,
+            stdin=io.StringIO("typed-proj-2\n" + "\n" * 5),
+            prompt_out=prompts3,
+            env=self.base_env,
+        )
+        self.assertEqual(rc3, 0, lines3)
+        entry3 = json.loads(cfg3.read_text(encoding="utf-8"))["projects"][str(local_ws)]
+        self.assertEqual(
+            (entry3["gcp_project"], entry3["dataset"]), ("typed-proj-2", "agent_analytics")
+        )
+        self.assertNotIn("repo-proj-1", prompts3.getvalue())
+        self.assertNotIn("repo_ds", prompts3.getvalue())
+        self.assertEqual(self.server.requests, [])
+
+    def test_partition_expiration_bounds_come_from_config(self) -> None:
+        self.assertEqual(config.MIN_PARTITION_EXPIRATION_DAYS, 1)
+        self.assertEqual(config.MAX_PARTITION_EXPIRATION_DAYS, 36_500)
+        self.assertEqual(
+            init_wizard.MIN_PARTITION_EXPIRATION_DAYS, config.MIN_PARTITION_EXPIRATION_DAYS
+        )
+        self.assertEqual(
+            init_wizard.MAX_PARTITION_EXPIRATION_DAYS, config.MAX_PARTITION_EXPIRATION_DAYS
+        )
+        missing = str(self.root / "missing" / "bqaa.json")
+
+        # 1. config.py checks and messages follow its constants.
+        with mock.patch.object(config, "MIN_PARTITION_EXPIRATION_DAYS", 7), mock.patch.object(
+            config, "MAX_PARTITION_EXPIRATION_DAYS", 30
+        ):
+            self.assertEqual(config.parse_partition_expiration_days(7), (7, False))
+            self.assertEqual(config.parse_partition_expiration_days("30"), (30, False))
+            self.assertEqual(config.parse_partition_expiration_days(6), (None, True))
+            self.assertEqual(config.parse_partition_expiration_days("31"), (None, True))
+            from_env = config.resolve_config(
+                workspace_paths=[str(self.workspace)],
+                env=dict(self.base_env, BQAA_PARTITION_EXPIRATION_DAYS="31"),
+                config_path=missing,
+            )
+            self.assertTrue(any("7..30" in w for w in from_env.warnings), from_env.warnings)
+            from_defaults = config.resolve_config(
+                workspace_paths=[str(self.workspace)],
+                env=self.base_env,
+                config_path=missing,
+                global_config={"version": 1, "defaults": {"partition_expiration_days": 6}},
+            )
+            self.assertIsNone(from_defaults.partition_expiration_days)
+            self.assertTrue(
+                any("7..30" in w for w in from_defaults.warnings), from_defaults.warnings
+            )
+
+        # 2. init_wizard's standalone fallback follows its own copies of the bounds.
+        with mock.patch.object(init_wizard, "_import_sibling", return_value=None):
+            self.assertEqual(init_wizard._config_bound("MIN_PARTITION_EXPIRATION_DAYS", 1), 1)
+            with mock.patch.object(
+                init_wizard, "MIN_PARTITION_EXPIRATION_DAYS", 7
+            ), mock.patch.object(init_wizard, "MAX_PARTITION_EXPIRATION_DAYS", 30):
+                self.assertEqual(init_wizard.validate_partition_expiration_days("30"), 30)
+                self.assertEqual(init_wizard.validate_partition_expiration_days(7), 7)
+                for bad in (6, "31", 31):
+                    with self.subTest(bad=bad):
+                        with self.assertRaises(ValueError) as ctx:
+                            init_wizard.validate_partition_expiration_days(bad)
+                        self.assertIn("7..30", str(ctx.exception))
+                self.assertEqual(init_wizard._parse_persisted_retention_value(30), (30, False))
+                self.assertEqual(init_wizard._parse_persisted_retention_value(31), (None, True))
+                self.assertEqual(init_wizard._parse_persisted_retention_value("6"), (None, True))
+        fake_config = types.SimpleNamespace(
+            MIN_PARTITION_EXPIRATION_DAYS=True, MAX_PARTITION_EXPIRATION_DAYS=400
+        )
+        with mock.patch.object(init_wizard, "_import_sibling", return_value=fake_config):
+            # A boolean is not a usable bound, so the fallback applies.
+            self.assertEqual(init_wizard._config_bound("MIN_PARTITION_EXPIRATION_DAYS", 5), 5)
+            self.assertEqual(
+                init_wizard._config_bound("MAX_PARTITION_EXPIRATION_DAYS", 36_500), 400
+            )
+
+        # 3. The retention prompt shows the same bounds.
+        with mock.patch.object(init_wizard, "MIN_PARTITION_EXPIRATION_DAYS", 2), mock.patch.object(
+            init_wizard, "MAX_PARTITION_EXPIRATION_DAYS", 400
+        ):
+            prompts = io.StringIO()
+            rc, payload, lines = init_wizard.run_init_wizard(
+                workspace=self.workspace,
+                config_path=self.root / "bounds" / "bqaa.json",
+                plugin_root=_PLUGIN_ROOT,
+                gcp_project="demo-gcp-proj",
+                non_interactive=False,
+                skip_doctor=True,
+                skip_smoke=True,
+                dry_run=True,
+                stdin=io.StringIO("\n" * 5),
+                stdout=io.StringIO(),
+                prompt_out=prompts,
+                env=self.base_env,
+            )
+            self.assertEqual(rc, 0, lines)
+            self.assertIn("(2-400, blank or 'none' for no expiration)", prompts.getvalue())
 
 
 if __name__ == "__main__":
